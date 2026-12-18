@@ -406,7 +406,7 @@ impl App {
         match kind {
             NoteKind::Transcript if !message.is_sound() => NoteOffer::NotThis,
             NoteKind::Transcript => match &self.notes.transcriber {
-                Ok(_) if self.matrix.is_some() => NoteOffer::Run,
+                Ok(_) if !self.is_demo() => NoteOffer::Run,
                 Ok(_) => NoteOffer::NotThis,
                 Err(why) => NoteOffer::Unavailable(why.message()),
             },
@@ -582,6 +582,10 @@ impl App {
                         // Rounded up: over the limit, never read as it.
                         human_size_up(size)
                     ));
+                    return;
+                }
+                if !self.is_demo() && !self.worker_live() {
+                    self.show_toast(self.offline_or_demo_reason());
                     return;
                 }
                 let one = self

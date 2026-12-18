@@ -1839,6 +1839,7 @@ fn renumber_hit(id: HitId, to: usize) -> HitId {
         | HitId::StatusRecording
         | HitId::StatusUpload
         | HitId::UpdateReload
+        | HitId::WorkerRestart
         | HitId::KeyBar(_)
         | HitId::ComposerSend => id,
     }

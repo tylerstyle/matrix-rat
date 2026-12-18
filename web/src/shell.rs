@@ -381,7 +381,9 @@ pub(crate) enum Work {
     AvatarImageLoaded(u64),
     /// An active avatar `<img>` fired an `error` event: invalidate its slots/URL and back off.
     AvatarImageFailed(u64),
-    /// Flush the active room or thread draft immediately (`visibilitychange(hidden)`, `pagehide`).
+    /// Flush the active room or thread draft immediately (`visibilitychange(hidden)`,
+    /// `pagehide`). The browser relies on IndexedDB via the live worker and keeps no
+    /// separate `pending-drafts.json` / `localStorage` offline-drafts file on worker stop.
     FlushDraft,
     /// The page's audio element said something of the sound it plays: `App::on_audio`.
     Audio(PlayerUpdate),
@@ -815,6 +817,11 @@ impl Shell {
                 loop {
                     if held.is_empty() {
                         let Some(first) = events.recv().await else {
+                            if let Some(shell) = weak.upgrade()
+                                && !shell.stopped()
+                            {
+                                shell.stop("matrix-rat stopped unexpectedly.");
+                            }
                             return;
                         };
                         held.push(first);
@@ -1769,11 +1776,10 @@ impl Shell {
         self.settle();
     }
 
-    /// Tears down session-owned DOM and media resources when a session ends.
-    fn on_session_ended(self: &Rc<Self>) {
-        // What was being written belonged to the session too: a page that stops before
-        // the next look at the composer (`settle`) offers none of it.
-        crate::unsent::mirror("");
+    /// Tears down session-owned DOM and media resources when a session ends at `event`.
+    fn on_session_ended(self: &Rc<Self>, event: &MatrixEvent) {
+        // What was being written, unless the worker stopped the page.
+        crate::written::on_session_end(event);
         // Sound, video, and any active recording belonged to the session.
         self.stop_audio(false);
         self.close_video(false);
@@ -1840,12 +1846,13 @@ impl Shell {
             }
             return !self.stopped();
         }
-        if held.peek().is_some_and(page::is_session_ended) {
-            self.on_session_ended();
+        if let Some(event) = held.peek().filter(|event| page::is_session_ended(event)) {
+            self.on_session_ended(event);
         }
         let mut logged_in = false;
         let mut reconnected = false;
         let mut room_changed = false;
+        let mut worker_stop_reason: Option<&'static str> = None;
         let effects = {
             let mut app = self.app.borrow_mut();
             let _ = page::apply_matrix_batch(
@@ -1853,6 +1860,19 @@ impl Shell {
                 dom::now_ms,
                 page::MATRIX_BATCH_BUDGET_MS,
                 |event| {
+                    // Defensive on wasm32 (`panic = abort` normally stops via the page hook
+                    // before any supervisor runs), kept in sync with native `WorkerCrashed`
+                    // and `WorkerNeedsRestart` (A4-4 IndexedDB drop fence timeout, `L4`).
+                    if matches!(event, MatrixEvent::WorkerCrashed) {
+                        worker_stop_reason = Some("matrix-rat stopped unexpectedly.");
+                        return true;
+                    }
+                    if matches!(event, MatrixEvent::WorkerNeedsRestart) {
+                        worker_stop_reason = Some(
+                            "Previous connection did not finish shutting down; please reload.",
+                        );
+                        return true;
+                    }
                     if matches!(event, MatrixEvent::LoggedIn { .. }) {
                         logged_in = true;
                     }
@@ -1868,6 +1888,11 @@ impl Shell {
             );
             self.take_effects(&mut app)
         };
+        if let Some(reason) = worker_stop_reason {
+            self.busy.set(false);
+            self.stop(reason);
+            return false;
+        }
         if room_changed {
             self.cancel_composition_state();
         }
@@ -1907,9 +1932,10 @@ impl Shell {
     fn apply_work(self: &Rc<Self>, work: Work, gesture: GestureFocus) {
         let is_tick = matches!(work, Work::Tick);
         let logged_in = matches!(work, Work::Matrix(MatrixEvent::LoggedIn { .. }));
-        let session_ended = matches!(&work, Work::Matrix(event) if page::is_session_ended(event));
-        if session_ended {
-            self.on_session_ended();
+        if let Work::Matrix(event) = &work
+            && page::is_session_ended(event)
+        {
+            self.on_session_ended(event);
         }
         if matches!(&work, Work::Input(event) if field::cancels_composition(event)) {
             self.cancel_composition_state();
@@ -2105,7 +2131,7 @@ impl Shell {
                 .then(|| app.page_colors());
             let next_text_size = app.text_size();
             // For the stopped page's "Copy unsent draft".
-            crate::unsent::mirror(app.composer_text());
+            crate::written::mirror(app.composer_text());
             let text_size_update = (self.text_size.get() != next_text_size).then(|| {
                 self.text_size.set(next_text_size);
                 next_text_size

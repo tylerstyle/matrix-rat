@@ -816,7 +816,6 @@ mod tests {
     use std::panic::AssertUnwindSafe;
     use std::path::PathBuf;
     use std::time::Duration;
-    use tokio::sync::mpsc::UnboundedReceiver;
 
     /// Discriminates `L-1`, `downloads N2`, and `downloads N3` end-to-end on
     /// `forward_media_reupload` -> `download_for_forward`:
@@ -1134,12 +1133,7 @@ mod tests {
         homeserver: &str,
         username: &str,
         password: &str,
-    ) -> (
-        PathBuf,
-        MatrixHandle,
-        UnboundedReceiver<MatrixEvent>,
-        String,
-    ) {
+    ) -> (PathBuf, MatrixHandle, crate::matrix::MatrixEventRx, String) {
         let root =
             std::env::temp_dir().join(format!("matrix-rat-mod-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -1189,7 +1183,7 @@ mod tests {
 
     async fn create_room(
         handle: &MatrixHandle,
-        events: &mut UnboundedReceiver<MatrixEvent>,
+        events: &mut crate::matrix::MatrixEventRx,
         name: &str,
         encrypted: bool,
     ) -> String {
@@ -1216,7 +1210,7 @@ mod tests {
     }
 
     async fn wait_done(
-        events: &mut UnboundedReceiver<MatrixEvent>,
+        events: &mut crate::matrix::MatrixEventRx,
         expected: Change,
     ) -> Result<(), String> {
         tokio::time::timeout(Duration::from_secs(60), async {
@@ -1238,7 +1232,7 @@ mod tests {
 
     async fn wait_info(
         handle: &MatrixHandle,
-        events: &mut UnboundedReceiver<MatrixEvent>,
+        events: &mut crate::matrix::MatrixEventRx,
         room_id: &str,
         phase: &str,
         pred: impl Fn(&RoomDetails) -> bool,
@@ -1299,7 +1293,7 @@ mod tests {
     }
 
     async fn wait_power(
-        events: &mut UnboundedReceiver<MatrixEvent>,
+        events: &mut crate::matrix::MatrixEventRx,
         room_id: &str,
         pred: impl Fn(&RoomPower) -> bool,
     ) -> RoomPower {
@@ -1321,7 +1315,7 @@ mod tests {
     }
 
     async fn wait_timeline_msg(
-        events: &mut UnboundedReceiver<MatrixEvent>,
+        events: &mut crate::matrix::MatrixEventRx,
         room_id: &str,
         pred: impl Fn(&[Message]) -> Option<Message>,
     ) -> Message {
@@ -1349,7 +1343,7 @@ mod tests {
     /// The message `id` once it is deleted and `done` accepts how; on a time-out, what
     /// was seen of it last.
     async fn wait_deleted(
-        events: &mut UnboundedReceiver<MatrixEvent>,
+        events: &mut crate::matrix::MatrixEventRx,
         room_id: &str,
         id: &str,
         done: impl Fn(&crate::model::Deletion) -> bool,
@@ -1399,7 +1393,7 @@ mod tests {
 
     async fn invite_and_join_bob(
         alice: &MatrixHandle,
-        alice_events: &mut UnboundedReceiver<MatrixEvent>,
+        alice_events: &mut crate::matrix::MatrixEventRx,
         bob: &Client,
         room_id: &str,
         bob_id: &str,
@@ -1424,11 +1418,7 @@ mod tests {
     }
 
     async fn cleanup_rooms(
-        workers: Vec<(
-            &MatrixHandle,
-            &mut UnboundedReceiver<MatrixEvent>,
-            &[String],
-        )>,
+        workers: Vec<(&MatrixHandle, &mut crate::matrix::MatrixEventRx, &[String])>,
         bob: Option<&Client>,
         bob_room_ids: &[String],
         roots: Vec<PathBuf>,

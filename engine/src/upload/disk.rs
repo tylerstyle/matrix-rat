@@ -86,13 +86,17 @@ fn typed_path(word: &str) -> PathBuf {
     }
 }
 
-fn existing_files<'a>(words: impl Iterator<Item = &'a str>) -> Option<Vec<PathBuf>> {
+fn existing_files_with_hook<'a>(
+    words: impl Iterator<Item = &'a str>,
+    on_path: &dyn Fn(&Path),
+) -> Option<Vec<PathBuf>> {
     let mut paths = Vec::new();
     for word in words {
         let path = dropped_path(word)?;
         if paths.contains(&path) {
             continue;
         }
+        on_path(&path);
         if paths.len() == MAX_DROP_FILES
             || !std::fs::metadata(&path).is_ok_and(|meta| meta.is_file())
         {
@@ -103,22 +107,144 @@ fn existing_files<'a>(words: impl Iterator<Item = &'a str>) -> Option<Vec<PathBu
     (!paths.is_empty()).then_some(paths)
 }
 
+/// Pure syntactic pre-check for [`dropped_files`]: returns `true` only when `text` could
+/// possibly parse as one or more absolute / `~/` / `file:` paths, without touching the
+/// filesystem. Normal text pastes skip off-thread statting completely.
+pub fn looks_like_dropped_paths(text: &str) -> bool {
+    let text = text.trim();
+    if text.is_empty() || text.len() > MAX_DROP_TEXT || text.contains('\0') {
+        return false;
+    }
+    let all_paths = |words: &[&str]| {
+        !words.is_empty()
+            && words.len() <= MAX_DROP_FILES
+            && words.iter().all(|w| dropped_path(w).is_some())
+    };
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if all_paths(&lines) {
+        return true;
+    }
+    let Some(words) = shell_words(text) else {
+        return false;
+    };
+    let word_refs: Vec<&str> = words.iter().map(String::as_str).collect();
+    all_paths(&word_refs)
+}
+
+/// Pure syntactic extraction of candidate paths from a pasted drop string, without
+/// touching the filesystem (used for mount-key tracking before starting a query).
+pub fn candidate_dropped_paths(text: &str) -> Vec<PathBuf> {
+    let text = text.trim();
+    if text.is_empty() || text.len() > MAX_DROP_TEXT || text.contains('\0') {
+        return Vec::new();
+    }
+    let collect = |words: &[&str]| {
+        let mut out = Vec::new();
+        for word in words.iter().take(MAX_DROP_FILES) {
+            if let Some(path) = dropped_path(word)
+                && !out.contains(&path)
+            {
+                out.push(path);
+            }
+        }
+        out
+    };
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let from_lines = collect(&lines);
+    if !from_lines.is_empty() && from_lines.len() == lines.len().min(MAX_DROP_FILES) {
+        return from_lines;
+    }
+    let Some(words) = shell_words(text) else {
+        return from_lines;
+    };
+    let word_refs: Vec<&str> = words.iter().map(String::as_str).collect();
+    let from_words = collect(&word_refs);
+    if !from_words.is_empty() {
+        from_words
+    } else {
+        from_lines
+    }
+}
+
+/// Pure syntactic extraction of candidate paths from an `/upload` or avatar path string,
+/// without touching the filesystem.
+pub fn candidate_command_paths(argument: &str) -> Vec<PathBuf> {
+    let argument = argument.trim();
+    if argument.is_empty() {
+        return Vec::new();
+    }
+    if let Some(words) = shell_words(argument)
+        && (words.len() > 1 || words.first().is_some_and(|w| w != argument))
+    {
+        let mut out = Vec::new();
+        // The whole argument first, as [`command_files_with_hook`] tries it first: any
+        // text that does not start with a quote (an unquoted path with spaces, relative
+        // ones too), so the file a read opens is among the paths its text brings. Never
+        // a quoted string like `"/mnt/nas/a.jpg"`, joined against the working folder.
+        let unquoted = !(argument.starts_with('"') || argument.starts_with('\''));
+        if unquoted {
+            out.push(typed_path(argument));
+        }
+        for word in words.iter().take(MAX_DROP_FILES) {
+            let path = typed_path(word);
+            if !out.contains(&path) {
+                out.push(path);
+            }
+        }
+        return out;
+    }
+    vec![typed_path(argument)]
+}
+
+/// Pure syntactic extraction of the folder `complete(typed)` will list, without touching disk.
+pub fn candidate_complete_dir(typed: &str) -> PathBuf {
+    if typed == "~" {
+        return home();
+    }
+    match typed.rfind('/') {
+        Some(slash) => {
+            let (folder, _) = typed.split_at(slash + 1);
+            if folder.is_empty() {
+                PathBuf::from(".")
+            } else {
+                expand(folder)
+            }
+        }
+        None => PathBuf::from("."),
+    }
+}
+
 /// The files a paste stands for, if it consists of nothing but the paths of existing
 /// files: what a terminal types when files are dropped on it (one per line or
 /// separated by spaces, plain, quoted, backslash-escaped or as `file://` addresses).
 /// Anything else is text.
+#[cfg(test)]
 pub fn dropped_files(text: &str) -> Option<Vec<PathBuf>> {
+    dropped_files_with_hook(text, &|_| {})
+}
+
+/// [`dropped_files`], invoking `on_path` right before each path is statted on disk so a
+/// detached-thread runner knows which exact folder/mount is currently being touched.
+pub fn dropped_files_with_hook(text: &str, on_path: &dyn Fn(&Path)) -> Option<Vec<PathBuf>> {
     let text = text.trim();
     if text.is_empty() || text.len() > MAX_DROP_TEXT || text.contains('\0') {
         return None;
     }
     // Whole lines first: a plain path may contain spaces.
     let lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
-    if let Some(paths) = existing_files(lines) {
+    if let Some(paths) = existing_files_with_hook(lines, on_path) {
         return Some(paths);
     }
     let words = shell_words(text)?;
-    existing_files(words.iter().map(String::as_str))
+    existing_files_with_hook(words.iter().map(String::as_str), on_path)
 }
 
 // ----- the /upload command -----------------------------------------------------------
@@ -126,26 +252,60 @@ pub fn dropped_files(text: &str) -> Option<Vec<PathBuf>> {
 /// The files an `/upload` argument names: one path (which may contain spaces), or
 /// several written as a shell would take them. Relative paths count from the folder the
 /// app was started in.
+#[cfg(test)]
 pub fn command_files(argument: &str) -> Result<Vec<Chosen>, String> {
+    command_files_with_hook(argument, &|_| {})
+}
+
+/// [`command_files`], invoking `on_path` right before each path is checked on disk.
+pub fn command_files_with_hook(
+    argument: &str,
+    on_path: &dyn Fn(&Path),
+) -> Result<Vec<Chosen>, String> {
     let argument = argument.trim();
     if argument.is_empty() {
         return Err("/upload needs the path of a file (Tab completes it)".to_owned());
     }
-    let whole = check(&typed_path(argument));
-    if whole.is_ok() {
-        return whole.map(|file| vec![file]);
-    }
-    match shell_words(argument) {
-        Some(words) if words.len() > 1 || words.first().is_some_and(|w| w != argument) => {
-            words.iter().map(|word| check(&typed_path(word))).collect()
+    let whole_path = typed_path(argument);
+    // When shell parsing yields quoted/multiple words, only probe the raw string first if
+    // it does not start with a shell quote (avoiding a bogus cwd lookup on `"/mnt/nas/…"`).
+    let raw_quoted = argument.starts_with('"') || argument.starts_with('\'');
+    let whole = if raw_quoted {
+        None
+    } else {
+        on_path(&whole_path);
+        let res = check(&whole_path);
+        if res.is_ok() {
+            return res.map(|file| vec![file]);
         }
-        _ => whole.map(|file| vec![file]),
+        Some(res)
+    };
+    match shell_words(argument) {
+        Some(words) if words.len() > 1 || words.first().is_some_and(|w| w != argument) => words
+            .iter()
+            .map(|word| {
+                let path = typed_path(word);
+                on_path(&path);
+                check(&path)
+            })
+            .collect(),
+        _ => match whole {
+            Some(res) => res.map(|file| vec![file]),
+            None => {
+                on_path(&whole_path);
+                check(&whole_path).map(|file| vec![file])
+            }
+        },
     }
 }
 
 /// Completes the last component of `typed` from the folder it is in. `None` when
-/// nothing matches.
-pub fn complete(typed: &str) -> Option<Completion> {
+/// nothing matches. `may_follow` is asked about each link entry right before it is
+/// followed: the listed folder is keyed by the caller, and a link may lead to a mount
+/// that does not answer, which is then what a runner marks, not the folder holding the
+/// link. A link it answers `false` for (where a look already hangs) is listed as a plain
+/// name, unfollowed, and the rest completes.
+pub fn complete(typed: &str, may_follow: &dyn Fn(&Path) -> bool) -> Option<Completion> {
     if typed == "~" {
         return Some(Completion {
             text: "~/".to_owned(),
@@ -178,7 +338,8 @@ pub fn complete(typed: &str) -> Option<Completion> {
             // followed, so that a linked folder completes like a folder.
             let is_dir = match entry.file_type() {
                 Ok(kind) if kind.is_symlink() => {
-                    std::fs::metadata(entry.path()).is_ok_and(|meta| meta.is_dir())
+                    let path = entry.path();
+                    may_follow(&path) && std::fs::metadata(&path).is_ok_and(|meta| meta.is_dir())
                 }
                 Ok(kind) => kind.is_dir(),
                 Err(_) => false,
@@ -211,12 +372,52 @@ pub fn prepare(path: &Path, limit: Option<u64>) -> Result<Prepared, String> {
     prepare_as(path, display_name(path), limit)
 }
 
+/// [`prepare`] reporting open/metadata completion, chunk read progress, and decoding
+/// phase transitions so the worker runner can separate open hangs from slow reads. Each
+/// report answers whether to go on; on `false` the read stops (see
+/// [`prepare_as_with_progress`]).
+pub fn prepare_with_progress(
+    path: &Path,
+    limit: Option<u64>,
+    on_opened: impl FnMut() -> bool,
+    on_progress: impl FnMut(usize) -> bool,
+    on_decoding: impl FnMut() -> bool,
+) -> Result<Prepared, String> {
+    prepare_as_with_progress(
+        path,
+        display_name(path),
+        limit,
+        on_opened,
+        on_progress,
+        on_decoding,
+    )
+}
+
 /// [`prepare`] for a file that is called `name` whatever its path says: what cannot
 /// be sent is then reported under that name.
 pub fn prepare_as(path: &Path, name: String, limit: Option<u64>) -> Result<Prepared, String> {
+    prepare_as_with_progress(path, name, limit, || true, |_| true, || true)
+}
+
+/// Chunked [`prepare_as`] reporting `on_opened` after `open` + `metadata` succeed,
+/// `on_progress(n)` after each chunk read, and `on_decoding` right before decoding. Each
+/// answers whether the read is still wanted: on `false` (whoever waited for it gave up)
+/// it stops there, so a read given up on frees its thread at its next chunk instead of
+/// reading on to the end of the file.
+pub fn prepare_as_with_progress(
+    path: &Path,
+    name: String,
+    limit: Option<u64>,
+    mut on_opened: impl FnMut() -> bool,
+    mut on_progress: impl FnMut(usize) -> bool,
+    mut on_decoding: impl FnMut() -> bool,
+) -> Result<Prepared, String> {
     let file = open(path).map_err(|err| unreadable(&name, &err))?;
     // Asked of the open file, so it is the very thing that gets read.
     let meta = file.metadata().map_err(|err| unreadable(&name, &err))?;
+    if !on_opened() {
+        return Err(stopped(&name));
+    }
     if meta.is_dir() {
         return Err(format!("{name} is a folder; only files can be sent"));
     }
@@ -228,14 +429,92 @@ pub fn prepare_as(path: &Path, name: String, limit: Option<u64>) -> Result<Prepa
     }
     // The file may have grown since: never read past the limit.
     let most = limit.unwrap_or(FALLBACK_LIMIT);
-    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
-    file.take(most.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|err| unreadable(&name, &err))?;
+    let cap = usize::try_from(meta.len().min(most)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(cap);
+    let mut reader = file.take(most.saturating_add(1));
+    let mut chunk = vec![0u8; crate::user_fs::READ_CHUNK_BYTES];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                bytes.extend_from_slice(&chunk[..n]);
+                if !on_progress(n) {
+                    return Err(stopped(&name));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(unreadable(&name, &err)),
+        }
+    }
     if let Some(reason) = too_large(&name, bytes.len() as u64, limit) {
         return Err(reason);
     }
+    if !on_decoding() {
+        return Err(stopped(&name));
+    }
     Ok(prepared(name, bytes, None, None, Small::Decode))
+}
+
+/// Why a read stopped half-way: whoever waited for it gave up (and told the user why).
+fn stopped(name: &str) -> String {
+    format!("Stopped reading {name}")
+}
+
+/// How much of a picture the avatar field's check reads: its type, and for nearly every
+/// file its size in pixels, are in its first bytes. The whole picture is read and
+/// decoded once, by the Matrix worker when it is sent, under that read's own progress
+/// bounds (`user_fs`).
+pub const AVATAR_SNIFF_BYTES: u64 = 64 * 1024;
+
+/// Whether the file at `path` can be an avatar, from its start alone: a regular file
+/// within `limit`, of a picture type this app reads, and, when the first
+/// [`AVATAR_SNIFF_BYTES`] are the whole file, a picture whose header reads within the
+/// bounds. Calls `on_opened` once the file is open and its metadata read, before
+/// anything of it is read. The error is a sentence for the user.
+pub fn avatar_header_check(
+    path: &Path,
+    limit: Option<u64>,
+    on_opened: impl FnOnce(),
+) -> Result<(), String> {
+    let name = display_name(path);
+    let file = open(path).map_err(|err| unreadable(&name, &err))?;
+    let meta = file.metadata().map_err(|err| unreadable(&name, &err))?;
+    on_opened();
+    if meta.is_dir() {
+        return Err(format!("{name} is a folder; only files can be sent"));
+    }
+    if !meta.is_file() {
+        return Err(format!("{name} is not a regular file"));
+    }
+    if let Some(reason) = too_large(&name, meta.len(), limit) {
+        return Err(reason);
+    }
+    avatar_header(&name, file, meta.len())
+}
+
+/// [`avatar_header_check`] of the open `file` of `len` bytes: reads at most
+/// [`AVATAR_SNIFF_BYTES`] of it.
+fn avatar_header(name: &str, file: impl Read, len: u64) -> Result<(), String> {
+    let mut head = Vec::new();
+    file.take(AVATAR_SNIFF_BYTES)
+        .read_to_end(&mut head)
+        .map_err(|err| unreadable(name, &err))?;
+    let not_an_image = || format!("{name} is not a supported image");
+    let whole = head.len() as u64 >= len;
+    if whole {
+        return super::picture_type(&head)
+            .map(|_| ())
+            .ok_or_else(not_an_image);
+    }
+    // Only the start was read: its type must be a picture's this app reads. Whether the
+    // rest decodes, and its size in pixels (a JPEG's can come after more than this of
+    // camera data), the worker's read of the whole has the last word on.
+    match image::guess_format(&head) {
+        Ok(format) if format.reading_enabled() && format.to_mime_type().starts_with("image/") => {
+            Ok(())
+        }
+        _ => Err(not_an_image()),
+    }
 }
 
 #[cfg(test)]
@@ -474,7 +753,7 @@ mod tests {
         scratch.file("photos/.hidden", b"x");
         scratch.file("plan.md", b"x");
         let dir = text(&scratch.0).to_owned();
-        let complete_in = |typed: &str| complete(&format!("{dir}/{typed}"));
+        let complete_in = |typed: &str| complete(&format!("{dir}/{typed}"), &|_| true);
         let done = |typed: &str| Completion {
             text: format!("{dir}/{typed}"),
             options: Vec::new(),
@@ -507,10 +786,10 @@ mod tests {
         // Nothing matches; no such folder.
         assert_eq!(complete_in("zzz"), None);
         assert_eq!(complete_in("nowhere/x"), None);
-        assert_eq!(complete("~").unwrap().text, "~/");
+        assert_eq!(complete("~", &|_| true).unwrap().text, "~/");
         // The home folder is looked into, and the text keeps its short form.
         if std::env::var_os("HOME").is_some()
-            && let Some(completion) = complete("~/")
+            && let Some(completion) = complete("~/", &|_| true)
         {
             assert!(completion.text.starts_with("~/"));
         }
@@ -598,5 +877,178 @@ mod tests {
         assert_eq!(mime("fake.png", b"not a png"), "image/png");
         assert_eq!(mime("x.zst", &[0x28, 0xb5]), "application/zstd");
         assert!(BY_EXTENSION.is_sorted_by(|a, b| a.0 < b.0));
+    }
+
+    /// The paths an unquoted text brings hold the whole text, which is what
+    /// `command_files_with_hook` opens first, relative paths with spaces too; a quoted
+    /// one brings only what is inside its quotes.
+    #[test]
+    fn the_whole_unquoted_text_is_the_first_path_it_brings() {
+        for text in [
+            "Pictures/My photo.jpg",
+            "/mnt/nas/My Photos/a.jpg",
+            "~/My Photos/a.jpg",
+        ] {
+            assert_eq!(
+                candidate_command_paths(text).first(),
+                Some(&typed_path(text)),
+                "{text}"
+            );
+        }
+        assert_eq!(
+            candidate_command_paths("'Pictures/My photo.jpg'"),
+            vec![PathBuf::from("Pictures/My photo.jpg")]
+        );
+    }
+
+    #[test]
+    fn candidate_command_paths_does_not_join_quoted_absolute_path_with_cwd() {
+        let paths = candidate_command_paths("\"/mnt/nas/My Photos/a.jpg\"");
+        assert_eq!(paths, vec![PathBuf::from("/mnt/nas/My Photos/a.jpg")]);
+
+        let multi = candidate_command_paths("\"/mnt/nas/a.jpg\" \"/tmp/b.jpg\"");
+        assert_eq!(
+            multi,
+            vec![PathBuf::from("/mnt/nas/a.jpg"), PathBuf::from("/tmp/b.jpg"),]
+        );
+    }
+
+    /// The reader a worker read runs reports the file open, each chunk and the decode in
+    /// that order, and stops where a report says the read is no longer wanted.
+    #[test]
+    fn the_reader_reports_open_chunks_and_decode_in_order_and_stops_when_told() {
+        #[derive(Debug, PartialEq)]
+        enum Seen {
+            Opened,
+            Bytes(usize),
+            Decoding,
+        }
+        let scratch = Scratch::new("reader");
+        let chunk = crate::user_fs::READ_CHUNK_BYTES;
+        let path = scratch.file("clip.bin", &vec![7u8; 2 * chunk + 100]);
+
+        let seen = std::cell::RefCell::new(Vec::new());
+        let prepared = prepare_as_with_progress(
+            &path,
+            "clip.bin".to_owned(),
+            None,
+            || {
+                seen.borrow_mut().push(Seen::Opened);
+                true
+            },
+            |n| {
+                seen.borrow_mut().push(Seen::Bytes(n));
+                true
+            },
+            || {
+                seen.borrow_mut().push(Seen::Decoding);
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(prepared.bytes.len(), 2 * chunk + 100);
+        assert_eq!(
+            seen.take(),
+            vec![
+                Seen::Opened,
+                Seen::Bytes(chunk),
+                Seen::Bytes(chunk),
+                Seen::Bytes(100),
+                Seen::Decoding
+            ]
+        );
+
+        // Told to stop after the first chunk: nothing more is read or decoded.
+        let stopped = prepare_as_with_progress(
+            &path,
+            "clip.bin".to_owned(),
+            None,
+            || {
+                seen.borrow_mut().push(Seen::Opened);
+                true
+            },
+            |n| {
+                seen.borrow_mut().push(Seen::Bytes(n));
+                false
+            },
+            || {
+                seen.borrow_mut().push(Seen::Decoding);
+                true
+            },
+        );
+        assert!(stopped.is_err());
+        assert_eq!(seen.take(), vec![Seen::Opened, Seen::Bytes(chunk)]);
+
+        // Told to stop once open: nothing is read.
+        let stopped = prepare_as_with_progress(
+            &path,
+            "clip.bin".to_owned(),
+            None,
+            || false,
+            |n| {
+                seen.borrow_mut().push(Seen::Bytes(n));
+                true
+            },
+            || true,
+        );
+        assert!(stopped.is_err());
+        assert!(seen.take().is_empty());
+    }
+
+    /// The avatar field's check reads the picture's start only, however large the file:
+    /// the whole is read once, by the worker, when it is sent.
+    #[test]
+    fn the_avatar_check_reads_only_the_start_of_a_picture() {
+        struct Counted<'a> {
+            data: &'a [u8],
+            at: usize,
+        }
+        impl Read for Counted<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let rest = self.data.get(self.at..).unwrap_or_default();
+                let n = rest.len().min(buf.len());
+                buf[..n].copy_from_slice(&rest[..n]);
+                self.at += n;
+                Ok(n)
+            }
+        }
+        let mut big = crate::upload::tests::png(64, 48);
+        big.resize(8 * 1024 * 1024, 0);
+        let mut reader = Counted { data: &big, at: 0 };
+        assert_eq!(
+            avatar_header("big.png", &mut reader, big.len() as u64),
+            Ok(())
+        );
+        assert!(
+            reader.at as u64 <= AVATAR_SNIFF_BYTES,
+            "read {} bytes of the picture",
+            reader.at
+        );
+
+        // On disk: a large picture passes on its start, once it is open; a large file
+        // that is no picture, or a small damaged one, does not.
+        let scratch = Scratch::new("avatar-start");
+        let opened = std::cell::Cell::new(false);
+        let path = scratch.file("photo.dat", &big);
+        assert_eq!(
+            avatar_header_check(&path, Some(16 * 1024 * 1024), || opened.set(true)),
+            Ok(())
+        );
+        assert!(opened.get());
+        let text = scratch.file("notes.png", &vec![b'a'; 200 * 1024]);
+        assert_eq!(
+            avatar_header_check(&text, None, || {}),
+            Err("notes.png is not a supported image".to_owned())
+        );
+        let damaged = scratch.file("damaged.png", b"\x89PNG\r\n\x1a\nnot a picture at all");
+        assert!(avatar_header_check(&damaged, None, || {}).is_err());
+        // Over the server's limit, from its metadata alone.
+        assert!(avatar_header_check(&path, Some(1024 * 1024), || {}).is_err());
+        // A file that cannot be opened never says it was.
+        let opened = std::cell::Cell::new(false);
+        assert!(
+            avatar_header_check(&scratch.0.join("missing.png"), None, || opened.set(true)).is_err()
+        );
+        assert!(!opened.get());
     }
 }

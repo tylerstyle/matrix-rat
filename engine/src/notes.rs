@@ -456,6 +456,7 @@ pub fn failure_text(failure: Failure) -> Option<String> {
         Failure::Exit(None) => Some("the program was killed".to_owned()),
         Failure::TimedOut => Some("the program took too long".to_owned()),
         Failure::Cancelled => None,
+        Failure::Unexpected => Some("stopped unexpectedly".to_owned()),
     }
 }
 

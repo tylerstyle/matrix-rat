@@ -68,6 +68,8 @@ use std::time::Duration;
 
 pub use home::{display, resolve_dir};
 #[cfg(not(target_family = "wasm"))]
+pub use write::remove_active_partials_bounded;
+#[cfg(not(target_family = "wasm"))]
 pub use write::remove_leftovers;
 pub use write::{NewFile, write_new};
 

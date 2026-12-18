@@ -25,7 +25,6 @@ use matrix_sdk::ruma::events::{
 use matrix_sdk::ruma::{EventId, OwnedRoomId, OwnedUserId, RoomId, UserId};
 use matrix_sdk::{Client, Room};
 use matrix_sdk_base::event_cache::store::EventCacheStoreLockState;
-use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::watch;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -123,7 +122,7 @@ pub(crate) async fn prune_search_dir_off_loop(_search_dir: &Path, _joined: HashS
 
 pub(super) struct Searcher {
     client: Client,
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     ignored: watch::Receiver<IgnoredSet>,
     left: LeftRooms,
     task: Option<JoinHandle<()>>,
@@ -132,7 +131,7 @@ pub(super) struct Searcher {
 impl Searcher {
     pub(super) fn new(
         client: Client,
-        events: UnboundedSender<MatrixEvent>,
+        events: crate::matrix::MatrixEventTx,
         ignored: watch::Receiver<IgnoredSet>,
         left: LeftRooms,
     ) -> Self {
@@ -151,9 +150,13 @@ impl Searcher {
         let events = self.events.clone();
         let ignored = self.ignored.clone();
         let left = self.left.clone();
-        self.task = Some(rt::spawn(async move {
-            run_search(client, events, ignored, &left, generation, query).await;
-        }));
+        self.task = Some(rt::spawn(run_guarded_search(
+            generation,
+            events.clone(),
+            async move {
+                run_search(client, events, ignored, &left, generation, query).await;
+            },
+        )));
     }
 
     pub(super) fn cancel(&mut self) {
@@ -161,6 +164,24 @@ impl Searcher {
             task.abort();
         }
     }
+}
+
+/// Panic-guarded wrapper for global message search so a panic finishes the loading state
+/// with an explicit error note instead of spinning forever.
+async fn run_guarded_search(
+    generation: u64,
+    events: crate::matrix::MatrixEventTx,
+    work: impl std::future::Future<Output = ()>,
+) {
+    crate::reply_guard::run_or_reply_on_panic("search::global", work, move || {
+        let _ = events.send(MatrixEvent::SearchResults {
+            generation,
+            hits: Vec::new(),
+            done: true,
+            note: Some("Search stopped unexpectedly.".to_owned()),
+        });
+    })
+    .await;
 }
 
 impl Drop for Searcher {
@@ -222,7 +243,7 @@ async fn try_decrypt_utd(room: &Room, event: &TimelineEvent) -> Option<TimelineE
 #[cfg(not(target_family = "wasm"))]
 async fn run_search(
     client: Client,
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     ignored: watch::Receiver<IgnoredSet>,
     left: &LeftRooms,
     generation: u64,
@@ -328,7 +349,7 @@ async fn run_search(
 #[cfg(target_family = "wasm")]
 async fn run_search(
     _client: Client,
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     _ignored: watch::Receiver<IgnoredSet>,
     _left: &LeftRooms,
     generation: u64,
@@ -762,7 +783,6 @@ mod tests {
     use matrix_sdk::ruma::events::InitialStateEvent;
     use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
     use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
-    use tokio::sync::mpsc::UnboundedReceiver;
 
     use super::*;
     use crate::matrix::left::testing::{BOB, Server};
@@ -1015,7 +1035,7 @@ mod tests {
 
     async fn run_search_cmd(
         handle: &MatrixHandle,
-        events: &mut UnboundedReceiver<MatrixEvent>,
+        events: &mut crate::matrix::MatrixEventRx,
         generation: u64,
         query: &str,
     ) -> (Vec<SearchHit>, Option<String>) {
@@ -1052,7 +1072,7 @@ mod tests {
 
     async fn poll_search_until(
         handle: &MatrixHandle,
-        events: &mut UnboundedReceiver<MatrixEvent>,
+        events: &mut crate::matrix::MatrixEventRx,
         gen_counter: &mut u64,
         query: &str,
         what: &str,
@@ -1817,5 +1837,25 @@ mod tests {
         while events3.recv().await.is_some() {}
         syncing_a.abort();
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A panic inside global message search delivers a terminal `SearchResults`
+    /// (`done: true` with an error note) instead of leaving the popup spinning.
+    #[tokio::test]
+    async fn panicking_global_search_emits_done_results_with_error_note() {
+        let (tx, mut rx) = crate::matrix::matrix_event_channel();
+        super::run_guarded_search(7, tx, async {
+            panic!("synthetic global search panic");
+        })
+        .await;
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(MatrixEvent::SearchResults {
+                generation: 7,
+                ref hits,
+                done: true,
+                note: Some(_),
+            }) if hits.is_empty()
+        ));
     }
 }

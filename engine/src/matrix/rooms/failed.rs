@@ -11,7 +11,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 
 use serde_json::json;
-use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::tests::{fake_client_with_cache, live_timelines_of, message_of, said, timeline_where};
 use crate::format::Outgoing;
@@ -55,7 +54,7 @@ struct Stage {
     server: fake::Server,
     client: matrix_sdk::Client,
     timelines: super::Timelines,
-    events: UnboundedReceiver<MatrixEvent>,
+    events: crate::matrix::MatrixEventRx,
     _watches: (
         tokio::sync::watch::Sender<super::IgnoredSet>,
         tokio::sync::watch::Sender<u64>,
@@ -582,7 +581,7 @@ async fn back_online_sends_what_failed_for_now() {
     stage.accept();
 
     // Search history switched off: only the send queues are left to it.
-    let (events, _received) = tokio::sync::mpsc::unbounded_channel();
+    let (events, _received) = crate::matrix::matrix_event_channel();
     let mut history = crate::matrix::search_history::SearchHistory::new(
         stage.client.clone(),
         events,

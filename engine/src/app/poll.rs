@@ -148,6 +148,10 @@ impl App {
         if poll_event_id.is_empty() {
             return;
         }
+        if !self.is_demo() && !self.worker_live() {
+            self.show_toast("Not connected; cannot end poll right now");
+            return;
+        }
         if let Some(messages) = self.messages_mut()
             && let Some(msg) = messages.get_mut(index)
             && let Some(p) = &mut msg.poll
@@ -199,6 +203,10 @@ impl App {
     }
 
     fn apply_poll_vote_by_event(&mut self, poll_event_id: &str, next_ids: Vec<String>) {
+        if !self.is_demo() && !self.worker_live() {
+            self.show_toast("Not connected; cannot vote right now");
+            return;
+        }
         if let Some(messages) = self.messages_mut()
             && let Some(msg) = messages.iter_mut().find(|m| {
                 matches!(&m.item, Some(ItemRef::Event(id)) if id == poll_event_id)
@@ -377,6 +385,7 @@ impl App {
     }
 
     pub(super) fn submit_poll_form(&mut self) {
+        let disconnected = !self.is_demo() && !self.worker_live();
         let Some(Modal::PollForm(form)) = &mut self.modal else {
             return;
         };
@@ -388,6 +397,10 @@ impl App {
                 return;
             }
         };
+        if disconnected {
+            form.error = Some("Not connected; try again once reconnected.".to_owned());
+            return;
+        }
         let room_id = form.room_id.clone();
         let editing = form.editing.clone();
         self.modal = None;
@@ -438,7 +451,7 @@ impl App {
             return;
         }
 
-        if self.matrix.is_none() {
+        if self.is_demo() {
             let poll_answers: Vec<PollAnswer> = answers
                 .iter()
                 .enumerate()
@@ -521,6 +534,10 @@ impl App {
     }
 
     pub(super) fn submit_poll_vote(&mut self) {
+        if !self.is_demo() && !self.worker_live() {
+            self.show_toast("Not connected; cannot vote right now");
+            return;
+        }
         let Some(Modal::PollVote(popup)) = self.modal.take() else {
             return;
         };

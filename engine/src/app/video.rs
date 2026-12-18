@@ -325,8 +325,12 @@ impl App {
         origin: Origin,
         file: Attachment,
     ) -> bool {
-        if self.matrix.is_none() {
+        if self.is_demo() {
             self.show_toast("The demo has no account to play videos with");
+            return false;
+        }
+        if !self.worker_live() {
+            self.show_toast("Not connected; cannot play video right now");
             return false;
         }
         let Some(formats) = self.video.browser else {

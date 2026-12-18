@@ -12,9 +12,13 @@ impl App {
     /// Opens the popup. With an account, the worker is asked to send the list (under
     /// a new number) now and whenever it changes; the demo shows its own.
     pub(super) fn open_keywords(&mut self) {
-        if self.matrix.is_none() {
+        if self.is_demo() {
             let list = shown_keywords(self.keywords.demo.clone());
             self.open_modal(Modal::Keywords(KeywordsPopup::new(Some(list))));
+            return;
+        }
+        if !self.worker_live() {
+            self.show_toast("Not connected; cannot load keywords right now");
             return;
         }
         if self.logged_out || self.user_id.is_none() {
@@ -25,6 +29,17 @@ impl App {
         let watch = self.keywords.next_watch;
         self.keywords.watch = Some(watch);
         self.open_modal(Modal::Keywords(KeywordsPopup::new(None)));
+        self.send_matrix(MatrixCmd::Keywords(KeywordsCmd::Watch(Some(watch))));
+    }
+
+    /// Re-issues the active notification keywords watch after a session/worker restart.
+    pub(super) fn reissue_keywords_watch(&mut self) {
+        if !matches!(self.modal, Some(Modal::Keywords(_))) || !self.worker_live() {
+            return;
+        }
+        self.keywords.next_watch += 1;
+        let watch = self.keywords.next_watch;
+        self.keywords.watch = Some(watch);
         self.send_matrix(MatrixCmd::Keywords(KeywordsCmd::Watch(Some(watch))));
     }
 
@@ -106,7 +121,8 @@ impl App {
     /// Enter: adds what was typed, once it has passed the checks. Not while the list
     /// is loading (it could hold the word already) or a request is under way.
     pub(super) fn add_keyword(&mut self) {
-        let demo = self.matrix.is_none();
+        let demo = self.is_demo();
+        let worker_live = self.worker_live();
         let request = self.keywords.next_request + 1;
         let Some(Modal::Keywords(popup)) = &mut self.modal else {
             return;
@@ -133,6 +149,10 @@ impl App {
             self.keywords.demo.push(keyword);
             return;
         }
+        if !worker_live {
+            popup.error = Some("Not connected; try again once reconnected.".to_owned());
+            return;
+        }
         popup.pending = Some((request, Pending::Add(keyword.clone())));
         self.keywords.next_request = request;
         self.send_matrix(MatrixCmd::Keywords(KeywordsCmd::Add { request, keyword }));
@@ -141,7 +161,8 @@ impl App {
     /// Del on the selected keyword, or a click on the remove mark of the one at
     /// `index`: the first time asks, the second time removes.
     pub(super) fn remove_keyword(&mut self, index: Option<usize>) {
-        let demo = self.matrix.is_none();
+        let demo = self.is_demo();
+        let worker_live = self.worker_live();
         let request = self.keywords.next_request + 1;
         let Some(Modal::Keywords(popup)) = &mut self.modal else {
             return;
@@ -164,6 +185,10 @@ impl App {
         if demo {
             popup.removed(&keyword);
             self.keywords.demo.retain(|known| *known != keyword);
+            return;
+        }
+        if !worker_live {
+            popup.error = Some("Not connected; try again once reconnected.".to_owned());
             return;
         }
         popup.pending = Some((request, Pending::Remove(keyword.clone())));
@@ -190,6 +215,16 @@ impl App {
                 }
             }
             KeywordsEvent::Done { request, result } => self.on_keyword_done(request, result),
+            KeywordsEvent::WatchEnded { watch, .. } if self.keywords.watch != Some(watch) => {}
+            KeywordsEvent::WatchEnded { reason, .. } => {
+                if let Some(Modal::Keywords(popup)) = &mut self.modal {
+                    if popup.list.is_none() {
+                        popup.set_list(Vec::new(), 0);
+                    }
+                    popup.error = Some(reason);
+                    self.dirty = true;
+                }
+            }
         }
     }
 

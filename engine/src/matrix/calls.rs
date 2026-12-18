@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use matrix_sdk::event_handler::{EventHandlerDropGuard, EventHandlerHandle};
+use matrix_sdk::event_handler::EventHandlerDropGuard;
 use matrix_sdk::notification_settings::{NotificationSettings, RoomNotificationMode};
 use matrix_sdk::ruma::events::Mentions;
 use matrix_sdk::ruma::events::rtc::notification::NotificationType;
@@ -18,7 +18,6 @@ use matrix_sdk::ruma::events::{AnySyncMessageLikeEvent, AnySyncTimelineEvent};
 use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{EventId, OwnedEventId, RoomId, UserId};
 use matrix_sdk::{Client, Room, RoomState};
-use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::watch;
 
 use super::MatrixEvent;
@@ -146,7 +145,7 @@ pub(super) fn classify_rtc_notification(
 /// Coordinates incoming call rings, cross-device decline tracking, and call links.
 pub(super) struct Calls {
     client: Client,
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     ignored: watch::Receiver<IgnoredSet>,
     left: LeftRooms,
     caught_up: Arc<AtomicBool>,
@@ -158,7 +157,7 @@ pub(super) struct Calls {
 impl Calls {
     pub(super) fn new(
         client: Client,
-        events: UnboundedSender<MatrixEvent>,
+        events: crate::matrix::MatrixEventTx,
         ignored: watch::Receiver<IgnoredSet>,
         left: LeftRooms,
         caught_up_at_start: bool,
@@ -188,8 +187,12 @@ impl Calls {
     }
 
     /// Registers the session's `m.rtc.notification` listener.
-    pub(super) fn register_handler(&self) -> EventHandlerHandle {
-        let client = self.client.clone();
+    ///
+    /// Captures a [`matrix_sdk::client::WeakClient`] instead of a strong `Client` so the
+    /// handler never forms a `Client -> handler -> Client` cycle, and returns an
+    /// [`EventHandlerDropGuard`] so unwinding the session unregisters it automatically.
+    pub(super) fn register_handler(&self) -> EventHandlerDropGuard {
+        let client = self.client.downgrade();
         let events = self.events.clone();
         let ignored = self.ignored.clone();
         let left = self.left.clone();
@@ -197,104 +200,111 @@ impl Calls {
         let notification_settings = self.notification_settings.clone();
         let active_decline = self.active_decline.clone();
 
-        self.client
-            .add_event_handler(move |raw: Raw<AnySyncMessageLikeEvent>, room: Room| {
-                let client = client.clone();
-                let events = events.clone();
-                let ignored = ignored.clone();
-                let left = left.clone();
-                let caught_up = caught_up.clone();
-                let notification_settings = notification_settings.clone();
-                let active_decline = active_decline.clone();
-                async move {
-                    if !caught_up.load(Ordering::Acquire) {
-                        return;
-                    }
-                    if room.state() != RoomState::Joined || left.gone(&room) {
-                        return;
-                    }
-                    let Ok(Some(ev_type)) = raw.get_field::<String>("type") else {
-                        return;
-                    };
-                    if ev_type != "m.rtc.notification"
-                        && ev_type != "org.matrix.msc4075.rtc.notification"
-                    {
-                        return;
-                    }
-                    let Ok(AnySyncMessageLikeEvent::RtcNotification(notify)) = raw.deserialize()
-                    else {
-                        return;
-                    };
-                    let Some(orig) = notify.as_original() else {
-                        return;
-                    };
-                    let Some(own_user_id) = client.user_id().map(ToOwned::to_owned) else {
-                        return;
-                    };
-                    if own_user_id == orig.sender {
-                        return;
-                    }
-                    if is_ignored_in(&ignored, &orig.sender) {
-                        return;
-                    }
-                    let now_ms = u64::try_from(
-                        SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_millis(),
-                    )
-                    .unwrap_or(u64::MAX);
-                    if !rtc_notification_is_fresh(
-                        u64::from(orig.content.sender_ts.0),
-                        u64::from(orig.origin_server_ts.0),
-                        orig.content.lifetime,
-                        now_ms,
-                    ) {
-                        return;
-                    }
-                    let room_mode = super::manage::notification_mode(&notification_settings, &room)
-                        .await
-                        .unwrap_or(RoomNotificationMode::AllMessages);
-                    let is_direct = room.is_direct().await.unwrap_or(false);
-                    let action = classify_rtc_notification(
-                        &orig.content.notification_type,
-                        is_direct,
-                        orig.content.mentions.as_ref(),
-                        &own_user_id,
-                        room_mode,
-                    );
-                    if matches!(action, RtcNotificationAction::Ignore) {
-                        return;
-                    }
-
-                    let room_id = room.room_id().to_string();
-                    let room_name = super::room_display_name(&room);
-                    let caller = super::search::member_name(&room, &orig.sender).await;
-
-                    match action {
-                        RtcNotificationAction::Ignore => {}
-                        RtcNotificationAction::NormalNotice { highlight } => {
-                            let _ = events.send(MatrixEvent::Notice(super::Notice {
-                                room_id,
-                                room: sanitize_line(&room_name),
-                                sender: sanitize_line(&caller),
-                                body: "Started a call".to_owned(),
-                                highlight,
-                                thread: None,
-                            }));
+        let handle =
+            self.client
+                .add_event_handler(move |raw: Raw<AnySyncMessageLikeEvent>, room: Room| {
+                    let client = client.clone();
+                    let events = events.clone();
+                    let ignored = ignored.clone();
+                    let left = left.clone();
+                    let caught_up = caught_up.clone();
+                    let notification_settings = notification_settings.clone();
+                    let active_decline = active_decline.clone();
+                    async move {
+                        if !caught_up.load(Ordering::Acquire) {
+                            return;
                         }
-                        RtcNotificationAction::Ring => {
-                            let event_id = orig.event_id.to_string();
-                            let (guard, mut declines) =
-                                room.subscribe_to_call_decline_events(&orig.event_id);
-                            let decline_events = events.clone();
-                            let decline_room_id = room_id.clone();
-                            let decline_event_id = event_id.clone();
-                            let decline_target = orig.event_id.clone();
-                            let decline_slot = active_decline.clone();
-                            let task = rt::spawn(async move {
-                                loop {
-                                    match declines.recv().await {
+                        let Some(client) = client.get() else {
+                            return;
+                        };
+                        if room.state() != RoomState::Joined || left.gone(&room) {
+                            return;
+                        }
+                        let Ok(Some(ev_type)) = raw.get_field::<String>("type") else {
+                            return;
+                        };
+                        if ev_type != "m.rtc.notification"
+                            && ev_type != "org.matrix.msc4075.rtc.notification"
+                        {
+                            return;
+                        }
+                        let Ok(AnySyncMessageLikeEvent::RtcNotification(notify)) =
+                            raw.deserialize()
+                        else {
+                            return;
+                        };
+                        let Some(orig) = notify.as_original() else {
+                            return;
+                        };
+                        let Some(own_user_id) = client.user_id().map(ToOwned::to_owned) else {
+                            return;
+                        };
+                        if own_user_id == orig.sender {
+                            return;
+                        }
+                        if is_ignored_in(&ignored, &orig.sender) {
+                            return;
+                        }
+                        let now_ms = u64::try_from(
+                            SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_millis(),
+                        )
+                        .unwrap_or(u64::MAX);
+                        if !rtc_notification_is_fresh(
+                            u64::from(orig.content.sender_ts.0),
+                            u64::from(orig.origin_server_ts.0),
+                            orig.content.lifetime,
+                            now_ms,
+                        ) {
+                            return;
+                        }
+                        let room_mode =
+                            super::manage::notification_mode(&notification_settings, &room)
+                                .await
+                                .unwrap_or(RoomNotificationMode::AllMessages);
+                        let is_direct = room.is_direct().await.unwrap_or(false);
+                        let action = classify_rtc_notification(
+                            &orig.content.notification_type,
+                            is_direct,
+                            orig.content.mentions.as_ref(),
+                            &own_user_id,
+                            room_mode,
+                        );
+                        if matches!(action, RtcNotificationAction::Ignore) {
+                            return;
+                        }
+
+                        let room_id = room.room_id().to_string();
+                        let room_name = super::room_display_name(&room);
+                        let caller = super::search::member_name(&room, &orig.sender).await;
+
+                        match action {
+                            RtcNotificationAction::Ignore => {}
+                            RtcNotificationAction::NormalNotice { highlight } => {
+                                let _ = events.send(MatrixEvent::Notice(super::Notice {
+                                    room_id,
+                                    room: sanitize_line(&room_name),
+                                    sender: sanitize_line(&caller),
+                                    body: "Started a call".to_owned(),
+                                    highlight,
+                                    thread: None,
+                                }));
+                            }
+                            RtcNotificationAction::Ring => {
+                                let event_id = orig.event_id.to_string();
+                                let (guard, mut declines) =
+                                    room.subscribe_to_call_decline_events(&orig.event_id);
+                                let decline_events = events.clone();
+                                let decline_room_id = room_id.clone();
+                                let decline_event_id = event_id.clone();
+                                let decline_target = orig.event_id.clone();
+                                let decline_slot = active_decline.clone();
+                                let task =
+                                    rt::spawn(async move {
+                                        loop {
+                                            match declines.recv().await {
                                         Ok(decliner) => {
                                             // Only our own decline (e.g. from another device) stops
                                             // this device's ring; another member declining in a group
@@ -319,36 +329,40 @@ impl Calls {
                                             break;
                                         }
                                     }
-                                }
-                                let finished = {
-                                    let mut slot = lock(&decline_slot);
-                                    if slot.as_ref().is_some_and(|w| w.event_id == decline_target) {
-                                        slot.take()
-                                    } else {
-                                        None
-                                    }
-                                };
-                                if let Some(watch) = finished {
-                                    drop(watch.guard);
-                                }
-                            });
-                            let previous = lock(&active_decline).replace(ActiveDeclineWatch {
-                                event_id: orig.event_id.clone(),
-                                guard,
-                                abort: task.abort_handle(),
-                            });
-                            drop_decline_watch(previous);
+                                        }
+                                        let finished = {
+                                            let mut slot = lock(&decline_slot);
+                                            if slot
+                                                .as_ref()
+                                                .is_some_and(|w| w.event_id == decline_target)
+                                            {
+                                                slot.take()
+                                            } else {
+                                                None
+                                            }
+                                        };
+                                        if let Some(watch) = finished {
+                                            drop(watch.guard);
+                                        }
+                                    });
+                                let previous = lock(&active_decline).replace(ActiveDeclineWatch {
+                                    event_id: orig.event_id.clone(),
+                                    guard,
+                                    abort: task.abort_handle(),
+                                });
+                                drop_decline_watch(previous);
 
-                            let _ = events.send(MatrixEvent::CallRinging(RingingCall {
-                                room_id,
-                                room_name: sanitize_line(&room_name),
-                                caller: sanitize_line(&caller),
-                                event_id,
-                            }));
+                                let _ = events.send(MatrixEvent::CallRinging(RingingCall {
+                                    room_id,
+                                    room_name: sanitize_line(&room_name),
+                                    caller: sanitize_line(&caller),
+                                    event_id,
+                                }));
+                            }
                         }
                     }
-                }
-            })
+                });
+        self.client.event_handler_drop_guard(handle)
     }
 
     pub(super) fn decline_call(&mut self, room_id: String, event_id: String) {
@@ -391,24 +405,24 @@ impl Calls {
             return;
         };
         let events = self.events.clone();
-        self.tasks.spawn(async move {
-            let result = match rt::timeout(CALL_CMD_TIMEOUT, async {
-                let content = room.make_decline_call_event(&eid).await.map_err(|_| ())?;
-                room.send(content).await.map_err(|_| ())?;
-                Ok::<(), ()>(())
-            })
-            .await
-            {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(())) => Err("could not decline call".to_owned()),
-                Err(_) => Err("timed out declining call".to_owned()),
-            };
-            let _ = events.send(MatrixEvent::CallDeclineResult {
-                room_id,
-                event_id,
-                result,
-            });
-        });
+        self.tasks.spawn(run_guarded_decline_call(
+            room_id,
+            event_id,
+            events,
+            async move {
+                match rt::timeout(CALL_CMD_TIMEOUT, async {
+                    let content = room.make_decline_call_event(&eid).await.map_err(|_| ())?;
+                    room.send(content).await.map_err(|_| ())?;
+                    Ok::<(), ()>(())
+                })
+                .await
+                {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(())) => Err("could not decline call".to_owned()),
+                    Err(_) => Err("timed out declining call".to_owned()),
+                }
+            },
+        ));
     }
 
     pub(super) fn open_call_link(&mut self, room_id: String) {
@@ -432,21 +446,27 @@ impl Calls {
             return;
         };
         let events = self.events.clone();
-        self.tasks.spawn(async move {
-            let result = match rt::timeout(CALL_CMD_TIMEOUT, room.matrix_to_permalink()).await {
-                Ok(Ok(uri)) => checked_matrix_to_url(&uri.to_string())
-                    .ok_or_else(|| "invalid matrix.to permalink".to_owned()),
-                Ok(Err(_)) => Err("could not build call link".to_owned()),
-                Err(_) => Err("timed out building call link".to_owned()),
-            };
-            let _ = events.send(MatrixEvent::CallLink { room_id, result });
-        });
+        self.tasks
+            .spawn(run_guarded_call_link(room_id, events, async move {
+                match rt::timeout(CALL_CMD_TIMEOUT, room.matrix_to_permalink()).await {
+                    Ok(Ok(uri)) => checked_matrix_to_url(&uri.to_string())
+                        .ok_or_else(|| "invalid matrix.to permalink".to_owned()),
+                    Ok(Err(_)) => Err("could not build call link".to_owned()),
+                    Err(_) => Err("timed out building call link".to_owned()),
+                }
+            }));
     }
 
     pub(super) fn stop(&mut self) {
         self.tasks.abort_all();
         let watch = lock(&self.active_decline).take();
         drop_decline_watch(watch);
+    }
+}
+
+impl Drop for Calls {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -457,6 +477,61 @@ pub(super) fn is_rtc_notification(event: &AnySyncTimelineEvent) -> bool {
         event,
         AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RtcNotification(_))
     )
+}
+
+/// Panic-guarded wrapper for `Calls::decline_call`.
+async fn run_guarded_decline_call(
+    room_id: String,
+    event_id: String,
+    events: crate::matrix::MatrixEventTx,
+    work: impl std::future::Future<Output = Result<(), String>>,
+) {
+    let events_fail = events.clone();
+    let room_fail = room_id.clone();
+    let event_fail = event_id.clone();
+    crate::reply_guard::run_or_reply_on_panic(
+        "calls::decline_call",
+        async move {
+            let result = work.await;
+            let _ = events.send(MatrixEvent::CallDeclineResult {
+                room_id,
+                event_id,
+                result,
+            });
+        },
+        move || {
+            let _ = events_fail.send(MatrixEvent::CallDeclineResult {
+                room_id: room_fail,
+                event_id: event_fail,
+                result: Err("could not decline call".to_owned()),
+            });
+        },
+    )
+    .await;
+}
+
+/// Panic-guarded wrapper for `Calls::open_call_link`.
+async fn run_guarded_call_link(
+    room_id: String,
+    events: crate::matrix::MatrixEventTx,
+    work: impl std::future::Future<Output = Result<String, String>>,
+) {
+    let events_fail = events.clone();
+    let room_fail = room_id.clone();
+    crate::reply_guard::run_or_reply_on_panic(
+        "calls::open_call_link",
+        async move {
+            let result = work.await;
+            let _ = events.send(MatrixEvent::CallLink { room_id, result });
+        },
+        move || {
+            let _ = events_fail.send(MatrixEvent::CallLink {
+                room_id: room_fail,
+                result: Err("could not build call link".to_owned()),
+            });
+        },
+    )
+    .await;
 }
 
 #[cfg(test)]
@@ -940,5 +1015,36 @@ mod tests {
         if let Err(panic) = outcome {
             std::panic::resume_unwind(panic);
         }
+    }
+
+    /// Panics inside call decline and call link tasks emit error
+    /// replies so call controls never stay stuck.
+    #[tokio::test]
+    async fn panicking_call_tasks_emit_error_fallbacks() {
+        let (tx, mut rx) = crate::matrix::matrix_event_channel();
+        super::run_guarded_decline_call("!r:x".to_owned(), "$ev".to_owned(), tx.clone(), async {
+            panic!("synthetic decline_call panic");
+        })
+        .await;
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(MatrixEvent::CallDeclineResult {
+                ref room_id,
+                ref event_id,
+                result: Err(_),
+            }) if room_id == "!r:x" && event_id == "$ev"
+        ));
+
+        super::run_guarded_call_link("!r:x".to_owned(), tx, async {
+            panic!("synthetic open_call_link panic");
+        })
+        .await;
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(MatrixEvent::CallLink {
+                ref room_id,
+                result: Err(_),
+            }) if room_id == "!r:x"
+        ));
     }
 }

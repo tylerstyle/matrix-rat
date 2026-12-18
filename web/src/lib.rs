@@ -53,6 +53,7 @@ pub mod video;
 pub mod video_poster;
 pub mod viewport;
 pub mod voice;
+pub mod written;
 
 #[cfg(target_family = "wasm")]
 mod audio_dom;

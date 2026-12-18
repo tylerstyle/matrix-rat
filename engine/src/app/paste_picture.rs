@@ -335,6 +335,34 @@ mod tests {
         assert!(!first.exists() && !second.exists());
     }
 
+    /// Pictures sent together, of which the first was in the send queue when the worker
+    /// crashed: the files of the others are kept, as they wait in the composer again;
+    /// that of the first, which the send queue holds, goes.
+    #[test]
+    fn pictures_not_sent_when_the_worker_crashed_part_way_keep_their_files() {
+        let dir = Scratch::new("paste-crash-part-way");
+        let (mut app, mut commands) = connected();
+        for _ in 0..3 {
+            paste(&mut app, &dir.0);
+        }
+        let pasted = paths(&app);
+        assert_eq!(pasted.len(), 3);
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(sent_files(&mut commands), pasted);
+
+        app.on_matrix(MatrixEvent::WorkerCrashing);
+        app.on_matrix(MatrixEvent::FilesPartlySent {
+            send: app.attach.last_send(),
+            from: 1,
+            reason: "The connection stopped before it was sent".to_owned(),
+        });
+        app.on_matrix(MatrixEvent::WorkerCrashed);
+
+        assert_eq!(paths(&app), pasted[1..]);
+        assert!(pasted[1..].iter().all(|path| path.exists()));
+        assert!(!pasted[0].exists());
+    }
+
     #[test]
     fn in_a_thread_the_picture_goes_into_the_thread() {
         let dir = Scratch::new("paste-thread");

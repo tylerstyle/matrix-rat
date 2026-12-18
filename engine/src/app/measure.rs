@@ -571,7 +571,7 @@ async fn measure_news_waiting_while_the_editor_runs() {
         reached_start: false,
         detached: None,
     };
-    let (worker, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let (worker, mut events) = crate::matrix::matrix_event_channel();
 
     // In the channel, one copy per change.
     let before = heap_in_use();

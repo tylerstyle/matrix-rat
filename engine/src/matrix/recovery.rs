@@ -1098,7 +1098,6 @@ mod tests {
 
     use matrix_sdk::config::SyncSettings;
     use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
-    use tokio::sync::mpsc::UnboundedReceiver;
 
     use crate::matrix::verify::tests::{homeserver, new_account, trace, wait_for, worker_paths};
     use crate::matrix::{
@@ -1127,7 +1126,7 @@ mod tests {
     }
 
     /// The worker's answer to the recovery request `request`.
-    async fn answer(events: &mut UnboundedReceiver<MatrixEvent>, request: u64) -> RecoveryOutcome {
+    async fn answer(events: &mut crate::matrix::MatrixEventRx, request: u64) -> RecoveryOutcome {
         let mut got = None;
         wait_for(events, "the answer about recovery", |e| {
             if let MatrixEvent::Devices(DevicesEvent::Recovery {
@@ -1153,7 +1152,7 @@ mod tests {
         String,
         std::path::PathBuf,
         MatrixHandle,
-        UnboundedReceiver<MatrixEvent>,
+        crate::matrix::MatrixEventRx,
     ) {
         let (name, password) = new_account(prefix).await;
         let root = std::env::temp_dir().join(format!("matrix-rat-{name}"));
@@ -1189,7 +1188,7 @@ mod tests {
     /// one. Returns the recovery key, once the device says recovery is ready.
     async fn set_up_here(
         a: &MatrixHandle,
-        events: &mut UnboundedReceiver<MatrixEvent>,
+        events: &mut crate::matrix::MatrixEventRx,
         password: &str,
     ) -> RecoveryKey {
         a.send(MatrixCmd::Devices(DevicesCmd::SetUpRecovery {
@@ -1237,7 +1236,7 @@ mod tests {
     }
 
     /// Ends the worker's session on the server and stops the worker.
-    async fn log_out(handle: MatrixHandle, mut events: UnboundedReceiver<MatrixEvent>) {
+    async fn log_out(handle: MatrixHandle, mut events: crate::matrix::MatrixEventRx) {
         handle.send(MatrixCmd::Logout);
         wait_for(&mut events, "the logout", |e| {
             matches!(e, MatrixEvent::LoggedOut)

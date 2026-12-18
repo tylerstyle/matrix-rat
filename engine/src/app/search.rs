@@ -259,10 +259,13 @@ impl App {
 
     /// Asks for older history to look in, or says why not.
     fn search_dig(&mut self, rounds: u8) {
-        let can_load = self.matrix.is_some()
-            && !self.timeline.reached_start
-            && self.room().is_some_and(|room| !room.is_pending());
-        let note = if !can_load {
+        let has_older =
+            !self.timeline.reached_start && self.room().is_some_and(|room| !room.is_pending());
+        let offline = !self.is_demo() && !self.worker_live() && has_older;
+        let can_load = self.worker_live() && has_older;
+        let note = if offline {
+            Some(self.offline_or_demo_reason())
+        } else if !can_load {
             Some("no older matches")
         } else if rounds == 0 {
             Some("nothing found further back · Enter keeps looking")
@@ -407,6 +410,17 @@ impl App {
         {
             bar.digging = 0;
             bar.note = Some("could not load older messages · Enter tries again");
+        }
+    }
+
+    /// The timeline was reset or restored, which may have cut off the older page the
+    /// find bar waited for: it stops waiting, and Enter tries again.
+    pub(super) fn cancel_search_dig_on_reset(&mut self) {
+        if let Some(Modal::Search(bar)) = &mut self.modal
+            && bar.digging > 0
+        {
+            bar.digging = 0;
+            bar.note = Some("the timeline reloaded · Enter tries again");
         }
     }
 
@@ -895,6 +909,37 @@ mod tests {
         );
 
         // Pressing Enter again retries pagination cleanly.
+        app.on_event(key(KeyCode::Enter));
+        let mut retried = 0;
+        while let Ok(cmd) = commands.try_recv() {
+            retried += usize::from(matches!(cmd, MatrixCmd::Paginate { .. }));
+        }
+        assert_eq!(retried, 1);
+        assert!(bar(&app).digging > 0);
+    }
+
+    /// A timeline reset (a restore that cut off the older page) stops the find bar's dig:
+    /// it no longer says it is looking, and Enter asks again.
+    #[test]
+    fn a_timeline_reset_stops_the_find_dig_and_allows_retry() {
+        let (mut app, mut commands) = app_with(&["hello world"]);
+        let generation = app.generation;
+        app.perform(Action::Search);
+        type_text(&mut app, "needle");
+        app.on_event(key(KeyCode::Enter));
+        while commands.try_recv().is_ok() {}
+        assert!(bar(&app).digging > 0);
+
+        app.on_matrix(MatrixEvent::TimelineReset {
+            room_id: "!a".into(),
+            generation,
+        });
+        assert_eq!(bar(&app).digging, 0);
+        assert_eq!(
+            bar(&app).note,
+            Some("the timeline reloaded · Enter tries again")
+        );
+
         app.on_event(key(KeyCode::Enter));
         let mut retried = 0;
         while let Ok(cmd) = commands.try_recv() {

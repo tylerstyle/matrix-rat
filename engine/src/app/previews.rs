@@ -10,7 +10,7 @@ use crate::previews::Raw;
 impl App {
     /// There is a worker to ask (the demo has none).
     pub(crate) fn can_fetch_previews(&self) -> bool {
-        self.matrix.is_some()
+        self.worker_live()
     }
 
     /// Hands the requests of the last frame to the worker (after a draw).

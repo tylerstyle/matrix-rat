@@ -16,6 +16,7 @@
 //! panic hook). With the setting off the title is never touched, not even saved.
 
 pub mod external_editor;
+pub(crate) mod fs_runner;
 pub mod icon_cache;
 pub mod termquery;
 
@@ -526,7 +527,7 @@ fn open_with(program: &str, target: &str) -> Option<u32> {
 /// confirm or report deletion failure.
 fn carry_out(
     requests: Vec<OsRequest>,
-    notice_icons: &icon_cache::IconCache,
+    notice_icons: &Arc<icon_cache::IconCache>,
     crash_note_file: &std::path::Path,
 ) -> Option<bool> {
     let mut cleared_crash_note = None;
@@ -534,7 +535,9 @@ fn carry_out(
         match request {
             OsRequest::Open(target) => open_in_browser(&target),
             OsRequest::RaiseWindow(command) => crate::focus::raise_window(&command),
-            OsRequest::ClearNoticeIcons => notice_icons.clear(),
+            OsRequest::ClearNoticeIcons => {
+                let _ = notice_icons.clear_in_background();
+            }
             OsRequest::ClearCrashNote => {
                 cleared_crash_note = Some(crate::crash::remove_note_file(crash_note_file).is_ok());
             }
@@ -756,26 +759,42 @@ mod input {
     }
 }
 
-/// Drains already-queued worker events through [`external_editor::HeldEvents`] snapshot
-/// coalescing (reusing the exact `Rooms`/`Spaces`/`Timeline`/`Typing`/`DetachedNew` rules)
-/// before handing coalesced events to `app` within [`DRAIN_BUDGET`].
+/// Why `drain_matrix_events` stopped early so the shell can run crash or fence handling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkerDrainStop {
+    Continue,
+    Crashed,
+    NeedsRestart,
+}
+
+/// Drains and applies a coalesced batch of Matrix events from `events` (and any `$EDITOR`-
+/// held events) with a single-pass `HeldEvents` deduplication within [`DRAIN_BUDGET`].
+///
+/// Stops immediately on [`MatrixEvent::WorkerCrashed`] or [`MatrixEvent::WorkerNeedsRestart`]
+/// so the shell can run its bounded restart or manual-restart handler.
 fn drain_matrix_events(
     first: MatrixEvent,
     held: &mut external_editor::HeldEvents,
-    events: Option<&mut tokio::sync::mpsc::UnboundedReceiver<MatrixEvent>>,
+    events: Option<&mut crate::matrix::MatrixEventRx>,
     app: &mut App,
-) {
-    drain_matrix_events_with(first, held, events, app, DRAIN_MAX_MATRIX, DRAIN_BUDGET);
+) -> WorkerDrainStop {
+    drain_matrix_events_with(first, held, events, app, DRAIN_MAX_MATRIX, DRAIN_BUDGET)
 }
 
 fn drain_matrix_events_with(
     first: MatrixEvent,
     held: &mut external_editor::HeldEvents,
-    events: Option<&mut tokio::sync::mpsc::UnboundedReceiver<MatrixEvent>>,
+    events: Option<&mut crate::matrix::MatrixEventRx>,
     app: &mut App,
     max_events: usize,
     budget: Duration,
-) {
+) -> WorkerDrainStop {
+    if matches!(first, MatrixEvent::WorkerCrashed) {
+        return WorkerDrainStop::Crashed;
+    }
+    if matches!(first, MatrixEvent::WorkerNeedsRestart) {
+        return WorkerDrainStop::NeedsRestart;
+    }
     let started = Instant::now();
     let mut applied = 0usize;
     if held.is_empty() {
@@ -803,8 +822,535 @@ fn drain_matrix_events_with(
         let Some(event) = held.pop() else {
             break;
         };
+        if matches!(event, MatrixEvent::WorkerCrashed) {
+            return WorkerDrainStop::Crashed;
+        }
+        if matches!(event, MatrixEvent::WorkerNeedsRestart) {
+            return WorkerDrainStop::NeedsRestart;
+        }
         app.on_matrix(event);
         applied += 1;
+    }
+    WorkerDrainStop::Continue
+}
+
+/// Sliding-window restart budget for unexpected Matrix worker exits (`A4-1`): at most 3
+/// automatic restarts within 5 minutes with exponential backoff `2 s -> 5 s -> 15 s`.
+const WORKER_RESTART_WINDOW: Duration = Duration::from_secs(300);
+const WORKER_RESTART_BACKOFFS: [Duration; 3] = [
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+];
+
+#[derive(Default)]
+struct WorkerRestartBudget {
+    recent: VecDeque<Instant>,
+}
+
+impl WorkerRestartBudget {
+    /// Records a worker crash at `now` and returns the backoff delay before the next
+    /// automatic restart, or `None` once 3 restarts have already occurred inside the
+    /// sliding 5-minute window.
+    fn record_crash(&mut self, now: Instant) -> Option<Duration> {
+        while self
+            .recent
+            .front()
+            .is_some_and(|at| now.saturating_duration_since(*at) >= WORKER_RESTART_WINDOW)
+        {
+            self.recent.pop_front();
+        }
+        let delay = *WORKER_RESTART_BACKOFFS.get(self.recent.len())?;
+        self.recent.push_back(now);
+        Some(delay)
+    }
+
+    fn reset(&mut self) {
+        self.recent.clear();
+    }
+}
+
+/// The most of what a worker that went said before it, applied at a quit: what is held
+/// and the channel are bounded already, this only bounds the loop.
+const QUIT_ANSWERS_MOST: usize = 4096;
+/// Maximum grace time to wait for a crashed worker's previous `Client` (and its
+/// SingleProcess SQLite/crypto stores) to finish dropping before respawning.
+const WORKER_CLIENT_DROP_FENCE: Duration = Duration::from_secs(4);
+/// Non-blocking poll interval while waiting on `WORKER_CLIENT_DROP_FENCE`.
+const WORKER_CLIENT_FENCE_POLL: Duration = Duration::from_millis(50);
+
+struct WorkerLoopState {
+    matrix: Option<matrix::MatrixHandle>,
+    events: Option<crate::matrix::MatrixEventRx>,
+    alive: bool,
+    held: external_editor::HeldEvents,
+    budget: WorkerRestartBudget,
+    restart_at: Option<Instant>,
+    /// Weak `Client` slot from the crashed worker; respawn is fenced until `!is_alive()`
+    /// so we never open a second `Client` on the same SingleProcess SQLite stores.
+    dying_client: Option<matrix::ActiveClientSlot>,
+    /// Deadline after which an un-dropped `dying_client` transitions directly to `Stopped`
+    /// with a manual-restart notice instead of auto-respawning.
+    fence_deadline: Option<Instant>,
+}
+
+impl WorkerLoopState {
+    fn on_crash(&mut self, paths: &Paths, app: &mut App, now: Instant) {
+        let prev_slot = self.matrix.take().map(|handle| handle.client_slot());
+        if self
+            .dying_client
+            .as_ref()
+            .is_none_or(|slot| !slot.is_alive())
+        {
+            self.dying_client = prev_slot;
+        }
+        self.events = None;
+        self.alive = false;
+        self.held = external_editor::HeldEvents::default();
+        self.fence_deadline = None;
+        // Tiny bounded local file read (~300 B `last-crash.txt` in data dir).
+        app.reload_crash_note_if_new(
+            crate::crash::read_note_file(&paths.crash_note_file()).map(|note| note.format()),
+        );
+        match self.budget.record_crash(now) {
+            Some(delay) => {
+                self.restart_at = Some(now + delay);
+                app.on_worker_crashed(true);
+            }
+            None => {
+                self.restart_at = None;
+                app.on_worker_crashed(false);
+            }
+        }
+    }
+
+    /// At quit: a worker whose command channel has closed has crashed, though its
+    /// `WorkerCrashed` may still be held back until its stores' files close. The app
+    /// takes it as down now, so the quit writes the open draft and the recent saves to
+    /// `pending-drafts.json` instead of sending them into the closed channel. What the
+    /// worker said before it went is applied first, as at a quit with a live worker
+    /// (`wait_for_text_answers`): a message the send queue holds already is not given
+    /// back, to be sent at the next start and stand in its composer too.
+    fn take_gone_worker_at_quit(&mut self, app: &mut App) {
+        if !self
+            .matrix
+            .as_ref()
+            .is_some_and(matrix::MatrixHandle::is_gone)
+        {
+            return;
+        }
+        let prev_slot = self.matrix.take().map(|handle| handle.client_slot());
+        if self
+            .dying_client
+            .as_ref()
+            .is_none_or(|slot| !slot.is_alive())
+        {
+            self.dying_client = prev_slot;
+        }
+        let mut events = self.events.take();
+        let mut held = std::mem::take(&mut self.held);
+        for _ in 0..QUIT_ANSWERS_MOST {
+            let Some(event) = held
+                .pop()
+                .or_else(|| events.as_mut().and_then(|events| events.try_recv().ok()))
+            else {
+                break;
+            };
+            if matches!(
+                event,
+                MatrixEvent::WorkerCrashed | MatrixEvent::WorkerNeedsRestart
+            ) {
+                break;
+            }
+            app.on_matrix(event);
+        }
+        self.alive = false;
+        self.restart_at = None;
+        app.on_worker_crashed(false);
+    }
+
+    /// Handles [`MatrixEvent::WorkerNeedsRestart`] without scheduling an auto-restart or
+    /// flashing a contradictory `"restarting…"` toast.
+    fn on_needs_restart(&mut self, app: &mut App) {
+        let prev_slot = self.matrix.take().map(|handle| handle.client_slot());
+        if self
+            .dying_client
+            .as_ref()
+            .is_none_or(|slot| !slot.is_alive())
+        {
+            self.dying_client = prev_slot;
+        }
+        self.events = None;
+        self.alive = false;
+        self.held = external_editor::HeldEvents::default();
+        self.restart_at = None;
+        self.fence_deadline = None;
+        app.on_worker_stopped_with(
+            "Previous connection did not finish shutting down; please restart matrix-rat.",
+        );
+    }
+
+    fn try_respawn(
+        &mut self,
+        paths: &Paths,
+        secret_store: crate::matrix::SecretStoreMode,
+        app: &mut App,
+        now: Instant,
+    ) -> bool {
+        let options = matrix::WorkerOptions::app(secret_store, app.search_history_enabled());
+        self.try_respawn_with(paths, app, now, || {
+            matrix::spawn_with(paths.clone(), options)
+        })
+    }
+
+    fn try_respawn_with<F>(
+        &mut self,
+        paths: &Paths,
+        app: &mut App,
+        now: Instant,
+        spawn_fn: F,
+    ) -> bool
+    where
+        F: FnOnce() -> (matrix::MatrixHandle, crate::matrix::MatrixEventRx),
+    {
+        // Single fence for every respawn path: never start a second worker while one is
+        // still alive/starting, or while the previous Client/SQLite stores have not dropped.
+        if self.alive || self.matrix.is_some() {
+            self.restart_at = None;
+            return false;
+        }
+        if let Some(slot) = &self.dying_client
+            && slot.is_alive()
+        {
+            let deadline = *self
+                .fence_deadline
+                .get_or_insert(now + WORKER_CLIENT_DROP_FENCE);
+            if now >= deadline {
+                tracing::error!(
+                    "previous Client stayed alive past respawn fence; refusing auto-respawn"
+                );
+                self.restart_at = None;
+                self.fence_deadline = None;
+                app.on_worker_stopped_with(
+                    "Previous connection did not finish shutting down; please restart matrix-rat.",
+                );
+            } else {
+                self.restart_at = Some(now + WORKER_CLIENT_FENCE_POLL);
+            }
+            return false;
+        }
+        self.dying_client = None;
+        self.fence_deadline = None;
+        self.restart_at = None;
+        let (handle, rx) = spawn_fn();
+        self.matrix = Some(handle.clone());
+        self.events = Some(rx);
+        self.alive = true;
+        app.attach_worker(handle);
+        // Tiny bounded local file read (~300 B `last-crash.txt` in data dir).
+        app.reload_crash_note_if_new(
+            crate::crash::read_note_file(&paths.crash_note_file()).map(|note| note.format()),
+        );
+        true
+    }
+}
+
+/// Bound for reading, writing, or sweeping `pending-drafts.json` off async threads so
+/// a hung data directory never stalls startup, login, or quit.
+const PENDING_DRAFTS_IO_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Removes an applied `pending-drafts.json` of `owner`, falling back to setting it aside
+/// if unlink fails, and to emptying it where it is if that fails too, so the same file
+/// cannot be re-merged on a subsequent run.
+fn remove_or_set_aside_pending_drafts_sync(path: &std::path::Path, owner: &str) {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            tracing::warn!(
+                why = %crate::logsafe::kind(&err),
+                "could not remove applied pending offline drafts file; setting aside"
+            );
+            if let Err(err) = crate::storage::set_aside_path(path, "flushed") {
+                tracing::warn!(
+                    why = %crate::logsafe::kind(&err),
+                    "could not set aside applied pending offline drafts file; emptying it"
+                );
+                if let Err(err) = crate::app::empty_pending_drafts_in_place(path, owner) {
+                    tracing::warn!(
+                        why = %crate::logsafe::kind(&err),
+                        "could not empty applied pending offline drafts file"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Applies the result of a bounded `load_pending_drafts_for_user` read to `app`.
+/// Returns `true` when the drafts were handed to a live worker for `user_id` and the
+/// on-disk file should now be removed (or set aside on unlink failure).
+fn apply_loaded_pending_drafts(
+    app: &mut App,
+    user_id: &str,
+    loaded: Result<crate::app::PendingDraftsLoad, ()>,
+) -> bool {
+    match loaded {
+        Ok(crate::app::PendingDraftsLoad::Ready(drafts)) => {
+            app.clear_pending_drafts_file_locked();
+            app.restore_and_flush_pending_drafts(user_id, drafts)
+        }
+        Ok(crate::app::PendingDraftsLoad::Locked) => {
+            app.mark_pending_drafts_file_locked();
+            false
+        }
+        Ok(
+            crate::app::PendingDraftsLoad::Missing
+            | crate::app::PendingDraftsLoad::OtherOwner
+            | crate::app::PendingDraftsLoad::DamagedSetAside,
+        ) => {
+            app.clear_pending_drafts_file_locked();
+            false
+        }
+        Err(()) => {
+            tracing::warn!("timed out or failed reading pending offline drafts");
+            // Prevent a later quit write from overwriting an unreadable/unread file.
+            app.mark_pending_drafts_file_locked();
+            false
+        }
+    }
+}
+
+/// One bounded read of `pending-drafts.json` for `owner`, off the UI loop: `Err` when it
+/// did not finish in time (a hung data folder).
+async fn load_pending_drafts_bounded(
+    path: &std::path::Path,
+    owner: String,
+) -> Result<crate::app::PendingDraftsLoad, ()> {
+    let read_path = path.to_path_buf();
+    rt::timeout(
+        PENDING_DRAFTS_IO_TIMEOUT,
+        tokio::task::spawn_blocking(move || {
+            crate::app::load_pending_drafts_for_user(&read_path, &owner)
+        }),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .ok_or(())
+}
+
+/// What a read of `pending-drafts.json` sends back: the account it was read for, and
+/// what was found.
+type PendingDraftsLoaded = (String, Result<crate::app::PendingDraftsLoad, ()>);
+
+/// The terminal's `pending-drafts.json` work, all of it off the UI loop: the load once
+/// an account is `LoggedIn`, the removal once its drafts reached the store, the removal
+/// after a logout, and what is still due at quit. The loop and its tests use this one
+/// path.
+struct PendingDraftsIo {
+    path: std::path::PathBuf,
+    back: tokio::sync::mpsc::UnboundedSender<PendingDraftsLoaded>,
+    loaded: tokio::sync::mpsc::UnboundedReceiver<PendingDraftsLoaded>,
+    /// A load was started and has not come back.
+    in_flight: bool,
+    tasks: rt::JoinSet<()>,
+}
+
+impl PendingDraftsIo {
+    fn new(path: std::path::PathBuf) -> Self {
+        let (back, loaded) = tokio::sync::mpsc::unbounded_channel();
+        Self {
+            path,
+            back,
+            loaded,
+            in_flight: false,
+            tasks: rt::JoinSet::new(),
+        }
+    }
+
+    /// Starts what the app asked for since: the removal after a logout, the load after
+    /// a `LoggedIn` (one at a time).
+    fn start_requested(&mut self, app: &mut App) {
+        if app.take_pending_drafts_remove_request() {
+            let sweep = self.path.clone();
+            self.tasks.spawn(async move {
+                remove_pending_drafts_bounded(&sweep).await;
+            });
+        }
+        if !self.in_flight
+            && let Some(user_id) = app.take_pending_drafts_load_user()
+        {
+            self.in_flight = true;
+            let read_path = self.path.clone();
+            let back = self.back.clone();
+            self.tasks.spawn(async move {
+                let loaded = load_pending_drafts_bounded(&read_path, user_id.clone()).await;
+                let _ = back.send((user_id, loaded));
+            });
+        }
+        reap_shell_join_set("shell::pending_drafts", &mut self.tasks);
+    }
+
+    /// The next load that came back.
+    async fn next_loaded(&mut self) -> Option<PendingDraftsLoaded> {
+        self.loaded.recv().await
+    }
+
+    /// A load came back: merged into the app, and the file removed once its drafts are
+    /// with the worker.
+    fn on_loaded(&mut self, app: &mut App, (user_id, loaded): PendingDraftsLoaded) {
+        self.in_flight = false;
+        if apply_loaded_pending_drafts(app, &user_id, loaded) {
+            let remove_path = self.path.clone();
+            self.tasks.spawn(async move {
+                let _ = rt::timeout(
+                    PENDING_DRAFTS_IO_TIMEOUT,
+                    tokio::task::spawn_blocking(move || {
+                        remove_or_set_aside_pending_drafts_sync(&remove_path, &user_id);
+                    }),
+                )
+                .await;
+            });
+        }
+    }
+
+    /// At quit, before the drafts are written: a load still on its way gets a moment;
+    /// a file the quit would write over unread (that load's too, when it is late) is
+    /// read now, bounded, its drafts kept below this run's, and one that cannot be read
+    /// counts as locked, so the quit write never replaces unread drafts; what was
+    /// started gets up to 500 ms to end.
+    async fn finish_at_quit(mut self, app: &mut App) {
+        if self.in_flight
+            && let Ok(Some(loaded)) =
+                rt::timeout(Duration::from_millis(250), self.loaded.recv()).await
+        {
+            self.on_loaded(app, loaded);
+        }
+        if let Some(owner) = app.pending_drafts_to_read_before_quit() {
+            match load_pending_drafts_bounded(&self.path, owner.clone()).await {
+                Ok(crate::app::PendingDraftsLoad::Ready(drafts)) => {
+                    app.keep_unmerged_pending_drafts(&owner, drafts);
+                }
+                Ok(crate::app::PendingDraftsLoad::Locked) | Err(()) => {
+                    app.mark_pending_drafts_file_locked();
+                }
+                // Nothing of this account's there (any more).
+                Ok(
+                    crate::app::PendingDraftsLoad::Missing
+                    | crate::app::PendingDraftsLoad::OtherOwner
+                    | crate::app::PendingDraftsLoad::DamagedSetAside,
+                ) => {}
+            }
+        }
+        let tasks = &mut self.tasks;
+        let _ = rt::timeout(Duration::from_millis(500), async {
+            while tasks.join_next().await.is_some() {}
+        })
+        .await;
+    }
+}
+
+/// Removes `pending-drafts.json` and any set-aside or half-written sibling files within
+/// a bounded blocking step (used on explicit logout).
+async fn remove_pending_drafts_bounded(path: &std::path::Path) {
+    let sweep = path.to_path_buf();
+    let _ = rt::timeout(
+        PENDING_DRAFTS_IO_TIMEOUT,
+        tokio::task::spawn_blocking(move || {
+            crate::storage::remove_with_siblings(&sweep);
+        }),
+    )
+    .await;
+}
+
+/// Writes any unsaved offline drafts at quit via `storage::write_whole` inside a bounded
+/// blocking step so a stuck data directory cannot hang shutdown.
+async fn persist_pending_drafts_on_quit(app: &mut App, path: &std::path::Path) {
+    let payload = app.take_unsaved_drafts_for_quit();
+    let write_path = path.to_path_buf();
+    let _ = rt::timeout(
+        PENDING_DRAFTS_IO_TIMEOUT,
+        tokio::task::spawn_blocking(move || {
+            if let Some(payload) = payload {
+                crate::app::write_pending_drafts(&write_path, &payload);
+            }
+            // Cut-off write halves go after this write, never during it: a write that
+            // outlives the timeout keeps its half until it renames it.
+            crate::storage::remove_written_halves(&write_path);
+        }),
+    )
+    .await;
+}
+
+/// The quit's last steps for the drafts and the worker, in this order: a worker that
+/// crashed without its crash being told yet is taken as down; what is still due for
+/// `pending-drafts.json` is read; the drafts are written and the worker stopped, both
+/// bounded.
+async fn finish_drafts_and_worker_at_quit(
+    app: &mut App,
+    mut worker: WorkerLoopState,
+    drafts_io: PendingDraftsIo,
+    pending_drafts_path: &std::path::Path,
+    demo: bool,
+) {
+    worker.take_gone_worker_at_quit(app);
+    // What is still due for `pending-drafts.json` before the drafts are written: a load
+    // on its way, a file the write would replace unread, removals that were started.
+    if !demo {
+        drafts_io.finish_at_quit(app).await;
+    } else {
+        drop(drafts_io);
+    }
+    // Let the worker finish handing any queued files to the send queue and stop
+    // syncing cleanly, while `app` stays alive so temporary voice and picture files
+    // stay on disk until the worker has read them. Also wait (bounded) for any dying
+    // crashed `Client` slot so `runtime.shutdown_timeout` never cuts a SQLite store
+    // write mid-flight.
+    let wait = if app.sends_out() {
+        Duration::from_secs(7)
+    } else {
+        Duration::from_secs(3)
+    };
+    finish_worker_shutdown(app, worker, pending_drafts_path, demo, wait).await;
+}
+
+/// Persists any unsaved offline drafts, shuts down the active worker, drains any final
+/// `LoggedOut` event, and awaits the active or previously dying `Client` slot drop within
+/// `wait` so runtime shutdown does not cut a store write mid-flight.
+async fn finish_worker_shutdown(
+    app: &mut App,
+    mut worker: WorkerLoopState,
+    pending_drafts_path: &std::path::Path,
+    demo: bool,
+    wait: Duration,
+) {
+    if !demo {
+        if app.take_pending_drafts_remove_request() {
+            remove_pending_drafts_bounded(pending_drafts_path).await;
+        }
+        persist_pending_drafts_on_quit(app, pending_drafts_path).await;
+    }
+    let mut final_slot = worker.dying_client.take();
+    if let (Some(matrix), Some(mut events)) = (worker.matrix.take(), worker.events.take()) {
+        let live_slot = matrix.client_slot();
+        if final_slot.as_ref().is_none_or(|slot| !slot.is_alive()) {
+            final_slot = Some(live_slot);
+        }
+        wait_for_text_answers(app, &mut worker.held, &mut events, TEXT_ANSWER_WAIT).await;
+        // The worker takes commands in order: the draft is written before it stops.
+        app.shut_down_worker();
+        // Close every command sender so the worker also sees the channel end.
+        drop(matrix);
+        let _ = rt::timeout(wait, drain_at_close(app, &mut worker.held, &mut events)).await;
+        if !demo && app.take_pending_drafts_remove_request() {
+            remove_pending_drafts_bounded(pending_drafts_path).await;
+        }
+    }
+    if let Some(slot) = final_slot
+        && slot.is_alive()
+    {
+        let _ = slot.wait_until_dropped(wait).await;
     }
 }
 
@@ -812,7 +1358,7 @@ fn drain_matrix_events_with(
 /// before the main loop starts, so the worker is never dropped mid-store-write.
 async fn stop_worker_early(
     matrix: Option<matrix::MatrixHandle>,
-    matrix_events: Option<tokio::sync::mpsc::UnboundedReceiver<MatrixEvent>>,
+    matrix_events: Option<crate::matrix::MatrixEventRx>,
 ) {
     if let Some(matrix) = matrix {
         matrix.shut_down();
@@ -825,7 +1371,7 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
     // Spawn the Matrix worker before D-Bus portal and stdin terminal queries so keyring,
     // SQLite store opens, and SyncService setup overlap with OS/SSH round-trips. Any
     // startup error below explicitly shuts the worker down before returning.
-    let (matrix, mut matrix_events) = if demo {
+    let (matrix, matrix_events) = if demo {
         (None, None)
     } else {
         // The app always has the back-pagination queue; the setting says only whether
@@ -898,6 +1444,10 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
     );
     // As the terminal answered before the event stream existed: never asked again.
     app.set_keyboard_enhanced(guard.keyboard_enhanced());
+    // Offload `/upload` completion/stat, avatar preparation, and key export/import stat
+    // checks onto FsRunner's bounded detached threads so a hung mount (NFS/SSHFS/FUSE)
+    // cannot freeze the UI thread or starve Tokio's blocking pool.
+    app.set_async_fs_queries(true);
     // The demo is for looking around: what is changed there is not written into the
     // real configuration, and any local crash note from a real run is not loaded.
     if !demo {
@@ -929,9 +1479,21 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
         drop(tokio::task::spawn_blocking(move || {
             crate::files::remove_leftovers(&downloads);
         }));
+        // Sweep cut-off `pending-drafts.json.<pid>-<n>.new` write halves without
+        // touching `pending-drafts.json` itself (safe for profiles held as newer),
+        // bounded: a hung data folder does not hold the start.
+        let drafts_file = paths.pending_drafts_file();
+        let _ = rt::timeout(
+            PENDING_DRAFTS_IO_TIMEOUT,
+            tokio::task::spawn_blocking(move || {
+                crate::storage::remove_written_halves(&drafts_file);
+            }),
+        )
+        .await;
     }
     app.set_audio_dir(paths.audio_dir());
-    // The demo keeps no notes in a file, as it writes no settings.
+    // The demo keeps no notes in a file, as it writes no settings. Offline drafts from a
+    // prior disconnected quit stay untouched on disk until a session reaches `LoggedIn`.
     if !demo {
         app.keep_notes_stored(paths.audio_dir());
     }
@@ -973,8 +1535,28 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
     // And how the looks at attached videos, and their conversions, go.
     let (video_news, mut video_back) = tokio::sync::mpsc::unbounded_channel();
     let mut conversions = rt::JoinSet::new();
-    // What the worker said while the external editor had the terminal.
-    let mut held_events = external_editor::HeldEvents::default();
+    // Temporary WAV files created off-thread for audio transcription (`A4-9`).
+    let (wav_news, mut wav_back) = tokio::sync::mpsc::unbounded_channel();
+    let mut wav_tasks = rt::JoinSet::new();
+    // Background filesystem queries (`/upload`, avatar fields, key file stat checks) run on
+    // dedicated detached `std::thread`s capped globally so a stale NFS/SSHFS mount cannot
+    // starve Tokio's blocking pool (SQLite / `$EDITOR` / image decoding) or runtime shutdown.
+    let (fs_news, mut fs_back) = tokio::sync::mpsc::unbounded_channel();
+    let fs_runner = fs_runner::FsRunner::new(fs_news);
+    // Asynchronous load/remove tasks for `pending-drafts.json` so a hung data folder
+    // never stalls terminal input or drawing after `LoggedIn`.
+    let mut drafts_io = PendingDraftsIo::new(paths.pending_drafts_file());
+    // Worker handle, event receiver, `$EDITOR`-held events, and bounded restart budget.
+    let mut worker = WorkerLoopState {
+        alive: matrix_events.is_some(),
+        matrix,
+        events: matrix_events,
+        held: external_editor::HeldEvents::default(),
+        budget: WorkerRestartBudget::default(),
+        restart_at: None,
+        dying_client: None,
+        fence_deadline: None,
+    };
     // Coalesced input events paused mid-batch while a single-slot shell hand-off runs.
     let mut pending_input: VecDeque<CrosstermEvent> = VecDeque::new();
 
@@ -985,6 +1567,13 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
     // the app, but not before the draft is saved (see `save_draft_after_panic`).
     let outcome = catching_panic(async {
         while !app.should_quit() {
+            if !demo {
+                drafts_io.start_requested(&mut app);
+            }
+            if !demo && app.take_worker_restart_request() && !worker.alive {
+                worker.budget.reset();
+                let _ = worker.try_respawn(paths, config.secret_store, &mut app, Instant::now());
+            }
             // What the app asked of the desktop, as soon as it asked.
             if let Some(cleared) = carry_out(
                 app.take_os_requests(),
@@ -1063,8 +1652,8 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
                         asked,
                         external_editor::EDITOR_GRACE,
                     ),
-                    matrix_events.as_mut(),
-                    &mut held_events,
+                    worker.events.as_mut(),
+                    &mut worker.held,
                 )
                 .await;
                 let (outcome, kept) = outcome.unwrap_or((
@@ -1107,34 +1696,95 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
                 name_socket(&mut request, &paths.audio_dir());
                 // A task on the async threads, which live as long as the app: the player is
                 // started from there (see `audio::play`).
-                players.spawn(crate::audio::run(request, player_news.clone()));
+                let id = request.id;
+                let news = player_news.clone();
+                let news_fail = player_news.clone();
+                players.spawn(spawn_guarded_shell_child(
+                    "shell::player",
+                    crate::audio::run(request, news),
+                    news_fail,
+                    move || crate::audio::PlayerUpdate {
+                        id,
+                        event: crate::audio::PlayerEvent::Ended(crate::audio::End::Failed),
+                    },
+                ));
             }
             if let Some(request) = app.take_record_start() {
                 // As the players: the programs are tied to the thread that starts them.
-                recorders.spawn(crate::audio::record::run(request, record_news.clone()));
+                let id = request.id;
+                let news = record_news.clone();
+                let news_fail = record_news.clone();
+                recorders.spawn(spawn_guarded_shell_child(
+                    "shell::recorder",
+                    crate::audio::record::run(request, news),
+                    news_fail,
+                    move || crate::audio::record::RecordUpdate {
+                        id,
+                        event: crate::audio::record::RecordEvent::Failed(
+                            crate::audio::record::Failure::Unexpected,
+                        ),
+                    },
+                ));
             }
-            while players.try_join_next().is_some() {}
-            while recorders.try_join_next().is_some() {}
-            // A transcription's converted sound gets its file next to the fetched one.
+            reap_shell_join_set("shell::player", &mut players);
+            reap_shell_join_set("shell::recorder", &mut recorders);
+            // A transcription's converted sound gets its file next to the fetched one,
+            // created off the UI thread so a slow runtime directory never stalls input.
             for request in app.take_wav_requests() {
-                let wav = crate::audio::TempAudio::create(&request.dir, Some("audio/wav"), &[]);
-                app.on_wav_file(request, wav);
+                spawn_wav_temp_file(request, wav_news.clone(), &mut wav_tasks);
+            }
+            reap_shell_join_set("shell::wav_temp", &mut wav_tasks);
+            for query in app.take_fs_queries() {
+                fs_runner.submit(query);
             }
             for request in app.take_note_starts() {
-                note_programs.spawn(crate::textcmd::run(request, note_news.clone()));
+                let id = request.id;
+                let news = note_news.clone();
+                let news_fail = note_news.clone();
+                note_programs.spawn(spawn_guarded_shell_child(
+                    "shell::note",
+                    crate::textcmd::run(request, news),
+                    news_fail,
+                    move || crate::textcmd::Done {
+                        id,
+                        result: Err(crate::textcmd::Failure::Unexpected),
+                    },
+                ));
             }
-            while note_programs.try_join_next().is_some() {}
+            reap_shell_join_set("shell::note", &mut note_programs);
             if let Some(request) = app.take_summary_start() {
-                summaries.spawn(crate::catchup::run(request, summary_news.clone()));
+                let id = request.id;
+                let news = summary_news.clone();
+                let news_fail = summary_news.clone();
+                summaries.spawn(spawn_guarded_shell_child(
+                    "shell::summary",
+                    crate::catchup::run(request, news),
+                    news_fail,
+                    move || crate::catchup::Done {
+                        id,
+                        outcome: crate::catchup::Outcome::Failed(crate::catchup::Failure::Exit),
+                    },
+                ));
             }
-            while summaries.try_join_next().is_some() {}
+            reap_shell_join_set("shell::summary", &mut summaries);
             for request in app.take_transcode_starts() {
                 // As the players: ffmpeg is tied to the thread that starts it. The
                 // converted video goes into the profile's own folder, on disk.
                 let dir = paths.video_dir();
-                conversions.spawn(crate::transcode::run(request, dir, video_news.clone()));
+                let id = request.id;
+                let news = video_news.clone();
+                let news_fail = video_news.clone();
+                conversions.spawn(spawn_guarded_shell_child(
+                    "shell::transcode",
+                    crate::transcode::run(request, dir, news),
+                    news_fail,
+                    move || crate::transcode::Update {
+                        id,
+                        event: crate::transcode::Event::Failed,
+                    },
+                ));
             }
-            while conversions.try_join_next().is_some() {}
+            reap_shell_join_set("shell::transcode", &mut conversions);
             set_mouse(app.mouse_on())?;
             set_window_title(app.window_title_on())?;
             if app.take_repaint() {
@@ -1200,10 +1850,34 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
                         Some(InputEnd::Failed(err)) => return Err(err.into()),
                     }
                 }
-                Some(event) = external_editor::next_matrix_event(
-                    &mut held_events,
-                    matrix_events.as_mut(),
-                ) => drain_matrix_events(event, &mut held_events, matrix_events.as_mut(), &mut app),
+                event = external_editor::next_matrix_event(
+                    &mut worker.held,
+                    worker.events.as_mut(),
+                ), if worker.alive => match event {
+                    Some(event) => match drain_matrix_events(
+                        event,
+                        &mut worker.held,
+                        worker.events.as_mut(),
+                        &mut app,
+                    ) {
+                        WorkerDrainStop::Continue => {}
+                        WorkerDrainStop::Crashed => {
+                            worker.on_crash(paths, &mut app, Instant::now());
+                        }
+                        WorkerDrainStop::NeedsRestart => {
+                            worker.on_needs_restart(&mut app);
+                        }
+                    },
+                    None => worker.on_crash(paths, &mut app, Instant::now()),
+                },
+                () = wait_deadline(worker.restart_at), if !demo => {
+                    let _ = worker.try_respawn(
+                        paths,
+                        config.secret_store,
+                        &mut app,
+                        Instant::now(),
+                    );
+                }
                 Some(click) = clicked.recv() => app.on_matrix(MatrixEvent::NoticeClicked {
                     room_id: click.room_id,
                     event: click.event,
@@ -1214,12 +1888,19 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
                 Some(done) = summary_back.recv() => app.on_summary(done),
                 Some(update) = video_back.recv() => app.on_transcode(update),
                 Some(update) = record_back.recv() => app.on_recording(update),
+                Some((request, wav)) = wav_back.recv() => app.on_wav_file(request, wav),
+                Some(reply) = fs_back.recv() => app.on_fs_reply(reply),
+                Some(loaded) = drafts_io.next_loaded() => drafts_io.on_loaded(&mut app, loaded),
                 _ = theme_watch.changed() => app.reload_theme(),
                 scheme = scheme_watch.changed() => app.on_color_scheme(scheme),
                 Some(done) = encoded_images.recv() => app.on_image_encoded(done),
                 // Progressive image-encode budget (or overwritten emoji) requested another
                 // frame: yield briefly to input events, then paint without waiting 250 ms.
                 () = rt::sleep(PROGRESSIVE_DRAW_WAIT), if app.dirty => {}
+                _ = wait_deadline(app.fs_query_deadline()) => {
+                    fs_runner.promote_expired();
+                    app.tick_fs_queries();
+                }
                 _ = wait_deadline(app.search_debounce_deadline()) => app.tick_global_search(),
                 _ = wait_deadline(app.user_search_debounce_deadline()) => app.tick_user_search(),
                 _ = wait_deadline(app.dir_search_debounce_deadline()) => app.tick_dir_search(),
@@ -1238,7 +1919,7 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(panic) => {
-            save_draft_after_panic(&mut app, matrix.as_ref(), PANIC_SAVE_WAIT).await;
+            save_draft_after_panic(&mut app, worker.matrix.as_ref(), PANIC_SAVE_WAIT).await;
             std::panic::resume_unwind(panic);
         }
     };
@@ -1264,26 +1945,14 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
     drop(conversions);
     // A summary command that still runs is killed as its task is dropped.
     drop(summaries);
-    // Let the worker finish handing any queued files to the send queue and stop
-    // syncing cleanly, while `app` stays alive so temporary voice and picture files
-    // stay on disk until the worker has read them.
-    if let (Some(matrix), Some(mut events)) = (matrix, matrix_events) {
-        let wait = if app.sends_out() {
-            Duration::from_secs(7)
-        } else {
-            Duration::from_secs(3)
-        };
-        wait_for_text_answers(&mut app, &mut held_events, &mut events, TEXT_ANSWER_WAIT).await;
-        // The worker takes commands in order: the draft is written before it stops.
-        app.shut_down_worker();
-        // Close every command sender so the worker also sees the channel end.
-        drop(matrix);
-        let _ = rt::timeout(
-            wait,
-            drain_at_close(&mut app, &mut held_events, &mut events),
-        )
-        .await;
-    }
+    finish_drafts_and_worker_at_quit(
+        &mut app,
+        worker,
+        drafts_io,
+        &paths.pending_drafts_file(),
+        demo,
+    )
+    .await;
     drop(app);
     crate::audio::remove_leftovers(&paths.audio_dir());
     crate::transcode::remove_leftovers(&paths.video_dir());
@@ -1321,7 +1990,7 @@ async fn save_draft_after_panic(
 async fn wait_for_text_answers(
     app: &mut App,
     held: &mut external_editor::HeldEvents,
-    events: &mut tokio::sync::mpsc::UnboundedReceiver<MatrixEvent>,
+    events: &mut crate::matrix::MatrixEventRx,
     wait: Duration,
 ) {
     let answered = async {
@@ -1340,7 +2009,7 @@ async fn wait_for_text_answers(
 async fn drain_at_close(
     app: &mut App,
     held: &mut external_editor::HeldEvents,
-    events: &mut tokio::sync::mpsc::UnboundedReceiver<MatrixEvent>,
+    events: &mut crate::matrix::MatrixEventRx,
 ) {
     while let Some(event) = external_editor::next_matrix_event(held, Some(&mut *events)).await {
         if matches!(event, MatrixEvent::LoggedOut) {
@@ -1353,6 +2022,64 @@ async fn wait_deadline(deadline: Option<Instant>) {
     match deadline {
         Some(at) => rt::sleep_until(at).await,
         None => std::future::pending().await,
+    }
+}
+
+/// Runs a shell child task (`audio`, `record`, `textcmd`, `catchup`, `transcode`) with
+/// panic recovery so a panic delivers `on_panic()` instead of wedging UI guards.
+async fn spawn_guarded_shell_child<F, T>(
+    label: &'static str,
+    work: F,
+    news: tokio::sync::mpsc::UnboundedSender<T>,
+    on_panic: impl FnOnce() -> T,
+) where
+    F: std::future::Future<Output = ()>,
+{
+    crate::reply_guard::run_or_reply_on_panic(label, work, move || {
+        let _ = news.send(on_panic());
+    })
+    .await;
+}
+
+/// Creates a transcription WAV temp file off the async UI thread via `spawn_blocking`.
+fn spawn_wav_temp_file(
+    request: crate::app::WavRequest,
+    back: tokio::sync::mpsc::UnboundedSender<(
+        crate::app::WavRequest,
+        std::io::Result<crate::audio::TempAudio>,
+    )>,
+    wav_tasks: &mut rt::JoinSet<()>,
+) {
+    wav_tasks.spawn(async move {
+        let dir = request.dir.clone();
+        let wav = tokio::task::spawn_blocking(move || create_wav_temp_file_sync(&dir))
+            .await
+            .unwrap_or_else(|_| Err(std::io::Error::other("wav temp file task failed")));
+        let _ = back.send((request, wav));
+    });
+}
+
+#[cfg(test)]
+static LAST_WAV_THREAD: std::sync::Mutex<Option<std::thread::ThreadId>> =
+    std::sync::Mutex::new(None);
+
+fn create_wav_temp_file_sync(dir: &std::path::Path) -> std::io::Result<crate::audio::TempAudio> {
+    #[cfg(test)]
+    {
+        *crate::locks::lock_or_recover(&LAST_WAV_THREAD) = Some(std::thread::current().id());
+    }
+    crate::audio::TempAudio::create(dir, Some("audio/wav"), &[])
+}
+
+/// Reaps completed shell child tasks, logging a sanitized warning if any panicked past
+/// its inner guard (for example, during drop).
+fn reap_shell_join_set(label: &'static str, set: &mut rt::JoinSet<()>) {
+    while let Some(res) = set.try_join_next() {
+        if let Err(err) = res
+            && err.is_panic()
+        {
+            tracing::warn!(task = label, "shell child task panicked");
+        }
     }
 }
 
@@ -1681,7 +2408,7 @@ mod tests {
         use crate::notify::NotifyIcon;
         let root = crate::notify::tests::TempDir::new("shell-notice-icons");
         let dir = root.0.join("icons");
-        let cache = super::icon_cache::IconCache::new(dir.clone());
+        let cache = std::sync::Arc::new(super::icon_cache::IconCache::new(dir.clone()));
         let tile = NotifyIcon::Tile {
             ch: 'A',
             bg: [10, 20, 30],
@@ -2181,7 +2908,7 @@ mod tests {
         }
         assert_eq!(saved, ["the notes"]);
         assert!(app.texts_out());
-        let (worker, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let (worker, mut events) = crate::matrix::matrix_event_channel();
         worker
             .send(MatrixEvent::FilesSent(send.expect("the files")))
             .unwrap();
@@ -2258,7 +2985,7 @@ mod tests {
         let (sent, saved) = drafts_saved(&mut commands);
         assert_eq!(saved, ["hello"]);
         assert!(app.texts_out());
-        let (worker, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let (worker, mut events) = crate::matrix::matrix_event_channel();
         worker
             .send(MatrixEvent::TextQueued(sent.expect("the message")))
             .unwrap();
@@ -2301,7 +3028,7 @@ mod tests {
         app.composer.set_selection(Some((0, 5)));
         let mut held = super::external_editor::HeldEvents::default();
         held.push(MatrixEvent::LoggedOut);
-        let (worker, mut events) = tokio::sync::mpsc::unbounded_channel::<MatrixEvent>();
+        let (worker, mut events) = crate::matrix::matrix_event_channel();
         drop(worker);
         super::drain_at_close(&mut app, &mut held, &mut events).await;
         assert_eq!(app.composer.selection(), None);
@@ -2335,7 +3062,7 @@ mod tests {
 
         // 1. With no older held events, `first` is coalesced with a newer snapshot of the
         //    same generation already waiting in the channel before `on_matrix` runs.
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = crate::matrix::matrix_event_channel();
         let mut held = super::external_editor::HeldEvents::default();
         let rev_before = app.timeline_rev;
         tx.send(timeline("2", "fresh")).unwrap();
@@ -2397,5 +3124,1238 @@ mod tests {
         assert_eq!(app.timeline_rev, rev_mid + 1);
         assert_eq!(app.rooms[0].typing.as_deref(), Some("bob"));
         assert!(held.is_empty());
+    }
+
+    /// A4-6: A panic inside any shell child runner (`players`, `recorders`, `note_programs`,
+    /// `summaries`, `conversions`) delivers its fallback failure update instead of silently
+    /// leaving `App` guards (like `conversion_refuses_send`) wedged forever.
+    #[tokio::test]
+    async fn shell_child_join_set_panics_deliver_failure_updates() {
+        let mut set = crate::rt::JoinSet::new();
+
+        let (player_tx, mut player_rx) = tokio::sync::mpsc::unbounded_channel();
+        set.spawn(super::spawn_guarded_shell_child(
+            "shell::player",
+            async { panic!("synthetic player panic") },
+            player_tx,
+            || crate::audio::PlayerUpdate {
+                id: 1,
+                event: crate::audio::PlayerEvent::Ended(crate::audio::End::Failed),
+            },
+        ));
+
+        let (record_tx, mut record_rx) = tokio::sync::mpsc::unbounded_channel();
+        set.spawn(super::spawn_guarded_shell_child(
+            "shell::recorder",
+            async { panic!("synthetic recorder panic") },
+            record_tx,
+            || crate::audio::record::RecordUpdate {
+                id: 2,
+                event: crate::audio::record::RecordEvent::Failed(
+                    crate::audio::record::Failure::Capture,
+                ),
+            },
+        ));
+
+        let (note_tx, mut note_rx) = tokio::sync::mpsc::unbounded_channel();
+        set.spawn(super::spawn_guarded_shell_child(
+            "shell::note",
+            async { panic!("synthetic note panic") },
+            note_tx,
+            || crate::textcmd::Done {
+                id: 3,
+                result: Err(crate::textcmd::Failure::Exit(None)),
+            },
+        ));
+
+        let (summary_tx, mut summary_rx) = tokio::sync::mpsc::unbounded_channel();
+        set.spawn(super::spawn_guarded_shell_child(
+            "shell::summary",
+            async { panic!("synthetic summary panic") },
+            summary_tx,
+            || crate::catchup::Done {
+                id: 4,
+                outcome: crate::catchup::Outcome::Failed(crate::catchup::Failure::Exit),
+            },
+        ));
+
+        let (video_tx, mut video_rx) = tokio::sync::mpsc::unbounded_channel();
+        set.spawn(super::spawn_guarded_shell_child(
+            "shell::transcode",
+            async { panic!("synthetic transcode panic") },
+            video_tx,
+            || crate::transcode::Update {
+                id: 5,
+                event: crate::transcode::Event::Failed,
+            },
+        ));
+
+        while set.join_next().await.is_some() {}
+
+        assert!(matches!(
+            player_rx.try_recv().unwrap(),
+            crate::audio::PlayerUpdate {
+                id: 1,
+                event: crate::audio::PlayerEvent::Ended(crate::audio::End::Failed)
+            }
+        ));
+        assert!(matches!(
+            record_rx.try_recv().unwrap(),
+            crate::audio::record::RecordUpdate {
+                id: 2,
+                event: crate::audio::record::RecordEvent::Failed(_)
+            }
+        ));
+        assert!(matches!(
+            note_rx.try_recv().unwrap(),
+            crate::textcmd::Done {
+                id: 3,
+                result: Err(_)
+            }
+        ));
+        assert!(matches!(
+            summary_rx.try_recv().unwrap(),
+            crate::catchup::Done {
+                id: 4,
+                outcome: crate::catchup::Outcome::Failed(_)
+            }
+        ));
+        assert!(matches!(
+            video_rx.try_recv().unwrap(),
+            crate::transcode::Update {
+                id: 5,
+                event: crate::transcode::Event::Failed
+            }
+        ));
+    }
+
+    #[test]
+    fn worker_restart_budget_enforces_three_per_five_minutes_backoff_and_reset() {
+        use super::{Duration, Instant};
+        let mut budget = super::WorkerRestartBudget::default();
+        let t0 = Instant::now();
+        assert_eq!(budget.record_crash(t0), Some(Duration::from_secs(2)));
+        assert_eq!(
+            budget.record_crash(t0 + Duration::from_secs(10)),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(
+            budget.record_crash(t0 + Duration::from_secs(20)),
+            Some(Duration::from_secs(15))
+        );
+        // 4th crash inside 5 minutes exhausts the budget.
+        assert_eq!(budget.record_crash(t0 + Duration::from_secs(30)), None);
+        // Still exhausted at 299s from t0.
+        assert_eq!(budget.record_crash(t0 + Duration::from_secs(299)), None);
+        // At 300s from t0, the t0 entry ages out so one restart slot reopens (3rd-level 15s backoff).
+        assert_eq!(
+            budget.record_crash(t0 + Duration::from_secs(300)),
+            Some(Duration::from_secs(15))
+        );
+        // Once all entries age past 5 minutes, backoff resets back to 2s.
+        assert_eq!(
+            budget.record_crash(t0 + Duration::from_secs(601)),
+            Some(Duration::from_secs(2))
+        );
+        // Explicit manual reset clears the window immediately.
+        budget.reset();
+        assert_eq!(
+            budget.record_crash(t0 + Duration::from_secs(602)),
+            Some(Duration::from_secs(2))
+        );
+    }
+
+    #[test]
+    fn drain_matrix_events_stops_and_reports_worker_crashed() {
+        use super::{App, Config, MatrixEvent};
+        let (handle, _cmds) = crate::matrix::MatrixHandle::for_test();
+        let mut app = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes::default()),
+            Some(handle),
+            crate::theme::ColorScheme::Dark,
+        );
+        let mut held = super::external_editor::HeldEvents::default();
+        let (tx, mut rx) = crate::matrix::matrix_event_channel();
+
+        // Direct WorkerCrashed returns Crashed immediately.
+        assert_eq!(
+            super::drain_matrix_events(
+                MatrixEvent::WorkerCrashed,
+                &mut held,
+                Some(&mut rx),
+                &mut app,
+            ),
+            super::WorkerDrainStop::Crashed
+        );
+
+        // Direct WorkerNeedsRestart returns NeedsRestart immediately.
+        assert_eq!(
+            super::drain_matrix_events(
+                MatrixEvent::WorkerNeedsRestart,
+                &mut held,
+                Some(&mut rx),
+                &mut app,
+            ),
+            super::WorkerDrainStop::NeedsRestart
+        );
+
+        // Queued WorkerCrashed behind another event applies earlier events then returns Crashed.
+        tx.send(MatrixEvent::WorkerCrashed).unwrap();
+        assert_eq!(
+            super::drain_matrix_events(
+                MatrixEvent::Sync(crate::matrix::SyncStatus::Offline),
+                &mut held,
+                Some(&mut rx),
+                &mut app,
+            ),
+            super::WorkerDrainStop::Crashed
+        );
+        assert_eq!(app.sync, Some(crate::matrix::SyncStatus::Offline));
+    }
+
+    /// `WorkerLoopState::on_crash` / `try_respawn_with` enforces
+    /// the `dying_client` drop fence (refusing respawn while the old `Client` stays alive
+    /// and transitioning to `Stopped` once the fence expires, then respawning cleanly once
+    /// the old `Client` actually drops), and enforces the 3-in-5-min restart budget.
+    #[tokio::test]
+    async fn worker_loop_state_fences_respawn_on_live_client_and_enforces_budget() {
+        use super::{App, Config, Duration, Instant, Paths, WORKER_CLIENT_DROP_FENCE};
+
+        let nowhere = std::env::temp_dir().join("matrix-rat-worker-loop-fence");
+        let paths = Paths {
+            config_dir: nowhere.join("config"),
+            data_dir: nowhere.join("data"),
+            log_dir: nowhere.join("log"),
+            runtime_dir: nowhere.join("run"),
+            profile: "test-worker-loop-fence".into(),
+        };
+        let (handle, _cmds) = crate::matrix::MatrixHandle::for_test();
+        let client = matrix_sdk::Client::builder()
+            .homeserver_url("http://127.0.0.1:1")
+            .build()
+            .await
+            .unwrap();
+        handle.client_slot().set_for_test(&client);
+        let (_tx, rx) = crate::matrix::matrix_event_channel();
+
+        let mut app = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes::default()),
+            Some(handle.clone()),
+            crate::theme::ColorScheme::Dark,
+        );
+        let mut worker = super::WorkerLoopState {
+            matrix: Some(handle),
+            events: Some(rx),
+            alive: true,
+            held: super::external_editor::HeldEvents::default(),
+            budget: super::WorkerRestartBudget::default(),
+            restart_at: None,
+            dying_client: None,
+            fence_deadline: None,
+        };
+
+        let t0 = Instant::now();
+        worker.on_crash(&paths, &mut app, t0);
+        assert!(!worker.alive);
+        assert!(app.worker_restarting());
+        assert_eq!(worker.restart_at, Some(t0 + Duration::from_secs(2)));
+
+        // While the previous Client is still strongly referenced, respawn MUST NOT run!
+        let mut spawns = 0usize;
+        let t_backoff = t0 + Duration::from_secs(2);
+        let spawned = worker.try_respawn_with(&paths, &mut app, t_backoff, || {
+            spawns += 1;
+            let (h, _c) = crate::matrix::MatrixHandle::for_test();
+            let (_tx, r) = crate::matrix::matrix_event_channel();
+            (h, r)
+        });
+        assert!(!spawned, "must not respawn while old Client is still alive");
+        assert_eq!(spawns, 0);
+        assert!(
+            worker.restart_at.is_some(),
+            "should schedule brief fence poll"
+        );
+        assert!(app.worker_restarting());
+
+        // Past the 4 s fence deadline with Client still alive -> refuse auto-respawn and
+        // transition directly to Stopped with a truthful manual-restart message.
+        let t_expired = t_backoff + WORKER_CLIENT_DROP_FENCE;
+        let spawned = worker.try_respawn_with(&paths, &mut app, t_expired, || {
+            spawns += 1;
+            let (h, _c) = crate::matrix::MatrixHandle::for_test();
+            let (_tx, r) = crate::matrix::matrix_event_channel();
+            (h, r)
+        });
+        assert!(!spawned);
+        assert_eq!(spawns, 0);
+        assert!(app.worker_stopped());
+        assert!(worker.restart_at.is_none());
+
+        // Once the old Client finally drops, a manual restart succeeds immediately.
+        drop(client);
+        let spawned =
+            worker.try_respawn_with(&paths, &mut app, t_expired + Duration::from_secs(1), || {
+                spawns += 1;
+                let (h, _c) = crate::matrix::MatrixHandle::for_test();
+                let (_tx, r) = crate::matrix::matrix_event_channel();
+                (h, r)
+            });
+        assert!(spawned, "respawn must succeed once previous Client drops");
+        assert_eq!(spawns, 1);
+        assert!(worker.alive);
+        // Finding B: worker counts as Restarting (not live) until LoggedIn arrives!
+        assert!(app.worker_restarting());
+        assert!(!app.worker_live());
+        app.on_matrix(crate::matrix::MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        assert!(app.worker_live());
+
+        // Crash 3 more times inside 5 minutes (4 total) -> budget exhausts into Stopped.
+        worker.on_crash(&paths, &mut app, t0 + Duration::from_secs(10));
+        assert!(app.worker_restarting());
+        worker.on_crash(&paths, &mut app, t0 + Duration::from_secs(20));
+        assert!(app.worker_restarting());
+        worker.on_crash(&paths, &mut app, t0 + Duration::from_secs(30));
+        assert!(app.worker_stopped());
+        assert!(worker.restart_at.is_none());
+    }
+
+    /// Production `spawn_wav_temp_file` (called by `terminal::run`) executes
+    /// `TempAudio::create` off the async UI thread (different `ThreadId` on a
+    /// `current_thread` runtime) and delivers the created file on the reply channel.
+    #[tokio::test(flavor = "current_thread")]
+    async fn spawn_wav_temp_file_runs_off_async_ui_thread() {
+        let dir = std::env::temp_dir().join(format!(
+            "matrix-rat-wav-prod-offload-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        *crate::locks::lock_or_recover(&super::LAST_WAV_THREAD) = None;
+        let ui_thread = std::thread::current().id();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut tasks = crate::rt::JoinSet::new();
+
+        super::spawn_wav_temp_file(
+            crate::app::WavRequest {
+                id: 55,
+                dir: dir.clone(),
+            },
+            tx,
+            &mut tasks,
+        );
+        let (req, created) = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .expect("spawn_wav_temp_file must reply")
+            .expect("channel open");
+        assert_eq!(req.id, 55);
+        let temp = created.expect("TempAudio::create succeeds");
+        assert!(temp.path().exists());
+
+        let worker_thread = crate::locks::lock_or_recover(&super::LAST_WAV_THREAD)
+            .take()
+            .expect("create_wav_temp_file_sync must record its worker thread");
+        assert_ne!(
+            worker_thread, ui_thread,
+            "production spawn_wav_temp_file must run off the async UI thread"
+        );
+        drop(temp);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn manual_restart_during_restarting_window_never_spawns_second_worker() {
+        use super::{App, Config, Duration, Instant, Paths};
+        use crate::action::Action;
+
+        let nowhere = std::env::temp_dir().join("matrix-rat-single-respawn-fence");
+        let paths = Paths {
+            config_dir: nowhere.join("config"),
+            data_dir: nowhere.join("data"),
+            log_dir: nowhere.join("log"),
+            runtime_dir: nowhere.join("run"),
+            profile: "test-single-respawn-fence".into(),
+        };
+        let (handle, _cmds) = crate::matrix::MatrixHandle::for_test();
+        let (_tx, rx) = crate::matrix::matrix_event_channel();
+        let mut app = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes::default()),
+            Some(handle.clone()),
+            crate::theme::ColorScheme::Dark,
+        );
+        let mut worker = super::WorkerLoopState {
+            matrix: Some(handle),
+            events: Some(rx),
+            alive: true,
+            held: super::external_editor::HeldEvents::default(),
+            budget: super::WorkerRestartBudget::default(),
+            restart_at: None,
+            dying_client: None,
+            fence_deadline: None,
+        };
+
+        let t0 = Instant::now();
+        worker.on_crash(&paths, &mut app, t0);
+        assert!(app.worker_restarting());
+        assert!(
+            !app.worker_can_restart(),
+            "manual restart must not be offered during automatic restart backoff"
+        );
+
+        let mut spawns = 0usize;
+        let spawned =
+            worker.try_respawn_with(&paths, &mut app, t0 + Duration::from_secs(2), || {
+                spawns += 1;
+                let (h, _c) = crate::matrix::MatrixHandle::for_test();
+                let (_tx, r) = crate::matrix::matrix_event_channel();
+                (h, r)
+            });
+        assert!(spawned);
+        assert_eq!(spawns, 1);
+        assert!(worker.alive);
+        assert!(app.worker_restarting());
+
+        // While the respawned worker is still starting (before LoggedIn), requesting a
+        // restart via Action OR calling try_respawn_with directly must spawn NO second worker.
+        assert!(
+            !app.worker_can_restart(),
+            "manual restart must stay disabled while respawned worker awaits LoggedIn"
+        );
+        app.perform(Action::RestartWorker);
+        assert!(!app.take_worker_restart_request());
+        let second = worker.try_respawn_with(&paths, &mut app, t0 + Duration::from_secs(3), || {
+            spawns += 1;
+            let (h, _c) = crate::matrix::MatrixHandle::for_test();
+            let (_tx, r) = crate::matrix::matrix_event_channel();
+            (h, r)
+        });
+        assert!(
+            !second,
+            "try_respawn_with must refuse while worker is alive"
+        );
+        assert_eq!(spawns, 1, "exactly one worker must have been spawned");
+    }
+
+    /// What the loop does with `pending-drafts.json` after a `LoggedIn`, to its end: the
+    /// load started, its answer taken, the removal that follows waited for.
+    async fn reconcile_pending_drafts_on_login(app: &mut super::App, path: &std::path::Path) {
+        let mut io = super::PendingDraftsIo::new(path.to_path_buf());
+        io.start_requested(app);
+        if io.in_flight {
+            let loaded = io.next_loaded().await.expect("the load answers");
+            io.on_loaded(app, loaded);
+        }
+        while io.tasks.join_next().await.is_some() {}
+    }
+
+    /// A quit while the worker is down, after a `LoggedIn` whose load of
+    /// `pending-drafts.json` never started (a crash came in the same batch): the quit
+    /// reads the file first and writes back what it held with this run's edit.
+    #[tokio::test]
+    async fn quitting_while_down_keeps_an_unread_drafts_file_with_this_runs_edits() {
+        use super::{App, Config};
+        use crate::matrix::{MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
+
+        let dir = std::env::temp_dir().join(format!(
+            "matrix-rat-pending-drafts-unread-quit-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("pending-drafts.json");
+        let room = |id: &str, name: &str| RoomSummary {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            category: RoomCategory::Room,
+            notifications: 0,
+            preview: None,
+            server_notifications: 0,
+            mention: false,
+            mentions: 0,
+            unread: false,
+            marked_unread: false,
+            avatar: None,
+            alias: None,
+            direct: false,
+            muted: false,
+            encrypted: true,
+            call_participants: 0,
+            lineage: Default::default(),
+        };
+        let app = |rooms: Vec<RoomSummary>| {
+            let (handle, _commands) = MatrixHandle::for_test();
+            let mut app = App::new_in_scheme(
+                &Config::default(),
+                Box::new(crate::storage::MemStorage::default()),
+                Box::new(crate::probes::TestProbes::default()),
+                Some(handle),
+                crate::theme::ColorScheme::Dark,
+            );
+            app.on_matrix(MatrixEvent::LoggedIn {
+                user_id: "@alice:x".to_owned(),
+            });
+            app.on_matrix(MatrixEvent::Rooms(rooms));
+            app
+        };
+
+        // Run 1 quits while down with a draft for B.
+        let mut run1 = app(vec![room("!b:x", "Room B")]);
+        run1.on_worker_crashed(false);
+        run1.composer.set_text("text for B");
+        super::persist_pending_drafts_on_quit(&mut run1, &file).await;
+        assert!(file.exists());
+
+        // Run 2: the crash comes with the `LoggedIn`, so no load starts; an edit in A,
+        // then a quit while still down.
+        let mut run2 = app(vec![room("!a:x", "Room A"), room("!b:x", "Room B")]);
+        run2.on_worker_crashed(false);
+        let mut io = super::PendingDraftsIo::new(file.clone());
+        io.start_requested(&mut run2);
+        assert!(!io.in_flight, "no load while the worker is down");
+        run2.composer.set_text("text for A");
+        io.finish_at_quit(&mut run2).await;
+        super::persist_pending_drafts_on_quit(&mut run2, &file).await;
+
+        let loaded = crate::app::load_pending_drafts_for_user(&file, "@alice:x");
+        let crate::app::PendingDraftsLoad::Ready(mut drafts) = loaded else {
+            panic!("the file must still be Alice's and readable");
+        };
+        drafts.sort_by(|a, b| a.room_id.cmp(&b.room_id));
+        let texts: Vec<(&str, &str)> = drafts
+            .iter()
+            .map(|d| (d.room_id.as_str(), d.text.as_str()))
+            .collect();
+        assert_eq!(texts, vec![("!a:x", "text for A"), ("!b:x", "text for B")]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A load of `pending-drafts.json` that has not come back when the quit is due (a
+    /// slow disk) does not keep this run's drafts from the file: the quit reads it again,
+    /// bounded, and writes it back with this run's edit.
+    #[tokio::test]
+    async fn a_quit_while_the_drafts_file_is_still_loading_reads_it_again() {
+        use super::{App, Config};
+        use crate::matrix::{MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
+
+        let dir = std::env::temp_dir().join(format!(
+            "matrix-rat-pending-drafts-slow-load-quit-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("pending-drafts.json");
+        let room = |id: &str, name: &str| RoomSummary {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            category: RoomCategory::Room,
+            notifications: 0,
+            preview: None,
+            server_notifications: 0,
+            mention: false,
+            mentions: 0,
+            unread: false,
+            marked_unread: false,
+            avatar: None,
+            alias: None,
+            direct: false,
+            muted: false,
+            encrypted: true,
+            call_participants: 0,
+            lineage: Default::default(),
+        };
+        let app = |rooms: Vec<RoomSummary>| {
+            let (handle, _commands) = MatrixHandle::for_test();
+            let mut app = App::new_in_scheme(
+                &Config::default(),
+                Box::new(crate::storage::MemStorage::default()),
+                Box::new(crate::probes::TestProbes::default()),
+                Some(handle),
+                crate::theme::ColorScheme::Dark,
+            );
+            app.on_matrix(MatrixEvent::LoggedIn {
+                user_id: "@alice:x".to_owned(),
+            });
+            app.on_matrix(MatrixEvent::Rooms(rooms));
+            app
+        };
+
+        // Run 1 quits while down with a draft for B.
+        let mut run1 = app(vec![room("!b:x", "Room B")]);
+        run1.on_worker_crashed(false);
+        run1.composer.set_text("text for B");
+        super::persist_pending_drafts_on_quit(&mut run1, &file).await;
+        assert!(file.exists());
+
+        // Run 2 starts its load, which does not come back; it crashes, A is edited, and
+        // the quit comes.
+        let mut run2 = app(vec![room("!a:x", "Room A"), room("!b:x", "Room B")]);
+        let mut io = super::PendingDraftsIo::new(file.clone());
+        assert_eq!(
+            run2.take_pending_drafts_load_user().as_deref(),
+            Some("@alice:x")
+        );
+        io.in_flight = true;
+        run2.on_worker_crashed(false);
+        run2.composer.set_text("text for A");
+        io.finish_at_quit(&mut run2).await;
+        super::persist_pending_drafts_on_quit(&mut run2, &file).await;
+
+        let crate::app::PendingDraftsLoad::Ready(mut drafts) =
+            crate::app::load_pending_drafts_for_user(&file, "@alice:x")
+        else {
+            panic!("the file must still be Alice's and readable");
+        };
+        drafts.sort_by(|a, b| a.room_id.cmp(&b.room_id));
+        let texts: Vec<(&str, &str)> = drafts
+            .iter()
+            .map(|d| (d.room_id.as_str(), d.text.as_str()))
+            .collect();
+        assert_eq!(texts, vec![("!a:x", "text for A"), ("!b:x", "text for B")]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Messages out when the worker crashes come back as the crash's rescue gives them,
+    /// not one by one as the stopped work answers: the oldest on top, with one toast that
+    /// says they were kept. The answers come between the worker's word that it crashes
+    /// and `WorkerCrashed`, and go through the loop's drain like any.
+    #[tokio::test]
+    async fn messages_out_at_a_crash_come_back_oldest_on_top_with_one_toast() {
+        use super::{App, Config, Duration, Instant, Paths};
+        use crate::matrix::{MatrixCmd, MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
+
+        let nowhere = std::env::temp_dir().join("matrix-rat-crash-answers-oldest-first");
+        let paths = Paths {
+            config_dir: nowhere.join("config"),
+            data_dir: nowhere.join("data"),
+            log_dir: nowhere.join("log"),
+            runtime_dir: nowhere.join("run"),
+            profile: "test-crash-answers".into(),
+        };
+        let (handle, mut commands) = MatrixHandle::for_test();
+        let mut app = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes::default()),
+            Some(handle.clone()),
+            crate::theme::ColorScheme::Dark,
+        );
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        app.on_matrix(MatrixEvent::Rooms(vec![RoomSummary {
+            id: "!a:x".to_owned(),
+            name: "Room A".to_owned(),
+            category: RoomCategory::Room,
+            notifications: 0,
+            preview: None,
+            server_notifications: 0,
+            mention: false,
+            mentions: 0,
+            unread: false,
+            marked_unread: false,
+            avatar: None,
+            alias: None,
+            direct: false,
+            muted: false,
+            encrypted: true,
+            call_participants: 0,
+            lineage: Default::default(),
+        }]));
+        let mut sent = Vec::new();
+        for message in ["first", "second"] {
+            app.composer.set_text(message);
+            app.perform(crate::action::Action::Send);
+            while let Ok(command) = commands.try_recv() {
+                if let MatrixCmd::Send { send, .. } = command {
+                    sent.push(send);
+                }
+            }
+        }
+        assert_eq!(sent.len(), 2);
+        assert!(app.composer.is_empty());
+
+        // The stopped work answers oldest first, as the timelines' queued work is dropped.
+        let (events_tx, events) = crate::matrix::matrix_event_channel();
+        for event in [
+            MatrixEvent::WorkerCrashing,
+            MatrixEvent::TextNotSent {
+                send: sent[0],
+                reason: "The connection stopped before it was sent".to_owned(),
+            },
+            MatrixEvent::TextNotSent {
+                send: sent[1],
+                reason: "The connection stopped before it was sent".to_owned(),
+            },
+            MatrixEvent::WorkerCrashed,
+        ] {
+            events_tx.send(event).unwrap();
+        }
+        let mut worker = super::WorkerLoopState {
+            matrix: Some(handle),
+            events: Some(events),
+            alive: true,
+            held: super::external_editor::HeldEvents::default(),
+            budget: super::WorkerRestartBudget::default(),
+            restart_at: None,
+            dying_client: None,
+            fence_deadline: None,
+        };
+        let first = worker
+            .events
+            .as_mut()
+            .unwrap()
+            .try_recv()
+            .expect("the first event");
+        let stop = super::drain_matrix_events_with(
+            first,
+            &mut worker.held,
+            worker.events.as_mut(),
+            &mut app,
+            super::DRAIN_MAX_MATRIX,
+            Duration::from_secs(5),
+        );
+        assert!(matches!(stop, super::WorkerDrainStop::Crashed));
+        worker.on_crash(&paths, &mut app, Instant::now());
+
+        assert_eq!(app.composer.text(), "first\n\nsecond");
+        assert_eq!(
+            app.toast.as_ref().map(|(text, _)| text.as_str()),
+            Some("Connection stopped unexpectedly; restarting (unsent message kept)")
+        );
+    }
+
+    /// A quit after a crash whose `WorkerCrashed` has not come yet (it waits until the
+    /// stores' files close, up to seconds) writes the open draft to
+    /// `pending-drafts.json`: the worker's command channel is closed, so the save the
+    /// quit would send there is lost. The messages the worker said the send queue holds,
+    /// held or still in the channel, are not written with it.
+    #[tokio::test]
+    async fn a_quit_before_a_crash_is_told_keeps_the_open_draft() {
+        use super::{App, Config};
+        use crate::matrix::{MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
+
+        let dir = std::env::temp_dir().join(format!(
+            "matrix-rat-pending-drafts-untold-crash-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("pending-drafts.json");
+        let (handle, commands) = MatrixHandle::for_test();
+        let mut app = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes::default()),
+            Some(handle.clone()),
+            crate::theme::ColorScheme::Dark,
+        );
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        app.on_matrix(MatrixEvent::Rooms(vec![RoomSummary {
+            id: "!a:x".to_owned(),
+            name: "Room A".to_owned(),
+            category: RoomCategory::Room,
+            notifications: 0,
+            preview: None,
+            server_notifications: 0,
+            mention: false,
+            mentions: 0,
+            unread: false,
+            marked_unread: false,
+            avatar: None,
+            alias: None,
+            direct: false,
+            muted: false,
+            encrypted: true,
+            call_participants: 0,
+            lineage: Default::default(),
+        }]));
+        // Two messages went before the crash, as the worker said: one answer held, one
+        // still in the channel.
+        let mut commands = commands;
+        let mut sent = Vec::new();
+        for message in ["see you at eight", "bring the keys"] {
+            app.composer.set_text(message);
+            app.perform(crate::action::Action::Send);
+            while let Ok(command) = commands.try_recv() {
+                if let crate::matrix::MatrixCmd::Send { send, .. } = command {
+                    sent.push(send);
+                }
+            }
+        }
+        assert_eq!(sent.len(), 2);
+        app.composer.set_text("half-written reply");
+        // The worker crashed: its command receiver went with the unwind, and the event
+        // that tells it has not come.
+        drop(commands);
+        let (events_tx, events) = crate::matrix::matrix_event_channel();
+        let mut held = super::external_editor::HeldEvents::default();
+        held.push(MatrixEvent::TextQueued(sent[0]));
+        let _ = events_tx.send(MatrixEvent::TextQueued(sent[1]));
+        drop(events_tx);
+        let worker = super::WorkerLoopState {
+            matrix: Some(handle),
+            events: Some(events),
+            alive: true,
+            held,
+            budget: super::WorkerRestartBudget::default(),
+            restart_at: None,
+            dying_client: None,
+            fence_deadline: None,
+        };
+        let io = super::PendingDraftsIo::new(file.clone());
+        super::finish_drafts_and_worker_at_quit(&mut app, worker, io, &file, false).await;
+
+        let crate::app::PendingDraftsLoad::Ready(drafts) =
+            crate::app::load_pending_drafts_for_user(&file, "@alice:x")
+        else {
+            panic!("the open draft must be written at quit");
+        };
+        let texts: Vec<(&str, &str)> = drafts
+            .iter()
+            .map(|d| (d.room_id.as_str(), d.text.as_str()))
+            .collect();
+        assert_eq!(texts, vec![("!a:x", "half-written reply")]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn pending_drafts_shell_lifecycle_survives_blocked_reauth_early_quit_and_flushes_on_login()
+     {
+        use super::{App, Config};
+        use crate::matrix::{
+            Hold, MatrixCmd, MatrixEvent, MatrixHandle, RoomCategory, RoomSummary,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "matrix-rat-pending-drafts-shell-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("pending-drafts.json");
+
+        let make_rooms = || {
+            vec![RoomSummary {
+                id: "!a:x".to_owned(),
+                name: "Room A".to_owned(),
+                category: RoomCategory::Room,
+                notifications: 0,
+                preview: None,
+                server_notifications: 0,
+                mention: false,
+                mentions: 0,
+                unread: false,
+                marked_unread: false,
+                avatar: None,
+                alias: None,
+                direct: false,
+                muted: false,
+                encrypted: true,
+                call_participants: 0,
+                lineage: Default::default(),
+            }]
+        };
+
+        // Run 1: crash, type offline draft, quit -> persisted with @alice:x owner.
+        let (h1, _c1) = MatrixHandle::for_test();
+        let mut app1 = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes::default()),
+            Some(h1),
+            crate::theme::ColorScheme::Dark,
+        );
+        app1.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        app1.on_matrix(MatrixEvent::Rooms(make_rooms()));
+        app1.on_worker_crashed(false);
+        app1.composer.set_text("unsent draft text");
+        super::persist_pending_drafts_on_quit(&mut app1, &file).await;
+        let saved_bytes = std::fs::read(&file).expect("file written at quit");
+
+        // Run 2a: Blocked { Newer } + quit -> file untouched byte-for-byte.
+        let (h2, _c2) = MatrixHandle::for_test();
+        let mut app2 = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes::default()),
+            Some(h2),
+            crate::theme::ColorScheme::Dark,
+        );
+        app2.on_matrix(MatrixEvent::Blocked {
+            hold: Hold::Newer,
+            reason: "newer version".to_owned(),
+        });
+        reconcile_pending_drafts_on_login(&mut app2, &file).await;
+        super::persist_pending_drafts_on_quit(&mut app2, &file).await;
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            saved_bytes,
+            "Blocked{{Newer}} must leave pending-drafts.json untouched"
+        );
+
+        // Run 2b: Quit before LoggedIn -> file untouched.
+        let (h3, _c3) = MatrixHandle::for_test();
+        let mut app3 = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes::default()),
+            Some(h3),
+            crate::theme::ColorScheme::Dark,
+        );
+        reconcile_pending_drafts_on_login(&mut app3, &file).await;
+        super::persist_pending_drafts_on_quit(&mut app3, &file).await;
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            saved_bytes,
+            "quitting before LoggedIn must leave pending-drafts.json untouched"
+        );
+
+        // Run 2c: Different account (@bob:x) logs in -> does NOT flush Alice's drafts and
+        // does NOT delete Alice's file.
+        let (h4, mut c4) = MatrixHandle::for_test();
+        let mut app4 = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes::default()),
+            Some(h4),
+            crate::theme::ColorScheme::Dark,
+        );
+        app4.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@bob:x".to_owned(),
+        });
+        reconcile_pending_drafts_on_login(&mut app4, &file).await;
+        let mut bob_drafts = Vec::new();
+        while let Ok(cmd) = c4.try_recv() {
+            if let MatrixCmd::SaveDraft { text, .. } = cmd {
+                bob_drafts.push(text);
+            }
+        }
+        assert!(
+            bob_drafts.is_empty(),
+            "different account must never receive Alice's drafts: {bob_drafts:?}"
+        );
+        assert!(file.exists(), "Alice's file must stay on disk for @alice:x");
+
+        // Run 2d: @alice:x logs in -> flushed to live worker, applied to composer, then deleted.
+        let (h5, mut c5) = MatrixHandle::for_test();
+        let mut app5 = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes::default()),
+            Some(h5),
+            crate::theme::ColorScheme::Dark,
+        );
+        app5.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        app5.on_matrix(MatrixEvent::Rooms(make_rooms()));
+        reconcile_pending_drafts_on_login(&mut app5, &file).await;
+        assert!(
+            !file.exists(),
+            "pending-drafts.json must be removed once flushed to @alice:x"
+        );
+        let mut alice_drafts = Vec::new();
+        while let Ok(cmd) = c5.try_recv() {
+            if let MatrixCmd::SaveDraft { room_id, text } = cmd {
+                alice_drafts.push((room_id, text));
+            }
+        }
+        assert_eq!(
+            alice_drafts,
+            vec![("!a:x".to_owned(), "unsent draft text".to_owned())]
+        );
+        assert_eq!(app5.composer.text(), "unsent draft text");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn finish_worker_shutdown_waits_for_alive_dying_client_slot_within_bound() {
+        use super::{App, Config, Duration, Instant};
+
+        let dir =
+            std::env::temp_dir().join(format!("matrix-rat-quit-slot-wait-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let drafts_path = dir.join("pending-drafts.json");
+
+        // 1. Dying client drops after 60 ms -> shutdown waits until it actually drops.
+        let (handle, _cmds) = crate::matrix::MatrixHandle::for_test();
+        let client = matrix_sdk::Client::builder()
+            .homeserver_url("http://127.0.0.1:1")
+            .build()
+            .await
+            .unwrap();
+        let slot = handle.client_slot();
+        slot.set_for_test(&client);
+        let mut app = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes::default()),
+            None,
+            crate::theme::ColorScheme::Dark,
+        );
+        let worker = super::WorkerLoopState {
+            matrix: None,
+            events: None,
+            alive: false,
+            held: super::external_editor::HeldEvents::default(),
+            budget: super::WorkerRestartBudget::default(),
+            restart_at: None,
+            dying_client: Some(slot.clone()),
+            fence_deadline: None,
+        };
+        let dropper = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            drop(client);
+        });
+        let started = Instant::now();
+        super::finish_worker_shutdown(&mut app, worker, &drafts_path, true, Duration::from_secs(2))
+            .await;
+        dropper.await.unwrap();
+        assert!(
+            !slot.is_alive(),
+            "quit tail must wait until the dying Client drops"
+        );
+        assert!(
+            started.elapsed() >= Duration::from_millis(50),
+            "quit tail returned before dying Client dropped"
+        );
+
+        // 2. Stuck client never drops -> shutdown finishes within the bound.
+        let (handle2, _cmds2) = crate::matrix::MatrixHandle::for_test();
+        let stuck_client = matrix_sdk::Client::builder()
+            .homeserver_url("http://127.0.0.1:1")
+            .build()
+            .await
+            .unwrap();
+        let slot2 = handle2.client_slot();
+        slot2.set_for_test(&stuck_client);
+        let worker2 = super::WorkerLoopState {
+            matrix: None,
+            events: None,
+            alive: false,
+            held: super::external_editor::HeldEvents::default(),
+            budget: super::WorkerRestartBudget::default(),
+            restart_at: None,
+            dying_client: Some(slot2.clone()),
+            fence_deadline: None,
+        };
+        let bounded_start = Instant::now();
+        super::finish_worker_shutdown(
+            &mut app,
+            worker2,
+            &drafts_path,
+            true,
+            Duration::from_millis(120),
+        )
+        .await;
+        assert!(slot2.is_alive());
+        assert!(
+            bounded_start.elapsed() < Duration::from_secs(1),
+            "quit wait on stuck dying Client must remain bounded"
+        );
+        drop(stuck_client);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The quit write sweeps cut-off write halves itself, once it has written (and also
+    /// when it has nothing to write): a sweep after a timed-out write could take the half
+    /// of a write still running.
+    #[tokio::test]
+    async fn the_quit_write_sweeps_cut_off_halves_after_writing() {
+        use super::{App, Config};
+        use crate::matrix::{MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
+
+        let dir = std::env::temp_dir().join(format!(
+            "matrix-rat-pending-drafts-quit-halves-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("pending-drafts.json");
+        let half = dir.join("pending-drafts.json.99999-0.new");
+
+        // Nothing to write: the half still goes.
+        std::fs::write(&half, b"half-written-secret").unwrap();
+        let mut idle = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes::default()),
+            None,
+            crate::theme::ColorScheme::Dark,
+        );
+        super::persist_pending_drafts_on_quit(&mut idle, &file).await;
+        assert!(!half.exists());
+        assert!(!file.exists());
+
+        // A draft to write: written, and the half gone.
+        std::fs::write(&half, b"half-written-secret").unwrap();
+        let (handle, _commands) = MatrixHandle::for_test();
+        let mut app = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes::default()),
+            Some(handle),
+            crate::theme::ColorScheme::Dark,
+        );
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        app.on_matrix(MatrixEvent::Rooms(vec![RoomSummary {
+            id: "!a:x".to_owned(),
+            name: "Room A".to_owned(),
+            category: RoomCategory::Room,
+            notifications: 0,
+            preview: None,
+            server_notifications: 0,
+            mention: false,
+            mentions: 0,
+            unread: false,
+            marked_unread: false,
+            avatar: None,
+            alias: None,
+            direct: false,
+            muted: false,
+            encrypted: true,
+            call_participants: 0,
+            lineage: Default::default(),
+        }]));
+        app.on_worker_crashed(false);
+        app.composer.set_text("offline text");
+        super::persist_pending_drafts_on_quit(&mut app, &file).await;
+        assert!(!half.exists());
+        assert!(matches!(
+            crate::app::load_pending_drafts_for_user(&file, "@alice:x"),
+            crate::app::PendingDraftsLoad::Ready(drafts) if drafts.len() == 1
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An applied drafts file in a folder that takes no new names (so it can be neither
+    /// removed nor set aside) is emptied where it is: the next run applies nothing again.
+    #[test]
+    fn an_applied_drafts_file_that_cannot_be_removed_or_set_aside_is_emptied_in_place() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "matrix-rat-pending-drafts-read-only-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("pending-drafts.json");
+        std::fs::write(
+            &file,
+            br#"{"version":1,"owner":"@alice:x","drafts":[{"room_id":"!a:x","thread":null,"text":"already in the store"}]}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            crate::app::load_pending_drafts_for_user(&file, "@alice:x"),
+            crate::app::PendingDraftsLoad::Ready(drafts) if drafts.len() == 1
+        ));
+        let mode = |mode: u32| {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(0o500);
+        // A user the folder's mode does not stop (root) can remove the file: nothing to
+        // test then.
+        if std::fs::write(dir.join("probe"), b"").is_ok() {
+            mode(0o700);
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        super::remove_or_set_aside_pending_drafts_sync(&file, "@alice:x");
+        mode(0o700);
+        match crate::app::load_pending_drafts_for_user(&file, "@alice:x") {
+            crate::app::PendingDraftsLoad::Ready(drafts) => assert!(drafts.is_empty()),
+            _ => panic!("the file must stay Alice's, holding no draft"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_drafts_timeout_locks_file_and_startup_sweeps_written_halves() {
+        use super::{App, Config};
+        use crate::matrix::{MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
+
+        let dir = std::env::temp_dir().join(format!(
+            "matrix-rat-drafts-timeout-halves-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("pending-drafts.json");
+        let half = dir.join("pending-drafts.json.99999-0.new");
+        std::fs::write(&file, b"existing-unread").unwrap();
+        std::fs::write(&half, b"half-written-secret").unwrap();
+
+        // Startup sweep removes cut-off `.new` halves while leaving `pending-drafts.json` alone.
+        crate::storage::remove_written_halves(&file);
+        assert!(
+            !half.exists(),
+            "cut-off write half must be swept at startup"
+        );
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            b"existing-unread",
+            "startup sweep must leave pending-drafts.json untouched"
+        );
+
+        // Timed-out load marks the file locked so quit will NOT overwrite unread drafts.
+        let (h, _c) = MatrixHandle::for_test();
+        let mut app = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            Box::new(crate::probes::TestProbes::default()),
+            Some(h),
+            crate::theme::ColorScheme::Dark,
+        );
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        app.on_matrix(MatrixEvent::Rooms(vec![RoomSummary {
+            id: "!a:x".to_owned(),
+            name: "Room A".to_owned(),
+            category: RoomCategory::Room,
+            notifications: 0,
+            preview: None,
+            server_notifications: 0,
+            mention: false,
+            mentions: 0,
+            unread: false,
+            marked_unread: false,
+            avatar: None,
+            alias: None,
+            direct: false,
+            muted: false,
+            encrypted: true,
+            call_participants: 0,
+            lineage: Default::default(),
+        }]));
+        assert!(!super::apply_loaded_pending_drafts(
+            &mut app,
+            "@alice:x",
+            Err(())
+        ));
+        app.on_worker_crashed(false);
+        app.composer.set_text("new offline text");
+        assert!(
+            app.take_unsaved_drafts_for_quit().is_none(),
+            "timed-out read must lock file so quit never overwrites unread drafts"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -349,7 +349,7 @@ const POLL: Duration = Duration::from_secs(30);
 /// Lives as long as a session.
 pub struct Devices {
     client: Client,
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     watcher: Option<JoinHandle<()>>,
     /// Asks the watcher to look again.
     refresh: Arc<Notify>,
@@ -359,7 +359,7 @@ pub struct Devices {
 }
 
 impl Devices {
-    pub fn new(client: Client, events: UnboundedSender<MatrixEvent>) -> Self {
+    pub fn new(client: Client, events: crate::matrix::MatrixEventTx) -> Self {
         let (imported_tx, imported_rx) = unbounded_channel();
         Self {
             client,
@@ -394,7 +394,12 @@ impl Devices {
                     old.abort();
                 }
                 if let Some(id) = watch_id {
-                    self.watcher = Some(rt::spawn(watch(client, self.events.clone(), refresh, id)));
+                    let events = self.events.clone();
+                    self.watcher = Some(rt::spawn(run_guarded_devices_watch(
+                        id,
+                        events.clone(),
+                        watch(client, events, refresh, id),
+                    )));
                 }
             }
             DevicesCmd::Rename {
@@ -402,56 +407,82 @@ impl Devices {
                 device_id,
                 name,
             } => {
-                self.tasks.spawn(async move {
-                    let device: OwnedDeviceId = device_id.into();
-                    let result = client
-                        .rename_device(&device, name.trim())
-                        .await
-                        .map(|_| ())
-                        .map_err(|err| format!("Could not rename the session: {err}"));
-                    // (What went wrong is told to the user; its text can name
-                    // sessions and servers and stays out of the log.)
-                    if result.is_err() {
-                        tracing::warn!("a session could not be renamed");
-                    }
-                    send(DevicesEvent::Renamed { request, result });
-                    refresh.notify_one();
-                });
+                self.spawn_guarded_task(
+                    "devices::rename",
+                    async move {
+                        let device: OwnedDeviceId = device_id.into();
+                        let result = client
+                            .rename_device(&device, name.trim())
+                            .await
+                            .map(|_| ())
+                            .map_err(|err| format!("Could not rename the session: {err}"));
+                        // (What went wrong is told to the user; its text can name
+                        // sessions and servers and stays out of the log.)
+                        if result.is_err() {
+                            tracing::warn!("a session could not be renamed");
+                        }
+                        send(DevicesEvent::Renamed { request, result });
+                        refresh.notify_one();
+                    },
+                    move || DevicesEvent::Renamed {
+                        request,
+                        result: Err("Could not rename the session".to_owned()),
+                    },
+                    None,
+                );
             }
             DevicesCmd::SignOut {
                 request,
                 device_id,
                 password,
             } => {
-                self.tasks.spawn(async move {
-                    let outcome = sign_out(&client, &device_id, password).await;
-                    if matches!(outcome, SignOutOutcome::Failed(_)) {
-                        tracing::warn!("a session could not be signed out");
-                    }
-                    if outcome == SignOutOutcome::Done {
-                        // The crypto store forgets the device when the keys are
-                        // fetched again.
-                        if let Some(user) = client.user_id() {
-                            let _ = client.encryption().request_user_identity(user).await;
+                self.spawn_guarded_task(
+                    "devices::sign_out",
+                    async move {
+                        let outcome = sign_out(&client, &device_id, password).await;
+                        if matches!(outcome, SignOutOutcome::Failed(_)) {
+                            tracing::warn!("a session could not be signed out");
                         }
-                    }
-                    send(DevicesEvent::SignedOut { request, outcome });
-                    refresh.notify_one();
-                });
+                        if outcome == SignOutOutcome::Done {
+                            // The crypto store forgets the device when the keys are
+                            // fetched again.
+                            if let Some(user) = client.user_id() {
+                                let _ = client.encryption().request_user_identity(user).await;
+                            }
+                        }
+                        send(DevicesEvent::SignedOut { request, outcome });
+                        refresh.notify_one();
+                    },
+                    move || DevicesEvent::SignedOut {
+                        request,
+                        outcome: SignOutOutcome::Failed(
+                            "Could not sign out the session".to_owned(),
+                        ),
+                    },
+                    None,
+                );
             }
             DevicesCmd::ExportKeys {
                 request,
                 path,
                 passphrase,
             } => {
-                self.tasks.spawn(async move {
-                    let result = export_keys(&client, path, passphrase).await;
-                    // (The reason names the file; it is shown, not logged.)
-                    if result.is_err() {
-                        tracing::warn!("the message keys could not be exported");
-                    }
-                    send(DevicesEvent::Exported { request, result });
-                });
+                self.spawn_guarded_task(
+                    "devices::export_keys",
+                    async move {
+                        let result = export_keys(&client, path, passphrase).await;
+                        // (The reason names the file; it is shown, not logged.)
+                        if result.is_err() {
+                            tracing::warn!("the message keys could not be exported");
+                        }
+                        send(DevicesEvent::Exported { request, result });
+                    },
+                    move || DevicesEvent::Exported {
+                        request,
+                        result: Err("Could not export the message keys".to_owned()),
+                    },
+                    None,
+                );
             }
             DevicesCmd::ImportKeys {
                 request,
@@ -459,32 +490,64 @@ impl Devices {
                 passphrase,
             } => {
                 let imported = self.imported_tx.clone();
-                self.tasks.spawn(async move {
-                    let result = import_keys(&client, path, passphrase).await;
-                    match &result {
-                        Ok(_) => {
-                            let _ = imported.send(());
+                self.spawn_guarded_task(
+                    "devices::import_keys",
+                    async move {
+                        let result = import_keys(&client, path, passphrase).await;
+                        match &result {
+                            Ok(_) => {
+                                let _ = imported.send(());
+                            }
+                            Err(_) => {
+                                tracing::warn!("the message keys could not be imported")
+                            }
                         }
-                        Err(_) => tracing::warn!("the message keys could not be imported"),
-                    }
-                    send(DevicesEvent::Imported { request, result });
-                    // A backup takes the new keys up.
-                    refresh.notify_one();
-                });
+                        send(DevicesEvent::Imported { request, result });
+                        // A backup takes the new keys up.
+                        refresh.notify_one();
+                    },
+                    move || DevicesEvent::Imported {
+                        request,
+                        result: Err("Could not import the message keys".to_owned()),
+                    },
+                    None,
+                );
             }
             DevicesCmd::SetUpRecovery { request, password } => {
-                self.tasks.spawn(async move {
-                    let outcome = recovery::set_up(&client, password).await;
-                    send(DevicesEvent::Recovery { request, outcome });
-                    refresh.notify_one();
-                });
+                let refresh_fail = refresh.clone();
+                self.spawn_guarded_task(
+                    "devices::set_up_recovery",
+                    async move {
+                        let outcome = recovery::set_up(&client, password).await;
+                        send(DevicesEvent::Recovery { request, outcome });
+                        refresh.notify_one();
+                    },
+                    move || DevicesEvent::Recovery {
+                        request,
+                        outcome: RecoveryOutcome::Failed(
+                            "Setting up recovery failed unexpectedly.".to_owned(),
+                        ),
+                    },
+                    Some(refresh_fail),
+                );
             }
             DevicesCmd::ResetRecoveryKey { request } => {
-                self.tasks.spawn(async move {
-                    let outcome = recovery::reset_key(&client).await;
-                    send(DevicesEvent::Recovery { request, outcome });
-                    refresh.notify_one();
-                });
+                let refresh_fail = refresh.clone();
+                self.spawn_guarded_task(
+                    "devices::reset_recovery_key",
+                    async move {
+                        let outcome = recovery::reset_key(&client).await;
+                        send(DevicesEvent::Recovery { request, outcome });
+                        refresh.notify_one();
+                    },
+                    move || DevicesEvent::Recovery {
+                        request,
+                        outcome: RecoveryOutcome::Failed(
+                            "Resetting the recovery key failed unexpectedly.".to_owned(),
+                        ),
+                    },
+                    Some(refresh_fail),
+                );
             }
             DevicesCmd::SaveRecoveryKey {
                 request,
@@ -492,10 +555,18 @@ impl Devices {
                 name,
                 text,
             } => {
-                self.tasks.spawn(async move {
-                    let result = recovery::save_key(dir, name, text).await;
-                    send(DevicesEvent::RecoveryKeySaved { request, result });
-                });
+                self.spawn_guarded_task(
+                    "devices::save_recovery_key",
+                    async move {
+                        let result = recovery::save_key(dir, name, text).await;
+                        send(DevicesEvent::RecoveryKeySaved { request, result });
+                    },
+                    move || DevicesEvent::RecoveryKeySaved {
+                        request,
+                        result: Err("Could not save the recovery key.".to_owned()),
+                    },
+                    None,
+                );
             }
             DevicesCmd::DismissRecoveryHint => {
                 self.tasks.spawn(async move {
@@ -508,6 +579,54 @@ impl Devices {
                 });
             }
         }
+    }
+
+    /// Spawns a guarded devices request task that emits `on_panic()` (and notifies
+    /// `refresh` if provided) when `work` panics (`A4-6`).
+    #[cfg(not(target_family = "wasm"))]
+    fn spawn_guarded_task<F, P>(
+        &mut self,
+        label: &'static str,
+        work: F,
+        on_panic: P,
+        refresh_on_panic: Option<Arc<Notify>>,
+    ) where
+        F: std::future::Future<Output = ()> + Send + 'static,
+        P: FnOnce() -> DevicesEvent + Send + 'static,
+    {
+        let events = self.events.clone();
+        self.tasks.spawn(async move {
+            crate::reply_guard::run_or_reply_on_panic(label, work, move || {
+                let _ = events.send(MatrixEvent::Devices(on_panic()));
+                if let Some(refresh) = refresh_on_panic {
+                    refresh.notify_one();
+                }
+            })
+            .await;
+        });
+    }
+
+    #[cfg(target_family = "wasm")]
+    fn spawn_guarded_task<F, P>(
+        &mut self,
+        label: &'static str,
+        work: F,
+        on_panic: P,
+        refresh_on_panic: Option<Arc<Notify>>,
+    ) where
+        F: std::future::Future<Output = ()> + 'static,
+        P: FnOnce() -> DevicesEvent + 'static,
+    {
+        let events = self.events.clone();
+        self.tasks.spawn(async move {
+            crate::reply_guard::run_or_reply_on_panic(label, work, move || {
+                let _ = events.send(MatrixEvent::Devices(on_panic()));
+                if let Some(refresh) = refresh_on_panic {
+                    refresh.notify_one();
+                }
+            })
+            .await;
+        });
     }
 
     /// Finds out, once, whether the app may offer to set up recovery: tells it with
@@ -544,6 +663,21 @@ impl Drop for Devices {
     }
 }
 
+/// Panic-guarded wrapper for `Devices`'s sessions watcher.
+async fn run_guarded_devices_watch(
+    watch_id: u64,
+    events: crate::matrix::MatrixEventTx,
+    work: impl std::future::Future<Output = ()>,
+) {
+    crate::reply_guard::run_or_reply_on_panic("devices::watch", work, move || {
+        let _ = events.send(MatrixEvent::Devices(DevicesEvent::List {
+            watch: watch_id,
+            list: Err("Session updates stopped unexpectedly.".to_owned()),
+        }));
+    })
+    .await;
+}
+
 /// Sends the list of sessions and the state of the backup, now and whenever they may
 /// have changed, until it is aborted. Everything it sends carries `id`.
 ///
@@ -556,7 +690,7 @@ impl Drop for Devices {
 /// news is not recognisable and waits for the clock.
 async fn watch(
     client: Client,
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     refresh: Arc<Notify>,
     id: u64,
 ) {
@@ -1187,7 +1321,7 @@ mod tests {
         use crate::matrix::spaces::fake;
         let server = fake::Server::start(serde_json::json!({})).await;
         let client = fake::client(&server).await;
-        let (events, _shown) = unbounded_channel();
+        let (events, _shown) = crate::matrix::matrix_event_channel();
         let mut serve = Devices::new(client.clone(), events.clone());
         serve.offer_recovery_hint(&WorkerOptions::agent(SecretStoreMode::File));
         // Nothing started: no request, no wait.
@@ -1464,7 +1598,6 @@ mod tests {
     // `verify::tests::new_account`) and ends every session it began.
 
     use matrix_sdk::config::SyncSettings;
-    use tokio::sync::mpsc::UnboundedReceiver;
 
     use crate::matrix::verify::tests::{
         came, first_device, homeserver, new_account, trace, wait_for, worker_paths,
@@ -1513,7 +1646,7 @@ mod tests {
     }
 
     /// Ends a worker's session on the server and stops the worker.
-    async fn log_out(handle: MatrixHandle, mut events: UnboundedReceiver<MatrixEvent>) {
+    async fn log_out(handle: MatrixHandle, mut events: crate::matrix::MatrixEventRx) {
         handle.send(MatrixCmd::Logout);
         // The app is told, for what it keeps, before the login form is asked for.
         wait_for(&mut events, "the logout", |e| {
@@ -2104,5 +2237,56 @@ mod tests {
         log_out(b, events).await;
         tidy(a, Some(room)).await;
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Panics inside `Devices` tasks and the sessions watcher emit their error
+    /// replies so modal busy states and `recovery_request` guards never wedge.
+    #[tokio::test]
+    async fn panicking_devices_watch_and_tasks_emit_fallbacks() {
+        let client = Client::builder()
+            .homeserver_url("http://127.0.0.1:1")
+            .build()
+            .await
+            .unwrap();
+        let (tx, mut rx) = crate::matrix::matrix_event_channel();
+        let mut devices = Devices::new(client, tx.clone());
+
+        super::run_guarded_devices_watch(5, tx, async {
+            panic!("synthetic devices watch panic");
+        })
+        .await;
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(MatrixEvent::Devices(DevicesEvent::List {
+                watch: 5,
+                list: Err(_),
+            }))
+        ));
+
+        let notify_check = Arc::new(Notify::new());
+        devices.spawn_guarded_task(
+            "devices::set_up_recovery",
+            async {
+                panic!("synthetic recovery setup panic");
+            },
+            || DevicesEvent::Recovery {
+                request: 9,
+                outcome: RecoveryOutcome::Failed(
+                    "Setting up recovery failed unexpectedly.".to_owned(),
+                ),
+            },
+            Some(Arc::clone(&notify_check)),
+        );
+        let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("panic fallback must arrive")
+            .expect("channel open");
+        assert!(matches!(
+            ev,
+            MatrixEvent::Devices(DevicesEvent::Recovery {
+                request: 9,
+                outcome: RecoveryOutcome::Failed(_),
+            })
+        ));
     }
 }

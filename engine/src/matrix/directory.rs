@@ -10,7 +10,7 @@ use matrix_sdk::ruma::api::error::ErrorKind;
 use matrix_sdk::ruma::room::{JoinRuleKind, JoinRuleSummary, RoomType};
 use matrix_sdk::ruma::{OwnedRoomOrAliasId, OwnedServerName, RoomOrAliasId, ServerName};
 use matrix_sdk::{Client, EncryptionState, RoomState};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::Mutex;
 
 use super::MatrixEvent;
 use super::left::LeftRooms;
@@ -163,7 +163,7 @@ impl fmt::Debug for RoomPreview {
 /// Single-flight debounced/cancellable search runner over [`RoomDirectorySearch`].
 pub(super) struct DirectorySearcher {
     client: Client,
-    events: mpsc::UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     left: LeftRooms,
     current: Option<(u64, Arc<Mutex<RoomDirectorySearch>>)>,
     server_label: Option<String>,
@@ -175,7 +175,7 @@ pub(super) struct DirectorySearcher {
 impl DirectorySearcher {
     pub(super) fn new(
         client: Client,
-        events: mpsc::UnboundedSender<MatrixEvent>,
+        events: crate::matrix::MatrixEventTx,
         left: LeftRooms,
     ) -> Self {
         Self {
@@ -736,7 +736,7 @@ mod tests {
         )
         .await;
         let client = fake::client(&server).await;
-        let (events, mut received) = mpsc::unbounded_channel();
+        let (events, mut received) = crate::matrix::matrix_event_channel();
         let mut searcher = DirectorySearcher::new(client, events, LeftRooms::default());
         let (woken_tx, woken) = sync_mpsc::channel();
         let (go, go_rx) = sync_mpsc::channel();

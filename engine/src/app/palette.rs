@@ -57,12 +57,12 @@ impl App {
                     can_open_thread: !thread_open
                         && !in_pending
                         && !matches!(m.kind, MsgKind::System | MsgKind::ReadMarker)
-                        && (self.matrix.is_none()
+                        && (self.is_demo()
                             || matches!(m.item, Some(crate::model::ItemRef::Event(_)))),
                     can_jump_to_reply: m.reply_event.is_some(),
-                    failed_retry: self.matrix.is_some() && m.can_retry(),
+                    failed_retry: !self.is_demo() && m.can_retry(),
                     send_lost: m.send_lost,
-                    undecryptable: self.matrix.is_some()
+                    undecryptable: !self.is_demo()
                         && m.kind == MsgKind::Undecryptable
                         && m.utd.is_some(),
                     pinned: m.pinned,
@@ -93,7 +93,7 @@ impl App {
                 .room()
                 .filter(|room| !room.is_pending())
                 .map(|room| room.shows_unread()),
-            connected: self.matrix.is_some(),
+            connected: !self.is_demo(),
             user_id: self.user_id.clone(),
             own_display_name: self.own_profile_hint(),
             mouse: self.mouse,
@@ -164,6 +164,7 @@ impl App {
             target: self.manage_target(),
             update_offer: self.update_banner == crate::app::UpdateBanner::Offer,
             has_crash_note: self.crash_note.is_some(),
+            worker_can_restart: self.worker_can_restart(),
             can_open_call: self.can_open_call(),
             ringing_call: self.ringing_call.is_some(),
             identity: self
@@ -420,6 +421,7 @@ impl App {
                         | Action::StartVerification
                         | Action::Doctor
                         | Action::ShowCrashNote
+                        | Action::RestartWorker
                         | Action::Setting(_)
                         | Action::PauseAudio
                         | Action::SeekAudio(_)
@@ -542,8 +544,12 @@ impl App {
             Setting::Keywords => self.open_keywords(),
             Setting::KeyBackup => self.open_keys(),
             Setting::Logout => {
-                if self.matrix.is_none() {
+                if self.is_demo() {
                     self.show_toast("The demo has no account to log out of");
+                    return;
+                }
+                if !self.worker_live() {
+                    self.show_toast("Not connected; restart the connection before logging out");
                     return;
                 }
                 // Select Log out in Settings without arming confirm_logout yet so the
@@ -695,6 +701,7 @@ fn palette_action_targets_message(
         | Action::OpenSaved
         | Action::Doctor
         | Action::ShowCrashNote
+        | Action::RestartWorker
         | Action::ArchiveRoom
         | Action::CatchUp
         | Action::ApplyUpdate

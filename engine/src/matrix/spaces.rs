@@ -22,7 +22,6 @@ use matrix_sdk::ruma::{
 use matrix_sdk::{Client, Room, RoomState};
 use matrix_sdk_ui::eyeball_im::Vector;
 use matrix_sdk_ui::spaces::SpaceFilter;
-use tokio::sync::mpsc::UnboundedSender;
 
 use super::MatrixEvent;
 use super::left::LeftRooms;
@@ -410,7 +409,7 @@ impl SpaceEdit {
 /// Creates the space and tells who asked which it is, or why there is none.
 pub(super) async fn answer_create(
     client: Client,
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     request: u64,
     name: String,
     topic: Option<String>,
@@ -429,7 +428,7 @@ pub(super) async fn answer_create(
 pub(super) async fn answer_edit(
     client: Client,
     left: LeftRooms,
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     request: u64,
     space_id: String,
     child_id: String,
@@ -638,7 +637,6 @@ mod tests {
     use matrix_sdk::ruma::serde::Raw;
     use matrix_sdk::ruma::{MilliSecondsSinceUnixEpoch, OwnedRoomId, SpaceChildOrder, UInt};
     use serde_json::json;
-    use tokio::sync::mpsc::UnboundedReceiver;
 
     use super::*;
     use crate::matrix::{ManageCmd, MatrixCmd, MatrixEvent, RoomDetails, spawn};
@@ -1154,7 +1152,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    async fn next_manage(events: &mut UnboundedReceiver<MatrixEvent>) -> ManageEvent {
+    async fn next_manage(events: &mut crate::matrix::MatrixEventRx) -> ManageEvent {
         let wait = async {
             loop {
                 match events.recv().await.expect("worker stopped") {
@@ -1173,7 +1171,7 @@ mod tests {
     /// then: what was just sent reaches the store with the next sync.
     async fn details_when(
         handle: &crate::matrix::MatrixHandle,
-        events: &mut UnboundedReceiver<MatrixEvent>,
+        events: &mut crate::matrix::MatrixEventRx,
         room_id: &str,
         ready: impl Fn(&RoomDetails) -> bool,
     ) -> RoomDetails {
@@ -1269,7 +1267,7 @@ mod tests {
         .await;
         assert!(details.space.unwrap().children.is_empty());
 
-        let edited = async |events: &mut UnboundedReceiver<MatrixEvent>, wanted: u64| loop {
+        let edited = async |events: &mut crate::matrix::MatrixEventRx, wanted: u64| loop {
             if let ManageEvent::SpaceEdited {
                 request, result, ..
             } = next_manage(events).await

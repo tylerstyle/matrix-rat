@@ -21,7 +21,7 @@ pub struct Threads {
     /// The thread shown in the messages pane, if any.
     pub open: Option<ThreadView>,
     /// Unsent text per thread (room id and thread), kept while the thread is closed.
-    drafts: HashMap<(String, String), String>,
+    pub(super) drafts: HashMap<(String, String), String>,
     /// Counts the listings of the threads popup, to tell their answers apart.
     pub(super) list_gen: u64,
 }
@@ -247,7 +247,7 @@ impl App {
         if matches!(message.kind, MsgKind::System | MsgKind::ReadMarker) {
             return;
         }
-        let root = match (&message.item, self.matrix.is_some()) {
+        let root = match (&message.item, !self.is_demo()) {
             (Some(ItemRef::Event(id)), true) => Some(id.clone()),
             (_, true) => return self.show_toast("That message has not been sent yet"),
             (_, false) => None,
@@ -260,6 +260,7 @@ impl App {
         // A recording begun in the room ends and waits there, at once; a waiting note
         // previewing in the room composer stops too (timeline playback stays on).
         self.close_timeline_viewer();
+        self.fs_queries.pending_send = None;
         self.stop_recording();
         self.stop_draft_audio();
         // The room's unsent text goes to the store while it still is the open draft.
@@ -326,6 +327,7 @@ impl App {
             return;
         }
         self.close_timeline_viewer();
+        self.fs_queries.pending_send = None;
         self.stop_recording();
         self.stop_draft_audio();
         self.save_draft();
@@ -398,6 +400,7 @@ impl App {
         let Some(view) = self.threads.open.take() else {
             return false;
         };
+        self.fs_queries.pending_send = None;
         self.cancel_pending_jump();
         self.repaint = true;
         self.cancel_compose();

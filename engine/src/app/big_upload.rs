@@ -216,6 +216,36 @@ impl BigUploads {
         self.next > 0 || self.next_deferred > 0
     }
 
+    /// Marks in-flight big uploads as failed (so the user sees they did not complete and
+    /// can retry them) and drops cancelling uploads on a session/worker restart (`A4-1`, `A4-4`).
+    /// Queued ones fail too: the send they waited for, or the next start, would go to a
+    /// worker that is not there.
+    pub(super) fn fail_running_on_restart(&mut self) -> bool {
+        let mut changed = false;
+        self.list.retain(|upload| {
+            if upload.phase == Phase::Cancelling {
+                changed = true;
+                false
+            } else {
+                true
+            }
+        });
+        for upload in &mut self.list {
+            if upload.running() {
+                upload.phase = Phase::Failed(format!("Connection restarted; {AGAIN}"));
+                upload.wait_for_send = None;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Takes the in-memory sends waiting behind a big upload (a restart hands them back
+    /// to the composer: the worker never had them).
+    pub(super) fn take_deferred(&mut self) -> Vec<DeferredSend> {
+        std::mem::take(&mut self.deferred)
+    }
+
     /// Some upload is still on its way (queued, encrypting, or uploading): leaving the
     /// page loses it.
     pub(crate) fn running(&self) -> bool {

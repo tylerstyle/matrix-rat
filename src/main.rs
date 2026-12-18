@@ -22,8 +22,8 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use matrix_rat_engine::cli::{
-    agent, config, crash, doctor, lock, logging, logsafe, notify, paths, push, runtime, shell,
-    theme, watch,
+    agent, config, crash, doctor, files, lock, logging, logsafe, notify, paths, push, runtime,
+    shell, theme, watch,
 };
 
 #[derive(Parser)]
@@ -326,6 +326,12 @@ fn main() -> Result<std::process::ExitCode> {
             args.target,
         ))
     };
+    // Belt-and-suspenders: never let a hung blocking thread (e.g. stale NFS
+    // mount) keep the process alive past quit while holding `ProfileLock`.
+    runtime.shutdown_timeout(std::time::Duration::from_secs(3));
+    // Best-effort bounded cleanup of any `.matrix-rat-*.part` files left open by a
+    // blocking save or archive thread cut short by `shutdown_timeout`.
+    files::remove_active_partials_bounded(std::time::Duration::from_millis(500));
     if let Err(err) = &result {
         tracing::error!(why = %logsafe::kind_any(err), "exited with error");
         // A missing login has an exit code of its own (a restart does not mend it), and

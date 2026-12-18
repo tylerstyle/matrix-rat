@@ -1,0 +1,1716 @@
+//! Bounded detached-thread helpers and mount-key tracking for user-supplied disk paths.
+//!
+//! User paths (`/upload`, avatar pictures, key files, pasted paths, and worker file reads)
+//! may live on a stale hard-mounted NFS/SSHFS/FUSE share whose kernel calls park OS threads
+//! in uninterruptible sleep. Running them on Tokio's blocking pool would starve SQLite store
+//! writes, `$EDITOR`, and runtime shutdown.
+//!
+//! This module provides:
+//! 1. Pure mount-point / folder key resolution using Linux `/proc/self/mountinfo` (read only
+//!    on detached OS threads, never on async UI/worker threads, and never touching target
+//!    paths), with per-share keying for aggregating FUSE mounts (`gvfs`, `kio-fuse`) and
+//!    fallback to the first two path components when only `/` matches or on non-Linux
+//!    systems. Note: after a lazy unmount (`umount -l`), a hung key stays active until its
+//!    parked OS thread eventually exits.
+//! 2. Bounded component-by-component symlink resolution ([`resolve_symlinks_bounded`]) run
+//!    only on detached OS threads so a symlink into a dead mount keys the target mount
+//!    rather than the home folder.
+//!    Each hop records its key at once (a walk that hangs inside a dead target marks the
+//!    target), and the link itself is remembered ([`LinkAliases`]) so a later path under
+//!    the same link is checked against its target's key without touching the disk.
+//! 3. [`run_user_path_read_progress`]: bounded detached-thread execution for the Matrix
+//!    worker's user-path reads (`matrix/upload.rs` and `matrix/people.rs`), separating a
+//!    short open/metadata hang timeout (the only phase that marks a mount hung) from a
+//!    progress-based chunk-read idle bound and decode bound so slow-but-moving reads of
+//!    large files on healthy network mounts succeed. A read the waiter gave up on is
+//!    told to stop ([`ReadProgress`] returns `false`), so it frees its slot at its next
+//!    chunk instead of reading on to the end of the file.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::OsString;
+use std::ops::ControlFlow;
+#[cfg(unix)]
+use std::os::unix::ffi::OsStringExt;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+
+use crate::locks::lock_or_recover;
+use crate::time::Instant;
+
+/// Maximum concurrent detached OS threads reserved for worker user-path reads.
+pub(crate) const MAX_WORKER_USER_FS: usize = 4;
+
+/// Maximum symlink hops followed by [`resolve_symlinks_bounded`].
+const MAX_SYMLINK_HOPS: usize = 16;
+
+/// Size of one chunk a worker read asks for (`upload::prepare_as_with_progress`). One
+/// `read()` of a file on a network mount returns once the whole chunk has arrived (or the
+/// file ends), so the idle bound below is in effect "one 64 KiB chunk every 30 s".
+pub(crate) const READ_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Progress (4 KiB) that resets the chunk-read idle timer. Reads ask for
+/// [`READ_CHUNK_BYTES`] at a time, so in practice every chunk that arrives resets it, and
+/// a read that returns less than this (the file's end) is followed by its end at once.
+pub(crate) const MIN_READ_PROGRESS_BYTES: usize = 4 * 1024;
+
+/// Most links [`LinkAliases`] remembers; the oldest is forgotten first.
+const MAX_LINK_ALIASES: usize = 64;
+
+/// Parsed entry from Linux `/proc/self/mountinfo`.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct MountEntry {
+    pub(crate) path: PathBuf,
+    pub(crate) fs_type: String,
+}
+
+/// Phase-aware timeout bounds for [`run_user_path_read_progress`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ReadBounds {
+    /// Short timeout for `open` + `metadata`: detects a dead mount and marks it hung.
+    pub(crate) open_timeout: Duration,
+    /// Idle timeout during chunked reading, reset whenever `min_progress_bytes` arrive.
+    pub(crate) idle_timeout: Duration,
+    /// Minimum bytes required to reset `idle_timeout`.
+    pub(crate) min_progress_bytes: usize,
+    /// Generous overall safety ceiling for the entire read + decode.
+    pub(crate) max_total: Duration,
+    /// Timeout for post-read decoding (e.g. image thumbnail / avatar decode).
+    pub(crate) decode_timeout: Duration,
+}
+
+impl ReadBounds {
+    /// Bounds for uploading a user file from disk (`matrix/upload.rs`): 5 s open/stat
+    /// hang check; then one 64 KiB chunk every 30 s at least (about 2.2 KB/s), and the
+    /// whole file within 30 min (about 55 KB/s for a 100 MB file); 30 s to decode.
+    pub(crate) const fn for_upload() -> Self {
+        Self {
+            open_timeout: Duration::from_secs(5),
+            idle_timeout: Duration::from_secs(30),
+            min_progress_bytes: MIN_READ_PROGRESS_BYTES,
+            max_total: Duration::from_secs(30 * 60),
+            decode_timeout: Duration::from_secs(30),
+        }
+    }
+
+    /// Bounds for reading and decoding an avatar image from disk (`matrix/people.rs`):
+    /// 5 s open/stat hang check; then one 64 KiB chunk every 30 s at least, and the whole
+    /// file within 10 min; 15 s to decode the picture.
+    pub(crate) const fn for_avatar() -> Self {
+        Self {
+            open_timeout: Duration::from_secs(5),
+            idle_timeout: Duration::from_secs(30),
+            min_progress_bytes: MIN_READ_PROGRESS_BYTES,
+            max_total: Duration::from_secs(10 * 60),
+            decode_timeout: Duration::from_secs(15),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ProgressEvent {
+    Opened,
+    Bytes(usize),
+    Decoding,
+}
+
+/// Progress handle passed to worker file-read closures running on detached OS threads.
+/// Each report answers whether the read is still wanted: `false` once the waiter gave up
+/// on it (it timed out, or a restart dropped it), and the reader then stops.
+#[derive(Clone)]
+pub(crate) struct ReadProgress {
+    tx: UnboundedSender<ProgressEvent>,
+    state: Arc<Mutex<WorkerFsState>>,
+    token: u64,
+    cancel: Arc<AtomicBool>,
+}
+
+impl ReadProgress {
+    /// Marks that `open` + `metadata` succeeded on the mount (mount is answering; future
+    /// read/decode stalls will report [`UserPathError::SlowRead`] without marking the
+    /// mount hung). Whether to read on.
+    pub(crate) fn opened(&self) -> bool {
+        {
+            let mut guard = lock_or_recover(&self.state);
+            if let Some(entry) = guard.active.get_mut(&self.token) {
+                entry.opened = true;
+            }
+        }
+        let _ = self.tx.send(ProgressEvent::Opened);
+        !self.cancelled()
+    }
+
+    /// Records `count` bytes read from the open file. Whether to read on.
+    pub(crate) fn bytes(&self, count: usize) -> bool {
+        if count > 0 {
+            let _ = self.tx.send(ProgressEvent::Bytes(count));
+        }
+        !self.cancelled()
+    }
+
+    /// Marks that reading finished and post-read decoding (thumbnail/avatar) has begun.
+    /// Whether to decode.
+    pub(crate) fn decoding(&self) -> bool {
+        let _ = self.tx.send(ProgressEvent::Decoding);
+        !self.cancelled()
+    }
+
+    /// Whether the waiter gave up on this read.
+    pub(crate) fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Acquire)
+    }
+}
+
+/// Failure returned when a worker user-path read cannot complete on its detached runner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UserPathError {
+    /// Another read targeting the same mount/folder is already hung past its open timeout.
+    Hung,
+    /// Open/metadata timed out (its mount/folder is now marked hung until the thread exits).
+    TimedOut,
+    /// Bytes arrived after open, then reading stalled past its progress bound.
+    SlowRead,
+    /// The file was read, and working on it (decoding a picture, rewriting a video) ran
+    /// past its bound.
+    SlowDecode,
+    /// The same file's earlier read, given up on, still runs (it stalled, its work ran
+    /// long, or a restart dropped its waiter): a second one is not started beside it.
+    StillReading,
+    /// All detached worker user-path slots are busy with other slow reads; one parked on
+    /// a mount that never answers holds its slot until the app ends.
+    Busy,
+    /// The detached thread panicked or could not be spawned.
+    Failed,
+}
+
+impl UserPathError {
+    /// What to tell the user of a file of any kind (an upload's).
+    pub(crate) const fn user_message(self) -> &'static str {
+        match self {
+            Self::Hung | Self::TimedOut => {
+                "The disk with that file did not answer (a network mount?)."
+            }
+            Self::SlowRead => "Reading that file is too slow.",
+            Self::SlowDecode => "That file took too long to process.",
+            Self::StillReading => "That file is still being read; try again later or restart.",
+            Self::Busy => "Too many slow file reads are waiting; try again or restart.",
+            Self::Failed => "Could not read that file.",
+        }
+    }
+
+    /// What to tell the user of a file read as a picture (an avatar's).
+    pub(crate) const fn picture_message(self) -> &'static str {
+        match self {
+            Self::SlowDecode => "That picture took too long to decode.",
+            Self::Hung
+            | Self::TimedOut
+            | Self::SlowRead
+            | Self::StillReading
+            | Self::Busy
+            | Self::Failed => self.user_message(),
+        }
+    }
+}
+
+/// Decodes Linux `/proc/self/mountinfo` octal escapes (`\040`, `\011`, `\012`, `\134`, etc.)
+/// into raw path bytes so non-UTF-8 mount points match losslessly on Unix.
+fn unescape_mountinfo_bytes(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw.get(i) == Some(&b'\\')
+            && let (Some(&a), Some(&b), Some(&c)) = (raw.get(i + 1), raw.get(i + 2), raw.get(i + 3))
+            && (b'0'..=b'3').contains(&a)
+            && (b'0'..=b'7').contains(&b)
+            && (b'0'..=b'7').contains(&c)
+        {
+            let val = ((a - b'0') << 6) | ((b - b'0') << 3) | (c - b'0');
+            out.push(val);
+            i += 4;
+            continue;
+        }
+        if let Some(&byte) = raw.get(i) {
+            out.push(byte);
+        }
+        i += 1;
+    }
+    out
+}
+
+fn os_string_from_bytes(bytes: Vec<u8>) -> OsString {
+    #[cfg(unix)]
+    {
+        OsString::from_vec(bytes)
+    }
+    #[cfg(not(unix))]
+    {
+        OsString::from(String::from_utf8_lossy(&bytes).into_owned())
+    }
+}
+
+/// Parses mount points and filesystem types from Linux `/proc/self/mountinfo` bytes without
+/// touching any mount. Deduplicates mount points in O(n) via a `HashSet`.
+pub(crate) fn parse_mountinfo_bytes(raw: &[u8]) -> Vec<MountEntry> {
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut mounts = Vec::new();
+    for line in raw.split(|&b| b == b'\n') {
+        let mut fields = line.split(|&b| b == b' ');
+        let Some(mount_field) = fields.nth(4) else {
+            continue;
+        };
+        if mount_field.is_empty() {
+            continue;
+        }
+        // Field after the `" - "` separator is the filesystem type (e.g. `fuse.gvfsd-fuse`).
+        let fs_type = fields
+            .skip_while(|f| *f != b"-")
+            .nth(1)
+            .map(|f| String::from_utf8_lossy(f).into_owned())
+            .unwrap_or_default();
+        let path = PathBuf::from(os_string_from_bytes(unescape_mountinfo_bytes(mount_field)));
+        if path.is_absolute() && seen.insert(path.clone()) {
+            mounts.push(MountEntry { path, fs_type });
+        }
+    }
+    mounts
+}
+
+/// Reads current mount entries from `/proc/self/mountinfo` on Linux (empty elsewhere).
+/// Call ONLY from a detached OS thread, never from an async UI or Tokio worker thread.
+pub(crate) fn read_mount_points() -> Vec<MountEntry> {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read("/proc/self/mountinfo")
+            .map(|bytes| parse_mountinfo_bytes(&bytes))
+            .unwrap_or_default()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Vec::new()
+    }
+}
+
+/// Normalizes a path purely lexically (resolving `.` and `..` without touching the disk).
+pub(crate) fn normalize_lexical(path: &Path) -> PathBuf {
+    let full = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let mut out = PathBuf::new();
+    for comp in full.components() {
+        match comp {
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let can_pop = matches!(out.components().next_back(), Some(Component::Normal(_)));
+                if can_pop {
+                    out.pop();
+                }
+            }
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
+}
+
+/// Resolves symlinks along `path` component-by-component (up to [`MAX_SYMLINK_HOPS`]) so a
+/// symlink pointing onto a network mount keys the target mount rather than the link's
+/// folder. Call ONLY from a detached OS thread, AFTER recording the lexical fallback key.
+#[cfg(test)]
+pub(crate) fn resolve_symlinks_bounded(path: &Path) -> PathBuf {
+    resolve_symlinks_bounded_with(path, |_, _, _| ControlFlow::Continue(()))
+}
+
+/// [`resolve_symlinks_bounded`], calling `on_hop(link, target, now)` after each link is
+/// read and before the walk goes on into its target: `link` is the link's own path,
+/// `target` where it points, `now` the path as far as it is resolved (the target with
+/// the rest of `path` after it). A `Break` from `on_hop` ends the walk there, before it
+/// goes into the target: what it returns is then `now`.
+fn resolve_symlinks_bounded_with(
+    path: &Path,
+    mut on_hop: impl FnMut(&Path, &Path, &Path) -> ControlFlow<()>,
+) -> PathBuf {
+    let mut current = normalize_lexical(path);
+    for _ in 0..MAX_SYMLINK_HOPS {
+        let mut built = PathBuf::new();
+        let mut comps = current.components();
+        let mut followed = false;
+        while let Some(comp) = comps.next() {
+            match comp {
+                Component::Prefix(prefix) => built.push(prefix.as_os_str()),
+                Component::RootDir => built.push(comp.as_os_str()),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    let can_pop =
+                        matches!(built.components().next_back(), Some(Component::Normal(_)));
+                    if can_pop {
+                        built.pop();
+                    }
+                }
+                Component::Normal(part) => {
+                    built.push(part);
+                    if let Ok(target) = std::fs::read_link(&built) {
+                        let base = if target.is_absolute() {
+                            target
+                        } else {
+                            built.parent().unwrap_or(Path::new("/")).join(target)
+                        };
+                        let target = normalize_lexical(&base);
+                        let mut rebuilt = base;
+                        for rest in comps {
+                            rebuilt.push(rest.as_os_str());
+                        }
+                        current = normalize_lexical(&rebuilt);
+                        if on_hop(&built, &target, &current).is_break() {
+                            return current;
+                        }
+                        followed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !followed {
+            return built;
+        }
+    }
+    current
+}
+
+/// Resolves `path`'s symlinks ([`resolve_symlinks_bounded`]) and keys where it leads, for
+/// a runner's hung tracking. After each hop, before the walk goes into the target,
+/// `on_step(Some((link, target)), key)` gets the link, where it points and the key of
+/// where the path now leads, so a walk that hangs inside a dead target has marked the
+/// target already (not the link's folder). At the end `on_step(None, key)` gets the key
+/// of the resolved path. A `Break` from `on_step` after a hop ends the walk before it
+/// goes into the target, and the result is `None`. Call ONLY from a detached OS thread.
+pub(crate) fn resolve_symlinks_keyed(
+    path: &Path,
+    mounts: &[MountEntry],
+    mut on_step: impl FnMut(Option<(&Path, &Path)>, PathBuf) -> ControlFlow<()>,
+) -> Option<PathBuf> {
+    let mut stopped = false;
+    let resolved = resolve_symlinks_bounded_with(path, |link, target, now| {
+        let step = on_step(Some((link, target)), resolve_mount_key(now, mounts));
+        stopped = step.is_break();
+        step
+    });
+    if stopped {
+        return None;
+    }
+    let _ = on_step(None, resolve_mount_key(&resolved, mounts));
+    Some(resolved)
+}
+
+/// Symlinks the runners walked through, each with where it points (bounded to
+/// [`MAX_LINK_ALIASES`], the oldest forgotten first). A path is keyed by its own text
+/// before anything touches the disk, so without this a retry through a link to a dead
+/// mount (`~/nas -> /mnt/nas`) would be keyed by the link's folder, never match the
+/// target's hung key, and take a new thread each time.
+#[derive(Default)]
+pub(crate) struct LinkAliases {
+    links: VecDeque<(PathBuf, PathBuf)>,
+}
+
+impl LinkAliases {
+    /// Records that `link` points to `target`.
+    pub(crate) fn record(&mut self, link: &Path, target: &Path) {
+        if let Some(entry) = self.links.iter_mut().find(|(known, _)| known == link) {
+            entry.1 = target.to_path_buf();
+            return;
+        }
+        if self.links.len() >= MAX_LINK_ALIASES {
+            self.links.pop_front();
+        }
+        self.links
+            .push_back((link.to_path_buf(), target.to_path_buf()));
+    }
+
+    /// The key of where `path` leads through the recorded links, followed as the walk
+    /// would meet them (the one nearest the root first, up to [`MAX_SYMLINK_HOPS`]);
+    /// `None` if it lies under none. Never touches the disk.
+    pub(crate) fn target_key(&self, path: &Path, mounts: &[MountEntry]) -> Option<PathBuf> {
+        let mut current = normalize_lexical(path);
+        let mut followed = false;
+        for _ in 0..MAX_SYMLINK_HOPS {
+            let Some((link, target)) = self
+                .links
+                .iter()
+                .filter(|(link, _)| current.starts_with(link))
+                .min_by_key(|(link, _)| link.components().count())
+            else {
+                break;
+            };
+            let rest = current.strip_prefix(link).unwrap_or(Path::new(""));
+            current = normalize_lexical(&target.join(rest));
+            followed = true;
+        }
+        followed.then(|| resolve_mount_key(&current, mounts))
+    }
+}
+
+/// Reduces `path` to its first two normal components (e.g. `/mnt/dead/a/b` -> `/mnt/dead`).
+fn first_two_components(normalized: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    let mut normals = 0usize;
+    for comp in normalized.components() {
+        match comp {
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::Normal(part) => {
+                out.push(part);
+                normals += 1;
+                if normals >= 2 {
+                    break;
+                }
+            }
+            Component::CurDir | Component::ParentDir => {}
+        }
+    }
+    if out.as_os_str().is_empty() {
+        normalized.to_path_buf()
+    } else {
+        out
+    }
+}
+
+/// How many components below a desktop FUSE mount that multiplexes independent remote
+/// shares name one share, so one dead share is keyed apart from healthy ones: one for
+/// GNOME `gvfs` (`smb-share:server=a,share=b`), two for KDE `kio-fuse`, which lays URLs
+/// out as `<scheme>/<authority>/...` (its folders are named `kio-fuse-XXXXXX`). `None`
+/// for any other mount.
+fn share_depth(entry: &MountEntry) -> Option<usize> {
+    let name = entry
+        .path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    if entry.fs_type == "fuse.gvfsd-fuse" || name == "gvfs" {
+        Some(1)
+    } else if entry.fs_type == "fuse.kio-fuse"
+        || name == "kio-fuse"
+        || name.starts_with("kio-fuse-")
+    {
+        Some(2)
+    } else {
+        None
+    }
+}
+
+/// Maps `path` to its hung-tracking key: the longest non-root mount point prefix in
+/// `mounts` (refined to one share under aggregating FUSE mounts such as `gvfs` and
+/// `kio-fuse`, see [`share_depth`]), falling back to the first two path components when
+/// only `/` matches or no mount table is available. Never touches `path` on disk.
+pub(crate) fn resolve_mount_key(path: &Path, mounts: &[MountEntry]) -> PathBuf {
+    let normalized = normalize_lexical(path);
+    let root = Path::new("/");
+    let best_mount = mounts
+        .iter()
+        .filter(|entry| {
+            entry.path.as_path() != root && normalized.starts_with(entry.path.as_path())
+        })
+        .max_by_key(|entry| {
+            (
+                entry.path.components().count(),
+                entry.path.as_os_str().len(),
+            )
+        });
+    match best_mount {
+        Some(entry) => {
+            let mut key = entry.path.clone();
+            if let Some(depth) = share_depth(entry)
+                && let Ok(rel) = normalized.strip_prefix(&entry.path)
+            {
+                for comp in rel.components().take(depth) {
+                    let Component::Normal(part) = comp else {
+                        break;
+                    };
+                    key.push(part);
+                }
+            }
+            key
+        }
+        None => first_two_components(&normalized),
+    }
+}
+
+/// Resolves deduplicated mount/folder keys for a query's target paths without touching disk.
+pub(crate) fn resolve_mount_keys(paths: &[PathBuf], mounts: &[MountEntry]) -> Vec<PathBuf> {
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut keys = Vec::new();
+    for path in paths {
+        let key = resolve_mount_key(path, mounts);
+        if seen.insert(key.clone()) {
+            keys.push(key);
+        }
+    }
+    keys
+}
+
+struct WorkerActiveEntry {
+    key: PathBuf,
+    /// The path asked for, as typed (lexically normalised): a retry of the same file is
+    /// refused while an earlier read of it that was given up on is still stuck.
+    path: PathBuf,
+    open_deadline: Instant,
+    opened: bool,
+    hung: bool,
+    /// Set once the waiter gave up on this read; the reader stops at its next step.
+    cancel: Arc<AtomicBool>,
+}
+
+impl WorkerActiveEntry {
+    fn is_hung(&self, now: Instant) -> bool {
+        self.hung || (!self.opened && now >= self.open_deadline)
+    }
+}
+
+#[derive(Default)]
+struct WorkerFsState {
+    in_flight: usize,
+    next_token: u64,
+    mounts: Vec<MountEntry>,
+    aliases: LinkAliases,
+    active: HashMap<u64, WorkerActiveEntry>,
+    #[cfg(test)]
+    spawned_threads: usize,
+    /// Mount table the threads use instead of `/proc/self/mountinfo`.
+    #[cfg(test)]
+    mounts_override: Option<Vec<MountEntry>>,
+    /// Holds a thread right after its first symlink hop (as a walk that hangs inside a
+    /// dead target would), until the test lets it go.
+    #[cfg(test)]
+    pause_after_hop: Option<(Arc<std::sync::Barrier>, Arc<std::sync::Barrier>)>,
+}
+
+/// The mount table a worker thread keys paths with.
+fn worker_mounts(state: &Mutex<WorkerFsState>) -> Vec<MountEntry> {
+    #[cfg(test)]
+    if let Some(mounts) = lock_or_recover(state).mounts_override.clone() {
+        return mounts;
+    }
+    #[cfg(not(test))]
+    let _ = state;
+    read_mount_points()
+}
+
+struct WorkerFsRunner {
+    state: Arc<Mutex<WorkerFsState>>,
+    max_in_flight: usize,
+}
+
+impl WorkerFsRunner {
+    fn new(max_in_flight: usize) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(WorkerFsState::default())),
+            max_in_flight: max_in_flight.max(1),
+        }
+    }
+
+    async fn run_with_progress<T: Send + 'static>(
+        &self,
+        path: PathBuf,
+        bounds: ReadBounds,
+        work: impl FnOnce(ReadProgress) -> T + Send + 'static,
+    ) -> Result<T, UserPathError> {
+        let now = Instant::now();
+        let open_deadline = now + bounds.open_timeout;
+        let total_deadline = now + bounds.max_total;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let token = {
+            let mut guard = lock_or_recover(&self.state);
+            let key = resolve_mount_key(&path, &guard.mounts);
+            // A path under a link the runner walked before is also checked against where
+            // the link leads.
+            let link_key = guard.aliases.target_key(&path, &guard.mounts);
+            if guard.active.values().any(|entry| {
+                entry.is_hung(now) && (entry.key == key || link_key.as_ref() == Some(&entry.key))
+            }) {
+                return Err(UserPathError::Hung);
+            }
+            let lexical = normalize_lexical(&path);
+            if guard
+                .active
+                .values()
+                .any(|entry| entry.path == lexical && entry.cancel.load(Ordering::Acquire))
+            {
+                return Err(UserPathError::StillReading);
+            }
+            if guard.in_flight >= self.max_in_flight {
+                return Err(UserPathError::Busy);
+            }
+            guard.next_token += 1;
+            let token = guard.next_token;
+            guard.in_flight += 1;
+            #[cfg(test)]
+            {
+                guard.spawned_threads += 1;
+            }
+            guard.active.insert(
+                token,
+                WorkerActiveEntry {
+                    key,
+                    path: lexical,
+                    open_deadline,
+                    opened: false,
+                    hung: false,
+                    cancel: Arc::clone(&cancel),
+                },
+            );
+            token
+        };
+
+        struct WorkerSlot {
+            state: Arc<Mutex<WorkerFsState>>,
+            token: u64,
+        }
+        impl Drop for WorkerSlot {
+            fn drop(&mut self) {
+                let mut guard = lock_or_recover(&self.state);
+                guard.in_flight = guard.in_flight.saturating_sub(1);
+                guard.active.remove(&self.token);
+            }
+        }
+
+        // If the async waiter is dropped (session restart/respawn) before it has an
+        // answer, the read is told to stop; and if its OS thread is still stuck before
+        // `opened`, the entry is flagged hung at once so retries on the same dead mount do
+        // not claim additional slots (it clears when the thread exits).
+        struct WaiterGuard {
+            state: Arc<Mutex<WorkerFsState>>,
+            token: u64,
+            cancel: Arc<AtomicBool>,
+            done: bool,
+        }
+        impl Drop for WaiterGuard {
+            fn drop(&mut self) {
+                if self.done {
+                    return;
+                }
+                self.cancel.store(true, Ordering::Release);
+                let mut guard = lock_or_recover(&self.state);
+                if let Some(entry) = guard.active.get_mut(&self.token)
+                    && !entry.opened
+                {
+                    entry.hung = true;
+                }
+            }
+        }
+
+        let (done_tx, mut done_rx) = tokio::sync::oneshot::channel();
+        let (progress_tx, mut progress_rx) = unbounded_channel();
+        let state = Arc::clone(&self.state);
+        let thread_path = path.clone();
+        let progress = ReadProgress {
+            tx: progress_tx,
+            state: Arc::clone(&state),
+            token,
+            cancel: Arc::clone(&cancel),
+        };
+        let spawn = std::thread::Builder::new()
+            .name("matrix-rat-user-fs".to_owned())
+            .spawn(move || {
+                let _slot = WorkerSlot {
+                    state: Arc::clone(&state),
+                    token,
+                };
+                // Refresh Linux mountinfo on this detached thread (never on async threads),
+                // record the lexical key first (in case the walk hangs on the link's own
+                // folder), then follow the links, keying each hop's target before walking
+                // into it.
+                let mounts = worker_mounts(&state);
+                {
+                    let mut guard = lock_or_recover(&state);
+                    if !mounts.is_empty() {
+                        guard.mounts.clone_from(&mounts);
+                    }
+                    if let Some(entry) = guard.active.get_mut(&token) {
+                        entry.key = resolve_mount_key(&thread_path, &mounts);
+                    }
+                }
+                resolve_symlinks_keyed(&thread_path, &mounts, |hop, key| {
+                    let mut guard = lock_or_recover(&state);
+                    if let Some((link, target)) = hop {
+                        guard.aliases.record(link, target);
+                    }
+                    if let Some(entry) = guard.active.get_mut(&token) {
+                        entry.key = key;
+                    }
+                    #[cfg(test)]
+                    {
+                        let hook = if hop.is_some() {
+                            guard.pause_after_hop.take()
+                        } else {
+                            None
+                        };
+                        drop(guard);
+                        if let Some((at_hop, resume)) = hook {
+                            at_hop.wait();
+                            resume.wait();
+                        }
+                    }
+                    ControlFlow::Continue(())
+                });
+                let result = crate::crash::catch_unwind_sync(move || work(progress));
+                let _ = done_tx.send(result);
+            });
+
+        if spawn.is_err() {
+            let mut guard = lock_or_recover(&self.state);
+            guard.in_flight = guard.in_flight.saturating_sub(1);
+            guard.active.remove(&token);
+            return Err(UserPathError::Failed);
+        }
+
+        let mut waiter = WaiterGuard {
+            state: Arc::clone(&self.state),
+            token,
+            cancel: Arc::clone(&cancel),
+            done: false,
+        };
+
+        enum Phase {
+            Opening {
+                deadline: Instant,
+            },
+            Reading {
+                idle_deadline: Instant,
+                bytes_since_reset: usize,
+            },
+            Decoding {
+                deadline: Instant,
+            },
+        }
+        let mut phase = Phase::Opening {
+            deadline: open_deadline.min(total_deadline),
+        };
+        let mut progress_open = true;
+
+        loop {
+            let deadline = match phase {
+                Phase::Opening { deadline } | Phase::Decoding { deadline } => deadline,
+                Phase::Reading { idle_deadline, .. } => idle_deadline.min(total_deadline),
+            };
+            tokio::select! {
+                biased;
+                res = &mut done_rx => {
+                    waiter.done = true;
+                    return match res {
+                        Ok(Ok(value)) => Ok(value),
+                        Ok(Err(_panic)) => {
+                            tracing::warn!("worker user-path filesystem thread panicked");
+                            Err(UserPathError::Failed)
+                        }
+                        Err(_closed) => Err(UserPathError::Failed),
+                    };
+                }
+                ev = progress_rx.recv(), if progress_open => {
+                    match ev {
+                        Some(ProgressEvent::Opened) => {
+                            if matches!(phase, Phase::Opening { .. }) {
+                                phase = Phase::Reading {
+                                    idle_deadline: (Instant::now() + bounds.idle_timeout)
+                                        .min(total_deadline),
+                                    bytes_since_reset: 0,
+                                };
+                            }
+                        }
+                        Some(ProgressEvent::Bytes(count)) => {
+                            if let Phase::Reading {
+                                idle_deadline,
+                                bytes_since_reset,
+                            } = &mut phase
+                            {
+                                *bytes_since_reset = bytes_since_reset.saturating_add(count);
+                                if *bytes_since_reset >= bounds.min_progress_bytes {
+                                    *bytes_since_reset = 0;
+                                    *idle_deadline = (Instant::now() + bounds.idle_timeout)
+                                        .min(total_deadline);
+                                }
+                            }
+                        }
+                        Some(ProgressEvent::Decoding) => {
+                            phase = Phase::Decoding {
+                                deadline: (Instant::now() + bounds.decode_timeout)
+                                    .min(total_deadline),
+                            };
+                        }
+                        None => {
+                            progress_open = false;
+                        }
+                    }
+                }
+                () = crate::rt::sleep_until(deadline) => {
+                    if matches!(phase, Phase::Opening { .. }) {
+                        let mut guard = lock_or_recover(&self.state);
+                        let opened = guard.active.get(&token).is_some_and(|entry| entry.opened);
+                        if opened {
+                            // `opened()` ran just before the deadline and its event is
+                            // still on its way: the mount answered, so the read goes on
+                            // under its progress bound instead of marking the mount hung.
+                            drop(guard);
+                            phase = Phase::Reading {
+                                idle_deadline: (Instant::now() + bounds.idle_timeout)
+                                    .min(total_deadline),
+                                bytes_since_reset: 0,
+                            };
+                            continue;
+                        }
+                        if let Some(entry) = guard.active.get_mut(&token) {
+                            entry.hung = true;
+                        }
+                    }
+                    waiter.done = true;
+                    // Given up on: the reader stops at its next step and frees its slot.
+                    cancel.store(true, Ordering::Release);
+                    return Err(match phase {
+                        Phase::Opening { .. } => UserPathError::TimedOut,
+                        // The mount answered open+metadata; it is not marked hung.
+                        Phase::Reading { .. } => UserPathError::SlowRead,
+                        Phase::Decoding { .. } => UserPathError::SlowDecode,
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn shared_worker_runner() -> &'static WorkerFsRunner {
+    static RUNNER: OnceLock<WorkerFsRunner> = OnceLock::new();
+    RUNNER.get_or_init(|| WorkerFsRunner::new(MAX_WORKER_USER_FS))
+}
+
+/// Runs a blocking worker read of a user-supplied disk path on a bounded detached thread
+/// (off Tokio's blocking pool) with separate open/metadata hang detection and
+/// progress-based read/decode bounds.
+pub(crate) async fn run_user_path_read_progress<T: Send + 'static>(
+    path: PathBuf,
+    bounds: ReadBounds,
+    work: impl FnOnce(ReadProgress) -> T + Send + 'static,
+) -> Result<T, UserPathError> {
+    shared_worker_runner()
+        .run_with_progress(path, bounds, work)
+        .await
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::sync::{Arc, Barrier};
+
+    use super::*;
+
+    #[test]
+    fn parse_mountinfo_decodes_octal_escapes_non_utf8_and_keys_aggregating_fuse_shares() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(
+            b"22 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n\
+              45 22 0:42 / /mnt/nas rw,relatime - nfs4 server:/export rw\n\
+              46 45 0:43 / /mnt/nas/my\\040share rw,relatime - fuse.sshfs host:/dir rw\n\
+              47 22 0:44 / /tmp rw,nosuid - tmpfs tmpfs rw\n\
+              48 22 0:45 / /run/user/1000/gvfs rw,nosuid - fuse.gvfsd-fuse gvfsd-fuse rw\n\
+              49 22 0:46 / /run/user/1000/kio-fuse-abc rw,nosuid - fuse.kio-fuse kio-fuse rw\n\
+              51 22 0:48 / /run/user/1001/kio-fuse-XyZ12 rw,nosuid - fuse kio-fuse rw\n",
+        );
+        #[cfg(unix)]
+        raw.extend_from_slice(b"50 22 0:47 / /mnt/raw\xffdir rw - nfs4 server:/raw rw\n");
+
+        let mounts = parse_mountinfo_bytes(&raw);
+        let paths: Vec<&Path> = mounts.iter().map(|m| m.path.as_path()).collect();
+        assert!(paths.contains(&Path::new("/")));
+        assert!(paths.contains(&Path::new("/mnt/nas")));
+        assert!(paths.contains(&Path::new("/mnt/nas/my share")));
+        assert!(paths.contains(&Path::new("/tmp")));
+
+        // Nested mount wins over parent mount.
+        assert_eq!(
+            resolve_mount_key(Path::new("/mnt/nas/my share/deep/photo.jpg"), &mounts),
+            PathBuf::from("/mnt/nas/my share")
+        );
+        // Sibling path under /mnt/nas uses /mnt/nas (and never falsely matches /mnt/nas2).
+        assert_eq!(
+            resolve_mount_key(Path::new("/mnt/nas/docs/a.pdf"), &mounts),
+            PathBuf::from("/mnt/nas")
+        );
+        // Path matching only `/` falls back to first two components instead of `/`.
+        assert_eq!(
+            resolve_mount_key(Path::new("/mnt/nas2/other/a.pdf"), &mounts),
+            PathBuf::from("/mnt/nas2")
+        );
+        assert_eq!(
+            resolve_mount_key(Path::new("/var/data/a/b/c.txt"), &mounts),
+            PathBuf::from("/var/data")
+        );
+        // Distinct mount `/tmp` stays separate from `/mnt/nas`.
+        assert_eq!(
+            resolve_mount_key(Path::new("/tmp/local/file.txt"), &mounts),
+            PathBuf::from("/tmp")
+        );
+        // Aggregating FUSE mounts (gvfs / kio-fuse) key by first child share, not whole mount.
+        assert_eq!(
+            resolve_mount_key(
+                Path::new("/run/user/1000/gvfs/smb-share:server=a/photos/1.jpg"),
+                &mounts
+            ),
+            PathBuf::from("/run/user/1000/gvfs/smb-share:server=a")
+        );
+        assert_ne!(
+            resolve_mount_key(
+                Path::new("/run/user/1000/gvfs/smb-share:server=a/1.jpg"),
+                &mounts
+            ),
+            resolve_mount_key(
+                Path::new("/run/user/1000/gvfs/mtp:host=phone/2.jpg"),
+                &mounts
+            ),
+        );
+        // kio-fuse lays URLs out as `<scheme>/<authority>/...`: one host's share is keyed
+        // apart from another's under the same scheme.
+        assert_eq!(
+            resolve_mount_key(
+                Path::new("/run/user/1000/kio-fuse-abc/sftp/host/file.txt"),
+                &mounts
+            ),
+            PathBuf::from("/run/user/1000/kio-fuse-abc/sftp/host")
+        );
+        assert_ne!(
+            resolve_mount_key(
+                Path::new("/run/user/1000/kio-fuse-abc/sftp/dead-host/a.txt"),
+                &mounts
+            ),
+            resolve_mount_key(
+                Path::new("/run/user/1000/kio-fuse-abc/sftp/live-host/b.txt"),
+                &mounts
+            ),
+        );
+        // Known by its folder's name too (`kio-fuse-XXXXXX`), whatever type it reports.
+        assert_eq!(
+            resolve_mount_key(
+                Path::new("/run/user/1001/kio-fuse-XyZ12/smb/nas/photos/1.jpg"),
+                &mounts
+            ),
+            PathBuf::from("/run/user/1001/kio-fuse-XyZ12/smb/nas")
+        );
+        // Non-UTF-8 mount point matches losslessly on Unix.
+        #[cfg(unix)]
+        {
+            let non_utf8_mount = PathBuf::from(OsString::from_vec(b"/mnt/raw\xffdir".to_vec()));
+            let non_utf8_file = non_utf8_mount.join("file.bin");
+            assert_eq!(resolve_mount_key(&non_utf8_file, &mounts), non_utf8_mount);
+        }
+    }
+
+    /// Recorded links are followed as a walk meets them: a link high up
+    /// (`/home -> /usr/home`) takes paths under it to their own place, and only those
+    /// under the inner link (`/usr/home/alice/nas -> /mnt/nas`) lead to the share.
+    #[test]
+    fn recorded_links_are_followed_in_order_and_only_for_paths_under_them() {
+        let mounts = vec![
+            MountEntry {
+                path: PathBuf::from("/usr/home"),
+                fs_type: "ext4".to_owned(),
+            },
+            MountEntry {
+                path: PathBuf::from("/mnt/nas"),
+                fs_type: "nfs4".to_owned(),
+            },
+        ];
+        let mut aliases = LinkAliases::default();
+        aliases.record(Path::new("/home"), Path::new("/usr/home"));
+        aliases.record(Path::new("/usr/home/alice/nas"), Path::new("/mnt/nas"));
+        assert_eq!(
+            aliases.target_key(Path::new("/home/alice/nas/film.mkv"), &mounts),
+            Some(PathBuf::from("/mnt/nas"))
+        );
+        assert_eq!(
+            aliases.target_key(Path::new("/home/bob/notes.txt"), &mounts),
+            Some(PathBuf::from("/usr/home"))
+        );
+        assert_eq!(aliases.target_key(Path::new("/srv/data/x"), &mounts), None);
+        // A link to its own folder ends within the hop bound.
+        aliases.record(Path::new("/srv/loop"), Path::new("/srv"));
+        assert_eq!(
+            aliases.target_key(Path::new("/srv/loop/loop/loop/x"), &mounts),
+            Some(PathBuf::from("/srv/x"))
+        );
+        // The table stays bounded.
+        for n in 0..(MAX_LINK_ALIASES + 10) {
+            aliases.record(&PathBuf::from(format!("/l/{n}")), Path::new("/mnt/nas"));
+        }
+        assert_eq!(aliases.links.len(), MAX_LINK_ALIASES);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_symlinks_bounded_keys_target_mount_instead_of_link_folder() {
+        let root =
+            std::env::temp_dir().join(format!("matrix-rat-symlink-mount-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let home_dir = root.join("home-alice");
+        let nas_dir = root.join("mnt-nas");
+        std::fs::create_dir_all(&home_dir).unwrap();
+        std::fs::create_dir_all(&nas_dir).unwrap();
+        let link = home_dir.join("nas");
+        std::os::unix::fs::symlink(&nas_dir, &link).unwrap();
+
+        let mounts = vec![
+            MountEntry {
+                path: home_dir.clone(),
+                fs_type: "ext4".to_owned(),
+            },
+            MountEntry {
+                path: nas_dir.clone(),
+                fs_type: "nfs4".to_owned(),
+            },
+        ];
+        let through_link = link.join("movie.mp4");
+        let resolved = resolve_symlinks_bounded(&through_link);
+        assert_eq!(resolved, nas_dir.join("movie.mp4"));
+        assert_eq!(resolve_mount_key(&resolved, &mounts), nas_dir);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn progress_read_succeeds_past_open_and_idle_bounds_while_stalled_read_does_not_mark_mount_hung()
+     {
+        let runner = Arc::new(WorkerFsRunner::new(MAX_WORKER_USER_FS));
+        // Steps of a third of the idle bound: an oversleep of a loaded test machine
+        // (up to 200 ms) does not make a moving read look stalled.
+        let bounds = ReadBounds {
+            open_timeout: Duration::from_millis(200),
+            idle_timeout: Duration::from_millis(300),
+            min_progress_bytes: 4096,
+            max_total: Duration::from_secs(10),
+            decode_timeout: Duration::from_millis(600),
+        };
+
+        // 1. Slow-but-moving read that exceeds BOTH open_timeout (200 ms) AND a single
+        //    idle_timeout (300 ms) by advancing >= 4 KiB per chunk succeeds cleanly!
+        let ok = runner
+            .run_with_progress(
+                PathBuf::from("/mnt/slow-share/video.mp4"),
+                bounds,
+                |progress| {
+                    progress.opened();
+                    for _ in 0..5 {
+                        std::thread::sleep(Duration::from_millis(100));
+                        progress.bytes(4096);
+                    }
+                    progress.decoding();
+                    std::thread::sleep(Duration::from_millis(20));
+                    42usize
+                },
+            )
+            .await
+            .expect("slow-but-moving chunked read must succeed past open/idle bounds");
+        assert_eq!(ok, 42);
+
+        // 2. Read that opens fine, delivers one chunk, then stalls mid-file returns
+        //    `SlowRead` ("Reading that file is too slow.") and does NOT mark the mount hung!
+        let release_stall = Arc::new(Barrier::new(2));
+        let r_stall = Arc::clone(&release_stall);
+        let stall_err = runner
+            .run_with_progress(
+                PathBuf::from("/mnt/slow-share/stalled.mp4"),
+                bounds,
+                move |progress| {
+                    progress.opened();
+                    progress.bytes(4096);
+                    r_stall.wait();
+                    0usize
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(stall_err, UserPathError::SlowRead);
+        assert_eq!(stall_err.user_message(), "Reading that file is too slow.");
+
+        // Another file on `/mnt/slow-share` STILL runs because SlowRead did NOT poison it!
+        let sibling_ok = runner
+            .run_with_progress(
+                PathBuf::from("/mnt/slow-share/other.jpg"),
+                bounds,
+                |progress| {
+                    progress.opened();
+                    77usize
+                },
+            )
+            .await
+            .expect("mid-file SlowRead must not mark mount hung for sibling files");
+        assert_eq!(sibling_ok, 77);
+
+        let r_wait = Arc::clone(&release_stall);
+        tokio::task::spawn_blocking(move || r_wait.wait())
+            .await
+            .unwrap();
+        wait_until_idle(&runner).await;
+    }
+
+    async fn wait_until_idle(runner: &WorkerFsRunner) {
+        for _ in 0..200 {
+            if lock_or_recover(&runner.state).in_flight == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(lock_or_recover(&runner.state).in_flight, 0);
+    }
+
+    fn quick_bounds() -> ReadBounds {
+        ReadBounds {
+            open_timeout: Duration::from_millis(30),
+            idle_timeout: Duration::from_millis(80),
+            min_progress_bytes: 4096,
+            max_total: Duration::from_secs(5),
+            decode_timeout: Duration::from_millis(80),
+        }
+    }
+
+    /// A read the waiter gave up on ("too slow") is told to stop: it ends at its next
+    /// chunk and frees its slot, instead of reading on to the end of the file. While it
+    /// is still stuck, a retry of the same file is refused rather than given a second
+    /// slot.
+    #[tokio::test]
+    async fn a_read_given_up_on_stops_at_its_next_chunk_and_frees_its_slot() {
+        let runner = Arc::new(WorkerFsRunner::new(MAX_WORKER_USER_FS));
+        let bounds = quick_bounds();
+        let stalled = Arc::new(Barrier::new(2));
+        let in_read = Arc::clone(&stalled);
+        let chunks_after = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&chunks_after);
+        let err = runner
+            .run_with_progress(
+                PathBuf::from("/mnt/slow-cancel/big.mp4"),
+                bounds,
+                move |progress| {
+                    progress.opened();
+                    progress.bytes(4096);
+                    // One read that takes longer than the idle bound.
+                    in_read.wait();
+                    // A reader as `upload::prepare_as_with_progress` is: it stops once a
+                    // chunk's report says the read is no longer wanted; else up to 400
+                    // more chunks of 5 ms (2 s).
+                    for _ in 0..400 {
+                        std::thread::sleep(Duration::from_millis(5));
+                        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if !progress.bytes(4096) {
+                            break;
+                        }
+                    }
+                    0usize
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, UserPathError::SlowRead);
+
+        // The same file again, while that read is still stuck: refused, no new thread.
+        let again = runner
+            .run_with_progress(
+                PathBuf::from("/mnt/slow-cancel/big.mp4"),
+                bounds,
+                |progress| {
+                    progress.opened();
+                    1usize
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(again, UserPathError::StillReading);
+        assert_eq!(
+            again.user_message(),
+            "That file is still being read; try again later or restart."
+        );
+        assert_eq!(lock_or_recover(&runner.state).spawned_threads, 1);
+
+        // Its read returns: the reader stops at once and its slot is free well within
+        // the 2 s it would take to read on.
+        let let_go = Arc::clone(&stalled);
+        tokio::task::spawn_blocking(move || let_go.wait())
+            .await
+            .unwrap();
+        for _ in 0..50 {
+            if lock_or_recover(&runner.state).in_flight == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(lock_or_recover(&runner.state).in_flight, 0);
+        assert_eq!(chunks_after.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// A read whose waiter is dropped after the file opened (a session restart) is told
+    /// to stop as well.
+    #[tokio::test]
+    async fn a_read_whose_waiter_is_dropped_after_open_is_told_to_stop() {
+        let runner = Arc::new(WorkerFsRunner::new(MAX_WORKER_USER_FS));
+        let bounds = ReadBounds {
+            idle_timeout: Duration::from_secs(10),
+            ..quick_bounds()
+        };
+        let reading = Arc::new(Barrier::new(2));
+        let in_read = Arc::clone(&reading);
+        let (told_tx, told_rx) = std::sync::mpsc::channel();
+        let for_task = Arc::clone(&runner);
+        let task = tokio::spawn(async move {
+            for_task
+                .run_with_progress(
+                    PathBuf::from("/mnt/restart-cancel/clip.mp4"),
+                    bounds,
+                    move |progress| {
+                        progress.opened();
+                        in_read.wait();
+                        // Wait (bounded) for the stop, as a reader between chunks would.
+                        for _ in 0..200 {
+                            if progress.cancelled() {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        let _ = told_tx.send(progress.cancelled());
+                        0usize
+                    },
+                )
+                .await
+        });
+        let at_read = Arc::clone(&reading);
+        tokio::task::spawn_blocking(move || at_read.wait())
+            .await
+            .unwrap();
+        task.abort();
+        let _ = task.await;
+        let told =
+            tokio::task::spawn_blocking(move || told_rx.recv_timeout(Duration::from_secs(3)))
+                .await
+                .unwrap()
+                .expect("the reader ends");
+        assert!(told, "the reader is told to stop once its waiter is gone");
+        wait_until_idle(&runner).await;
+    }
+
+    /// `opened()` that lands just before the open deadline, its event still on its way
+    /// when the timer fires, never marks the mount hung: the read goes on under its
+    /// progress bound.
+    #[tokio::test]
+    async fn an_open_that_succeeds_as_the_open_bound_runs_out_never_marks_the_mount_hung() {
+        let runner = Arc::new(WorkerFsRunner::new(MAX_WORKER_USER_FS));
+        let bounds = quick_bounds();
+        let release = Arc::new(Barrier::new(2));
+        let r = Arc::clone(&release);
+        let err = runner
+            .run_with_progress(
+                PathBuf::from("/mnt/race-share/a.bin"),
+                bounds,
+                move |progress| {
+                    // The window between `opened()` setting the flag and its event being
+                    // sent, held open: the flag is set, no event comes.
+                    if let Some(entry) = lock_or_recover(&progress.state)
+                        .active
+                        .get_mut(&progress.token)
+                    {
+                        entry.opened = true;
+                    }
+                    r.wait();
+                    0usize
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, UserPathError::SlowRead);
+        // Another file on that mount still runs.
+        let ok = runner
+            .run_with_progress(PathBuf::from("/mnt/race-share/b.bin"), bounds, |progress| {
+                progress.opened();
+                5usize
+            })
+            .await
+            .expect("the mount answered: it is not hung");
+        assert_eq!(ok, 5);
+        let r_wait = Arc::clone(&release);
+        tokio::task::spawn_blocking(move || r_wait.wait())
+            .await
+            .unwrap();
+        wait_until_idle(&runner).await;
+    }
+
+    /// A decode that runs over its bound is told as such, not as a slow read.
+    #[tokio::test]
+    async fn a_decode_past_its_bound_is_told_as_too_long_to_decode() {
+        let runner = Arc::new(WorkerFsRunner::new(MAX_WORKER_USER_FS));
+        let release = Arc::new(Barrier::new(2));
+        let r = Arc::clone(&release);
+        let err = runner
+            .run_with_progress(
+                PathBuf::from("/mnt/decode-share/huge.png"),
+                quick_bounds(),
+                move |progress| {
+                    progress.opened();
+                    progress.bytes(4096);
+                    progress.decoding();
+                    r.wait();
+                    0usize
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, UserPathError::SlowDecode);
+        // Only a picture is decoded; an upload's work may be a video's rewrite.
+        assert_eq!(
+            err.picture_message(),
+            "That picture took too long to decode."
+        );
+        assert_eq!(err.user_message(), "That file took too long to process.");
+        let r_wait = Arc::clone(&release);
+        tokio::task::spawn_blocking(move || r_wait.wait())
+            .await
+            .unwrap();
+        wait_until_idle(&runner).await;
+    }
+
+    /// With every slot held by a slow read, another read is refused, and the user is told
+    /// that a restart frees them: a read parked on a mount that never answers holds its
+    /// slot until the app ends.
+    #[tokio::test]
+    async fn a_read_refused_for_want_of_a_slot_says_a_restart_frees_one() {
+        let runner = Arc::new(WorkerFsRunner::new(1));
+        let parked = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let holder = {
+            let (runner, parked, release) = (
+                Arc::clone(&runner),
+                Arc::clone(&parked),
+                Arc::clone(&release),
+            );
+            tokio::spawn(async move {
+                runner
+                    .run_with_progress(
+                        PathBuf::from("/mnt/slow-one/a.bin"),
+                        ReadBounds {
+                            open_timeout: Duration::from_secs(10),
+                            ..quick_bounds()
+                        },
+                        move |_progress| {
+                            parked.wait();
+                            release.wait();
+                            0usize
+                        },
+                    )
+                    .await
+            })
+        };
+        let parked_wait = Arc::clone(&parked);
+        tokio::task::spawn_blocking(move || parked_wait.wait())
+            .await
+            .unwrap();
+        let err = runner
+            .run_with_progress(PathBuf::from("/mnt/other/b.bin"), quick_bounds(), |_| {
+                1usize
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err, UserPathError::Busy);
+        assert_eq!(
+            err.user_message(),
+            "Too many slow file reads are waiting; try again or restart."
+        );
+        let r_wait = Arc::clone(&release);
+        tokio::task::spawn_blocking(move || r_wait.wait())
+            .await
+            .unwrap();
+        let _ = holder.await;
+        wait_until_idle(&runner).await;
+    }
+
+    /// A home folder with a link into a network mount (`~/nas -> /mnt/nas`), both
+    /// listed as mounts, in a temp folder of the test's own.
+    #[cfg(unix)]
+    pub(crate) struct LinkedShare {
+        pub(crate) root: PathBuf,
+        pub(crate) home: PathBuf,
+        pub(crate) nas: PathBuf,
+        pub(crate) link: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl LinkedShare {
+        pub(crate) fn new(label: &str) -> Self {
+            // Resolved, so the only link the walks meet is the test's own.
+            let tmp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+            let root = tmp.join(format!("matrix-rat-linked-{label}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let home = root.join("home-alice");
+            let nas = root.join("mnt-nas");
+            std::fs::create_dir_all(home.join("docs")).unwrap();
+            std::fs::create_dir_all(&nas).unwrap();
+            let link = home.join("nas");
+            std::os::unix::fs::symlink(&nas, &link).unwrap();
+            Self {
+                root,
+                home,
+                nas,
+                link,
+            }
+        }
+
+        pub(crate) fn mounts(&self) -> Vec<MountEntry> {
+            vec![
+                MountEntry {
+                    path: self.home.clone(),
+                    fs_type: "ext4".to_owned(),
+                },
+                MountEntry {
+                    path: self.nas.clone(),
+                    fs_type: "nfs4".to_owned(),
+                },
+            ]
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for LinkedShare {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    /// A read through a link to a mount that then hangs marks the target; retries
+    /// through the link are refused without a thread (the slot bound holds), and a file
+    /// beside the link still reads.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn retries_through_a_link_to_a_hung_mount_are_refused_without_a_thread() {
+        let share = LinkedShare::new("worker-retry");
+        let runner = Arc::new(WorkerFsRunner::new(MAX_WORKER_USER_FS));
+        lock_or_recover(&runner.state).mounts_override = Some(share.mounts());
+        let bounds = quick_bounds();
+        let started = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let s = Arc::clone(&started);
+        let r = Arc::clone(&release);
+        let err = runner
+            .run_with_progress(share.link.join("movie.mp4"), bounds, move |_progress| {
+                // The walk got through; the open on the dead share hangs.
+                s.wait();
+                r.wait();
+                0usize
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err, UserPathError::TimedOut);
+        let s_wait = Arc::clone(&started);
+        tokio::task::spawn_blocking(move || s_wait.wait())
+            .await
+            .unwrap();
+
+        for n in 0..4 {
+            let retry = runner
+                .run_with_progress(share.link.join(format!("other-{n}.mp4")), bounds, |_| {
+                    1usize
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(retry, UserPathError::Hung);
+        }
+        assert_eq!(lock_or_recover(&runner.state).spawned_threads, 1);
+
+        let ok = runner
+            .run_with_progress(share.home.join("docs/report.pdf"), bounds, |progress| {
+                progress.opened();
+                2usize
+            })
+            .await
+            .expect("a file beside the link still reads");
+        assert_eq!(ok, 2);
+
+        let r_wait = Arc::clone(&release);
+        tokio::task::spawn_blocking(move || r_wait.wait())
+            .await
+            .unwrap();
+        wait_until_idle(&runner).await;
+    }
+
+    /// A walk that hangs inside the link's target (a dead mount whose cached entries
+    /// expired) has keyed the target already: the target is marked hung, the home folder
+    /// holding the link is not.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_walk_that_hangs_inside_a_links_target_marks_the_target_not_the_links_folder() {
+        let share = LinkedShare::new("worker-walk");
+        let runner = Arc::new(WorkerFsRunner::new(MAX_WORKER_USER_FS));
+        let at_hop = Arc::new(Barrier::new(2));
+        let resume = Arc::new(Barrier::new(2));
+        {
+            let mut state = lock_or_recover(&runner.state);
+            state.mounts_override = Some(share.mounts());
+            state.pause_after_hop = Some((Arc::clone(&at_hop), Arc::clone(&resume)));
+        }
+        let bounds = quick_bounds();
+        let err = runner
+            .run_with_progress(share.link.join("deep/movie.mp4"), bounds, |_| 0usize)
+            .await
+            .unwrap_err();
+        assert_eq!(err, UserPathError::TimedOut);
+        let hop_wait = Arc::clone(&at_hop);
+        tokio::task::spawn_blocking(move || hop_wait.wait())
+            .await
+            .unwrap();
+
+        let ok = runner
+            .run_with_progress(share.home.join("docs/report.pdf"), bounds, |progress| {
+                progress.opened();
+                3usize
+            })
+            .await
+            .expect("the home folder holding the link is not marked hung");
+        assert_eq!(ok, 3);
+        let refused = runner
+            .run_with_progress(share.nas.join("film.mkv"), bounds, |_| 4usize)
+            .await
+            .unwrap_err();
+        assert_eq!(refused, UserPathError::Hung);
+
+        let resume_wait = Arc::clone(&resume);
+        tokio::task::spawn_blocking(move || resume_wait.wait())
+            .await
+            .unwrap();
+        wait_until_idle(&runner).await;
+    }
+
+    #[tokio::test]
+    async fn worker_user_path_runner_bounds_hung_mount_and_aborted_waiter_caps_slots() {
+        let runner = Arc::new(WorkerFsRunner::new(MAX_WORKER_USER_FS));
+        let bounds = ReadBounds {
+            open_timeout: Duration::from_millis(30),
+            idle_timeout: Duration::from_millis(80),
+            min_progress_bytes: 4096,
+            max_total: Duration::from_secs(5),
+            decode_timeout: Duration::from_millis(80),
+        };
+
+        // 1. Open hang times out within short open_timeout and marks the mount hung.
+        let started = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let s = Arc::clone(&started);
+        let r = Arc::clone(&release);
+        let err = runner
+            .run_with_progress(
+                PathBuf::from("/mnt/dead-worker/a.bin"),
+                bounds,
+                move |_progress| {
+                    s.wait();
+                    r.wait();
+                    1usize
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, UserPathError::TimedOut);
+
+        let started_wait = Arc::clone(&started);
+        tokio::task::spawn_blocking(move || started_wait.wait())
+            .await
+            .unwrap();
+
+        for n in 0..4 {
+            let retry_err = runner
+                .run_with_progress(
+                    PathBuf::from(format!("/mnt/dead-worker/file-{n}.bin")),
+                    bounds,
+                    |_| 2usize,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(retry_err, UserPathError::Hung);
+        }
+        assert_eq!(lock_or_recover(&runner.state).spawned_threads, 1);
+        assert_eq!(lock_or_recover(&runner.state).in_flight, 1);
+
+        // 2. Aborting a waiter before `opened()` (simulating session restart/respawn)
+        //    marks that mount hung immediately so retries never leak all 4 slots.
+        let started2 = Arc::new(Barrier::new(2));
+        let release2 = Arc::new(Barrier::new(2));
+        let s2 = Arc::clone(&started2);
+        let r2 = Arc::clone(&release2);
+        let runner_for_abort = Arc::clone(&runner);
+        let long_bounds = ReadBounds {
+            open_timeout: Duration::from_secs(10),
+            ..bounds
+        };
+        let task = tokio::spawn(async move {
+            runner_for_abort
+                .run_with_progress(
+                    PathBuf::from("/mnt/dead-aborted/x.bin"),
+                    long_bounds,
+                    move |_progress| {
+                        s2.wait();
+                        r2.wait();
+                        3usize
+                    },
+                )
+                .await
+        });
+        let s2_wait = Arc::clone(&started2);
+        tokio::task::spawn_blocking(move || s2_wait.wait())
+            .await
+            .unwrap();
+        task.abort();
+        let _ = task.await;
+
+        let after_abort = runner
+            .run_with_progress(
+                PathBuf::from("/mnt/dead-aborted/y.bin"),
+                long_bounds,
+                |_| 4usize,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            after_abort,
+            UserPathError::Hung,
+            "aborted unopened waiter must mark mount hung so retries never claim extra slots"
+        );
+        assert_eq!(lock_or_recover(&runner.state).spawned_threads, 2);
+        assert_eq!(lock_or_recover(&runner.state).in_flight, 2);
+
+        // 3. A healthy path on a different folder still runs and succeeds cleanly.
+        let ok = runner
+            .run_with_progress(
+                std::env::temp_dir().join("healthy-worker-read.bin"),
+                bounds,
+                |progress| {
+                    progress.opened();
+                    99usize
+                },
+            )
+            .await
+            .expect("healthy path must still succeed while other mounts are hung");
+        assert_eq!(ok, 99);
+
+        let r_wait = Arc::clone(&release);
+        let r2_wait = Arc::clone(&release2);
+        tokio::task::spawn_blocking(move || {
+            r_wait.wait();
+            r2_wait.wait();
+        })
+        .await
+        .unwrap();
+        for _ in 0..50 {
+            if lock_or_recover(&runner.state).in_flight == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(lock_or_recover(&runner.state).in_flight, 0);
+    }
+}

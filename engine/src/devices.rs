@@ -75,6 +75,9 @@ pub struct DevicesState {
     /// A new recovery key that came while another popup was open: shown as soon as
     /// none is.
     pub pending_key: Option<crate::recovery::ShownKey>,
+    /// The user dismissed the recovery hint while disconnected; flush
+    /// `DismissRecoveryHint` once `LoggedIn` arrives so the hint does not return.
+    pub pending_dismiss_hint: bool,
     /// The user tried to leave while recovery was under way (refused, with the word
     /// that a second try goes ahead): how, and when.
     pub leave_asked: Option<(crate::recovery::Leave, crate::time::Instant)>,
@@ -102,6 +105,7 @@ impl std::fmt::Debug for DevicesState {
             .field("recovery_hint", &self.recovery_hint)
             .field("key_unconfirmed", &self.key_unconfirmed)
             .field("pending_key", &self.pending_key.is_some())
+            .field("pending_dismiss_hint", &self.pending_dismiss_hint)
             .field("leave_asked", &self.leave_asked.map(|(how, _)| how))
             .field("leaving_anyway", &self.leaving_anyway)
             .finish_non_exhaustive()

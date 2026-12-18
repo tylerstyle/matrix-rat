@@ -80,6 +80,7 @@ mod probes;
 mod push;
 mod recovery;
 mod replaced;
+mod reply_guard;
 mod rich;
 mod rt;
 mod saved;
@@ -113,6 +114,8 @@ mod logging;
 mod portal;
 #[cfg(not(target_family = "wasm"))]
 mod runtime;
+#[cfg(not(target_family = "wasm"))]
+mod user_fs;
 #[cfg(not(target_family = "wasm"))]
 mod watch;
 
@@ -273,6 +276,9 @@ pub mod cli {
     }
     pub mod doctor {
         pub use crate::doctor::command_line;
+    }
+    pub mod files {
+        pub use crate::files::remove_active_partials_bounded;
     }
     pub mod lock {
         pub use crate::lock::ProfileLock;

@@ -21,7 +21,6 @@ use matrix_sdk::{Client, Room, RoomState};
 use matrix_sdk_base::crypto::{
     IdentityState, IdentityStatusChange, RoomIdentityProvider, UserIdentity,
 };
-use tokio::sync::mpsc::UnboundedSender;
 
 use super::MatrixEvent;
 use crate::identity::{ChangedPerson, LIST_MAX, Warning};
@@ -87,6 +86,8 @@ pub enum IdentityEvent {
         request: u64,
         result: Result<(), String>,
     },
+    /// The watcher stopped unexpectedly.
+    WatchEnded { watch: u64, reason: String },
 }
 
 /// Never prints a person, nor the reason of a failure.
@@ -101,6 +102,7 @@ impl std::fmt::Debug for IdentityEvent {
             Self::Resolved { request, result } => {
                 write!(f, "Resolved(request {request}, ok: {})", result.is_ok())
             }
+            Self::WatchEnded { watch, .. } => write!(f, "WatchEnded(watch {watch})"),
         }
     }
 }
@@ -110,13 +112,13 @@ impl std::fmt::Debug for IdentityEvent {
 /// Lives as long as a session.
 pub struct Identities {
     client: Client,
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     watcher: Option<JoinHandle<()>>,
     tasks: JoinSet<()>,
 }
 
 impl Identities {
-    pub fn new(client: Client, events: UnboundedSender<MatrixEvent>) -> Self {
+    pub fn new(client: Client, events: crate::matrix::MatrixEventTx) -> Self {
         Self {
             client,
             events,
@@ -135,11 +137,12 @@ impl Identities {
                     old.abort();
                 }
                 if let Some(Watch { id, room_id }) = watch_for {
-                    self.watcher = Some(rt::spawn(watch(
-                        self.client.clone(),
-                        self.events.clone(),
+                    let client = self.client.clone();
+                    let events = self.events.clone();
+                    self.watcher = Some(rt::spawn(run_guarded_identity_watch(
                         id,
-                        room_id,
+                        events.clone(),
+                        watch(client, events, id, room_id),
                     )));
                 }
             }
@@ -150,13 +153,10 @@ impl Identities {
             } => {
                 let client = self.client.clone();
                 let events = self.events.clone();
-                self.tasks.spawn(async move {
-                    let result = resolve(&client, &user_id, warning).await;
-                    let _ = events.send(MatrixEvent::Identity(IdentityEvent::Resolved {
-                        request,
-                        result,
+                self.tasks
+                    .spawn(run_guarded_identity_resolve(request, events, async move {
+                        resolve(&client, &user_id, warning).await
                     }));
-                });
             }
         }
     }
@@ -167,6 +167,47 @@ impl Identities {
         }
         self.tasks.abort_all();
     }
+}
+
+/// Panic-guarded wrapper for `Identity`'s room watcher.
+async fn run_guarded_identity_watch(
+    watch_id: u64,
+    events: crate::matrix::MatrixEventTx,
+    work: impl std::future::Future<Output = ()>,
+) {
+    crate::reply_guard::run_or_reply_on_panic("identity::watch", work, move || {
+        let _ = events.send(MatrixEvent::Identity(IdentityEvent::WatchEnded {
+            watch: watch_id,
+            reason: "Identity updates stopped unexpectedly.".to_owned(),
+        }));
+    })
+    .await;
+}
+
+/// Panic-guarded wrapper for `IdentityCmd::Resolve`.
+async fn run_guarded_identity_resolve(
+    request: u64,
+    events: crate::matrix::MatrixEventTx,
+    work: impl std::future::Future<Output = Result<(), String>>,
+) {
+    let events_fail = events.clone();
+    crate::reply_guard::run_or_reply_on_panic(
+        "identity::resolve",
+        async move {
+            let result = work.await;
+            let _ = events.send(MatrixEvent::Identity(IdentityEvent::Resolved {
+                request,
+                result,
+            }));
+        },
+        move || {
+            let _ = events_fail.send(MatrixEvent::Identity(IdentityEvent::Resolved {
+                request,
+                result: Err("Could not update the identity.".to_owned()),
+            }));
+        },
+    )
+    .await;
 }
 
 impl Drop for Identities {
@@ -187,7 +228,7 @@ fn watchable(client: &Client, room_id: &str) -> Option<Room> {
 /// Sends the people of the room whose identity changed, now and on every change, until
 /// it is aborted. One task does all the sending, so an older list never arrives after
 /// a newer one.
-async fn watch(client: Client, events: UnboundedSender<MatrixEvent>, id: u64, room_id: String) {
+async fn watch(client: Client, events: crate::matrix::MatrixEventTx, id: u64, room_id: String) {
     let send = |people, total| {
         events
             .send(MatrixEvent::Identity(IdentityEvent::Changed {
@@ -498,7 +539,6 @@ mod tests {
     use matrix_sdk::encryption::CrossSigningResetAuthType;
     use matrix_sdk::ruma::OwnedRoomId;
     use matrix_sdk::ruma::api::client::uiaa::{MatrixUserIdentifier, UserIdentifier};
-    use tokio::sync::mpsc::UnboundedReceiver;
 
     use crate::matrix::verify::tests::{homeserver, new_account, trace, wait_for, worker_paths};
     use crate::matrix::{MatrixCmd, MatrixHandle, RoomCategory, UserVerifyStatus, spawn};
@@ -569,7 +609,7 @@ mod tests {
 
     /// The next list for watch `id`, once `check` accepts it.
     async fn list_for(
-        events: &mut UnboundedReceiver<MatrixEvent>,
+        events: &mut crate::matrix::MatrixEventRx,
         id: u64,
         what: &str,
         mut check: impl FnMut(&[ChangedPerson]) -> bool,
@@ -591,7 +631,7 @@ mod tests {
     /// What the person's details say about their identity.
     async fn status(
         alice: &MatrixHandle,
-        events: &mut UnboundedReceiver<MatrixEvent>,
+        events: &mut crate::matrix::MatrixEventRx,
         request: u64,
         user_id: &UserId,
     ) -> UserVerifyStatus {
@@ -729,5 +769,35 @@ mod tests {
         .await;
         let _ = bob.matrix_auth().logout().await;
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Panics inside identity watch and resolve tasks emit `WatchEnded` /
+    /// `Resolved(Err)` fallbacks instead of wedging the identity modal.
+    #[tokio::test]
+    async fn panicking_identity_watch_and_resolve_emit_fallbacks() {
+        let (tx, mut rx) = crate::matrix::matrix_event_channel();
+        super::run_guarded_identity_watch(4, tx.clone(), async {
+            panic!("synthetic identity watch panic");
+        })
+        .await;
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(MatrixEvent::Identity(IdentityEvent::WatchEnded {
+                watch: 4,
+                ..
+            }))
+        ));
+
+        super::run_guarded_identity_resolve(8, tx, async {
+            panic!("synthetic identity resolve panic");
+        })
+        .await;
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(MatrixEvent::Identity(IdentityEvent::Resolved {
+                request: 8,
+                result: Err(_),
+            }))
+        ));
     }
 }

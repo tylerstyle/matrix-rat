@@ -64,7 +64,7 @@ async fn read_ignored_content(client: &Client) -> matrix_sdk::Result<IgnoredUser
 }
 
 impl IgnoreTracker {
-    pub(super) async fn start(client: Client, events: UnboundedSender<MatrixEvent>) -> Self {
+    pub(super) async fn start(client: Client, events: crate::matrix::MatrixEventTx) -> Self {
         let initial = match read_ignored_content(&client).await {
             Ok(content) => content,
             Err(err) => {
@@ -78,42 +78,58 @@ impl IgnoreTracker {
         let (ops, mut op_rx) = unbounded_channel::<IgnoreOp>();
 
         let task = rt::spawn(async move {
-            let mut stream = client.subscribe_to_ignore_user_list_changes();
             let mut local_content: Option<(Instant, IgnoredUserListEventContent)> = None;
+            let mut panics = 0usize;
 
             loop {
-                tokio::select! {
-                    op = op_rx.recv() => {
-                        let Some(op) = op else { break };
-                        let IgnoreOp::Set { user_id, ignore } = op;
-                        handle_ignore_op(
-                            &client,
-                            &events,
-                            &tx,
-                            &mut local_content,
-                            user_id,
-                            ignore,
-                        )
-                        .await;
-                    }
-                    sync_list = stream.next() => {
-                        let Some(ids) = sync_list else { break };
-                        let synced: HashSet<OwnedUserId> = ids.into_iter().collect();
-                        if let Some((at, ref pending)) = local_content {
-                            let pending_set: HashSet<OwnedUserId> =
-                                pending.ignored_users.keys().cloned().collect();
-                            if synced != pending_set && at.elapsed() < LOCAL_IGNORE_GRACE {
-                                // An in-flight `/sync` from before our PUT: wait for the echo.
-                                continue;
+                let run_once = async {
+                    let mut stream = client.subscribe_to_ignore_user_list_changes();
+                    loop {
+                        tokio::select! {
+                            op = op_rx.recv() => {
+                                let Some(op) = op else { break };
+                                let IgnoreOp::Set { user_id, ignore } = op;
+                                handle_ignore_op(
+                                    &client,
+                                    &events,
+                                    &tx,
+                                    &mut local_content,
+                                    user_id,
+                                    ignore,
+                                )
+                                .await;
                             }
-                            local_content = None;
-                        }
-                        if **tx.borrow() != synced {
-                            let ids = sorted_ids(&synced);
-                            let _ = tx.send(Arc::new(synced));
-                            let _ = events.send(MatrixEvent::IgnoredUsers(ids));
+                            sync_list = stream.next() => {
+                                let Some(ids) = sync_list else { break };
+                                let synced: HashSet<OwnedUserId> = ids.into_iter().collect();
+                                if let Some((at, ref pending)) = local_content {
+                                    let pending_set: HashSet<OwnedUserId> =
+                                        pending.ignored_users.keys().cloned().collect();
+                                    if synced != pending_set && at.elapsed() < LOCAL_IGNORE_GRACE {
+                                        // An in-flight `/sync` from before our PUT: wait for the echo.
+                                        continue;
+                                    }
+                                    local_content = None;
+                                }
+                                if **tx.borrow() != synced {
+                                    let ids = sorted_ids(&synced);
+                                    let _ = tx.send(Arc::new(synced));
+                                    let _ = events.send(MatrixEvent::IgnoredUsers(ids));
+                                }
+                            }
                         }
                     }
+                };
+                match crate::reply_guard::run_guarded_step(
+                    "safety::ignore_tracker",
+                    &mut panics,
+                    run_once,
+                )
+                .await
+                {
+                    crate::reply_guard::StepOutcome::Ok
+                    | crate::reply_guard::StepOutcome::Exhausted => break,
+                    crate::reply_guard::StepOutcome::Recovered => {}
                 }
             }
         });
@@ -142,7 +158,7 @@ impl Drop for IgnoreTracker {
 
 async fn handle_ignore_op(
     client: &Client,
-    events: &UnboundedSender<MatrixEvent>,
+    events: &crate::matrix::MatrixEventTx,
     tx: &watch::Sender<IgnoredSet>,
     local_content: &mut Option<(Instant, IgnoredUserListEventContent)>,
     user_id: String,
@@ -220,7 +236,7 @@ fn sorted_ids(users: &HashSet<OwnedUserId>) -> Vec<String> {
 
 pub(super) async fn report_content(
     client: Client,
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     room_id: String,
     event_id: String,
     reason: Option<String>,
@@ -246,7 +262,7 @@ pub(super) async fn report_content(
 
 pub(super) struct UserSearcher {
     client: Client,
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     ignored: watch::Receiver<IgnoredSet>,
     task: Option<JoinHandle<()>>,
 }
@@ -254,7 +270,7 @@ pub(super) struct UserSearcher {
 impl UserSearcher {
     pub(super) fn new(
         client: Client,
-        events: UnboundedSender<MatrixEvent>,
+        events: crate::matrix::MatrixEventTx,
         ignored: watch::Receiver<IgnoredSet>,
     ) -> Self {
         Self {
@@ -278,32 +294,36 @@ impl UserSearcher {
         let client = self.client.clone();
         let events = self.events.clone();
         let ignored = self.ignored.clone();
-        self.task = Some(rt::spawn(async move {
-            let results = match client.search_users(&trimmed, USER_SEARCH_LIMIT).await {
-                Ok(response) => response
-                    .results
-                    .into_iter()
-                    .filter(|user| !is_ignored_in(&ignored, &user.user_id))
-                    .map(|user| UserMatch {
-                        user_id: user.user_id.to_string(),
-                        display_name: user
-                            .display_name
-                            .map(|name| sanitize_line(&name))
-                            .filter(|name| !is_blank(name)),
-                        avatar: user.avatar_url.as_deref().and_then(safe_mxc),
-                    })
-                    .collect(),
-                Err(err) => {
-                    // User directory may be disabled on the homeserver; degrade silently.
-                    tracing::debug!(why = %crate::logsafe::kind(&err), generation, "user directory search failed");
-                    Vec::new()
-                }
-            };
-            let _ = events.send(MatrixEvent::UserSearchResults {
-                generation,
-                results,
-            });
-        }));
+        self.task = Some(rt::spawn(run_guarded_user_search(
+            generation,
+            events.clone(),
+            async move {
+                let results = match client.search_users(&trimmed, USER_SEARCH_LIMIT).await {
+                    Ok(response) => response
+                        .results
+                        .into_iter()
+                        .filter(|user| !is_ignored_in(&ignored, &user.user_id))
+                        .map(|user| UserMatch {
+                            user_id: user.user_id.to_string(),
+                            display_name: user
+                                .display_name
+                                .map(|name| sanitize_line(&name))
+                                .filter(|name| !is_blank(name)),
+                            avatar: user.avatar_url.as_deref().and_then(safe_mxc),
+                        })
+                        .collect(),
+                    Err(err) => {
+                        // User directory may be disabled on the homeserver; degrade silently.
+                        tracing::debug!(why = %crate::logsafe::kind(&err), generation, "user directory search failed");
+                        Vec::new()
+                    }
+                };
+                let _ = events.send(MatrixEvent::UserSearchResults {
+                    generation,
+                    results,
+                });
+            },
+        )));
     }
 
     pub(super) fn cancel(&mut self) {
@@ -315,6 +335,22 @@ impl UserSearcher {
     pub(super) fn stop(&mut self) {
         self.cancel();
     }
+}
+
+/// Panic-guarded wrapper for user directory search so a panic finishes the loading state
+/// with empty results instead of spinning forever.
+async fn run_guarded_user_search(
+    generation: u64,
+    events: crate::matrix::MatrixEventTx,
+    work: impl std::future::Future<Output = ()>,
+) {
+    crate::reply_guard::run_or_reply_on_panic("safety::user_search", work, move || {
+        let _ = events.send(MatrixEvent::UserSearchResults {
+            generation,
+            results: Vec::new(),
+        });
+    })
+    .await;
 }
 
 impl Drop for UserSearcher {
@@ -356,7 +392,7 @@ mod tests {
     ) -> (
         std::path::PathBuf,
         crate::matrix::MatrixHandle,
-        tokio::sync::mpsc::UnboundedReceiver<MatrixEvent>,
+        crate::matrix::MatrixEventRx,
         String,
     ) {
         let nanos = crate::time::SystemTime::now()
@@ -394,7 +430,7 @@ mod tests {
     }
 
     async fn wait_for_ignored(
-        events: &mut tokio::sync::mpsc::UnboundedReceiver<MatrixEvent>,
+        events: &mut crate::matrix::MatrixEventRx,
         target: &str,
         present: bool,
     ) {
@@ -415,10 +451,7 @@ mod tests {
         .expect("timed out waiting for IgnoredUsers sync");
     }
 
-    async fn wait_for_room_joined(
-        events: &mut tokio::sync::mpsc::UnboundedReceiver<MatrixEvent>,
-        room_id: &str,
-    ) {
+    async fn wait_for_room_joined(events: &mut crate::matrix::MatrixEventRx, room_id: &str) {
         tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 match events.recv().await.expect("worker stopped") {
@@ -437,7 +470,7 @@ mod tests {
     }
 
     async fn wait_for_timeline_contains(
-        events: &mut tokio::sync::mpsc::UnboundedReceiver<MatrixEvent>,
+        events: &mut crate::matrix::MatrixEventRx,
         room_id: &str,
         needle: &str,
         present: bool,
@@ -911,5 +944,23 @@ mod tests {
             h1_guard.send(MatrixCmd::Shutdown);
             std::panic::resume_unwind(err.into_panic());
         }
+    }
+
+    /// A panic inside user directory search emits an empty `UserSearchResults`
+    /// reply so the UI search spinner clears instead of hanging.
+    #[tokio::test]
+    async fn panicking_user_search_emits_empty_results_fallback() {
+        let (tx, mut rx) = crate::matrix::matrix_event_channel();
+        super::run_guarded_user_search(9, tx, async {
+            panic!("synthetic user search panic");
+        })
+        .await;
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(MatrixEvent::UserSearchResults {
+                generation: 9,
+                ref results,
+            }) if results.is_empty()
+        ));
     }
 }

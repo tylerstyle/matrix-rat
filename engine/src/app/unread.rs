@@ -298,8 +298,8 @@ impl App {
     /// The open room was (re)opened: where its "new" line goes is decided afresh by
     /// the messages that arrive for it next. Call before its counts are cleared.
     pub(super) fn begin_unread_line(&mut self) {
-        // The demo has no worker, and its messages are what they are.
-        if self.matrix.is_none() {
+        // The demo has no worker, and while reconnecting we defer unread sync until LoggedIn.
+        if !self.worker_live() {
             return;
         }
         let Some(room) = self.open_index().and_then(|open| self.rooms.get_mut(open)) else {
@@ -582,6 +582,9 @@ impl App {
     /// The room is being read or written in: a mark set by hand goes, here and on
     /// the server.
     pub(super) fn clear_marked_unread(&mut self, index: usize) {
+        if !self.is_demo() && !self.worker_live() {
+            return;
+        }
         if self.unmark_unread(index)
             && let Some(matrix) = &self.matrix
         {
@@ -595,12 +598,17 @@ impl App {
 
     /// Marks a room as unread by hand: it looks unread in the room list (and in the
     /// user's other clients) until it is opened, marked as read or written in.
-    pub(super) fn mark_room_unread(&mut self, index: usize) {
+    /// Returns `false` if refused while the live worker is down.
+    pub(super) fn mark_room_unread(&mut self, index: usize) -> bool {
+        if !self.is_demo() && !self.worker_live() {
+            self.show_toast("Not connected; cannot mark as unread right now");
+            return false;
+        }
         let Some(room) = self.rooms.get_mut(index) else {
-            return;
+            return false;
         };
         if room.is_pending() {
-            return;
+            return false;
         }
         room.marked_unread = true;
         self.unread
@@ -612,6 +620,7 @@ impl App {
                 unread: true,
             });
         }
+        true
     }
 
     /// The open room: read if it shows as unread, unread if it does not.
@@ -624,10 +633,10 @@ impl App {
             return self.show_toast(hint);
         }
         if room.shows_unread() {
-            self.mark_room_read(open);
-            self.show_toast("Marked as read");
-        } else {
-            self.mark_room_unread(open);
+            if self.mark_room_read(open) {
+                self.show_toast("Marked as read");
+            }
+        } else if self.mark_room_unread(open) {
             self.show_toast("Marked as unread");
         }
     }
@@ -650,6 +659,10 @@ impl App {
 
     /// Marks every room that shows as unread as read.
     pub(super) fn mark_all_read(&mut self) {
+        if !self.is_demo() && !self.worker_live() {
+            self.show_toast("Not connected; cannot mark rooms as read right now");
+            return;
+        }
         let unread: Vec<usize> = (0..self.rooms.len())
             .filter(|at| {
                 let room = &self.rooms[*at];

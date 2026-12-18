@@ -23,19 +23,34 @@ mod disk {
         Err(NO_DISK.to_owned())
     }
 
-    pub fn dropped_files(_text: &str) -> Option<Vec<PathBuf>> {
+    pub fn dropped_files_with_hook(_text: &str, _on_path: &dyn Fn(&Path)) -> Option<Vec<PathBuf>> {
         None
     }
 
-    pub fn command_files(_argument: &str) -> Result<Vec<Chosen>, String> {
+    pub fn looks_like_dropped_paths(_text: &str) -> bool {
+        false
+    }
+
+    pub fn command_files_with_hook(
+        _argument: &str,
+        _on_path: &dyn Fn(&Path),
+    ) -> Result<Vec<Chosen>, String> {
         Err(NO_DISK.to_owned())
     }
 
-    pub fn complete(_typed: &str) -> Option<Completion> {
+    pub fn complete(_typed: &str, _may_follow: &dyn Fn(&Path) -> bool) -> Option<Completion> {
         None
     }
 
     pub fn prepare(_path: &Path, _limit: Option<u64>) -> Result<Prepared, String> {
+        Err(NO_DISK.to_owned())
+    }
+
+    pub fn avatar_header_check(
+        _path: &Path,
+        _limit: Option<u64>,
+        _on_opened: impl FnOnce(),
+    ) -> Result<(), String> {
         Err(NO_DISK.to_owned())
     }
 
@@ -60,7 +75,15 @@ use crate::images::{MAX_DECODE_ALLOC, MAX_DECODE_SIDE, human_size_down, human_si
 use crate::movie::Movie;
 use crate::text::sanitize_line;
 
-pub use disk::{check, command_files, complete, dropped_files, prepare, prepare_as};
+pub use disk::{
+    avatar_header_check, check, command_files_with_hook, complete, dropped_files_with_hook,
+    looks_like_dropped_paths, prepare, prepare_as,
+};
+#[cfg(not(target_family = "wasm"))]
+pub use disk::{
+    candidate_command_paths, candidate_complete_dir, candidate_dropped_paths,
+    prepare_as_with_progress, prepare_with_progress,
+};
 
 /// What is accepted when the server's own limit could not be asked for: the whole file
 /// passes through memory.
@@ -394,6 +417,43 @@ pub fn prepare_source(source: &Source, limit: Option<u64>) -> Result<Prepared, S
             limit,
         ),
         Source::Picked(file) => Err(sent_in_slices(&bytes_name(file.name()))),
+    }
+}
+
+/// [`prepare_source`] with open/chunk-read/decode progress callbacks for disk paths, each
+/// answering whether to go on.
+#[cfg(not(target_family = "wasm"))]
+pub fn prepare_source_with_progress(
+    source: &Source,
+    limit: Option<u64>,
+    on_opened: impl FnMut() -> bool,
+    on_progress: impl FnMut(usize) -> bool,
+    on_decoding: impl FnMut() -> bool,
+) -> Result<Prepared, String> {
+    match source {
+        Source::Path(path) => {
+            prepare_with_progress(path, limit, on_opened, on_progress, on_decoding)
+        }
+        Source::Bytes { .. } | Source::Picked(_) => prepare_source(source, limit),
+    }
+}
+
+/// [`prepare_source_as`] with open/chunk-read/decode progress callbacks for disk paths,
+/// each answering whether to go on.
+#[cfg(not(target_family = "wasm"))]
+pub fn prepare_source_as_with_progress(
+    source: &Source,
+    name: String,
+    limit: Option<u64>,
+    on_opened: impl FnMut() -> bool,
+    on_progress: impl FnMut(usize) -> bool,
+    on_decoding: impl FnMut() -> bool,
+) -> Result<Prepared, String> {
+    match source {
+        Source::Path(path) => {
+            prepare_as_with_progress(path, name, limit, on_opened, on_progress, on_decoding)
+        }
+        Source::Bytes { .. } | Source::Picked(_) => prepare_source_as(source, name, limit),
     }
 }
 

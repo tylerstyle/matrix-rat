@@ -440,7 +440,7 @@ struct Running {
 /// Lives as long as a session: watches for requests and runs verifications.
 pub struct Verifier {
     client: Client,
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     incoming: UnboundedReceiver<Incoming>,
     handlers: Vec<EventHandlerHandle>,
     next_flow: u64,
@@ -564,7 +564,7 @@ async fn send_queued(client: Client, wake: Arc<Notify>) {
 }
 
 impl Verifier {
-    pub fn start(client: &Client, events: UnboundedSender<MatrixEvent>) -> Self {
+    pub fn start(client: &Client, events: crate::matrix::MatrixEventTx) -> Self {
         let (tx, incoming) = unbounded_channel();
         let to_device = tx.clone();
         let from_device =
@@ -646,13 +646,35 @@ impl Verifier {
             async move { poke.notify_one() }
         });
         let mut tasks = JoinSet::new();
-        tasks.spawn(watch_security(
-            client.clone(),
-            events.clone(),
-            refresh.clone(),
-            askable,
-        ));
-        tasks.spawn(send_queued(client.clone(), wake));
+        {
+            let client = client.clone();
+            let events = events.clone();
+            let refresh = refresh.clone();
+            let askable = askable.clone();
+            tasks.spawn(async move {
+                crate::reply_guard::supervise_background_loop(
+                    "verify::watch_security",
+                    move || {
+                        watch_security(
+                            client.clone(),
+                            events.clone(),
+                            refresh.clone(),
+                            askable.clone(),
+                        )
+                    },
+                )
+                .await;
+            });
+        }
+        {
+            let client = client.clone();
+            tasks.spawn(async move {
+                crate::reply_guard::supervise_background_loop("verify::send_queued", move || {
+                    send_queued(client.clone(), wake.clone())
+                })
+                .await;
+            });
+        }
         Self {
             client: client.clone(),
             events,
@@ -693,7 +715,7 @@ impl Verifier {
     fn busy(&self) -> bool {
         self.running
             .as_ref()
-            .is_some_and(|r| !r.finished.load(Ordering::SeqCst))
+            .is_some_and(|r| !r.finished.load(Ordering::SeqCst) && !r.task.is_finished())
     }
 
     pub async fn on_incoming(&mut self, incoming: Incoming) {
@@ -815,11 +837,9 @@ impl Verifier {
                 let client = self.client.clone();
                 let events = self.events.clone();
                 let refresh = self.refresh.clone();
-                self.spawn(async move {
-                    let outcome = set_up_cross_signing(&client, password).await;
-                    let _ = events.send(MatrixEvent::CrossSigningSetUp(outcome));
-                    refresh.notify_one();
-                });
+                self.spawn(run_guarded_set_up(events, refresh, async move {
+                    set_up_cross_signing(&client, password).await
+                }));
             }
         }
     }
@@ -840,8 +860,10 @@ impl Verifier {
             Target::Device(device) => (sanitize_line(device.as_str()), true, true),
             Target::Own => ("your other devices".to_owned(), true, true),
         };
+        let flow_id = self.next_flow;
+        let peer_fail = peer.clone();
         let flow = Flow {
-            id: self.next_flow,
+            id: flow_id,
             events: self.events.clone(),
             refresh: self.refresh.clone(),
             finished: finished.clone(),
@@ -853,13 +875,51 @@ impl Verifier {
             last: None,
         };
         let client = self.client.clone();
-        let task = rt::spawn(flow.run(client, request, answer_rx));
+        let task = spawn_guarded_flow(
+            flow_id,
+            peer_fail,
+            own,
+            this_device,
+            self.events.clone(),
+            finished.clone(),
+            flow.run(client, request, answer_rx),
+        );
         self.running = Some(Running {
-            flow: self.next_flow,
+            flow: flow_id,
             answers,
             finished,
             task,
         });
+    }
+
+    #[cfg(test)]
+    fn launch_for_test(
+        &mut self,
+        work: impl std::future::Future<Output = ()> + SendOutsideWasm + 'static,
+    ) -> u64 {
+        if let Some(old) = self.running.take() {
+            old.task.abort();
+        }
+        self.next_flow += 1;
+        let flow_id = self.next_flow;
+        let (answers, _answer_rx) = unbounded_channel();
+        let finished = Arc::new(AtomicBool::new(false));
+        let task = spawn_guarded_flow(
+            flow_id,
+            "peer".to_owned(),
+            true,
+            true,
+            self.events.clone(),
+            finished.clone(),
+            work,
+        );
+        self.running = Some(Running {
+            flow: flow_id,
+            answers,
+            finished,
+            task,
+        });
+        flow_id
     }
 
     fn remove_handlers(&mut self) {
@@ -898,6 +958,66 @@ impl Verifier {
         }
         self.tasks.shutdown().await;
     }
+}
+
+/// Panic-guarded wrapper for `VerifyCmd::SetUp`.
+async fn run_guarded_set_up(
+    events: crate::matrix::MatrixEventTx,
+    refresh: Arc<Notify>,
+    work: impl std::future::Future<Output = SetUpOutcome>,
+) {
+    let events_fail = events.clone();
+    let refresh_fail = refresh.clone();
+    crate::reply_guard::run_or_reply_on_panic(
+        "verify::set_up",
+        async move {
+            let outcome = work.await;
+            let _ = events.send(MatrixEvent::CrossSigningSetUp(outcome));
+            refresh.notify_one();
+        },
+        move || {
+            let _ = events_fail.send(MatrixEvent::CrossSigningSetUp(SetUpOutcome::Failed(
+                "Setting up verification failed unexpectedly.".to_owned(),
+            )));
+            refresh_fail.notify_one();
+        },
+    )
+    .await;
+}
+
+/// Spawns a verification flow guarded by both `ReplyOnDrop` (clears `finished` even on
+/// abort/cancel) and `run_or_reply_on_panic` (sends a final `Cancelled` stage on panic so
+/// the popup and `Verifier::busy()` never wedge).
+fn spawn_guarded_flow(
+    flow_id: u64,
+    peer: String,
+    own: bool,
+    this_device: bool,
+    events: crate::matrix::MatrixEventTx,
+    finished: Arc<AtomicBool>,
+    work: impl std::future::Future<Output = ()> + SendOutsideWasm + 'static,
+) -> JoinHandle<()> {
+    let finished_drop = Arc::clone(&finished);
+    let finished_fail = Arc::clone(&finished);
+    rt::spawn(async move {
+        let _mark_done = crate::reply_guard::ReplyOnDrop::new(move || {
+            finished_drop.store(true, Ordering::SeqCst);
+        });
+        crate::reply_guard::run_or_reply_on_panic("verify::flow", work, move || {
+            finished_fail.store(true, Ordering::SeqCst);
+            let _ = events.send(MatrixEvent::Verification(VerifyUpdate {
+                flow: flow_id,
+                peer,
+                own,
+                this_device,
+                peer_verified: false,
+                stage: VerifyStage::Cancelled {
+                    reason: "Verification failed unexpectedly.".to_owned(),
+                },
+            }));
+        })
+        .await;
+    })
 }
 
 impl Drop for Verifier {
@@ -1028,7 +1148,7 @@ type SasStream = Pin<Box<dyn Stream<Item = SasState>>>;
 /// One verification, from request to result. Runs on its own task.
 struct Flow {
     id: u64,
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     refresh: Arc<Notify>,
     finished: Arc<AtomicBool>,
     peer: String,
@@ -1553,7 +1673,7 @@ fn cancel_reason(info: &CancelInfo) -> String {
 /// Sends [`Security`] at the start and whenever it changes, for the whole session.
 async fn watch_security(
     client: Client,
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     refresh: Arc<Notify>,
     askable: Arc<AtomicBool>,
 ) {
@@ -2038,7 +2158,7 @@ pub(super) mod tests {
             .build()
             .await
             .expect("client");
-        let (tx, mut rx) = unbounded_channel();
+        let (tx, mut rx) = crate::matrix::matrix_event_channel();
         let verifier = Verifier::start(&client, tx);
         let refresh = Arc::downgrade(&verifier.refresh);
 
@@ -2091,7 +2211,7 @@ pub(super) mod tests {
 
     /// Waits for an event the check accepts, failing on errors.
     pub(in crate::matrix) async fn wait_for(
-        events: &mut UnboundedReceiver<MatrixEvent>,
+        events: &mut crate::matrix::MatrixEventRx,
         what: &str,
         check: impl FnMut(&MatrixEvent) -> bool,
     ) {
@@ -2103,7 +2223,7 @@ pub(super) mod tests {
     /// As [`wait_for`], but false when it does not come in time: the caller says what
     /// it saw instead.
     pub(in crate::matrix) async fn came(
-        events: &mut UnboundedReceiver<MatrixEvent>,
+        events: &mut crate::matrix::MatrixEventRx,
         what: &str,
         mut check: impl FnMut(&MatrixEvent) -> bool,
     ) -> bool {
@@ -2191,9 +2311,9 @@ pub(super) mod tests {
     struct Pair {
         root: std::path::PathBuf,
         a: MatrixHandle,
-        a_events: UnboundedReceiver<MatrixEvent>,
+        a_events: crate::matrix::MatrixEventRx,
         b: MatrixHandle,
-        b_events: UnboundedReceiver<MatrixEvent>,
+        b_events: crate::matrix::MatrixEventRx,
     }
 
     pub(in crate::matrix) fn worker_paths(root: &std::path::Path, device: &str) -> Paths {
@@ -2214,7 +2334,7 @@ pub(super) mod tests {
         root: &std::path::Path,
         name: &str,
         password: &str,
-    ) -> (MatrixHandle, UnboundedReceiver<MatrixEvent>) {
+    ) -> (MatrixHandle, crate::matrix::MatrixEventRx) {
         let (a, mut a_events) = spawn(worker_paths(root, "a"));
         a.send(MatrixCmd::LoginPassword {
             homeserver: homeserver(),
@@ -2482,7 +2602,7 @@ pub(super) mod tests {
     }
 
     /// The next verification update, skipping other news.
-    async fn next_update(events: &mut UnboundedReceiver<MatrixEvent>, what: &str) -> VerifyUpdate {
+    async fn next_update(events: &mut crate::matrix::MatrixEventRx, what: &str) -> VerifyUpdate {
         let wait = async {
             loop {
                 match events.recv().await.expect("worker stopped") {
@@ -2634,7 +2754,7 @@ pub(super) mod tests {
         /// A's recovery key, if it set up recovery.
         recovery_key: Option<String>,
         b: MatrixHandle,
-        b_events: UnboundedReceiver<MatrixEvent>,
+        b_events: crate::matrix::MatrixEventRx,
     }
 
     /// A sets up cross-signing (and recovery, if asked), B logs in, and A signs B's
@@ -3328,7 +3448,7 @@ pub(super) mod tests {
                 .build()
                 .await
                 .unwrap();
-            let (events, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let (events, _rx) = crate::matrix::matrix_event_channel();
             let mut verifier = Verifier::start(&client, events);
             let (answers, mut answer_rx) = tokio::sync::mpsc::unbounded_channel();
             let saw_cancel = Arc::new(AtomicBool::new(false));
@@ -3363,5 +3483,69 @@ pub(super) mod tests {
             !saw_cancel_abandon.load(Ordering::SeqCst),
             "abandon must abort locally without delivering Answer::Cancel"
         );
+    }
+
+    /// A panic inside a verification flow clears `busy()` (`finished` becomes
+    /// true and the task ends) and emits a final `VerifyStage::Cancelled` update so the
+    /// verification popup and session never wedge permanently.
+    #[tokio::test]
+    async fn panicking_verification_flow_clears_busy_and_emits_cancelled() {
+        let client = Client::builder()
+            .homeserver_url("http://127.0.0.1:1")
+            .build()
+            .await
+            .unwrap();
+        let (tx, mut rx) = crate::matrix::matrix_event_channel();
+        let mut verifier = Verifier::start(&client, tx);
+        let flow_id = verifier.launch_for_test(async {
+            panic!("synthetic verification flow panic");
+        });
+
+        let update = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match rx.recv().await {
+                    Some(MatrixEvent::Verification(u)) if u.flow == flow_id => break u,
+                    Some(_) => continue,
+                    None => panic!("events closed before verification failure arrived"),
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for VerifyStage::Cancelled");
+
+        assert!(
+            matches!(update.stage, VerifyStage::Cancelled { ref reason } if reason.contains("unexpectedly")),
+            "expected Cancelled stage, got {:?}",
+            update.stage
+        );
+        assert!(
+            !verifier.busy(),
+            "panicking verification flow must release Verifier::busy()"
+        );
+        verifier.stop().await;
+    }
+
+    /// A panic inside `VerifyCmd::SetUp` emits `CrossSigningSetUp(Failed)` and
+    /// nudges `refresh` so `verify.setting_up` never wedges.
+    #[tokio::test]
+    async fn panicking_verify_set_up_emits_failed_and_notifies_refresh() {
+        let (tx, mut rx) = crate::matrix::matrix_event_channel();
+        let refresh = Arc::new(Notify::new());
+        let notified = refresh.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        super::run_guarded_set_up(tx, Arc::clone(&refresh), async {
+            panic!("synthetic verify set_up panic");
+        })
+        .await;
+
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(MatrixEvent::CrossSigningSetUp(SetUpOutcome::Failed(_)))
+        ));
+        tokio::time::timeout(Duration::from_millis(100), notified)
+            .await
+            .expect("refresh must be notified on verify::set_up panic");
     }
 }

@@ -24,7 +24,6 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::UnixListener;
 use tokio::signal::unix::{Signal, SignalKind, signal};
-use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
@@ -432,7 +431,7 @@ impl Watch {
 /// The one place that talks to the worker.
 pub struct Hub {
     matrix: MatrixHandle,
-    events: UnboundedReceiver<MatrixEvent>,
+    events: crate::matrix::MatrixEventRx,
     requests: mpsc::Receiver<HubRequest>,
     /// Turns true (or closes) when `serve` is stopping.
     closed: watch::Receiver<bool>,
@@ -479,7 +478,7 @@ impl Hub {
     /// `closed`: turns true, or closes, when `serve` is stopping.
     pub fn new(
         matrix: MatrixHandle,
-        events: UnboundedReceiver<MatrixEvent>,
+        events: crate::matrix::MatrixEventRx,
         limits: Limits,
         closed: watch::Receiver<bool>,
     ) -> (Self, HubHandle) {
@@ -516,7 +515,10 @@ impl Hub {
     pub async fn logged_in(&mut self) -> Result<(), End> {
         loop {
             match self.events.recv().await {
-                None => return Err(End::WorkerGone),
+                None => {
+                    self.session_over(&Refusal::new(Code::Stopping, "the Matrix side has stopped"));
+                    return Err(End::WorkerGone);
+                }
                 Some(event) => {
                     if let Some(end) = self.on_event(event) {
                         return Err(end);
@@ -538,7 +540,13 @@ impl Hub {
         loop {
             tokio::select! {
                 event = self.events.recv() => match event {
-                    None => return Some(End::WorkerGone),
+                    None => {
+                        self.session_over(&Refusal::new(
+                            Code::Stopping,
+                            "the Matrix side has stopped",
+                        ));
+                        return Some(End::WorkerGone);
+                    }
                     Some(event) => {
                         if let Some(end) = self.on_event(event) {
                             return Some(end);
@@ -573,6 +581,10 @@ impl Hub {
                 ));
                 return Some(End::Held(hold));
             }
+            MatrixEvent::WorkerCrashed | MatrixEvent::WorkerNeedsRestart => {
+                self.session_over(&Refusal::new(Code::Stopping, "the Matrix side has stopped"));
+                return Some(End::WorkerGone);
+            }
             MatrixEvent::LoggedIn { .. } => {
                 if self.logged_in {
                     self.session_restarted();
@@ -594,6 +606,8 @@ impl Hub {
             // Serve never logs out; the worker's clean-up is for the app's storage.
             // A token save that fails is logged by the worker, which tries again.
             MatrixEvent::LoggedOut
+            | MatrixEvent::SessionRestarting
+            | MatrixEvent::WorkerCrashing
             | MatrixEvent::LoginFailed(_)
             | MatrixEvent::SessionSaved(_)
             | MatrixEvent::EarlierStores(_)
@@ -1360,7 +1374,7 @@ impl Served {
     /// serves. On failure the worker has been told to stop.
     pub async fn begin(
         matrix: MatrixHandle,
-        events: UnboundedReceiver<MatrixEvent>,
+        events: crate::matrix::MatrixEventRx,
         socket: &Path,
         limits: Limits,
     ) -> Result<Self, StartError> {
@@ -1437,10 +1451,12 @@ impl Served {
 }
 
 /// Tells the worker to stop and gives it a moment to do so (it stops syncing and
-/// saves the session), but never hangs on the way out.
+/// saves the session), then waits bounded for any unwinding `Client` to release its
+/// SingleProcess SQLite/crypto store handles, without ever hanging on the way out.
 async fn stop_worker(matrix: &MatrixHandle, limit: Duration) {
     matrix.send(MatrixCmd::Shutdown);
     let _ = tokio::time::timeout(limit, matrix.stopped()).await;
+    let _ = matrix.client_slot().wait_until_dropped(limit).await;
 }
 
 /// The signals that end `serve`. (The signal of `matrix-rat --reload-theme`, which

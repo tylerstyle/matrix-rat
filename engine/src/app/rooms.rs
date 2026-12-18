@@ -4,8 +4,7 @@
 use std::time::Duration;
 
 use super::{
-    App, PathCompleteResult, bump_search_gen, complete_path_field, dropped_single_image_path,
-    search_debounce_deadline, take_due_search_debounce, validate_avatar_path,
+    App, bump_search_gen, search_debounce_deadline, take_due_search_debounce,
     validate_avatar_source,
 };
 use crate::action::{Action, Pane};
@@ -88,9 +87,9 @@ impl App {
         Some((room.name.clone(), room.kind))
     }
 
-    /// Sends a command to the worker; false in the demo, which has none.
+    /// Sends a command to the worker; false in the demo or while the worker is down/restarting.
     pub(super) fn manage(&mut self, command: ManageCmd) -> bool {
-        if self.matrix.is_none() {
+        if !self.worker_live() {
             return false;
         }
         self.send_matrix(MatrixCmd::Manage(command));
@@ -126,7 +125,7 @@ impl App {
 
     pub(super) fn open_room_preview(&mut self, target: &str, via: Vec<String>) {
         let request = self.next_request();
-        let has_matrix = self.matrix.is_some();
+        let has_matrix = self.worker_live();
         let owned_target = target.to_owned();
         let via_clone = via.clone();
         self.open_new_with(Stage::Preview, move |popup| {
@@ -339,12 +338,13 @@ impl App {
                     popup.busy = Some(busy);
                     popup.request = Some(request);
                 }
+                let offline_reason = self.offline_or_demo_reason();
                 if !self.manage(command)
                     && let Some(Modal::New(popup)) = &mut self.modal
                 {
                     popup.busy = None;
                     popup.request = None;
-                    popup.error = Some(NO_ACCOUNT.to_owned());
+                    popup.error = Some(offline_reason.to_owned());
                 }
             }
             Err(error) => popup.error = Some(error),
@@ -550,7 +550,8 @@ impl App {
     }
 
     pub(super) fn on_dir_search_input_changed(&mut self) {
-        let has_matrix = self.matrix.is_some();
+        let has_matrix = self.worker_live();
+        let offline_reason = self.offline_or_demo_reason();
         let (next_gen, was_debouncing) =
             bump_search_gen(&mut self.dir_search_gen, &mut self.dir_search_debounce);
         let Some(Modal::New(popup)) = &mut self.modal else {
@@ -580,7 +581,7 @@ impl App {
             }
             self.dir_search_debounce = Some(Instant::now());
         } else {
-            popup.dir_error = Some(NO_ACCOUNT.to_owned());
+            popup.dir_error = Some(offline_reason.to_owned());
         }
     }
 
@@ -595,7 +596,7 @@ impl App {
             }
             _ => false,
         };
-        if had_worker_task && self.matrix.is_some() {
+        if had_worker_task && self.worker_live() {
             self.send_matrix(MatrixCmd::CancelDirectorySearch);
         }
     }
@@ -627,7 +628,8 @@ impl App {
     }
 
     fn dispatch_dir_search(&mut self, generation: u64) {
-        let has_matrix = self.matrix.is_some();
+        let has_matrix = self.worker_live();
+        let offline_reason = self.offline_or_demo_reason();
         let dispatch = match &mut self.modal {
             Some(Modal::New(popup)) if popup.stage == Stage::Browse && popup.busy.is_none() => {
                 popup.clear_dir_search();
@@ -640,7 +642,7 @@ impl App {
                     let server = sanitize_line(popup.dir_server.as_str()).trim().to_owned();
                     Some((filter, (!server.is_empty()).then_some(server)))
                 } else {
-                    popup.dir_error = Some(NO_ACCOUNT.to_owned());
+                    popup.dir_error = Some(offline_reason.to_owned());
                     None
                 }
             }
@@ -656,7 +658,7 @@ impl App {
     }
 
     fn maybe_load_more_dir(&mut self) {
-        if self.matrix.is_none() {
+        if !self.worker_live() {
             return;
         }
         let generation = match &mut self.modal {
@@ -675,6 +677,7 @@ impl App {
     }
 
     pub(super) fn scroll_dir_browse(&mut self, lines: isize) {
+        let worker_live = self.worker_live();
         if let Some(Modal::New(popup)) = &mut self.modal
             && popup.stage == Stage::Browse
             && popup.busy.is_none()
@@ -686,7 +689,7 @@ impl App {
                 && !popup.dir_loading_more
                 && popup.dir_scroll + popup.dir_page.max(1) + 3 >= popup.dir_results.len()
                 && let Some(generation) = popup.dir_search_gen
-                && self.matrix.is_some()
+                && worker_live
             {
                 popup.dir_loading_more = true;
                 self.send_matrix(MatrixCmd::DirectoryNextPage { generation });
@@ -695,7 +698,7 @@ impl App {
     }
 
     pub(super) fn on_directory_results(&mut self, page: DirectoryPage) {
-        let has_matrix = self.matrix.is_some();
+        let has_matrix = self.worker_live();
         let Some(Modal::New(popup)) = &mut self.modal else {
             return;
         };
@@ -799,9 +802,10 @@ impl App {
     /// What the address (or link) in Browse's search field names: a room is shown (opened
     /// when we are in it), a person's profile opens, where a chat with them starts.
     fn show_browse_target(&mut self, target: BrowseTarget) {
-        if self.matrix.is_none() {
+        if !self.worker_live() {
+            let offline_reason = self.offline_or_demo_reason();
             if let Some(Modal::New(popup)) = &mut self.modal {
-                popup.dir_error = Some(NO_ACCOUNT.to_owned());
+                popup.dir_error = Some(offline_reason.to_owned());
             }
             return;
         }
@@ -860,7 +864,7 @@ impl App {
             via.push(hs.to_owned());
         }
         let request = self.next_request();
-        let has_matrix = self.matrix.is_some();
+        let has_matrix = self.worker_live();
         if let Some(Modal::New(popup)) = &mut self.modal {
             popup.go(Stage::Preview);
             Self::prepare_preview_popup(
@@ -943,6 +947,7 @@ impl App {
                         popup.request = Some(request);
                         popup.error = None;
                     }
+                    let offline_reason = self.offline_or_demo_reason();
                     if !self.manage(ManageCmd::Join {
                         request,
                         target: room_id,
@@ -951,7 +956,7 @@ impl App {
                     {
                         popup.busy = None;
                         popup.request = None;
-                        popup.error = Some(NO_ACCOUNT.to_owned());
+                        popup.error = Some(offline_reason.to_owned());
                     }
                     return;
                 }
@@ -971,6 +976,13 @@ impl App {
                     .find(|r| r.id == room_id && r.kind == RoomKind::Knock)
                     .map(|r| r.id.clone())
                 {
+                    if !self.worker_live() {
+                        let reason = self.offline_or_demo_reason();
+                        if let Some(Modal::New(popup)) = &mut self.modal {
+                            popup.error = Some(reason.to_owned());
+                        }
+                        return;
+                    }
                     self.close_manage();
                     self.send_matrix(MatrixCmd::Leave { room_id });
                     return;
@@ -1028,12 +1040,13 @@ impl App {
         popup.error = None;
         popup.busy = Some(busy);
         popup.request = Some(request);
+        let offline_reason = self.offline_or_demo_reason();
         if !self.manage(command)
             && let Some(Modal::New(popup)) = &mut self.modal
         {
             popup.busy = None;
             popup.request = None;
-            popup.error = Some(NO_ACCOUNT.to_owned());
+            popup.error = Some(offline_reason.to_owned());
         }
     }
 
@@ -1050,7 +1063,7 @@ impl App {
         };
         let mut popup = InfoPopup::new(&room.id, &room.name, room.kind);
         popup.bridged = !room.bridges.is_empty();
-        if self.matrix.is_none() {
+        if self.is_demo() {
             popup.details = Some(demo_details(room));
         }
         let (in_space, can_add) = self.space_context(&room.id);
@@ -1074,11 +1087,22 @@ impl App {
         }
         if matches!(self.modal, Some(Modal::New(_) | Modal::RoomInfo(_))) {
             self.modal = None;
+            self.bump_modal_gen();
+            self.fs_queries.clear_avatar_and_drops();
         }
     }
 
     /// Esc: one step back.
     pub(super) fn manage_escape(&mut self) {
+        if let Some(Modal::RoomInfo(info)) = &mut self.modal
+            && info.pending.is_none()
+            && info.busy.is_some()
+            && self.fs_queries.avatar_prepare.is_some()
+        {
+            info.busy = None;
+            self.fs_queries.clear_avatar_and_drops();
+            return;
+        }
         if let Some(Modal::New(popup)) = &mut self.modal
             && popup.busy.is_none()
             && popup.stage == Stage::Preview
@@ -1109,12 +1133,17 @@ impl App {
                 {
                     return;
                 }
+                let left_subview = info.setting_view.is_some();
                 if info.ban_prompt.take().is_some()
                     || info.role_chooser.take().is_some()
                     || info.editing.take().is_some()
                     || info.setting_view.take().is_some()
                     || info.confirm.take().is_some()
                 {
+                    if left_subview && info.setting_view.is_none() {
+                        self.bump_modal_gen();
+                        self.fs_queries.clear_avatar_and_drops();
+                    }
                     // Stepped back from typing, choosing a role, room setting, or the question.
                 } else if !info.filter.is_empty() {
                     info.set_filter(String::new());
@@ -1168,25 +1197,35 @@ impl App {
                             error,
                             notice,
                             ..
-                        } => match dropped_single_image_path(full_text) {
-                            Ok(Some(dropped)) => {
-                                path.set(dropped);
-                                *focus = 0;
+                        } => {
+                            if crate::upload::looks_like_dropped_paths(full_text) {
+                                let snapshot = path.as_str().to_owned();
+                                let cur_focus = *focus;
                                 *error = None;
-                                *notice =
-                                    Some("Image file ready — press Enter to upload.".to_owned());
-                            }
-                            Ok(None) => {
-                                if *focus == 0 && path.paste(first_line).changed() {
-                                    *error = None;
-                                    *notice = None;
-                                }
-                            }
-                            Err(msg) => {
-                                *error = Some(msg.to_owned());
+                                *notice = Some("Looking…".to_owned());
+                                let id = self.fs_queries.alloc_id();
+                                self.fs_queries.drop_single_file =
+                                    Some(super::fs_query::PendingDropFile {
+                                        id,
+                                        started_at: Instant::now(),
+                                        modal_gen: self.modal_gen,
+                                        target: super::fs_query::DropFileTarget::RoomPicture,
+                                        focus: cur_focus,
+                                        field_snapshot: snapshot,
+                                    });
+                                self.dispatch_fs_query(super::fs_query::FsQuery {
+                                    id,
+                                    kind: super::fs_query::FsQueryKind::DropSingleFile {
+                                        target: super::fs_query::DropFileTarget::RoomPicture,
+                                        full_text: full_text.to_owned(),
+                                        first_line: first_line.to_owned(),
+                                    },
+                                });
+                            } else if *focus == 0 && path.paste(first_line).changed() {
+                                *error = None;
                                 *notice = None;
                             }
-                        },
+                        }
                         SettingSubview::Addresses {
                             input,
                             focus,
@@ -1585,15 +1624,17 @@ impl App {
                 on: room.kind != RoomKind::Favourite,
             }
         };
+        let offline_reason = self.offline_or_demo_reason();
         if !self.manage(command) {
-            self.show_toast(NO_ACCOUNT);
+            self.show_toast(offline_reason);
         }
     }
 
     /// Does what the row is for. `step` is the direction for rows with a value to
     /// change; 0 for Enter or a click.
     fn info_activate(&mut self, row: InfoRow, step: i8) {
-        let connected = self.matrix.is_some();
+        let connected = self.worker_live();
+        let offline_reason = self.offline_or_demo_reason();
         let Some(Modal::RoomInfo(info)) = &mut self.modal else {
             return;
         };
@@ -1623,7 +1664,7 @@ impl App {
                 | InfoRow::Child(_)
         ) && !matches!(row, InfoRow::Setting(s) if s != RoomSetting::Direct);
         if sends && !connected {
-            info.error = Some(NO_ACCOUNT.to_owned());
+            info.error = Some(offline_reason.to_owned());
             return;
         }
         let (command, pending, busy) = match row {
@@ -1804,7 +1845,8 @@ impl App {
     /// Fast direct-chat shortcut from Room Info's `" chat "` pill.
     fn open_member_direct_chat(&mut self, row: InfoRow) {
         let own = self.user_id.clone();
-        let connected = self.matrix.is_some();
+        let connected = self.worker_live();
+        let offline_reason = self.offline_or_demo_reason();
         let request = self.next_request();
         let Some(Modal::RoomInfo(info)) = &mut self.modal else {
             return;
@@ -1814,7 +1856,7 @@ impl App {
         }
         info.error = None;
         if !connected {
-            info.error = Some(NO_ACCOUNT.to_owned());
+            info.error = Some(offline_reason.to_owned());
             return;
         }
         let Some(member) = info.member(row) else {
@@ -1844,7 +1886,8 @@ impl App {
 
     /// Del on a member: asks first, removes on the second press.
     fn remove_member(&mut self) {
-        let connected = self.matrix.is_some();
+        let connected = self.worker_live();
+        let offline_reason = self.offline_or_demo_reason();
         let Some(Modal::RoomInfo(info)) = &mut self.modal else {
             return;
         };
@@ -1871,7 +1914,7 @@ impl App {
         }
         info.confirm = None;
         if !connected {
-            info.error = Some(NO_ACCOUNT.to_owned());
+            info.error = Some(offline_reason.to_owned());
             return;
         }
         info.wait_for(Pending::Change(Change::Kick), "Removing…");
@@ -1898,7 +1941,8 @@ impl App {
     }
 
     fn accept_knock(&mut self) {
-        let connected = self.matrix.is_some();
+        let connected = self.worker_live();
+        let offline_reason = self.offline_or_demo_reason();
         let Some(Modal::RoomInfo(info)) = &mut self.modal else {
             return;
         };
@@ -1917,7 +1961,7 @@ impl App {
             return;
         }
         if !connected {
-            info.error = Some(NO_ACCOUNT.to_owned());
+            info.error = Some(offline_reason.to_owned());
             return;
         }
         info.wait_for(Pending::Change(Change::AcceptKnock), "Accepting…");
@@ -1930,7 +1974,8 @@ impl App {
 
     /// Del on an incoming knock request: asks first, declines on the second press.
     fn decline_knock(&mut self) {
-        let connected = self.matrix.is_some();
+        let connected = self.worker_live();
+        let offline_reason = self.offline_or_demo_reason();
         let Some(Modal::RoomInfo(info)) = &mut self.modal else {
             return;
         };
@@ -1955,7 +2000,7 @@ impl App {
         }
         info.confirm = None;
         if !connected {
-            info.error = Some(NO_ACCOUNT.to_owned());
+            info.error = Some(offline_reason.to_owned());
             return;
         }
         info.wait_for(Pending::Change(Change::DeclineKnock), "Declining…");
@@ -1997,7 +2042,8 @@ impl App {
     }
 
     fn submit_ban_prompt(&mut self) {
-        let connected = self.matrix.is_some();
+        let connected = self.worker_live();
+        let offline_reason = self.offline_or_demo_reason();
         let Some(Modal::RoomInfo(info)) = &mut self.modal else {
             return;
         };
@@ -2005,7 +2051,7 @@ impl App {
             return;
         };
         if !connected {
-            info.error = Some(NO_ACCOUNT.to_owned());
+            info.error = Some(offline_reason.to_owned());
             return;
         }
         let reason = {
@@ -2038,7 +2084,8 @@ impl App {
     }
 
     fn unban_member(&mut self) {
-        let connected = self.matrix.is_some();
+        let connected = self.worker_live();
+        let offline_reason = self.offline_or_demo_reason();
         let Some(Modal::RoomInfo(info)) = &mut self.modal else {
             return;
         };
@@ -2063,7 +2110,7 @@ impl App {
         }
         info.confirm = None;
         if !connected {
-            info.error = Some(NO_ACCOUNT.to_owned());
+            info.error = Some(offline_reason.to_owned());
             return;
         }
         info.wait_for(Pending::Change(Change::Unban), "Unbanning…");
@@ -2122,7 +2169,8 @@ impl App {
     }
 
     fn submit_role_chooser(&mut self) {
-        let connected = self.matrix.is_some();
+        let connected = self.worker_live();
+        let offline_reason = self.offline_or_demo_reason();
         let Some(Modal::RoomInfo(info)) = &mut self.modal else {
             return;
         };
@@ -2146,7 +2194,7 @@ impl App {
         let user_id = chooser.user_id.clone();
         info.role_chooser = None;
         if !connected {
-            info.error = Some(NO_ACCOUNT.to_owned());
+            info.error = Some(offline_reason.to_owned());
             return;
         }
         info.error = None;
@@ -2160,7 +2208,8 @@ impl App {
     }
 
     fn toggle_ignore_member(&mut self) {
-        let connected = self.matrix.is_some();
+        let connected = self.worker_live();
+        let offline_reason = self.offline_or_demo_reason();
         let already = {
             let Some(Modal::RoomInfo(info)) = &self.modal else {
                 return;
@@ -2195,7 +2244,7 @@ impl App {
         }
         info.confirm = None;
         if !connected {
-            info.error = Some(NO_ACCOUNT.to_owned());
+            info.error = Some(offline_reason.to_owned());
             return;
         }
         self.send_ignore_user(user_id, !already);
@@ -2203,7 +2252,8 @@ impl App {
 
     /// Enter while the name or topic is being typed.
     fn submit_edit(&mut self) {
-        let connected = self.matrix.is_some();
+        let connected = self.worker_live();
+        let offline_reason = self.offline_or_demo_reason();
         let Some(Modal::RoomInfo(info)) = &mut self.modal else {
             return;
         };
@@ -2250,7 +2300,7 @@ impl App {
         };
         info.editing = None;
         if !connected {
-            info.error = Some(NO_ACCOUNT.to_owned());
+            info.error = Some(offline_reason.to_owned());
             return;
         }
         info.error = None;
@@ -2668,8 +2718,9 @@ impl App {
     }
 
     fn send_room_setting(&mut self, change: Change, cmd: ManageCmd, busy: &'static str) -> bool {
-        if self.matrix.is_none() {
-            self.setting_view_error(NO_ACCOUNT);
+        if !self.worker_live() {
+            let offline_reason = self.offline_or_demo_reason();
+            self.setting_view_error(offline_reason);
             return false;
         }
         if let Some(Modal::RoomInfo(info)) = &mut self.modal {
@@ -3217,7 +3268,11 @@ impl App {
             Some(SettingSubview::Picture { .. }) => match slot {
                 1 => self.submit_room_avatar(),
                 2 => self.submit_remove_room_avatar(),
-                3 => info.setting_view = None,
+                3 => {
+                    info.setting_view = None;
+                    self.bump_modal_gen();
+                    self.fs_queries.clear_avatar_and_drops();
+                }
                 _ => {}
             },
             Some(SettingSubview::Addresses { .. }) => match slot {
@@ -3243,18 +3298,19 @@ impl App {
     /// Upgrades the room of the room info, as confirmed: answered with the new room,
     /// which is opened (see `on_upgraded`).
     fn submit_upgrade(&mut self) {
-        let Some(Modal::RoomInfo(info)) = &mut self.modal else {
-            return;
+        let (why, room_id) = match &self.modal {
+            Some(Modal::RoomInfo(info)) => (info.upgrade_refused(), info.room_id.clone()),
+            _ => return,
         };
-        if let Some(why) = info.upgrade_refused() {
+        if let Some(why) = why {
             self.setting_view_error(why);
             return;
         }
-        if self.matrix.is_none() {
-            self.setting_view_error(NO_ACCOUNT);
+        if !self.worker_live() {
+            let offline_reason = self.offline_or_demo_reason();
+            self.setting_view_error(offline_reason);
             return;
         }
-        let room_id = info.room_id.clone();
         let request = self.next_request();
         if let Some(Modal::RoomInfo(info)) = &mut self.modal {
             info.error = None;
@@ -3294,10 +3350,116 @@ impl App {
         );
     }
 
-    fn complete_room_avatar_path(&mut self) {
+    pub(super) fn finish_room_picture_drop(
+        &mut self,
+        focus: usize,
+        field_snapshot: &str,
+        first_line: &str,
+        result: Result<Option<std::path::PathBuf>, &'static str>,
+    ) {
         let Some(Modal::RoomInfo(info)) = &mut self.modal else {
             return;
         };
+        if info.busy.is_some() {
+            return;
+        }
+        let Some(SettingSubview::Picture {
+            path,
+            focus: cur_focus,
+            error,
+            notice,
+            ..
+        }) = &mut info.setting_view
+        else {
+            return;
+        };
+        if notice.as_deref() == Some("Looking…") {
+            *notice = None;
+        }
+        match result {
+            Ok(Some(dropped)) => {
+                path.set(dropped.display().to_string());
+                *cur_focus = 0;
+                *error = None;
+                *notice = Some("Image file ready — press Enter to upload.".to_owned());
+            }
+            Ok(None) => {
+                if *cur_focus == 0
+                    && focus == 0
+                    && path.as_str() == field_snapshot
+                    && path.paste(first_line).changed()
+                {
+                    *error = None;
+                    *notice = None;
+                }
+            }
+            Err(msg) => {
+                *error = Some(msg.to_owned());
+                *notice = None;
+            }
+        }
+    }
+
+    fn complete_room_avatar_path(&mut self) {
+        let current = match &mut self.modal {
+            Some(Modal::RoomInfo(info)) => match &mut info.setting_view {
+                Some(SettingSubview::Picture {
+                    path,
+                    error,
+                    notice,
+                    ..
+                }) => {
+                    let current = path.as_str().to_owned();
+                    if current.is_empty() {
+                        *error = Some("Type the beginning of a file path first.".to_owned());
+                        *notice = None;
+                        return;
+                    }
+                    current
+                }
+                _ => return,
+            },
+            _ => return,
+        };
+        if self.fs_queries.path_complete.as_ref().is_some_and(|p| {
+            p.target == super::fs_query::PathFieldTarget::RoomPicture && p.current == current
+        }) {
+            return;
+        }
+        if let Some(Modal::RoomInfo(info)) = &mut self.modal
+            && let Some(SettingSubview::Picture { error, notice, .. }) = &mut info.setting_view
+        {
+            *error = None;
+            *notice = Some("Looking…".to_owned());
+        }
+        let id = self.fs_queries.alloc_id();
+        self.fs_queries.path_complete = Some(super::fs_query::PendingPathComplete {
+            id,
+            started_at: Instant::now(),
+            modal_gen: self.modal_gen,
+            target: super::fs_query::PathFieldTarget::RoomPicture,
+            current: current.clone(),
+        });
+        self.dispatch_fs_query(super::fs_query::FsQuery {
+            id,
+            kind: super::fs_query::FsQueryKind::PathFieldComplete {
+                target: super::fs_query::PathFieldTarget::RoomPicture,
+                current,
+            },
+        });
+    }
+
+    pub(super) fn finish_room_avatar_complete(
+        &mut self,
+        current: &str,
+        completion: Option<crate::upload::Completion>,
+    ) {
+        let Some(Modal::RoomInfo(info)) = &mut self.modal else {
+            return;
+        };
+        if info.busy.is_some() {
+            return;
+        }
         let Some(SettingSubview::Picture {
             path,
             error,
@@ -3307,25 +3469,25 @@ impl App {
         else {
             return;
         };
-        match complete_path_field(path) {
-            PathCompleteResult::Empty => {
-                *error = Some("Type the beginning of a file path first.".to_owned());
-                *notice = None;
-            }
-            PathCompleteResult::Handled {
-                notice: msg,
-                changed,
-                has_options,
-            } => {
+        if path.as_str() != current {
+            return;
+        }
+        match completion {
+            Some(completion) => {
+                let changed = completion.text != current;
+                let has_options = !completion.options.is_empty();
+                if changed {
+                    path.set(&completion.text);
+                }
                 if changed || has_options {
                     *error = None;
-                    *notice = msg;
+                    *notice = super::format_completion_options(&completion.options);
                 } else {
                     *error = Some("No file or folder starts with that path.".to_owned());
                     *notice = None;
                 }
             }
-            PathCompleteResult::NoMatch => {
+            None => {
                 *error = Some("No file or folder starts with that path.".to_owned());
                 *notice = None;
             }
@@ -3335,32 +3497,100 @@ impl App {
     fn submit_room_avatar(&mut self) {
         let limit = self.attach.limit;
         let browser = self.platform.is_browser();
-        let Some(Modal::RoomInfo(info)) = &self.modal else {
-            return;
-        };
-        if !info.setting_editable(RoomSetting::Picture) {
-            self.setting_view_error("You do not have permission to change the room picture.");
-            return;
-        }
-        let room_id = info.room_id.clone();
-        let (raw, picked) = match &info.setting_view {
-            Some(SettingSubview::Picture { path, picked, .. }) => {
-                (path.as_str().to_owned(), picked.clone())
+        let (room_id, raw, picked) = match &self.modal {
+            Some(Modal::RoomInfo(info)) => {
+                if info.busy.is_some() {
+                    return;
+                }
+                if !info.setting_editable(RoomSetting::Picture) {
+                    self.setting_view_error(
+                        "You do not have permission to change the room picture.",
+                    );
+                    return;
+                }
+                match &info.setting_view {
+                    Some(SettingSubview::Picture { path, picked, .. }) => (
+                        info.room_id.clone(),
+                        path.as_str().to_owned(),
+                        picked.clone(),
+                    ),
+                    _ => return,
+                }
             }
             _ => return,
         };
-        let checked = if browser {
+        if browser {
             // Nothing picked yet: Set picture (or Enter) opens the picker for one.
             let Some(source) = picked else {
                 self.pick_files(true, false);
                 return;
             };
-            validate_avatar_source(&source, limit).map(|()| source)
-        } else {
-            validate_avatar_path(&raw, limit).map(Source::Path)
+            let source = match validate_avatar_source(&source, limit).map(|()| source) {
+                Ok(source) => source,
+                Err(err) => {
+                    self.setting_view_error(err);
+                    return;
+                }
+            };
+            self.send_room_setting(
+                Change::RoomAvatar,
+                ManageCmd::SetRoomAvatar { room_id, source },
+                "Uploading picture…",
+            );
+            return;
+        }
+        if raw.trim().is_empty() {
+            self.setting_view_error("Enter an image file path first.");
+            return;
+        }
+        if let Some(Modal::RoomInfo(info)) = &mut self.modal {
+            info.busy = Some("Checking picture…");
+            if let Some(SettingSubview::Picture { error, notice, .. }) = &mut info.setting_view {
+                *error = None;
+                *notice = None;
+            }
+        }
+        let id = self.fs_queries.alloc_id();
+        self.fs_queries.avatar_prepare = Some(super::fs_query::PendingAvatarPrepare {
+            id,
+            started_at: Instant::now(),
+            decoding_since: None,
+            modal_gen: self.modal_gen,
+            target: super::fs_query::PathFieldTarget::RoomPicture,
+            room_id: Some(room_id),
+            raw: raw.clone(),
+        });
+        self.dispatch_fs_query(super::fs_query::FsQuery {
+            id,
+            kind: super::fs_query::FsQueryKind::AvatarPrepare {
+                target: super::fs_query::PathFieldTarget::RoomPicture,
+                raw,
+                limit,
+            },
+        });
+    }
+
+    pub(super) fn finish_room_avatar_prepare(
+        &mut self,
+        room_id: String,
+        result: Result<std::path::PathBuf, String>,
+    ) {
+        let matches = match &mut self.modal {
+            Some(Modal::RoomInfo(info))
+                if info.room_id == room_id
+                    && info.pending.is_none()
+                    && matches!(info.setting_view, Some(SettingSubview::Picture { .. })) =>
+            {
+                info.busy = None;
+                true
+            }
+            _ => false,
         };
-        let source = match checked {
-            Ok(source) => source,
+        if !matches {
+            return;
+        }
+        let path = match result {
+            Ok(path) => path,
             Err(err) => {
                 self.setting_view_error(err);
                 return;
@@ -3368,7 +3598,10 @@ impl App {
         };
         self.send_room_setting(
             Change::RoomAvatar,
-            ManageCmd::SetRoomAvatar { room_id, source },
+            ManageCmd::SetRoomAvatar {
+                room_id,
+                source: Source::Path(path),
+            },
             "Uploading picture…",
         );
     }

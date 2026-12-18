@@ -3183,9 +3183,8 @@ impl ImageStore {
                 Some(sender) => {
                     viewer.encoding = Some(size);
                     let key = viewer.info.key.clone();
-                    std::thread::spawn(move || {
-                        let encoded = encode(&pixels, size, graphics, id);
-                        let _ = sender.send(EncodeDone { key, size, encoded });
+                    spawn_viewer_encode(sender, key, size, move || {
+                        encode(&pixels, size, graphics, id)
                     });
                 }
                 None => {
@@ -3239,6 +3238,28 @@ impl ImageStore {
             _ => Self::discard(&mut self.garbage, done.encoded),
         }
     }
+}
+
+/// Runs a viewer image-encoding job on its own OS thread with
+/// [`crate::crash::catch_unwind_sync`] so a panic inside image encoding never wedges
+/// `Viewer::encoding` in `"Preparing…"` or pollutes `WORKER_PANIC_SLOT`.
+#[cfg(any(not(target_family = "wasm"), test))]
+fn spawn_viewer_encode(
+    sender: tokio::sync::mpsc::UnboundedSender<EncodeDone>,
+    key: String,
+    size: (u16, u16),
+    work: impl FnOnce() -> Option<Encoded> + Send + 'static,
+) {
+    std::thread::spawn(move || {
+        let encoded = match crate::crash::catch_unwind_sync(work) {
+            Ok(encoded) => encoded,
+            Err(_) => {
+                tracing::warn!("viewer image encoder panicked");
+                None
+            }
+        };
+        let _ = sender.send(EncodeDone { key, size, encoded });
+    });
 }
 
 /// Reconciles header-derived `original` dimensions with the decoded `bitmap_size`
@@ -5773,5 +5794,42 @@ mod tests {
         store.begin_frame();
         store.request(&info);
         assert!(store.take_requests().is_empty());
+    }
+
+    /// A4-6: A panic on the viewer encoder thread still delivers `EncodeDone { encoded: None }`
+    /// so `viewer.encoding` clears and the viewer shows a failure instead of hanging forever.
+    #[tokio::test]
+    async fn viewer_encoder_thread_panic_clears_encoding_guard() {
+        let mut store = ImageStore::new(Graphics::halfblocks());
+        let (sender, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        store.set_encoder(sender.clone());
+        let img = remote_image("mxc://example.org/viewer-panic", Some((64, 64)));
+        store.open_viewer(&img);
+        store.on_loaded(&img.key, true, Ok(decoded(64, 64)));
+
+        // Simulate an in-flight encoding spawned via `spawn_viewer_encode` that panics.
+        let size = (20, 10);
+        store.viewer.as_mut().unwrap().encoding = Some(size);
+        super::spawn_viewer_encode(sender, img.key.clone(), size, || {
+            panic!("synthetic viewer encoder panic");
+        });
+
+        let done = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .expect("timed out waiting for EncodeDone")
+            .expect("encoder channel closed");
+        assert_eq!(done.key, img.key);
+        assert_eq!(done.size, size);
+        assert!(done.encoded.is_none());
+
+        store.on_encoded(done);
+        assert!(
+            store.viewer.as_ref().unwrap().encoding.is_none(),
+            "viewer.encoding must clear after encoder panic"
+        );
+        assert!(matches!(
+            store.viewer_content(size, false),
+            ViewerContent::Failed(_)
+        ));
     }
 }

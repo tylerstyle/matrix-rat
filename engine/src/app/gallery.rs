@@ -47,7 +47,7 @@ impl App {
         let (room_id, room_name) = (room.id.clone(), room.name.clone());
         let held = Item::all_of(self.room_messages_of(index), &Zone::Local);
         // Connected, the walk starts from the newest message right below.
-        let walk = if self.matrix.is_some() {
+        let walk = if !self.is_demo() {
             Walk::Paused {
                 why: Pause::Stopped,
                 from: None,
@@ -58,7 +58,7 @@ impl App {
         self.gallery_behind = None;
         let popup = GalleryPopup::new(room_id, room_name, held, walk);
         self.open_modal(Modal::Gallery(Box::new(popup)));
-        if self.matrix.is_some() {
+        if self.worker_live() {
             self.walk_gallery_on();
         }
     }

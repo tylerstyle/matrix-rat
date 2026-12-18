@@ -39,7 +39,6 @@ use matrix_sdk::ruma::events::room::{EncryptedFile, ImageInfo, MediaSource, Thum
 use matrix_sdk::ruma::{EventId, OwnedMxcUri, UInt};
 use matrix_sdk_base::crypto::AttachmentEncryptor;
 use matrix_sdk_ui::timeline::Timeline;
-use tokio::sync::mpsc::UnboundedSender;
 
 use super::MatrixEvent;
 use crate::files::PickedFile;
@@ -199,7 +198,7 @@ impl std::fmt::Debug for BigUploadState {
 /// The big uploads of the session.
 pub struct BigUploads {
     client: Client,
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     under_way: UnderWay,
     tasks: JoinSet<()>,
     /// The uploads by their numbers: what stops each, and where it is. One whose message
@@ -216,7 +215,7 @@ struct Running {
 }
 
 impl BigUploads {
-    pub fn new(client: Client, events: UnboundedSender<MatrixEvent>) -> Self {
+    pub fn new(client: Client, events: crate::matrix::MatrixEventTx) -> Self {
         Self {
             under_way: UnderWay::new(client.clone()),
             client,
@@ -2164,7 +2163,7 @@ mod tests {
             .build()
             .await
             .unwrap();
-        let (events, mut answers) = tokio::sync::mpsc::unbounded_channel();
+        let (events, mut answers) = crate::matrix::matrix_event_channel();
         let mut uploads = BigUploads::new(client, events);
         /// Set when the task holding it ends (an abort drops it).
         struct Ends(Arc<std::sync::atomic::AtomicBool>);
@@ -2259,7 +2258,7 @@ mod tests {
             .build()
             .await
             .unwrap();
-        let (events, _answers) = tokio::sync::mpsc::unbounded_channel();
+        let (events, _answers) = crate::matrix::matrix_event_channel();
         let mut uploads = BigUploads::new(client.clone(), events);
         for (upload, step) in [(1, Step::Queued), (2, Step::Uploading)] {
             let task = uploads.tasks.spawn(std::future::pending::<()>());
@@ -2308,7 +2307,7 @@ mod tests {
             .build()
             .await
             .unwrap();
-        let (events, _answers) = tokio::sync::mpsc::unbounded_channel();
+        let (events, _answers) = crate::matrix::matrix_event_channel();
         let mut uploads = BigUploads::new(client.clone(), events);
         let fence = Arc::new(AtomicBool::new(false));
         uploads.set_write_fence(Arc::clone(&fence));
@@ -2369,7 +2368,7 @@ mod tests {
             .build()
             .await
             .unwrap();
-        let (events, _answers) = tokio::sync::mpsc::unbounded_channel();
+        let (events, _answers) = crate::matrix::matrix_event_channel();
         let mut uploads = BigUploads::new(client.clone(), events);
         let mut controls = Vec::new();
         for upload in [1, 2] {
@@ -2648,7 +2647,7 @@ mod tests {
             .build()
             .await
             .unwrap();
-        let (events, _answers) = tokio::sync::mpsc::unbounded_channel();
+        let (events, _answers) = crate::matrix::matrix_event_channel();
         let uploads = BigUploads::new(client.clone(), events);
         let waiting = |upload: u64, name: &str, size: u64| WaitingFile {
             upload,
@@ -2779,7 +2778,7 @@ mod tests {
             .build()
             .await
             .unwrap();
-        let (events, _answers) = tokio::sync::mpsc::unbounded_channel();
+        let (events, _answers) = crate::matrix::matrix_event_channel();
         let mut uploads = BigUploads::new(client.clone(), events);
         let fence = Arc::new(AtomicBool::new(true));
         uploads.set_write_fence(Arc::clone(&fence));
@@ -2826,7 +2825,7 @@ mod tests {
             .build()
             .await
             .unwrap();
-        let (events, _answers) = tokio::sync::mpsc::unbounded_channel();
+        let (events, _answers) = crate::matrix::matrix_event_channel();
         let uploads = BigUploads::new(client.clone(), events);
         let note = |upload: u64, name: &str| Noted {
             upload,
@@ -2872,7 +2871,7 @@ mod tests {
             .build()
             .await
             .unwrap();
-        let (events, _answers) = tokio::sync::mpsc::unbounded_channel();
+        let (events, _answers) = crate::matrix::matrix_event_channel();
         let mut uploads = BigUploads::new(client.clone(), events);
         let fence = Arc::new(AtomicBool::new(false));
         uploads.set_write_fence(Arc::clone(&fence));

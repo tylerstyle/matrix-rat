@@ -14,6 +14,7 @@ mod drafts;
 mod emotes;
 mod external_editor;
 mod files;
+mod fs_query;
 mod gallery;
 pub mod global_search;
 mod identity;
@@ -57,7 +58,18 @@ mod voice;
 
 pub use attach::AttachState;
 pub(crate) use attach::Scope;
+#[cfg(not(target_family = "wasm"))]
+pub use drafts::{
+    PendingDraftsLoad, empty_pending_drafts_in_place, load_pending_drafts_for_user,
+    write_pending_drafts,
+};
+#[cfg(not(target_family = "wasm"))]
+pub(crate) use fs_query::AVATAR_PREPARE_TIMEOUT;
+#[cfg(not(target_family = "wasm"))]
+pub use fs_query::{FsKindKey, FsQuery, FsReply};
 pub(crate) use media::ViewerNav;
+#[cfg(not(target_family = "wasm"))]
+pub use notes::WavRequest;
 pub use playback::{AudioState, AudioView};
 pub use text_field::{EnterHint, TextFocus, TextKind};
 pub use transcode::ConvertView;
@@ -118,6 +130,13 @@ enum KeyFrom {
     /// The key bar's `↵` with no `Ctrl` or `Alt` on
     /// ([`crate::input::ShellCommand::Enter`]).
     BarEnter,
+}
+
+/// Summary of unsent work rescued during [`App::clear_in_flight_for_restart`].
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RestartRescue {
+    pub(crate) returned_files: bool,
+    pub(crate) restored_text: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -301,6 +320,20 @@ pub enum OsRequest {
         id: u64,
         control: crate::audio::record::RecordControl,
     },
+}
+
+/// Lifecycle state of the background Matrix worker as shown in the status bar (`A4-1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum WorkerState {
+    /// Normal operation (or `--demo`, which has no worker).
+    #[default]
+    Running,
+    /// The worker crashed and the shell is waiting out the backoff before respawning it,
+    /// or a manual restart is in flight.
+    Restarting,
+    /// The automatic restart budget was exhausted (>3 crashes in 5 minutes); the user must
+    /// click `[ Restart ]` or run `Restart connection` from the command palette.
+    Stopped,
 }
 
 /// What the browser's status line says about a new build from the service worker.
@@ -659,6 +692,28 @@ pub struct App {
     /// How many stores set aside at earlier logins of this account are kept here: a
     /// logout deletes them, and its confirmation says so ([`MatrixEvent::EarlierStores`]).
     pub(crate) earlier_stores: usize,
+    /// True when `crash_note` came from a worker crash during this run (rather than a prior run).
+    pub(crate) crash_note_this_run: bool,
+    /// True only when running in `--demo` mode (no Matrix account/worker); never flips to
+    /// `true` when a live worker crashes or restarts (`H1`).
+    is_demo: bool,
+    /// True while the worker is in `run_active_session`'s 5-second error retry backoff (`M2`).
+    session_restarting: bool,
+    /// The worker's session unwinds from a panic (`MatrixEvent::WorkerCrashing`): the
+    /// answers that sends were not sent are left to the crash's rescue, which gives all
+    /// back at once, until the crash is told.
+    worker_crashing: bool,
+    /// Current lifecycle state of the background Matrix worker (`A4-1`).
+    pub(crate) worker_state: WorkerState,
+    /// Set once a worker crash occurs so the next `LoggedIn` always runs restart recovery.
+    worker_restarted: bool,
+    /// Set when the user clicks `[ Restart ]` or invokes `Action::RestartWorker`.
+    worker_restart_requested: bool,
+    /// Cancellable background filesystem queries (`/upload`, key export/import stat checks).
+    fs_queries: fs_query::FsQueryState,
+    /// Monotonic generation bumped whenever a modal opens, closes, or is replaced so late
+    /// modal-scoped background filesystem replies never apply to a reopened modal.
+    modal_gen: u64,
     /// Bounded queue of `(request_id, active text target)` pairs recorded when async
     /// `OsRequest::ReadClipboard { id }` calls were issued, so late or out-of-order
     /// clipboard reads are matched by ID, never mis-paired after a dropped/hung read,
@@ -874,6 +929,20 @@ pub struct App {
     pub(crate) big_uploads: big_upload::BigUploads,
     /// What of the unsent text is in the store, to have it back after a restart.
     drafts: drafts::Drafts,
+    /// Offline drafts held outside `Drafts` so session resets (`NeedReauth`, `NeedLogin`,
+    /// `Blocked`) never drop unsent text; only explicit user logout clears them.
+    offline_drafts: drafts::OfflineDrafts,
+    /// True only after an explicit user logout (cleared on the next `LoggedIn`); unlike
+    /// `logged_out`, this stays false across `NeedReauth`/`NeedLogin`/`Blocked`.
+    explicit_logout: bool,
+    /// Account ID waiting for the terminal shell to load and flush `pending-drafts.json`
+    /// once `LoggedIn` arrives (so the file is never touched before `LoggedIn`).
+    #[cfg(not(target_family = "wasm"))]
+    pending_drafts_load_user: Option<String>,
+    /// Set on explicit logout so the terminal shell removes `pending-drafts.json` and any
+    /// set-aside or half-written siblings immediately.
+    #[cfg(not(target_family = "wasm"))]
+    pending_drafts_remove_requested: bool,
     /// The "new" line of the open room, and rooms marked as unread by hand.
     unread: unread::Unread,
     /// Composer completions and tracked mentions/room links.
@@ -976,7 +1045,7 @@ impl std::fmt::Debug for App {
             .field("modal", &self.modal)
             .field("gallery_behind", &self.gallery_behind)
             .field("timeline_viewer", &self.timeline_viewer)
-            .field("connected", &self.matrix.is_some())
+            .field("connected", &self.worker_live())
             .field("sync", &self.sync)
             .field("logged_in", &self.user_id.is_some())
             .field("own_profile", &self.own_profile)
@@ -998,6 +1067,10 @@ impl std::fmt::Debug for App {
             .field("crash_note", &self.crash_note.is_some())
             .field("session_unsaved", &self.session_unsaved)
             .field("earlier_stores", &self.earlier_stores)
+            .field("is_demo", &self.is_demo())
+            .field("session_restarting", &self.session_restarting)
+            .field("worker_state", &self.worker_state)
+            .field("fs_queries", &self.fs_queries)
             .field("notify_mode", &self.notify_mode)
             .field("notify_auto", &self.notify_auto)
             .field("notification_permission", &self.notification_permission)
@@ -1011,6 +1084,8 @@ impl std::fmt::Debug for App {
             .field("spaces", &self.spaces.len())
             .field("space", &self.space_at)
             .field("logged_out", &self.logged_out)
+            .field("explicit_logout", &self.explicit_logout)
+            .field("offline_drafts", &self.offline_drafts)
             .field("saving", &self.saving.len())
             .field("saved", &self.saved.len())
             .field("color_scheme", &self.color_scheme)
@@ -1126,6 +1201,7 @@ impl App {
             demo_rooms()
         };
         let mut app = Self::with_theme(theme, rooms, probes, storage);
+        app.is_demo = matrix.is_none();
         if matrix.is_some() {
             app.sync = Some(SyncStatus::Connecting);
         }
@@ -1250,6 +1326,15 @@ impl App {
             crash_pill_hidden: false,
             session_unsaved: false,
             earlier_stores: 0,
+            crash_note_this_run: false,
+            is_demo: true,
+            session_restarting: false,
+            worker_crashing: false,
+            worker_state: WorkerState::Running,
+            worker_restarted: false,
+            worker_restart_requested: false,
+            fs_queries: fs_query::FsQueryState::default(),
+            modal_gen: 0,
             pending_pastes: std::collections::VecDeque::new(),
             next_paste_id: 1,
             rooms,
@@ -1365,6 +1450,12 @@ impl App {
             attach: Default::default(),
             big_uploads: Default::default(),
             drafts: Default::default(),
+            offline_drafts: Default::default(),
+            explicit_logout: false,
+            #[cfg(not(target_family = "wasm"))]
+            pending_drafts_load_user: None,
+            #[cfg(not(target_family = "wasm"))]
+            pending_drafts_remove_requested: false,
             unread: Default::default(),
             complete: Default::default(),
             manage: Default::default(),
@@ -1593,7 +1684,11 @@ impl App {
             });
         match room_id {
             Some(room_id) => {
-                if self.matrix.is_some() {
+                if !self.is_demo() {
+                    if !self.worker_live() {
+                        self.show_toast("Not connected; cannot open call right now");
+                        return;
+                    }
                     self.send_matrix(MatrixCmd::OpenCallLink { room_id });
                 }
             }
@@ -1602,10 +1697,14 @@ impl App {
     }
 
     fn decline_call(&mut self) {
+        if !self.is_demo() && !self.worker_live() {
+            self.show_toast("Not connected; cannot decline call right now");
+            return;
+        }
         let Some(ring) = self.ringing_call.take() else {
             return;
         };
-        if self.matrix.is_some() {
+        if !self.is_demo() {
             self.send_matrix(MatrixCmd::DeclineCall {
                 room_id: ring.room_id,
                 event_id: ring.event_id,
@@ -2330,6 +2429,7 @@ impl App {
     /// For tests outside `app`: a worker to talk to, as with an account.
     #[cfg(test)]
     pub(crate) fn connect_for_test(&mut self, matrix: MatrixHandle) {
+        self.is_demo = false;
         self.matrix = Some(matrix);
     }
 
@@ -2982,8 +3082,12 @@ impl App {
                 if delta != 0 {
                     return;
                 }
-                if self.matrix.is_none() {
+                if self.is_demo() {
                     self.show_toast("The demo has no account to log out of");
+                    return;
+                }
+                if !self.worker_live() {
+                    self.show_toast("Not connected; restart the connection before logging out");
                     return;
                 }
                 let Some(Modal::Settings(menu)) = &mut self.modal else {
@@ -3089,6 +3193,13 @@ impl App {
             tracing::warn!(why = %crate::logsafe::kind_any(&err), "could not remove recent emoji");
         }
         self.recent_emoji = Default::default();
+        self.offline_drafts.clear();
+        self.explicit_logout = true;
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.pending_drafts_load_user = None;
+            self.pending_drafts_remove_requested = true;
+        }
         self.remove_all_notes();
         self.pending_pastes.clear();
         // This device's subscription goes with the account (the worker removes its
@@ -3321,6 +3432,417 @@ impl App {
         }
     }
 
+    /// True only when running in `--demo` mode (set once at construction; never flips on
+    /// a live worker crash or session restart). Legacy tests that attach a mock handle
+    /// directly onto `App::demo()` (`app.matrix = Some(_)`) are treated as live while the
+    /// handle is present.
+    pub(crate) fn is_demo(&self) -> bool {
+        self.is_demo && self.matrix.is_none()
+    }
+
+    /// True when a live Matrix worker is attached, running, and not in the 5 s session
+    /// error retry backoff.
+    pub(crate) fn worker_live(&self) -> bool {
+        !self.is_demo()
+            && self.matrix.is_some()
+            && self.worker_state == WorkerState::Running
+            && !self.session_restarting
+    }
+
+    /// Truthful message for modal/action refusals when no live worker can take a request:
+    /// demo text in `--demo`, reconnection text in live mode.
+    pub(super) fn offline_or_demo_reason(&self) -> &'static str {
+        if self.is_demo() {
+            rooms::NO_ACCOUNT
+        } else {
+            "Not connected; try again once reconnected."
+        }
+    }
+
+    pub(crate) fn worker_restarting(&self) -> bool {
+        self.worker_state == WorkerState::Restarting || self.session_restarting
+    }
+
+    pub(crate) fn worker_stopped(&self) -> bool {
+        self.worker_state == WorkerState::Stopped
+    }
+
+    pub(crate) fn worker_can_restart(&self) -> bool {
+        self.worker_state == WorkerState::Stopped
+            && self.matrix.is_none()
+            && !self.platform.is_browser()
+    }
+
+    /// Called by the terminal shell when the background Matrix worker dies unexpectedly
+    /// (`MatrixEvent::WorkerCrashed` or unexpected event-channel EOF). Drops the dead
+    /// handle, clears every in-flight guard/spinner, preserves drafts/composer/rooms/active
+    /// room, and surfaces either restarting or persistent fail-visible stopped state.
+    pub fn on_worker_crashed(&mut self, auto_restarting: bool) {
+        self.matrix = None;
+        self.session_restarting = false;
+        if !auto_restarting {
+            // Clear any earlier stale transient toast before rescuing in-flight work so
+            // the persistent red `✕ connection stopped  [ Restart ]` pill shows right
+            // away when nothing needed rescuing, while any file/message rescue notice
+            // produced below still reaches the user.
+            self.toast = None;
+            self.toast_truncated = false;
+            self.toast_room = None;
+        }
+        self.stash_sent_drafts_for_restart();
+        let rescue = self.clear_in_flight_for_restart();
+        self.worker_crashing = false;
+        self.worker_restarted = true;
+        self.worker_restart_requested = false;
+        if auto_restarting {
+            self.worker_state = WorkerState::Restarting;
+            self.sync = Some(SyncStatus::Connecting);
+            let msg = match (rescue.returned_files, rescue.restored_text) {
+                (true, true) => {
+                    "Connection stopped unexpectedly; restarting (attached files and unsent message kept)"
+                }
+                (true, false) => {
+                    "Connection stopped unexpectedly; restarting (attached files returned)"
+                }
+                (false, true) => {
+                    "Connection stopped unexpectedly; restarting (unsent message kept)"
+                }
+                (false, false) => "Connection stopped unexpectedly; restarting…",
+            };
+            self.show_toast(msg);
+        } else {
+            self.worker_state = WorkerState::Stopped;
+            self.sync = Some(SyncStatus::Stopped);
+            match (rescue.returned_files, rescue.restored_text) {
+                (true, true) => {
+                    self.show_toast("Connection stopped; attached files and unsent message kept");
+                }
+                (true, false) => {
+                    self.show_toast(
+                        "Connection stopped; attached files were returned to the composer",
+                    );
+                }
+                (false, true) => {
+                    self.show_toast("Connection stopped; your unsent message was kept");
+                }
+                (false, false) => {}
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// Transitions the live app directly to `Stopped` with an explicit manual-restart
+    /// notice (used when the previous `Client` did not drop within the respawn fence).
+    pub fn on_worker_stopped_with(&mut self, toast: &str) {
+        self.matrix = None;
+        self.session_restarting = false;
+        self.stash_sent_drafts_for_restart();
+        let _ = self.clear_in_flight_for_restart();
+        self.worker_crashing = false;
+        self.worker_restarted = true;
+        self.worker_restart_requested = false;
+        self.worker_state = WorkerState::Stopped;
+        self.sync = Some(SyncStatus::Stopped);
+        self.show_toast(toast);
+        self.dirty = true;
+    }
+
+    /// Attaches a newly spawned background Matrix worker after a crash or manual restart.
+    /// Keeps `worker_state = WorkerState::Restarting` until `MatrixEvent::LoggedIn` arrives
+    /// so commands are held/refused cleanly during worker startup and never duplicated.
+    /// Does not disturb demo mode (`--demo` never calls this).
+    pub fn attach_worker(&mut self, handle: MatrixHandle) {
+        self.is_demo = false;
+        self.matrix = Some(handle);
+        self.session_restarting = false;
+        self.worker_state = WorkerState::Restarting;
+        self.worker_restart_requested = false;
+        self.sync = Some(SyncStatus::Connecting);
+        self.dirty = true;
+    }
+
+    /// Requests an immediate manual worker restart (resets the shell's restart budget).
+    pub(crate) fn request_worker_restart(&mut self) {
+        if !self.worker_can_restart() {
+            return;
+        }
+        self.worker_restart_requested = true;
+        self.worker_state = WorkerState::Restarting;
+        self.sync = Some(SyncStatus::Connecting);
+        self.show_toast("Restarting connection…");
+        self.dirty = true;
+    }
+
+    /// Returns `true` once when the user clicked `[ Restart ]` or ran `Restart connection`.
+    pub fn take_worker_restart_request(&mut self) -> bool {
+        std::mem::take(&mut self.worker_restart_requested)
+    }
+
+    /// Returns the newly logged-in account ID once while the worker is live so the
+    /// terminal shell can load and flush `pending-drafts.json` only after `LoggedIn`.
+    /// Leaves the request queued if the worker crashed or entered restart backoff before
+    /// the load started.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn take_pending_drafts_load_user(&mut self) -> Option<String> {
+        if !self.worker_live() {
+            return None;
+        }
+        let wanted = self.pending_drafts_load_user.as_deref()?;
+        if self.user_id.as_deref() != Some(wanted)
+            || self.offline_drafts.is_file_applied_for(wanted)
+        {
+            self.pending_drafts_load_user = None;
+            return None;
+        }
+        self.pending_drafts_load_user.take()
+    }
+
+    /// Returns `true` once after explicit logout so the terminal shell removes
+    /// `pending-drafts.json` and any set-aside or half-written siblings.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn take_pending_drafts_remove_request(&mut self) -> bool {
+        std::mem::take(&mut self.pending_drafts_remove_requested)
+    }
+
+    /// Current live `search_history` toggle, used when respawning a crashed worker.
+    pub fn search_history_enabled(&self) -> bool {
+        self.search_history
+    }
+
+    /// Clears all in-flight worker request guards and modal busy flags while preserving
+    /// user-visible UI state (`composer`, `drafts`, `rooms`, `active`, `threads`, open
+    /// modals). Returns which unsent work (files and/or text) was rescued.
+    pub(crate) fn clear_in_flight_for_restart(&mut self) -> RestartRescue {
+        self.saving.clear();
+        self.confirm_large = None;
+        self.timeline.loading_older = false;
+        self.timeline.loading_newer = false;
+        self.timeline.want_newer = false;
+        self.timeline.auto_fill_failed = false;
+        self.timeline.generation = None;
+        self.cancel_viewer_dig();
+        self.pending_jump = None;
+        self.pending_date_jump = None;
+        self.complete.clear_pending_member_fetch();
+        let returned_files = self.return_handed_files_on_restart();
+        let restored_text = self.give_sends_back_on_restart();
+        if self.big_uploads.fail_running_on_restart() {
+            self.timeline_rev += 1;
+        }
+        self.forget_collections();
+        self.devices.recovery_request = None;
+        self.devices.leave_asked = None;
+        self.devices.leaving_anyway = false;
+        self.devices.retried.clear();
+        self.verify.setting_up = false;
+        self.verify.flow = None;
+        self.verify.newest = 0;
+        self.verify.dismissed = None;
+        self.verify.deferred = false;
+        if matches!(
+            &self.modal,
+            Some(Modal::Verify(popup)) if popup.kind == crate::verify::PopupKind::Flow
+        ) {
+            self.modal = None;
+        }
+        self.identities.pending.clear();
+        self.identities.watch = None;
+        self.keywords.watch = None;
+        self.devices.watch = None;
+        self.push.reset_session();
+        self.bookmarks.waiting.clear();
+
+        if let Some(modal) = &mut self.modal {
+            match modal {
+                Modal::Recovery(form) => {
+                    form.busy = false;
+                }
+                Modal::New(popup) => {
+                    popup.busy = None;
+                }
+                Modal::RoomInfo(popup) => {
+                    popup.busy = None;
+                    popup.pending = None;
+                }
+                Modal::UserInfo(popup) => {
+                    popup.loading = false;
+                    popup.busy = None;
+                    popup.pending = None;
+                }
+                Modal::OwnProfile(popup) => {
+                    popup.busy = None;
+                    popup.pending = None;
+                }
+                Modal::Sessions(popup) => match &mut popup.stage {
+                    crate::devices::SessionStage::List => {}
+                    crate::devices::SessionStage::Rename(rename) => {
+                        rename.request = None;
+                    }
+                    crate::devices::SessionStage::SignOut(sign_out) => {
+                        sign_out.request = None;
+                    }
+                },
+                Modal::Keys(popup) => match &mut popup.stage {
+                    crate::devices::KeysStage::Status => {}
+                    crate::devices::KeysStage::Export(form) => {
+                        form.request = None;
+                    }
+                    crate::devices::KeysStage::Import(form) => {
+                        form.request = None;
+                    }
+                    crate::devices::KeysStage::SetUp(form) => {
+                        form.request = None;
+                    }
+                    crate::devices::KeysStage::Key(shown) => {
+                        if let Some(save) = &mut shown.save {
+                            save.request = None;
+                        }
+                    }
+                },
+                Modal::Keywords(popup) => {
+                    popup.pending = None;
+                }
+                Modal::Pinned(popup) => {
+                    popup.loading = false;
+                }
+                Modal::Threads(popup) => {
+                    if popup.load == crate::modal::ThreadsLoad::Loading {
+                        popup.load = crate::modal::ThreadsLoad::More;
+                        popup.asked = None;
+                    }
+                }
+                Modal::GlobalSearch(search) => {
+                    search.searching = false;
+                    search.pending_at = None;
+                }
+                Modal::Stickers(popup) => {
+                    popup.loading = false;
+                }
+                Modal::Collect(crate::app::collect::Popup::Archive(popup)) => {
+                    if matches!(
+                        popup.stage,
+                        crate::app::collect::ArchiveStage::Running { .. }
+                    ) {
+                        popup.stage = crate::app::collect::ArchiveStage::Failed(
+                            "The connection restarted before the archive finished.".to_owned(),
+                        );
+                    }
+                }
+                Modal::Collect(crate::app::collect::Popup::CatchUp(popup)) => {
+                    if matches!(
+                        popup.stage,
+                        crate::app::collect::CatchUpStage::Collecting { .. }
+                    ) {
+                        popup.stage = crate::app::collect::CatchUpStage::Failed(
+                            "The connection restarted before messages finished loading.".to_owned(),
+                        );
+                    }
+                }
+                Modal::Login(form) => {
+                    form.busy = None;
+                    form.browser_url = None;
+                }
+                Modal::Search(bar) => {
+                    if bar.digging > 0 {
+                        bar.digging = 0;
+                        bar.note = Some("connection restarted · Enter tries again");
+                    }
+                }
+                Modal::Emoji(_)
+                | Modal::Settings(_)
+                | Modal::Verify(_)
+                | Modal::Palette(_)
+                | Modal::Menu(_)
+                | Modal::Keybinds(_)
+                | Modal::IgnoredUsers(_)
+                | Modal::Report(_)
+                | Modal::ReasonConfirm(_)
+                | Modal::PollForm(_)
+                | Modal::PollVote(_)
+                | Modal::Details(_)
+                | Modal::Identities(_)
+                | Modal::Doctor(_)
+                | Modal::CrashNote(_)
+                | Modal::Saved(_)
+                | Modal::Gallery(_)
+                | Modal::Toast(_) => {}
+            }
+        }
+        RestartRescue {
+            returned_files,
+            restored_text,
+        }
+    }
+
+    /// Re-opens the active room/thread with a fresh generation, flushes any unsent draft,
+    /// and re-issues active modal watches/fetches (`Devices`, `Manage`, `Keywords`,
+    /// `Identity`, `UserInfo`, `Pinned`) after a session or worker restart.
+    fn resume_after_restart(&mut self) {
+        if !self.chat_closed && self.room().is_some_and(|room| !room.is_pending()) {
+            if let Some(root) = self.threads.open_root().map(str::to_owned) {
+                self.generation = self.allocate_gen();
+                if let Some(room_id) = self.room_id() {
+                    self.send_matrix(MatrixCmd::OpenThread {
+                        room_id,
+                        root,
+                        generation: self.generation,
+                    });
+                }
+                self.follow_room_emotes();
+            } else {
+                self.request_timeline();
+            }
+            self.request_members_for_open_room();
+        }
+        if std::mem::take(&mut self.devices.pending_dismiss_hint) {
+            self.send_matrix(MatrixCmd::Devices(
+                crate::matrix::DevicesCmd::DismissRecoveryHint,
+            ));
+        }
+        self.save_draft();
+        self.flush_offline_drafts();
+        let user_info_args = match &self.modal {
+            Some(Modal::UserInfo(popup)) => Some((popup.user_id.clone(), popup.room_id.clone())),
+            _ => None,
+        };
+        let pinned_room = match &self.modal {
+            Some(Modal::Pinned(popup)) => Some(popup.room_id.clone()),
+            _ => None,
+        };
+        match &self.modal {
+            Some(Modal::Sessions(_) | Modal::Keys(_)) => {
+                self.devices_watch_begin();
+            }
+            Some(Modal::RoomInfo(popup)) => {
+                let room_id = popup.room_id.clone();
+                self.manage(crate::matrix::ManageCmd::Info { room_id });
+            }
+            Some(Modal::Keywords(_)) => {
+                self.reissue_keywords_watch();
+            }
+            _ => {}
+        }
+        if let Some((user_id, room_id)) = user_info_args {
+            let req = self.next_user_info_request();
+            if let Some(Modal::UserInfo(popup)) = &mut self.modal {
+                popup.request = req;
+                popup.loading = true;
+            }
+            self.send_matrix(MatrixCmd::FetchUserProfile {
+                request: req,
+                user_id,
+                room_id,
+            });
+        }
+        if let Some(room_id) = pinned_room {
+            if let Some(Modal::Pinned(popup)) = &mut self.modal {
+                popup.loading = true;
+            }
+            self.send_matrix(MatrixCmd::FetchPinned { room_id });
+        }
+        self.identity_watch();
+    }
+
     /// Nothing of a previous session may linger behind the login form.
     pub(crate) fn reset_session(&mut self) {
         // The sound and video belong to a room of the session, and so does a recording.
@@ -3365,6 +3887,18 @@ impl App {
         self.detailed_notices.clear();
         self.shown_notices.clear();
         self.row_cache = None;
+        self.session_restarting = false;
+        if self.matrix.is_some() {
+            // A respawned worker that landed on login/reauth/blocked is running and
+            // awaiting user input, not still restarting.
+            self.worker_state = WorkerState::Running;
+            self.worker_restarted = false;
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.pending_drafts_load_user = None;
+        }
+        self.fs_queries.clear_all();
         self.saving.clear();
         self.saved.clear();
         self.confirm_large = None;
@@ -3374,6 +3908,7 @@ impl App {
         // The worker stops them with the session.
         self.big_uploads.clear();
         self.drafts.clear();
+        self.offline_drafts.clear_owner_if_empty();
         self.unread = Default::default();
         self.complete.reset_session();
         self.manage = Default::default();
@@ -3542,6 +4077,7 @@ impl App {
     /// for another room or for none: the typing notice is taken back, the unsent text
     /// goes to the store and waits with the room, an edit is given up.
     fn leave_open_room(&mut self) {
+        self.fs_queries.pending_send = None;
         // What plays belongs to the room (a video played from the gallery is the
         // gallery's). A recording ends here and waits in the conversation it was
         // begun in.
@@ -3891,7 +4427,11 @@ impl App {
             | Outgoing::Notice { .. }) => outgoing,
         };
 
-        if self.matrix.is_some() {
+        if !self.is_demo() {
+            if !self.worker_live() {
+                self.show_toast("Not connected; your message is kept");
+                return;
+            }
             // Numbered, so that the answer finds its text: until the send queue holds
             // the message, the text stays the stored draft (`Self::draft_queued`).
             let send = self.drafts.next_send();
@@ -4032,7 +4572,7 @@ impl App {
         let text = self.composer.text();
         // Commands are not messages, and nothing is typed "to" an invitation.
         let typing = self.typing_notices
-            && self.matrix.is_some()
+            && self.worker_live()
             && !text.trim().is_empty()
             // Correcting an old message is not "typing a message".
             && !matches!(self.compose_mode, ComposeMode::Edit(_))
@@ -4188,7 +4728,7 @@ impl App {
             return false;
         };
         if !self.try_open_matrix_link(&url) {
-            if self.matrix.is_some() {
+            if !self.is_demo() {
                 self.open_externally(url.clone());
             }
             self.show_toast(format!("Opening {url}"));
@@ -4251,13 +4791,8 @@ impl App {
             return;
         };
         let thread_root = if self.thread_open()
-            && global_search::find_target_message(
-                self.messages(),
-                &event_id,
-                self.matrix.is_none(),
-                true,
-            )
-            .is_some()
+            && global_search::find_target_message(self.messages(), &event_id, self.is_demo(), true)
+                .is_some()
         {
             self.thread_key().map(str::to_owned)
         } else {
@@ -4296,7 +4831,7 @@ impl App {
     /// in: at once without a server, else when it stayed missing for a while after the
     /// lists counted as synced (the tick asks again).
     fn startup_room_is_missing(&mut self) -> bool {
-        if self.matrix.is_none() {
+        if self.is_demo() {
             return true;
         }
         if self.sync != Some(SyncStatus::Synced) {
@@ -4313,7 +4848,7 @@ impl App {
         if self.startup_target.is_none() && self.startup_room.is_none() {
             return;
         }
-        if self.matrix.is_some()
+        if !self.is_demo()
             && (self.logged_out
                 || self.user_id.is_none()
                 || !self.rooms_received
@@ -4483,7 +5018,7 @@ impl App {
             && !self.video_open()
             && self.window_focused;
         // A thread whose replies have not arrived yet shows nothing to have read.
-        if !seen || self.matrix.is_none() || self.thread_loading() {
+        if !seen || !self.worker_live() || self.thread_loading() {
             return;
         }
         // Where the "new" line goes is read from the room's first messages after
@@ -4540,7 +5075,7 @@ impl App {
         if !(view.older_armed || filling) {
             return;
         }
-        if self.matrix.is_none() || self.room().is_none_or(|r| r.is_pending()) {
+        if !self.worker_live() || self.room().is_none_or(|r| r.is_pending()) {
             return;
         }
         self.timeline.older_armed = false;
@@ -4571,7 +5106,7 @@ impl App {
         if !(view.newer_armed || filling) {
             return;
         }
-        if self.matrix.is_none() || self.room().is_none_or(|r| r.is_pending()) {
+        if !self.worker_live() || self.room().is_none_or(|r| r.is_pending()) {
             return;
         }
         self.timeline.newer_armed = false;
@@ -4798,7 +5333,11 @@ impl App {
     /// [`App::toggle_reaction`], with the `shortcode` a custom emoji was chosen by: two
     /// packs may name the same picture differently.
     fn toggle_reaction_named(&mut self, msg: usize, key: &str, shortcode: Option<String>) {
-        if self.matrix.is_some() {
+        if !self.is_demo() {
+            if !self.worker_live() {
+                self.show_toast("Not connected; cannot react right now");
+                return;
+            }
             let item = self.messages().get(msg).and_then(|m| m.item.clone());
             if let (Some(item), Some(room_id)) = (item, self.room_id()) {
                 self.send_matrix(MatrixCmd::ToggleReaction {
@@ -4849,10 +5388,14 @@ impl App {
                 if message.state == SendState::Sent && message.failed_change().is_some() =>
             {
                 let item = message.item.clone();
-                if self.matrix.is_some()
-                    && let (Some(item), Some(room_id)) = (item, self.room_id())
-                {
-                    self.send_matrix(MatrixCmd::Discard { room_id, item });
+                if !self.is_demo() {
+                    if !self.worker_live() {
+                        self.show_toast("Not connected; cannot discard failed change right now");
+                        return;
+                    }
+                    if let (Some(item), Some(room_id)) = (item, self.room_id()) {
+                        self.send_matrix(MatrixCmd::Discard { room_id, item });
+                    }
                 }
                 return;
             }
@@ -4870,7 +5413,11 @@ impl App {
             }
             Some(_) => {}
         }
-        if self.matrix.is_some() {
+        if !self.is_demo() {
+            if !self.worker_live() {
+                self.show_toast("Not connected; cannot delete message right now");
+                return;
+            }
             // The timeline update that follows shows it as deleted.
             let item = self.messages().get(index).and_then(|m| m.item.clone());
             // One not sent (it failed, or waits in the send queue) is taken out of the
@@ -5138,13 +5685,17 @@ impl App {
                 }
             }
             Action::Reply
-                if self.matrix.is_some()
+                if !self.is_demo()
                     && self
                         .timeline
                         .selected
                         .and_then(|i| self.messages().get(i))
                         .is_some_and(Message::failed_any) =>
             {
+                if !self.worker_live() {
+                    self.show_toast("Not connected; cannot resend right now");
+                    return;
+                }
                 // A big file of ours: tried again with the file the page holds.
                 if let Some(at) = self.timeline.selected
                     && self.retry_big_upload_at(at)
@@ -5305,6 +5856,10 @@ impl App {
             Action::AcceptInvite | Action::DeclineInvite => {
                 let invited = self.room().filter(|room| room.kind == RoomKind::Invite);
                 if let Some(room_id) = invited.map(|room| room.id.clone()) {
+                    if !self.is_demo() && !self.worker_live() {
+                        self.show_toast("Not connected; try again once reconnected");
+                        return;
+                    }
                     self.send_matrix(if action == Action::AcceptInvite {
                         MatrixCmd::Join { room_id }
                     } else {
@@ -5315,6 +5870,10 @@ impl App {
             Action::WithdrawKnock => {
                 let knocked = self.room().filter(|room| room.kind == RoomKind::Knock);
                 if let Some(room_id) = knocked.map(|room| room.id.clone()) {
+                    if !self.is_demo() && !self.worker_live() {
+                        self.show_toast("Not connected; try again once reconnected");
+                        return;
+                    }
                     self.send_matrix(MatrixCmd::Leave { room_id });
                 }
             }
@@ -5444,6 +6003,7 @@ impl App {
             Action::MessageDetails => self.open_message_details(),
             Action::Doctor => self.open_doctor(),
             Action::ShowCrashNote => self.open_crash_note(),
+            Action::RestartWorker => self.request_worker_restart(),
             Action::ApplyUpdate => self.apply_update(),
             Action::OpenCall => self.open_call(),
             Action::GoToNewRoom => self.go_to_new_room(),
@@ -5487,8 +6047,14 @@ impl App {
         }
         self.composer.set_selection(None);
         self.help_open = false;
+        self.bump_modal_gen();
+        self.fs_queries.clear_modal();
         self.modal = Some(modal);
         self.prune_pending_pastes();
+    }
+
+    pub(super) fn bump_modal_gen(&mut self) {
+        self.modal_gen = self.modal_gen.wrapping_add(1);
     }
 
     fn send_matrix(&self, command: MatrixCmd) {
@@ -5498,6 +6064,8 @@ impl App {
     }
 
     fn submit_login(&mut self, browser: bool) {
+        let connected = self.worker_live();
+        let offline_reason = self.offline_or_demo_reason();
         let Some(Modal::Login(form)) = &mut self.modal else {
             return;
         };
@@ -5508,6 +6076,10 @@ impl App {
             return;
         }
         if !browser && !form.allows_password() {
+            return;
+        }
+        if !connected {
+            form.error = Some(offline_reason.to_owned());
             return;
         }
         form.error = None;
@@ -5550,10 +6122,19 @@ impl App {
     /// login again goes, here only: its token no longer works, so the server cannot be
     /// told.
     fn logout_from_login(&mut self) {
+        let connected = self.worker_live();
+        let offline_reason = self.offline_or_demo_reason();
         let Some(Modal::Login(form)) = &mut self.modal else {
             return;
         };
-        if form.busy.is_some() || !form.ask_logout() {
+        if form.busy.is_some() {
+            return;
+        }
+        if !connected {
+            form.error = Some(offline_reason.to_owned());
+            return;
+        }
+        if !form.ask_logout() {
             return;
         }
         form.logout_offered = false;
@@ -5567,10 +6148,16 @@ impl App {
     /// "Try again" after a start that could not open the saved session: the worker
     /// restores it again (and says again what is in the way, if something still is).
     fn retry_restore(&mut self) {
+        let connected = self.worker_live();
+        let offline_reason = self.offline_or_demo_reason();
         let Some(Modal::Login(form)) = &mut self.modal else {
             return;
         };
         if form.busy.is_some() || !form.can_try_again() {
+            return;
+        }
+        if !connected {
+            form.error = Some(offline_reason.to_owned());
             return;
         }
         form.error = None;
@@ -5579,11 +6166,17 @@ impl App {
     }
 
     fn submit_recovery(&mut self) {
+        let connected = self.worker_live();
+        let offline_reason = self.offline_or_demo_reason();
         let Some(Modal::Recovery(form)) = &mut self.modal else {
             return;
         };
         // Not in the first moment of a popup that opened by itself.
         if form.busy || !form.armed() || form.key.trim().is_empty() {
+            return;
+        }
+        if !connected {
+            form.error = Some(offline_reason.to_owned());
             return;
         }
         form.busy = true;
@@ -5601,6 +6194,7 @@ impl App {
     /// running login, and an idle re-authenticate form offers to log out instead (or takes
     /// the offer back).
     fn close_modal(&mut self) {
+        let had_modal = self.modal.is_some();
         match &mut self.modal {
             // Opening the saved session again cannot be stopped (the worker is not
             // waiting for a login then): what comes of it replaces the form.
@@ -5663,6 +6257,10 @@ impl App {
             Some(Modal::Keywords(_)) => self.keywords_escape(),
             Some(Modal::Saved(_)) => self.saved_escape(),
             None => {}
+        }
+        if had_modal && self.modal.is_none() {
+            self.bump_modal_gen();
+            self.fs_queries.clear_modal();
         }
         self.prune_pending_pastes();
     }
@@ -5976,6 +6574,7 @@ impl App {
         match event {
             MatrixEvent::NeedLogin { reason } => {
                 self.composer.set_selection(None);
+                self.stash_for_session_reset(false);
                 self.reset_session();
                 self.remove_notes_file();
                 // The session ended for good: a login again is a new device.
@@ -5987,6 +6586,7 @@ impl App {
                 // Not the session's end: what it keeps here (the notes on disk, push)
                 // stays for when it opens again.
                 self.composer.set_selection(None);
+                self.stash_for_session_reset(true);
                 self.reset_session();
                 let form = LoginForm::blocked(hold, reason).browser_login(self.browser_login);
                 self.open_modal(Modal::Login(form));
@@ -5997,6 +6597,7 @@ impl App {
                 // The same login goes on after it (the form keeps the account): a
                 // recovery key on screen is shown again then, as it cannot be later.
                 let shown_key = self.take_shown_recovery_key();
+                self.stash_for_session_reset(true);
                 self.reset_session();
                 self.devices.pending_key = shown_key;
                 let form = LoginForm::reauth(target, reason).browser_login(self.browser_login);
@@ -6055,24 +6656,93 @@ impl App {
                     form.browser_url = Some(url);
                 }
             }
+            MatrixEvent::WorkerCrashed => self.on_worker_crashed(false),
+            MatrixEvent::WorkerCrashing => self.worker_crashing = true,
+            MatrixEvent::WorkerNeedsRestart => self.on_worker_stopped_with(
+                "Previous connection did not finish shutting down; please restart matrix-rat.",
+            ),
+            MatrixEvent::SessionRestarting => {
+                self.session_restarting = true;
+                self.stash_sent_drafts_for_restart();
+                let rescue = self.clear_in_flight_for_restart();
+                self.sync = Some(SyncStatus::Connecting);
+                match (rescue.returned_files, rescue.restored_text) {
+                    (true, true) => {
+                        self.show_toast(
+                            "Connection restarting; attached files and unsent message were kept",
+                        );
+                    }
+                    (true, false) => {
+                        self.show_toast(
+                            "Connection restarting; attached files were returned to the composer",
+                        );
+                    }
+                    (false, true) => {
+                        self.show_toast("Connection restarting; your unsent message was kept");
+                    }
+                    (false, false) => {}
+                }
+                self.dirty = true;
+            }
             MatrixEvent::LoggedIn { user_id } => {
+                let first_login = self.user_id.is_none();
+                let restarted = !first_login || self.worker_restarted || self.session_restarting;
+                // Only clear in-flight work here if neither `on_worker_crashed` nor
+                // `SessionRestarting` already ran it (prevents duplicating handed files
+                // or falsely failing running work).
+                let already_cleared = self.worker_restarted || self.session_restarting;
+                self.worker_restarted = false;
+                self.session_restarting = false;
+                self.worker_state = WorkerState::Running;
+                if restarted && !already_cleared {
+                    let rescue = self.clear_in_flight_for_restart();
+                    match (rescue.returned_files, rescue.restored_text) {
+                        (true, true) => {
+                            self.show_toast(
+                                "Connection restarted; attached files and unsent message were kept",
+                            );
+                        }
+                        (true, false) => {
+                            self.show_toast(
+                                "Connection restarted; attached files were returned to the composer",
+                            );
+                        }
+                        (false, true) => {
+                            self.show_toast(
+                                "Connection restarted; your unsent message was returned to the composer",
+                            );
+                        }
+                        (false, false) => {}
+                    }
+                }
                 if matches!(self.modal, Some(Modal::Login(_))) {
                     self.modal = None;
                 }
-                if self.bookmarks.stored {
-                    self.load_saved(&user_id);
-                    self.recent_emoji =
-                        crate::emoji::RecentEmoji::load(self.storage.as_ref(), &user_id);
-                } else {
-                    self.recent_emoji = crate::emoji::RecentEmoji::for_owner(&user_id);
+                if first_login {
+                    if self.bookmarks.stored {
+                        self.load_saved(&user_id);
+                        self.recent_emoji =
+                            crate::emoji::RecentEmoji::load(self.storage.as_ref(), &user_id);
+                    } else {
+                        self.recent_emoji = crate::emoji::RecentEmoji::for_owner(&user_id);
+                    }
+                    self.load_notes(&user_id);
                 }
-                self.load_notes(&user_id);
+                self.explicit_logout = false;
+                #[cfg(not(target_family = "wasm"))]
+                if !self.is_demo() && !self.offline_drafts.is_file_applied_for(&user_id) {
+                    self.pending_drafts_load_user = Some(user_id.clone());
+                }
                 self.user_id = Some(user_id);
                 self.send_matrix(MatrixCmd::Previews(self.room_previews));
                 self.logged_out = false;
                 self.session_started = Some(Instant::now());
                 self.unread.session_begins();
                 self.discover_push();
+                self.flush_offline_drafts();
+                if restarted {
+                    self.resume_after_restart();
+                }
                 self.maybe_open_startup_target();
             }
             MatrixEvent::CaughtUp => self.unread.caught_up(),
@@ -6088,6 +6758,7 @@ impl App {
             MatrixEvent::Rooms(rooms) => {
                 self.rooms_received = true;
                 self.apply_rooms(rooms);
+                self.apply_pending_restored_drafts();
                 self.saved_rooms_arrived();
                 // A room that was just joined or created is opened when it is listed.
                 self.open_pending_room();
@@ -6186,6 +6857,7 @@ impl App {
                     self.timeline.loading_newer = false;
                     self.reset_thread_start_confirmed();
                     self.cancel_viewer_dig_on_reset();
+                    self.cancel_search_dig_on_reset();
                 }
             }
             MatrixEvent::DetachedNew { generation, count } => {
@@ -6222,10 +6894,15 @@ impl App {
             }
             MatrixEvent::PaginateFailed { generation } => {
                 if generation == self.generation {
-                    let view = &mut self.timeline;
-                    view.loading_older = false;
-                    view.older_armed = false;
-                    view.auto_fill_failed = true;
+                    let was_loading = self.timeline.loading_older;
+                    self.timeline.loading_older = false;
+                    // Only poison auto-fill when a load was actually in flight; a late
+                    // refusal emitted during `SessionRestarting` backoff must not
+                    // disable auto-fill for the reconnected session.
+                    if was_loading {
+                        self.timeline.older_armed = false;
+                        self.timeline.auto_fill_failed = true;
+                    }
                     self.search_after_load_failed();
                     self.viewer_after_load_failed();
                 }
@@ -6254,7 +6931,9 @@ impl App {
                     room.typing = (!names.is_empty()).then(|| names.join(", "));
                 }
             }
-            MatrixEvent::ActionFailed(error) => self.show_toast(error),
+            MatrixEvent::ActionFailed(error) => {
+                self.show_toast(error);
+            }
             MatrixEvent::Error(error) => {
                 self.sync = Some(SyncStatus::Error(error.clone()));
                 self.show_toast(error);
@@ -6316,6 +6995,8 @@ impl App {
                 self.on_files_partly_sent(send, from, &reason);
             }
             MatrixEvent::TextQueued(send) => self.draft_queued(drafts::Hand::Text(send)),
+            // While the worker crashes, the crash's rescue gives it back with the others.
+            MatrixEvent::TextNotSent { .. } if self.worker_crashing => {}
             MatrixEvent::TextNotSent { send, reason } => {
                 self.draft_not_sent(drafts::Hand::Text(send), &reason);
             }
@@ -7480,7 +8161,7 @@ impl App {
         }
         self.cancel_pending_jump();
         // Files dropped on the terminal arrive as a paste of their paths.
-        if self.attach_pasted(&text) {
+        if self.attach_pasted(&text, first_line) {
             return;
         }
         match self.focus {
@@ -7823,6 +8504,7 @@ impl App {
                     Some(HitId::StatusRecording) => self.stop_recording(),
                     Some(HitId::StatusUpload) => self.click_status_upload(),
                     Some(HitId::UpdateReload) => self.apply_update(),
+                    Some(HitId::WorkerRestart) => self.perform(Action::RestartWorker),
                     // Between two marks: neither of them, and not the row.
                     Some(HitId::SavedGap | HitId::KeyBar(_)) => {}
                     Some(HitId::ComposerSend) => {
@@ -8208,6 +8890,7 @@ impl App {
 
     pub fn on_tick(&mut self) {
         self.date_tick();
+        self.tick_fs_queries();
         self.verify_tick();
         // Also after a window closed by itself (`on_event` sees the others close).
         self.gallery_back();
@@ -8282,61 +8965,23 @@ pub(super) fn format_completion_options(options: &[String]) -> Option<String> {
     Some(choices)
 }
 
-/// Outcome of Tab-completing a single-file [`LineEdit`] path field.
-pub(super) enum PathCompleteResult {
-    /// Empty input: caller falls through to normal Tab navigation.
-    Empty,
-    /// Matched one or more candidates (updates `field` when `changed` is true).
-    Handled {
-        notice: Option<String>,
-        changed: bool,
-        has_options: bool,
-    },
-    /// Nothing on disk matched.
-    NoMatch,
-}
-
-/// Tab-completes a single-file path input via [`crate::upload::complete`].
-pub(super) fn complete_path_field(field: &mut LineEdit) -> PathCompleteResult {
-    let current = field.as_str().to_owned();
-    if current.is_empty() {
-        return PathCompleteResult::Empty;
-    }
-    match crate::upload::complete(&current) {
-        Some(completion) => {
-            let changed = completion.text != current;
-            let has_options = !completion.options.is_empty();
-            if changed {
-                field.set(&completion.text);
-            }
-            PathCompleteResult::Handled {
-                notice: format_completion_options(&completion.options),
-                changed,
-                has_options,
-            }
-        }
-        None => PathCompleteResult::NoMatch,
-    }
-}
-
-/// Extracts a single dropped image file path from a terminal paste, if any.
-pub(super) fn dropped_single_image_path(full_text: &str) -> Result<Option<String>, &'static str> {
-    let Some(paths) = crate::upload::dropped_files(full_text) else {
-        return Ok(None);
-    };
-    if paths.len() > 1 {
-        return Err("Drop one image file.");
-    }
-    Ok(paths.into_iter().next().map(|p| p.display().to_string()))
-}
-
-/// Validates a typed or dropped path as a single supported image within the server limit.
-pub(super) fn validate_avatar_path(raw: &str, limit: Option<u64>) -> Result<PathBuf, String> {
+/// Validates a typed or dropped path as a single supported image within the server limit,
+/// from the picture's start only ([`crate::upload::avatar_header_check`]): the whole is
+/// read and decoded once, by the Matrix worker when it is sent, under that read's own
+/// progress bounds. Calls `on_open_ok` with the file once it is open and its metadata
+/// read, so the caller can switch from the short open/stat bound to the one for reading,
+/// and knows which of the paths the text may name is the one being read.
+pub(super) fn validate_avatar_path_with_hooks(
+    raw: &str,
+    limit: Option<u64>,
+    on_open_ok: impl FnOnce(&std::path::Path),
+    on_touch_path: &dyn Fn(&std::path::Path),
+) -> Result<PathBuf, String> {
     let raw = raw.trim();
     if raw.is_empty() {
         return Err("Enter an image file path first.".to_owned());
     }
-    let files = crate::upload::command_files(raw)?;
+    let files = crate::upload::command_files_with_hook(raw, on_touch_path)?;
     // One file, which a command names by its path.
     let [
         crate::upload::Chosen {
@@ -8347,7 +8992,7 @@ pub(super) fn validate_avatar_path(raw: &str, limit: Option<u64>) -> Result<Path
     else {
         return Err("Choose a single image file.".to_owned());
     };
-    avatar_file_check(path, limit)?;
+    crate::upload::avatar_header_check(path, limit, || on_open_ok(path))?;
     Ok(path.clone())
 }
 
@@ -10279,7 +10924,10 @@ mod tests {
 
     #[test]
     fn login_flow() {
-        let (mut app, mut terminal) = drawn();
+        let (handle, _commands) = MatrixHandle::for_test();
+        let mut app = App::new(&Config::default(), PathBuf::new(), Some(handle));
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
         app.rooms.clear();
         app.on_matrix(MatrixEvent::NeedLogin { reason: None });
         redraw(&mut app, &mut terminal);
@@ -16242,6 +16890,158 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         }));
         assert_eq!(palette_scroll(&app), 3);
+    }
+
+    /// A4-4: When the worker restarts a session (emitting `Error` then a second
+    /// `LoggedIn` + `Rooms`), `App` clears all in-flight request guards and modal busy
+    /// flags, preserves composer drafts and open rooms, emits a fresh `OpenRoom` with a
+    /// bumped generation, and re-issues active modal watches (`Manage`, `Devices`,
+    /// `Keywords`, `Identity`).
+    #[test]
+    fn session_restart_clears_in_flight_guards_reopens_room_and_reissues_watches() {
+        let (handle, mut cmds) = MatrixHandle::for_test();
+        let mut app = App::new_in_scheme(
+            &Config::default(),
+            Box::new(crate::storage::MemStorage::default()),
+            test_probes(),
+            Some(handle),
+            ColorScheme::Dark,
+        );
+
+        let room_summary = |id: &str, encrypted: bool| crate::matrix::RoomSummary {
+            id: id.to_owned(),
+            name: "Room A".to_owned(),
+            category: crate::matrix::RoomCategory::Room,
+            notifications: 0,
+            preview: None,
+            server_notifications: 0,
+            mention: false,
+            mentions: 0,
+            unread: false,
+            marked_unread: false,
+            avatar: None,
+            alias: None,
+            direct: false,
+            muted: false,
+            encrypted,
+            call_participants: 0,
+            lineage: Default::default(),
+        };
+
+        // Initial login and open encrypted room `!a:x`.
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        app.on_matrix(MatrixEvent::Rooms(vec![room_summary("!a:x", true)]));
+        app.identity_watch();
+        let gen_before = app.generation;
+
+        // Type an unsent draft and wedge every in-flight guard + open a busy RoomInfo modal.
+        app.composer.set_text("unsent draft text");
+        app.saving.insert("file-key".to_owned());
+        app.timeline.loading_older = true;
+        app.timeline.loading_newer = true;
+        app.pending_jump = Some(crate::app::global_search::PendingJump {
+            room_id: "!a:x".to_owned(),
+            event_id: "$e1".to_owned(),
+            thread_root: None,
+            generation: 99,
+        });
+        app.devices.recovery_request = Some(7);
+        app.verify.setting_up = true;
+        app.open_archive();
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.archive_runs(), "archive guard should be armed");
+        // Switch modal to a busy RoomInfo for `!a:x`.
+        let mut info = crate::manage::InfoPopup::new("!a:x", "Room A", RoomKind::Room);
+        info.busy = Some("Saving…");
+        app.open_modal(Modal::RoomInfo(Box::new(info)));
+        while cmds.try_recv().is_ok() {}
+
+        // Session error followed by second LoggedIn + Rooms.
+        app.on_matrix(MatrixEvent::Error("temporary failure".to_owned()));
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        app.on_matrix(MatrixEvent::Rooms(vec![room_summary("!a:x", true)]));
+
+        // Every in-flight guard cleared, draft preserved.
+        assert!(app.saving.is_empty());
+        assert!(!app.timeline.loading_older);
+        assert!(!app.timeline.loading_newer);
+        assert!(app.pending_jump.is_none());
+        assert!(!app.archive_runs());
+        assert!(app.devices.recovery_request.is_none());
+        assert!(!app.verify.setting_up);
+        assert_eq!(app.composer.text(), "unsent draft text");
+        assert!(app.generation > gen_before);
+        match &app.modal {
+            Some(Modal::RoomInfo(popup)) => assert!(popup.busy.is_none()),
+            other => panic!("expected RoomInfo modal preserved without busy, got {other:?}"),
+        }
+
+        let mut emitted = Vec::new();
+        while let Ok(cmd) = cmds.try_recv() {
+            emitted.push(cmd);
+        }
+        assert!(
+            emitted.iter().any(|c| matches!(
+                c,
+                MatrixCmd::OpenRoom { room_id, generation }
+                    if room_id == "!a:x" && *generation == app.generation
+            )),
+            "expected fresh OpenRoom for !a:x on restart: {emitted:?}"
+        );
+        assert!(
+            emitted.iter().any(|c| matches!(
+                c,
+                MatrixCmd::Manage(crate::matrix::ManageCmd::Info { room_id }) if room_id == "!a:x"
+            )),
+            "expected ManageCmd::Info watch re-issued on restart: {emitted:?}"
+        );
+        assert!(
+            emitted.iter().any(|c| matches!(
+                c,
+                MatrixCmd::Identity(crate::matrix::IdentityCmd::Watch(Some(w)))
+                    if w.room_id == "!a:x"
+            )),
+            "expected IdentityCmd::Watch re-issued on restart: {emitted:?}"
+        );
+
+        // Also verify Devices and Keywords modal watches re-issue on restart.
+        app.open_modal(Modal::Sessions(Box::default()));
+        while cmds.try_recv().is_ok() {}
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        let mut dev_cmds = Vec::new();
+        while let Ok(cmd) = cmds.try_recv() {
+            dev_cmds.push(cmd);
+        }
+        assert!(
+            dev_cmds.iter().any(|c| matches!(
+                c,
+                MatrixCmd::Devices(crate::matrix::DevicesCmd::Watch(Some(_)))
+            )),
+            "expected DevicesCmd::Watch re-issued on restart: {dev_cmds:?}"
+        );
+
+        app.open_modal(Modal::Keywords(crate::keywords::KeywordsPopup::new(None)));
+        while cmds.try_recv().is_ok() {}
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:x".to_owned(),
+        });
+        let mut kw_cmds = Vec::new();
+        while let Ok(cmd) = cmds.try_recv() {
+            kw_cmds.push(cmd);
+        }
+        assert!(
+            kw_cmds.iter().any(|c| matches!(
+                c,
+                MatrixCmd::Keywords(crate::matrix::KeywordsCmd::Watch(Some(_)))
+            )),
+            "expected KeywordsCmd::Watch re-issued on restart: {kw_cmds:?}"
+        );
     }
 }
 

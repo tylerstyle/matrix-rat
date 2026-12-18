@@ -9,7 +9,6 @@ use std::time::Duration;
 use futures::StreamExt;
 use matrix_sdk::Room;
 use tokio::sync::Semaphore;
-use tokio::sync::mpsc::UnboundedSender;
 
 use super::MatrixEvent;
 use super::moderation::{self, EventSummary, PinnedCache, SummaryKind};
@@ -81,7 +80,7 @@ pub(super) async fn fetch(
     wanted: Vec<(String, String, Place<Room>)>,
     cache: Arc<Mutex<PinnedCache>>,
     limit: Arc<Semaphore>,
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
 ) {
     futures::stream::iter(wanted)
         .for_each_concurrent(None, |(room_id, event_id, place)| {
@@ -242,7 +241,7 @@ mod tests {
 
     #[tokio::test]
     async fn every_message_is_answered_for_on_its_own_and_cached_ones_do_not_wait() {
-        let (events, mut answers) = tokio::sync::mpsc::unbounded_channel();
+        let (events, mut answers) = crate::matrix::matrix_event_channel();
         let wanted = vec![
             ("!left".to_owned(), "$a".to_owned(), Place::Left),
             ("!unknown".to_owned(), "$b".to_owned(), Place::Unknown),

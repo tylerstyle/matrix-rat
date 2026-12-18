@@ -255,7 +255,7 @@ impl Drop for EndReport {
 /// was told.
 pub(super) struct SearchHistory {
     client: Client,
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     rules: Rules,
     /// The number of the run going; a report of another is late and ignored.
     run: u64,
@@ -276,6 +276,17 @@ pub(super) struct SearchHistory {
     settle: Duration,
     /// The run going is at its work: past its delay, not yet through.
     going: Arc<AtomicBool>,
+    /// In-flight background `INDEXING` mark write from [`Self::stop_in_background`],
+    /// awaited by the next run so a quick off->on toggle never races `has(INDEXING)`.
+    #[cfg(not(target_family = "wasm"))]
+    pending_indexing: Option<tokio::task::JoinHandle<()>>,
+    /// In-flight background `DONE` mark write from [`Self::on_report`], awaited by
+    /// [`Self::stop`] so shutdown or logout never races the mark write.
+    #[cfg(not(target_family = "wasm"))]
+    pending_done: Option<tokio::task::JoinHandle<()>>,
+    /// True when `stop_in_background` scheduled an `INDEXING` mark that the next run
+    /// should take ownership of even before reading disk.
+    indexing_mark_pending: bool,
 }
 
 impl SearchHistory {
@@ -283,7 +294,7 @@ impl SearchHistory {
     /// [`SearchHistory::caught_up`].
     pub(super) fn new(
         client: Client,
-        events: UnboundedSender<MatrixEvent>,
+        events: crate::matrix::MatrixEventTx,
         enabled: bool,
         index_dir: Option<PathBuf>,
     ) -> Self {
@@ -303,6 +314,11 @@ impl SearchHistory {
             start_delay: START_DELAY,
             settle: SETTLE,
             going: Arc::new(AtomicBool::new(false)),
+            #[cfg(not(target_family = "wasm"))]
+            pending_indexing: None,
+            #[cfg(not(target_family = "wasm"))]
+            pending_done: None,
+            indexing_mark_pending: false,
         };
         // The browser keeps no index and has no queue: nothing to fetch for.
         history.apply(Input::Setting(enabled && cfg!(not(target_family = "wasm"))));
@@ -354,9 +370,15 @@ impl SearchHistory {
                 // end of the session cancels (see `Marks`).
                 self.apply(Input::Ended { finished });
                 // The profile's run went through: every room as far as it goes, and no
-                // outage on the way (the rules say done only then). An empty file, once.
+                // outage on the way (the rules say done only then). Written off-thread so
+                // `run_session`'s `select!` never awaits a blocking write.
                 if clean && self.rules.done {
-                    Marks::new(self.index_dir.clone()).put(DONE);
+                    #[cfg(not(target_family = "wasm"))]
+                    {
+                        self.pending_done = Marks::new(self.index_dir.clone()).put_background(DONE);
+                    }
+                    #[cfg(target_family = "wasm")]
+                    Marks::new(self.index_dir.clone()).put_background(DONE);
                 }
             }
             // Of a run that was stopped.
@@ -364,18 +386,55 @@ impl SearchHistory {
         }
     }
 
-    /// Cancels the run going, at the end of the session.
-    pub(super) fn stop(&mut self) {
-        // Its report, if one comes, is of no run any more.
+    /// Cancels the run going, at the end of the session, writing any needed index mark
+    /// off the async runtime thread (`A4-9`) and waiting briefly for any in-flight
+    /// background mark writes to settle before shutdown or logout.
+    pub(super) async fn stop(&mut self) {
         self.run += 1;
         if let Some(task) = self.task.take() {
             task.abort();
-            // A batch it had asked for can still come, be stored and be handed to the
-            // index while the session ends, though the run never heard of it: the next
-            // start indexes the stored events again (see `Marks`; CPU only). An empty
-            // file, once a run at most.
             if self.going.swap(false, Ordering::Relaxed) {
-                Marks::new(self.index_dir.clone()).put(INDEXING);
+                Marks::new(self.index_dir.clone()).put(INDEXING).await;
+            }
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            if let Some(handle) = self.pending_indexing.take() {
+                let _ = rt::timeout(Duration::from_secs(1), handle).await;
+            }
+            if let Some(handle) = self.pending_done.take() {
+                let _ = rt::timeout(Duration::from_secs(1), handle).await;
+            }
+        }
+    }
+
+    /// Cancels a running task synchronously from state transitions without blocking the
+    /// async worker thread (`A4-9`): writes the safety mark on the blocking pool.
+    fn stop_in_background(&mut self) {
+        self.run += 1;
+        if let Some(task) = self.task.take() {
+            task.abort();
+            if self.going.swap(false, Ordering::Relaxed) {
+                self.indexing_mark_pending = true;
+                #[cfg(not(target_family = "wasm"))]
+                {
+                    self.pending_indexing =
+                        Marks::new(self.index_dir.clone()).put_background(INDEXING);
+                }
+                #[cfg(target_family = "wasm")]
+                Marks::new(self.index_dir.clone()).put_background(INDEXING);
+            }
+        }
+    }
+
+    /// Synchronous teardown fallback for [`Drop`]: only writes the mark if the task was
+    /// still active when dropped without [`Self::stop`].
+    fn stop_on_drop(&mut self) {
+        self.run += 1;
+        if let Some(task) = self.task.take() {
+            task.abort();
+            if self.going.swap(false, Ordering::Relaxed) {
+                Marks::new(self.index_dir.clone()).put_sync(INDEXING);
             }
         }
     }
@@ -387,7 +446,7 @@ impl SearchHistory {
                 if catch_up {
                     tracing::info!("search history catches up after an outage");
                 }
-                self.stop();
+                self.stop_in_background();
                 self.back_to = None;
                 let ended = EndReport {
                     reports: self.reports.clone(),
@@ -405,11 +464,14 @@ impl SearchHistory {
                     leftovers: !self.looked_for_leftovers,
                     settle: self.settle,
                     going: self.going.clone(),
+                    #[cfg(not(target_family = "wasm"))]
+                    prev_indexing: self.pending_indexing.take(),
+                    start_with_indexing: std::mem::take(&mut self.indexing_mark_pending),
                 };
                 let marks = Marks::new(self.index_dir.clone());
                 self.task = Some(rt::spawn(run(self.client.clone(), how, marks, ended)));
             }
-            Step::Stop => self.stop(),
+            Step::Stop => self.stop_in_background(),
         }
         self.show();
     }
@@ -447,7 +509,7 @@ impl SearchHistory {
 
 impl Drop for SearchHistory {
     fn drop(&mut self) {
-        self.stop();
+        self.stop_on_drop();
     }
 }
 
@@ -459,6 +521,9 @@ struct How {
     leftovers: bool,
     settle: Duration,
     going: Arc<AtomicBool>,
+    #[cfg(not(target_family = "wasm"))]
+    prev_indexing: Option<tokio::task::JoinHandle<()>>,
+    start_with_indexing: bool,
 }
 
 /// Small files of ours in the search index's folder, beside the SDK's `reindexed-v1`
@@ -479,6 +544,10 @@ struct Marks {
     dir: Option<PathBuf>,
     /// This run wrote `history-indexing`.
     indexing: bool,
+    /// Records the OS thread that executed the last blocking mark I/O,
+    /// proving real production `has`/`put`/`remove` run off the async worker thread.
+    #[cfg(all(test, not(target_family = "wasm")))]
+    last_io_thread: Arc<std::sync::Mutex<Option<std::thread::ThreadId>>>,
 }
 
 /// The SDK's own (`matrix_sdk::search_index`, `REINDEX_MARKER`; matrix-sdk is pinned).
@@ -491,54 +560,125 @@ impl Marks {
         Self {
             dir,
             indexing: false,
+            #[cfg(all(test, not(target_family = "wasm")))]
+            last_io_thread: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
-    fn has(&self, name: &str) -> bool {
+    #[cfg(all(test, not(target_family = "wasm")))]
+    fn take_last_io_thread(&self) -> Option<std::thread::ThreadId> {
+        crate::locks::lock_or_recover(&self.last_io_thread).take()
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn put_file_sync(dir: &std::path::Path, name: &str) {
+        if let Err(err) =
+            std::fs::create_dir_all(dir).and_then(|()| std::fs::write(dir.join(name), b""))
+        {
+            tracing::warn!(why = %crate::logsafe::kind(&err), "search history: could not write a mark");
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn remove_file_sync(dir: &std::path::Path, name: &str) {
+        if let Err(err) = std::fs::remove_file(dir.join(name))
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(why = %crate::logsafe::kind(&err), "search history: could not remove a mark");
+        }
+    }
+
+    async fn has(&self, name: &'static str) -> bool {
         #[cfg(not(target_family = "wasm"))]
-        if let Some(dir) = &self.dir {
-            return dir.join(name).exists();
+        if let Some(dir) = self.dir.clone() {
+            #[cfg(test)]
+            let recorded = Arc::clone(&self.last_io_thread);
+            return tokio::task::spawn_blocking(move || {
+                #[cfg(test)]
+                {
+                    *crate::locks::lock_or_recover(&recorded) = Some(std::thread::current().id());
+                }
+                dir.join(name).exists()
+            })
+            .await
+            .unwrap_or(false);
         }
         let _ = (&self.dir, name);
         false
     }
 
-    fn put(&self, name: &str) {
+    async fn put(&self, name: &'static str) {
         #[cfg(not(target_family = "wasm"))]
-        if let Some(dir) = &self.dir
-            && let Err(err) =
-                std::fs::create_dir_all(dir).and_then(|()| std::fs::write(dir.join(name), b""))
-        {
-            tracing::warn!(why = %crate::logsafe::kind(&err), "search history: could not write a mark");
+        if let Some(dir) = self.dir.clone() {
+            #[cfg(test)]
+            let recorded = Arc::clone(&self.last_io_thread);
+            let _ = tokio::task::spawn_blocking(move || {
+                #[cfg(test)]
+                {
+                    *crate::locks::lock_or_recover(&recorded) = Some(std::thread::current().id());
+                }
+                Self::put_file_sync(&dir, name);
+            })
+            .await;
         }
         let _ = (&self.dir, name);
     }
 
-    fn remove(&self, name: &str) {
+    #[cfg(not(target_family = "wasm"))]
+    fn put_background(&self, name: &'static str) -> Option<tokio::task::JoinHandle<()>> {
+        let dir = self.dir.clone()?;
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            Some(handle.spawn_blocking(move || Self::put_file_sync(&dir, name)))
+        } else {
+            Self::put_file_sync(&dir, name);
+            None
+        }
+    }
+
+    #[cfg(target_family = "wasm")]
+    fn put_background(&self, name: &'static str) {
+        let _ = (&self.dir, name);
+    }
+
+    fn put_sync(&self, name: &'static str) {
         #[cfg(not(target_family = "wasm"))]
-        if let Some(dir) = &self.dir
-            && let Err(err) = std::fs::remove_file(dir.join(name))
-            && err.kind() != std::io::ErrorKind::NotFound
-        {
-            tracing::warn!(why = %crate::logsafe::kind(&err), "search history: could not remove a mark");
+        if let Some(dir) = &self.dir {
+            Self::put_file_sync(dir, name);
+        }
+        let _ = (&self.dir, name);
+    }
+
+    async fn remove(&self, name: &'static str) {
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(dir) = self.dir.clone() {
+            #[cfg(test)]
+            let recorded = Arc::clone(&self.last_io_thread);
+            let _ = tokio::task::spawn_blocking(move || {
+                #[cfg(test)]
+                {
+                    *crate::locks::lock_or_recover(&recorded) = Some(std::thread::current().id());
+                }
+                Self::remove_file_sync(&dir, name);
+            })
+            .await;
         }
         let _ = (&self.dir, name);
     }
 
     /// An earlier session ended before the index had all a run fetched: the SDK is to
     /// index the stored events again.
-    fn catch_up_on_leftovers(&self) {
-        if self.has(INDEXING) {
+    async fn catch_up_on_leftovers(&self) {
+        if self.has(INDEXING).await {
             tracing::info!("search history: the index missed some of the last run; it is redone");
-            self.remove(REINDEXED);
+            self.remove(REINDEXED).await;
         }
     }
 
     /// Before anything is fetched that the index has yet to take in.
-    fn fetching(&mut self) {
+    async fn fetching(&mut self) {
         if !self.indexing {
             self.indexing = true;
-            self.put(INDEXING);
+            self.put(INDEXING).await;
         }
     }
 }
@@ -576,13 +716,17 @@ async fn run(client: Client, how: How, mut marks: Marks, mut ended: EndReport) {
         tracing::warn!("search history: the client has no back-pagination queue");
         return;
     }
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(prev) = how.prev_indexing {
+        let _ = prev.await;
+    }
     if how.leftovers {
-        marks.catch_up_on_leftovers();
+        marks.catch_up_on_leftovers().await;
     }
     // A mark of this session's last run, stopped before the index settled: this run takes
     // it over, and removes it once it has settled in turn.
-    marks.indexing = marks.has(INDEXING);
-    let sweep = plan(marks.has(DONE), !marks.has(REINDEXED));
+    marks.indexing = how.start_with_indexing || marks.has(INDEXING).await;
+    let sweep = plan(marks.has(DONE).await, !marks.has(REINDEXED).await);
     let rooms = client.joined_rooms().len();
     tracing::info!(rooms, sweep = sweep.is_some(), "search history started");
     how.going.store(true, Ordering::Relaxed);
@@ -594,7 +738,7 @@ async fn run(client: Client, how: How, mut marks: Marks, mut ended: EndReport) {
     let started = crate::time::Instant::now();
     let work = async {
         if let Some(strategy) = sweep {
-            marks.fetching();
+            marks.fetching().await;
             cache.run_search_backfill(strategy).await;
         }
         deepen(&client, cache, &mut marks).await
@@ -618,7 +762,7 @@ async fn run(client: Client, how: How, mut marks: Marks, mut ended: EndReport) {
     drop(client);
     if marks.indexing {
         rt::sleep(how.settle).await;
-        marks.remove(INDEXING);
+        marks.remove(INDEXING).await;
     }
 }
 
@@ -724,7 +868,7 @@ async fn walk(cache: &EventCache, room_id: &RoomId, oldest: u64, marks: &mut Mar
         let answer = page(&pagination).await;
         if from_the_server(&mut held) {
             walked = Walked::Fetched;
-            marks.fetching();
+            marks.fetching().await;
         }
         let outcome = match answer {
             Ok(Some(outcome)) => outcome,
@@ -957,7 +1101,6 @@ mod tests {
         use matrix_sdk::Client;
         use matrix_sdk::config::SyncSettings;
         use serde_json::{Value, json};
-        use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
         use super::super::{DONE, HistoryRun, INDEXING, REINDEXED, Report, SearchHistory};
         use crate::matrix::spaces::fake::{self, Reply};
@@ -1066,7 +1209,7 @@ mod tests {
         /// the way, in order.
         async fn until(
             history: &mut SearchHistory,
-            events: &mut UnboundedReceiver<MatrixEvent>,
+            events: &mut crate::matrix::MatrixEventRx,
             last: fn(&HistoryRun) -> bool,
         ) -> Vec<HistoryRun> {
             let mut shown = Vec::new();
@@ -1107,7 +1250,7 @@ mod tests {
             )
             .await;
             let client = signed_in(&server, app_options(true)).await;
-            let (events, mut shown) = unbounded_channel();
+            let (events, mut shown) = crate::matrix::matrix_event_channel();
             let mut history = SearchHistory::new(client.clone(), events, true, None);
             assert_eq!(
                 asked_for_messages(&server),
@@ -1146,7 +1289,7 @@ mod tests {
             )
             .await;
             let client = signed_in(&server, app_options(false)).await;
-            let (events, mut shown) = unbounded_channel();
+            let (events, mut shown) = crate::matrix::matrix_event_channel();
             let mut history = SearchHistory::new(client.clone(), events, false, None);
             history.caught_up();
             assert_eq!(
@@ -1180,7 +1323,7 @@ mod tests {
             )
             .await;
             let client = signed_in(&server, WorkerOptions::agent(SecretStoreMode::File)).await;
-            let (events, mut shown) = unbounded_channel();
+            let (events, mut shown) = crate::matrix::matrix_event_channel();
             let mut history = SearchHistory::new(client.clone(), events, true, None);
             history.caught_up();
             let seen = until(&mut history, &mut shown, |run| *run == HistoryRun::Stopped).await;
@@ -1199,7 +1342,7 @@ mod tests {
             )
             .await;
             let client = signed_in(&server, app_options(true)).await;
-            let (events, mut shown) = unbounded_channel();
+            let (events, mut shown) = crate::matrix::matrix_event_channel();
             let mut history = SearchHistory::new(client.clone(), events, true, None);
             history.caught_up();
             tokio::time::timeout(Duration::from_secs(10), async {
@@ -1263,7 +1406,7 @@ mod tests {
                 fake::Server::answering(rooms(vec![message("$own", fake::ME)], vec![]), older)
                     .await;
             let client = signed_in(&server, app_options(true)).await;
-            let (events, mut shown) = unbounded_channel();
+            let (events, mut shown) = crate::matrix::matrix_event_channel();
             let mut history = SearchHistory::new(client.clone(), events, true, None);
             history.caught_up();
             until(&mut history, &mut shown, |run| {
@@ -1305,6 +1448,18 @@ mod tests {
             .unwrap_or_else(|_| panic!("{mark} stayed"));
         }
 
+        /// Until `mark` in `dir` is present, within 5 s (marks such as `DONE` are written
+        /// on a background blocking task after `HistoryRun::Done` is emitted).
+        async fn until_present(dir: &std::path::Path, mark: &str) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !dir.join(mark).exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{mark} never appeared"));
+        }
+
         /// A session that ends before the index has settled leaves `history-indexing`, and
         /// the next start has the SDK index the stored events again: what the index lost
         /// is found, though the server sends it no more. With no mark left, a later start
@@ -1338,7 +1493,7 @@ mod tests {
             let (root, paths) = super::server::profile("history-marks");
             let dir = paths.search_dir();
             let session = |client: &Client, settle: Duration| {
-                let (events, shown) = unbounded_channel();
+                let (events, shown) = crate::matrix::matrix_event_channel();
                 let mut history =
                     SearchHistory::new(client.clone(), events, true, Some(dir.clone()));
                 history.settle = settle;
@@ -1358,7 +1513,7 @@ mod tests {
             until(&mut history, &mut shown, done).await;
             until_found(&client, WORD).await;
             for mark in [INDEXING, DONE, REINDEXED] {
-                assert!(dir.join(mark).exists(), "{mark}");
+                until_present(&dir, mark).await;
             }
             end(history, client).await;
             assert!(dir.join(ROOM).is_dir(), "the room's index");
@@ -1407,7 +1562,7 @@ mod tests {
             for mark in [INDEXING, DONE, REINDEXED] {
                 std::fs::write(dir.join(mark), b"").unwrap();
             }
-            let (events, mut shown) = unbounded_channel();
+            let (events, mut shown) = crate::matrix::matrix_event_channel();
             let mut history = SearchHistory::new(client.clone(), events, true, Some(dir.clone()));
             history.start_delay = Duration::from_secs(3600);
             history.settle = Duration::from_secs(3600);
@@ -1435,7 +1590,7 @@ mod tests {
             let server = fake::Server::answering(three_rooms(), Box::new(failing)).await;
             let client = signed_in(&server, app_options(true)).await;
             let (root, dir) = marked("history-failing", &[DONE, REINDEXED]);
-            let (events, mut shown) = unbounded_channel();
+            let (events, mut shown) = crate::matrix::matrix_event_channel();
             let mut history = SearchHistory::new(client.clone(), events, true, Some(dir));
             let started = std::time::Instant::now();
             history.caught_up();
@@ -1462,7 +1617,7 @@ mod tests {
             .await;
             let client = signed_in(&server, app_options(true)).await;
             let (root, dir) = marked("history-stopped", &[DONE, REINDEXED]);
-            let (events, _shown) = unbounded_channel();
+            let (events, _shown) = crate::matrix::matrix_event_channel();
             let mut history = SearchHistory::new(client.clone(), events, true, Some(dir.clone()));
             history.caught_up();
             tokio::time::timeout(Duration::from_secs(10), async {
@@ -1516,7 +1671,7 @@ mod tests {
             .await;
             let client = signed_in(&server, app_options(true)).await;
             let (root, dir) = marked("history-failed-first", &[]);
-            let (events, mut shown) = unbounded_channel();
+            let (events, mut shown) = crate::matrix::matrix_event_channel();
             let mut history = SearchHistory::new(client.clone(), events, true, Some(dir.clone()));
             history.caught_up();
             until(&mut history, &mut shown, |run| {
@@ -1542,7 +1697,7 @@ mod tests {
             .await;
             let client = signed_in(&server, app_options(true)).await;
             let (root, dir) = marked("history-outage-first", &[]);
-            let (events, mut shown) = unbounded_channel();
+            let (events, mut shown) = crate::matrix::matrix_event_channel();
             let mut history = SearchHistory::new(client.clone(), events, true, Some(dir.clone()));
             history.caught_up();
             history.offline();
@@ -1558,7 +1713,7 @@ mod tests {
                 matches!(run, HistoryRun::Done { .. })
             })
             .await;
-            assert!(dir.join(DONE).exists(), "the catch-up did not count");
+            until_present(&dir, DONE).await;
             let _ = std::fs::remove_dir_all(root);
         }
 
@@ -1641,7 +1796,6 @@ mod tests {
         use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
         use matrix_sdk::ruma::events::room::topic::RoomTopicEventContent;
         use matrix_sdk::ruma::{OwnedEventId, OwnedRoomId};
-        use tokio::sync::mpsc::UnboundedReceiver;
 
         use super::super::HistoryRun;
         use crate::matrix::{MatrixCmd, MatrixEvent, MatrixHandle, spawn_app};
@@ -1766,7 +1920,7 @@ mod tests {
 
         /// The worker's events until `found` picks one, within `secs`.
         pub(super) async fn until<T>(
-            events: &mut UnboundedReceiver<MatrixEvent>,
+            events: &mut crate::matrix::MatrixEventRx,
             secs: u64,
             what: &str,
             mut found: impl FnMut(MatrixEvent) -> Option<T>,
@@ -1791,7 +1945,7 @@ mod tests {
         /// How many messages a search for `query` finds.
         pub(super) async fn found(
             handle: &MatrixHandle,
-            events: &mut UnboundedReceiver<MatrixEvent>,
+            events: &mut crate::matrix::MatrixEventRx,
             generation: u64,
             query: &str,
         ) -> usize {
@@ -1817,7 +1971,7 @@ mod tests {
 
         pub(super) async fn shut_down(
             handle: MatrixHandle,
-            mut events: UnboundedReceiver<MatrixEvent>,
+            mut events: crate::matrix::MatrixEventRx,
         ) {
             handle.send(MatrixCmd::Shutdown);
             while events.recv().await.is_some() {}
@@ -2004,7 +2158,6 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
         use tokio::net::{TcpListener, TcpStream};
-        use tokio::sync::mpsc::UnboundedReceiver;
 
         use super::super::HistoryRun;
         use super::server::{
@@ -2421,7 +2574,7 @@ mod tests {
         /// For each room, the deepest of its marks that a search finds (0: none).
         async fn reached(
             handle: &MatrixHandle,
-            events: &mut UnboundedReceiver<MatrixEvent>,
+            events: &mut crate::matrix::MatrixEventRx,
             generation: &mut u64,
             stamp: u128,
         ) -> Vec<usize> {
@@ -2455,7 +2608,7 @@ mod tests {
         /// at a time, in a task of its own, so the index can lag behind the run.
         async fn until_indexed(
             handle: &MatrixHandle,
-            events: &mut UnboundedReceiver<MatrixEvent>,
+            events: &mut crate::matrix::MatrixEventRx,
             generation: &mut u64,
             stamp: u128,
         ) -> String {
@@ -2484,7 +2637,7 @@ mod tests {
         /// `start`. Other events are dropped meanwhile.
         async fn until_quiet(
             relay: &Relay,
-            events: &mut UnboundedReceiver<MatrixEvent>,
+            events: &mut crate::matrix::MatrixEventRx,
             start: Instant,
             quiet: Duration,
         ) -> Duration {
@@ -2505,7 +2658,7 @@ mod tests {
         }
 
         /// Until the run is done; how long it went from `Running`.
-        async fn until_done(events: &mut UnboundedReceiver<MatrixEvent>) -> Duration {
+        async fn until_done(events: &mut crate::matrix::MatrixEventRx) -> Duration {
             let mut running = None;
             until(events, 60 * 60, "the run's end", |event| match event {
                 MatrixEvent::SearchHistory(HistoryRun::Running { .. }) => {
@@ -2690,5 +2843,102 @@ mod tests {
             assert_eq!(reached4, reached2);
             assert_eq!(lost, 0);
         }
+    }
+
+    /// Real production `Marks::put`, `Marks::has`, and `Marks::remove`
+    /// all execute disk I/O on a Tokio blocking thread (different `ThreadId` from a
+    /// `current_thread` async runtime), never inline on the async worker thread.
+    #[tokio::test(flavor = "current_thread")]
+    async fn marks_async_offload_reads_writes_and_cleans_leftovers() {
+        let dir = std::env::temp_dir().join(format!(
+            "matrix-rat-marks-async-{}-{}",
+            std::process::id(),
+            crate::time::Instant::now().elapsed().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let async_thread = std::thread::current().id();
+        let mut marks = Marks::new(Some(dir.clone()));
+
+        marks.put(DONE).await;
+        let put_thread = marks.take_last_io_thread().expect("Marks::put ran I/O");
+        assert_ne!(
+            put_thread, async_thread,
+            "production Marks::put must run off the async worker thread"
+        );
+
+        assert!(marks.has(DONE).await);
+        let has_thread = marks.take_last_io_thread().expect("Marks::has ran I/O");
+        assert_ne!(
+            has_thread, async_thread,
+            "production Marks::has must run off the async worker thread"
+        );
+
+        marks.remove(DONE).await;
+        let remove_thread = marks.take_last_io_thread().expect("Marks::remove ran I/O");
+        assert_ne!(
+            remove_thread, async_thread,
+            "production Marks::remove must run off the async worker thread"
+        );
+
+        assert!(!marks.has(INDEXING).await);
+        marks.fetching().await;
+        assert!(marks.has(INDEXING).await);
+        marks.put(REINDEXED).await;
+        assert!(marks.has(REINDEXED).await);
+
+        marks.catch_up_on_leftovers().await;
+        assert!(
+            !marks.has(REINDEXED).await,
+            "leftover INDEXING mark must clear REINDEXED via spawn_blocking"
+        );
+        marks.remove(INDEXING).await;
+        assert!(!marks.has(INDEXING).await);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `SearchHistory::stop()` waits for an in-flight background `DONE` mark write so
+    /// shutdown or logout never races it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stop_awaits_in_flight_done_mark_before_returning() {
+        let dir = std::env::temp_dir().join(format!(
+            "matrix-rat-stop-done-{}-{}",
+            std::process::id(),
+            crate::time::Instant::now().elapsed().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let client = Client::builder()
+            .homeserver_url("http://127.0.0.1:9")
+            .build()
+            .await
+            .unwrap();
+        let (events, _rx) = crate::matrix::matrix_event_channel();
+        let mut history = SearchHistory::new(client, events, true, Some(dir.clone()));
+        history.rules.running = true;
+        history.rules.done = false;
+        history.run = 1;
+
+        history.on_report(Report::Ended {
+            run: 1,
+            finished: true,
+            clean: true,
+        });
+        assert!(
+            history.pending_done.is_some(),
+            "clean finish must retain background DONE mark handle"
+        );
+        history.stop().await;
+        assert!(
+            history.pending_done.is_none(),
+            "stop() must drain pending_done handle"
+        );
+        assert!(
+            dir.join(DONE).exists(),
+            "DONE mark must be on disk before stop().await returns"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -8,7 +8,9 @@ mod big_upload;
 mod bridge;
 mod cache;
 mod calls;
+mod channel;
 mod collect;
+pub use channel::{MatrixEventRx, MatrixEventTx, matrix_event_channel};
 mod convert;
 mod devices;
 mod directory;
@@ -1535,6 +1537,25 @@ pub enum MatrixEvent {
         room_id: String,
         result: Result<String, DateJumpError>,
     },
+    /// The background Matrix worker task panicked and unwound; its event channel closes
+    /// right after this. On unwind [`SyncStopGuard`] triggers an asynchronous
+    /// `SyncService::stop()`; callers must fence any respawn against [`ActiveClientSlot`]
+    /// so a second `Client` is never opened while the previous `Client` and its SQLite
+    /// stores are still shutting down.
+    WorkerCrashed,
+    /// The worker's session unwinds from a panic: sent as its timelines, which hold all
+    /// the work that owes an answer, are dropped, before that work answers. What follows
+    /// until [`Self::WorkerCrashed`] are those answers. The app leaves them to the crash's
+    /// rescue, which gives every message back at once, oldest on top, and the files that
+    /// were not sent.
+    WorkerCrashing,
+    /// The worker refused to open a second `Client` after a session error because the
+    /// previous `Client` did not drop within the drop fence. The shell
+    /// transitions directly to `Stopped` with a single consistent manual-restart message.
+    WorkerNeedsRestart,
+    /// `run_session` failed and entered its 5-second retry backoff; the worker cannot
+    /// accept room mutations until the next [`Self::LoggedIn`] arrives (`A4-4`).
+    SessionRestarting,
 }
 
 /// Hand-written so that no message text, no error text (it can name rooms, people
@@ -1584,6 +1605,10 @@ impl MatrixEvent {
             Self::LoggedIn { user_id } => ("LoggedIn", vec![id(user_id)]),
             Self::EarlierStores(count) => ("EarlierStores", vec![Some(count.to_string())]),
             Self::LoggedOut => ("LoggedOut", vec![]),
+            Self::WorkerCrashed => ("WorkerCrashed", vec![]),
+            Self::WorkerCrashing => ("WorkerCrashing", vec![]),
+            Self::WorkerNeedsRestart => ("WorkerNeedsRestart", vec![]),
+            Self::SessionRestarting => ("SessionRestarting", vec![]),
             Self::Sync(status) => ("Sync", vec![Some(format!("{status:?}"))]),
             Self::SyncTrouble(trouble) => ("SyncTrouble", vec![Some(format!("{trouble:?}"))]),
             Self::CaughtUp => ("CaughtUp", vec![]),
@@ -1934,6 +1959,66 @@ impl MatrixEvent {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
+type ClientLivenessFn = Box<dyn Fn() -> bool + Send + Sync>;
+
+/// Tracks the live worker's `Client` weakly so a crash-respawn or daemon shutdown never
+/// opens a second `Client` on the same SQLite/crypto stores (`SingleProcess`) while the
+/// previous `SyncService` is still tearing down.
+#[cfg(not(target_family = "wasm"))]
+#[derive(Clone, Default)]
+pub struct ActiveClientSlot(std::sync::Arc<std::sync::Mutex<Option<ClientLivenessFn>>>);
+
+#[cfg(not(target_family = "wasm"))]
+impl std::fmt::Debug for ActiveClientSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ActiveClientSlot")
+            .field("alive", &self.is_alive())
+            .finish()
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl ActiveClientSlot {
+    pub(crate) fn set(&self, client: &Client) {
+        let weak = client.downgrade();
+        *crate::locks::lock_or_recover(&self.0) = Some(Box::new(move || weak.get().is_some()));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_for_test(&self, client: &Client) {
+        self.set(client);
+    }
+
+    /// Returns `true` while the tracked `Client` (and its SQLite/crypto store handles)
+    /// still has at least one strong reference alive.
+    pub fn is_alive(&self) -> bool {
+        let mut slot = crate::locks::lock_or_recover(&self.0);
+        let alive = slot.as_ref().is_some_and(|probe| probe());
+        if !alive {
+            *slot = None;
+        }
+        alive
+    }
+
+    /// Waits up to `timeout` for the previous `Client` to drop, polling briefly.
+    /// Returns `true` once no strong `Client` remains, `false` if still alive.
+    pub async fn wait_until_dropped(&self, timeout: Duration) -> bool {
+        let deadline = crate::time::Instant::now() + timeout;
+        loop {
+            if !self.is_alive() {
+                return true;
+            }
+            let now = crate::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let step = Duration::from_millis(25).min(deadline.saturating_duration_since(now));
+            rt::sleep(step).await;
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct MatrixHandle {
     commands: UnboundedSender<MatrixCmd>,
@@ -1942,6 +2027,8 @@ pub struct MatrixHandle {
     /// `UnknownToken`, and shutdown cannot write to shared stores or `mr.session`.
     fenced: std::sync::Arc<std::sync::atomic::AtomicBool>,
     fence_notify: std::sync::Arc<tokio::sync::Notify>,
+    #[cfg(not(target_family = "wasm"))]
+    client_slot: ActiveClientSlot,
 }
 
 impl MatrixHandle {
@@ -1954,14 +2041,33 @@ impl MatrixHandle {
                 commands,
                 fenced: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 fence_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
+                #[cfg(not(target_family = "wasm"))]
+                client_slot: ActiveClientSlot::default(),
             },
             receiver,
         )
     }
 
+    /// Weak reference slot for the worker's active `Client`, used to fence crash respawns
+    /// and daemon restarts until the old `Client` and its SQLite stores have actually
+    /// dropped.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn client_slot(&self) -> ActiveClientSlot {
+        self.client_slot.clone()
+    }
+
     pub(crate) fn send(&self, command: MatrixCmd) {
-        // A closed channel means the worker is gone, which only happens at shutdown.
+        // A closed channel means the worker is gone: at shutdown, or after a crash whose
+        // `WorkerCrashed` is still held back until the stores' files have closed. A save
+        // sent then is lost here; the app stashes recent saves when the crash is told,
+        // and the quit asks `is_gone` before it writes the drafts.
         let _ = self.commands.send(command);
+    }
+
+    /// Whether the worker is gone: its command channel is closed. A crash closes it at
+    /// once, while its `WorkerCrashed` may wait seconds for the stores' files to close.
+    pub fn is_gone(&self) -> bool {
+        self.commands.is_closed()
     }
 
     /// Arms the session write fence synchronously (`H1` / `M1`): stops token saves, draft
@@ -2052,7 +2158,7 @@ impl WorkerOptions {
 /// Starts the worker on the current tokio runtime using `SecretStoreMode::Auto`, with
 /// `serve`'s options ([`WorkerOptions::agent`]).
 #[allow(dead_code)]
-pub fn spawn(paths: Paths) -> (MatrixHandle, UnboundedReceiver<MatrixEvent>) {
+pub fn spawn(paths: Paths) -> (MatrixHandle, crate::matrix::MatrixEventRx) {
     spawn_with(paths, WorkerOptions::agent(SecretStoreMode::Auto))
 }
 
@@ -2062,7 +2168,7 @@ pub fn spawn(paths: Paths) -> (MatrixHandle, UnboundedReceiver<MatrixEvent>) {
 pub(crate) fn spawn_app(
     paths: Paths,
     search_history: bool,
-) -> (MatrixHandle, UnboundedReceiver<MatrixEvent>) {
+) -> (MatrixHandle, crate::matrix::MatrixEventRx) {
     spawn_with(
         paths,
         WorkerOptions::app(SecretStoreMode::Auto, search_history),
@@ -2148,17 +2254,47 @@ async fn wait_panic_abandon() {
 }
 
 /// Starts the worker on the current tokio runtime with these options.
-pub fn spawn_with(
-    paths: Paths,
-    options: WorkerOptions,
-) -> (MatrixHandle, UnboundedReceiver<MatrixEvent>) {
+pub fn spawn_with(paths: Paths, options: WorkerOptions) -> (MatrixHandle, MatrixEventRx) {
     let (commands, command_rx) = unbounded_channel();
-    let (events, event_rx) = unbounded_channel();
+    let (events, event_rx) = matrix_event_channel();
     let fenced = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let fence_notify = std::sync::Arc::new(tokio::sync::Notify::new());
     let worker_fenced = std::sync::Arc::clone(&fenced);
     let worker_notify = std::sync::Arc::clone(&fence_notify);
     let active_guard = WorkerActiveGuard::enter();
+    #[cfg(not(target_family = "wasm"))]
+    let client_slot = ActiveClientSlot::default();
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let events_for_supervisor = events.clone();
+        let store_dir = paths.store_dir();
+        let worker_slot = client_slot.clone();
+        let inner = rt::spawn(crate::crash::supervise_worker_task(async move {
+            let _active_guard = active_guard;
+            Worker {
+                paths,
+                options,
+                commands: command_rx,
+                events,
+                fenced: worker_fenced,
+                fence_notify: worker_notify,
+                client_slot: worker_slot,
+            }
+            .run()
+            .await;
+        }));
+        rt::spawn(supervise_spawned_worker(
+            inner,
+            events_for_supervisor,
+            async move { session::until_closed(&store_dir).await },
+            || {
+                // Tiny bounded libc write (~300 B to local data dir) right after worker
+                // unwind; acceptable on the supervisor task.
+                let _ = crate::crash::record_worker_panic();
+            },
+        ));
+    }
+    #[cfg(target_family = "wasm")]
     rt::spawn(async move {
         let _active_guard = active_guard;
         Worker {
@@ -2177,9 +2313,68 @@ pub fn spawn_with(
             commands,
             fenced,
             fence_notify,
+            #[cfg(not(target_family = "wasm"))]
+            client_slot,
         },
         event_rx,
     )
+}
+
+/// How long a crash's announcement waits at most for the files of the stores to close:
+/// the wait's own bound and a second for its last look.
+#[cfg(not(target_family = "wasm"))]
+const SUPERVISOR_CLOSE_MOST: Duration = session::CLOSE_MOST.saturating_add(Duration::from_secs(1));
+
+/// Awaits the inner worker task and, if it panicked, records the crash note and emits
+/// [`MatrixEvent::WorkerCrashed`] after the worker (and its `Client`/SQLite stores) has
+/// already finished unwinding (`A4-1`), `stores_closed` (the wait until the files of
+/// the session's stores are closed, `true` once they are) has ended, and every answer
+/// owed on `events` was given, or their bound has passed. A clean `Ok(())` exit closes
+/// the channel silently.
+#[cfg(not(target_family = "wasm"))]
+async fn supervise_spawned_worker(
+    inner: rt::JoinHandle<()>,
+    events: crate::matrix::MatrixEventTx,
+    stores_closed: impl Future<Output = bool> + Send,
+    record_panic: impl FnOnce() + Send,
+) {
+    match inner.await {
+        Ok(()) => {}
+        Err(err) if err.is_panic() => {
+            tracing::error!("matrix worker task panicked");
+            record_panic();
+            // The unwind dropped the session's client without closing it, and its stores'
+            // files close on the blocking threads a moment later. The restart opens them
+            // again (or sets them aside), so it waits for that, as every other end of a
+            // session does before its stores are touched again (`session::close`). The
+            // wait checks its deadline only between looks, and a look at a folder on a
+            // mount that does not answer never returns: the crash is told regardless.
+            // So it is once the work the unwind stopped has answered what it owed (the
+            // runtime drops the tasks it aborted a moment later): the app gives back what
+            // was not sent then, and reads no answer of this worker after.
+            let (closed, given) = futures::join!(
+                rt::timeout(SUPERVISOR_CLOSE_MOST, stores_closed),
+                rt::timeout(SUPERVISOR_CLOSE_MOST, until_answers_given(&events)),
+            );
+            if !closed.unwrap_or(false) {
+                tracing::warn!("the stores of a session that crashed were still open");
+            }
+            if given.is_err() {
+                tracing::warn!("work of a session that crashed had not answered yet");
+            }
+            let _ = events.send(MatrixEvent::WorkerCrashed);
+        }
+        Err(_) => {}
+    }
+    drop(events);
+}
+
+/// Waits until every answer owed on `events` was given ([`Owed`]).
+#[cfg(not(target_family = "wasm"))]
+async fn until_answers_given(events: &crate::matrix::MatrixEventTx) {
+    while events.answers_owed() > 0 {
+        rt::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 /// The browser's, right after the login screen was asked for: what a login by the
@@ -2187,7 +2382,7 @@ pub fn spawn_with(
 /// and the login that starts again by itself after the token endpoint's
 /// `invalid_client` (once), for the login screen (`reauth` false) or the login again.
 #[cfg(target_family = "wasm")]
-fn browser_login_back(events: &UnboundedSender<MatrixEvent>, reauth: bool) -> Option<MatrixCmd> {
+fn browser_login_back(events: &crate::matrix::MatrixEventTx, reauth: bool) -> Option<MatrixCmd> {
     let (homeserver, restart) = session::take_back(reauth);
     if homeserver.is_some() || restart.is_some() {
         let _ = events.send(MatrixEvent::BrowserLoginBack {
@@ -2199,7 +2394,7 @@ fn browser_login_back(events: &UnboundedSender<MatrixEvent>, reauth: bool) -> Op
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn browser_login_back(_events: &UnboundedSender<MatrixEvent>, _reauth: bool) -> Option<MatrixCmd> {
+fn browser_login_back(_events: &crate::matrix::MatrixEventTx, _reauth: bool) -> Option<MatrixCmd> {
     None
 }
 
@@ -2252,6 +2447,44 @@ async fn end_session_for_good(paths: &Paths, active: session::ActiveSession) {
 #[cfg(target_family = "wasm")]
 async fn end_session_for_good(_paths: &Paths, active: session::ActiveSession) {
     drop(active);
+}
+
+/// Before a logout deletes the folders of a session that [`end_session`] closed, but
+/// not for good, while the SDK's own tasks may still hold its client (a logout during
+/// the drop fence of a restart). With the client goes the index of each room it opened,
+/// which writes into the room's folder whenever it is given events; the folder would
+/// then be made again, or stay half deleted. So, as at any other logout
+/// (`session::close_for_good`), the index is closed through that hold and its rooms'
+/// folders deleted; then the hold is waited for (at most `wait`), and the index's
+/// files.
+#[cfg(not(target_family = "wasm"))]
+async fn close_held_index_for_good(
+    paths: &Paths,
+    weak_client: &matrix_sdk::WeakClient,
+    wait: Duration,
+) {
+    if let Some(client) = weak_client.get() {
+        session::clear_index(&client).await;
+    }
+    if !wait_weak_client_dropped(|| weak_client.get().is_some(), wait).await {
+        tracing::warn!("the client of a session that ended was still held at logout");
+    }
+    if !session::until_closed(&paths.search_dir()).await {
+        tracing::warn!("the search index of a session that ended was still open");
+    }
+}
+
+/// The browser's: it keeps no search index (the SDK's search is built natively only);
+/// the hold is waited for, as natively.
+#[cfg(target_family = "wasm")]
+async fn close_held_index_for_good(
+    _paths: &Paths,
+    weak_client: &matrix_sdk::WeakClient,
+    wait: Duration,
+) {
+    if !wait_weak_client_dropped(|| weak_client.get().is_some(), wait).await {
+        tracing::warn!("the client of a session that ended was still held at logout");
+    }
 }
 
 /// What came of waiting on the login screen.
@@ -2322,6 +2555,10 @@ enum PendingAuth {
         /// See [`session::RestoreOutcome::NeedReauth`].
         keyring_profile: Option<String>,
         reason: String,
+        /// The client of the session that just ended softly: closed, not for good, and
+        /// the SDK's own tasks may hold it a while longer. A logout from the form closes
+        /// its search index through that hold before the folders go.
+        held: Option<matrix_sdk::WeakClient>,
     },
 }
 
@@ -2330,9 +2567,11 @@ struct Worker {
     /// `search_history` follows [`MatrixCmd::SearchHistory`], in a session and out.
     options: WorkerOptions,
     commands: UnboundedReceiver<MatrixCmd>,
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     fenced: std::sync::Arc<std::sync::atomic::AtomicBool>,
     fence_notify: std::sync::Arc<tokio::sync::Notify>,
+    #[cfg(not(target_family = "wasm"))]
+    client_slot: ActiveClientSlot,
 }
 
 impl Worker {
@@ -2353,10 +2592,20 @@ impl Worker {
             let auth = match pending.take() {
                 Some(step) => Some(step),
                 None => {
+                    // The restore registers its `Client` in the slot as soon as it is
+                    // built, so the drop fence sees it even if what follows fails.
+                    #[cfg(not(target_family = "wasm"))]
+                    let restoring = session::restore_tracked(
+                        &self.paths,
+                        &self.options,
+                        Some(&self.client_slot),
+                    );
+                    #[cfg(target_family = "wasm")]
+                    let restoring = session::restore(&self.paths, &self.options);
                     let restored = tokio::select! {
                         biased;
                         () = wait_panic_abandon() => return,
-                        outcome = session::restore(&self.paths, &self.options) => outcome,
+                        outcome = restoring => outcome,
                     };
                     match restored {
                         session::RestoreOutcome::Restored(active) => {
@@ -2391,6 +2640,7 @@ impl Worker {
                             reason: reason.unwrap_or_else(|| {
                                 "Your previous session expired. Log in again to keep this device and its verification.".to_owned()
                             }),
+                            held: None,
                         }),
                         session::RestoreOutcome::Blocked(blocked) => {
                             Some(PendingAuth::Blocked(blocked))
@@ -2407,7 +2657,7 @@ impl Worker {
                 Some(PendingAuth::Fresh { reason }) => {
                     self.emit(MatrixEvent::NeedLogin { reason });
                     let first = browser_login_back(&self.events, false);
-                    match self.wait_for_login(None, None, first).await {
+                    match self.wait_for_login(None, None, None, first).await {
                         None => return,
                         Some(LoginNext::Session(active, notice)) => (active, notice),
                         Some(LoginNext::Retry) => continue,
@@ -2426,7 +2676,7 @@ impl Worker {
                     } else {
                         browser_login_back(&self.events, false)
                     };
-                    match self.wait_for_login(None, Some(hold), first).await {
+                    match self.wait_for_login(None, None, Some(hold), first).await {
                         None => return,
                         Some(LoginNext::Session(active, notice)) => (active, notice),
                         // The restore again, from the start.
@@ -2439,6 +2689,7 @@ impl Worker {
                     in_keyring,
                     keyring_profile,
                     reason,
+                    held,
                 }) => {
                     self.emit(MatrixEvent::NeedReauth {
                         target: target.clone(),
@@ -2452,6 +2703,7 @@ impl Worker {
                     match self
                         .wait_for_login(
                             Some((target, passphrase, in_keyring, keyring_profile)),
+                            held,
                             None,
                             first,
                         )
@@ -2480,6 +2732,26 @@ impl Worker {
         post_notice: Option<String>,
         pending: &mut Option<PendingAuth>,
     ) -> bool {
+        self.run_active_session_with_delays(
+            active,
+            post_notice,
+            pending,
+            Duration::from_secs(5),
+            Duration::from_secs(3),
+        )
+        .await
+    }
+
+    async fn run_active_session_with_delays(
+        &mut self,
+        active: session::ActiveSession,
+        post_notice: Option<String>,
+        pending: &mut Option<PendingAuth>,
+        retry_delay: Duration,
+        fence_timeout: Duration,
+    ) -> bool {
+        #[cfg(not(target_family = "wasm"))]
+        self.client_slot.set(&active.client);
         // Rooms left in this session, which a late sync answer must not bring back.
         let left = left::LeftRooms::default();
         let outcome = self.run_session(&active, post_notice, &left).await;
@@ -2495,23 +2767,7 @@ impl Worker {
                 return false;
             }
             Ok(SessionEnd::SoftLogout) => {
-                let target = active.target.clone();
-                let passphrase = active.passphrase.clone();
-                let in_keyring = active.in_keyring;
-                let keyring_profile = active.keyring_profile.clone().filter(|_| in_keyring);
-                if let Err(err) = session::mark_soft_logout(&self.paths, &active).await {
-                    tracing::warn!(why = %crate::logsafe::kind_any(&err), "could not record soft logout state");
-                }
-                let joined = search::joined_room_ids(&active.client, &left);
-                end_session(&self.paths, active).await;
-                search::prune_search_dir_off_loop(&self.paths.search_dir(), joined).await;
-                *pending = Some(PendingAuth::Reauth {
-                    target,
-                    passphrase,
-                    in_keyring,
-                    keyring_profile,
-                    reason: "Your session expired (soft logout). Log in again to keep this device and its verification.".to_owned(),
-                });
+                *pending = Some(self.end_soft_logout(active, &left).await);
             }
             Ok(SessionEnd::Expired) => {
                 let target = active.target.clone();
@@ -2548,23 +2804,123 @@ impl Worker {
                 *pending = Some(PendingAuth::Fresh { reason });
             }
             Err(err) => {
+                let target = active.target.clone();
+                // Track a weak handle to the outgoing `Client` on BOTH native and wasm32
+                // so the A4-4 retry path never opens a second `Client` over the same
+                // SQLite/IndexedDB stores while a stuck `SyncService` task still holds a
+                // strong clone.
+                let weak_client = active.client.downgrade();
                 tracing::error!(why = %crate::logsafe::kind_any(&err), "session failed");
+                self.emit(MatrixEvent::SessionRestarting);
                 self.emit(MatrixEvent::Error(format!("{err:#}")));
-                end_session(&self.paths, active).await;
                 // Keep the session on disk: this may be a temporary problem.
-                // Try again shortly, unless told to stop first.
+                // Try again shortly, unless told to stop or log out first (`A4-4`). The
+                // session is closed once that is known, and always before its stores are
+                // touched again: for good before a logout deletes them, as at any logout.
                 if is_browser_panic_abandoned_any() {
+                    drop(active);
                     return false;
                 }
-                let pause = Duration::from_secs(5);
-                if !wait_to_try_again(&mut self.commands, &self.events, &mut self.options, pause)
-                    .await
+                match wait_session_error_retry(
+                    &mut self.commands,
+                    &mut self.options.search_history,
+                    &self.events,
+                    retry_delay,
+                )
+                .await
                 {
-                    return false;
+                    ErrorRetryAction::Retry => {
+                        end_session(&self.paths, active).await;
+                        // Never open a second `Client` on the same SingleProcess SQLite /
+                        // IndexedDB stores if an old background task still holds a strong
+                        // clone. Keep polling commands during the fence so `Shutdown`/`Logout`
+                        // take effect immediately.
+                        match wait_client_drop_fence(
+                            || weak_client.get().is_some(),
+                            &mut self.commands,
+                            &mut self.options.search_history,
+                            &self.events,
+                            fence_timeout,
+                        )
+                        .await
+                        {
+                            FenceOutcome::Dropped => {}
+                            FenceOutcome::Shutdown => return false,
+                            FenceOutcome::Logout => {
+                                // Closed already, but not for good.
+                                close_held_index_for_good(
+                                    &self.paths,
+                                    &weak_client,
+                                    Duration::from_secs(3),
+                                )
+                                .await;
+                                session::clear(&self.paths, Some(&target)).await;
+                                keep_note_over_reload(auth::LOGGED_OUT_UNTOLD);
+                                self.emit(MatrixEvent::LoggedOut);
+                                *pending = Some(PendingAuth::Fresh {
+                                    reason: Some(auth::LOGGED_OUT_UNTOLD.to_owned()),
+                                });
+                            }
+                            FenceOutcome::TimedOut => {
+                                tracing::error!(
+                                    "previous Client still alive after session error; refusing to open a second Client on the same stores"
+                                );
+                                self.emit(MatrixEvent::WorkerNeedsRestart);
+                                return false;
+                            }
+                        }
+                    }
+                    ErrorRetryAction::Shutdown => {
+                        end_session(&self.paths, active).await;
+                        return false;
+                    }
+                    ErrorRetryAction::Abandon => {
+                        drop(active);
+                        return false;
+                    }
+                    ErrorRetryAction::Logout => {
+                        end_session_for_good(&self.paths, active).await;
+                        session::clear(&self.paths, Some(&target)).await;
+                        keep_note_over_reload(auth::LOGGED_OUT_UNTOLD);
+                        self.emit(MatrixEvent::LoggedOut);
+                        *pending = Some(PendingAuth::Fresh {
+                            reason: Some(auth::LOGGED_OUT_UNTOLD.to_owned()),
+                        });
+                    }
                 }
             }
         }
         true
+    }
+
+    /// A session the server ended softly (its device may log in again): recorded as
+    /// such, closed (not for good: a login again opens its stores again), and the
+    /// folders of the rooms it left pruned from the search index; then what the
+    /// re-authenticate form waits with.
+    async fn end_soft_logout(
+        &self,
+        active: session::ActiveSession,
+        left: &left::LeftRooms,
+    ) -> PendingAuth {
+        let target = active.target.clone();
+        let passphrase = active.passphrase.clone();
+        let in_keyring = active.in_keyring;
+        let keyring_profile = active.keyring_profile.clone().filter(|_| in_keyring);
+        if let Err(err) = session::mark_soft_logout(&self.paths, &active).await {
+            tracing::warn!(why = %crate::logsafe::kind_any(&err), "could not record soft logout state");
+        }
+        let joined = search::joined_room_ids(&active.client, left);
+        let held = active.client.downgrade();
+        end_session(&self.paths, active).await;
+        search::prune_search_dir_off_loop(&self.paths.search_dir(), joined).await;
+        PendingAuth::Reauth {
+            target,
+            passphrase,
+            in_keyring,
+            keyring_profile,
+            reason: "Your session expired (soft logout). Log in again to keep this device and its verification.".to_owned(),
+            held: Some(held),
+        }
     }
 
     /// Handles login (and soft-logout re-authentication) commands until one succeeds,
@@ -2572,9 +2928,13 @@ impl Worker {
     /// Returns the active session and any non-fatal warning notice, or (after a start
     /// that was `blocked`) the user's "Try again"; `None` means shut down. A start
     /// blocked by a newer matrix-rat's session takes no login: it would set that aside.
+    /// It waits on the login screen (or the re-authenticate form, with `reauth`, and the
+    /// client of the session that ended softly, `held`) for a login, or what else ends
+    /// the wait.
     async fn wait_for_login(
         &mut self,
         mut reauth: Option<(ReauthTarget, String, bool, Option<String>)>,
+        held: Option<matrix_sdk::WeakClient>,
         blocked: Option<Hold>,
         mut first: Option<MatrixCmd>,
     ) -> Option<LoginNext> {
@@ -2583,6 +2943,8 @@ impl Worker {
             options,
             commands,
             events,
+            #[cfg(not(target_family = "wasm"))]
+            client_slot,
             ..
         } = self;
         loop {
@@ -2623,6 +2985,11 @@ impl Worker {
                 // cannot be told); then the login screen, as after any logout.
                 MatrixCmd::Logout => {
                     if let Some((target, ..)) = reauth.take() {
+                        // It was closed, but not for good: its search index is closed
+                        // before the folders go, through what may still hold its client.
+                        if let Some(held) = &held {
+                            close_held_index_for_good(paths, held, Duration::from_secs(3)).await;
+                        }
                         session::clear(paths, Some(&target)).await;
                         keep_note_over_reload(auth::LOGGED_OUT_EXPIRED);
                         let _ = events.send(MatrixEvent::LoggedOut);
@@ -2733,6 +3100,10 @@ impl Worker {
             };
             // A copy: the setting may change while the login goes on.
             let login_options = *options;
+            // Thin adapter for `session::login_browser` / `reauth_browser` (keeps
+            // `session.rs` and `auth/browser.rs` untouched while forwarding the single
+            // `BrowserLoginUrl` event onto the coalescing `MatrixEventTx`).
+            let (oauth_tx, mut oauth_rx) = unbounded_channel::<MatrixEvent>();
             let login = async {
                 #[expect(
                     clippy::wildcard_enum_match_arm,
@@ -2744,6 +3115,17 @@ impl Worker {
                         username,
                         password,
                     } => {
+                        #[cfg(not(target_family = "wasm"))]
+                        let s = session::login_password_tracked(
+                            paths,
+                            homeserver,
+                            username,
+                            password,
+                            &login_options,
+                            Some(client_slot),
+                        )
+                        .await?;
+                        #[cfg(target_family = "wasm")]
                         let s = session::login_password(
                             paths,
                             homeserver,
@@ -2755,8 +3137,19 @@ impl Worker {
                         Ok((s, None))
                     }
                     MatrixCmd::LoginBrowser { homeserver } => {
-                        let s = session::login_browser(paths, homeserver, events, &login_options)
-                            .await?;
+                        #[cfg(not(target_family = "wasm"))]
+                        let s = session::login_browser_tracked(
+                            paths,
+                            homeserver,
+                            &oauth_tx,
+                            &login_options,
+                            Some(client_slot),
+                        )
+                        .await?;
+                        #[cfg(target_family = "wasm")]
+                        let s =
+                            session::login_browser(paths, homeserver, &oauth_tx, &login_options)
+                                .await?;
                         Ok((s, None))
                     }
                     MatrixCmd::ReauthPassword { password } => {
@@ -2767,6 +3160,19 @@ impl Worker {
                                 "session is not awaiting re-authentication; please log in again"
                             );
                         };
+                        #[cfg(not(target_family = "wasm"))]
+                        let outcome = session::reauth_password_tracked(
+                            paths,
+                            target,
+                            password,
+                            passphrase,
+                            *in_keyring,
+                            keyring_profile.as_deref(),
+                            &login_options,
+                            Some(client_slot),
+                        )
+                        .await?;
+                        #[cfg(target_family = "wasm")]
                         let outcome = session::reauth_password(
                             paths,
                             target,
@@ -2790,10 +3196,23 @@ impl Worker {
                                 "session is not awaiting re-authentication; please log in again"
                             );
                         };
+                        #[cfg(not(target_family = "wasm"))]
+                        let outcome = session::reauth_browser_tracked(
+                            paths,
+                            target,
+                            &oauth_tx,
+                            passphrase,
+                            *in_keyring,
+                            keyring_profile.as_deref(),
+                            &login_options,
+                            Some(client_slot),
+                        )
+                        .await?;
+                        #[cfg(target_family = "wasm")]
                         let outcome = session::reauth_browser(
                             paths,
                             target,
-                            events,
+                            &oauth_tx,
                             passphrase,
                             *in_keyring,
                             keyring_profile.as_deref(),
@@ -2815,7 +3234,15 @@ impl Worker {
                 tokio::select! {
                     biased;
                     () = wait_panic_abandon() => return None,
-                    result = &mut login => break Some(result),
+                    result = &mut login => {
+                        while let Ok(ev) = oauth_rx.try_recv() {
+                            let _ = events.send(ev);
+                        }
+                        break Some(result);
+                    }
+                    Some(ev) = oauth_rx.recv() => {
+                        let _ = events.send(ev);
+                    }
                     command = commands.recv() => match command {
                         Some(MatrixCmd::Shutdown | MatrixCmd::Abandon) | None => return None,
                         Some(MatrixCmd::CancelLogin) => break None,
@@ -2831,7 +3258,11 @@ impl Worker {
                 }
             };
             match result {
-                Some(Ok((active, notice))) => return Some(LoginNext::Session(active, notice)),
+                Some(Ok((active, notice))) => {
+                    #[cfg(not(target_family = "wasm"))]
+                    client_slot.set(&active.client);
+                    return Some(LoginNext::Session(active, notice));
+                }
                 Some(Err(err)) => {
                     tracing::warn!(why = %crate::logsafe::kind_any(&err), "login failed");
                     let _ = events.send(MatrixEvent::LoginFailed(format!("{err:#}")));
@@ -2856,34 +3287,21 @@ impl Worker {
             .user_id()
             .ok_or_else(|| anyhow!("logged in without a user id"))?
             .to_string();
-        self.emit(MatrixEvent::LoggedIn {
-            user_id: user_id.clone(),
-        });
-        // What a logout would delete besides this session, for its confirmation.
-        let earlier = session::own_earlier_stores(&self.paths, &user_id).await;
-        self.emit(MatrixEvent::EarlierStores(earlier));
-        if let Some(notice) = post_notice {
-            self.emit(MatrixEvent::ActionFailed(notice));
-        }
-        self.emit(MatrixEvent::Sync(SyncStatus::Connecting));
 
         // Refreshed tokens replace the old ones on the server at once, so they must
         // reach the disk at once too: a session file with a used-up refresh token logs
         // the user out at the next start. Listening begins before the first request
         // (the very first sync usually refreshes), in a task of its own so that no slow
         // step of the main loop can delay a save.
-        let ignore_tracker =
-            safety::IgnoreTracker::start(client.clone(), self.events.clone()).await;
-        let mut ignored = ignore_tracker.subscribe();
-        let _notices =
-            notify::watch(client, self.events.clone(), ignored.clone(), left.clone()).await;
         let mut session_changes = client.subscribe_to_session_changes();
         let mut session_open = true;
-        // In a set, which aborts it when dropped: it holds the client, and a session
-        // that fails to start (an early return below) must not leave it running.
-        let mut token_saver = rt::JoinSet::new();
-        {
-            let changes = client.subscribe_to_session_changes();
+        // Supervised in a set that aborts on drop: it holds the client, and a session
+        // that fails to start (an early return below) must not leave it running. If it
+        // panics, `run_session`'s loop observes it and respawns with bounded backoff,
+        // saving once immediately on recovery so no rotated token is lost (`A4-5`), while
+        // preserving H1's async off-thread save, retry timer, and `SessionSaved` notice.
+        let mut token_saver = {
+            let client = client.clone();
             let saving = TokenSave {
                 paths: self.paths.clone(),
                 client: client.clone(),
@@ -2893,62 +3311,66 @@ impl Worker {
             };
             let fenced = std::sync::Arc::clone(&self.fenced);
             let events = self.events.clone();
-            token_saver.spawn(keep_tokens_saved(
-                changes,
-                move || {
-                    let saving = saving.clone();
-                    let fenced = std::sync::Arc::clone(&fenced);
-                    async move {
-                        if fenced.load(std::sync::atomic::Ordering::SeqCst)
-                            || is_browser_write_fenced_any()
-                        {
-                            return true;
-                        }
-                        match saving.save().await {
-                            Ok(()) => true,
-                            Err(err) => {
-                                tracing::error!(
-                                    why = %crate::logsafe::kind_any(&err),
-                                    "could not save refreshed tokens"
-                                );
-                                false
+            crate::reply_guard::SupervisedTask::new("session::token_saver", move |set, save_now| {
+                let changes = client.subscribe_to_session_changes();
+                let saving = saving.clone();
+                let events = events.clone();
+                let fenced = std::sync::Arc::clone(&fenced);
+                set.spawn(keep_tokens_saved_with_initial(
+                    changes,
+                    save_now,
+                    move || {
+                        let saving = saving.clone();
+                        let fenced = std::sync::Arc::clone(&fenced);
+                        async move {
+                            if fenced.load(std::sync::atomic::Ordering::SeqCst)
+                                || is_browser_write_fenced_any()
+                            {
+                                return true;
+                            }
+                            match saving.save().await {
+                                Ok(()) => true,
+                                Err(err) => {
+                                    tracing::error!(
+                                        why = %crate::logsafe::kind_any(&err),
+                                        "could not save refreshed tokens"
+                                    );
+                                    false
+                                }
                             }
                         }
-                    }
-                },
-                move |saved| {
-                    let _ = events.send(MatrixEvent::SessionSaved(saved));
-                },
-                TOKENS_RETRY,
-            ));
-        }
+                    },
+                    move |saved| {
+                        let _ = events.send(MatrixEvent::SessionSaved(saved));
+                    },
+                    TOKENS_RETRY,
+                ));
+            })
+        };
 
         // Without the SDK's offline mode: that starts the sync again the moment the server
         // answers `/versions`, as often as it fails (`sync_retry`; on the iPhone it failed in
         // the event cache each time, see `event_cache_failed`). The sync ends with an
         // error instead, and the loop below starts it again when `sync_retry` says.
-        let sync = SyncService::builder(client.clone())
-            .with_room_list_timeline_limit(20)
-            .build()
-            .await
-            .sdk_context("could not set up sync")?;
-        let mut searcher = search::Searcher::new(
-            client.clone(),
-            self.events.clone(),
-            ignored.clone(),
-            left.clone(),
+        #[cfg_attr(
+            target_family = "wasm",
+            expect(
+                clippy::arc_with_non_send_sync,
+                reason = "the browser runs on one thread; SyncService holds JS handles that are not Send, while natively the Arc is shared with the cancellable sync-op task"
+            )
+        )]
+        let sync = std::sync::Arc::new(
+            SyncService::builder(client.clone())
+                .with_room_list_timeline_limit(20)
+                .build()
+                .await
+                .sdk_context("could not set up sync")?,
         );
-        let mut user_searcher =
-            safety::UserSearcher::new(client.clone(), self.events.clone(), ignored.clone());
-        let mut dir_searcher =
-            directory::DirectorySearcher::new(client.clone(), self.events.clone(), left.clone());
-        // Three months of history for search; it starts once the room list is in.
-        let mut history = search_history::SearchHistory::new(
-            client.clone(),
-            self.events.clone(),
-            self.options.search_history,
-            Some(self.paths.search_dir()),
-        );
+        // Ensures `sync.stop()` still runs if `run_session` exits early (`?`) or unwinds
+        // on panic, so `SyncService`'s background tasks drop their strong `Client` clones
+        // instead of becoming zombies over the SingleProcess SQLite stores.
+        let mut sync_guard = SyncStopGuard::new(sync.clone());
+        let mut sync_ops = SyncOpRunner::default();
         // When the sync is started again after it failed, and what the bar says meanwhile.
         let mut retry = sync_retry::Retry::default();
         // Its last failure, as the app was told.
@@ -2972,15 +3394,53 @@ impl Worker {
         let mut last_sync_response = crate::time::Instant::now();
         let mut sync_paused = false;
 
-        let room_list = sync
-            .room_list_service()
-            .all_rooms()
-            .await
-            .sdk_context("could not open the room list")?;
+        let room_list = match sync.room_list_service().all_rooms().await {
+            Ok(list) => list,
+            Err(err) => {
+                // Stop `SyncService` before returning `Err` so the retry loop never opens
+                // a second `Client` while this sync is still running.
+                unwedge.stop();
+                let _ = rt::timeout(SYNC_STOP_TIMEOUT, sync.stop()).await;
+                sync_guard.disarm();
+                token_saver.shutdown().await;
+                return Err(err).sdk_context("could not open the room list");
+            }
+        };
         let (entries, controller) = room_list.entries_with_dynamic_adapters(ROOM_PAGE);
         // Nothing is emitted until a filter is set.
         controller.set_filter(Box::new(new_filter_non_left()));
         pin_mut!(entries);
+
+        // Emit `LoggedIn` only after `SyncService::build()` and `all_rooms()` both
+        // succeeded so an early setup failure never falsely tells `App` it logged in
+        // (`A4-4`).
+        emit_session_started(&self.events, user_id.clone(), post_notice);
+        // What a logout would delete besides this session, for its confirmation.
+        let earlier = session::own_earlier_stores(&self.paths, &user_id).await;
+        self.emit(MatrixEvent::EarlierStores(earlier));
+
+        let ignore_tracker =
+            safety::IgnoreTracker::start(client.clone(), self.events.clone()).await;
+        let mut ignored = ignore_tracker.subscribe();
+        let _notices =
+            notify::watch(client, self.events.clone(), ignored.clone(), left.clone()).await;
+        let mut searcher = search::Searcher::new(
+            client.clone(),
+            self.events.clone(),
+            ignored.clone(),
+            left.clone(),
+        );
+        let mut user_searcher =
+            safety::UserSearcher::new(client.clone(), self.events.clone(), ignored.clone());
+        let mut dir_searcher =
+            directory::DirectorySearcher::new(client.clone(), self.events.clone(), left.clone());
+        // Three months of history for search; it starts once the room list is in.
+        let mut history = search_history::SearchHistory::new(
+            client.clone(),
+            self.events.clone(),
+            self.options.search_history,
+            Some(self.paths.search_dir()),
+        );
 
         // The service may already be running. `get` leaves the state unseen, so the loop
         // still checks it. One that failed at once is the loop's to tell (as offline, if it
@@ -3011,27 +3471,13 @@ impl Worker {
         let own_refresh = std::sync::Arc::new(tokio::sync::watch::Sender::new(0u64));
         let own_room_names = people::OwnRoomNames::default();
         let bridges = bridge::BridgeStates::default();
-        let mut bridge_tasks = rt::JoinSet::new();
-        let bridge_fetcher = bridges.start_fetcher(
+        let (bridge_fetcher, mut bridge_tasks) = bridges.start_supervised_tasks(
             client.clone(),
             left.clone(),
             self.events.clone(),
             own_refresh.clone(),
-            &mut bridge_tasks,
-        );
-        bridge_tasks.spawn(bridge::follow_bridges(
             bridge_updates,
-            client.clone(),
-            left.clone(),
-            bridges.clone(),
-            self.events.clone(),
-            own_refresh.clone(),
-        ));
-        bridge_tasks.spawn(bridge::follow_bot_devices(
-            client.clone(),
-            bridges.clone(),
-            own_refresh.clone(),
-        ));
+        );
         // Big uploads a closed or killed page cut off: told once, before an upload of
         // this session's own begins.
         let (uploads, more) = big_upload::take_interrupted(client, &self.fenced).await;
@@ -3073,9 +3519,8 @@ impl Worker {
             std::sync::Arc::new(matrix_sdk_ui::spaces::SpaceService::new(client.clone()).await);
         let (mut space_filters, space_changes) = space_service.subscribe_to_space_filters().await;
         pin_mut!(space_changes);
-        self.emit(MatrixEvent::Spaces(
-            spaces::summarize(client, &space_filters, left).await,
-        ));
+        let mut spaces_summarizer = SpacesSummarizer::default();
+        spaces_summarizer.request(client, &space_filters, left);
         // New rights in a space, or a change of its rooms that leaves the SDK's
         // filters as they were, is not reported by the SDK: the handlers below ask
         // for the spaces to be told again.
@@ -3141,7 +3586,7 @@ impl Worker {
         );
         let rtc_notify_handler = calls.register_handler();
         let call_relist = relist.clone();
-        let call_member_handler = client.add_event_handler(
+        let call_member_handler = client.event_handler_drop_guard(client.add_event_handler(
             move |ev: matrix_sdk::ruma::serde::Raw<matrix_sdk::ruma::events::AnySyncStateEvent>| {
                 let relist = call_relist.clone();
                 async move {
@@ -3153,11 +3598,11 @@ impl Worker {
                     }
                 }
             },
-        );
+        ));
         let power_events = self.events.clone();
         let manage_refresh = manager.refresh_signal();
         let power_spaces_poke = spaces_poke.clone();
-        let power_handler = client.add_event_handler(
+        let power_handler = client.event_handler_drop_guard(client.add_event_handler(
             move |_ev: matrix_sdk::ruma::events::room::power_levels::SyncRoomPowerLevelsEvent,
                   room: matrix_sdk::Room| {
                 let events = power_events.clone();
@@ -3171,12 +3616,12 @@ impl Worker {
                     }
                 }
             },
-        );
+        ));
         let child_refresh = manager.refresh_signal();
         let child_spaces_poke = spaces_poke.clone();
         // Raw: a room taken out of a space leaves an event with empty content, which
         // the typed event cannot read, and the handler would not be called for it.
-        let space_child_handler = client.add_event_handler(
+        let space_child_handler = client.event_handler_drop_guard(client.add_event_handler(
             move |_ev: matrix_sdk::ruma::serde::Raw<
                 matrix_sdk::ruma::events::space::child::SyncSpaceChildEvent,
             >,
@@ -3188,19 +3633,32 @@ impl Worker {
                     spaces_poke.notify_one();
                 }
             },
-        );
-        // Member events, read from each sync response as a whole (`people::follow_members`
-        // says why). In a set, which aborts it when dropped, as the token saver above.
-        let mut member_follower = rt::JoinSet::new();
-        member_follower.spawn(people::follow_members(
-            room_updates,
-            client.user_id().map(ToOwned::to_owned),
-            own_room_names,
-            people_mgr.shared_checks(),
-            manager.refresh_signal(),
-            own_refresh.clone(),
-            people_mgr.sync_poke(),
         ));
+        // Member events, read from each sync response as a whole (`people::follow_members`
+        // says why). Supervised so a panic logs and respawns with bounded backoff (`A4-5`).
+        let mut member_follower = {
+            let mut initial = Some(room_updates);
+            let client = client.clone();
+            let user_id = client.user_id().map(ToOwned::to_owned);
+            let shared_checks = people_mgr.shared_checks();
+            let refresh = manager.refresh_signal();
+            let own_refresh = own_refresh.clone();
+            let sync_poke = people_mgr.sync_poke();
+            crate::reply_guard::SupervisedTask::new("people::follow_members", move |set, _| {
+                let updates = initial
+                    .take()
+                    .unwrap_or_else(|| client.subscribe_to_all_room_updates());
+                set.spawn(people::follow_members(
+                    updates,
+                    user_id.clone(),
+                    own_room_names.clone(),
+                    shared_checks.clone(),
+                    refresh.clone(),
+                    own_refresh.clone(),
+                    sync_poke.clone(),
+                ));
+            })
+        };
         let room_state_handlers = [
             watch_room_state::<matrix_sdk::ruma::events::room::join_rules::SyncRoomJoinRulesEvent>(
                 client,
@@ -3261,6 +3719,8 @@ impl Worker {
             // pause sync and disable the send queue before polling anything else.
             if self.is_fenced() && !sync_paused {
                 sync_paused = true;
+                // A start or send-queue enable still on its way would write after the fence.
+                sync_ops.cancel();
                 client.send_queue().set_enabled(false).await;
                 sync.stop().await;
             }
@@ -3286,6 +3746,7 @@ impl Worker {
                         () = self.fence_notify.notified(), if !sync_paused => {
                             if self.is_fenced() {
                                 sync_paused = true;
+                                sync_ops.cancel();
                                 client.send_queue().set_enabled(false).await;
                                 sync.stop().await;
                             }
@@ -3293,7 +3754,7 @@ impl Worker {
                     () = rooms_now => {
                         rooms_due.made();
                         self.emit(MatrixEvent::Rooms(
-                            summarize(&rooms, &previews, &ignored, left, &notification_settings, &mut own_members).await,
+                            summarize(&rooms, &previews, &ignored, left, &notification_settings, &own_members).await,
                         ));
                     }
                     () = timelines_idle => timelines.drop_idle(crate::time::Instant::now()),
@@ -3301,16 +3762,18 @@ impl Worker {
                         for diff in diffs {
                             diff.apply(&mut space_filters);
                         }
-                        self.emit(MatrixEvent::Spaces(
-                            spaces::summarize(client, &space_filters, left).await,
-                        ));
+                        spaces_summarizer.request(client, &space_filters, left);
                         manage::bump_watched(&manager.refresh_signal());
                         emote_mgr.space_changed();
                     }
                     () = spaces_poke.notified() => {
-                        self.emit(MatrixEvent::Spaces(
-                            spaces::summarize(client, &space_filters, left).await,
-                        ));
+                        spaces_summarizer.request(client, &space_filters, left);
+                    }
+                    spaces_out = spaces_summarizer.finished() => {
+                        if let Some(summary) = spaces_out {
+                            self.emit(MatrixEvent::Spaces(summary));
+                        }
+                        spaces_summarizer.finish_and_reschedule(client, &space_filters, left);
                     }
                     change = notify_changes.recv(), if notify_open => {
                         match change {
@@ -3332,9 +3795,7 @@ impl Worker {
                         previews.listen(client, &rooms, left);
                         let _ = previews.hydrate(&rooms, left, &ignored);
                         rooms_due.soon(crate::time::Instant::now());
-                        self.emit(MatrixEvent::Spaces(
-                            spaces::summarize(client, &space_filters, left).await,
-                        ));
+                        spaces_summarizer.request(client, &space_filters, left);
                     }
                     () = relist.notified() => rooms_due.soon(crate::time::Instant::now()),
                     incoming = verifier.next_incoming() => verifier.on_incoming(incoming).await,
@@ -3357,7 +3818,7 @@ impl Worker {
                         if rooms_due.rooms_came(crate::time::Instant::now()) {
                             rooms_due.made();
                             self.emit(MatrixEvent::Rooms(
-                                summarize(&rooms, &previews, &ignored, left, &notification_settings, &mut own_members).await,
+                                summarize(&rooms, &previews, &ignored, left, &notification_settings, &own_members).await,
                             ));
                         }
                         let more_own = own_members.ensure(&rooms, left);
@@ -3395,7 +3856,29 @@ impl Worker {
                             rooms_due.soon(crate::time::Instant::now());
                         }
                     }
-                    Some(opened) = timelines.next_opened() => timelines.on_opened(opened).await,
+                    outcome = token_saver.step() => {
+                        if outcome == crate::reply_guard::SupervisedOutcome::Exhausted {
+                            self.emit(MatrixEvent::ActionFailed(
+                                "Could not save refreshed session tokens; log out and back in if this persists."
+                                    .to_owned(),
+                            ));
+                        }
+                    }
+                    outcome = bridge_tasks.step() => {
+                        if outcome == crate::reply_guard::SupervisedOutcome::Exhausted {
+                            self.emit(MatrixEvent::ActionFailed(
+                                "Bridge verification stopped unexpectedly.".to_owned(),
+                            ));
+                        }
+                    }
+                    outcome = member_follower.step() => {
+                        if outcome == crate::reply_guard::SupervisedOutcome::Exhausted {
+                            self.emit(MatrixEvent::ActionFailed(
+                                "Live member updates stopped unexpectedly.".to_owned(),
+                            ));
+                        }
+                    }
+                    bg = timelines.next_background() => timelines.on_background(bg).await,
                     () = &mut beat => {
                         beat.set(client.wait_for_sync());
                         let now = crate::time::Instant::now();
@@ -3406,15 +3889,22 @@ impl Worker {
                         let due = retry.due(crate::time::Instant::now());
                         if due.start {
                             retry.started();
-                            sync.start().await;
-                            last_sync_response = crate::time::Instant::now();
+                            if !matches!(sync.state().get(), State::Running) {
+                                let sync = sync.clone();
+                                sync_ops.enqueue(async move {
+                                    if rt::timeout(SYNC_START_TIMEOUT, sync.start()).await.is_err() {
+                                        tracing::warn!("sync.start timed out");
+                                    }
+                                });
+                                last_sync_response = crate::time::Instant::now();
+                            }
                         }
                         if due.went_offline {
                             self.emit(MatrixEvent::Sync(SyncStatus::Offline));
                         }
                         if due.came_back {
                             tracing::info!("the sync is through again");
-                            back_online(client, &mut history).await;
+                            sync_ops.enqueue(back_online(client, &mut history));
                             // A failure that came with this timer is the next branch's to
                             // tell (through `retry`), never as "sync error".
                             let state = sync.state().get();
@@ -3471,24 +3961,66 @@ impl Worker {
                             };
                             self.emit(MatrixEvent::SyncTrouble(now.clone()));
                             trouble = Some(now);
-                            if failed.repair {
-                                if event_cache_failed(err) {
-                                    let cleared = paging::clear_caches(client.clone()).await;
-                                    tracing::info!(cleared, "starting the event cache anew");
-                                } else {
-                                    tracing::info!("starting the sync sessions anew");
-                                    sync.expire_sessions().await;
-                                }
-                            }
-                            if failed.pause.is_zero() {
+                            let clear_cache = failed.repair && event_cache_failed(err);
+                            let expire = failed.repair && !clear_cache;
+                            let start_now = failed.pause.is_zero();
+                            if start_now {
                                 retry.started();
-                                sync.start().await;
                                 last_sync_response = crate::time::Instant::now();
                             }
-                        } else if !retry.down() {
-                            // While it fails, the bar says what `retry` says: the state says
-                            // running on each start.
-                            self.emit(MatrixEvent::Sync(sync_status(&state)));
+                            if clear_cache || expire || start_now {
+                                let sync = sync.clone();
+                                let client = client.clone();
+                                sync_ops.enqueue(async move {
+                                    if clear_cache {
+                                        match rt::timeout(
+                                            SYNC_REPAIR_TIMEOUT,
+                                            paging::clear_caches(client),
+                                        )
+                                        .await
+                                        {
+                                            Ok(cleared) => {
+                                                tracing::info!(cleared, "starting the event cache anew");
+                                            }
+                                            Err(_) => {
+                                                tracing::warn!("clearing the event cache timed out");
+                                            }
+                                        }
+                                    } else if expire {
+                                        tracing::info!("starting the sync sessions anew");
+                                        if rt::timeout(SYNC_REPAIR_TIMEOUT, sync.expire_sessions())
+                                            .await
+                                            .is_err()
+                                        {
+                                            tracing::warn!("sync.expire_sessions timed out");
+                                        }
+                                    }
+                                    if start_now
+                                        && rt::timeout(SYNC_START_TIMEOUT, sync.start()).await.is_err()
+                                    {
+                                        tracing::warn!("sync.start timed out");
+                                    }
+                                });
+                            }
+                        } else {
+                            match state {
+                                State::Running => retry.observed_running(),
+                                // Unexpected Idle / Terminated (e.g. a timed-out nudge stop
+                                // finished late after `start()` was a no-op): schedule a
+                                // restart through `retry` so sync never stays parked (`L1`).
+                                State::Idle | State::Terminated => {
+                                    retry.schedule_start(
+                                        crate::time::Instant::now(),
+                                        Duration::from_secs(1),
+                                    );
+                                }
+                                State::Offline | State::Error(_) => {}
+                            }
+                            if !retry.down() {
+                                // While it fails, the bar says what `retry` says: the state says
+                                // running on each start.
+                                self.emit(MatrixEvent::Sync(sync_status(&state)));
+                            }
                         }
                     }
                     Some(state) = list_state.next(), if !caught_up => {
@@ -3537,6 +4069,8 @@ impl Worker {
                     Some(MatrixCmd::PauseSync) => {
                         if !sync_paused {
                             sync_paused = true;
+                            // A start or send-queue enable still on its way would undo the pause.
+                            sync_ops.cancel();
                             client.send_queue().set_enabled(false).await;
                             sync.stop().await;
                         }
@@ -3545,12 +4079,29 @@ impl Worker {
                         if !self.is_fenced() {
                             let was_paused = std::mem::replace(&mut sync_paused, false);
                             let current = sync.state().get();
-                            if was_paused || retry.nudged() || !matches!(current, State::Running) {
+                            // Off the loop like a nudge (`A4-8`): a stalled start must not
+                            // hold up `Shutdown` or the commands buffered while paused. A
+                            // fence that comes meanwhile cancels it before it stops the sync.
+                            let start =
+                                was_paused || retry.nudged() || !matches!(current, State::Running);
+                            if start {
                                 retry.started();
-                                sync.start().await;
                                 last_sync_response = crate::time::Instant::now();
                             }
-                            client.send_queue().set_enabled(true).await;
+                            let sync = sync.clone();
+                            let client = client.clone();
+                            sync_ops.enqueue(async move {
+                                if start
+                                    && rt::timeout(SYNC_START_TIMEOUT, sync.start()).await.is_err()
+                                {
+                                    tracing::warn!("sync.start timed out on resume");
+                                }
+                                let _ = rt::timeout(
+                                    SYNC_START_TIMEOUT,
+                                    client.send_queue().set_enabled(true),
+                                )
+                                .await;
+                            });
                         }
                     }
                     // While fenced or paused during a freeze, buffer commands (bounded) so a
@@ -3591,38 +4142,91 @@ impl Worker {
                         let recovery = client.encryption().recovery();
                         let events = self.events.clone();
                         while session_tasks.try_join_next().is_some() {}
-                        session_tasks.spawn(async move {
-                            let result = recovery
+                        session_tasks.spawn(run_guarded_recover(events, async move {
+                            recovery
                                 .recover(key.trim())
                                 .await
-                                .map_err(|err| err.to_string());
-                            let _ = events.send(MatrixEvent::RecoverResult(result));
-                        });
+                                .map_err(|err| err.to_string())
+                        }));
                     }
                     Some(MatrixCmd::Logout) => {
-                        // While the session can still say so: this device's pusher goes.
-                        pusher.before_logout().await;
+                        // While the session can still say so: this device's pusher goes
+                        // (bounded to `LOGOUT_TIME` and still preempted by `Shutdown`).
+                        sync_ops.cancel();
+                        let logout_push = pusher.before_logout();
+                        tokio::pin!(logout_push);
+                        let shutting_down = loop {
+                            tokio::select! {
+                                () = &mut logout_push => break false,
+                                next = self.commands.recv() => {
+                                    if matches!(next, Some(MatrixCmd::Shutdown) | None) {
+                                        break true;
+                                    }
+                                }
+                            }
+                        };
+                        if shutting_down {
+                            break SessionEnd::Shutdown;
+                        }
                         break SessionEnd::LoggedOut;
                     }
                     Some(MatrixCmd::NudgeSync) => {
+                        // Browser refocus / nudge: flush any held timeline snapshot at
+                        // once instead of waiting on a clamped background timer.
+                        timelines.flush_open_timeline();
                         if !sync_paused {
                             let current = sync.state().get();
                             // A start that waits for its pause comes now; what failed
-                            // before still counts (see `Retry::nudged`).
+                            // before still counts (see `Retry::nudged`). Run off the session
+                            // loop in a single-slot cancellable task with per-step timeouts so
+                            // a stalled `sync.stop()`/`start()` never blocks `Shutdown` or
+                            // user commands (`A4-8`).
                             if retry.nudged() || !matches!(current, State::Running) {
                                 retry.started();
-                                sync.start().await;
                                 last_sync_response = crate::time::Instant::now();
+                                let sync = sync.clone();
+                                let client = client.clone();
+                                sync_ops.enqueue(async move {
+                                    if rt::timeout(SYNC_START_TIMEOUT, sync.start()).await.is_err()
+                                    {
+                                        tracing::warn!("sync.start timed out during nudge");
+                                    }
+                                    let _ = rt::timeout(
+                                        SYNC_START_TIMEOUT,
+                                        client.send_queue().set_enabled(true),
+                                    )
+                                    .await;
+                                });
                             } else if should_restart_running_sync(
                                 last_sync_response.elapsed(),
                                 SYNC_NUDGE_STALE,
                             ) {
                                 retry.started();
-                                sync.stop().await;
-                                sync.start().await;
                                 last_sync_response = crate::time::Instant::now();
+                                let sync = sync.clone();
+                                let client = client.clone();
+                                sync_ops.enqueue(async move {
+                                    let wait_idle = wait_sync_not_running(&sync);
+                                    run_nudge_restart(
+                                        sync.stop(),
+                                        wait_idle,
+                                        sync.start(),
+                                        client.send_queue().set_enabled(true),
+                                        SYNC_STOP_TIMEOUT,
+                                        SYNC_START_TIMEOUT,
+                                    )
+                                    .await;
+                                });
+                            } else {
+                                let client = client.clone();
+                                sync_ops.enqueue(async move {
+                                    let _ = rt::timeout(
+                                        SYNC_START_TIMEOUT,
+                                        client.send_queue().set_enabled(true),
+                                    )
+                                    .await;
+                                });
                             }
-                            client.send_queue().set_enabled(true).await;
                         }
                     }
                     Some(MatrixCmd::Previews(wanted)) => {
@@ -3667,9 +4271,13 @@ impl Worker {
                         let client = client.clone();
                         let events = self.events.clone();
                         while session_tasks.try_join_next().is_some() {}
-                        session_tasks.spawn(async move {
-                            safety::report_content(client, events, room_id, event_id, reason).await;
-                        });
+                        session_tasks.spawn(run_guarded_report_content(
+                            events.clone(),
+                            async move {
+                                safety::report_content(client, events, room_id, event_id, reason)
+                                    .await;
+                            },
+                        ));
                     }
                     Some(MatrixCmd::SearchUsers { generation, query }) => {
                         user_searcher.start(generation, query);
@@ -3721,30 +4329,27 @@ impl Worker {
                     Some(MatrixCmd::OpenCallLink { room_id }) => {
                         calls.open_call_link(room_id);
                     }
-                    Some(command) => timelines.handle(command).await,
+                    Some(command) => timelines.handle_in_session(command).await,
                 }
             }
         };
+        sync_ops.cancel();
+        spaces_summarizer.cancel();
         // On `Abandoned` (lost `mr.worker` on freeze takeover, JS trap, or panic), stop the
         // token saver, send queue, and active sync FIRST before tearing down local state.
         if matches!(end, SessionEnd::Abandoned) {
-            token_saver.abort_all();
-            while token_saver.join_next().await.is_some() {}
+            token_saver.shutdown().await;
             client.send_queue().set_enabled(false).await;
             let _ = rt::timeout(Duration::from_secs(2), sync.stop()).await;
         }
-        client.remove_event_handler(power_handler);
-        client.remove_event_handler(space_child_handler);
-        client.remove_event_handler(rtc_notify_handler);
-        client.remove_event_handler(call_member_handler);
+        drop(power_handler);
+        drop(space_child_handler);
+        drop(rtc_notify_handler);
+        drop(call_member_handler);
         member_follower.abort_all();
         bridge_tasks.abort_all();
-        for handler in emote_handlers {
-            client.remove_event_handler(handler);
-        }
-        for handler in room_state_handlers {
-            client.remove_event_handler(handler);
-        }
+        drop(emote_handlers);
+        drop(room_state_handlers);
         if matches!(end, SessionEnd::Abandoned) {
             verifier.abandon().await;
         } else {
@@ -3763,7 +4368,7 @@ impl Worker {
         calls.stop();
         emote_mgr.stop();
         searcher.cancel();
-        history.stop();
+        history.stop().await;
         user_searcher.stop();
         dir_searcher.stop();
         ignore_tracker.stop();
@@ -3780,10 +4385,10 @@ impl Worker {
         if !matches!(end, SessionEnd::Abandoned) {
             let _ = rt::timeout(Duration::from_secs(2), sync.stop()).await;
         }
-        token_saver.abort_all();
+        sync_guard.disarm();
         // Waited for: a save that is running must not write the session file again
         // after the session was forgotten.
-        while token_saver.join_next().await.is_some() {}
+        token_saver.shutdown().await;
         // Once more on the way out, in case a refresh happened during the shutdown
         // (never on `Abandoned` or while fenced).
         let saving = TokenSave {
@@ -3801,6 +4406,721 @@ impl Worker {
         }
         Ok(end)
     }
+}
+
+/// Panic-guarded wrapper for `MatrixCmd::Recover`.
+async fn run_guarded_recover(
+    events: crate::matrix::MatrixEventTx,
+    work: impl std::future::Future<Output = Result<(), String>>,
+) {
+    let events_fail = events.clone();
+    crate::reply_guard::run_or_reply_on_panic(
+        "session::recover",
+        async move {
+            let result = work.await;
+            let _ = events.send(MatrixEvent::RecoverResult(result));
+        },
+        move || {
+            let _ = events_fail.send(MatrixEvent::RecoverResult(Err(
+                "Recovery failed unexpectedly.".to_owned(),
+            )));
+        },
+    )
+    .await;
+}
+
+/// Panic-guarded wrapper for `MatrixCmd::ReportContent`.
+async fn run_guarded_report_content(
+    events: crate::matrix::MatrixEventTx,
+    work: impl std::future::Future<Output = ()>,
+) {
+    crate::reply_guard::run_or_reply_on_panic("session::report_content", work, move || {
+        let _ = events.send(MatrixEvent::ReportResult(Err(
+            "Reporting the message failed unexpectedly.".to_owned(),
+        )));
+    })
+    .await;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ErrorRetryAction {
+    Retry,
+    Shutdown,
+    /// The browser's page gave the worker up (a panic, a trap, a takeover): nothing more
+    /// is written.
+    Abandon,
+    Logout,
+}
+
+/// Answers a command that reached the worker during A4-4 session-error backoff or the
+/// `Client` drop fence so no user-intent command or in-flight request is dropped silently.
+/// Idempotent/background commands that `LoggedIn` re-issues anyway
+/// are skipped quietly without spamming toasts.
+fn refuse_command_during_restart(command: MatrixCmd, events: &crate::matrix::MatrixEventTx) {
+    match command {
+        MatrixCmd::InThread { command, .. } => refuse_command_during_restart(*command, events),
+        MatrixCmd::SendFiles { send, .. } => {
+            let _ = events.send(MatrixEvent::FilesNotSent {
+                send,
+                reason: RESTARTING.to_owned(),
+            });
+        }
+        MatrixCmd::BigUpload(BigUploadCmd::Start {
+            upload, attempt, ..
+        }) => {
+            let _ = events.send(MatrixEvent::BigUpload(BigUploadUpdate {
+                upload,
+                attempt,
+                state: BigUploadState::Failed(RESTARTING.to_owned()),
+            }));
+        }
+        MatrixCmd::BigUpload(BigUploadCmd::Cancel { upload }) => {
+            let _ = events.send(MatrixEvent::BigUpload(BigUploadUpdate {
+                upload,
+                attempt: 0,
+                state: BigUploadState::Cancelled { sent: false },
+            }));
+        }
+        // What the app notes of big uploads and the files waiting behind them is let go:
+        // a restart comes only before a login, and only the browser has big uploads.
+        // The page says its notes again in full when it resumes
+        // (`App::renote_big_uploads`), and a start begins with none; until then a
+        // refused Cancel or SendFiles leaves the worker's notes as they were.
+        MatrixCmd::BigUpload(
+            BigUploadCmd::Waiting { .. }
+            | BigUploadCmd::Forget { .. }
+            | BigUploadCmd::Told
+            | BigUploadCmd::Keep { .. },
+        ) => {}
+        MatrixCmd::SaveFile { file, open, .. } => {
+            let _ = events.send(MatrixEvent::FileSaved {
+                key: file.key,
+                open,
+                result: Err(RESTARTING.to_owned()),
+            });
+        }
+        MatrixCmd::Recover { .. } => {
+            let _ = events.send(MatrixEvent::RecoverResult(Err(
+                RESTARTING.to_owned()
+            )));
+        }
+        MatrixCmd::RetryDecryption { room_id, event_id } => {
+            let _ = events.send(MatrixEvent::DecryptionRetried {
+                room_id,
+                event_id,
+                result: Err(RESTARTING.to_owned()),
+            });
+        }
+        MatrixCmd::EventByTimestamp {
+            request, room_id, ..
+        } => {
+            let _ = events.send(MatrixEvent::DateEvent {
+                request,
+                room_id,
+                result: Err(DateJumpError::Failed),
+            });
+        }
+        MatrixCmd::FetchSource { request, .. } => {
+            let _ = events.send(MatrixEvent::Source {
+                request,
+                result: Err(RESTARTING.to_owned()),
+            });
+        }
+        MatrixCmd::FetchEditHistory { request, .. } => {
+            let _ = events.send(MatrixEvent::EditHistory {
+                request,
+                result: Err(RESTARTING.to_owned()),
+            });
+        }
+        MatrixCmd::FetchUserProfile { request, .. } => {
+            let _ = events.send(MatrixEvent::UserProfile {
+                request,
+                result: Err(RESTARTING.to_owned()),
+            });
+        }
+        MatrixCmd::ListThreads {
+            room_id,
+            generation,
+            ..
+        } => {
+            let _ = events.send(MatrixEvent::ThreadsFailed {
+                room_id,
+                generation,
+            });
+        }
+        MatrixCmd::Paginate { generation, .. } => {
+            let _ = events.send(MatrixEvent::PaginateFailed { generation });
+        }
+        MatrixCmd::PaginateForwards { generation, .. } => {
+            let _ = events.send(MatrixEvent::PaginatedForwards {
+                generation,
+                reached_end: false,
+            });
+        }
+        MatrixCmd::OpenEvent { generation, .. } => {
+            let _ = events.send(MatrixEvent::JumpFailed {
+                generation,
+                reason: RESTARTING.to_owned(),
+            });
+        }
+        MatrixCmd::SearchMessages { generation, .. } => {
+            let _ = events.send(MatrixEvent::SearchResults {
+                generation,
+                hits: Vec::new(),
+                done: true,
+                note: Some(RESTARTING.to_owned()),
+            });
+        }
+        MatrixCmd::SearchUsers { generation, .. } => {
+            let _ = events.send(MatrixEvent::UserSearchResults {
+                generation,
+                results: Vec::new(),
+            });
+        }
+        MatrixCmd::SearchDirectory { generation, .. }
+        | MatrixCmd::DirectoryNextPage { generation } => {
+            let _ = events.send(MatrixEvent::DirectoryError {
+                generation,
+                message: RESTARTING.to_owned(),
+            });
+        }
+        MatrixCmd::MeasureStores { generation } => {
+            let _ = events.send(MatrixEvent::DoctorStoreSizes {
+                generation,
+                sizes: None,
+            });
+            let _ = events.send(MatrixEvent::DoctorMediaMetrics {
+                generation,
+                metrics: None,
+            });
+        }
+        MatrixCmd::SetImagePackEnabledGlobally {
+            room_id,
+            state_key,
+            enabled,
+        } => {
+            let _ = events.send(MatrixEvent::ImagePackGlobalResult {
+                room_id,
+                state_key,
+                enabled,
+                result: Err(RESTARTING.to_owned()),
+            });
+        }
+        MatrixCmd::SetOwnDisplayName { .. } => {
+            let _ = events.send(MatrixEvent::OwnProfileResult {
+                what: OwnProfileAction::DisplayName,
+                result: Err(RESTARTING.to_owned()),
+            });
+        }
+        MatrixCmd::SetOwnAvatar { .. } => {
+            let _ = events.send(MatrixEvent::OwnProfileResult {
+                what: OwnProfileAction::Avatar,
+                result: Err(RESTARTING.to_owned()),
+            });
+        }
+        MatrixCmd::RemoveOwnAvatar => {
+            let _ = events.send(MatrixEvent::OwnProfileResult {
+                what: OwnProfileAction::RemoveAvatar,
+                result: Err(RESTARTING.to_owned()),
+            });
+        }
+        MatrixCmd::ReportContent { .. } => {
+            let _ = events.send(MatrixEvent::ReportResult(Err(
+                RESTARTING.to_owned()
+            )));
+        }
+        MatrixCmd::IgnoreUser { user_id } => {
+            let _ = events.send(MatrixEvent::IgnoreResult {
+                user_id,
+                ignored: true,
+                result: Err(RESTARTING.to_owned()),
+            });
+        }
+        MatrixCmd::UnignoreUser { user_id } => {
+            let _ = events.send(MatrixEvent::IgnoreResult {
+                user_id,
+                ignored: false,
+                result: Err(RESTARTING.to_owned()),
+            });
+        }
+        MatrixCmd::Forward { to_room_id, .. } => {
+            let _ = events.send(MatrixEvent::ForwardResult {
+                to_room_id,
+                to_room_name: String::new(),
+                result: Err(RESTARTING.to_owned()),
+            });
+        }
+        MatrixCmd::DeclineCall { room_id, event_id } => {
+            let _ = events.send(MatrixEvent::CallDeclineResult {
+                room_id,
+                event_id,
+                result: Err(RESTARTING.to_owned()),
+            });
+        }
+        MatrixCmd::OpenCallLink { room_id } => {
+            let _ = events.send(MatrixEvent::CallLink {
+                room_id,
+                result: Err(RESTARTING.to_owned()),
+            });
+        }
+        MatrixCmd::FetchPinned { room_id } => {
+            let _ = events.send(MatrixEvent::PinnedList {
+                room_id,
+                items: Vec::new(),
+                error: Some(RESTARTING.to_owned()),
+            });
+        }
+        MatrixCmd::FetchAudio { id, .. } => {
+            let _ = events.send(MatrixEvent::AudioFetched {
+                id,
+                result: Err(RESTARTING.to_owned()),
+            });
+        }
+        MatrixCmd::FetchVideo { id, .. } => {
+            let _ = events.send(MatrixEvent::VideoFetched {
+                id,
+                result: Err(crate::video::FetchError::Failed),
+            });
+        }
+        MatrixCmd::FetchSpeech { id, .. } => {
+            let _ = events.send(MatrixEvent::SpeechFetched {
+                id,
+                result: Err(RESTARTING.to_owned()),
+            });
+        }
+        #[cfg(not(target_family = "wasm"))]
+        MatrixCmd::Agent(agent_cmd) => match agent_cmd {
+            AgentCmd::Send { request, .. } => {
+                let _ = events.send(MatrixEvent::Agent(AgentEvent::Sent {
+                    request,
+                    result: Err("reconnecting to the server".to_owned()),
+                }));
+            }
+            AgentCmd::Read { request, .. } => {
+                let _ = events.send(MatrixEvent::Agent(AgentEvent::Read {
+                    request,
+                    result: Err("reconnecting to the server".to_owned()),
+                }));
+            }
+            AgentCmd::Watch { room_id } => {
+                let _ = events.send(MatrixEvent::Agent(AgentEvent::WatchEnded {
+                    room_id,
+                    reason: "reconnecting to the server".to_owned(),
+                }));
+            }
+            AgentCmd::Unwatch { .. } => {}
+        },
+        // A message goes back to its conversation (`App::draft_not_sent`).
+        MatrixCmd::Send { send, .. } => {
+            let _ = events.send(MatrixEvent::TextNotSent {
+                send,
+                reason: RESTARTING.to_owned(),
+            });
+        }
+        MatrixCmd::Collect(cmd) => match cmd {
+            CollectCmd::Archive { request, .. } => {
+                let _ = events.send(MatrixEvent::Collect(CollectEvent::Archived {
+                    request,
+                    result: Err(RESTARTING.to_owned()),
+                }));
+            }
+            CollectCmd::Unread { request, .. } | CollectCmd::Last { request, .. } => {
+                let _ = events.send(MatrixEvent::Collect(CollectEvent::Unread {
+                    request,
+                    result: Err(RESTARTING.to_owned()),
+                }));
+            }
+            CollectCmd::Gallery { request, from, .. } => {
+                let _ = events.send(MatrixEvent::Collect(CollectEvent::GalleryDone {
+                    request,
+                    end: GalleryEnd {
+                        cut: Some(crate::collect::Cut::LoadFailed),
+                        from,
+                    },
+                    memory: None,
+                }));
+            }
+            CollectCmd::Cancel => {}
+        },
+        MatrixCmd::Edit { .. }
+        | MatrixCmd::Redact { .. }
+        | MatrixCmd::ToggleReaction { .. }
+        | MatrixCmd::Retry { .. }
+        | MatrixCmd::Discard { .. }
+        | MatrixCmd::Pin { .. }
+        | MatrixCmd::SendSticker { .. }
+        | MatrixCmd::SendPoll { .. }
+        | MatrixCmd::EditPoll { .. }
+        | MatrixCmd::VotePoll { .. }
+        | MatrixCmd::EndPoll { .. }
+        | MatrixCmd::Join { .. }
+        | MatrixCmd::Leave { .. }
+        | MatrixCmd::MarkRead { .. }
+        | MatrixCmd::SetUnread { .. }
+        | MatrixCmd::MarkRoomsRead { .. }
+        | MatrixCmd::Devices(_)
+        | MatrixCmd::Manage(_)
+        | MatrixCmd::Verification(_)
+        | MatrixCmd::Keywords(_)
+        | MatrixCmd::Identity(_)
+        | MatrixCmd::Push(_)
+        | MatrixCmd::Saved(_) => {
+            let _ = events.send(MatrixEvent::ActionFailed(RESTARTING.to_owned()));
+        }
+        // Idempotent / background / lifecycle commands re-issued automatically on `LoggedIn`
+        // (or already handled by callers).
+        MatrixCmd::LoginPassword { .. }
+        | MatrixCmd::LoginBrowser { .. }
+        | MatrixCmd::ReauthPassword { .. }
+        | MatrixCmd::ReauthBrowser
+        | MatrixCmd::CancelLogin
+        | MatrixCmd::RetryRestore
+        | MatrixCmd::Logout
+        | MatrixCmd::Shutdown
+        | MatrixCmd::SearchHistory { .. }
+        | MatrixCmd::OpenRoom { .. }
+        | MatrixCmd::OpenThread { .. }
+        | MatrixCmd::CloseRoom
+        | MatrixCmd::CancelOpenEvent { .. }
+        | MatrixCmd::Typing { .. }
+        | MatrixCmd::Previews(_)
+        | MatrixCmd::NudgeSync
+        | MatrixCmd::FetchImage { .. }
+        | MatrixCmd::FetchAvatar { .. }
+        | MatrixCmd::FetchEmotePicture { .. }
+        | MatrixCmd::LinkPreview { .. }
+        | MatrixCmd::EnsureEmotePacks { .. }
+        | MatrixCmd::FetchMembers { .. }
+        | MatrixCmd::SaveDraft { .. }
+        | MatrixCmd::ForgetDrafts { .. }
+        | MatrixCmd::CancelSearch
+        | MatrixCmd::CancelUserSearch
+        | MatrixCmd::CancelDirectorySearch
+        | MatrixCmd::CancelAudio
+        | MatrixCmd::CancelVideo
+        | MatrixCmd::CancelSpeech { .. }
+        // The browser's freeze and its end: no session runs to pause, and the write fence
+        // the page arms holds for the next one (`Worker::is_fenced`).
+        | MatrixCmd::PauseSync
+        | MatrixCmd::ResumeSync
+        | MatrixCmd::Abandon => {}
+    }
+}
+
+/// Waits `delay` before retrying a failed session while still honoring `Shutdown`,
+/// `Logout`, and `SearchHistory` updates immediately and refusing any other queued
+/// user-intent command visibly instead of dropping it silently.
+async fn wait_session_error_retry(
+    commands: &mut UnboundedReceiver<MatrixCmd>,
+    search_history: &mut bool,
+    events: &crate::matrix::MatrixEventTx,
+    delay: Duration,
+) -> ErrorRetryAction {
+    let retry = rt::sleep(delay);
+    tokio::pin!(retry);
+    loop {
+        tokio::select! {
+            biased;
+            () = wait_panic_abandon() => return ErrorRetryAction::Abandon,
+            _ = &mut retry => return ErrorRetryAction::Retry,
+            command = commands.recv() => match command {
+                Some(MatrixCmd::Abandon) => return ErrorRetryAction::Abandon,
+                Some(MatrixCmd::Shutdown) | None => return ErrorRetryAction::Shutdown,
+                Some(MatrixCmd::Logout) => return ErrorRetryAction::Logout,
+                Some(MatrixCmd::SearchHistory { enabled }) => {
+                    *search_history = enabled;
+                }
+                Some(other) => refuse_command_during_restart(other, events),
+            },
+        }
+    }
+}
+
+/// Waits up to `timeout` until `is_alive` says no strong `Client` is left: whether none
+/// is. For a logout during the drop fence, which takes no more commands.
+async fn wait_weak_client_dropped(is_alive: impl Fn() -> bool, timeout: Duration) -> bool {
+    let deadline = crate::time::Instant::now() + timeout;
+    loop {
+        if !is_alive() {
+            return true;
+        }
+        let now = crate::time::Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        rt::sleep(Duration::from_millis(25).min(deadline.saturating_duration_since(now))).await;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FenceOutcome {
+    Dropped,
+    TimedOut,
+    Shutdown,
+    Logout,
+}
+
+/// Waits up to `timeout` for the previous `Client` (`is_alive`) to drop while continuing
+/// to honor `Shutdown`, `Logout`, and `SearchHistory` immediately and refusing queued
+/// user-intent commands cleanly.
+async fn wait_client_drop_fence(
+    is_alive: impl Fn() -> bool,
+    commands: &mut UnboundedReceiver<MatrixCmd>,
+    search_history: &mut bool,
+    events: &crate::matrix::MatrixEventTx,
+    timeout: Duration,
+) -> FenceOutcome {
+    let deadline = crate::time::Instant::now() + timeout;
+    loop {
+        if !is_alive() {
+            return FenceOutcome::Dropped;
+        }
+        let now = crate::time::Instant::now();
+        if now >= deadline {
+            return FenceOutcome::TimedOut;
+        }
+        let step = Duration::from_millis(25).min(deadline.saturating_duration_since(now));
+        tokio::select! {
+            biased;
+            // The browser's page gave the worker up: it stops, writing nothing, as at a
+            // shutdown here.
+            () = wait_panic_abandon() => return FenceOutcome::Shutdown,
+            _ = rt::sleep(step) => {}
+            command = commands.recv() => match command {
+                Some(MatrixCmd::Shutdown | MatrixCmd::Abandon) | None => {
+                    return FenceOutcome::Shutdown;
+                }
+                Some(MatrixCmd::Logout) => return FenceOutcome::Logout,
+                Some(MatrixCmd::SearchHistory { enabled }) => {
+                    *search_history = enabled;
+                }
+                Some(other) => refuse_command_during_restart(other, events),
+            },
+        }
+    }
+}
+
+/// Emits `LoggedIn` (plus any post-login notice and initial `Connecting` status) only
+/// after `SyncService::build()` and `all_rooms()` both succeeded (`A4-4`).
+fn emit_session_started(
+    events: &crate::matrix::MatrixEventTx,
+    user_id: String,
+    post_notice: Option<String>,
+) {
+    let _ = events.send(MatrixEvent::LoggedIn { user_id });
+    if let Some(notice) = post_notice {
+        let _ = events.send(MatrixEvent::ActionFailed(notice));
+    }
+    let _ = events.send(MatrixEvent::Sync(SyncStatus::Connecting));
+}
+
+/// Ensures `SyncService::stop()` still runs if `run_session` exits early (`?`) or unwinds
+/// on panic, so the SDK's background sliding-sync and encryption-sync tasks drop their
+/// strong `Client` clones instead of remaining alive over SingleProcess SQLite stores.
+struct SyncStopGuard {
+    sync: Option<std::sync::Arc<SyncService>>,
+}
+
+impl SyncStopGuard {
+    fn new(sync: std::sync::Arc<SyncService>) -> Self {
+        Self { sync: Some(sync) }
+    }
+
+    fn disarm(&mut self) {
+        self.sync = None;
+    }
+}
+
+impl Drop for SyncStopGuard {
+    fn drop(&mut self) {
+        let Some(sync) = self.sync.take() else {
+            return;
+        };
+        #[cfg(not(target_family = "wasm"))]
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = rt::timeout(SYNC_STOP_TIMEOUT, sync.stop()).await;
+            });
+        }
+        #[cfg(target_family = "wasm")]
+        rt::spawn(async move {
+            let _ = rt::timeout(SYNC_STOP_TIMEOUT, sync.stop()).await;
+        });
+    }
+}
+
+/// Single-slot coalescing off-loop runner for `spaces::summarize` so SQLite reads for
+/// space children/power levels never block `run_session`'s `select!` loop.
+#[derive(Default)]
+struct SpacesSummarizer {
+    task: Option<rt::JoinHandle<Vec<SpaceSummary>>>,
+    dirty: bool,
+}
+
+impl SpacesSummarizer {
+    fn request(
+        &mut self,
+        client: &Client,
+        filters: &Vector<matrix_sdk_ui::spaces::SpaceFilter>,
+        left: &left::LeftRooms,
+    ) {
+        if self.task.is_some() {
+            self.dirty = true;
+            return;
+        }
+        self.spawn(client, filters, left);
+    }
+
+    fn spawn(
+        &mut self,
+        client: &Client,
+        filters: &Vector<matrix_sdk_ui::spaces::SpaceFilter>,
+        left: &left::LeftRooms,
+    ) {
+        let client = client.clone();
+        let filters = filters.clone();
+        let left = left.clone();
+        self.dirty = false;
+        self.task = Some(rt::spawn(async move {
+            match crate::crash::catch_unwind_future(spaces::summarize(&client, &filters, &left))
+                .await
+            {
+                Ok(out) => out,
+                Err(_) => {
+                    tracing::warn!("spaces::summarize panicked");
+                    Vec::new()
+                }
+            }
+        }));
+    }
+
+    async fn finished(&mut self) -> Option<Vec<SpaceSummary>> {
+        let Some(handle) = self.task.as_mut() else {
+            return std::future::pending().await;
+        };
+        let res = handle.await;
+        self.task = None;
+        res.ok()
+    }
+
+    fn finish_and_reschedule(
+        &mut self,
+        client: &Client,
+        filters: &Vector<matrix_sdk_ui::spaces::SpaceFilter>,
+        left: &left::LeftRooms,
+    ) {
+        if self.dirty {
+            self.spawn(client, filters, left);
+        }
+    }
+
+    fn cancel(&mut self) {
+        self.dirty = false;
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+impl Drop for SpacesSummarizer {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+/// Timeout budgets for off-loop `SyncService` control operations (`A4-8`).
+const SYNC_STOP_TIMEOUT: Duration = Duration::from_secs(2);
+const SYNC_START_TIMEOUT: Duration = Duration::from_secs(5);
+const SYNC_REPAIR_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[cfg(not(target_family = "wasm"))]
+type SyncOpFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>>;
+#[cfg(target_family = "wasm")]
+type SyncOpFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'static>>;
+
+/// Sequential off-loop runner for `SyncService` control operations (`start`, `stop`,
+/// `expire_sessions`, `clear_caches`, send-queue re-enable). Operations chain in FIFO
+/// order so a second nudge never aborts an in-flight `stop -> start`;
+/// `cancel()` aborts immediately on `Shutdown`, `Logout`, or `Drop` (`A4-8`).
+#[derive(Default)]
+struct SyncOpRunner {
+    tx: Option<tokio::sync::mpsc::Sender<SyncOpFuture>>,
+    task: Option<rt::JoinHandle<()>>,
+}
+
+impl SyncOpRunner {
+    fn enqueue<F>(&mut self, work: F)
+    where
+        F: std::future::Future<Output = ()> + matrix_sdk::SendOutsideWasm + 'static,
+    {
+        if self.task.as_ref().is_none_or(|task| task.is_finished()) {
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<SyncOpFuture>(16);
+            self.tx = Some(tx);
+            self.task = Some(rt::spawn(async move {
+                while let Some(op) = rx.recv().await {
+                    let _ = crate::crash::catch_unwind_future(op).await;
+                }
+            }));
+        }
+        if let Some(tx) = &self.tx
+            && tx.try_send(Box::pin(work)).is_err()
+        {
+            tracing::warn!("sync control queue full; dropping redundant op");
+        }
+    }
+
+    fn cancel(&mut self) {
+        self.tx = None;
+        if let Some(old) = self.task.take() {
+            old.abort();
+        }
+    }
+}
+
+impl Drop for SyncOpRunner {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+/// Waits until `sync` leaves `State::Running` (used after a timed-out `sync.stop()` so
+/// `sync.start()` is not called while the supervisor is still `Running`).
+async fn wait_sync_not_running(sync: &SyncService) {
+    let mut states = sync.state();
+    if !matches!(states.get(), State::Running) {
+        return;
+    }
+    while let Some(state) = states.next().await {
+        if !matches!(state, State::Running) {
+            return;
+        }
+    }
+}
+
+/// Runs a stale-sync restart (`stop` -> optional bounded wait to leave `Running` ->
+/// `start` -> `enable_send_queue`) with explicit timeouts on every step so a stalled
+/// `sync.stop()` cannot hang the worker or leave sync stuck `Idle`.
+async fn run_nudge_restart<Stop, WaitIdle, Start, Enable>(
+    stop: Stop,
+    wait_not_running: WaitIdle,
+    start: Start,
+    enable_send_queue: Enable,
+    stop_timeout: Duration,
+    start_timeout: Duration,
+) where
+    Stop: std::future::Future<Output = ()>,
+    WaitIdle: std::future::Future<Output = ()>,
+    Start: std::future::Future<Output = ()>,
+    Enable: std::future::Future<Output = ()>,
+{
+    if rt::timeout(stop_timeout, stop).await.is_err() {
+        tracing::warn!("sync.stop timed out during nudge");
+        let _ = rt::timeout(stop_timeout, wait_not_running).await;
+    }
+    if rt::timeout(start_timeout, start).await.is_err() {
+        tracing::warn!("sync.start timed out during nudge");
+    }
+    let _ = rt::timeout(start_timeout, enable_send_queue).await;
 }
 
 /// How often a failed save of refreshed tokens is tried again.
@@ -3835,30 +5155,50 @@ impl TokenSave {
     }
 }
 
+#[cfg(test)]
 async fn keep_tokens_saved<F: Future<Output = bool>>(
+    changes: tokio::sync::broadcast::Receiver<SessionChange>,
+    save: impl FnMut() -> F,
+    tell: impl Fn(bool),
+    retry: Duration,
+) {
+    keep_tokens_saved_with_initial(changes, false, save, tell, retry).await;
+}
+
+/// Runs the token-saver loop, saving immediately when `save_now` is true (after a
+/// supervised restart), on every `TokensRefreshed`/`Lagged` broadcast, and every
+/// `retry` after a failed save. Starts with unknown saved state (`None`) so the first
+/// save of each saver instance always reports `SessionSaved(saved)` and clears any stale
+/// `"session not saved"` status left from an earlier saver or worker.
+async fn keep_tokens_saved_with_initial<F: Future<Output = bool>>(
     mut changes: tokio::sync::broadcast::Receiver<SessionChange>,
+    mut save_now: bool,
     mut save: impl FnMut() -> F,
     tell: impl Fn(bool),
     retry: Duration,
 ) {
     use tokio::sync::broadcast::error::RecvError;
-    let mut unsaved = false;
+    let mut last_saved: Option<bool> = None;
     loop {
-        let change = if unsaved {
-            // The time to try again is a reason to save as good as news.
-            rt::timeout(retry, changes.recv()).await.ok()
+        if save_now {
+            save_now = false;
         } else {
-            Some(changes.recv().await)
-        };
-        match change {
-            // Having missed news means tokens may have changed: save.
-            Some(Ok(SessionChange::TokensRefreshed) | Err(RecvError::Lagged(_))) | None => {}
-            Some(Ok(SessionChange::UnknownToken { .. })) => continue,
-            Some(Err(RecvError::Closed)) => break,
+            let change = if last_saved == Some(false) {
+                // The time to try again is a reason to save as good as news.
+                rt::timeout(retry, changes.recv()).await.ok()
+            } else {
+                Some(changes.recv().await)
+            };
+            match change {
+                // Having missed news means tokens may have changed: save.
+                Some(Ok(SessionChange::TokensRefreshed) | Err(RecvError::Lagged(_))) | None => {}
+                Some(Ok(SessionChange::UnknownToken { .. })) => continue,
+                Some(Err(RecvError::Closed)) => break,
+            }
         }
         let saved = save().await;
-        if saved == unsaved {
-            unsaved = !saved;
+        if last_saved != Some(saved) {
+            last_saved = Some(saved);
             tell(saved);
         }
     }
@@ -3976,14 +5316,16 @@ async fn send_what_waited(client: &Client) {
 /// work ends without it (the session stopped it, or it was dropped), the one it was
 /// made with. So a message or a file whose task is stopped half-way is still answered
 /// as not sent, and its text goes back to its conversation instead of waiting for an
-/// answer that never comes.
+/// answer that never comes. The channel counts the answers owed, so that a crash is
+/// told only after those of the work it stopped ([`MatrixEventTx::answers_owed`]).
 struct Owed {
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     owed: Option<MatrixEvent>,
 }
 
 impl Owed {
-    fn new(events: UnboundedSender<MatrixEvent>, if_stopped: MatrixEvent) -> Self {
+    fn new(events: crate::matrix::MatrixEventTx, if_stopped: MatrixEvent) -> Self {
+        events.answer_owed();
         Self {
             events,
             owed: Some(if_stopped),
@@ -4006,6 +5348,7 @@ impl Drop for Owed {
         if let Some(answer) = self.owed.take() {
             let _ = self.events.send(answer);
         }
+        self.events.answer_given();
     }
 }
 
@@ -4017,7 +5360,7 @@ const STOPPED: &str = "The connection stopped before it was sent";
 /// answered at once, so that they go back to their conversation (see
 /// [`MatrixEvent::TextNotSent`], [`MatrixEvent::FilesNotSent`]; a big upload fails, to
 /// be tried again). Other commands are left alone: whether `command` was answered.
-fn refuse_send(events: &UnboundedSender<MatrixEvent>, command: &MatrixCmd, reason: &str) -> bool {
+fn refuse_send(events: &crate::matrix::MatrixEventTx, command: &MatrixCmd, reason: &str) -> bool {
     let inner = if let MatrixCmd::InThread { command, .. } = command {
         command.as_ref()
     } else {
@@ -4050,50 +5393,30 @@ fn refuse_send(events: &UnboundedSender<MatrixEvent>, command: &MatrixCmd, reaso
     true
 }
 
-/// After a session failed for what may be a passing reason: waits `pause` before it is
-/// tried again. A message or files that come meanwhile have no session to go in, and are
-/// answered at once as not sent; a change of the search history setting is kept; the
-/// rest waits for nothing. False if the worker is to stop.
-async fn wait_to_try_again(
-    commands: &mut UnboundedReceiver<MatrixCmd>,
-    events: &UnboundedSender<MatrixEvent>,
-    options: &mut WorkerOptions,
-    pause: Duration,
-) -> bool {
-    let retry = rt::sleep(pause);
-    tokio::pin!(retry);
-    loop {
-        tokio::select! {
-            biased;
-            () = wait_panic_abandon() => return false,
-            _ = &mut retry => return true,
-            command = commands.recv() => match command {
-                Some(MatrixCmd::Shutdown | MatrixCmd::Abandon) | None => return false,
-                Some(MatrixCmd::SearchHistory { enabled }) => {
-                    options.search_history = enabled;
-                }
-                Some(command) => {
-                    refuse_send(events, &command, NOT_CONNECTED);
-                }
-            },
-        }
-    }
-}
-
 /// Why a message or files are answered as not sent when there is no session.
 const NOT_CONNECTED: &str = "Could not send: not connected";
+/// Why any command is refused while a session that failed starts again: one wording for
+/// all, whatever the toast it ends in.
+const RESTARTING: &str = "Connection is restarting";
 /// Why a message or files are answered as not sent when they come while this tab is
 /// paused (frozen) and too much waits already.
 const PAUSED_FULL: &str = "Could not send: this tab is paused";
 
 /// The sync is through again after it failed: what waited for the connection goes
-/// on. The search history catches up on what an outage left short. Every room's send
-/// queue is turned on again: a failure the SDK takes as passing (a network error) stops
-/// a room's queue, and what waits in it then goes out by itself; a failure the server
-/// refused waits for the user.
-async fn back_online(client: &matrix_sdk::Client, history: &mut search_history::SearchHistory) {
+/// on. The search history catches up on what an outage left short, from now. Every
+/// room's send queue is turned on again by the work returned, which the sync loop runs
+/// beside it (bounded, as the sync's own start is): a failure the SDK takes as passing
+/// (a network error) stops a room's queue, and what waits in it then goes out by
+/// itself; a failure the server refused waits for the user.
+fn back_online(
+    client: &matrix_sdk::Client,
+    history: &mut search_history::SearchHistory,
+) -> impl std::future::Future<Output = ()> + matrix_sdk::SendOutsideWasm + 'static {
     history.online();
-    client.send_queue().set_enabled(true).await;
+    let client = client.clone();
+    async move {
+        let _ = rt::timeout(SYNC_START_TIMEOUT, client.send_queue().set_enabled(true)).await;
+    }
 }
 
 /// What the room list shows under a room's name: who wrote last, and what.
@@ -4140,17 +5463,18 @@ async fn latest_message(
 fn watch_room_state<Ev>(
     client: &Client,
     refresh: &std::sync::Arc<manage::Refresh>,
-) -> matrix_sdk::event_handler::EventHandlerHandle
+) -> matrix_sdk::event_handler::EventHandlerDropGuard
 where
     Ev: matrix_sdk::event_handler::SyncEvent + serde::de::DeserializeOwned + Send + Sync + 'static,
 {
     let refresh = refresh.clone();
-    client.add_event_handler(move |_ev: Ev, room: matrix_sdk::Room| {
+    let handle = client.add_event_handler(move |_ev: Ev, room: matrix_sdk::Room| {
         let refresh = refresh.clone();
         async move {
             manage::bump_refresh(&refresh, room.room_id().as_str());
         }
-    })
+    });
+    client.event_handler_drop_guard(handle)
 }
 
 /// Whether the room list has had an answer from the server in this state.
@@ -4358,6 +5682,32 @@ impl Previews {
         changed
     }
 
+    /// Spawns one background preview hydration task wrapped in `catch_unwind_future` so a
+    /// panic caches `(stamp, None)` instead of leaving the room uncached and respawning
+    /// forever, and never pollutes the worker panic slot.
+    fn spawn_hydration<F>(&mut self, room_id: String, stamp: PreviewStamp, work: F)
+    where
+        F: std::future::Future<Output = Option<String>> + matrix_sdk::SendOutsideWasm + 'static,
+    {
+        let generation = self.generation;
+        self.in_flight.insert(room_id.clone(), stamp);
+        self.hydrating.spawn(async move {
+            let line = match crate::crash::catch_unwind_future(work).await {
+                Ok(line) => line,
+                Err(_) => {
+                    tracing::warn!("preview hydration panicked; caching empty line for this stamp");
+                    None
+                }
+            };
+            PreviewDone {
+                room_id,
+                stamp,
+                generation,
+                line,
+            }
+        });
+    }
+
     /// Drains any already-finished background hydration tasks and spawns up to
     /// [`Self::HYDRATE_AT_ONCE`] new tasks in room-list order (top rooms first, bounded
     /// by [`LATEST_ROOMS`]). Returns `true` if any drained result changed a displayed
@@ -4372,13 +5722,20 @@ impl Previews {
         while let Some(ended) = self.hydrating.try_join_next() {
             changed |= self.took(ended.ok(), rooms, left);
         }
-        if self.hydrating.is_empty() {
-            self.in_flight.clear();
+        if self.hydrating.is_empty() && !self.in_flight.is_empty() {
+            // Belt-and-suspenders: if any task ended without returning `PreviewDone`
+            // (for example, a panic during drop), cache `(stamp, None)` so `hydrate`
+            // cannot respawn it in a tight loop.
+            for (room_id, stamp) in self.in_flight.drain() {
+                let prev = self.lines.insert(room_id, (stamp, None));
+                if prev.and_then(|(_, line)| line).is_some() {
+                    changed = true;
+                }
+            }
         }
         if !self.enabled {
             return changed;
         }
-        let generation = self.generation;
         for room in rooms
             .iter()
             .filter(|room| !left.gone(room))
@@ -4397,18 +5754,11 @@ impl Previews {
                 continue;
             }
             let room_id = id.to_owned();
-            self.in_flight.insert(room_id.clone(), stamp);
             let room = room.clone();
             let ignored = ignored.clone();
-            self.hydrating.spawn(async move {
+            self.spawn_hydration(room_id, stamp, async move {
                 let direct = room.is_direct().await.unwrap_or(false);
-                let line = latest_message(&room, direct, &ignored).await;
-                PreviewDone {
-                    room_id,
-                    stamp,
-                    generation,
-                    line,
-                }
+                latest_message(&room, direct, &ignored).await
             });
         }
         changed
@@ -4447,7 +5797,7 @@ fn summarize<'a>(
     ignored: &'a tokio::sync::watch::Receiver<safety::IgnoredSet>,
     left: &'a left::LeftRooms,
     notify_settings: &'a matrix_sdk::notification_settings::NotificationSettings,
-    own_members: &'a mut notify::OwnMembers,
+    own_members: &'a notify::OwnMembers,
 ) -> matrix_sdk::BoxFuture<'a, Vec<RoomSummary>> {
     Box::pin(summarize_rooms(
         rooms,
@@ -4465,7 +5815,7 @@ async fn summarize_rooms(
     ignored: &tokio::sync::watch::Receiver<safety::IgnoredSet>,
     left: &left::LeftRooms,
     notify_settings: &matrix_sdk::notification_settings::NotificationSettings,
-    own_members: &mut notify::OwnMembers,
+    own_members: &notify::OwnMembers,
 ) -> Vec<RoomSummary> {
     let mut summaries = Vec::with_capacity(rooms.len());
     for room in rooms {
@@ -4524,7 +5874,9 @@ async fn summarize_rooms(
         // fetching unread history for every room and would otherwise mask real unread
         // messages sitting before an ignored latest message.
         // What the SDK took in before our membership was known, it counts as neither.
-        let (late_notifications, late_mentions) = own_members.late_counts(room).await;
+        // Read synchronously from `OwnMembers`'s background cache so `summarize()` never
+        // awaits event-cache reads on the hot session loop.
+        let (late_notifications, late_mentions) = own_members.cached_late_counts(room);
         let notifications = room.num_unread_notifications() + late_notifications;
         let call_participants = if !invited && !knocked && room.has_active_room_call() {
             let unique: std::collections::HashSet<_> =
@@ -4677,7 +6029,7 @@ mod tests {
             .await
             .unwrap();
         let (_commands, command_rx) = unbounded_channel();
-        let (events, _events) = unbounded_channel();
+        let (events, _events) = crate::matrix::matrix_event_channel();
         let nowhere = std::env::temp_dir().join("matrix-rat-never-opened");
         let mut worker = Worker {
             paths: Paths {
@@ -4692,6 +6044,8 @@ mod tests {
             events,
             fenced: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fence_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
+            #[cfg(not(target_family = "wasm"))]
+            client_slot: ActiveClientSlot::default(),
         };
         let active = session::ActiveSession {
             client,
@@ -4893,7 +6247,7 @@ mod tests {
         let (_ignore, ignored) = tokio::sync::watch::channel(safety::IgnoredSet::default());
         let left = left::LeftRooms::default();
         let settings = client.notification_settings().await;
-        let mut own_members = notify::OwnMembers::default();
+        let own_members = notify::OwnMembers::default();
         let mut previews = Previews {
             enabled: true,
             ..Previews::default()
@@ -4901,15 +6255,7 @@ mod tests {
 
         // First summary emits immediately from in-memory metadata without awaiting any
         // preview store read, even when previews are already enabled.
-        let first = summarize(
-            &rooms,
-            &previews,
-            &ignored,
-            &left,
-            &settings,
-            &mut own_members,
-        )
-        .await;
+        let first = summarize(&rooms, &previews, &ignored, &left, &settings, &own_members).await;
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].id, "!chat:localhost");
         assert_eq!(first[0].preview, None);
@@ -4926,15 +6272,7 @@ mod tests {
         assert!(previews.took(done, &rooms, &left));
         assert!(previews.in_flight.is_empty());
 
-        let second = summarize(
-            &rooms,
-            &previews,
-            &ignored,
-            &left,
-            &settings,
-            &mut own_members,
-        )
-        .await;
+        let second = summarize(&rooms, &previews, &ignored, &left, &settings, &own_members).await;
         assert_eq!(second[0].preview.as_deref(), Some("bob: hello from sync"));
     }
 
@@ -4961,7 +6299,7 @@ mod tests {
         let (_ignore, ignored) = tokio::sync::watch::channel(safety::IgnoredSet::default());
         let left = left::LeftRooms::default();
         let settings = client.notification_settings().await;
-        let mut own_members = notify::OwnMembers::default();
+        let own_members = notify::OwnMembers::default();
         let mut previews = Previews {
             enabled: true,
             ..Previews::default()
@@ -4977,30 +6315,14 @@ mod tests {
 
         // Before the background pass finishes, the room keeps showing its previous line
         // rather than blinking blank.
-        let before = summarize(
-            &rooms,
-            &previews,
-            &ignored,
-            &left,
-            &settings,
-            &mut own_members,
-        )
-        .await;
+        let before = summarize(&rooms, &previews, &ignored, &left, &settings, &own_members).await;
         assert_eq!(before[0].preview.as_deref(), Some("alice: earlier"));
 
         // Hydrating the new stamp replaces it with the new message's line.
         let _ = previews.hydrate(&rooms, &left, &ignored);
         let done = previews.finished().await;
         assert!(previews.took(done, &rooms, &left));
-        let after = summarize(
-            &rooms,
-            &previews,
-            &ignored,
-            &left,
-            &settings,
-            &mut own_members,
-        )
-        .await;
+        let after = summarize(&rooms, &previews, &ignored, &left, &settings, &own_members).await;
         assert_eq!(after[0].preview.as_deref(), Some("bob: newest message"));
     }
 
@@ -5072,6 +6394,362 @@ mod tests {
         assert_eq!(
             previews.cached(&rooms[0]).as_deref(),
             Some("bob: hello later")
+        );
+    }
+
+    /// A4-3: A panicking preview hydration task for `!a:example` caches `(stamp, None)`
+    /// rather than leaving the room uncached and immediately respawning forever.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn panicked_preview_hydration_caches_none_and_does_not_respawn() {
+        use super::spaces::fake;
+
+        let chat = fake::joined(false, vec![]);
+        let server = fake::Server::start(serde_json::json!({
+            "join": { "!a:example": chat },
+        }))
+        .await;
+        let client = fake::client(&server).await;
+        let rooms: Vector<RoomListItem> =
+            client.rooms().into_iter().map(RoomListItem::from).collect();
+        assert_eq!(rooms.len(), 1);
+        let stamp = rooms[0].latest_event_timestamp();
+        let (_ignore, ignored) = tokio::sync::watch::channel(safety::IgnoredSet::default());
+        let left = left::LeftRooms::default();
+        let mut previews = Previews {
+            enabled: true,
+            ..Previews::default()
+        };
+
+        // 1. Panic inside `spawn_hydration` is caught and records `(stamp, None)`.
+        previews.spawn_hydration("!a:example".to_owned(), stamp, async {
+            panic!("synthetic preview panic");
+        });
+        assert_eq!(previews.hydrating.len(), 1);
+        let done = previews.finished().await;
+        assert!(done.is_some());
+        let _ = previews.took(done, &rooms, &left);
+        assert_eq!(previews.lines.get("!a:example"), Some(&(stamp, None)));
+        assert!(previews.in_flight.is_empty());
+
+        // Subsequent `hydrate` sees `(stamp, None)` cached and does NOT respawn `!a:example`.
+        let _ = previews.hydrate(&rooms, &left, &ignored);
+        assert!(
+            previews.hydrating.is_empty(),
+            "panicked preview room must not respawn for the same stamp"
+        );
+
+        // 2. Belt-and-suspenders: even an uncaught panic directly in `hydrating` records
+        // `(stamp, None)` instead of respawning forever.
+        previews.lines.clear();
+        previews.in_flight.insert("!a:example".to_owned(), stamp);
+        previews.hydrating.spawn(async {
+            panic!("uncaught raw hydration panic");
+        });
+        let done = previews.finished().await;
+        assert!(done.is_none());
+        let _ = previews.hydrate(&rooms, &left, &ignored);
+        assert!(
+            previews.hydrating.is_empty(),
+            "uncaught hydration panic must not respawn in a tight loop"
+        );
+        assert_eq!(previews.lines.get("!a:example"), Some(&(stamp, None)));
+    }
+
+    /// A4-5(b): A panic inside `token_saver` is observed by its supervisor, respawns with
+    /// backoff, saves immediately on recovery, and continues saving subsequent refreshes.
+    #[tokio::test]
+    async fn token_saver_panic_triggers_supervised_restart_and_saves_tokens() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static FAST: [Duration; 3] = [
+            Duration::from_millis(5),
+            Duration::from_millis(5),
+            Duration::from_millis(5),
+        ];
+
+        let (tx, _) = tokio::sync::broadcast::channel::<SessionChange>(8);
+        let saves = Arc::new(AtomicUsize::new(0));
+        let attempts = Arc::new(AtomicUsize::new(0));
+
+        let tx_spawn = tx.clone();
+        let saves_spawn = Arc::clone(&saves);
+        let attempts_spawn = Arc::clone(&attempts);
+        let mut sup = crate::reply_guard::SupervisedTask::with_backoffs(
+            "session::token_saver",
+            &FAST,
+            move |set, save_now| {
+                let rx = tx_spawn.subscribe();
+                let saves = Arc::clone(&saves_spawn);
+                let attempts = Arc::clone(&attempts_spawn);
+                set.spawn(keep_tokens_saved_with_initial(
+                    rx,
+                    save_now,
+                    move || {
+                        let saves = Arc::clone(&saves);
+                        let attempts = Arc::clone(&attempts);
+                        async move {
+                            let n = attempts.fetch_add(1, Ordering::SeqCst);
+                            if n == 0 {
+                                panic!("synthetic token_saver panic");
+                            }
+                            saves.fetch_add(1, Ordering::SeqCst);
+                            true
+                        }
+                    },
+                    |_| {},
+                    TOKENS_RETRY,
+                ));
+            },
+        );
+
+        // Trigger the first token refresh -> panics inside run #1.
+        tx.send(SessionChange::TokensRefreshed).unwrap();
+        // Step 1 observes panic and arms backoff.
+        sup.step().await;
+        assert_eq!(sup.restarts(), 1);
+        assert_eq!(saves.load(Ordering::SeqCst), 0);
+
+        // Step 2 sleeps the backoff and respawns with `save_now = true` (saving immediately).
+        sup.step().await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while saves.load(Ordering::SeqCst) < 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("respawned token_saver must save immediately on recovery");
+
+        // A subsequent refresh is also saved by the respawned task.
+        tx.send(SessionChange::TokensRefreshed).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while saves.load(Ordering::SeqCst) < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("respawned token_saver must handle subsequent refreshes");
+
+        sup.shutdown().await;
+    }
+
+    /// A4-8: A stalled `sync.stop()` triggered by `MatrixCmd::NudgeSync` runs in a
+    /// cancellable single-slot task so `MatrixCmd::Shutdown` finishes promptly and aborts
+    /// the stalled stop; without `Shutdown`, `run_nudge_restart` times out `stop` and still
+    /// runs `start` + `enable_send_queue`.
+    #[tokio::test]
+    async fn nudge_sync_stalled_stop_does_not_block_shutdown() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (cmd_tx, mut cmd_rx) = unbounded_channel::<MatrixCmd>();
+        let stop_entered = Arc::new(tokio::sync::Notify::new());
+        let stop_dropped = Arc::new(AtomicBool::new(false));
+
+        let entered_c = Arc::clone(&stop_entered);
+        let dropped_c = Arc::clone(&stop_dropped);
+        let worker_loop = tokio::spawn(async move {
+            let mut sync_ops = SyncOpRunner::default();
+            while let Some(cmd) = cmd_rx.recv().await {
+                match cmd {
+                    MatrixCmd::NudgeSync => {
+                        let entered = Arc::clone(&entered_c);
+                        let dropped = Arc::clone(&dropped_c);
+                        sync_ops.enqueue(async move {
+                            let stalled_stop = async move {
+                                let _guard = crate::reply_guard::ReplyOnDrop::new(move || {
+                                    dropped.store(true, Ordering::SeqCst);
+                                });
+                                entered.notify_one();
+                                std::future::pending::<()>().await;
+                            };
+                            run_nudge_restart(
+                                stalled_stop,
+                                async {},
+                                async {},
+                                async {},
+                                SYNC_STOP_TIMEOUT,
+                                SYNC_START_TIMEOUT,
+                            )
+                            .await;
+                        });
+                    }
+                    MatrixCmd::Shutdown => {
+                        sync_ops.cancel();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        cmd_tx.send(MatrixCmd::NudgeSync).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), stop_entered.notified())
+            .await
+            .expect("stalled sync.stop should have started");
+
+        // Shutdown must complete immediately even though sync.stop() is hung forever.
+        let started = crate::time::Instant::now();
+        cmd_tx.send(MatrixCmd::Shutdown).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), worker_loop)
+            .await
+            .expect("Shutdown must not block on stalled NudgeSync / sync.stop()")
+            .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "Shutdown took too long: {:?}",
+            started.elapsed()
+        );
+        // Yield briefly for the aborted task to run its drop guard.
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !stop_dropped.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("cancelling SyncOpRunner must abort the stalled sync.stop task");
+
+        // Without Shutdown, run_nudge_restart bounds the stalled stop, waits for idle,
+        // and proceeds to start + enable_send_queue.
+        let waited_idle = Arc::new(AtomicBool::new(false));
+        let started_sync = Arc::new(AtomicBool::new(false));
+        let enabled_queue = Arc::new(AtomicBool::new(false));
+        let w = Arc::clone(&waited_idle);
+        let s = Arc::clone(&started_sync);
+        let q = Arc::clone(&enabled_queue);
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            run_nudge_restart(
+                std::future::pending::<()>(),
+                async move { w.store(true, Ordering::SeqCst) },
+                async move { s.store(true, Ordering::SeqCst) },
+                async move { q.store(true, Ordering::SeqCst) },
+                Duration::from_millis(20),
+                Duration::from_millis(50),
+            ),
+        )
+        .await
+        .expect("run_nudge_restart must time out stalled stop");
+        assert!(waited_idle.load(Ordering::SeqCst));
+        assert!(started_sync.load(Ordering::SeqCst));
+        assert!(enabled_queue.load(Ordering::SeqCst));
+
+        // SyncOpRunner chains operations in FIFO order rather than aborting
+        // an in-flight stop -> start when a second nudge arrives.
+        let order = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let mut runner = SyncOpRunner::default();
+        let o1 = Arc::clone(&order);
+        let o2 = Arc::clone(&order);
+        let done = Arc::new(tokio::sync::Notify::new());
+        let done_c = Arc::clone(&done);
+        runner.enqueue(async move {
+            rt::sleep(Duration::from_millis(20)).await;
+            o1.lock().unwrap().push(1);
+        });
+        runner.enqueue(async move {
+            o2.lock().unwrap().push(2);
+            done_c.notify_one();
+        });
+        tokio::time::timeout(Duration::from_secs(1), done.notified())
+            .await
+            .expect("second queued sync op must run after first completes");
+        assert_eq!(*order.lock().unwrap(), vec![1, 2]);
+
+        // unexpected Idle / Terminated schedules a start via Retry, and
+        // observing Running clears it when not in an error streak.
+        let mut retry = sync_retry::Retry::default();
+        let t0 = crate::time::Instant::now();
+        retry.schedule_start(t0, Duration::from_secs(1));
+        assert_eq!(retry.next_due(), Some(t0 + Duration::from_secs(1)));
+        assert!(retry.due(t0 + Duration::from_secs(1)).start);
+        retry.schedule_start(t0, Duration::from_secs(1));
+        retry.observed_running();
+        assert_eq!(retry.next_due(), None);
+    }
+
+    /// `MatrixCmd::Logout` preempts the 5 s backoff immediately, AND
+    /// user-intent commands (`Send`, `SendFiles`, `Recover`, `SaveFile`, `InThread(Send)`)
+    /// arriving during backoff receive explicit failure events instead of being dropped.
+    #[tokio::test]
+    async fn error_backoff_handles_logout_and_refuses_queued_commands() {
+        let (tx, mut rx) = unbounded_channel::<MatrixCmd>();
+        let (events_tx, mut events_rx) = crate::matrix::matrix_event_channel();
+        let mut search_history = false;
+        tx.send(MatrixCmd::SearchHistory { enabled: true }).unwrap();
+        tx.send(MatrixCmd::Send {
+            room_id: "!a:x".to_owned(),
+            message: crate::format::Outgoing::Text {
+                plain: "hi".to_owned(),
+                html: None,
+                mentions: None,
+            },
+            reply_to: None,
+            send: 3,
+        })
+        .unwrap();
+        tx.send(MatrixCmd::SendFiles {
+            send: 9,
+            room_id: "!a:x".to_owned(),
+            files: Vec::new(),
+            caption: None,
+            reply_to: None,
+            noted: Vec::new(),
+        })
+        .unwrap();
+        tx.send(MatrixCmd::Recover {
+            key: zeroize::Zeroizing::new("secret-key".to_owned()),
+        })
+        .unwrap();
+        tx.send(MatrixCmd::Paginate {
+            room_id: "!a:x".to_owned(),
+            generation: 42,
+        })
+        .unwrap();
+        tx.send(MatrixCmd::Logout).unwrap();
+
+        let started = crate::time::Instant::now();
+        let action = wait_session_error_retry(
+            &mut rx,
+            &mut search_history,
+            &events_tx,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(action, ErrorRetryAction::Logout);
+        assert!(search_history);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "Logout must preempt the 5 s retry delay immediately"
+        );
+
+        let mut refused_send = false;
+        let mut refused_files = false;
+        let mut refused_recover = false;
+        let mut refused_paginate = false;
+        while let Ok(ev) = events_rx.try_recv() {
+            match ev {
+                MatrixEvent::TextNotSent { send: 3, .. } => refused_send = true,
+                MatrixEvent::FilesNotSent { send: 9, .. } => refused_files = true,
+                MatrixEvent::RecoverResult(Err(_)) => refused_recover = true,
+                MatrixEvent::PaginateFailed { generation: 42 } => refused_paginate = true,
+                _ => {}
+            }
+        }
+        assert!(
+            refused_send,
+            "Send during backoff must emit TextNotSent, so its text goes back"
+        );
+        assert!(
+            refused_files,
+            "SendFiles during backoff must emit FilesNotSent"
+        );
+        assert!(
+            refused_recover,
+            "Recover during backoff must emit RecoverResult(Err)"
+        );
+        assert!(
+            refused_paginate,
+            "Paginate during backoff must emit PaginateFailed"
         );
     }
 
@@ -6158,7 +7836,7 @@ mod tests {
             &ignored,
             &left::LeftRooms::default(),
             &settings,
-            &mut notify::OwnMembers::default(),
+            &notify::OwnMembers::default(),
         )
         .await
         .into_iter()
@@ -6348,7 +8026,7 @@ mod tests {
             &ignored,
             &left::LeftRooms::default(),
             &settings,
-            &mut notify::OwnMembers::default(),
+            &notify::OwnMembers::default(),
         )
         .await;
         assert_eq!(summaries.len(), 1);
@@ -6448,7 +8126,7 @@ mod tests {
         paths.create_dirs().unwrap();
 
         async fn until_rooms(
-            events: &mut UnboundedReceiver<MatrixEvent>,
+            events: &mut crate::matrix::MatrixEventRx,
         ) -> (bool, Vec<RoomSummary>) {
             let mut needed_login = false;
             let wait = async {
@@ -7303,7 +8981,7 @@ mod tests {
     #[tokio::test]
     async fn a_message_while_a_failed_session_waits_to_be_tried_again_is_answered_as_not_sent() {
         let (commands, mut receiver) = unbounded_channel();
-        let (events, mut answers) = unbounded_channel();
+        let (events, mut answers) = crate::matrix::matrix_event_channel();
         let mut options = WorkerOptions::agent(SecretStoreMode::File);
         let history = options.search_history;
         commands
@@ -7318,10 +8996,14 @@ mod tests {
             .send(MatrixCmd::SearchHistory { enabled: !history })
             .unwrap();
         let pause = Duration::from_millis(100);
-        assert!(wait_to_try_again(&mut receiver, &events, &mut options, pause).await);
+        assert!(matches!(
+            wait_session_error_retry(&mut receiver, &mut options.search_history, &events, pause)
+                .await,
+            ErrorRetryAction::Retry
+        ));
         match answers.try_recv() {
             Ok(MatrixEvent::TextNotSent { send, reason }) => {
-                assert_eq!((send, reason.as_str()), (5, NOT_CONNECTED));
+                assert_eq!((send, reason.as_str()), (5, RESTARTING));
             }
             other => panic!("{other:?}"),
         }
@@ -7329,7 +9011,86 @@ mod tests {
 
         commands.send(MatrixCmd::Shutdown).unwrap();
         let pause = Duration::from_secs(600);
-        assert!(!wait_to_try_again(&mut receiver, &events, &mut options, pause).await);
+        assert!(matches!(
+            wait_session_error_retry(&mut receiver, &mut options.search_history, &events, pause)
+                .await,
+            ErrorRetryAction::Shutdown
+        ));
+    }
+
+    /// What the app notes of big uploads is let go without a word while a session
+    /// restarts: the page says it again in full when it resumes
+    /// (`App::renote_big_uploads`), and a start begins with no notes.
+    #[test]
+    fn notes_of_big_uploads_while_a_session_restarts_are_left_to_the_next_resume_or_start() {
+        let (events, mut answers) = crate::matrix::matrix_event_channel();
+        for command in [
+            BigUploadCmd::Waiting {
+                room_id: "!room:localhost".into(),
+                files: vec![WaitingFile {
+                    upload: 5,
+                    name: "film.mp4".into(),
+                    size: 9,
+                }],
+            },
+            BigUploadCmd::Forget { uploads: vec![5] },
+            BigUploadCmd::Told,
+            BigUploadCmd::Keep { uploads: vec![5] },
+        ] {
+            refuse_command_during_restart(MatrixCmd::BigUpload(command), &events);
+        }
+        assert!(answers.try_recv().is_err());
+    }
+
+    /// Whatever is refused while a session starts again gives the same reason, so the
+    /// toasts read alike.
+    #[test]
+    fn commands_refused_while_a_session_restarts_give_one_reason() {
+        let (events, mut answers) = crate::matrix::matrix_event_channel();
+        refuse_command_during_restart(
+            MatrixCmd::Send {
+                send: 1,
+                room_id: "!room:localhost".into(),
+                message: crate::format::parse("hello"),
+                reply_to: None,
+            },
+            &events,
+        );
+        refuse_command_during_restart(
+            MatrixCmd::SendFiles {
+                send: 2,
+                room_id: "!room:localhost".into(),
+                files: vec![std::path::PathBuf::from("/nowhere/notes.txt").into()],
+                caption: None,
+                reply_to: None,
+                noted: Vec::new(),
+            },
+            &events,
+        );
+        refuse_command_during_restart(
+            MatrixCmd::Collect(CollectCmd::Archive {
+                request: 3,
+                room_id: "!room:localhost".into(),
+                span: crate::collect::Span::Days(7),
+                to: crate::files::SaveTo::Dir("/nowhere".into()),
+                room_name: "Plans".into(),
+                file_name: "Plans.md".into(),
+            }),
+            &events,
+        );
+        let mut reasons = Vec::new();
+        while let Ok(answer) = answers.try_recv() {
+            reasons.push(match answer {
+                MatrixEvent::TextNotSent { reason, .. }
+                | MatrixEvent::FilesNotSent { reason, .. } => reason,
+                MatrixEvent::Collect(CollectEvent::Archived {
+                    result: Err(reason),
+                    ..
+                }) => reason,
+                other => panic!("{other:?}"),
+            });
+        }
+        assert_eq!(reasons, [RESTARTING; 3]);
     }
 
     /// A message or files handed over while there is no session (here: before the login,
@@ -7377,7 +9138,7 @@ mod tests {
             command: Box::new(command),
         };
         // What came back, in order: texts and files by number, big uploads by theirs.
-        async fn answers(events: &mut UnboundedReceiver<MatrixEvent>, count: usize) -> Vec<String> {
+        async fn answers(events: &mut crate::matrix::MatrixEventRx, count: usize) -> Vec<String> {
             let mut answered = Vec::new();
             tokio::time::timeout(Duration::from_secs(10), async {
                 while answered.len() < count {
@@ -8496,5 +10257,1013 @@ mod tests {
         handle.send(MatrixCmd::Shutdown);
         handle.stopped().await;
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `supervise_spawned_worker` records a crash note, emits `MatrixEvent::WorkerCrashed`,
+    /// and closes `events` when the worker task panics — and stays silent on clean `Ok(())`.
+    #[tokio::test]
+    async fn supervise_spawned_worker_emits_worker_crashed_only_on_panic() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // 1. Panicking inner task -> record_panic called + WorkerCrashed + channel closes.
+        let (events_tx, mut events_rx) = crate::matrix::matrix_event_channel();
+        let recorded = Arc::new(AtomicBool::new(false));
+        let recorded_flag = Arc::clone(&recorded);
+        let worker_events = events_tx.clone();
+        let inner = rt::spawn(async move {
+            let _hold = worker_events;
+            panic!("synthetic worker panic");
+        });
+        let nowhere = std::env::temp_dir().join("matrix-rat-supervise-no-store");
+        supervise_spawned_worker(
+            inner,
+            events_tx,
+            session::until_closed(&nowhere),
+            move || {
+                recorded_flag.store(true, Ordering::SeqCst);
+            },
+        )
+        .await;
+        assert!(recorded.load(Ordering::SeqCst), "panic must be recorded");
+        assert!(matches!(
+            events_rx.recv().await,
+            Some(MatrixEvent::WorkerCrashed)
+        ));
+        assert!(
+            events_rx.recv().await.is_none(),
+            "event channel must close right after WorkerCrashed"
+        );
+
+        // 2. Clean Ok(()) exit -> record_panic NOT called, NO WorkerCrashed, channel closes.
+        let (events_tx, mut events_rx) = crate::matrix::matrix_event_channel();
+        let recorded = Arc::new(AtomicBool::new(false));
+        let recorded_flag = Arc::clone(&recorded);
+        let worker_events = events_tx.clone();
+        let inner = rt::spawn(async move {
+            let _hold = worker_events;
+        });
+        supervise_spawned_worker(
+            inner,
+            events_tx,
+            session::until_closed(&nowhere),
+            move || {
+                recorded_flag.store(true, Ordering::SeqCst);
+            },
+        )
+        .await;
+        assert!(
+            !recorded.load(Ordering::SeqCst),
+            "clean exit must not record a worker panic"
+        );
+        assert!(
+            events_rx.recv().await.is_none(),
+            "clean exit must close events without WorkerCrashed"
+        );
+    }
+
+    /// The work a crash stops answers what it owed as the runtime drops it, a moment
+    /// after the unwind: the crash is told only after those answers, as the app reads no
+    /// answer of this worker after it. Before, a send stopped part-way could answer after
+    /// the crash was told, and the files and caption that went were given back too.
+    #[tokio::test]
+    async fn a_crash_is_told_after_the_answers_of_the_work_it_stopped() {
+        let (events_tx, mut events_rx) = crate::matrix::matrix_event_channel();
+        let owed = Owed::new(
+            events_tx.clone(),
+            MatrixEvent::TextNotSent {
+                send: 3,
+                reason: STOPPED.to_owned(),
+            },
+        );
+        let worker_events = events_tx.clone();
+        let inner = rt::spawn(async move {
+            let _hold = worker_events;
+            panic!("synthetic worker panic");
+        });
+        // Dropped well after the unwind.
+        let late = rt::spawn(async move {
+            rt::sleep(Duration::from_millis(300)).await;
+            drop(owed);
+        });
+        supervise_spawned_worker(inner, events_tx, async { true }, || {}).await;
+        late.await.unwrap();
+        let mut told = Vec::new();
+        while let Some(event) = events_rx.recv().await {
+            told.push(event);
+        }
+        assert!(
+            matches!(
+                told.as_slice(),
+                [
+                    MatrixEvent::TextNotSent { send: 3, .. },
+                    MatrixEvent::WorkerCrashed
+                ]
+            ),
+            "{told:?}"
+        );
+    }
+
+    /// After a crash, the restart is announced only once no file of the crashed
+    /// session's stores is open any more: what the unwind dropped closes them a moment
+    /// later, and the next worker opens them again (or sets them aside).
+    #[tokio::test]
+    async fn a_crash_is_announced_only_once_the_stores_files_are_closed() {
+        /// Tells the test once the panic unwinds the task. That comes after the panic
+        /// hook, which can take long to print a backtrace: from then on the supervisor
+        /// has the crash in hand, so a window measured from here is not eaten by it.
+        struct Unwound(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for Unwound {
+            fn drop(&mut self) {
+                if let Some(told) = self.0.take() {
+                    let _ = told.send(());
+                }
+            }
+        }
+
+        let store_dir = std::env::temp_dir().join(format!(
+            "matrix-rat-supervise-store-open-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&store_dir);
+        std::fs::create_dir_all(&store_dir).unwrap();
+        // A file of the stores the unwind left open (the blocking threads close it later).
+        let open = std::fs::File::create(store_dir.join("matrix-sdk-state.sqlite3")).unwrap();
+        if session::store_open_below(store_dir.clone()).await.is_none() {
+            eprintln!("skipped: without /proc what is open cannot be told");
+            drop(open);
+            let _ = std::fs::remove_dir_all(&store_dir);
+            return;
+        }
+        let (unwound_tx, unwound_rx) = tokio::sync::oneshot::channel();
+        let (events_tx, mut events_rx) = crate::matrix::matrix_event_channel();
+        let worker_events = events_tx.clone();
+        let inner = rt::spawn(async move {
+            let _hold = worker_events;
+            let _unwound = Unwound(Some(unwound_tx));
+            panic!("synthetic worker panic");
+        });
+        let stores = store_dir.clone();
+        let supervisor = rt::spawn(supervise_spawned_worker(
+            inner,
+            events_tx,
+            async move { session::until_closed(&stores).await },
+            || {},
+        ));
+        tokio::time::timeout(Duration::from_secs(10), unwound_rx)
+            .await
+            .expect("the task unwinds")
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(400), events_rx.recv())
+                .await
+                .is_err(),
+            "the crash was announced while a store file was still open"
+        );
+        drop(open);
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), events_rx.recv()).await,
+            Ok(Some(MatrixEvent::WorkerCrashed))
+        ));
+        supervisor.await.unwrap();
+        let _ = std::fs::remove_dir_all(&store_dir);
+    }
+
+    /// A wait for the stores' files that never ends (a look at a folder on a mount that
+    /// does not answer) holds a crash's announcement for its bound only.
+    #[tokio::test(start_paused = true)]
+    async fn a_crash_is_announced_after_the_bound_when_the_stores_never_close() {
+        let (events_tx, mut events_rx) = crate::matrix::matrix_event_channel();
+        let worker_events = events_tx.clone();
+        let inner = rt::spawn(async move {
+            let _hold = worker_events;
+            panic!("synthetic worker panic");
+        });
+        // The supervisor has the crash once the task is over.
+        let crashed = loop {
+            if inner.is_finished() {
+                break tokio::time::Instant::now();
+            }
+            tokio::task::yield_now().await;
+        };
+        let supervisor = rt::spawn(supervise_spawned_worker(
+            inner,
+            events_tx,
+            std::future::pending(),
+            || {},
+        ));
+        let told = tokio::time::timeout(Duration::from_secs(600), events_rx.recv())
+            .await
+            .expect("the crash was never announced");
+        assert!(matches!(told, Some(MatrixEvent::WorkerCrashed)));
+        let waited = crashed.elapsed();
+        let bound = session::CLOSE_MOST + Duration::from_secs(1);
+        assert!(
+            waited >= bound && waited < bound + Duration::from_millis(100),
+            "announced after {waited:?}"
+        );
+        supervisor.await.unwrap();
+    }
+
+    /// Unwinding a task that owns session managers and event handler drop guards drops
+    /// `Client` (no `Calls` handler `Arc` cycle) and aborts every background task so
+    /// `events` closes immediately without calling `.stop()` (`A4-1`).
+    #[tokio::test]
+    async fn worker_unwind_drops_client_and_closes_events_without_calling_stop() {
+        let client = Client::builder()
+            .homeserver_url("http://127.0.0.1:1")
+            .build()
+            .await
+            .unwrap();
+        let weak_client = client.downgrade();
+        let (events_tx, mut events_rx) = crate::matrix::matrix_event_channel();
+
+        let task = rt::spawn(async move {
+            let (_ignored_tx, ignored) = tokio::sync::watch::channel(safety::IgnoredSet::default());
+            let own_refresh = std::sync::Arc::new(tokio::sync::watch::Sender::new(0u64));
+            let own_room_names = people::OwnRoomNames::default();
+            let left = left::LeftRooms::default();
+            let notification_settings = client.notification_settings().await;
+            let space_service =
+                std::sync::Arc::new(matrix_sdk_ui::spaces::SpaceService::new(client.clone()).await);
+            let people = people::People::start(
+                client.clone(),
+                events_tx.clone(),
+                own_refresh.clone(),
+                own_room_names.clone(),
+                left.clone(),
+            );
+            let relist = std::sync::Arc::new(tokio::sync::Notify::new());
+            let manager = manage::Manager::new(
+                client.clone(),
+                events_tx.clone(),
+                own_room_names.clone(),
+                people.sync_poke(),
+                own_refresh.clone(),
+                left.clone(),
+                notification_settings.clone(),
+                relist,
+                std::sync::Arc::clone(&space_service),
+            );
+            let manage_refresh = manager.refresh_signal();
+
+            let _timelines = rooms::Timelines::new(
+                client.clone(),
+                events_tx.clone(),
+                ignored.clone(),
+                own_refresh.subscribe(),
+                own_room_names,
+                left.clone(),
+            );
+            let _people = people;
+            let _manager = manager;
+            let calls = calls::Calls::new(
+                client.clone(),
+                events_tx.clone(),
+                ignored.clone(),
+                left.clone(),
+                true,
+                notification_settings,
+            );
+            let _rtc_guard = calls.register_handler();
+            let emote_mgr = emotes::EmoteManager::new(
+                client.clone(),
+                events_tx.clone(),
+                left.clone(),
+                space_service,
+                manage_refresh.clone(),
+            );
+            let _emote_guards = emote_mgr.register_handlers(&client);
+            let _state_guard = watch_room_state::<
+                matrix_sdk::ruma::events::room::name::SyncRoomNameEvent,
+            >(&client, &manage_refresh);
+            let _agent = agent::Agent::new(client.clone(), events_tx.clone(), ignored, left);
+
+            // Simulate an unexpected panic in the session loop — `.stop()` is never called.
+            panic!("simulated mid-session unwind");
+        });
+
+        let join_err = task.await.expect_err("task should panic");
+        assert!(join_err.is_panic());
+
+        // Drain any initial event (`OwnProfile`) until EOF; must close promptly.
+        let closed = rt::timeout(Duration::from_secs(3), async {
+            while events_rx.recv().await.is_some() {}
+        })
+        .await;
+        assert!(
+            closed.is_ok(),
+            "all background tasks holding events_tx must abort on unwind"
+        );
+
+        // Give aborted tasks a brief turn to release their dropped futures and `Client` clones.
+        let released = rt::timeout(Duration::from_secs(3), async {
+            while weak_client.get().is_some() {
+                tokio::task::yield_now().await;
+                rt::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(
+            released.is_ok(),
+            "Client must drop on unwind with zero Arc cycle in event handlers"
+        );
+    }
+
+    /// Unwinding a task that started a REAL `SyncService`
+    /// genuinely held in `State::Running` (sliding-sync request held open by the stand-in
+    /// server) drops `SyncStopGuard`, which stops `SyncService` so the `Client` drops
+    /// before any respawn. Without `SyncStopGuard`, `SyncService` stays running forever.
+    #[tokio::test]
+    async fn worker_unwind_with_real_sync_service_stops_sync_and_drops_client() {
+        let client = left::testing::Server {
+            hold_sliding_sync: true,
+            ..Default::default()
+        }
+        .client()
+        .await;
+        let slot = ActiveClientSlot::default();
+        slot.set(&client);
+        assert!(slot.is_alive());
+
+        let task = rt::spawn(async move {
+            let sync = std::sync::Arc::new(
+                SyncService::builder(client.clone())
+                    .with_room_list_timeline_limit(20)
+                    .build()
+                    .await
+                    .expect("build real SyncService against stand-in server"),
+            );
+            let _sync_guard = SyncStopGuard::new(sync.clone());
+            let state = sync.state();
+            sync.start().await;
+            // Verify sliding-sync is genuinely held in State::Running (never fell into
+            // State::Error due to invalid sliding-sync body!).
+            rt::sleep(Duration::from_millis(50)).await;
+            assert!(
+                matches!(state.get(), State::Running),
+                "SyncService must still be genuinely Running right before unwind (T1)"
+            );
+            // Drop `client` local and unwind without calling normal `sync.stop()`.
+            drop(client);
+            panic!("simulated worker panic with running SyncService");
+        });
+
+        let err = task.await.expect_err("task should panic");
+        assert!(err.is_panic());
+        assert!(
+            slot.wait_until_dropped(Duration::from_secs(4)).await,
+            "SyncStopGuard must stop SyncService on unwind so Client drops before respawn"
+        );
+    }
+
+    /// cancelling/dropping `Worker::run_session` itself mid-session against
+    /// a running sliding-sync stand-in drops `SyncStopGuard` and every handler/manager so
+    /// the `Client` drops cleanly and `events` closes.
+    #[tokio::test]
+    async fn run_session_unwind_drops_client_and_closes_events() {
+        let client = left::testing::Server {
+            hold_sliding_sync: true,
+            ..Default::default()
+        }
+        .client()
+        .await;
+        let slot = ActiveClientSlot::default();
+        slot.set(&client);
+        let (_cmd_tx, cmd_rx) = unbounded_channel();
+        let (events_tx, mut events_rx) = crate::matrix::matrix_event_channel();
+        let dir = std::env::temp_dir().join(format!(
+            "matrix-rat-run-session-unwind-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut worker = Worker {
+            paths: Paths {
+                config_dir: dir.join("config"),
+                data_dir: dir.join("data"),
+                log_dir: dir.join("log"),
+                runtime_dir: dir.join("run"),
+                profile: "test-run-session-unwind".into(),
+            },
+            options: WorkerOptions::app(SecretStoreMode::File, false),
+            commands: cmd_rx,
+            events: events_tx,
+            fenced: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fence_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
+            client_slot: slot.clone(),
+        };
+        let active = session::ActiveSession {
+            client,
+            target: ReauthTarget {
+                homeserver: "http://127.0.0.1:1".to_owned(),
+                user_id: left::testing::ME.to_owned(),
+                device_id: "STANDIN".to_owned(),
+                kind: ReauthKind::Password,
+                client_id: None,
+            },
+            passphrase: String::new(),
+            in_keyring: false,
+            keyring_profile: None,
+        };
+        let left = left::LeftRooms::default();
+
+        let handle = rt::spawn(async move {
+            let _ = worker.run_session(&active, None, &left).await;
+            drop(active);
+            drop(worker);
+        });
+
+        // Wait until `run_session` completes setup (SyncService::build + all_rooms + LoggedIn).
+        let logged_in = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = events_rx.recv().await {
+                if matches!(ev, MatrixEvent::LoggedIn { .. }) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .expect("run_session must emit LoggedIn");
+        assert!(logged_in);
+        assert!(slot.is_alive());
+
+        // Abort `run_session` directly (dropping every guard/manager on its stack).
+        handle.abort();
+        let _ = handle.await;
+
+        assert!(
+            slot.wait_until_dropped(Duration::from_secs(4)).await,
+            "dropping run_session mid-flight must stop SyncService and drop Client"
+        );
+        // Event channel closes once worker's event sender drops with run_session.
+        let closed = tokio::time::timeout(Duration::from_secs(2), async {
+            while events_rx.recv().await.is_some() {}
+        })
+        .await;
+        assert!(
+            closed.is_ok(),
+            "events channel must close when worker drops"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `wait_client_drop_fence` honors `Shutdown` and `Logout`
+    /// immediately while waiting on a stuck `Client`, refuses non-control commands visibly,
+    /// and returns `FenceOutcome::TimedOut` when the `Client` stays alive past the bound.
+    #[tokio::test]
+    async fn worker_side_a4_4_fence_honors_shutdown_logout_and_times_out() {
+        let (events_tx, mut events_rx) = crate::matrix::matrix_event_channel();
+        let mut search_history = false;
+
+        // 1. Shutdown preempts the 3 s fence immediately while refusing a queued Send first.
+        let (tx, mut rx) = unbounded_channel::<MatrixCmd>();
+        tx.send(MatrixCmd::Send {
+            room_id: "!a:x".to_owned(),
+            message: crate::format::Outgoing::Text {
+                plain: "during fence".to_owned(),
+                html: None,
+                mentions: None,
+            },
+            reply_to: None,
+            send: 7,
+        })
+        .unwrap();
+        tx.send(MatrixCmd::Shutdown).unwrap();
+        let started = crate::time::Instant::now();
+        let out = wait_client_drop_fence(
+            || true,
+            &mut rx,
+            &mut search_history,
+            &events_tx,
+            Duration::from_secs(3),
+        )
+        .await;
+        assert_eq!(out, FenceOutcome::Shutdown);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        // Answered as not sent, so that its text goes back to its conversation.
+        assert!(matches!(
+            events_rx.try_recv(),
+            Ok(MatrixEvent::TextNotSent { send: 7, .. })
+        ));
+
+        // 2. Logout preempts the fence immediately.
+        let (tx, mut rx) = unbounded_channel::<MatrixCmd>();
+        tx.send(MatrixCmd::Logout).unwrap();
+        let out = wait_client_drop_fence(
+            || true,
+            &mut rx,
+            &mut search_history,
+            &events_tx,
+            Duration::from_secs(3),
+        )
+        .await;
+        assert_eq!(out, FenceOutcome::Logout);
+
+        // 3. Client staying alive past timeout returns TimedOut.
+        let (_tx, mut rx) = unbounded_channel::<MatrixCmd>();
+        let out = wait_client_drop_fence(
+            || true,
+            &mut rx,
+            &mut search_history,
+            &events_tx,
+            Duration::from_millis(60),
+        )
+        .await;
+        assert_eq!(out, FenceOutcome::TimedOut);
+
+        // 4. Dropped Client returns Dropped immediately.
+        let out = wait_client_drop_fence(
+            || false,
+            &mut rx,
+            &mut search_history,
+            &events_tx,
+            Duration::from_secs(3),
+        )
+        .await;
+        assert_eq!(out, FenceOutcome::Dropped);
+    }
+
+    /// `run_session` emits `LoggedIn` only after `SyncService::build()`
+    /// and `all_rooms()` both succeed — an unauthenticated / failing setup emits no
+    /// `MatrixEvent::LoggedIn`.
+    #[tokio::test]
+    async fn run_session_does_not_emit_logged_in_when_setup_fails() {
+        let client = Client::builder()
+            .homeserver_url("http://127.0.0.1:1")
+            .build()
+            .await
+            .unwrap();
+        let (_cmd_tx, cmd_rx) = unbounded_channel();
+        let (events_tx, mut events_rx) = crate::matrix::matrix_event_channel();
+        let nowhere = std::env::temp_dir().join("matrix-rat-no-login-on-fail");
+        let mut worker = Worker {
+            paths: Paths {
+                config_dir: nowhere.join("config"),
+                data_dir: nowhere.join("data"),
+                log_dir: nowhere.join("log"),
+                runtime_dir: nowhere.join("run"),
+                profile: "test-no-login-on-fail".into(),
+            },
+            options: WorkerOptions::app(SecretStoreMode::File, false),
+            commands: cmd_rx,
+            events: events_tx,
+            fenced: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fence_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
+            #[cfg(not(target_family = "wasm"))]
+            client_slot: ActiveClientSlot::default(),
+        };
+        let active = session::ActiveSession {
+            client,
+            target: ReauthTarget {
+                homeserver: "http://127.0.0.1:1".to_owned(),
+                user_id: "@alice:example.org".to_owned(),
+                device_id: "DEV".to_owned(),
+                kind: ReauthKind::Password,
+                client_id: None,
+            },
+            passphrase: String::new(),
+            in_keyring: false,
+            keyring_profile: None,
+        };
+        let left = left::LeftRooms::default();
+        let err = worker.run_session(&active, None, &left).await;
+        assert!(err.is_err(), "failing session setup must return Err");
+        while let Ok(ev) = events_rx.try_recv() {
+            assert!(
+                !matches!(ev, MatrixEvent::LoggedIn { .. }),
+                "LoggedIn must not be emitted when session setup fails: {ev:?}"
+            );
+        }
+    }
+
+    /// Panics inside `MatrixCmd::Recover` and `MatrixCmd::ReportContent` emit
+    /// `RecoverResult(Err)` and `ReportResult(Err)` instead of wedging UI modals.
+    #[tokio::test]
+    async fn panicking_recover_and_report_content_emit_error_fallbacks() {
+        let (tx, mut rx) = crate::matrix::matrix_event_channel();
+        super::run_guarded_recover(tx.clone(), async {
+            panic!("synthetic recover panic");
+        })
+        .await;
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(MatrixEvent::RecoverResult(Err(_)))
+        ));
+
+        super::run_guarded_report_content(tx, async {
+            panic!("synthetic report_content panic");
+        })
+        .await;
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(MatrixEvent::ReportResult(Err(_)))
+        ));
+    }
+
+    #[tokio::test]
+    async fn respawned_token_saver_emits_session_saved_true_on_initial_good_save() {
+        use std::sync::{Arc, Mutex};
+
+        let (news, changes) = tokio::sync::broadcast::channel(4);
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let told_clone = Arc::clone(&told);
+        let saver = tokio::spawn(keep_tokens_saved_with_initial(
+            changes,
+            true,
+            || std::future::ready(true),
+            move |saved| told_clone.lock().unwrap().push(saved),
+            Duration::from_millis(20),
+        ));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while told.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("initial good save on respawned saver must emit SessionSaved(true)");
+        assert_eq!(*told.lock().unwrap(), vec![true]);
+        drop(news);
+        saver.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn error_backoff_refuses_collect_archive_with_typed_archived_error() {
+        let (tx, mut rx) = unbounded_channel::<MatrixCmd>();
+        let (events_tx, mut events_rx) = crate::matrix::matrix_event_channel();
+        let mut search_history = false;
+        tx.send(MatrixCmd::Collect(CollectCmd::Archive {
+            request: 42,
+            room_id: "!a:x".to_owned(),
+            span: crate::collect::Span::Everything,
+            to: crate::files::SaveTo::Download,
+            room_name: "Room A".to_owned(),
+            file_name: "room-a.md".to_owned(),
+        }))
+        .unwrap();
+        tx.send(MatrixCmd::Shutdown).unwrap();
+
+        let action = wait_session_error_retry(
+            &mut rx,
+            &mut search_history,
+            &events_tx,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(action, ErrorRetryAction::Shutdown);
+        assert!(matches!(
+            events_rx.try_recv(),
+            Ok(MatrixEvent::Collect(CollectEvent::Archived {
+                request: 42,
+                result: Err(_),
+            }))
+        ));
+    }
+
+    /// Verifies that a genuine panic unwind drops `SyncStopGuard` and stops `SyncService`
+    /// so the `Client` reference count drops to zero. Paired with
+    /// `worker_unwind_with_real_sync_service_stops_sync_and_drops_client` (which cancels
+    /// `run_session` directly, dropping all `run_session` locals in the same order),
+    /// this covers both real panic unwinding of the stop guard and `run_session` teardown.
+    #[tokio::test]
+    async fn run_session_panic_unwind_stops_sync_and_drops_client() {
+        let client = left::testing::Server {
+            hold_sliding_sync: true,
+            ..Default::default()
+        }
+        .client()
+        .await;
+        let slot = ActiveClientSlot::default();
+        slot.set(&client);
+        let sync = std::sync::Arc::new(
+            SyncService::builder(client.clone())
+                .build()
+                .await
+                .expect("build SyncService against sliding-sync stand-in"),
+        );
+        sync.start().await;
+        let mut state_stream = sync.state();
+        let running = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if matches!(
+                    state_stream.get(),
+                    matrix_sdk_ui::sync_service::State::Running
+                ) {
+                    return true;
+                }
+                if state_stream.next().await.is_none() {
+                    return false;
+                }
+            }
+        })
+        .await
+        .unwrap_or(false);
+        assert!(
+            running,
+            "SyncService must reach State::Running before panic"
+        );
+        drop(state_stream);
+        drop(client);
+
+        let guard_handle = rt::spawn(async move {
+            let _stop_guard = SyncStopGuard::new(sync);
+            panic!("synthetic mid-session panic unwind");
+        });
+        let join_err = guard_handle
+            .await
+            .expect_err("task must unwind via real panic");
+        assert!(join_err.is_panic(), "must be a real panic, not an abort");
+
+        assert!(
+            slot.wait_until_dropped(Duration::from_secs(4)).await,
+            "SyncStopGuard unwind drop must stop SyncService and drop Client"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_active_session_emits_worker_needs_restart_when_client_outlives_fence() {
+        let client = matrix_sdk::Client::builder()
+            .homeserver_url("http://127.0.0.1:1")
+            .build()
+            .await
+            .unwrap();
+        // Hold a strong clone outside `ActiveSession` so the drop fence times out.
+        let _pinned = client.clone();
+
+        let (_cmd_tx, cmd_rx) = unbounded_channel();
+        let (events_tx, mut events_rx) = crate::matrix::matrix_event_channel();
+        let nowhere = std::env::temp_dir().join("matrix-rat-active-session-fence");
+        let mut worker = Worker {
+            paths: Paths {
+                config_dir: nowhere.join("config"),
+                data_dir: nowhere.join("data"),
+                log_dir: nowhere.join("log"),
+                runtime_dir: nowhere.join("run"),
+                profile: "test-active-session-fence".into(),
+            },
+            options: WorkerOptions::app(SecretStoreMode::File, false),
+            commands: cmd_rx,
+            events: events_tx,
+            fenced: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fence_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
+            client_slot: ActiveClientSlot::default(),
+        };
+        let active = session::ActiveSession {
+            client,
+            target: ReauthTarget {
+                homeserver: "http://127.0.0.1:1".to_owned(),
+                user_id: "@alice:example.org".to_owned(),
+                device_id: "DEV".to_owned(),
+                kind: ReauthKind::Password,
+                client_id: None,
+            },
+            passphrase: String::new(),
+            in_keyring: false,
+            keyring_profile: None,
+        };
+        let mut pending = None;
+        let keep_running = worker
+            .run_active_session_with_delays(
+                active,
+                None,
+                &mut pending,
+                Duration::from_millis(20),
+                Duration::from_millis(60),
+            )
+            .await;
+        assert!(
+            !keep_running,
+            "run_active_session must stop worker when old Client outlives fence"
+        );
+        let mut saw_restarting = false;
+        let mut saw_needs_restart = false;
+        while let Ok(ev) = events_rx.try_recv() {
+            if matches!(ev, MatrixEvent::SessionRestarting) {
+                saw_restarting = true;
+            }
+            if matches!(ev, MatrixEvent::WorkerNeedsRestart) {
+                saw_needs_restart = true;
+            }
+        }
+        assert!(saw_restarting, "expected SessionRestarting before retry");
+        assert!(
+            saw_needs_restart,
+            "expected WorkerNeedsRestart when Client stayed alive past fence"
+        );
+    }
+
+    /// The room whose message [`an_indexed_session`] indexed, and a word of it.
+    const INDEXED_ROOM: &str = "!indexed:localhost";
+    const INDEXED_WORD: &str = "mooncake";
+
+    /// A session of a fake server, in a profile of its own under `root`, whose client
+    /// synced a room with a message and indexed it; the server goes with it.
+    async fn an_indexed_session(
+        root: &std::path::Path,
+    ) -> (super::spaces::fake::Server, Paths, session::ActiveSession) {
+        use super::spaces::fake;
+        use matrix_sdk::authentication::SessionTokens;
+        use matrix_sdk::authentication::matrix::MatrixSession;
+        let said = serde_json::json!({
+            "type": "m.room.message",
+            "content": { "msgtype": "m.text", "body": format!("a {INDEXED_WORD} for everyone") },
+            "sender": "@bob:localhost",
+            "event_id": "$said",
+            "origin_server_ts": 1_700_000_000_000_u64,
+        });
+        let mut room = fake::joined(false, vec![]);
+        room["timeline"] = serde_json::json!({ "events": [said], "limited": false });
+        let server =
+            fake::Server::start(serde_json::json!({ "join": { INDEXED_ROOM: room } })).await;
+        let _ = std::fs::remove_dir_all(root);
+        let paths = Paths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            log_dir: root.join("log"),
+            runtime_dir: root.join("run"),
+            profile: "test".into(),
+        };
+        paths.create_dirs().unwrap();
+        let client = session::offline_client(&paths, &server.url, "a passphrase", false)
+            .await
+            .unwrap();
+        client
+            .restore_session(matrix_sdk::AuthSession::Matrix(MatrixSession {
+                meta: matrix_sdk::SessionMeta {
+                    user_id: fake::ME.try_into().unwrap(),
+                    device_id: "FAKE".into(),
+                },
+                tokens: SessionTokens {
+                    access_token: "token".into(),
+                    refresh_token: None,
+                },
+            }))
+            .await
+            .unwrap();
+        client
+            .sync_once(matrix_sdk::config::SyncSettings::default())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while found_in_index(&client).await == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the index never found it");
+        let active = session::ActiveSession {
+            target: ReauthTarget {
+                homeserver: server.url.clone(),
+                user_id: fake::ME.to_owned(),
+                device_id: "FAKE".to_owned(),
+                kind: ReauthKind::Password,
+                client_id: None,
+            },
+            client,
+            passphrase: "a passphrase".to_owned(),
+            in_keyring: false,
+            keyring_profile: None,
+        };
+        (server, paths, active)
+    }
+
+    /// How many messages a search of [`INDEXED_ROOM`]'s index finds.
+    async fn found_in_index(client: &Client) -> usize {
+        let room = client
+            .get_room(INDEXED_ROOM.try_into().unwrap())
+            .expect("the room");
+        room.search(INDEXED_WORD, 10, None)
+            .await
+            .map_or(0, |result| result.total_count)
+    }
+
+    /// Whether the search index of `paths` is closed and its room's folder gone.
+    async fn assert_index_closed_and_gone(paths: &Paths, held: &Client) {
+        assert_eq!(
+            found_in_index(held).await,
+            0,
+            "the room's index is still open"
+        );
+        assert!(!paths.search_dir().join(INDEXED_ROOM).exists());
+        match session::store_open_below(paths.search_dir()).await {
+            Some(open) => assert!(!open, "a file of the index is still open"),
+            None => eprintln!("skipped: without /proc what is open cannot be told"),
+        }
+    }
+
+    /// A logout during the drop fence of a restart, while the SDK's own tasks still hold
+    /// the client of the session that failed (`end_session` closed its stores, not its
+    /// search index): before the logout deletes the folders, the index of the room the
+    /// client opened is closed through that hold, and no file of the index is open.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_logout_during_the_drop_fence_closes_the_held_search_index_first() {
+        let root = std::env::temp_dir().join(format!(
+            "matrix-rat-fence-logout-index-{}",
+            std::process::id()
+        ));
+        let (_server, paths, active) = an_indexed_session(&root).await;
+
+        // The session failed and `end_session` closed it, while a task holds the client.
+        let held = active.client.clone();
+        let weak_client = active.client.downgrade();
+        session::close(&paths, active).await;
+        close_held_index_for_good(&paths, &weak_client, Duration::from_millis(100)).await;
+
+        assert_index_closed_and_gone(&paths, &held).await;
+        drop(held);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// "Log out" on the re-authenticate form after a soft logout, while the SDK's own
+    /// tasks still hold the client of the session that ended (closed, not for good):
+    /// before the logout deletes the folders, the index of the room the client opened is
+    /// closed through that hold, and no file of the index is open.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_logout_after_a_soft_logout_closes_the_held_search_index_first() {
+        let root = std::env::temp_dir().join(format!(
+            "matrix-rat-soft-logout-index-{}",
+            std::process::id()
+        ));
+        let (_server, paths, active) = an_indexed_session(&root).await;
+        let held = active.client.clone();
+        let (commands, command_rx) = unbounded_channel();
+        let (events, mut events_rx) = crate::matrix::matrix_event_channel();
+        let mut worker = Worker {
+            paths: paths.clone(),
+            options: WorkerOptions::app(SecretStoreMode::File, false),
+            commands: command_rx,
+            events,
+            fenced: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fence_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
+            client_slot: ActiveClientSlot::default(),
+        };
+
+        // The server ended the session softly; the form waits.
+        let pending = worker
+            .end_soft_logout(active, &left::LeftRooms::default())
+            .await;
+        let PendingAuth::Reauth {
+            target,
+            passphrase,
+            in_keyring,
+            keyring_profile,
+            held: weak_client,
+            ..
+        } = pending
+        else {
+            panic!("the re-authenticate form must wait");
+        };
+        commands.send(MatrixCmd::Logout).unwrap();
+        commands.send(MatrixCmd::Shutdown).unwrap();
+        let next = worker
+            .wait_for_login(
+                Some((target, passphrase, in_keyring, keyring_profile)),
+                weak_client,
+                None,
+                None,
+            )
+            .await;
+        assert!(next.is_none());
+        let mut logged_out = false;
+        while let Ok(event) = events_rx.try_recv() {
+            logged_out |= matches!(event, MatrixEvent::LoggedOut);
+        }
+        assert!(logged_out);
+
+        assert_index_closed_and_gone(&paths, &held).await;
+        drop(held);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn offline_client_tracked_registers_client_in_slot_immediately() {
+        let dir =
+            std::env::temp_dir().join(format!("matrix-rat-tracked-slot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths {
+            config_dir: dir.join("config"),
+            data_dir: dir.join("data"),
+            log_dir: dir.join("log"),
+            runtime_dir: dir.join("run"),
+            profile: "test-tracked-slot".into(),
+        };
+        paths.create_dirs().unwrap();
+        let slot = ActiveClientSlot::default();
+        assert!(!slot.is_alive());
+        let client = session::offline_client_tracked(
+            &paths,
+            "http://127.0.0.1:1",
+            "test-secret",
+            false,
+            Some(&slot),
+        )
+        .await
+        .unwrap();
+        assert!(
+            slot.is_alive(),
+            "offline_client_tracked must register Client immediately after build"
+        );
+        drop(client);
+        assert!(!slot.is_alive());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

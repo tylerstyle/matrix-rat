@@ -24,8 +24,11 @@ impl super::App {
         if self.logged_out {
             return self.show_toast("Log in first to manage ignored users");
         }
-        if self.matrix.is_none() {
+        if self.is_demo() {
             return self.show_toast("The demo has no account to do this with.");
+        }
+        if !self.worker_live() {
+            return self.show_toast("Not connected; cannot update ignored users right now");
         }
         let cmd = if ignore {
             MatrixCmd::IgnoreUser { user_id }
@@ -172,6 +175,8 @@ impl super::App {
     }
 
     pub(super) fn submit_report(&mut self) {
+        let is_demo = self.is_demo();
+        let worker_live = self.worker_live();
         let Some(Modal::Report(form)) = &mut self.modal else {
             return;
         };
@@ -179,8 +184,12 @@ impl super::App {
             form.error = Some("Log in first to report messages".to_owned());
             return;
         }
-        if self.matrix.is_none() {
+        if is_demo {
             form.error = Some("The demo has no account to do this with.".to_owned());
+            return;
+        }
+        if !worker_live {
+            form.error = Some("Not connected; try again once reconnected.".to_owned());
             return;
         }
         let reason_text = form.reason.as_str().trim().to_owned();
@@ -262,7 +271,7 @@ impl super::App {
     }
 
     pub(super) fn on_user_search_input_changed(&mut self) {
-        let has_matrix = self.matrix.is_some();
+        let has_matrix = self.worker_live();
         let (next_gen, was_debouncing) =
             bump_search_gen(&mut self.user_search_gen, &mut self.user_search_debounce);
 
@@ -307,7 +316,7 @@ impl super::App {
             }
             _ => false,
         };
-        if had_worker_task && self.matrix.is_some() {
+        if had_worker_task && self.worker_live() {
             self.send_matrix(MatrixCmd::CancelUserSearch);
         }
     }
@@ -333,7 +342,7 @@ impl super::App {
             _ => None,
         };
         if let Some((generation, query)) = dispatch
-            && self.matrix.is_some()
+            && self.worker_live()
         {
             self.send_matrix(MatrixCmd::SearchUsers { generation, query });
         }

@@ -15,7 +15,11 @@ use crate::theme::Role;
 const OPEN_PILL: &str = " Open → ";
 const RELOAD_PILL: &str = " Reload ";
 const VIEW_PILL: &str = " View ";
+const RESTART_PILL: &str = " Restart ";
+const WORKER_STOPPED: &str = "connection stopped";
+const WORKER_STOPPED_SHORT: &str = "stopped";
 const CRASH_NOTICE: &str = "Last run crashed";
+const CRASH_NOTICE_THIS_RUN: &str = "Connection crashed";
 const CRASH_NOTICE_SHORT: &str = "Crashed";
 const UPDATE_OFFER: &str = "Update available";
 const UPDATE_OFFER_SHORT: &str = "New build";
@@ -32,6 +36,11 @@ enum UpdateBannerLayout {
     Inline,
     WithPrefix,
     FullRow { lines: Vec<String>, pill: bool },
+}
+
+enum WorkerStoppedLayout {
+    WithPrefix,
+    FullRow,
 }
 
 /// Layout for a toast that does not fit alongside the status line's right-side buttons:
@@ -70,6 +79,14 @@ enum FullWidthNotice {
 
 fn show_crash_pill(app: &App) -> bool {
     app.show_crash_pill()
+}
+
+fn crash_notice_long(app: &App) -> &'static str {
+    if app.crash_note_this_run {
+        CRASH_NOTICE_THIS_RUN
+    } else {
+        CRASH_NOTICE
+    }
 }
 
 fn right_buttons(app: &App) -> [(Button, String, String); 3] {
@@ -117,6 +134,12 @@ pub(crate) fn sync_status_label(sync: Option<&SyncStatus>) -> (&'static str, Rol
 }
 
 fn sync_label(app: &App) -> (&'static str, Role, &'static str) {
+    if app.worker_restarting() {
+        return ("◌", Role::Banner, "restarting…");
+    }
+    if app.worker_stopped() {
+        return ("✕", Role::Error, WORKER_STOPPED);
+    }
     sync_status_label(app.sync.as_ref())
 }
 
@@ -259,6 +282,9 @@ fn wrap_two_lines(text: &str, inner_w: usize, max_rows: u16) -> Vec<String> {
 fn prefix_before_verify(app: &App, limit: u16) -> usize {
     let (_, _, text) = sync_label(app);
     let mut cols = 3 + width(text) + 2;
+    if app.worker_stopped() {
+        cols += width(RESTART_PILL) + 2;
+    }
     if let Some(recording) = app.recording() {
         cols += width(&format!("● {}  ", crate::audio::clock(recording.elapsed)));
     }
@@ -380,6 +406,65 @@ fn full_row_update_updating(full: usize, max_rows: u16) -> UpdateBannerLayout {
         lines: wrap_two_lines(UPDATE_UPDATING, inner_w, max_rows),
         pill: false,
     }
+}
+
+fn worker_stopped_layout(app: &App, area_width: u16) -> Option<WorkerStoppedLayout> {
+    if !app.worker_stopped()
+        || app.toast.is_some()
+        || app.banner() != UpdateBanner::None
+        || area_width == 0
+    {
+        return None;
+    }
+    let buttons = right_buttons(app);
+    let right = right_edge_after_buttons(area_width, &buttons);
+    let needed = 3 + width(WORKER_STOPPED) + 2 + width(RESTART_PILL);
+    if needed <= usize::from(right) {
+        return None;
+    }
+    if needed <= usize::from(area_width) {
+        return Some(WorkerStoppedLayout::WithPrefix);
+    }
+    Some(WorkerStoppedLayout::FullRow)
+}
+
+fn render_full_row_worker_stopped(frame: &mut Frame, app: &mut App, area: Rect) {
+    let theme = &app.theme;
+    let error = theme.style(Role::Error);
+    let full = usize::from(area.width);
+    let pill_w = width(RESTART_PILL);
+    let row_rect = Rect::new(area.x, area.y, area.width, 1);
+    let label = if 3 + width(WORKER_STOPPED) + 2 + pill_w <= full {
+        format!(" ✕ {WORKER_STOPPED}  ")
+    } else if 3 + width(WORKER_STOPPED_SHORT) + 2 + pill_w <= full {
+        format!(" ✕ {WORKER_STOPPED_SHORT}  ")
+    } else if 3 + width(WORKER_STOPPED_SHORT) + 1 + pill_w <= full {
+        format!(" ✕ {WORKER_STOPPED_SHORT} ")
+    } else if full > pill_w + 4 {
+        format!(" ✕ {} ", truncate(WORKER_STOPPED_SHORT, full - pill_w - 4))
+    } else {
+        String::new()
+    };
+    let mut spans = Vec::new();
+    let used = width(&label) as u16;
+    if !label.is_empty() {
+        spans.push(Span::styled(label, error));
+    }
+    let pill_x = area.x + used;
+    let pill_w_u16 = pill_w as u16;
+    if pill_x + pill_w_u16 <= area.right() {
+        let pill_style = theme
+            .style(Role::Pill)
+            .add_modifier(ratatui::style::Modifier::BOLD);
+        spans.push(Span::styled(RESTART_PILL, pill_style));
+        app.hits.add(
+            Rect::new(pill_x, area.y, pill_w_u16, 1),
+            HitId::WorkerRestart,
+        );
+    } else if spans.is_empty() {
+        spans.push(Span::styled(truncate("✕", full), error));
+    }
+    crate::ui::draw_line(frame.buffer_mut(), row_rect, &Line::from(spans));
 }
 
 /// Returns `Some(FullWidthNotice)` when a status-line notice (verification/encryption
@@ -524,6 +609,12 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         return;
     }
 
+    let worker_layout = worker_stopped_layout(app, area.width);
+    if matches!(worker_layout, Some(WorkerStoppedLayout::FullRow)) {
+        render_full_row_worker_stopped(frame, app, area);
+        return;
+    }
+
     let notice_layout = full_width_notice(app, area.width, area.height);
     if let Some(FullWidthNotice::Wrapped {
         mark,
@@ -537,7 +628,8 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         return;
     }
     let notice_full_row = matches!(notice_layout, Some(FullWidthNotice::WithPrefix))
-        || matches!(banner_layout, Some(UpdateBannerLayout::WithPrefix));
+        || matches!(banner_layout, Some(UpdateBannerLayout::WithPrefix))
+        || matches!(worker_layout, Some(WorkerStoppedLayout::WithPrefix));
 
     // Right side: essential clickable buttons. Palette is placed only into leftover slack
     // below so it never crowds toasts, security alerts, or context hints.
@@ -562,10 +654,30 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
 
     // Left side: connection state, then a toast, or hints for the focused pane.
     let (dot, dot_role, text) = sync_label(app);
+    let text_style = if app.worker_stopped() {
+        theme.style(Role::Error)
+    } else {
+        status
+    };
     let mut spans = vec![
         Span::styled(format!(" {dot} "), theme.style(dot_role)),
-        Span::styled(format!("{text}  "), status),
+        Span::styled(format!("{text}  "), text_style),
     ];
+    if app.worker_stopped() {
+        let pill_x = area.x + spans.iter().map(|s| width(&s.content) as u16).sum::<u16>();
+        let pill_w = width(RESTART_PILL) as u16;
+        if pill_x + pill_w <= right {
+            let pill_style = theme
+                .style(Role::Pill)
+                .add_modifier(ratatui::style::Modifier::BOLD);
+            spans.push(Span::styled(RESTART_PILL, pill_style));
+            app.hits
+                .add(Rect::new(pill_x, area.y, pill_w, 1), HitId::WorkerRestart);
+            if pill_x + pill_w + 2 <= right {
+                spans.push(Span::styled("  ", status));
+            }
+        }
+    }
     // The microphone is open: said here too, whatever covers the composer.
     if let Some(recording) = app.recording() {
         spans.push(Span::styled(
@@ -614,11 +726,12 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         let pill_w = width(VIEW_PILL);
         let palette_key = app.keymap.label_for(Action::OpenPalette).unwrap_or("");
         let hint_and_palette = usize::from(button_width(palette_key, "palette")) + 14;
+        let crash_long = crash_notice_long(app);
         // Lowest priority on terminal: never displaces sync/recording/DND/reminders/buttons,
         // uses the compact label whenever the long label would crowd out pane hints/palette,
         // and disappears altogether when even the compact pill cannot fit (palette stays in).
-        let label = if width(CRASH_NOTICE) + 1 + pill_w + 2 + hint_and_palette <= avail {
-            Some(format!("{CRASH_NOTICE} "))
+        let label = if width(crash_long) + 1 + pill_w + 2 + hint_and_palette <= avail {
+            Some(format!("{crash_long} "))
         } else if width(CRASH_NOTICE_SHORT) + 1 + pill_w <= avail {
             Some(format!("{CRASH_NOTICE_SHORT} "))
         } else {
@@ -687,6 +800,8 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
                 spans.push(Span::styled(UPDATE_UPDATING, theme.style(Role::Banner)));
             }
         }
+    } else if let Some(hint) = app.fs_busy_hint() {
+        spans.push(Span::styled(format!(" {hint} "), theme.style(Role::Banner)));
     } else if !notice_full_row {
         use Action as A;
         let mut hints: Vec<(String, &str, Option<Action>)> = Vec::new();
@@ -1625,9 +1740,10 @@ fn browser_monitor_items(app: &App) -> Vec<ActivityItem> {
         });
     }
     if show_crash_pill(app) {
+        let crash_long = crash_notice_long(app);
         items.push(ActivityItem {
             long: vec![
-                (format!("{CRASH_NOTICE} "), Role::Banner),
+                (format!("{crash_long} "), Role::Banner),
                 (VIEW_PILL.to_owned(), Role::Pill),
             ],
             short: vec![

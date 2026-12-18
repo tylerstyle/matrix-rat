@@ -58,6 +58,20 @@ const PAGE: u16 = 40;
 /// seconds) and saving the session come after it, and all of it must end within the
 /// three seconds the app waits for the worker when no file is being sent.
 const ACTIONS_WAIT: Duration = Duration::from_millis(750);
+/// Coalesce window for bursts of timeline diffs inside [`forward`] (20 ms; independent
+/// of `RoomsDue`'s 30 ms room-list settle) so reconnect decryption waves or big
+/// back-pages emit at most one snapshot per frame instead of queuing one full
+/// `Vec<Message>` copy per diff.
+const TIMELINE_SETTLE: Duration = Duration::from_millis(20);
+/// Upper bound on immediately ready diff batches drained per loop turn via `now_or_never`.
+const MAX_DRAIN_DIFF_BATCHES: usize = 1024;
+/// Upper bound [`forward`] waits for `matrix-sdk-ui`'s async event-cache update task to
+/// deliver a live back-page's diffs when `live_paginate_backwards` returned before the
+/// diffs reached the timeline stream.
+const LIVE_PAGE_DIFF_WAIT: Duration = Duration::from_millis(250);
+/// Upper bound on the off-startup initial `load_pinned_events` GET so a 502 reverse proxy
+/// retrying for 15 minutes never holds pins or stalls pagination answers.
+const INITIAL_PIN_LOAD_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A timeline kept for a room (or the open thread), and when it was last used.
 struct Cached {
@@ -67,7 +81,34 @@ struct Cached {
     last_used: Instant,
 }
 
+pub(super) enum TimelineBackground {
+    Opened(OpenedTimeline),
+    ForwarderPanicked,
+    ForwarderRestartDue,
+}
+
 pub(super) enum OpenedTimeline {
+    Live {
+        room_id: String,
+        thread: Option<String>,
+        generation: u64,
+        timeline: Arc<Timeline>,
+        need_page: bool,
+    },
+    LiveFailed {
+        generation: u64,
+        key: String,
+        error: anyhow::Error,
+    },
+    Cached {
+        room_id: String,
+        thread: Option<String>,
+        timeline: Arc<Timeline>,
+    },
+    CachedFailed {
+        key: String,
+        error: anyhow::Error,
+    },
     Detached {
         room_id: String,
         thread: Option<String>,
@@ -79,6 +120,41 @@ pub(super) enum OpenedTimeline {
         generation: u64,
         reason: String,
     },
+}
+
+#[cfg(not(target_family = "wasm"))]
+type PendingTimelineWork =
+    Box<dyn FnOnce(Arc<Timeline>) -> matrix_sdk::BoxFuture<'static, Result<()>> + Send + 'static>;
+#[cfg(target_family = "wasm")]
+type PendingTimelineWork =
+    Box<dyn FnOnce(Arc<Timeline>) -> matrix_sdk::BoxFuture<'static, Result<()>> + 'static>;
+
+/// What a parked action answers instead of a toast when its timeline cannot be had.
+#[cfg(not(target_family = "wasm"))]
+type FailedTimelineWork = Box<dyn FnOnce(&anyhow::Error) + Send + 'static>;
+#[cfg(target_family = "wasm")]
+type FailedTimelineWork = Box<dyn FnOnce(&anyhow::Error) + 'static>;
+
+struct QueuedTimelineAction {
+    what: &'static str,
+    work: PendingTimelineWork,
+    /// Its own answer when its timeline cannot be had (a message's send: not sent, with
+    /// the reason); without one, a toast says why ([`Timelines::fail`]).
+    on_fail: Option<FailedTimelineWork>,
+}
+
+#[derive(Default)]
+struct PendingBuild {
+    actions: VecDeque<QueuedTimelineAction>,
+    standalone_task: Option<JoinHandle<()>>,
+}
+
+/// An in-flight off-loop `OpenRoom` / `OpenThread` cache-miss timeline build (`A4-8`).
+struct PendingOpenRoom {
+    room_id: String,
+    thread: Option<String>,
+    generation: u64,
+    paginate: bool,
 }
 
 /// What the forwarder is streaming to the UI: a live room/thread timeline, or a
@@ -118,7 +194,7 @@ struct DetachedForward {
 
 pub struct Timelines {
     client: Client,
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     /// Most recently used last.
     cache: VecDeque<Cached>,
     /// The cache keys of what is shown: the open room, and the open thread in it. Their
@@ -126,6 +202,14 @@ pub struct Timelines {
     shown: Vec<String>,
     /// Forwards the open room's timeline to the UI.
     forwarder: Option<JoinHandle<()>>,
+    /// Control channel into the active [`forward`] task so pagination answers and
+    /// `NudgeSync` flushes drain and emit any held `Timeline` snapshot strictly before
+    /// `Paginated*` (browser refocus nit).
+    forward_ctl: Option<UnboundedSender<ForwardCtl>>,
+    /// Number of times the active view's forwarder was restarted after a panic.
+    forwarder_restarts: usize,
+    /// When the next forwarder restart is due after a panic.
+    forwarder_restart_at: Option<Instant>,
     /// The running request for older messages, if any, and the generation it answers.
     paginator: Option<(u64, Paging)>,
     /// The running request for newer messages on a detached timeline, if any.
@@ -137,6 +221,14 @@ pub struct Timelines {
     /// Background `/context` request for `OpenEvent`, so slow servers never block sync.
     event_opener: Option<JoinHandle<()>>,
     pending_open_event_gen: Option<u64>,
+    /// Background timeline build for cache-miss `OpenRoom`/`OpenThread`, so SQLite
+    /// contention on one room never stalls `Shutdown`/`Send`/`OpenRoom` (`A4-8`).
+    room_opener: Option<JoinHandle<()>>,
+    pending_open_room: Option<PendingOpenRoom>,
+    /// Cache-miss actions parked behind an in-flight timeline build keyed by
+    /// `threads::key(room_id, thread)` so at most one build runs per view and queued
+    /// sends execute in strict FIFO order.
+    pending_builds: std::collections::HashMap<String, PendingBuild>,
     open_tx: UnboundedSender<OpenedTimeline>,
     open_rx: UnboundedReceiver<OpenedTimeline>,
     media: super::media::Media,
@@ -183,7 +275,7 @@ pub struct Timelines {
 impl Timelines {
     pub fn new(
         client: Client,
-        events: UnboundedSender<MatrixEvent>,
+        events: crate::matrix::MatrixEventTx,
         ignored: watch::Receiver<IgnoredSet>,
         own_refresh: watch::Receiver<u64>,
         own_room_names: super::people::OwnRoomNames,
@@ -200,12 +292,18 @@ impl Timelines {
             cache: VecDeque::new(),
             shown: Vec::new(),
             forwarder: None,
+            forward_ctl: None,
+            forwarder_restarts: 0,
+            forwarder_restart_at: None,
             paginator: None,
             forward_paginator: None,
             active: None,
             before_jump: None,
             event_opener: None,
             pending_open_event_gen: None,
+            room_opener: None,
+            pending_open_room: None,
+            pending_builds: std::collections::HashMap::new(),
             open_tx,
             open_rx,
             thread: None,
@@ -251,8 +349,95 @@ impl Timelines {
         }
     }
 
+    /// Polls background timeline work (`OpenEvent` completions and `forwarder` panics /
+    /// restart timers) in one `select!`-friendly method so `run_session` holds a single
+    /// `&mut Timelines` borrow.
+    pub(super) async fn next_background(&mut self) -> TimelineBackground {
+        let restart_due = until_opt(self.forwarder_restart_at);
+        tokio::pin!(restart_due);
+        loop {
+            tokio::select! {
+                opened = self.open_rx.recv() => {
+                    if let Some(opened) = opened {
+                        return TimelineBackground::Opened(opened);
+                    }
+                    std::future::pending::<()>().await;
+                }
+                () = &mut restart_due => {
+                    self.forwarder_restart_at = None;
+                    return TimelineBackground::ForwarderRestartDue;
+                }
+                res = async {
+                    match self.forwarder.as_mut() {
+                        Some(handle) => handle.await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    self.forwarder = None;
+                    if let Err(err) = res
+                        && err.is_panic()
+                        && self.active.is_some()
+                    {
+                        return TimelineBackground::ForwarderPanicked;
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn on_background<'a>(
+        &'a mut self,
+        event: TimelineBackground,
+    ) -> matrix_sdk::BoxFuture<'a, ()> {
+        Box::pin(async move {
+            match event {
+                TimelineBackground::Opened(opened) => self.on_opened(opened).await,
+                TimelineBackground::ForwarderPanicked => {
+                    const MAX_FORWARDER_RESTARTS: usize = 3;
+                    if self.forwarder_restarts < MAX_FORWARDER_RESTARTS {
+                        let delay = crate::reply_guard::backoff_for(self.forwarder_restarts);
+                        self.forwarder_restarts += 1;
+                        tracing::warn!(
+                            restart = self.forwarder_restarts,
+                            delay_ms = delay.as_millis() as u64,
+                            "timeline forwarder panicked; scheduling restart"
+                        );
+                        self.forwarder_restart_at = Some(Instant::now() + delay);
+                    } else {
+                        tracing::error!(
+                            restarts = self.forwarder_restarts,
+                            "timeline forwarder stopped after repeated panics"
+                        );
+                        let _ = self.events.send(MatrixEvent::ActionFailed(
+                            "Live updates stopped for this room; reopen it to try again."
+                                .to_owned(),
+                        ));
+                    }
+                }
+                TimelineBackground::ForwarderRestartDue => {
+                    let restarts = self.forwarder_restarts;
+                    let view = self.active.take();
+                    self.restore(view).await;
+                    self.forwarder_restarts = restarts;
+                }
+            }
+        })
+    }
+
+    #[cfg(test)]
     pub(super) async fn next_opened(&mut self) -> Option<OpenedTimeline> {
         self.open_rx.recv().await
+    }
+
+    #[cfg(test)]
+    pub(super) async fn settle_open(&mut self) {
+        while self.room_opener.is_some() {
+            if let Some(opened) = self.next_opened().await {
+                self.on_opened(opened).await;
+            } else {
+                break;
+            }
+        }
     }
 
     fn cancel_open_event(&mut self) {
@@ -262,10 +447,134 @@ impl Timelines {
         self.pending_open_event_gen = None;
     }
 
+    fn cancel_open_room(&mut self) {
+        if let Some(task) = self.room_opener.take() {
+            task.abort();
+        }
+        if let Some(pending) = self.pending_open_room.take() {
+            let key = threads::key(&pending.room_id, pending.thread.as_deref());
+            // If user actions (e.g. Send) were parked behind this cancelled open, keep
+            // them alive via a single standalone build so they are never silently dropped.
+            if let Some(build) = self.pending_builds.get_mut(&key)
+                && !build.actions.is_empty()
+                && build.standalone_task.is_none()
+            {
+                match self.room(&pending.room_id) {
+                    Ok(room) => {
+                        let task = self.spawn_standalone_build(
+                            room,
+                            pending.room_id,
+                            pending.thread,
+                            key.clone(),
+                        );
+                        if let Some(build) = self.pending_builds.get_mut(&key) {
+                            build.standalone_task = Some(task);
+                        }
+                    }
+                    Err(err) => {
+                        let reason = format!("{err:#}");
+                        if let Some(build) = self.pending_builds.remove(&key) {
+                            for action in build.actions {
+                                self.fail_queued(action, anyhow!("{reason}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn spawn_standalone_build(
+        &self,
+        room: Room,
+        room_id: String,
+        thread: Option<String>,
+        key: String,
+    ) -> JoinHandle<()> {
+        let open_tx = self.open_tx.clone();
+        rt::spawn(run_guarded_standalone_build(
+            open_tx,
+            key,
+            move |open_tx, key| async move {
+                match build_timeline(&room, thread.as_deref()).await {
+                    Ok(timeline) => {
+                        let _ = open_tx.send(OpenedTimeline::Cached {
+                            room_id,
+                            thread,
+                            timeline,
+                        });
+                    }
+                    Err(error) => {
+                        let _ = open_tx.send(OpenedTimeline::CachedFailed { key, error });
+                    }
+                }
+            },
+        ))
+    }
+
+    fn run_pending_actions(&mut self, key: &str, timeline: Arc<Timeline>) {
+        let Some(mut build) = self.pending_builds.remove(key) else {
+            return;
+        };
+        if let Some(task) = build.standalone_task.take() {
+            task.abort();
+        }
+        if build.actions.is_empty() {
+            return;
+        }
+        let actions: Vec<_> = build
+            .actions
+            .into_iter()
+            .map(|action| (action.what, action.work))
+            .collect();
+        let events = self.events.clone();
+        self.spawn_action(run_parked_actions_with(actions, timeline, events));
+    }
+
+    pub(super) fn flush_open_timeline(&self) {
+        if let Some(ctl) = &self.forward_ctl {
+            let _ = ctl.send(ForwardCtl::FlushNow);
+        }
+    }
+
+    fn spawn_forwarder(
+        &mut self,
+        room: Room,
+        timeline: Arc<Timeline>,
+        room_id: String,
+        generation: u64,
+        thread: Option<String>,
+        detached: Option<DetachedForward>,
+    ) {
+        let (ctl_tx, ctl_rx) = unbounded_channel();
+        self.forward_ctl = Some(ctl_tx);
+        self.forwarder = Some(rt::spawn(forward(
+            room,
+            timeline,
+            room_id,
+            generation,
+            self.events.clone(),
+            thread,
+            self.read_marks.clone(),
+            detached,
+            self.ignored.clone(),
+            self.own_refresh.clone(),
+            self.own_room_names.clone(),
+            self.bridges.clone(),
+            self.bridge_fetcher.clone(),
+            self.left.clone(),
+            ctl_rx,
+        )));
+    }
+
     pub fn close(&mut self) {
         self.cancel_open_event();
+        self.cancel_open_room();
         self.active = None;
         self.before_jump = None;
+        self.forwarder_restarts = 0;
+        self.forwarder_restart_at = None;
+        self.forward_ctl = None;
         // What was shown until now was in use until now.
         let now = Instant::now();
         for key in std::mem::take(&mut self.shown) {
@@ -273,16 +582,11 @@ impl Timelines {
                 cached.last_used = now;
             }
         }
-        for task in [
-            self.forwarder.take(),
-            self.paginator.take().map(|(_, paging)| paging.task),
-            self.forward_paginator.take().map(|paging| paging.task),
-        ]
-        .into_iter()
-        .flatten()
-        {
+        if let Some(task) = self.forwarder.take() {
             task.abort();
         }
+        drop(self.paginator.take());
+        drop(self.forward_paginator.take());
         // The member lists being loaded are left to finish: the UI asks for a room's
         // list right before it opens the room (which closes the one before), asks once,
         // and files the answer under its room.
@@ -305,7 +609,22 @@ impl Timelines {
     /// commands left running, and the unread marks still to be sent. Nothing of the
     /// session goes on after it: a logout clears its stores right after.
     pub async fn stop(&mut self) {
+        self.abort_tasks();
+        // Files being sent go no further, and are answered as not sent.
+        self.uploads.stop().await;
+        // A big file being sent goes no further: its page keeps it, for another try.
+        self.big_uploads.stop().await;
+    }
+
+    /// What of [`Self::stop`] needs no wait: the timelines closed, and every task they
+    /// started stopped (a task held by its handle alone would run on).
+    fn abort_tasks(&mut self) {
         self.close();
+        for (_, mut build) in self.pending_builds.drain() {
+            if let Some(task) = build.standalone_task.take() {
+                task.abort();
+            }
+        }
         self.member_fetches.abort_all();
         if let Some(task) = self.thread_lister.take() {
             task.abort();
@@ -316,12 +635,26 @@ impl Timelines {
         self.actions.abort_all();
         self.lookups.abort_all();
         self.unread_flags.stop();
-        // Files being sent go no further, and are answered as not sent.
-        self.uploads.stop().await;
-        // A big file being sent goes no further: its page keeps it, for another try.
-        self.big_uploads.stop().await;
     }
+}
 
+/// A worker that unwinds (a panic) drops its timelines without the wait of `stop`: their
+/// tasks stop all the same. The uploads' tasks stop as their sets are dropped, and a file
+/// being sent is answered as not sent then.
+impl Drop for Timelines {
+    fn drop(&mut self) {
+        // The timelines hold all the work that owes the app an answer (`Owed`): parked
+        // here, in their sets of tasks and in the uploads'. Unwinding from a panic, the app
+        // is told first that the worker crashes, so that it leaves those answers to the
+        // crash's rescue; this runs before any field of `self` is dropped.
+        if std::thread::panicking() {
+            let _ = self.events.send(MatrixEvent::WorkerCrashing);
+        }
+        self.abort_tasks();
+    }
+}
+
+impl Timelines {
     /// Starts `work` among [`Self::actions`], letting go of those that are done.
     fn spawn_action(&mut self, work: impl Future<Output = ()> + SendOutsideWasm + 'static) {
         while self.actions.try_join_next().is_some() {}
@@ -382,15 +715,26 @@ impl Timelines {
             return Ok(timeline);
         }
         let room = self.room(room_id)?;
-        if let Some(root) = &self.thread {
-            #[cfg_attr(
-                target_family = "wasm",
-                expect(
-                    clippy::arc_with_non_send_sync,
-                    reason = "the browser runs on one thread; the SDK's timeline holds JS handles that are not Send, while natively the Arc is shared between tasks"
-                )
-            )]
-            let timeline = Arc::new(threads::open(&room, root).await?);
+        let thread = self.thread.clone();
+        let timeline = build_timeline(&room, thread.as_deref()).await?;
+        self.cache_timeline(&room, room_id, thread.as_deref(), timeline.clone());
+        Ok(timeline)
+    }
+
+    /// Inserts a newly built timeline into [`Self::cache`], preserving eviction rules and
+    /// triggering member loading for room-level timelines.
+    fn cache_timeline(
+        &mut self,
+        room: &Room,
+        room_id: &str,
+        thread: Option<&str>,
+        timeline: Arc<Timeline>,
+    ) {
+        let key = threads::key(room_id, thread);
+        if self.cached(&key).is_some() {
+            return;
+        }
+        if thread.is_some() {
             // One thread at a time stays alive besides the one shown; rooms keep their
             // places. The thread shown is not this one when the UI has not yet heard
             // that a jump took it to another thread: what it sends meanwhile for the
@@ -399,23 +743,15 @@ impl Timelines {
             let shown = &self.shown;
             self.cache
                 .retain(|cached| !threads::is_thread(&cached.key) || shown.contains(&cached.key));
-            self.keep(key, timeline.clone());
-            return Ok(timeline);
+            self.keep(key, timeline);
+            return;
         }
-        #[cfg_attr(
-            target_family = "wasm",
-            expect(
-                clippy::arc_with_non_send_sync,
-                reason = "the browser runs on one thread; the SDK's timeline holds JS handles that are not Send, while natively the Arc is shared between tasks"
-            )
-        )]
-        let timeline = Arc::new(room_timeline(&room).await?);
         // Sync only delivers the members it thinks are needed, which leaves many
         // senders (bridged users above all) without a name. Fetch the member list once;
         // the timeline then fills in the names of what is already shown.
         // Skipped when the list is already complete, and stopped with the session.
-        self.spawn_members_if_needed(&room, &timeline);
-        self.keep(key, timeline.clone());
+        self.spawn_members_if_needed(room, &timeline);
+        self.keep(key, timeline);
         // The open thread's timeline does not take a room's place.
         let rooms = |cache: &VecDeque<Cached>| {
             cache
@@ -431,7 +767,30 @@ impl Timelines {
         {
             self.cache.remove(oldest);
         }
-        Ok(timeline)
+    }
+
+    /// Starts streaming `timeline` as the active live view for `(room_id, thread)`.
+    fn start_live_forwarder(
+        &mut self,
+        room: Room,
+        timeline: Arc<Timeline>,
+        room_id: String,
+        thread: Option<String>,
+        generation: u64,
+        need_page: bool,
+    ) {
+        self.show(&room_id, thread.as_deref());
+        self.active = Some(ActiveStream {
+            room_id: room_id.clone(),
+            thread: thread.clone(),
+            generation,
+            kind: StreamKind::Live,
+        });
+        self.request_bridge(&room_id);
+        self.spawn_forwarder(room, timeline.clone(), room_id, generation, thread, None);
+        if need_page {
+            self.spawn_paginate(timeline, None, generation);
+        }
     }
 
     /// The cached timeline named `key` (see `threads::key`), now the most recently used.
@@ -540,30 +899,30 @@ impl Timelines {
     ) {
         let live = detached_start.is_none() && !timeline.is_threaded();
         let left = self.left.clone();
-        let paging = Paging::spawn(self.events.clone(), async move {
-            match page_back(&timeline, live, &left).await {
-                Ok(reached_start) => {
-                    if let Some(flag) = detached_start {
-                        flag.store(reached_start, Ordering::Release);
-                    }
-                    MatrixEvent::Paginated {
-                        generation,
-                        reached_start,
-                    }
-                }
-                // All caches were cleared after a panic: the timeline starts afresh, and
-                // its reset reaches the UI on its own, perhaps before this answer, which
-                // must not then say the start of what is loaded anew was reached.
-                Err(PageError::Panicked { cleared: true }) => MatrixEvent::Paginated {
+        let events = self.events.clone();
+        let ctl = self.forward_ctl.clone();
+        let paging = Paging::spawn_with(
+            async move {
+                let timeline_for_capture = Arc::clone(&timeline);
+                let timeline_for_page = Arc::clone(&timeline);
+                let left_for_page = left.clone();
+                paginate_back_with_fence(
+                    live,
+                    || is_joined(timeline.room(), &left),
+                    move || async move {
+                        let items = timeline_for_capture.items().await;
+                        first_event_id(&items)
+                    },
+                    move || async move { page_back(&timeline_for_page, live, &left_for_page).await },
+                    detached_start,
                     generation,
-                    reached_start: false,
-                },
-                Err(err) => {
-                    tracing::warn!(why = %logsafe::kind(&err), "could not load older messages");
-                    MatrixEvent::PaginateFailed { generation }
-                }
-            }
-        });
+                )
+                .await
+            },
+            move |(answer, wait_for_diff)| {
+                deliver_after_forward_flush(&ctl, &events, answer, wait_for_diff);
+            },
+        );
         // One of an older generation would never answer this one: nobody waits for it.
         if let Some((_, older)) = self.paginator.replace((generation, paging)) {
             older.task.abort();
@@ -581,27 +940,35 @@ impl Timelines {
     }
 
     /// Tells the UI the stored draft of a room (or of the thread a command is being
-    /// handled for) when it is opened for the first time. After that the UI has the
-    /// newer text, so it is told only once.
-    async fn tell_draft(&mut self, room: &Room, room_id: &str) {
+    /// handled for) when it is opened for the first time. Runs off the worker loop so
+    /// SQLite draft reads never stall commands (`A4-8`).
+    fn tell_draft(&mut self, room: &Room, room_id: &str) {
         let thread = self.thread.clone();
-        self.tell_draft_for(room, room_id, thread.as_deref()).await;
+        self.tell_draft_for(room, room_id, thread.as_deref());
     }
 
-    async fn tell_draft_for(&mut self, room: &Room, room_id: &str, thread: Option<&str>) {
+    fn tell_draft_for(&mut self, room: &Room, room_id: &str, thread: Option<&str>) {
         if !self.drafts_told.insert(threads::key(room_id, thread)) {
             return;
         }
-        match drafts::load(room, thread).await {
-            Ok(text) => {
-                let _ = self.events.send(MatrixEvent::Draft {
-                    room_id: room_id.to_owned(),
-                    thread: thread.map(str::to_owned),
-                    text,
-                });
+        let room = room.clone();
+        let room_id = room_id.to_owned();
+        let thread = thread.map(str::to_owned);
+        let events = self.events.clone();
+        self.spawn_lookup(async move {
+            match drafts::load(&room, thread.as_deref()).await {
+                Ok(text) => {
+                    let _ = events.send(MatrixEvent::Draft {
+                        room_id,
+                        thread,
+                        text,
+                    });
+                }
+                Err(err) => {
+                    tracing::warn!(why = %logsafe::kind_any(&err), "could not load the draft")
+                }
             }
-            Err(err) => tracing::warn!(why = %logsafe::kind_any(&err), "could not load the draft"),
-        }
+        });
     }
 
     /// Tells the user what went wrong, in full; the log only gets what kind of error
@@ -611,6 +978,18 @@ impl Timelines {
         let _ = self
             .events
             .send(MatrixEvent::ActionFailed(format!("{what}: {err:#}")));
+    }
+
+    /// A parked action whose timeline cannot be had: it answers by its own way if it has
+    /// one, else a toast says why.
+    fn fail_queued(&self, action: QueuedTimelineAction, err: anyhow::Error) {
+        match action.on_fail {
+            Some(on_fail) => {
+                tracing::warn!(why = %logsafe::kind_any(&err), "{}", action.what);
+                on_fail(&err);
+            }
+            None => self.fail(action.what, err),
+        }
     }
 
     /// A [`MatrixCmd::Send`] whose message cannot reach the send queue: its text goes
@@ -627,19 +1006,23 @@ impl Timelines {
     /// first file could not be sent: the files go back to the composer, and the app
     /// knows that they are not being read. Those that waited their turn are no longer
     /// noted as waiting.
-    async fn files_not_sent(
+    /// Only the events are held over the wait: the timelines may hold work that is not
+    /// to be shared between threads (`PendingTimelineWork`).
+    fn files_not_sent(
         &self,
         send: u64,
-        err: impl std::fmt::Display,
+        err: &str,
         noted: Option<super::big_upload::SentNotes>,
-    ) {
+    ) -> impl Future<Output = ()> + use<> {
         tracing::warn!("files could not be sent");
         let _ = self.events.send(MatrixEvent::FilesNotSent {
             send,
             reason: format!("Could not send: {err}"),
         });
-        if let Some(noted) = noted {
-            noted.forget_all().await;
+        async move {
+            if let Some(noted) = noted {
+                noted.forget_all().await;
+            }
         }
     }
 
@@ -648,25 +1031,87 @@ impl Timelines {
     where
         F: Future<Output = Result<()>> + SendOutsideWasm + 'static,
     {
-        let events = self.events.clone();
-        self.spawn_action(async move {
-            if let Err(err) = work.await {
-                tracing::warn!(why = %logsafe::kind_any(&err), "{what}");
-                let _ = events.send(MatrixEvent::ActionFailed(format!("{what}: {err:#}")));
-            }
-        });
+        let events_ok = self.events.clone();
+        let events_panic = self.events.clone();
+        self.spawn_action(crate::reply_guard::run_or_reply_on_panic(
+            "rooms::timeline_action",
+            async move {
+                if let Err(err) = work.await {
+                    tracing::warn!(why = %logsafe::kind_any(&err), "{what}");
+                    let _ = events_ok.send(MatrixEvent::ActionFailed(format!("{what}: {err:#}")));
+                }
+            },
+            move || {
+                let _ = events_panic.send(MatrixEvent::ActionFailed(format!(
+                    "{what}: unexpected error"
+                )));
+            },
+        ));
     }
 
-    /// Looks up the room's live timeline, then runs `work` with it in the background.
+    /// Looks up the room's live timeline (parking behind any in-flight build for the same
+    /// view or spawning one shared off-loop build on cache miss so SQLite contention never
+    /// blocks the worker loop and queued sends run in strict FIFO order).
     async fn with_timeline<F, Fut>(&mut self, room_id: &str, what: &'static str, work: F)
     where
-        F: FnOnce(Arc<Timeline>) -> Fut,
+        F: FnOnce(Arc<Timeline>) -> Fut + SendOutsideWasm + 'static,
         Fut: Future<Output = Result<()>> + SendOutsideWasm + 'static,
     {
-        match self.timeline(room_id).await {
-            Ok(timeline) => self.spawn(what, work(timeline)),
-            Err(err) => self.fail(what, err),
+        self.with_timeline_or(room_id, what, work, None).await;
+    }
+
+    /// [`Self::with_timeline`], with `on_fail` to answer instead of a toast when the
+    /// timeline cannot be had.
+    async fn with_timeline_or<F, Fut>(
+        &mut self,
+        room_id: &str,
+        what: &'static str,
+        work: F,
+        on_fail: Option<FailedTimelineWork>,
+    ) where
+        F: FnOnce(Arc<Timeline>) -> Fut + SendOutsideWasm + 'static,
+        Fut: Future<Output = Result<()>> + SendOutsideWasm + 'static,
+    {
+        let key = threads::key(room_id, self.thread.as_deref());
+        if let Some(timeline) = self.cached(&key) {
+            self.spawn(what, work(timeline));
+            return;
         }
+        let queued = QueuedTimelineAction {
+            what,
+            work: Box::new(move |timeline| Box::pin(work(timeline))),
+            on_fail,
+        };
+        let opening_live = self.pending_open_room.as_ref().is_some_and(|pending| {
+            threads::key(&pending.room_id, pending.thread.as_deref()) == key
+        });
+        if opening_live {
+            self.pending_builds
+                .entry(key)
+                .or_default()
+                .actions
+                .push_back(queued);
+            return;
+        }
+        if let Some(existing) = self.pending_builds.get_mut(&key) {
+            existing.actions.push_back(queued);
+            return;
+        }
+        let room = match self.room(room_id) {
+            Ok(room) => room,
+            Err(err) => return self.fail_queued(queued, err),
+        };
+        let task =
+            self.spawn_standalone_build(room, room_id.to_owned(), self.thread.clone(), key.clone());
+        let mut actions = VecDeque::new();
+        actions.push_back(queued);
+        self.pending_builds.insert(
+            key,
+            PendingBuild {
+                actions,
+                standalone_task: Some(task),
+            },
+        );
     }
 
     /// Returns the detached timeline when viewing it for `(room_id, self.thread)`,
@@ -695,16 +1140,26 @@ impl Timelines {
     }
 
     /// Runs `work` against whichever timeline (detached or live) the user currently has
-    /// open for `(room_id, self.thread)`.
+    /// open for `(room_id, self.thread)`, building off-loop on cache miss (`A4-8`).
     async fn with_active_timeline<F, Fut>(&mut self, room_id: &str, what: &'static str, work: F)
     where
-        F: FnOnce(Arc<Timeline>) -> Fut,
+        F: FnOnce(Arc<Timeline>) -> Fut + SendOutsideWasm + 'static,
         Fut: Future<Output = Result<()>> + SendOutsideWasm + 'static,
     {
-        match self.active_timeline(room_id).await {
-            Ok((timeline, _)) => self.spawn(what, work(timeline)),
-            Err(err) => self.fail(what, err),
+        if let Some(ActiveStream {
+            room_id: active_room,
+            thread,
+            kind: StreamKind::Detached { timeline, .. },
+            ..
+        }) = &self.active
+            && active_room == room_id
+            && *thread == self.thread
+        {
+            let timeline = timeline.clone();
+            self.spawn(what, work(timeline));
+            return;
         }
+        self.with_timeline(room_id, what, work).await;
     }
 
     async fn open_event(
@@ -764,25 +1219,9 @@ impl Timelines {
                     generation,
                     kind: StreamKind::Live,
                 });
-                self.tell_draft_for(&room, &room_id, thread_root.as_deref())
-                    .await;
+                self.tell_draft_for(&room, &room_id, thread_root.as_deref());
                 self.request_bridge(&room_id);
-                self.forwarder = Some(rt::spawn(forward(
-                    room,
-                    timeline,
-                    room_id,
-                    generation,
-                    self.events.clone(),
-                    thread_root,
-                    self.read_marks.clone(),
-                    None,
-                    self.ignored.clone(),
-                    self.own_refresh.clone(),
-                    self.own_room_names.clone(),
-                    self.bridges.clone(),
-                    self.bridge_fetcher.clone(),
-                    self.left.clone(),
-                )));
+                self.spawn_forwarder(room, timeline, room_id, generation, thread_root, None);
                 return;
             }
         }
@@ -790,112 +1229,205 @@ impl Timelines {
         self.pending_open_event_gen = Some(generation);
         let open_tx = self.open_tx.clone();
         let ignored = self.ignored.clone();
-        self.event_opener = Some(rt::spawn(async move {
-            // Check the target event before opening a `TimelineFocus::Event` cache so an
-            // ignored, MSC4406-blocked, or missing event fails cleanly without leaving a
-            // broken `event_focused` entry behind in the SDK's `EventCache`.
-            match room.event(&parsed_event, None).await {
-                Ok(ev) => {
-                    if let Some(sender) = ev.sender()
-                        && is_ignored_in(&ignored, &sender)
-                    {
+        self.event_opener = Some(rt::spawn(run_guarded_open_event(
+            open_tx,
+            generation,
+            move |open_tx| async move {
+                // Check the target event before opening a `TimelineFocus::Event` cache so an
+                // ignored, MSC4406-blocked, or missing event fails cleanly without leaving a
+                // broken `event_focused` entry behind in the SDK's `EventCache`.
+                match room.event(&parsed_event, None).await {
+                    Ok(ev) => {
+                        if let Some(sender) = ev.sender()
+                            && is_ignored_in(&ignored, &sender)
+                        {
+                            let _ = open_tx.send(OpenedTimeline::Failed {
+                                generation,
+                                reason: "That message is from an ignored user.".to_owned(),
+                            });
+                            return;
+                        }
+                    }
+                    Err(err) => {
                         let _ = open_tx.send(OpenedTimeline::Failed {
                             generation,
-                            reason: "That message is from an ignored user.".to_owned(),
+                            reason: friendly_jump_message(&format!("{err:#}")),
                         });
                         return;
                     }
                 }
-                Err(err) => {
+                let thread_mode = match &thread_root {
+                    Some(_) => TimelineEventFocusThreadMode::ForceThread,
+                    None => TimelineEventFocusThreadMode::Automatic {
+                        hide_threaded_events: true,
+                    },
+                };
+                let outcome = room
+                    .timeline_builder()
+                    .with_internal_id_prefix(super::next_timeline_prefix())
+                    .with_focus(TimelineFocus::Event {
+                        target: parsed_event.clone(),
+                        num_context_events: PAGE / 2,
+                        thread_mode,
+                    })
+                    .track_read_marker_and_receipts(TimelineReadReceiptTracking::MessageLikeEvents)
+                    .build()
+                    .await;
+                let timeline = match outcome {
+                    Ok(timeline) => timeline,
+                    Err(err) => {
+                        let _ = open_tx.send(OpenedTimeline::Failed {
+                            generation,
+                            reason: friendly_jump_error(&err),
+                        });
+                        return;
+                    }
+                };
+                let items = timeline.items().await;
+                let target = items
+                    .iter()
+                    .filter_map(|item| item.as_event())
+                    .find(|event| event.event_id() == Some(&parsed_event));
+                let Some(target) = target else {
                     let _ = open_tx.send(OpenedTimeline::Failed {
                         generation,
-                        reason: friendly_jump_message(&format!("{err:#}")),
+                        reason: "Message could not be found.".to_owned(),
+                    });
+                    return;
+                };
+                if is_ignored_in(&ignored, target.sender()) {
+                    let _ = open_tx.send(OpenedTimeline::Failed {
+                        generation,
+                        reason: "That message is from an ignored user.".to_owned(),
                     });
                     return;
                 }
-            }
-            let thread_mode = match &thread_root {
-                Some(_) => TimelineEventFocusThreadMode::ForceThread,
-                None => TimelineEventFocusThreadMode::Automatic {
-                    hide_threaded_events: true,
-                },
-            };
-            let outcome = room
-                .timeline_builder()
-                .with_internal_id_prefix(super::next_timeline_prefix())
-                .with_focus(TimelineFocus::Event {
-                    target: parsed_event.clone(),
-                    num_context_events: PAGE / 2,
-                    thread_mode,
-                })
-                .track_read_marker_and_receipts(TimelineReadReceiptTracking::MessageLikeEvents)
-                .build()
-                .await;
-            let timeline = match outcome {
-                Ok(timeline) => timeline,
-                Err(err) => {
+                if matches!(
+                    target.content().as_msglike().map(|c| &c.kind),
+                    Some(MsgLikeKind::Redacted)
+                ) {
                     let _ = open_tx.send(OpenedTimeline::Failed {
                         generation,
-                        reason: friendly_jump_error(&err),
+                        reason: "That message was deleted.".to_owned(),
                     });
                     return;
                 }
-            };
-            let items = timeline.items().await;
-            let target = items
-                .iter()
-                .filter_map(|item| item.as_event())
-                .find(|event| event.event_id() == Some(&parsed_event));
-            let Some(target) = target else {
-                let _ = open_tx.send(OpenedTimeline::Failed {
-                    generation,
-                    reason: "Message could not be found.".to_owned(),
+                let resolved_thread = thread_root.or_else(|| {
+                    timeline
+                        .is_threaded()
+                        .then(|| target.content().thread_root().map(|id| id.to_string()))
+                        .flatten()
                 });
-                return;
-            };
-            if is_ignored_in(&ignored, target.sender()) {
-                let _ = open_tx.send(OpenedTimeline::Failed {
+                #[cfg_attr(
+                    target_family = "wasm",
+                    expect(
+                        clippy::arc_with_non_send_sync,
+                        reason = "the browser runs on one thread; the SDK's timeline holds JS handles that are not Send, while natively the Arc is shared between tasks"
+                    )
+                )]
+                let timeline = Arc::new(timeline);
+                let _ = open_tx.send(OpenedTimeline::Detached {
+                    room_id,
+                    thread: resolved_thread,
                     generation,
-                    reason: "That message is from an ignored user.".to_owned(),
+                    target_event: event_id,
+                    timeline,
                 });
-                return;
-            }
-            if matches!(
-                target.content().as_msglike().map(|c| &c.kind),
-                Some(MsgLikeKind::Redacted)
-            ) {
-                let _ = open_tx.send(OpenedTimeline::Failed {
-                    generation,
-                    reason: "That message was deleted.".to_owned(),
-                });
-                return;
-            }
-            let resolved_thread = thread_root.or_else(|| {
-                timeline
-                    .is_threaded()
-                    .then(|| target.content().thread_root().map(|id| id.to_string()))
-                    .flatten()
-            });
-            #[cfg_attr(
-                target_family = "wasm",
-                expect(
-                    clippy::arc_with_non_send_sync,
-                    reason = "the browser runs on one thread; the SDK's timeline holds JS handles that are not Send, while natively the Arc is shared between tasks"
-                )
-            )]
-            let timeline = Arc::new(timeline);
-            let _ = open_tx.send(OpenedTimeline::Detached {
-                room_id,
-                thread: resolved_thread,
-                generation,
-                target_event: event_id,
-                timeline,
-            });
-        }));
+            },
+        )));
     }
 
     pub(super) async fn on_opened(&mut self, opened: OpenedTimeline) {
         match opened {
+            OpenedTimeline::LiveFailed {
+                generation,
+                key,
+                error,
+            } => {
+                if self
+                    .pending_open_room
+                    .as_ref()
+                    .is_none_or(|pending| pending.generation != generation)
+                {
+                    return;
+                }
+                self.pending_open_room = None;
+                self.room_opener = None;
+                let reason = format!("{error:#}");
+                self.fail("Could not open the room", error);
+                if let Some(build) = self.pending_builds.remove(&key) {
+                    for action in build.actions {
+                        self.fail_queued(action, anyhow!("{reason}"));
+                    }
+                }
+            }
+            OpenedTimeline::Live {
+                room_id,
+                thread,
+                generation,
+                timeline,
+                need_page,
+            } => {
+                let Some(pending) = self
+                    .pending_open_room
+                    .take_if(|pending| pending.generation == generation)
+                else {
+                    return;
+                };
+                self.room_opener = None;
+                let key = threads::key(&room_id, thread.as_deref());
+                let Ok(room) = self.room(&room_id) else {
+                    if let Some(build) = self.pending_builds.remove(&key) {
+                        for action in build.actions {
+                            self.fail_queued(action, anyhow!("room is no longer available"));
+                        }
+                    }
+                    return;
+                };
+                if room.state() != matrix_sdk::RoomState::Joined {
+                    if let Some(build) = self.pending_builds.remove(&key) {
+                        for action in build.actions {
+                            self.fail_queued(action, anyhow!("room is no longer joined"));
+                        }
+                    }
+                    return;
+                }
+                self.cache_timeline(&room, &room_id, thread.as_deref(), timeline.clone());
+                self.run_pending_actions(&key, timeline.clone());
+                self.start_live_forwarder(
+                    room,
+                    timeline,
+                    room_id,
+                    thread,
+                    generation,
+                    need_page || pending.paginate,
+                );
+            }
+            OpenedTimeline::Cached {
+                room_id,
+                thread,
+                timeline,
+            } => {
+                let key = threads::key(&room_id, thread.as_deref());
+                if let Ok(room) = self.room(&room_id)
+                    && room.state() == matrix_sdk::RoomState::Joined
+                {
+                    self.cache_timeline(&room, &room_id, thread.as_deref(), timeline.clone());
+                }
+                self.run_pending_actions(&key, timeline);
+            }
+            OpenedTimeline::CachedFailed { key, error } => {
+                if let Some(build) = self.pending_builds.remove(&key) {
+                    let reason = format!("{error:#}");
+                    let mut actions = build.actions.into_iter();
+                    if let Some(first) = actions.next() {
+                        self.fail_queued(first, error);
+                    }
+                    for action in actions {
+                        self.fail_queued(action, anyhow!("{reason}"));
+                    }
+                }
+            }
             OpenedTimeline::Failed { generation, reason } => {
                 if self.pending_open_event_gen != Some(generation) {
                     return;
@@ -962,30 +1494,21 @@ impl Timelines {
                     },
                 });
                 self.spawn_members_if_needed(&room, &timeline);
-                self.tell_draft_for(&room, &room_id, thread.as_deref())
-                    .await;
+                self.tell_draft_for(&room, &room_id, thread.as_deref());
                 self.request_bridge(&room_id);
-                self.forwarder = Some(rt::spawn(forward(
+                self.spawn_forwarder(
                     room,
                     timeline,
                     room_id,
                     generation,
-                    self.events.clone(),
                     thread,
-                    self.read_marks.clone(),
                     Some(DetachedForward {
                         target_event,
                         reached_start,
                         reached_end,
                         live,
                     }),
-                    self.ignored.clone(),
-                    self.own_refresh.clone(),
-                    self.own_room_names.clone(),
-                    self.bridges.clone(),
-                    self.bridge_fetcher.clone(),
-                    self.left.clone(),
-                )));
+                );
             }
         }
     }
@@ -1042,22 +1565,7 @@ impl Timelines {
                     generation,
                 });
                 self.request_bridge(&room_id);
-                self.forwarder = Some(rt::spawn(forward(
-                    room,
-                    timeline.clone(),
-                    room_id,
-                    generation,
-                    self.events.clone(),
-                    thread,
-                    self.read_marks.clone(),
-                    None,
-                    self.ignored.clone(),
-                    self.own_refresh.clone(),
-                    self.own_room_names.clone(),
-                    self.bridges.clone(),
-                    self.bridge_fetcher.clone(),
-                    self.left.clone(),
-                )));
+                self.spawn_forwarder(room, timeline.clone(), room_id, generation, thread, None);
                 if need_page {
                     self.spawn_paginate(timeline, None, generation);
                 }
@@ -1092,32 +1600,32 @@ impl Timelines {
                     generation,
                 });
                 self.request_bridge(&room_id);
-                self.forwarder = Some(rt::spawn(forward(
+                self.spawn_forwarder(
                     room,
                     timeline,
                     room_id,
                     generation,
-                    self.events.clone(),
                     thread,
-                    self.read_marks.clone(),
                     Some(DetachedForward {
                         target_event,
                         reached_start,
                         reached_end,
                         live,
                     }),
-                    self.ignored.clone(),
-                    self.own_refresh.clone(),
-                    self.own_room_names.clone(),
-                    self.bridges.clone(),
-                    self.bridge_fetcher.clone(),
-                    self.left.clone(),
-                )));
+                );
             }
         }
     }
 
-    pub async fn handle(&mut self, command: MatrixCmd) {
+    /// Test convenience wrapper around [`Self::handle_in_session`] that also settles any
+    /// off-loop cache-miss `OpenRoom`/`OpenThread` task via `next_opened` + `on_opened`.
+    #[cfg(test)]
+    pub(super) async fn handle(&mut self, command: MatrixCmd) {
+        self.handle_in_session(command).await;
+        self.settle_open().await;
+    }
+
+    pub async fn handle_in_session(&mut self, command: MatrixCmd) {
         match command {
             // Polls and stickers have a function of their own, on the heap: the SDK calls
             // in them are large, and everything in this function adds to the stack it
@@ -1156,51 +1664,65 @@ impl Timelines {
                 if room.state() != matrix_sdk::RoomState::Joined {
                     return;
                 }
-                self.tell_draft(&room, &room_id).await;
-                match self.timeline(&room_id).await {
-                    Ok(timeline) => {
-                        // A freshly created `TimelineFocus::Thread` starts from an empty
-                        // `ThreadEventCache` unless sync happened to carry the root while
-                        // the cache already existed; its root is only loaded once a
-                        // backwards page reaches the start of `/relations`. Starting that
-                        // first page here (through `self.paginator`, so a matching
-                        // `MatrixCmd::Paginate` from the UI coalesces into it) ensures
-                        // `OpenThread` never stays empty.
-                        let need_page = match &self.thread {
-                            Some(root) => thread_needs_page(&timeline.items().await, root),
-                            None => false,
-                        };
-                        let thread = self.thread.clone();
-                        self.show(&room_id, thread.as_deref());
-                        self.active = Some(ActiveStream {
-                            room_id: room_id.clone(),
-                            thread: thread.clone(),
-                            generation,
-                            kind: StreamKind::Live,
-                        });
-                        self.request_bridge(&room_id);
-                        self.forwarder = Some(rt::spawn(forward(
-                            room,
-                            timeline.clone(),
-                            room_id,
-                            generation,
-                            self.events.clone(),
-                            self.thread.clone(),
-                            self.read_marks.clone(),
-                            None,
-                            self.ignored.clone(),
-                            self.own_refresh.clone(),
-                            self.own_room_names.clone(),
-                            self.bridges.clone(),
-                            self.bridge_fetcher.clone(),
-                            self.left.clone(),
-                        )));
-                        if need_page {
-                            self.spawn_paginate(timeline, None, generation);
-                        }
-                    }
-                    Err(err) => self.fail("Could not open the room", err),
+                self.tell_draft(&room, &room_id);
+                let thread = self.thread.clone();
+                let key = threads::key(&room_id, thread.as_deref());
+                if let Some(timeline) = self.cached(&key) {
+                    let need_page = match &thread {
+                        Some(root) => thread_needs_page(&timeline.items().await, root),
+                        None => false,
+                    };
+                    self.start_live_forwarder(
+                        room, timeline, room_id, thread, generation, need_page,
+                    );
+                    return;
                 }
+                // Cache miss: build the SDK timeline off the worker command loop so
+                // SQLite contention on one room cannot stall `Shutdown`/`Send`/room
+                // switches (`A4-8`). If a standalone build was already running for this
+                // key, abort it and carry its queued actions into `room_opener` (`M3`).
+                if let Some(build) = self.pending_builds.get_mut(&key)
+                    && let Some(task) = build.standalone_task.take()
+                {
+                    task.abort();
+                }
+                self.pending_open_room = Some(PendingOpenRoom {
+                    room_id: room_id.clone(),
+                    thread: thread.clone(),
+                    generation,
+                    paginate: false,
+                });
+                let open_tx = self.open_tx.clone();
+                let fail_key = key.clone();
+                self.room_opener = Some(rt::spawn(run_guarded_open_room(
+                    open_tx,
+                    generation,
+                    fail_key,
+                    move |open_tx, fail_key| async move {
+                        match build_timeline(&room, thread.as_deref()).await {
+                            Ok(timeline) => {
+                                let need_page = match &thread {
+                                    Some(root) => thread_needs_page(&timeline.items().await, root),
+                                    None => false,
+                                };
+                                let _ = open_tx.send(OpenedTimeline::Live {
+                                    room_id,
+                                    thread,
+                                    generation,
+                                    timeline,
+                                    need_page,
+                                });
+                            }
+                            Err(error) => {
+                                let _ = open_tx.send(OpenedTimeline::LiveFailed {
+                                    generation,
+                                    key: fail_key,
+                                    error,
+                                });
+                            }
+                        }
+                    },
+                )));
             }
             // No room is shown any more: nothing is forwarded, loaded or looked up
             // for one. The timelines stay cached for the next time they are opened.
@@ -1242,6 +1764,16 @@ impl Timelines {
                     .is_some_and(|saved| saved.jump_generation == generation)
                 {
                     self.before_jump = None;
+                }
+                // If this room's cache-miss timeline build is still running off-loop,
+                // remember to start the page as soon as `OpenedTimeline::Live` arrives.
+                if let Some(pending) = self.pending_open_room.as_mut()
+                    && pending.room_id == room_id
+                    && pending.thread == self.thread
+                    && pending.generation == generation
+                {
+                    pending.paginate = true;
+                    return;
                 }
                 // Asked for a view that is not the one shown (the UI had not yet heard
                 // that it changed): nothing is loaded for it, and it is answered at
@@ -1335,24 +1867,29 @@ impl Timelines {
                 let timeline = timeline.clone();
                 let reached_end_flag = reached_end.clone();
                 let left = self.left.clone();
-                self.forward_paginator = Some(Paging::spawn(self.events.clone(), async move {
-                    let reached_end = if !is_joined(timeline.room(), &left) {
-                        true
-                    } else {
-                        match timeline.paginate_forwards(PAGE).await {
-                            Ok(reached_end) => reached_end,
-                            Err(err) => {
-                                tracing::warn!(why = %logsafe::kind(&err), "could not load newer messages");
-                                true
+                let events = self.events.clone();
+                let ctl = self.forward_ctl.clone();
+                self.forward_paginator = Some(Paging::spawn_with(
+                    async move {
+                        let reached_end = if !is_joined(timeline.room(), &left) {
+                            true
+                        } else {
+                            match paging::forwards(&timeline, PAGE).await {
+                                Ok(reached_end) => reached_end,
+                                Err(err) => {
+                                    tracing::warn!(why = %logsafe::kind(&err), "could not load newer messages");
+                                    true
+                                }
                             }
+                        };
+                        reached_end_flag.store(reached_end, Ordering::Release);
+                        MatrixEvent::PaginatedForwards {
+                            generation,
+                            reached_end,
                         }
-                    };
-                    reached_end_flag.store(reached_end, Ordering::Release);
-                    MatrixEvent::PaginatedForwards {
-                        generation,
-                        reached_end,
-                    }
-                }));
+                    },
+                    move |answer| deliver_after_forward_flush(&ctl, &events, answer, None),
+                ));
             }
             MatrixCmd::Send {
                 send,
@@ -1360,21 +1897,36 @@ impl Timelines {
                 message,
                 reply_to,
             } => {
-                // Answered either way, also when the session stops it half-way: until
-                // the send queue holds the message, its text is still the draft of its
-                // conversation (`App::draft_not_sent`).
-                let timeline = match self.timeline(&room_id).await {
-                    Ok(timeline) => timeline,
-                    Err(err) => return self.text_not_sent(send, &err),
-                };
-                let answer = super::Owed::new(
+                // Answered either way, also when the session stops it half-way, or its
+                // timeline cannot be had (then with the reason, and the work is dropped
+                // unrun): until the send queue holds the message, its text is still the
+                // draft of its conversation (`App::draft_not_sent`). The timeline is
+                // built off the session loop if it is not at hand.
+                if let Err(err) = self.room(&room_id) {
+                    return self.text_not_sent(send, &err);
+                }
+                // Held by the work and by its answer to a timeline that cannot be had:
+                // whichever comes takes it.
+                let answer = Arc::new(std::sync::Mutex::new(Some(super::Owed::new(
                     self.events.clone(),
                     MatrixEvent::TextNotSent {
                         send,
                         reason: super::STOPPED.to_owned(),
                     },
-                );
-                self.spawn_action(async move {
+                ))));
+                let failed = Arc::clone(&answer);
+                let on_fail: FailedTimelineWork = Box::new(move |err: &anyhow::Error| {
+                    if let Some(failed) = lock_or_recover(&failed).take() {
+                        failed.give(MatrixEvent::TextNotSent {
+                            send,
+                            reason: format!("Could not send: {err:#}"),
+                        });
+                    }
+                });
+                let work = move |timeline: Arc<Timeline>| async move {
+                    let Some(answer) = lock_or_recover(&answer).take() else {
+                        return Ok(());
+                    };
                     let queued = async {
                         match reply_to {
                             Some(event_id) => {
@@ -1401,14 +1953,17 @@ impl Timelines {
                             }
                         }
                     });
-                });
+                    Ok(())
+                };
+                self.with_timeline_or(&room_id, "Could not send", work, Some(on_fail))
+                    .await;
             }
             MatrixCmd::Edit {
                 room_id,
                 item,
                 message,
             } => {
-                self.with_active_timeline(&room_id, "Could not edit", |timeline| async move {
+                self.with_active_timeline(&room_id, "Could not edit", move |timeline| async move {
                     let content = EditedContent::RoomMessage(content_without_relation(&message)?);
                     timeline.edit(&item_id(&item)?, content).await.sdk()?;
                     Ok(())
@@ -1454,14 +2009,29 @@ impl Timelines {
                 let events = self.events.clone();
                 let cache = self.pinned_cache.clone();
                 let ignored = self.ignored.borrow().clone();
+                let events_fail = events.clone();
+                let room_id_fail = room_id.clone();
                 self.spawn_lookup(async move {
-                    let (items, error) =
-                        super::moderation::fetch_pinned(&room, &cache, &ignored).await;
-                    let _ = events.send(MatrixEvent::PinnedList {
-                        room_id,
-                        items,
-                        error,
-                    });
+                    crate::reply_guard::run_or_reply_on_panic(
+                        "rooms::fetch_pinned",
+                        async move {
+                            let (items, error) =
+                                super::moderation::fetch_pinned(&room, &cache, &ignored).await;
+                            let _ = events.send(MatrixEvent::PinnedList {
+                                room_id,
+                                items,
+                                error,
+                            });
+                        },
+                        move || {
+                            let _ = events_fail.send(MatrixEvent::PinnedList {
+                                room_id: room_id_fail,
+                                items: Vec::new(),
+                                error: Some("Could not load pinned messages.".to_owned()),
+                            });
+                        },
+                    )
+                    .await;
                 });
             }
             MatrixCmd::Saved(super::SavedCmd::Fetch { request, items }) => {
@@ -1531,45 +2101,82 @@ impl Timelines {
                 let client = self.client.clone();
                 let events = self.events.clone();
                 let budget = self.media.budget_handle();
+                let events_fail = events.clone();
+                let to_room_id_fail = to_room_id.clone();
                 self.spawn_action(async move {
-                    let raw_name = super::room_display_name(&to_room);
-                    let to_room_name = crate::text::sanitize_line(&raw_name);
-                    let result = super::moderation::forward_message(
-                        &client,
-                        &from_room,
-                        &to_room,
-                        &event_id,
-                        budget.as_ref(),
+                    crate::reply_guard::run_or_reply_on_panic(
+                        "rooms::forward_message",
+                        async move {
+                            let raw_name = super::room_display_name(&to_room);
+                            let to_room_name = crate::text::sanitize_line(&raw_name);
+                            let result = super::moderation::forward_message(
+                                &client,
+                                &from_room,
+                                &to_room,
+                                &event_id,
+                                budget.as_ref(),
+                            )
+                            .await;
+                            let _ = events.send(MatrixEvent::ForwardResult {
+                                to_room_id,
+                                to_room_name,
+                                result,
+                            });
+                        },
+                        move || {
+                            let _ = events_fail.send(MatrixEvent::ForwardResult {
+                                to_room_id: to_room_id_fail,
+                                to_room_name: String::new(),
+                                result: Err("Could not forward that message.".to_owned()),
+                            });
+                        },
                     )
                     .await;
-                    let _ = events.send(MatrixEvent::ForwardResult {
-                        to_room_id,
-                        to_room_name,
-                        result,
-                    });
                 });
             }
             MatrixCmd::RetryDecryption { room_id, event_id } => {
                 let events = self.events.clone();
                 let timeline = self.active_timeline(&room_id).await;
-                let answer = move |result: Result<super::Retried, String>, event_id: String| {
-                    let _ = events.send(MatrixEvent::DecryptionRetried {
-                        room_id,
-                        event_id,
-                        result,
-                    });
-                };
                 match timeline {
                     Ok((timeline, _)) => {
+                        let events_fail = events.clone();
+                        let room_fail = room_id.clone();
+                        let event_fail = event_id.clone();
                         self.spawn_lookup(async move {
-                            let result = decrypt_again(&timeline, &event_id).await;
-                            if let Err(err) = &result {
-                                tracing::warn!(why = %logsafe::kind_any(err), "could not retry decryption");
-                            }
-                            answer(result.map_err(|err| format!("{err:#}")), event_id);
+                            crate::reply_guard::run_or_reply_on_panic(
+                                "rooms::retry_decryption",
+                                async move {
+                                    let result = decrypt_again(&timeline, &event_id).await;
+                                    if let Err(err) = &result {
+                                        tracing::warn!(
+                                            why = %logsafe::kind_any(err),
+                                            "could not retry decryption"
+                                        );
+                                    }
+                                    let _ = events.send(MatrixEvent::DecryptionRetried {
+                                        room_id,
+                                        event_id,
+                                        result: result.map_err(|err| format!("{err:#}")),
+                                    });
+                                },
+                                move || {
+                                    let _ = events_fail.send(MatrixEvent::DecryptionRetried {
+                                        room_id: room_fail,
+                                        event_id: event_fail,
+                                        result: Err("Could not retry decryption.".to_owned()),
+                                    });
+                                },
+                            )
+                            .await;
                         });
                     }
-                    Err(err) => answer(Err(format!("{err:#}")), event_id),
+                    Err(err) => {
+                        let _ = events.send(MatrixEvent::DecryptionRetried {
+                            room_id,
+                            event_id,
+                            result: Err(format!("{err:#}")),
+                        });
+                    }
                 }
             }
             MatrixCmd::FetchSource {
@@ -1578,24 +2185,41 @@ impl Timelines {
                 item,
             } => {
                 let events = self.events.clone();
-                let answer = move |result: Result<super::EventSource, String>| {
-                    let _ = events.send(MatrixEvent::Source {
-                        request,
-                        result: result.map(Box::new),
-                    });
-                };
                 let room = self.room(&room_id).ok();
                 let ignored = self.ignored.clone();
                 match self.active_timeline(&room_id).await {
                     Ok((timeline, _)) => {
+                        let events_fail = events.clone();
                         self.spawn_lookup(async move {
-                            answer(
-                                super::source::fetch(&timeline, room.as_ref(), &ignored, &item)
-                                    .await,
-                            );
+                            crate::reply_guard::run_or_reply_on_panic(
+                                "rooms::fetch_source",
+                                async move {
+                                    let result = super::source::fetch(
+                                        &timeline,
+                                        room.as_ref(),
+                                        &ignored,
+                                        &item,
+                                    )
+                                    .await
+                                    .map(Box::new);
+                                    let _ = events.send(MatrixEvent::Source { request, result });
+                                },
+                                move || {
+                                    let _ = events_fail.send(MatrixEvent::Source {
+                                        request,
+                                        result: Err("Could not load message source.".to_owned()),
+                                    });
+                                },
+                            )
+                            .await;
                         });
                     }
-                    Err(err) => answer(Err(format!("{err:#}"))),
+                    Err(err) => {
+                        let _ = events.send(MatrixEvent::Source {
+                            request,
+                            result: Err(format!("{err:#}")),
+                        });
+                    }
                 }
             }
             MatrixCmd::FetchEditHistory {
@@ -1607,20 +2231,24 @@ impl Timelines {
                     task.abort();
                 }
                 let events = self.events.clone();
-                let answer = move |result: Result<super::EditHistory, String>| {
-                    let _ = events.send(MatrixEvent::EditHistory { request, result });
-                };
                 let room = self.room(&room_id).ok();
                 match self.active_timeline(&room_id).await {
                     Ok((timeline, _)) => {
-                        self.edit_history = Some(rt::spawn(async move {
-                            answer(
+                        self.edit_history = Some(rt::spawn(run_guarded_edit_history(
+                            request,
+                            events,
+                            move || async move {
                                 super::source::fetch_edit_history(&timeline, room.as_ref(), &item)
-                                    .await,
-                            );
-                        }));
+                                    .await
+                            },
+                        )));
                     }
-                    Err(_) => answer(Err("This room is not open".to_owned())),
+                    Err(_) => {
+                        let _ = events.send(MatrixEvent::EditHistory {
+                            request,
+                            result: Err("This room is not open".to_owned()),
+                        });
+                    }
                 }
             }
             MatrixCmd::EventByTimestamp {
@@ -1630,19 +2258,20 @@ impl Timelines {
             } => {
                 let events = self.events.clone();
                 let room = self.room(&room_id).ok();
-                let answer = move |result: std::result::Result<String, super::DateJumpError>| {
+                let Some(room) = room.filter(|r| r.state() == matrix_sdk::RoomState::Joined) else {
                     let _ = events.send(MatrixEvent::DateEvent {
                         request,
                         room_id,
-                        result,
+                        result: Err(super::DateJumpError::Failed),
                     });
-                };
-                let Some(room) = room.filter(|r| r.state() == matrix_sdk::RoomState::Joined) else {
-                    answer(Err(super::DateJumpError::Failed));
                     return;
                 };
                 let Some(ts) = matrix_sdk::ruma::UInt::new(ts_ms) else {
-                    answer(Err(super::DateJumpError::Failed));
+                    let _ = events.send(MatrixEvent::DateEvent {
+                        request,
+                        room_id,
+                        result: Err(super::DateJumpError::Failed),
+                    });
                     return;
                 };
                 let client = self.client.clone();
@@ -1652,37 +2281,44 @@ impl Timelines {
                         rid,
                         matrix_sdk::ruma::MilliSecondsSinceUnixEpoch(ts),
                     );
-                self.spawn_lookup(async move {
-                    use matrix_sdk::ruma::api::error::ErrorKind;
-                    let deadline = Instant::now() + DATE_LOOKUP_TIMEOUT;
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    let outcome = match rt::timeout(remaining, client.send(req)).await {
-                        Ok(Ok(resp)) => Ok(resp.event_id.to_string()),
-                        Ok(Err(err)) if is_timestamp_unsupported_http(&err) => {
-                            event_by_timestamp_messages_fallback(&room, ts_ms, deadline).await
+                self.spawn_lookup(run_guarded_date_lookup(
+                    request,
+                    room_id,
+                    events,
+                    move || async move {
+                        use matrix_sdk::ruma::api::error::ErrorKind;
+                        let deadline = Instant::now() + DATE_LOOKUP_TIMEOUT;
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        match rt::timeout(remaining, client.send(req)).await {
+                            Ok(Ok(resp)) => Ok(resp.event_id.to_string()),
+                            Ok(Err(err)) if is_timestamp_unsupported_http(&err) => {
+                                event_by_timestamp_messages_fallback(&room, ts_ms, deadline).await
+                            }
+                            Ok(Err(err))
+                                if matches!(
+                                    err.client_api_error_kind(),
+                                    Some(ErrorKind::NotFound)
+                                ) =>
+                            {
+                                Err(super::DateJumpError::NotFound)
+                            }
+                            Ok(Err(err)) => {
+                                tracing::warn!(
+                                    why = %logsafe::kind(&err),
+                                    "could not look up event by timestamp"
+                                );
+                                Err(super::DateJumpError::Failed)
+                            }
+                            Err(_) => {
+                                tracing::warn!(
+                                    why = %logsafe::TIMED_OUT,
+                                    "could not look up event by timestamp"
+                                );
+                                Err(super::DateJumpError::Failed)
+                            }
                         }
-                        Ok(Err(err))
-                            if matches!(err.client_api_error_kind(), Some(ErrorKind::NotFound)) =>
-                        {
-                            Err(super::DateJumpError::NotFound)
-                        }
-                        Ok(Err(err)) => {
-                            tracing::warn!(
-                                why = %logsafe::kind(&err),
-                                "could not look up event by timestamp"
-                            );
-                            Err(super::DateJumpError::Failed)
-                        }
-                        Err(_) => {
-                            tracing::warn!(
-                                why = %logsafe::TIMED_OUT,
-                                "could not look up event by timestamp"
-                            );
-                            Err(super::DateJumpError::Failed)
-                        }
-                    };
-                    answer(outcome);
-                });
+                    },
+                ));
             }
             MatrixCmd::Typing { room_id, typing } => {
                 if let Ok(room) = self.room(&room_id) {
@@ -1871,12 +2507,12 @@ impl Timelines {
                     generation,
                 };
                 self.thread = Some(root);
-                Box::pin(self.handle(open)).await;
+                Box::pin(self.handle_in_session(open)).await;
                 self.thread = None;
             }
             MatrixCmd::InThread { root, command } => {
                 self.thread = Some(root);
-                Box::pin(self.handle(*command)).await;
+                Box::pin(self.handle_in_session(*command)).await;
                 self.thread = None;
             }
             MatrixCmd::FetchMembers { room_id } => {
@@ -1997,21 +2633,12 @@ impl Timelines {
         };
         let read = self.read_marks.clone();
         let ignored = self.ignored.borrow().clone();
-        self.thread_lister = Some(rt::spawn(async move {
-            let event = match threads::list(&room, from, mine, &read, &ignored).await {
-                Some((threads, next)) => MatrixEvent::Threads(threads::ThreadPage {
-                    room_id,
-                    generation,
-                    threads,
-                    next,
-                }),
-                None => MatrixEvent::ThreadsFailed {
-                    room_id,
-                    generation,
-                },
-            };
-            let _ = events.send(event);
-        }));
+        self.thread_lister = Some(rt::spawn(run_guarded_list_threads(
+            room_id,
+            generation,
+            events,
+            move || async move { threads::list(&room, from, mine, &read, &ignored).await },
+        )));
     }
 
     /// Reactions, deletions, and trying again or discarding what could not be sent;
@@ -2071,65 +2698,77 @@ impl Timelines {
                     .as_deref()
                     .map(crate::text::sanitize)
                     .filter(|s| !crate::text::is_blank(s));
-                self.with_active_timeline(&room_id, "Could not delete", |timeline| async move {
-                    let target = item_id(&item)?;
-                    let failed = matches!(item, ItemRef::Transaction(_))
-                        && find_event(&timeline, &target).await.is_some_and(|event| {
-                            matches!(
-                                event.send_state(),
-                                Some(EventSendState::SendingFailed { .. })
-                            )
-                        });
-                    timeline
-                        .redact(&target, clean_reason.as_deref())
-                        .await
-                        .sdk()?;
-                    if failed {
-                        // A message that failed with an error taken as passing left the
-                        // room's queue stopped: aborting it only wakes the queue, and what
-                        // was held up behind it would wait for ever.
-                        timeline.room().send_queue().set_enabled(true);
-                    }
-                    if let ItemRef::Event(id) = item {
-                        lock_or_recover(&cache).invalidate_room_event(&rid, &id);
-                    }
-                    Ok(())
-                })
+                self.with_active_timeline(
+                    &room_id,
+                    "Could not delete",
+                    move |timeline| async move {
+                        let target = item_id(&item)?;
+                        let failed = matches!(item, ItemRef::Transaction(_))
+                            && find_event(&timeline, &target).await.is_some_and(|event| {
+                                matches!(
+                                    event.send_state(),
+                                    Some(EventSendState::SendingFailed { .. })
+                                )
+                            });
+                        timeline
+                            .redact(&target, clean_reason.as_deref())
+                            .await
+                            .sdk()?;
+                        if failed {
+                            // A message that failed with an error taken as passing left the
+                            // room's queue stopped: aborting it only wakes the queue, and what
+                            // was held up behind it would wait for ever.
+                            timeline.room().send_queue().set_enabled(true);
+                        }
+                        if let ItemRef::Event(id) = item {
+                            lock_or_recover(&cache).invalidate_room_event(&rid, &id);
+                        }
+                        Ok(())
+                    },
+                )
                 .await;
             }
             MatrixCmd::Retry { room_id, item } => {
-                self.with_active_timeline(&room_id, "Could not retry", |timeline| async move {
-                    let wanted = item_id(&item)?;
-                    let mut tried = false;
-                    for target in failed_parts(&timeline, &wanted, true).await {
-                        tried |= timeline.retry_send(&wanted, target).await.sdk()?;
-                    }
-                    if !tried {
-                        bail!(NOTHING_WAITS);
-                    }
-                    // The SDK stops a room's queue after a failure it takes as
-                    // passing, such as a network error (since 0.20.0 no longer after
-                    // the others); nothing would be tried again without this.
-                    timeline.room().send_queue().set_enabled(true);
-                    Ok(())
-                })
+                self.with_active_timeline(
+                    &room_id,
+                    "Could not retry",
+                    move |timeline| async move {
+                        let wanted = item_id(&item)?;
+                        let mut tried = false;
+                        for target in failed_parts(&timeline, &wanted, true).await {
+                            tried |= timeline.retry_send(&wanted, target).await.sdk()?;
+                        }
+                        if !tried {
+                            bail!(NOTHING_WAITS);
+                        }
+                        // The SDK stops a room's queue after a failure it takes as
+                        // passing, such as a network error (since 0.20.0 no longer after
+                        // the others); nothing would be tried again without this.
+                        timeline.room().send_queue().set_enabled(true);
+                        Ok(())
+                    },
+                )
                 .await;
             }
             MatrixCmd::Discard { room_id, item } => {
-                self.with_active_timeline(&room_id, "Could not discard", |timeline| async move {
-                    let wanted = item_id(&item)?;
-                    let mut dropped = false;
-                    for target in failed_parts(&timeline, &wanted, false).await {
-                        dropped |= timeline.abort_send(&wanted, target).await.sdk()?;
-                    }
-                    if !dropped {
-                        bail!(NOTHING_WAITS);
-                    }
-                    // Aborting only wakes the room's queue: after a failure taken as
-                    // passing it is stopped, and what waits behind would stay there.
-                    timeline.room().send_queue().set_enabled(true);
-                    Ok(())
-                })
+                self.with_active_timeline(
+                    &room_id,
+                    "Could not discard",
+                    move |timeline| async move {
+                        let wanted = item_id(&item)?;
+                        let mut dropped = false;
+                        for target in failed_parts(&timeline, &wanted, false).await {
+                            dropped |= timeline.abort_send(&wanted, target).await.sdk()?;
+                        }
+                        if !dropped {
+                            bail!(NOTHING_WAITS);
+                        }
+                        // Aborting only wakes the room's queue: after a failure taken as
+                        // passing it is stopped, and what waits behind would stay there.
+                        timeline.room().send_queue().set_enabled(true);
+                        Ok(())
+                    },
+                )
                 .await;
             }
             _ => {}
@@ -2164,7 +2803,7 @@ impl Timelines {
                         self.uploads
                             .send(send, timeline, files, caption, reply_to, noted);
                     }
-                    Err(err) => self.files_not_sent(send, format!("{err:#}"), noted).await,
+                    Err(err) => self.files_not_sent(send, &format!("{err:#}"), noted).await,
                 }
             }
             MatrixCmd::BigUpload(BigUploadCmd::Start {
@@ -2225,11 +2864,15 @@ impl Timelines {
                 size,
                 mime,
             } => {
-                self.with_timeline(&room_id, "Could not send sticker", |timeline| async move {
-                    let content = sticker_content(&name, url, dimensions, size, mime)?;
-                    timeline.send(content.into()).await.sdk()?;
-                    Ok(())
-                })
+                self.with_timeline(
+                    &room_id,
+                    "Could not send sticker",
+                    move |timeline| async move {
+                        let content = sticker_content(&name, url, dimensions, size, mime)?;
+                        timeline.send(content.into()).await.sdk()?;
+                        Ok(())
+                    },
+                )
                 .await;
             }
             MatrixCmd::SendPoll {
@@ -2239,7 +2882,7 @@ impl Timelines {
                 disclosed,
                 max_selections,
             } => {
-                self.with_timeline(&room_id, "Could not start poll", |timeline| async move {
+                self.with_timeline(&room_id, "Could not start poll", move |timeline| async move {
                     let (block, fallback) =
                         poll_start_block(&question, &answers, disclosed, max_selections)?;
                     let content = matrix_sdk::ruma::events::poll::unstable_start::UnstablePollStartEventContent::New(
@@ -2260,16 +2903,20 @@ impl Timelines {
                 disclosed,
                 max_selections,
             } => {
-                self.with_active_timeline(&room_id, "Could not edit poll", |timeline| async move {
-                    let (block, fallback) =
-                        poll_start_block(&question, &answers, disclosed, max_selections)?;
-                    let edited = EditedContent::PollStart {
-                        fallback_text: fallback,
-                        new_content: block,
-                    };
-                    timeline.edit(&item_id(&item)?, edited).await.sdk()?;
-                    Ok(())
-                })
+                self.with_active_timeline(
+                    &room_id,
+                    "Could not edit poll",
+                    move |timeline| async move {
+                        let (block, fallback) =
+                            poll_start_block(&question, &answers, disclosed, max_selections)?;
+                        let edited = EditedContent::PollStart {
+                            fallback_text: fallback,
+                            new_content: block,
+                        };
+                        timeline.edit(&item_id(&item)?, edited).await.sdk()?;
+                        Ok(())
+                    },
+                )
                 .await;
             }
             MatrixCmd::VotePoll {
@@ -2277,7 +2924,7 @@ impl Timelines {
                 poll_event_id,
                 answers,
             } => {
-                self.with_active_timeline(&room_id, "Could not vote", |timeline| async move {
+                self.with_active_timeline(&room_id, "Could not vote", move |timeline| async move {
                     let poll_id = EventId::parse(&poll_event_id)
                         .map_err(|_| anyhow!("invalid poll event id"))?;
                     let content = matrix_sdk::ruma::events::poll::unstable_response::UnstablePollResponseEventContent::new(
@@ -2292,7 +2939,7 @@ impl Timelines {
                 room_id,
                 poll_event_id,
             } => {
-                self.with_active_timeline(&room_id, "Could not end poll", |timeline| async move {
+                self.with_active_timeline(&room_id, "Could not end poll", move |timeline| async move {
                     let poll_id = EventId::parse(&poll_event_id)
                         .map_err(|_| anyhow!("invalid poll event id"))?;
                     let fallback = end_poll_fallback(&timeline, &poll_id).await;
@@ -2648,6 +3295,22 @@ fn content_without_relation(message: &Outgoing) -> Result<RoomMessageEventConten
     Ok(content(message)?.into())
 }
 
+/// Builds either a room's live timeline or a thread's timeline off the worker loop.
+async fn build_timeline(room: &Room, thread: Option<&str>) -> Result<Arc<Timeline>> {
+    let timeline = match thread {
+        Some(root) => threads::open(room, root).await?,
+        None => room_timeline(room).await?,
+    };
+    #[cfg_attr(
+        target_family = "wasm",
+        expect(
+            clippy::arc_with_non_send_sync,
+            reason = "the browser runs on one thread; the SDK's timeline holds JS handles that are not Send, while natively the Arc is shared between tasks"
+        )
+    )]
+    Ok(Arc::new(timeline))
+}
+
 /// The timeline of a room as the app shows it.
 async fn room_timeline(room: &Room) -> Result<Timeline> {
     let build = room
@@ -2922,11 +3585,21 @@ async fn fallback_latest_event_id(room: &Room) -> Option<matrix_sdk::ruma::Owned
 /// what was sent from here a moment ago. So what was last sent is remembered for a
 /// while as a second witness, and a request is only skipped when nothing speaks
 /// against the room being that way already.
+/// Aborts the unread-flags background task when the last [`UnreadFlags`] clone drops,
+/// guaranteeing unwind cleanup even if [`UnreadFlags::stop`] was never called (`A4-1`).
+struct UnreadTaskGuard(rt::AbortHandle);
+
+impl Drop for UnreadTaskGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 #[derive(Clone)]
 struct UnreadFlags {
     queue: UnboundedSender<(Room, bool)>,
-    /// The task that sends them; stopped with the session.
-    task: rt::AbortHandle,
+    /// The task that sends them; stopped with the session or when the last clone drops.
+    task: Arc<UnreadTaskGuard>,
 }
 
 impl UnreadFlags {
@@ -2934,7 +3607,7 @@ impl UnreadFlags {
     const TRUST_SENT: std::time::Duration = std::time::Duration::from_secs(30);
 
     /// Ends when the last copy of the handle is dropped, or at [`Self::stop`].
-    fn start(events: UnboundedSender<MatrixEvent>, left: super::left::LeftRooms) -> Self {
+    fn start(events: crate::matrix::MatrixEventTx, left: super::left::LeftRooms) -> Self {
         use matrix_sdk::ruma::events::marked_unread::MarkedUnreadEventContent;
         let (queue, mut wanted) = tokio::sync::mpsc::unbounded_channel::<(Room, bool)>();
         let task = rt::spawn(async move {
@@ -2942,47 +3615,56 @@ impl UnreadFlags {
                 matrix_sdk::ruma::OwnedRoomId,
                 (bool, crate::time::Instant),
             > = Default::default();
+            let mut panics = 0usize;
             while let Some((room, unread)) = wanted.recv().await {
-                if !is_joined(&room, &left) {
-                    continue;
-                }
-                sent.retain(|_, (_, at)| at.elapsed() < Self::TRUST_SENT);
-                let synced = room.is_marked_unread();
-                // Skipping is only to spare the server a request that changes
-                // nothing, so it needs both witnesses to agree: the last sync, and
-                // what was last sent from here if the sync may not have caught up
-                // with it. When they differ (our own request still on its way back,
-                // or another client changed the flag meanwhile) the request goes
-                // out: once too often does no harm, once too rarely leaves the room
-                // marked the wrong way.
-                let ours = sent.get(room.room_id()).map(|(ours, _)| *ours);
-                if !Self::needs_request(synced, ours, unread) {
-                    continue;
-                }
-                match room
-                    .set_account_data(MarkedUnreadEventContent::new(unread))
-                    .await
-                {
-                    Ok(_) => {
-                        let at = crate::time::Instant::now();
-                        sent.insert(room.room_id().to_owned(), (unread, at));
+                let step = async {
+                    if !is_joined(&room, &left) {
+                        return;
                     }
-                    Err(err) => {
-                        tracing::warn!(why = %logsafe::kind(&err), "could not change the unread mark");
-                        // Only the mark itself is worth a word: taking one back is
-                        // a side effect of reading, which went fine.
-                        if unread {
-                            let _ = events.send(MatrixEvent::ActionFailed(format!(
-                                "Could not mark the room as unread: {err}"
-                            )));
+                    sent.retain(|_, (_, at)| at.elapsed() < Self::TRUST_SENT);
+                    let synced = room.is_marked_unread();
+                    // Skipping is only to spare the server a request that changes
+                    // nothing, so it needs both witnesses to agree: the last sync, and
+                    // what was last sent from here if the sync may not have caught up
+                    // with it. When they differ (our own request still on its way back,
+                    // or another client changed the flag meanwhile) the request goes
+                    // out: once too often does no harm, once too rarely leaves the room
+                    // marked the wrong way.
+                    let ours = sent.get(room.room_id()).map(|(ours, _)| *ours);
+                    if !Self::needs_request(synced, ours, unread) {
+                        return;
+                    }
+                    match room
+                        .set_account_data(MarkedUnreadEventContent::new(unread))
+                        .await
+                    {
+                        Ok(_) => {
+                            let at = crate::time::Instant::now();
+                            sent.insert(room.room_id().to_owned(), (unread, at));
+                        }
+                        Err(err) => {
+                            tracing::warn!(why = %logsafe::kind(&err), "could not change the unread mark");
+                            // Only the mark itself is worth a word: taking one back is
+                            // a side effect of reading, which went fine.
+                            if unread {
+                                let _ = events.send(MatrixEvent::ActionFailed(format!(
+                                    "Could not mark the room as unread: {err}"
+                                )));
+                            }
                         }
                     }
+                };
+                if crate::reply_guard::run_guarded_step("rooms::unread_flags", &mut panics, step)
+                    .await
+                    == crate::reply_guard::StepOutcome::Exhausted
+                {
+                    break;
                 }
             }
         });
         Self {
             queue,
-            task: task.abort_handle(),
+            task: Arc::new(UnreadTaskGuard(task.abort_handle())),
         }
     }
 
@@ -2992,7 +3674,7 @@ impl UnreadFlags {
 
     /// At the end of the session: the marks not sent yet are not sent any more.
     fn stop(&self) {
-        self.task.abort();
+        self.task.0.abort();
     }
 
     /// Whether asking for `wanted` changes anything, given what the last sync said
@@ -3281,90 +3963,980 @@ async fn page_back(
     }
 }
 
-/// Sends the whole timeline to the UI whenever it changes, and who is typing.
-/// `thread`: the timeline is not the room's but that of the thread starting at this event.
+/// Coalescing timer and reset flags for timeline diffs inside [`forward`].
+#[derive(Default)]
+struct TimelineDue {
+    last_emit: Option<Instant>,
+    at: Option<Instant>,
+    saw_clear: bool,
+    had_start: bool,
+}
+
+impl TimelineDue {
+    /// Notes newly applied diff batches at `now`. Returns `true` when the snapshot
+    /// should go out immediately (idle for at least [`TIMELINE_SETTLE`]); otherwise
+    /// schedules [`Self::at`] for the end of the current settle window.
+    fn note(&mut self, now: Instant, saw_clear: bool, had_start_before: bool) -> bool {
+        if self.at.is_none() {
+            self.had_start = had_start_before;
+        }
+        self.saw_clear |= saw_clear;
+        if self
+            .last_emit
+            .is_none_or(|last| now.saturating_duration_since(last) >= TIMELINE_SETTLE)
+        {
+            true
+        } else {
+            let target = self
+                .last_emit
+                .map_or(now + TIMELINE_SETTLE, |last| last + TIMELINE_SETTLE);
+            self.at.get_or_insert(target);
+            false
+        }
+    }
+
+    fn pending(&self) -> bool {
+        self.at.is_some()
+    }
+
+    /// Consumes pending diff flags and records the emission timestamp `now`.
+    fn take_emitted(&mut self, now: Instant) -> (bool, bool) {
+        self.last_emit = Some(now);
+        self.at = None;
+        (
+            std::mem::take(&mut self.saw_clear),
+            std::mem::take(&mut self.had_start),
+        )
+    }
+}
+
+async fn until_opt(at: Option<Instant>) {
+    match at {
+        Some(at) => rt::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+fn apply_diff_batches<T: Clone>(items: &mut Vector<T>, batches: Vec<Vec<VectorDiff<T>>>) -> bool {
+    let mut saw_clear = false;
+    for diffs in batches {
+        saw_clear |= diffs
+            .iter()
+            .any(|diff| matches!(diff, VectorDiff::Clear | VectorDiff::Reset { .. }));
+        for diff in diffs {
+            diff.apply(items);
+        }
+    }
+    saw_clear
+}
+
+/// Runs parked cache-miss actions sequentially in FIFO order, wrapping EACH action in its
+/// own panic guard so a panic in one action reports failure without dropping subsequent
+/// actions queued behind it.
+async fn run_parked_actions_with<T, F>(
+    actions: Vec<(&'static str, F)>,
+    target: T,
+    events: crate::matrix::MatrixEventTx,
+) where
+    T: Clone,
+    F: FnOnce(T) -> matrix_sdk::BoxFuture<'static, Result<()>>,
+{
+    for (what, work) in actions {
+        let events_ok = events.clone();
+        let events_panic = events.clone();
+        let arg = target.clone();
+        crate::reply_guard::run_or_reply_on_panic(
+            "rooms::pending_action",
+            async move {
+                if let Err(err) = work(arg).await {
+                    tracing::warn!(why = %logsafe::kind_any(&err), "{what}");
+                    let _ = events_ok.send(MatrixEvent::ActionFailed(format!("{what}: {err:#}")));
+                }
+            },
+            move || {
+                let _ = events_panic.send(MatrixEvent::ActionFailed(format!(
+                    "{what}: unexpected error"
+                )));
+            },
+        )
+        .await;
+    }
+}
+
+/// Panic-guarded wrapper for `spawn_standalone_build`.
+async fn run_guarded_standalone_build<F, Fut>(
+    open_tx: UnboundedSender<OpenedTimeline>,
+    key: String,
+    work: F,
+) where
+    F: FnOnce(UnboundedSender<OpenedTimeline>, String) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let tx_fail = open_tx.clone();
+    let key_fail = key.clone();
+    crate::reply_guard::run_or_reply_on_panic(
+        "rooms::standalone_build",
+        work(open_tx, key),
+        move || {
+            let _ = tx_fail.send(OpenedTimeline::CachedFailed {
+                key: key_fail,
+                error: anyhow!("timeline setup stopped unexpectedly"),
+            });
+        },
+    )
+    .await;
+}
+
+/// Panic-guarded wrapper for cache-miss `room_opener`.
+async fn run_guarded_open_room<F, Fut>(
+    open_tx: UnboundedSender<OpenedTimeline>,
+    generation: u64,
+    key: String,
+    work: F,
+) where
+    F: FnOnce(UnboundedSender<OpenedTimeline>, String) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let tx_fail = open_tx.clone();
+    let key_fail = key.clone();
+    crate::reply_guard::run_or_reply_on_panic("rooms::open_room", work(open_tx, key), move || {
+        let _ = tx_fail.send(OpenedTimeline::LiveFailed {
+            generation,
+            key: key_fail,
+            error: anyhow!("opening the room stopped unexpectedly"),
+        });
+    })
+    .await;
+}
+
+/// Panic-guarded wrapper for `event_opener`.
+async fn run_guarded_open_event<F, Fut>(
+    open_tx: UnboundedSender<OpenedTimeline>,
+    generation: u64,
+    work: F,
+) where
+    F: FnOnce(UnboundedSender<OpenedTimeline>) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let tx_fail = open_tx.clone();
+    crate::reply_guard::run_or_reply_on_panic("rooms::open_event", work(open_tx), move || {
+        let _ = tx_fail.send(OpenedTimeline::Failed {
+            generation,
+            reason: "Could not jump to that message.".to_owned(),
+        });
+    })
+    .await;
+}
+
+/// Panic-guarded wrapper for `FetchEditHistory`.
+async fn run_guarded_edit_history<F, Fut>(
+    request: u64,
+    events: crate::matrix::MatrixEventTx,
+    work: F,
+) where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<super::EditHistory, String>>,
+{
+    let events_fail = events.clone();
+    crate::reply_guard::run_or_reply_on_panic(
+        "rooms::edit_history",
+        async move {
+            let result = work().await;
+            let _ = events.send(MatrixEvent::EditHistory { request, result });
+        },
+        move || {
+            let _ = events_fail.send(MatrixEvent::EditHistory {
+                request,
+                result: Err("Could not load edit history.".to_owned()),
+            });
+        },
+    )
+    .await;
+}
+
+/// Panic-guarded wrapper for `EventByTimestamp`.
+async fn run_guarded_date_lookup<F, Fut>(
+    request: u64,
+    room_id: String,
+    events: crate::matrix::MatrixEventTx,
+    work: F,
+) where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<String, super::DateJumpError>>,
+{
+    let events_fail = events.clone();
+    let room_fail = room_id.clone();
+    crate::reply_guard::run_or_reply_on_panic(
+        "rooms::event_by_timestamp",
+        async move {
+            let result = work().await;
+            let _ = events.send(MatrixEvent::DateEvent {
+                request,
+                room_id,
+                result,
+            });
+        },
+        move || {
+            let _ = events_fail.send(MatrixEvent::DateEvent {
+                request,
+                room_id: room_fail,
+                result: Err(super::DateJumpError::Failed),
+            });
+        },
+    )
+    .await;
+}
+
+/// Panic-guarded wrapper for `ListThreads`.
+async fn run_guarded_list_threads<F, Fut>(
+    room_id: String,
+    generation: u64,
+    events: crate::matrix::MatrixEventTx,
+    work: F,
+) where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Option<(Vec<crate::model::ThreadInfo>, Option<String>)>>,
+{
+    let events_fail = events.clone();
+    let room_fail = room_id.clone();
+    crate::reply_guard::run_or_reply_on_panic(
+        "rooms::list_threads",
+        async move {
+            let event = match work().await {
+                Some((threads, next)) => MatrixEvent::Threads(threads::ThreadPage {
+                    room_id,
+                    generation,
+                    threads,
+                    next,
+                }),
+                None => MatrixEvent::ThreadsFailed {
+                    room_id,
+                    generation,
+                },
+            };
+            let _ = events.send(event);
+        },
+        move || {
+            let _ = events_fail.send(MatrixEvent::ThreadsFailed {
+                room_id: room_fail,
+                generation,
+            });
+        },
+    )
+    .await;
+}
+
+/// Identifies the earliest real timeline event visible before a live back-page started,
+/// so [`forward`] can tell when that page's own events have actually reached the timeline
+/// stream (rather than releasing `Paginated` on an unrelated `PushBack`, receipt, or
+/// virtual `TimelineStart` item).
+#[derive(Clone, PartialEq, Eq)]
+struct PageEffectFence {
+    before_first_event: Option<String>,
+}
+
+/// Hand-written: never print event or transaction IDs in logs/`Debug`.
+impl std::fmt::Debug for PageEffectFence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PageEffectFence")
+            .field("has_before", &self.before_first_event.is_some())
+            .finish()
+    }
+}
+
+/// Returns a stable identifier for the earliest real event item in `items`, skipping
+/// virtual items such as `TimelineStart` or date dividers. Prefers `transaction_id()`
+/// when present so an unsent local echo's server ack does not change the identifier and
+/// prematurely release a deferred pagination fence.
+fn first_event_id(items: &Vector<Arc<TimelineItem>>) -> Option<String> {
+    items.iter().find_map(|item| {
+        let ev = item.as_event()?;
+        ev.transaction_id()
+            .map(|id| format!("txn:{id}"))
+            .or_else(|| ev.event_id().map(ToString::to_string))
+    })
+}
+
+/// Runs one back-page step for `generation`, capturing the first real event item BEFORE
+/// paging so a joined live timeline can fence `Paginated` on that page's own diff effect.
+async fn paginate_back_with_fence<F, Fut, G, Gut>(
+    live: bool,
+    joined_after: impl Fn() -> bool,
+    capture_first_event: G,
+    run_page_back: F,
+    detached_start: Option<Arc<AtomicBool>>,
+    generation: u64,
+) -> (MatrixEvent, Option<PageEffectFence>)
+where
+    G: FnOnce() -> Gut,
+    Gut: std::future::Future<Output = Option<String>>,
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<bool, PageError>>,
+{
+    let before_first_event = if live {
+        capture_first_event().await
+    } else {
+        None
+    };
+    match run_page_back().await {
+        Ok(reached_start) => {
+            if let Some(flag) = detached_start {
+                flag.store(reached_start, Ordering::Release);
+            }
+            (
+                MatrixEvent::Paginated {
+                    generation,
+                    reached_start,
+                },
+                (live && joined_after()).then_some(PageEffectFence { before_first_event }),
+            )
+        }
+        // All caches were cleared after a panic: the timeline starts afresh, and
+        // its reset reaches the UI on its own, perhaps before this answer, which
+        // must not then say the start of what is loaded anew was reached.
+        Err(PageError::Panicked { cleared: true }) => (
+            MatrixEvent::Paginated {
+                generation,
+                reached_start: false,
+            },
+            None,
+        ),
+        Err(err) => {
+            tracing::warn!(why = %logsafe::kind(&err), "could not load older messages");
+            (MatrixEvent::PaginateFailed { generation }, None)
+        }
+    }
+}
+
+/// Control messages sent into the active [`forward`] task (pagination ordering, browser
+/// refocus).
+enum ForwardCtl {
+    /// Drain ready diffs, flush any pending `Timeline` snapshot immediately, then emit
+    /// `event` (`Paginated` / `PaginatedForwards`) strictly AFTER that snapshot. When
+    /// `wait_for_diff` carries a [`PageEffectFence`] (a joined live back-page whose diffs
+    /// arrive asynchronously from `matrix-sdk-ui`'s `room_event_cache_updates_task`) and
+    /// the earliest real event item has not yet changed from `before_first_event`, wait
+    /// until a diff changes that earliest real event or [`LIVE_PAGE_DIFF_WAIT`] elapses.
+    FlushAndEmit {
+        event: MatrixEvent,
+        wait_for_diff: Option<PageEffectFence>,
+    },
+    /// Drain ready diffs and flush any held `Timeline` snapshot right away (e.g. on
+    /// `NudgeSync` / browser refocus).
+    FlushNow,
+}
+
+/// Routes a pagination answer through the open room's [`forward`] task so any held
+/// `Timeline` snapshot flushes before the answer reaches the UI, falling back to direct
+/// emission if the forwarder has already exited.
+fn deliver_after_forward_flush(
+    ctl: &Option<UnboundedSender<ForwardCtl>>,
+    events: &crate::matrix::MatrixEventTx,
+    answer: MatrixEvent,
+    wait_for_diff: Option<PageEffectFence>,
+) {
+    if let Some(ctl) = ctl {
+        if let Err(tokio::sync::mpsc::error::SendError(ForwardCtl::FlushAndEmit {
+            event: answer,
+            ..
+        })) = ctl.send(ForwardCtl::FlushAndEmit {
+            event: answer,
+            wait_for_diff,
+        }) {
+            let _ = events.send(answer);
+        }
+    } else {
+        let _ = events.send(answer);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ForwardDeadline {
+    Settle,
+    DeferredPage,
+    Both,
+}
+
+fn next_forward_deadline(
+    due_at: Option<Instant>,
+    deferred_at: Option<Instant>,
+) -> Option<(Instant, ForwardDeadline)> {
+    match (due_at, deferred_at) {
+        (Some(a), Some(b)) if a < b => Some((a, ForwardDeadline::Settle)),
+        (Some(a), Some(b)) if b < a => Some((b, ForwardDeadline::DeferredPage)),
+        (Some(a), Some(_)) => Some((a, ForwardDeadline::Both)),
+        (Some(a), None) => Some((a, ForwardDeadline::Settle)),
+        (None, Some(b)) => Some((b, ForwardDeadline::DeferredPage)),
+        (None, None) => None,
+    }
+}
+
+enum DiffPinEvent<T, P> {
+    Diffs {
+        batches: Vec<Vec<VectorDiff<T>>>,
+        closed: bool,
+    },
+    Flush(ForwardDeadline),
+    Pinned(P),
+    Ctl(ForwardCtl),
+    ChangesClosed,
+}
+
+fn drain_ready_diffs<T, S>(
+    changes: &mut std::pin::Pin<&mut S>,
+    first: Option<Vec<VectorDiff<T>>>,
+) -> (Vec<Vec<VectorDiff<T>>>, bool)
+where
+    S: futures::Stream<Item = Vec<VectorDiff<T>>>,
+{
+    let mut batches = match first {
+        Some(batch) => vec![batch],
+        None => Vec::new(),
+    };
+    let mut closed = false;
+    while batches.len() < MAX_DRAIN_DIFF_BATCHES {
+        match futures::FutureExt::now_or_never(changes.next()) {
+            Some(Some(more)) => batches.push(more),
+            Some(None) => {
+                closed = true;
+                break;
+            }
+            None => break,
+        }
+    }
+    (batches, closed)
+}
+
+/// Polls the timeline diff stream (draining all immediately ready batches via
+/// `now_or_never`), the coalescing/deferred-pagination flush deadline, `pin_stream`
+/// (disabling the pin arm once `pin_stream` terminates so an ended stream never
+/// busy-spins), the optional off-startup initial pin load, and the forwarder control
+/// channel (`ForwardCtl`).
+async fn next_diff_or_pin<T, S, P, PS>(
+    changes: &mut std::pin::Pin<&mut S>,
+    flush_deadline: Option<(Instant, ForwardDeadline)>,
+    pin_stream: &mut std::pin::Pin<&mut PS>,
+    pin_open: &mut bool,
+    initial_pins: &mut Option<tokio::sync::oneshot::Receiver<P>>,
+    ctl: &mut UnboundedReceiver<ForwardCtl>,
+    ctl_open: &mut bool,
+) -> DiffPinEvent<T, P>
+where
+    S: futures::Stream<Item = Vec<VectorDiff<T>>>,
+    PS: futures::Stream<Item = P>,
+{
+    let flush = until_opt(flush_deadline.map(|(at, _)| at));
+    let flush_kind = flush_deadline.map(|(_, kind)| kind);
+    tokio::pin!(flush);
+    loop {
+        tokio::select! {
+            diffs = changes.next() => match diffs {
+                Some(first) => {
+                    let (batches, closed) = drain_ready_diffs(changes, Some(first));
+                    return DiffPinEvent::Diffs { batches, closed };
+                }
+                None => return DiffPinEvent::ChangesClosed,
+            },
+            () = &mut flush => {
+                return DiffPinEvent::Flush(flush_kind.unwrap_or(ForwardDeadline::Both));
+            }
+            pinned = pin_stream.next(), if *pin_open => {
+                let Some(ids) = pinned else {
+                    *pin_open = false;
+                    continue;
+                };
+                return DiffPinEvent::Pinned(ids);
+            }
+            loaded = async {
+                match initial_pins {
+                    Some(rx) => rx.await.ok(),
+                    None => std::future::pending().await,
+                }
+            }, if initial_pins.is_some() => {
+                *initial_pins = None;
+                if let Some(ids) = loaded {
+                    return DiffPinEvent::Pinned(ids);
+                }
+            }
+            cmd = ctl.recv(), if *ctl_open => {
+                let Some(cmd) = cmd else {
+                    *ctl_open = false;
+                    continue;
+                };
+                return DiffPinEvent::Ctl(cmd);
+            }
+        }
+    }
+}
+
+/// Outcome of handling one [`DiffPinEvent`] inside [`run_forward_loop`].
+struct ForwardStepOutcome<P> {
+    flush_snapshot: Option<(bool, bool)>,
+    emit_after: Vec<MatrixEvent>,
+    pinned: Option<P>,
+    exit: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn forward(
+fn handle_forward_stream_event<T, S, P>(
+    event: DiffPinEvent<T, P>,
+    changes: &mut std::pin::Pin<&mut S>,
+    items: &mut Vector<T>,
+    due: &mut TimelineDue,
+    deferred_emit: &mut Option<(MatrixEvent, PageEffectFence, Instant)>,
+    has_start: impl Fn(&Vector<T>) -> bool,
+    first_event: impl Fn(&Vector<T>) -> Option<String>,
+    now: Instant,
+    live_page_wait: Duration,
+) -> ForwardStepOutcome<P>
+where
+    T: Clone,
+    S: futures::Stream<Item = Vec<VectorDiff<T>>>,
+{
+    match event {
+        DiffPinEvent::Diffs { batches, closed } => {
+            let had_start = has_start(items);
+            let saw_clear = apply_diff_batches(items, batches);
+            let mut emit_after = Vec::new();
+            let release_deferred = deferred_emit.as_ref().is_some_and(|(_, fence, _)| {
+                closed || first_event(items) != fence.before_first_event
+            });
+            let flush_snapshot = if release_deferred {
+                // The async event-cache diffs for this live back-page changed the front
+                // event item (or the stream closed): flush the updated Timeline right
+                // away, then release the deferred `Paginated` strictly after it.
+                let _ = due.note(now, saw_clear, had_start);
+                if let Some((pending_answer, _, _)) = deferred_emit.take() {
+                    emit_after.push(pending_answer);
+                }
+                Some(due.take_emitted(now))
+            } else {
+                (due.note(now, saw_clear, had_start) || closed).then(|| due.take_emitted(now))
+            };
+            ForwardStepOutcome {
+                flush_snapshot,
+                emit_after,
+                pinned: None,
+                exit: closed,
+            }
+        }
+        DiffPinEvent::Flush(deadline) => {
+            let release_deferred = matches!(
+                deadline,
+                ForwardDeadline::DeferredPage | ForwardDeadline::Both
+            ) || deferred_emit.as_ref().is_some_and(|(_, _, at)| now >= *at);
+            let flush_due = matches!(deadline, ForwardDeadline::Settle | ForwardDeadline::Both)
+                || release_deferred;
+            let flush_snapshot = (flush_due && due.pending()).then(|| due.take_emitted(now));
+            let emit_after = if release_deferred {
+                deferred_emit
+                    .take()
+                    .map(|(ev, _, _)| ev)
+                    .into_iter()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            ForwardStepOutcome {
+                flush_snapshot,
+                emit_after,
+                pinned: None,
+                exit: false,
+            }
+        }
+        DiffPinEvent::ChangesClosed => {
+            let flush_snapshot = due.pending().then(|| due.take_emitted(now));
+            let emit_after = deferred_emit
+                .take()
+                .map(|(ev, _, _)| ev)
+                .into_iter()
+                .collect();
+            ForwardStepOutcome {
+                flush_snapshot,
+                emit_after,
+                pinned: None,
+                exit: true,
+            }
+        }
+        DiffPinEvent::Pinned(ids) => ForwardStepOutcome {
+            flush_snapshot: None,
+            emit_after: Vec::new(),
+            pinned: Some(ids),
+            exit: false,
+        },
+        DiffPinEvent::Ctl(ctl) => {
+            let (batches, closed) = drain_ready_diffs(changes, None);
+            let mut should_flush = due.pending();
+            if !batches.is_empty() {
+                let had_start = has_start(items);
+                let saw_clear = apply_diff_batches(items, batches);
+                let _ = due.note(now, saw_clear, had_start);
+                should_flush = true;
+            }
+            let flush_snapshot = should_flush.then(|| due.take_emitted(now));
+            let mut emit_after = Vec::new();
+            // A newer answer releases the one deferred before it (answers keep their
+            // order); a plain flush (NudgeSync, refocus) releases it only once its page's
+            // diffs are in, else it waits for them or its backstop as before.
+            let release_prev = match &ctl {
+                ForwardCtl::FlushAndEmit { .. } => true,
+                ForwardCtl::FlushNow => deferred_emit.as_ref().is_some_and(|(_, fence, _)| {
+                    closed || first_event(items) != fence.before_first_event
+                }),
+            };
+            if release_prev && let Some((prev, _, _)) = deferred_emit.take() {
+                emit_after.push(prev);
+            }
+            match ctl {
+                ForwardCtl::FlushAndEmit {
+                    event,
+                    wait_for_diff,
+                } => {
+                    let need_wait = wait_for_diff.and_then(|fence| {
+                        (!closed && first_event(items) == fence.before_first_event).then_some(fence)
+                    });
+                    if let Some(fence) = need_wait {
+                        *deferred_emit = Some((event, fence, now + live_page_wait));
+                    } else {
+                        emit_after.push(event);
+                    }
+                }
+                ForwardCtl::FlushNow => {}
+            }
+            ForwardStepOutcome {
+                flush_snapshot,
+                emit_after,
+                pinned: None,
+                exit: closed,
+            }
+        }
+    }
+}
+
+/// Room-specific callbacks used by [`run_forward_loop`], keeping production [`forward`]
+/// and forwarder unit tests on the exact same event loop.
+trait ForwardHooks {
+    type Item: Clone;
+    type PinId: ToString + SendOutsideWasm + 'static;
+    type LiveDiff;
+    type Typing: Clone;
+
+    fn is_joined(&self) -> bool;
+    fn has_start(&self, items: &Vector<Self::Item>) -> bool;
+    fn first_event(&self, items: &Vector<Self::Item>) -> Option<String>;
+
+    async fn emit_snapshot(
+        &mut self,
+        items: &Vector<Self::Item>,
+        diff_flush: Option<(bool, bool)>,
+        events: &crate::matrix::MatrixEventTx,
+    ) -> bool;
+
+    async fn on_ignored_changed(
+        &mut self,
+        items: &Vector<Self::Item>,
+        pending_flush: Option<(bool, bool)>,
+        events: &crate::matrix::MatrixEventTx,
+    ) -> bool;
+
+    async fn on_own_refresh(
+        &mut self,
+        items: &Vector<Self::Item>,
+        pending_flush: Option<(bool, bool)>,
+        events: &crate::matrix::MatrixEventTx,
+    ) -> bool;
+
+    async fn on_live_diffs(
+        &mut self,
+        _diffs: Self::LiveDiff,
+        _events: &crate::matrix::MatrixEventTx,
+    ) -> bool {
+        true
+    }
+
+    async fn on_typing(
+        &mut self,
+        _users: Self::Typing,
+        _events: &crate::matrix::MatrixEventTx,
+    ) -> bool {
+        true
+    }
+}
+
+/// Closes `ctl`, emits any already-deferred pagination answer, and drains every queued
+/// `ForwardCtl::FlushAndEmit` so a forwarder exit (room left, stream closed, watch closed)
+/// can never drop a pagination answer and wedge `loading_older`.
+fn drain_ctl_on_exit(
+    ctl: &mut UnboundedReceiver<ForwardCtl>,
+    deferred_emit: &mut Option<(MatrixEvent, PageEffectFence, Instant)>,
+    events: &crate::matrix::MatrixEventTx,
+) {
+    ctl.close();
+    if let Some((ev, _, _)) = deferred_emit.take() {
+        let _ = events.send(ev);
+    }
+    while let Ok(msg) = ctl.try_recv() {
+        if let ForwardCtl::FlushAndEmit { event, .. } = msg {
+            let _ = events.send(event);
+        }
+    }
+}
+
+/// Core event loop shared by [`forward`] and forwarder unit tests: spawns any uncached
+/// initial pin load off the start-up path, coalesces timeline diffs, fences live
+/// pagination answers on front-event changes, flushes deferred and queued answers on
+/// every exit path, and handles ignore-list, profile/bridge, live-tail, and typing updates.
+#[allow(clippy::too_many_arguments)]
+async fn run_forward_loop<H, S, PS, LS, PinLoad, PinFut, I, R>(
+    mut hooks: H,
+    room_id: String,
+    events: crate::matrix::MatrixEventTx,
+    mut items: Vector<H::Item>,
+    changes: S,
+    pin_stream: PS,
+    cached_pins: Option<Vec<H::PinId>>,
+    load_initial_pins: PinLoad,
+    mut ignored: watch::Receiver<I>,
+    mut own_refresh: watch::Receiver<R>,
+    mut live_changes: Option<LS>,
+    mut typing: Option<tokio::sync::broadcast::Receiver<H::Typing>>,
+    mut ctl: UnboundedReceiver<ForwardCtl>,
+    live_page_wait: Duration,
+) where
+    H: ForwardHooks,
+    S: futures::Stream<Item = Vec<VectorDiff<H::Item>>>,
+    PS: futures::Stream<Item = Vec<H::PinId>>,
+    LS: futures::Stream<Item = H::LiveDiff> + Unpin,
+    PinLoad: FnOnce() -> PinFut,
+    PinFut: std::future::Future<Output = Option<Vec<H::PinId>>> + SendOutsideWasm + 'static,
+{
+    let mut deferred_emit: Option<(MatrixEvent, PageEffectFence, Instant)> = None;
+    'run: {
+        if !hooks.is_joined() {
+            break 'run;
+        }
+        // Initial pins: read cached state immediately and never block the loop's start-up
+        // (or `ForwardCtl` pagination answers) on a network `load_pinned_events()` GET that
+        // could retry 5xx for up to 15 minutes. When cached pins are `None`, emit an initial
+        // empty list and fetch asynchronously with a short timeout; dropping `_initial_pin_task`
+        // cancels the fetch when the room closes.
+        let mut _initial_pin_task = rt::JoinSet::new();
+        let (mut last_pinned, mut initial_pin_rx) = match cached_pins {
+            Some(ids) => (ids.into_iter().map(|id| id.to_string()).collect(), None),
+            None => {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let fut = load_initial_pins();
+                _initial_pin_task.spawn(async move {
+                    if let Ok(Some(ids)) = rt::timeout(INITIAL_PIN_LOAD_TIMEOUT, fut).await {
+                        let _ = tx.send(ids);
+                    }
+                });
+                (Vec::new(), Some(rx))
+            }
+        };
+        if events
+            .send(MatrixEvent::PinnedEvents {
+                room_id: room_id.clone(),
+                ids: last_pinned.clone(),
+            })
+            .is_err()
+        {
+            break 'run;
+        }
+        pin_mut!(changes);
+        pin_mut!(pin_stream);
+        let mut pin_open = true;
+        let mut ctl_open = true;
+        let mut due = TimelineDue::default();
+
+        loop {
+            let flush_deadline =
+                next_forward_deadline(due.at, deferred_emit.as_ref().map(|(_, _, at)| *at));
+            tokio::select! {
+                stream_event = next_diff_or_pin(
+                    &mut changes,
+                    flush_deadline,
+                    &mut pin_stream,
+                    &mut pin_open,
+                    &mut initial_pin_rx,
+                    &mut ctl,
+                    &mut ctl_open,
+                ) => {
+                    if !hooks.is_joined() {
+                        if let Some((ev, _, _)) = deferred_emit.take() {
+                            let _ = events.send(ev);
+                        }
+                        if let DiffPinEvent::Ctl(ForwardCtl::FlushAndEmit { event, .. }) = stream_event {
+                            let _ = events.send(event);
+                        }
+                        break 'run;
+                    }
+                    let step = handle_forward_stream_event(
+                        stream_event,
+                        &mut changes,
+                        &mut items,
+                        &mut due,
+                        &mut deferred_emit,
+                        |items| hooks.has_start(items),
+                        |items| hooks.first_event(items),
+                        Instant::now(),
+                        live_page_wait,
+                    );
+                    if let Some((saw_clear, had_start)) = step.flush_snapshot
+                        && hooks.is_joined()
+                        && !hooks
+                            .emit_snapshot(&items, Some((saw_clear, had_start)), &events)
+                            .await
+                    {
+                        break 'run;
+                    }
+                    for after in step.emit_after {
+                        if events.send(after).is_err() {
+                            break 'run;
+                        }
+                    }
+                    if let Some(ids) = step.pinned {
+                        let next: Vec<String> = ids.into_iter().map(|id| id.to_string()).collect();
+                        if next != last_pinned {
+                            last_pinned = next.clone();
+                            if events
+                                .send(MatrixEvent::PinnedEvents {
+                                    room_id: room_id.clone(),
+                                    ids: next,
+                                })
+                                .is_err()
+                            {
+                                break 'run;
+                            }
+                        }
+                    }
+                    if step.exit {
+                        break 'run;
+                    }
+                }
+                changed = ignored.changed() => {
+                    if changed.is_err() || !hooks.is_joined() {
+                        break 'run;
+                    }
+                    let pending_flush = due.pending().then(|| due.take_emitted(Instant::now()));
+                    if !hooks.on_ignored_changed(&items, pending_flush, &events).await {
+                        break 'run;
+                    }
+                }
+                changed = own_refresh.changed() => {
+                    if changed.is_err() || !hooks.is_joined() {
+                        break 'run;
+                    }
+                    let pending_flush = due.pending().then(|| due.take_emitted(Instant::now()));
+                    if !hooks.on_own_refresh(&items, pending_flush, &events).await {
+                        break 'run;
+                    }
+                }
+                diffs = async {
+                    match live_changes.as_mut() {
+                        Some(stream) => stream.next().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let Some(diffs) = diffs else {
+                        live_changes = None;
+                        continue;
+                    };
+                    if !hooks.on_live_diffs(diffs, &events).await {
+                        break 'run;
+                    }
+                }
+                users = async {
+                    match typing.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let users = match users {
+                        Ok(users) => users,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(_) => break 'run,
+                    };
+                    if !hooks.on_typing(users, &events).await {
+                        break 'run;
+                    }
+                }
+            }
+        }
+    }
+    drain_ctl_on_exit(&mut ctl, &mut deferred_emit, &events);
+}
+
+struct RoomForwardHooks {
     room: Room,
     timeline: Arc<Timeline>,
     room_id: String,
     generation: u64,
-    events: UnboundedSender<MatrixEvent>,
     thread: Option<String>,
+    in_thread: bool,
+    own: OwnedUserId,
     read_marks: threads::ReadMarks,
     detached: Option<DetachedForward>,
-    mut ignored: watch::Receiver<IgnoredSet>,
-    mut own_refresh: watch::Receiver<u64>,
+    live_counter: Option<LiveTailCounter>,
+    ignored: watch::Receiver<IgnoredSet>,
     own_room_names: super::people::OwnRoomNames,
     bridges: super::bridge::BridgeStates,
+    bridge: super::bridge::RoomBridge,
     bridge_fetcher: Option<super::bridge::BridgeFetcher>,
+    seen_lag: u64,
     left: super::left::LeftRooms,
-) {
-    if !is_joined(&room, &left) {
-        return;
-    }
-    let in_thread = thread.is_some();
-    let own = room.own_user_id().to_owned();
-    let (mut items, changes) = timeline.subscribe().await;
-    pin_mut!(changes);
-    let (mut live_counter, mut live_changes) = match detached.as_ref().and_then(|d| d.live.as_ref())
-    {
-        Some(live) => {
-            let (live_items, changes) = live.subscribe().await;
-            (
-                Some(LiveTailCounter::new(live_items)),
-                Some(Box::pin(changes)),
-            )
-        }
-        None => (None, None),
-    };
-    let (_typing_guard, mut typing) = room.subscribe_to_typing_notifications();
-    // Who has read up to where, by name.
-    let mut readers = super::receipts::Names::default();
-    let mut dedup = super::convert::EventDedup::default();
-    // What was made of each item, for the next change.
-    let mut reuse = super::convert::Reuse::default();
-    let snapshot = |items: &Vector<Arc<TimelineItem>>,
-                    unread: HashSet<String>,
-                    mut messages: Vec<crate::model::Message>| {
-        threads::annotate(&mut messages, in_thread, &unread);
+    readers: super::receipts::Names,
+    dedup: super::convert::EventDedup,
+    reuse: super::convert::Reuse,
+    read_threads: threads::ReadThreads,
+    asked: HashSet<OwnedEventId>,
+    reply_fetches: rt::JoinSet<()>,
+    clear_paginators: rt::JoinSet<()>,
+}
+
+impl RoomForwardHooks {
+    fn snapshot(
+        &self,
+        items: &Vector<Arc<TimelineItem>>,
+        unread: HashSet<String>,
+        mut messages: Vec<crate::model::Message>,
+    ) -> MatrixEvent {
+        threads::annotate(&mut messages, self.in_thread, &unread);
         MatrixEvent::Timeline {
-            room_id: room_id.clone(),
-            generation,
+            room_id: self.room_id.clone(),
+            generation: self.generation,
             messages,
-            reached_start: match &detached {
+            reached_start: match &self.detached {
                 Some(d) => d.reached_start.load(Ordering::Acquire),
-                None => start_loaded(items, thread.as_deref()),
+                None => start_loaded(items, self.thread.as_deref()),
             },
-            detached: detached.as_ref().map(|d| DetachedTimeline {
+            detached: self.detached.as_ref().map(|d| DetachedTimeline {
                 target_event: d.target_event.clone(),
-                thread_root: thread.clone(),
+                thread_root: self.thread.clone(),
                 reached_end: d.reached_end.load(Ordering::Acquire),
             }),
         }
-    };
-    // Which threads have unread replies; nothing to look up inside a thread. (The
-    // ignored set is taken out of the channel first, as in `prepare_messages`.)
-    let unread = async |items: &Vector<Arc<TimelineItem>>,
-                        ignored: &watch::Receiver<IgnoredSet>,
-                        known: &mut threads::ReadThreads| {
-        if in_thread {
+    }
+
+    async fn unread(&mut self, items: &Vector<Arc<TimelineItem>>) -> HashSet<String> {
+        if self.in_thread {
             HashSet::new()
         } else {
-            let ignored = IgnoredSet::clone(&ignored.borrow());
-            threads::unread(&room, items, &read_marks, &ignored, known).await
+            let ignored = IgnoredSet::clone(&self.ignored.borrow());
+            threads::unread(
+                &self.room,
+                items,
+                &self.read_marks,
+                &ignored,
+                &mut self.read_threads,
+            )
+            .await
         }
-    };
-    // The threads found read by the last look, so the next one loads no receipts for them.
-    let mut read_threads = threads::ReadThreads::default();
-    // Replies to messages that are not loaded only say "an earlier message" until the
-    // original is fetched. Ask once per reply. The requests end with this forwarder,
-    // when the room is closed or the session ends.
-    let mut asked: HashSet<OwnedEventId> = HashSet::new();
-    let mut reply_fetches = rt::JoinSet::new();
-    let mut fetch_replies = |items: &Vector<Arc<TimelineItem>>| {
-        while reply_fetches.try_join_next().is_some() {}
-        if !is_joined(&room, &left) {
+    }
+
+    fn fetch_replies(&mut self, items: &Vector<Arc<TimelineItem>>) {
+        while self.reply_fetches.try_join_next().is_some() {}
+        if !is_joined(&self.room, &self.left) {
             return;
         }
         for event in items.iter().filter_map(|item| item.as_event()) {
@@ -3374,315 +4946,358 @@ async fn forward(
                 .and_then(|content| content.in_reply_to.as_ref())
                 .is_some_and(|reply| matches!(reply.event, TimelineDetails::Unavailable));
             if let (true, Some(event_id)) = (unavailable, event.event_id())
-                && asked.insert(event_id.to_owned())
+                && self.asked.insert(event_id.to_owned())
             {
-                let timeline = timeline.clone();
+                let timeline = self.timeline.clone();
                 let event_id = event_id.to_owned();
-                reply_fetches.spawn(async move {
+                self.reply_fetches.spawn(async move {
                     if let Err(err) = timeline.fetch_details_for_event(&event_id).await {
                         tracing::debug!(why = %logsafe::kind(&err), "could not fetch the replied-to message");
                     }
                 });
             }
         }
+    }
+
+    async fn apply_diff_flush(
+        &mut self,
+        items: &Vector<Arc<TimelineItem>>,
+        saw_clear: bool,
+        had_start: bool,
+        events: &crate::matrix::MatrixEventTx,
+    ) -> bool {
+        // The SDK cleared the timeline, or the start that was loaded is gone (a
+        // clear with local echoes comes as removals): the interface forgets that
+        // the start was reached, which the timeline after this cannot tell it,
+        // since one that is not at the start says nothing of what came before.
+        // A sync that missed messages comes as a clear and the latest messages
+        // in one batch, so the timeline after it is not empty.
+        let reset = saw_clear || (had_start && !start_loaded(items, self.thread.as_deref()));
+        // A slice around an event that the SDK reloads (it does so for every room
+        // when the ignore list changes) is back to its first window, with gaps on
+        // both sides again: what the pages had reached is forgotten, or the
+        // timeline after the reset would say start and end were still reached.
+        if reset && let Some(d) = &self.detached {
+            d.reached_start.store(false, Ordering::Release);
+            d.reached_end.store(false, Ordering::Release);
+        }
+        if reset
+            && events
+                .send(MatrixEvent::TimelineReset {
+                    room_id: self.room_id.clone(),
+                    generation: self.generation,
+                })
+                .is_err()
+        {
+            return false;
+        }
+        while self.clear_paginators.try_join_next().is_some() {}
+        if saw_clear
+            && items.is_empty()
+            && self.detached.is_none()
+            && is_joined(&self.room, &self.left)
+        {
+            // Ignoring or unignoring someone makes the SDK clear the room's event cache;
+            // load a page immediately so the open chat recovers instead of waiting blank.
+            let timeline = self.timeline.clone();
+            let events = events.clone();
+            let left_clear = self.left.clone();
+            let in_thread = self.in_thread;
+            let generation = self.generation;
+            self.clear_paginators.spawn(async move {
+                if let Ok(true) = page_back(&timeline, !in_thread, &left_clear).await {
+                    let _ = events.send(MatrixEvent::Paginated {
+                        generation,
+                        reached_start: true,
+                    });
+                }
+            });
+        }
+        // What was made before a clear or a reset is not used after it. It would
+        // be right (the same item is the same message), but nothing is assumed
+        // of a timeline that started over, and it is rare.
+        if saw_clear {
+            self.reuse.forget();
+            let next = self.bridges.for_room(&self.room).await;
+            if next.networks != self.bridge.networks
+                && events
+                    .send(MatrixEvent::RoomBridges {
+                        room_id: self.room_id.clone(),
+                        networks: next.networks.clone(),
+                    })
+                    .is_err()
+            {
+                return false;
+            }
+            self.bridge = next;
+        }
+        self.fetch_replies(items);
+        true
+    }
+
+    async fn send_snapshot(
+        &mut self,
+        items: &Vector<Arc<TimelineItem>>,
+        events: &crate::matrix::MatrixEventTx,
+    ) -> bool {
+        let marks = self.unread(items).await;
+        let messages = prepare_messages(
+            &self.room,
+            items,
+            &self.own,
+            &self.ignored,
+            &self.own_room_names,
+            &self.bridge,
+            &self.bridges,
+            &mut self.readers,
+            &mut self.dedup,
+            &mut self.reuse,
+        )
+        .await;
+        events.send(self.snapshot(items, marks, messages)).is_ok()
+    }
+}
+
+impl ForwardHooks for RoomForwardHooks {
+    type Item = Arc<TimelineItem>;
+    type PinId = OwnedEventId;
+    type LiveDiff = Vec<VectorDiff<Arc<TimelineItem>>>;
+    type Typing = Vec<OwnedUserId>;
+
+    fn is_joined(&self) -> bool {
+        is_joined(&self.room, &self.left)
+    }
+
+    fn has_start(&self, items: &Vector<Self::Item>) -> bool {
+        self.detached.is_none() && start_loaded(items, self.thread.as_deref())
+    }
+
+    fn first_event(&self, items: &Vector<Self::Item>) -> Option<String> {
+        first_event_id(items)
+    }
+
+    async fn emit_snapshot(
+        &mut self,
+        items: &Vector<Self::Item>,
+        diff_flush: Option<(bool, bool)>,
+        events: &crate::matrix::MatrixEventTx,
+    ) -> bool {
+        if let Some((saw_clear, had_start)) = diff_flush
+            && !self
+                .apply_diff_flush(items, saw_clear, had_start, events)
+                .await
+        {
+            return false;
+        }
+        self.send_snapshot(items, events).await
+    }
+
+    async fn on_ignored_changed(
+        &mut self,
+        items: &Vector<Self::Item>,
+        pending_flush: Option<(bool, bool)>,
+        events: &crate::matrix::MatrixEventTx,
+    ) -> bool {
+        if !self.emit_snapshot(items, pending_flush, events).await {
+            return false;
+        }
+        let new_count = {
+            let ignored_set = self.ignored.borrow();
+            self.live_counter
+                .as_mut()
+                .and_then(|counter| counter.recheck_ignored(&ignored_set))
+        };
+        if let Some(count) = new_count
+            && events
+                .send(MatrixEvent::DetachedNew {
+                    generation: self.generation,
+                    count,
+                })
+                .is_err()
+        {
+            return false;
+        }
+        true
+    }
+
+    async fn on_own_refresh(
+        &mut self,
+        items: &Vector<Self::Item>,
+        pending_flush: Option<(bool, bool)>,
+        events: &crate::matrix::MatrixEventTx,
+    ) -> bool {
+        let lag = self.bridges.lag_epoch();
+        if lag != self.seen_lag {
+            self.seen_lag = lag;
+            if let Some(fetcher) = &self.bridge_fetcher {
+                fetcher.request(&self.room_id);
+            }
+        }
+        let next = self.bridges.for_room(&self.room).await;
+        if next.networks != self.bridge.networks
+            && events
+                .send(MatrixEvent::RoomBridges {
+                    room_id: self.room_id.clone(),
+                    networks: next.networks.clone(),
+                })
+                .is_err()
+        {
+            return false;
+        }
+        self.bridge = next;
+        self.emit_snapshot(items, pending_flush, events).await
+    }
+
+    async fn on_live_diffs(
+        &mut self,
+        diffs: Self::LiveDiff,
+        events: &crate::matrix::MatrixEventTx,
+    ) -> bool {
+        let new_count = {
+            let ignored_set = self.ignored.borrow();
+            self.live_counter
+                .as_mut()
+                .and_then(|counter| counter.apply_diffs(diffs, &ignored_set))
+        };
+        if let Some(count) = new_count
+            && events
+                .send(MatrixEvent::DetachedNew {
+                    generation: self.generation,
+                    count,
+                })
+                .is_err()
+        {
+            return false;
+        }
+        true
+    }
+
+    async fn on_typing(
+        &mut self,
+        users: Self::Typing,
+        events: &crate::matrix::MatrixEventTx,
+    ) -> bool {
+        let users: Vec<_> = users
+            .iter()
+            .filter(|u| !is_ignored_in(&self.ignored, u))
+            .collect();
+        // Named as their messages are: two people of the same name are told
+        // apart by their IDs.
+        let mut names = Vec::with_capacity(users.len());
+        for user in users {
+            names.push(super::search::member_name(&self.room, user).await);
+        }
+        events
+            .send(MatrixEvent::Typing {
+                generation: self.generation,
+                names,
+            })
+            .is_ok()
+    }
+}
+
+/// Sends the whole timeline to the UI whenever it changes, and who is typing.
+/// `thread`: the timeline is not the room's but that of the thread starting at this event.
+#[allow(clippy::too_many_arguments)]
+async fn forward(
+    room: Room,
+    timeline: Arc<Timeline>,
+    room_id: String,
+    generation: u64,
+    events: crate::matrix::MatrixEventTx,
+    thread: Option<String>,
+    read_marks: threads::ReadMarks,
+    detached: Option<DetachedForward>,
+    ignored: watch::Receiver<IgnoredSet>,
+    mut own_refresh: watch::Receiver<u64>,
+    own_room_names: super::people::OwnRoomNames,
+    bridges: super::bridge::BridgeStates,
+    bridge_fetcher: Option<super::bridge::BridgeFetcher>,
+    left: super::left::LeftRooms,
+    ctl: UnboundedReceiver<ForwardCtl>,
+) {
+    if !is_joined(&room, &left) {
+        return;
+    }
+    let in_thread = thread.is_some();
+    let own = room.own_user_id().to_owned();
+    let (items, changes) = timeline.subscribe().await;
+    let (live_counter, live_changes) = match detached.as_ref().and_then(|d| d.live.as_ref()) {
+        Some(live) => {
+            let (live_items, changes) = live.subscribe().await;
+            (
+                Some(LiveTailCounter::new(live_items)),
+                Some(Box::pin(changes)),
+            )
+        }
+        None => (None, None),
     };
-    fetch_replies(&items);
+    let (_typing_guard, typing) = room.subscribe_to_typing_notifications();
     // Mark current own_refresh seen before reading bridge state so any fetch completion
     // racing with `for_room` below still triggers `own_refresh.changed()` on first poll.
     let _ = own_refresh.borrow_and_update();
-    let mut seen_lag = bridges.lag_epoch();
-    let mut bridge = bridges.for_room(&room).await;
-    let marks = unread(&items, &ignored, &mut read_threads).await;
-    let messages = prepare_messages(
-        &room,
-        &items,
-        &own,
-        &ignored,
-        &own_room_names,
-        &bridge,
-        &bridges,
-        &mut readers,
-        &mut dedup,
-        &mut reuse,
-    )
-    .await;
-    if events.send(snapshot(&items, marks, messages)).is_err() {
+    let seen_lag = bridges.lag_epoch();
+    let bridge = bridges.for_room(&room).await;
+    let mut hooks = RoomForwardHooks {
+        room: room.clone(),
+        timeline,
+        room_id: room_id.clone(),
+        generation,
+        thread,
+        in_thread,
+        own,
+        read_marks,
+        detached,
+        live_counter,
+        ignored: ignored.clone(),
+        own_room_names,
+        bridges,
+        bridge,
+        bridge_fetcher,
+        seen_lag,
+        left,
+        readers: super::receipts::Names::default(),
+        dedup: super::convert::EventDedup::default(),
+        reuse: super::convert::Reuse::default(),
+        read_threads: threads::ReadThreads::default(),
+        asked: HashSet::new(),
+        reply_fetches: rt::JoinSet::new(),
+        clear_paginators: rt::JoinSet::new(),
+    };
+    hooks.fetch_replies(&items);
+    if !hooks.send_snapshot(&items, &events).await {
         return;
     }
     super::manage::emit_room_power(&events, &room).await;
     if events
         .send(MatrixEvent::RoomBridges {
             room_id: room_id.clone(),
-            networks: bridge.networks.clone(),
+            networks: hooks.bridge.networks.clone(),
         })
         .is_err()
     {
         return;
     }
-    if !is_joined(&room, &left) {
-        return;
-    }
-    let mut last_pinned: Vec<String> = match room.pinned_event_ids() {
-        Some(ids) => ids.into_iter().map(|id| id.to_string()).collect(),
-        None => room
-            .load_pinned_events()
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|id| id.to_string())
-            .collect(),
-    };
-    if events
-        .send(MatrixEvent::PinnedEvents {
-            room_id: room_id.clone(),
-            ids: last_pinned.clone(),
-        })
-        .is_err()
-    {
-        return;
-    }
+    let cached_pins = room.pinned_event_ids();
     let pin_stream = room.pinned_event_ids_stream();
-    pin_mut!(pin_stream);
-    let mut clear_paginators = rt::JoinSet::new();
-    loop {
-        tokio::select! {
-            diffs = changes.next() => {
-                let Some(diffs) = diffs else { return };
-                // Stop forwarding once the room is left/banned: a server such as Tuwunel
-                // can deliver the leave event in a `limited` sync update with a new
-                // `prev_batch`, which would otherwise emit a `TimelineReset` and make the
-                // UI ask for `/messages` on a left/forgotten room (403 Forbidden).
-                if !is_joined(&room, &left) {
-                    return;
-                }
-                // A subscriber that fell behind gets the whole list again as a `Reset` in
-                // place of the diffs it missed, a clear among them perhaps: taken as one.
-                let saw_clear = diffs
-                    .iter()
-                    .any(|diff| matches!(diff, VectorDiff::Clear | VectorDiff::Reset { .. }));
-                let had_start = detached.is_none() && start_loaded(&items, thread.as_deref());
-                for diff in diffs {
-                    diff.apply(&mut items);
-                }
-                // The SDK cleared the timeline, or the start that was loaded is gone (a
-                // clear with local echoes comes as removals): the interface forgets that
-                // the start was reached, which the timeline after this cannot tell it,
-                // since one that is not at the start says nothing of what came before.
-                // A sync that missed messages comes as a clear and the latest messages
-                // in one batch, so the timeline after it is not empty.
-                let reset = saw_clear
-                    || (had_start && !start_loaded(&items, thread.as_deref()));
-                // A slice around an event that the SDK reloads (it does so for every room
-                // when the ignore list changes) is back to its first window, with gaps on
-                // both sides again: what the pages had reached is forgotten, or the
-                // timeline after the reset would say start and end were still reached.
-                if reset && let Some(d) = &detached {
-                    d.reached_start.store(false, Ordering::Release);
-                    d.reached_end.store(false, Ordering::Release);
-                }
-                if reset
-                    && events
-                        .send(MatrixEvent::TimelineReset {
-                            room_id: room_id.clone(),
-                            generation,
-                        })
-                        .is_err()
-                {
-                    return;
-                }
-                while clear_paginators.try_join_next().is_some() {}
-                if saw_clear
-                    && items.is_empty()
-                    && detached.is_none()
-                    && is_joined(&room, &left)
-                {
-                    // Ignoring or unignoring someone makes the SDK clear the room's event cache;
-                    // load a page immediately so the open chat recovers instead of waiting blank.
-                    let timeline = timeline.clone();
-                    let events = events.clone();
-                    let left_clear = left.clone();
-                    clear_paginators.spawn(async move {
-                        if let Ok(true) = page_back(&timeline, !in_thread, &left_clear).await {
-                            let _ = events.send(MatrixEvent::Paginated {
-                                generation,
-                                reached_start: true,
-                            });
-                        }
-                    });
-                }
-                // What was made before a clear or a reset is not used after it. It would
-                // be right (the same item is the same message), but nothing is assumed
-                // of a timeline that started over, and it is rare.
-                if saw_clear {
-                    reuse.forget();
-                    let next = bridges.for_room(&room).await;
-                    if next.networks != bridge.networks
-                        && events
-                            .send(MatrixEvent::RoomBridges {
-                                room_id: room_id.clone(),
-                                networks: next.networks.clone(),
-                            })
-                            .is_err()
-                    {
-                        return;
-                    }
-                    bridge = next;
-                }
-                fetch_replies(&items);
-                let marks = unread(&items, &ignored, &mut read_threads).await;
-                let messages = prepare_messages(
-                    &room,
-                    &items,
-                    &own,
-                    &ignored,
-                    &own_room_names,
-                    &bridge,
-                    &bridges,
-                    &mut readers,
-                    &mut dedup,
-                    &mut reuse,
-                )
-                .await;
-                if events.send(snapshot(&items, marks, messages)).is_err() {
-                    return;
-                }
-            }
-            changed = ignored.changed() => {
-                if changed.is_err() {
-                    return;
-                }
-                let marks = unread(&items, &ignored, &mut read_threads).await;
-                let messages = prepare_messages(
-                    &room,
-                    &items,
-                    &own,
-                    &ignored,
-                    &own_room_names,
-                    &bridge,
-                    &bridges,
-                    &mut readers,
-                    &mut dedup,
-                    &mut reuse,
-                )
-                .await;
-                if events.send(snapshot(&items, marks, messages)).is_err() {
-                    return;
-                }
-                let new_count = {
-                    let ignored_set = ignored.borrow();
-                    live_counter
-                        .as_mut()
-                        .and_then(|counter| counter.recheck_ignored(&ignored_set))
-                };
-                if let Some(count) = new_count
-                    && events.send(MatrixEvent::DetachedNew { generation, count }).is_err()
-                {
-                    return;
-                }
-            }
-            changed = own_refresh.changed() => {
-                if changed.is_err() {
-                    return;
-                }
-                let lag = bridges.lag_epoch();
-                if lag != seen_lag {
-                    seen_lag = lag;
-                    if let Some(fetcher) = &bridge_fetcher {
-                        fetcher.request(&room_id);
-                    }
-                }
-                let next = bridges.for_room(&room).await;
-                if next.networks != bridge.networks
-                    && events
-                        .send(MatrixEvent::RoomBridges {
-                            room_id: room_id.clone(),
-                            networks: next.networks.clone(),
-                        })
-                        .is_err()
-                {
-                    return;
-                }
-                bridge = next;
-                let marks = unread(&items, &ignored, &mut read_threads).await;
-                let messages = prepare_messages(
-                    &room,
-                    &items,
-                    &own,
-                    &ignored,
-                    &own_room_names,
-                    &bridge,
-                    &bridges,
-                    &mut readers,
-                    &mut dedup,
-                    &mut reuse,
-                )
-                .await;
-                if events.send(snapshot(&items, marks, messages)).is_err() {
-                    return;
-                }
-            }
-            diffs = async {
-                match live_changes.as_mut() {
-                    Some(stream) => stream.next().await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                let Some(diffs) = diffs else {
-                    live_changes = None;
-                    continue;
-                };
-                let new_count = {
-                    let ignored_set = ignored.borrow();
-                    live_counter
-                        .as_mut()
-                        .and_then(|counter| counter.apply_diffs(diffs, &ignored_set))
-                };
-                if let Some(count) = new_count
-                    && events.send(MatrixEvent::DetachedNew { generation, count }).is_err()
-                {
-                    return;
-                }
-            }
-            users = typing.recv() => {
-                let users = match users {
-                    Ok(users) => users,
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(_) => return,
-                };
-                let users: Vec<_> = users
-                    .iter()
-                    .filter(|u| !is_ignored_in(&ignored, u))
-                    .collect();
-                // Named as their messages are: two people of the same name are told
-                // apart by their IDs.
-                let mut names = Vec::with_capacity(users.len());
-                for user in users {
-                    names.push(super::search::member_name(&room, user).await);
-                }
-                if events.send(MatrixEvent::Typing { generation, names }).is_err() {
-                    return;
-                }
-            }
-            pinned = pin_stream.next() => {
-                let Some(ids) = pinned else { continue };
-                let next: Vec<String> = ids.into_iter().map(|id| id.to_string()).collect();
-                if next != last_pinned {
-                    last_pinned = next.clone();
-                    if events
-                        .send(MatrixEvent::PinnedEvents {
-                            room_id: room_id.clone(),
-                            ids: next,
-                        })
-                        .is_err()
-                    {
-                        return;
-                    }
-                }
-            }
-        }
-    }
+    let pin_room = room;
+    run_forward_loop(
+        hooks,
+        room_id,
+        events,
+        items,
+        changes,
+        pin_stream,
+        cached_pins,
+        move || async move { pin_room.load_pinned_events().await.ok().flatten() },
+        ignored,
+        own_refresh,
+        live_changes,
+        Some(typing),
+        ctl,
+        LIVE_PAGE_DIFF_WAIT,
+    )
+    .await;
 }
 
 #[cfg(test)]
@@ -3696,7 +5311,11 @@ mod failed;
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
+
+    use super::ForwardHooks;
 
     /// The picker's choice becomes an `m.sticker` event: the pack's address and what
     /// it says about the file, with the name, made safe, as the event's text.
@@ -3750,15 +5369,1775 @@ mod tests {
         }
     }
 
+    /// A4-2: When `pin_stream` terminates (`None`), `next_diff_or_pin` disables the pin
+    /// branch instead of re-polling `Ready(None)` in a 100% CPU busy loop.
+    #[tokio::test]
+    async fn finite_pin_stream_ending_does_not_busy_spin() {
+        use std::pin::Pin;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::{Context, Poll};
+
+        use futures::stream;
+        use matrix_sdk_ui::eyeball_im::VectorDiff;
+
+        struct CountingPinStream {
+            polls: Arc<AtomicUsize>,
+            yielded: bool,
+            ended: bool,
+        }
+
+        impl futures::Stream for CountingPinStream {
+            type Item = Vec<String>;
+
+            fn poll_next(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Option<Self::Item>> {
+                assert!(
+                    !self.ended,
+                    "CountingPinStream must never be polled again after returning None"
+                );
+                self.polls.fetch_add(1, Ordering::SeqCst);
+                if !self.yielded {
+                    self.yielded = true;
+                    Poll::Ready(Some(vec!["$p1".to_owned()]))
+                } else {
+                    self.ended = true;
+                    Poll::Ready(None)
+                }
+            }
+        }
+
+        let polls = Arc::new(AtomicUsize::new(0));
+        let changes = stream::pending::<Vec<VectorDiff<u32>>>();
+        futures::pin_mut!(changes);
+        let pin_stream = CountingPinStream {
+            polls: Arc::clone(&polls),
+            yielded: false,
+            ended: false,
+        };
+        futures::pin_mut!(pin_stream);
+        let mut pin_open = true;
+        let mut initial_pins: Option<tokio::sync::oneshot::Receiver<Vec<String>>> = None;
+        let (_ctl_tx, mut ctl_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut ctl_open = true;
+
+        let first = super::next_diff_or_pin(
+            &mut changes,
+            None,
+            &mut pin_stream,
+            &mut pin_open,
+            &mut initial_pins,
+            &mut ctl_rx,
+            &mut ctl_open,
+        )
+        .await;
+        assert!(
+            matches!(first, super::DiffPinEvent::Pinned(ref ids) if ids == &["$p1"]),
+            "expected initial pin update"
+        );
+        assert!(pin_open);
+
+        // Next call sees `None` from `pin_stream`, flips `pin_open = false`, and parks on
+        // the pending `changes` stream without spinning (if `pin_open` were broken,
+        // `CountingPinStream` would panic immediately instead of hanging `cargo test`).
+        let parked = tokio::time::timeout(
+            Duration::from_millis(30),
+            super::next_diff_or_pin(
+                &mut changes,
+                None,
+                &mut pin_stream,
+                &mut pin_open,
+                &mut initial_pins,
+                &mut ctl_rx,
+                &mut ctl_open,
+            ),
+        )
+        .await;
+        assert!(
+            parked.is_err(),
+            "expected loop to park once pin_stream ended"
+        );
+        assert!(!pin_open, "pin_open must flip false when pin_stream ends");
+        assert_eq!(
+            polls.load(Ordering::SeqCst),
+            2,
+            "ended pin_stream must never be polled again after returning None"
+        );
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum TestForwardItem {
+        Event(String),
+        VirtualStart,
+    }
+
+    struct TestForwardHooks {
+        room_id: String,
+        generation: u64,
+        joined: Arc<AtomicBool>,
+        snapshots: Option<tokio::sync::mpsc::UnboundedSender<Vec<TestForwardItem>>>,
+        ignored_flushes: Arc<std::sync::atomic::AtomicUsize>,
+        own_refresh_flushes: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl TestForwardHooks {
+        fn new(generation: u64) -> Self {
+            Self {
+                room_id: "!r:example.org".to_owned(),
+                generation,
+                joined: Arc::new(AtomicBool::new(true)),
+                snapshots: None,
+                ignored_flushes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                own_refresh_flushes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            }
+        }
+
+        fn send_timeline(
+            &self,
+            items: &matrix_sdk_ui::eyeball_im::Vector<TestForwardItem>,
+            events: &crate::matrix::MatrixEventTx,
+        ) -> bool {
+            if let Some(tx) = &self.snapshots {
+                let _ = tx.send(items.iter().cloned().collect());
+            }
+            let messages = items
+                .iter()
+                .filter_map(|item| match item {
+                    TestForwardItem::Event(id) => Some(crate::model::Message {
+                        id: id.clone(),
+                        body: id.clone(),
+                        ..crate::model::Message::default()
+                    }),
+                    TestForwardItem::VirtualStart => None,
+                })
+                .collect();
+            events
+                .send(crate::matrix::MatrixEvent::Timeline {
+                    room_id: self.room_id.clone(),
+                    generation: self.generation,
+                    messages,
+                    reached_start: self.has_start(items),
+                    detached: None,
+                })
+                .is_ok()
+        }
+    }
+
+    impl super::ForwardHooks for TestForwardHooks {
+        type Item = TestForwardItem;
+        type PinId = String;
+        type LiveDiff = ();
+        type Typing = ();
+
+        fn is_joined(&self) -> bool {
+            self.joined.load(Ordering::Acquire)
+        }
+
+        fn has_start(&self, items: &matrix_sdk_ui::eyeball_im::Vector<Self::Item>) -> bool {
+            items
+                .iter()
+                .any(|item| matches!(item, TestForwardItem::VirtualStart))
+        }
+
+        fn first_event(
+            &self,
+            items: &matrix_sdk_ui::eyeball_im::Vector<Self::Item>,
+        ) -> Option<String> {
+            items.iter().find_map(|item| match item {
+                TestForwardItem::Event(id) => Some(id.clone()),
+                TestForwardItem::VirtualStart => None,
+            })
+        }
+
+        async fn emit_snapshot(
+            &mut self,
+            items: &matrix_sdk_ui::eyeball_im::Vector<Self::Item>,
+            _diff_flush: Option<(bool, bool)>,
+            events: &crate::matrix::MatrixEventTx,
+        ) -> bool {
+            self.send_timeline(items, events)
+        }
+
+        async fn on_ignored_changed(
+            &mut self,
+            items: &matrix_sdk_ui::eyeball_im::Vector<Self::Item>,
+            pending_flush: Option<(bool, bool)>,
+            events: &crate::matrix::MatrixEventTx,
+        ) -> bool {
+            if pending_flush.is_some() {
+                self.ignored_flushes.fetch_add(1, Ordering::SeqCst);
+            }
+            self.send_timeline(items, events)
+        }
+
+        async fn on_own_refresh(
+            &mut self,
+            items: &matrix_sdk_ui::eyeball_im::Vector<Self::Item>,
+            pending_flush: Option<(bool, bool)>,
+            events: &crate::matrix::MatrixEventTx,
+        ) -> bool {
+            if pending_flush.is_some() {
+                self.own_refresh_flushes.fetch_add(1, Ordering::SeqCst);
+            }
+            self.send_timeline(items, events)
+        }
+    }
+
+    /// 500 back-to-back diffs (including mixed Insert/Remove/Reset) driven through
+    /// `run_forward_loop` are drained via `now_or_never` and coalesced over
+    /// `TIMELINE_SETTLE` into < 10 snapshots with the exact final timeline state,
+    /// flushing on `Flush` and `ChangesClosed`.
+    #[tokio::test]
+    async fn forward_coalesces_500_diff_burst_into_few_snapshots_with_exact_final_state() {
+        use futures::stream;
+        use matrix_sdk_ui::eyeball_im::{Vector, VectorDiff};
+        use tokio::sync::mpsc::unbounded_channel;
+        use tokio::sync::watch;
+
+        async fn run_burst(yield_each: bool) -> Vec<Vec<TestForwardItem>> {
+            let (diff_tx, diff_rx) = unbounded_channel::<Vec<VectorDiff<TestForwardItem>>>();
+            let (snap_tx, mut snap_rx) = unbounded_channel::<Vec<TestForwardItem>>();
+            let (_ctl_tx, ctl_rx) = unbounded_channel();
+            let (events_tx, _events_rx) = crate::matrix::matrix_event_channel();
+            let (_ignored_tx, ignored_rx) = watch::channel(0u64);
+            let (_own_tx, own_rx) = watch::channel(0u64);
+
+            let mut hooks = TestForwardHooks::new(1);
+            hooks.snapshots = Some(snap_tx);
+            let forwarder =
+                tokio::spawn(async move {
+                    let changes = stream::unfold(diff_rx, |mut rx| async move {
+                        rx.recv().await.map(|v| (v, rx))
+                    });
+                    super::run_forward_loop(
+                        hooks,
+                        "!r:example.org".to_owned(),
+                        events_tx,
+                        Vector::new(),
+                        changes,
+                        stream::pending::<Vec<String>>(),
+                        Some(Vec::<String>::new()),
+                        || async { None },
+                        ignored_rx,
+                        own_rx,
+                        None::<stream::Pending<()>>,
+                        None,
+                        ctl_rx,
+                        super::LIVE_PAGE_DIFF_WAIT,
+                    )
+                    .await;
+                });
+
+            for i in 0..500u32 {
+                diff_tx
+                    .send(vec![VectorDiff::PushBack {
+                        value: TestForwardItem::Event(format!("$e{i}")),
+                    }])
+                    .unwrap();
+                if yield_each {
+                    tokio::task::yield_now().await;
+                }
+            }
+            // Mixed Insert / Remove burst at the tail to verify exact ordering.
+            diff_tx
+                .send(vec![
+                    VectorDiff::Insert {
+                        index: 0,
+                        value: TestForwardItem::Event("$tmp".to_owned()),
+                    },
+                    VectorDiff::Remove { index: 0 },
+                ])
+                .unwrap();
+            // Consumer pauses 50 ms before draining, then stream closes.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(diff_tx);
+            forwarder.await.unwrap();
+
+            let mut snapshots = Vec::new();
+            while let Ok(snap) = snap_rx.try_recv() {
+                snapshots.push(snap);
+            }
+            snapshots
+        }
+
+        let expected: Vec<TestForwardItem> = (0..500u32)
+            .map(|i| TestForwardItem::Event(format!("$e{i}")))
+            .collect();
+
+        // 1. Queued burst (`now_or_never` drain).
+        let queued = run_burst(false).await;
+        assert!(
+            !queued.is_empty() && queued.len() < 10,
+            "expected < 10 snapshots for 500 queued diffs, got {}",
+            queued.len()
+        );
+        assert_eq!(queued.last().unwrap(), &expected);
+
+        // 2. Yielded per-diff burst (`TimelineDue` settle window coalescing).
+        let yielded = run_burst(true).await;
+        assert!(
+            !yielded.is_empty() && yielded.len() < 10,
+            "expected < 10 snapshots for 500 yielded diffs, got {}",
+            yielded.len()
+        );
+        assert_eq!(yielded.last().unwrap(), &expected);
+    }
+
+    /// When `Paginated` arrives 5 ms after a held diff (well inside the 20 ms
+    /// `TIMELINE_SETTLE` window), routing it through `ForwardCtl::FlushAndEmit` in
+    /// `run_forward_loop` flushes the held `Timeline` snapshot strictly BEFORE `Paginated`
+    /// reaches the UI. Also verifies direct post-settle ready-diff flushing and
+    /// `ChangesClosed` flushing.
+    #[tokio::test]
+    async fn held_timeline_snapshot_flushes_strictly_before_paginated_answer() {
+        use futures::stream;
+        use matrix_sdk_ui::eyeball_im::{Vector, VectorDiff};
+        use tokio::sync::mpsc::unbounded_channel;
+        use tokio::sync::watch;
+
+        let (diff_tx, diff_rx) = unbounded_channel::<Vec<VectorDiff<TestForwardItem>>>();
+        let (ctl_tx, ctl_rx) = unbounded_channel();
+        let (events_tx, mut events_rx) = crate::matrix::matrix_event_channel();
+        let (_ignored_tx, ignored_rx) = watch::channel(0u64);
+        let (_own_tx, own_rx) = watch::channel(0u64);
+
+        let forwarder = tokio::spawn(async move {
+            let changes =
+                stream::unfold(
+                    diff_rx,
+                    |mut rx| async move { rx.recv().await.map(|v| (v, rx)) },
+                );
+            super::run_forward_loop(
+                TestForwardHooks::new(1),
+                "!r:example.org".to_owned(),
+                events_tx,
+                Vector::new(),
+                changes,
+                stream::pending::<Vec<String>>(),
+                Some(Vec::<String>::new()),
+                || async { None },
+                ignored_rx,
+                own_rx,
+                None::<stream::Pending<()>>,
+                None,
+                ctl_rx,
+                super::LIVE_PAGE_DIFF_WAIT,
+            )
+            .await;
+        });
+
+        // Initial cached pins emit on start-up.
+        let init_pins = tokio::time::timeout(Duration::from_secs(1), events_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            init_pins,
+            crate::matrix::MatrixEvent::PinnedEvents { .. }
+        ));
+
+        // 1. First diff emits immediately (starts the 20 ms settle window).
+        diff_tx
+            .send(vec![VectorDiff::PushBack {
+                value: TestForwardItem::Event("$e1".to_owned()),
+            }])
+            .unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(1), events_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            first,
+            crate::matrix::MatrixEvent::Timeline { ref messages, .. } if messages.len() == 1
+        ));
+
+        // 2. Second diff lands right after (held inside 20 ms settle window).
+        diff_tx
+            .send(vec![VectorDiff::PushBack {
+                value: TestForwardItem::Event("$e2".to_owned()),
+            }])
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+
+        // 3. `Paginated` arrives 5 ms after the held diff -> MUST flush Timeline(len=2) FIRST!
+        ctl_tx
+            .send(super::ForwardCtl::FlushAndEmit {
+                event: crate::matrix::MatrixEvent::Paginated {
+                    generation: 1,
+                    reached_start: false,
+                },
+                wait_for_diff: None,
+            })
+            .unwrap();
+
+        let second = tokio::time::timeout(Duration::from_secs(1), events_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let third = tokio::time::timeout(Duration::from_secs(1), events_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(
+                second,
+                crate::matrix::MatrixEvent::Timeline { ref messages, .. } if messages.len() == 2
+            ),
+            "held Timeline snapshot must arrive BEFORE Paginated, got {second:?}"
+        );
+        assert!(
+            matches!(
+                third,
+                crate::matrix::MatrixEvent::Paginated {
+                    generation: 1,
+                    reached_start: false,
+                }
+            ),
+            "expected Paginated immediately after flushed Timeline, got {third:?}"
+        );
+
+        // 4. Deterministic step: after the settle window expires (`due.pending() == false`),
+        // call `handle_forward_stream_event(DiffPinEvent::Ctl)` directly with a ready diff
+        // already buffered in `changes`. It MUST flush the drained diff's Timeline snapshot
+        // strictly before the Paginated answer.
+        {
+            let (d_tx, d_rx) = unbounded_channel::<Vec<VectorDiff<u32>>>();
+            let direct_changes =
+                stream::unfold(
+                    d_rx,
+                    |mut rx| async move { rx.recv().await.map(|v| (v, rx)) },
+                );
+            futures::pin_mut!(direct_changes);
+            let mut items: Vector<u32> = Vector::new();
+            let mut due = super::TimelineDue::default();
+            let mut deferred = None;
+            let t0 = crate::time::Instant::now();
+            assert!(due.note(t0, false, false));
+            let _ = due.take_emitted(t0);
+            let t1 = t0 + super::TIMELINE_SETTLE + Duration::from_millis(10);
+            d_tx.send(vec![VectorDiff::PushBack { value: 3 }]).unwrap();
+            let step = super::handle_forward_stream_event::<u32, _, Vec<String>>(
+                super::DiffPinEvent::Ctl(super::ForwardCtl::FlushAndEmit {
+                    event: crate::matrix::MatrixEvent::Paginated {
+                        generation: 1,
+                        reached_start: true,
+                    },
+                    wait_for_diff: None,
+                }),
+                &mut direct_changes,
+                &mut items,
+                &mut due,
+                &mut deferred,
+                |_| false,
+                |items| items.front().map(ToString::to_string),
+                t1,
+                super::LIVE_PAGE_DIFF_WAIT,
+            );
+            assert!(
+                step.flush_snapshot.is_some(),
+                "ready diff drained on post-settle FlushAndEmit must flush Timeline first"
+            );
+            assert_eq!(items.iter().copied().collect::<Vec<_>>(), vec![3]);
+            assert!(matches!(
+                step.emit_after.as_slice(),
+                [crate::matrix::MatrixEvent::Paginated {
+                    generation: 1,
+                    reached_start: true,
+                }]
+            ));
+        }
+
+        // 5. ChangesClosed with a held diff flushes that final diff before exiting.
+        diff_tx
+            .send(vec![VectorDiff::PushBack {
+                value: TestForwardItem::Event("$e4".to_owned()),
+            }])
+            .unwrap();
+        drop(diff_tx);
+        forwarder.await.unwrap();
+        let fourth = events_rx
+            .try_recv()
+            .expect("ChangesClosed must flush held diff");
+        assert!(matches!(
+            fourth,
+            crate::matrix::MatrixEvent::Timeline { ref messages, .. } if messages.len() == 3
+        ));
+    }
+
+    /// A live back-page's `PageEffectFence` waits specifically for a change to the earliest
+    /// real event item (skipping virtual items like `TimelineStart`):
+    /// - an unrelated `PushBack` after `Ctl` (even past the 20 ms settle window) does NOT
+    ///   release `Paginated`;
+    /// - an unrelated `PushBack` already held in the settle window when `Ctl` arrives
+    ///   flushes its `Timeline` while keeping `Paginated` deferred;
+    /// - a ready virtual `TimelineStart` on the final page still defers `Paginated` until
+    ///   the page's async `PushFront` events land 20 ms later;
+    /// - page diffs that already changed the earliest event BEFORE `Ctl` release `Paginated`
+    ///   immediately without waiting `LIVE_PAGE_DIFF_WAIT`;
+    /// - an empty page that produces no front-event change still releases after the safety
+    ///   backstop without wedging.
+    #[tokio::test]
+    async fn live_page_fence_waits_for_front_event_ignores_unrelated_diffs_handles_final_page_and_pre_ctl_diffs()
+     {
+        use futures::stream;
+        use matrix_sdk_ui::eyeball_im::{Vector, VectorDiff};
+        use tokio::sync::mpsc::unbounded_channel;
+        use tokio::sync::watch;
+
+        let (diff_tx, diff_rx) = unbounded_channel::<Vec<VectorDiff<TestForwardItem>>>();
+        let (ctl_tx, ctl_rx) = unbounded_channel();
+        let (events_tx, mut events_rx) = crate::matrix::matrix_event_channel();
+        let (_ignored_tx, ignored_rx) = watch::channel(0u64);
+        let (_own_tx, own_rx) = watch::channel(0u64);
+
+        let mut initial_items = Vector::new();
+        initial_items.push_back(TestForwardItem::Event("$e5".to_owned()));
+
+        let forwarder = tokio::spawn(async move {
+            let changes =
+                stream::unfold(
+                    diff_rx,
+                    |mut rx| async move { rx.recv().await.map(|v| (v, rx)) },
+                );
+            super::run_forward_loop(
+                TestForwardHooks::new(7),
+                "!r:example.org".to_owned(),
+                events_tx,
+                initial_items,
+                changes,
+                stream::pending::<Vec<String>>(),
+                Some(Vec::<String>::new()),
+                || async { None },
+                ignored_rx,
+                own_rx,
+                None::<stream::Pending<()>>,
+                None,
+                ctl_rx,
+                Duration::from_secs(2),
+            )
+            .await;
+        });
+
+        let init_pins = tokio::time::timeout(Duration::from_secs(1), events_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            init_pins,
+            crate::matrix::MatrixEvent::PinnedEvents { .. }
+        ));
+
+        // 1. Unrelated `PushBack` arriving AFTER `Ctl` (including when its settle timer
+        // fires) must NOT release the deferred `Paginated`.
+        ctl_tx
+            .send(super::ForwardCtl::FlushAndEmit {
+                event: crate::matrix::MatrixEvent::Paginated {
+                    generation: 7,
+                    reached_start: false,
+                },
+                wait_for_diff: Some(super::PageEffectFence {
+                    before_first_event: Some("$e5".to_owned()),
+                }),
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(
+            events_rx.try_recv().is_err(),
+            "live Paginated must wait for front-event diff"
+        );
+        // Send two live PushBacks so the second exercises the 20 ms settle timer while
+        // `deferred_emit` is still armed.
+        diff_tx
+            .send(vec![VectorDiff::PushBack {
+                value: TestForwardItem::Event("$live1".to_owned()),
+            }])
+            .unwrap();
+        diff_tx
+            .send(vec![VectorDiff::PushBack {
+                value: TestForwardItem::Event("$live2".to_owned()),
+            }])
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let mut saw_live_timeline = false;
+        while let Ok(ev) = events_rx.try_recv() {
+            assert!(
+                !matches!(ev, crate::matrix::MatrixEvent::Paginated { .. }),
+                "unrelated PushBack (or its settle flush) must NOT release Paginated early: {ev:?}"
+            );
+            if matches!(ev, crate::matrix::MatrixEvent::Timeline { .. }) {
+                saw_live_timeline = true;
+            }
+        }
+        assert!(
+            saw_live_timeline,
+            "unrelated PushBack must still render Timeline while Paginated waits"
+        );
+        // Now the back-page's PushFront arrives -> Timeline (starting with $e4) MUST land
+        // strictly BEFORE Paginated!
+        diff_tx
+            .send(vec![VectorDiff::PushFront {
+                value: TestForwardItem::Event("$e4".to_owned()),
+            }])
+            .unwrap();
+        let ev1 = tokio::time::timeout(Duration::from_secs(1), events_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let ev2 = tokio::time::timeout(Duration::from_secs(1), events_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(
+                ev1,
+                crate::matrix::MatrixEvent::Timeline { ref messages, .. }
+                    if messages.first().map(|m| m.id.as_str()) == Some("$e4")
+            ),
+            "Timeline with back-page front event must arrive BEFORE Paginated, got {ev1:?}"
+        );
+        assert!(
+            matches!(
+                ev2,
+                crate::matrix::MatrixEvent::Paginated {
+                    generation: 7,
+                    reached_start: false,
+                }
+            ),
+            "deferred Paginated must follow immediately after Timeline, got {ev2:?}"
+        );
+
+        // 2. Unrelated `PushBack` already held inside the 20 ms settle window when `Ctl`
+        // arrives flushes its held Timeline but STILL defers `Paginated` until `$e3` lands.
+        diff_tx
+            .send(vec![VectorDiff::PushBack {
+                value: TestForwardItem::Event("$live3".to_owned()),
+            }])
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        ctl_tx
+            .send(super::ForwardCtl::FlushAndEmit {
+                event: crate::matrix::MatrixEvent::Paginated {
+                    generation: 7,
+                    reached_start: false,
+                },
+                wait_for_diff: Some(super::PageEffectFence {
+                    before_first_event: Some("$e4".to_owned()),
+                }),
+            })
+            .unwrap();
+        let flushed_live = tokio::time::timeout(Duration::from_secs(1), events_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(flushed_live, crate::matrix::MatrixEvent::Timeline { .. }),
+            "held live diff must flush on Ctl, got {flushed_live:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            events_rx.try_recv().is_err(),
+            "flushing an unrelated held PushBack must NOT release Paginated early"
+        );
+        diff_tx
+            .send(vec![VectorDiff::PushFront {
+                value: TestForwardItem::Event("$e3".to_owned()),
+            }])
+            .unwrap();
+        let ev3 = tokio::time::timeout(Duration::from_secs(1), events_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let ev4 = tokio::time::timeout(Duration::from_secs(1), events_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            ev3,
+            crate::matrix::MatrixEvent::Timeline { ref messages, .. }
+                if messages.first().map(|m| m.id.as_str()) == Some("$e3")
+        ));
+        assert!(matches!(
+            ev4,
+            crate::matrix::MatrixEvent::Paginated {
+                generation: 7,
+                reached_start: false,
+            }
+        ));
+
+        // 3. Final page: a ready virtual `TimelineStart` item + async `PushFront("$e1")`
+        // 20 ms later must still deliver `Timeline` (with "$e1") strictly BEFORE
+        // `Paginated { reached_start: true }`.
+        diff_tx
+            .send(vec![VectorDiff::PushFront {
+                value: TestForwardItem::VirtualStart,
+            }])
+            .unwrap();
+        ctl_tx
+            .send(super::ForwardCtl::FlushAndEmit {
+                event: crate::matrix::MatrixEvent::Paginated {
+                    generation: 7,
+                    reached_start: true,
+                },
+                wait_for_diff: Some(super::PageEffectFence {
+                    before_first_event: Some("$e3".to_owned()),
+                }),
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        while let Ok(ev) = events_rx.try_recv() {
+            assert!(
+                !matches!(ev, crate::matrix::MatrixEvent::Paginated { .. }),
+                "virtual TimelineStart alone must NOT release final-page Paginated early: {ev:?}"
+            );
+        }
+        diff_tx
+            .send(vec![VectorDiff::Insert {
+                index: 1,
+                value: TestForwardItem::Event("$e1".to_owned()),
+            }])
+            .unwrap();
+        let ev5 = tokio::time::timeout(Duration::from_secs(1), events_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let ev6 = tokio::time::timeout(Duration::from_secs(1), events_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(
+                ev5,
+                crate::matrix::MatrixEvent::Timeline {
+                    ref messages,
+                    reached_start: true,
+                    ..
+                } if messages.first().map(|m| m.id.as_str()) == Some("$e1")
+            ),
+            "final-page Timeline with oldest event must arrive BEFORE Paginated, got {ev5:?}"
+        );
+        assert!(matches!(
+            ev6,
+            crate::matrix::MatrixEvent::Paginated {
+                generation: 7,
+                reached_start: true,
+            }
+        ));
+
+        // 4. Diffs applied BEFORE `Ctl` (after the settle window has elapsed so nothing is
+        // pending or ready) release `Paginated` promptly without waiting for the 2 s backstop.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        diff_tx
+            .send(vec![VectorDiff::Insert {
+                index: 1,
+                value: TestForwardItem::Event("$e0".to_owned()),
+            }])
+            .unwrap();
+        let pre_ctl_tl = tokio::time::timeout(Duration::from_secs(1), events_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            pre_ctl_tl,
+            crate::matrix::MatrixEvent::Timeline { ref messages, .. }
+                if messages.first().map(|m| m.id.as_str()) == Some("$e0")
+        ));
+        ctl_tx
+            .send(super::ForwardCtl::FlushAndEmit {
+                event: crate::matrix::MatrixEvent::Paginated {
+                    generation: 7,
+                    reached_start: false,
+                },
+                wait_for_diff: Some(super::PageEffectFence {
+                    before_first_event: Some("$e1".to_owned()),
+                }),
+            })
+            .unwrap();
+        let fast_ans = tokio::time::timeout(Duration::from_millis(500), events_rx.recv())
+            .await
+            .expect("diffs already applied before Ctl must release Paginated well before the 2 s backstop")
+            .unwrap();
+        assert!(matches!(
+            fast_ans,
+            crate::matrix::MatrixEvent::Paginated {
+                generation: 7,
+                reached_start: false,
+            }
+        ));
+
+        drop(diff_tx);
+        forwarder.await.unwrap();
+
+        // 5. Empty page producing no front-event change still releases via the safety
+        // backstop without wedging (tested with a dedicated short backstop).
+        let (diff_tx2, diff_rx2) = unbounded_channel::<Vec<VectorDiff<TestForwardItem>>>();
+        let (ctl_tx2, ctl_rx2) = unbounded_channel();
+        let (events_tx2, mut events_rx2) = crate::matrix::matrix_event_channel();
+        let (_ignored_tx2, ignored_rx2) = watch::channel(0u64);
+        let (_own_tx2, own_rx2) = watch::channel(0u64);
+        let mut init2 = Vector::new();
+        init2.push_back(TestForwardItem::Event("$e0".to_owned()));
+        let forwarder2 = tokio::spawn(async move {
+            let changes = stream::unfold(diff_rx2, |mut rx| async move {
+                rx.recv().await.map(|v| (v, rx))
+            });
+            super::run_forward_loop(
+                TestForwardHooks::new(7),
+                "!r:example.org".to_owned(),
+                events_tx2,
+                init2,
+                changes,
+                stream::pending::<Vec<String>>(),
+                Some(Vec::<String>::new()),
+                || async { None },
+                ignored_rx2,
+                own_rx2,
+                None::<stream::Pending<()>>,
+                None,
+                ctl_rx2,
+                Duration::from_millis(80),
+            )
+            .await;
+        });
+        let _ = tokio::time::timeout(Duration::from_secs(1), events_rx2.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        ctl_tx2
+            .send(super::ForwardCtl::FlushAndEmit {
+                event: crate::matrix::MatrixEvent::Paginated {
+                    generation: 7,
+                    reached_start: true,
+                },
+                wait_for_diff: Some(super::PageEffectFence {
+                    before_first_event: Some("$e0".to_owned()),
+                }),
+            })
+            .unwrap();
+        let bounded = tokio::time::timeout(Duration::from_secs(1), events_rx2.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            bounded,
+            crate::matrix::MatrixEvent::Paginated {
+                generation: 7,
+                reached_start: true,
+            }
+        ));
+        drop(diff_tx2);
+        forwarder2.await.unwrap();
+    }
+
+    /// A slow/stalled initial `load_pinned_events` fetch passed to `run_forward_loop` must
+    /// NOT block loop start-up or `ForwardCtl` pagination answers, and must still emit
+    /// `PinnedEvents` once the fetch resolves.
+    #[tokio::test]
+    async fn slow_initial_pin_load_does_not_block_forward_loop_or_pagination() {
+        use futures::stream;
+        use matrix_sdk_ui::eyeball_im::{Vector, VectorDiff};
+        use tokio::sync::mpsc::unbounded_channel;
+        use tokio::sync::watch;
+
+        let (diff_tx, diff_rx) = unbounded_channel::<Vec<VectorDiff<TestForwardItem>>>();
+        let (ctl_tx, ctl_rx) = unbounded_channel();
+        let (events_tx, mut events_rx) = crate::matrix::matrix_event_channel();
+        let (pin_tx, pin_rx) = tokio::sync::oneshot::channel::<Vec<String>>();
+        let (_ignored_tx, ignored_rx) = watch::channel(0u64);
+        let (_own_tx, own_rx) = watch::channel(0u64);
+
+        let forwarder = tokio::spawn(async move {
+            let changes =
+                stream::unfold(
+                    diff_rx,
+                    |mut rx| async move { rx.recv().await.map(|v| (v, rx)) },
+                );
+            super::run_forward_loop(
+                TestForwardHooks::new(3),
+                "!r:example.org".to_owned(),
+                events_tx,
+                Vector::new(),
+                changes,
+                stream::pending::<Vec<String>>(),
+                None,
+                move || async move { pin_rx.await.ok() },
+                ignored_rx,
+                own_rx,
+                None::<stream::Pending<()>>,
+                None,
+                ctl_rx,
+                super::LIVE_PAGE_DIFF_WAIT,
+            )
+            .await;
+        });
+
+        // Initial empty PinnedEvents arrives immediately without waiting on `pin_rx`.
+        let init = tokio::time::timeout(Duration::from_millis(150), events_rx.recv())
+            .await
+            .expect("run_forward_loop must not block start-up on slow initial pin load")
+            .unwrap();
+        assert!(matches!(
+            init,
+            crate::matrix::MatrixEvent::PinnedEvents { ref ids, .. } if ids.is_empty()
+        ));
+
+        // While initial pins are still pending (simulating a 502 retry), `ForwardCtl`
+        // pagination answers immediately.
+        ctl_tx
+            .send(super::ForwardCtl::FlushAndEmit {
+                event: crate::matrix::MatrixEvent::Paginated {
+                    generation: 3,
+                    reached_start: false,
+                },
+                wait_for_diff: None,
+            })
+            .unwrap();
+        let ev = tokio::time::timeout(Duration::from_millis(150), events_rx.recv())
+            .await
+            .expect("ForwardCtl must answer while initial pin fetch is still pending")
+            .unwrap();
+        assert!(matches!(
+            ev,
+            crate::matrix::MatrixEvent::Paginated {
+                generation: 3,
+                reached_start: false,
+            }
+        ));
+
+        // When the off-startup pin fetch finishes, `PinnedEvents` surfaces cleanly.
+        pin_tx.send(vec!["$pin1".to_owned()]).unwrap();
+        let pin_ev = tokio::time::timeout(Duration::from_millis(150), events_rx.recv())
+            .await
+            .expect("initial pins must surface when ready")
+            .unwrap();
+        assert!(matches!(
+            pin_ev,
+            crate::matrix::MatrixEvent::PinnedEvents { ref ids, .. } if ids == &["$pin1"]
+        ));
+
+        drop(diff_tx);
+        forwarder.await.unwrap();
+    }
+
+    /// Leaving a room while a live `Paginated` answer is deferred must flush that deferred
+    /// answer before `run_forward_loop` exits so the UI pagination spinner never wedges.
+    #[tokio::test]
+    async fn room_left_mid_page_flushes_deferred_paginated_before_forward_exits() {
+        use futures::stream;
+        use matrix_sdk_ui::eyeball_im::{Vector, VectorDiff};
+        use tokio::sync::mpsc::unbounded_channel;
+        use tokio::sync::watch;
+
+        let (diff_tx, diff_rx) = unbounded_channel::<Vec<VectorDiff<TestForwardItem>>>();
+        let (ctl_tx, ctl_rx) = unbounded_channel();
+        let (events_tx, mut events_rx) = crate::matrix::matrix_event_channel();
+        let (_ignored_tx, ignored_rx) = watch::channel(0u64);
+        let (_own_tx, own_rx) = watch::channel(0u64);
+
+        let hooks = TestForwardHooks::new(9);
+        let joined = Arc::clone(&hooks.joined);
+        let mut initial_items = Vector::new();
+        initial_items.push_back(TestForwardItem::Event("$e5".to_owned()));
+
+        let forwarder = tokio::spawn(async move {
+            let changes =
+                stream::unfold(
+                    diff_rx,
+                    |mut rx| async move { rx.recv().await.map(|v| (v, rx)) },
+                );
+            super::run_forward_loop(
+                hooks,
+                "!r:example.org".to_owned(),
+                events_tx,
+                initial_items,
+                changes,
+                stream::pending::<Vec<String>>(),
+                Some(Vec::<String>::new()),
+                || async { None },
+                ignored_rx,
+                own_rx,
+                None::<stream::Pending<()>>,
+                None,
+                ctl_rx,
+                super::LIVE_PAGE_DIFF_WAIT,
+            )
+            .await;
+        });
+
+        let _ = tokio::time::timeout(Duration::from_secs(1), events_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Defer a live back-page answer.
+        ctl_tx
+            .send(super::ForwardCtl::FlushAndEmit {
+                event: crate::matrix::MatrixEvent::Paginated {
+                    generation: 9,
+                    reached_start: false,
+                },
+                wait_for_diff: Some(super::PageEffectFence {
+                    before_first_event: Some("$e5".to_owned()),
+                }),
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(events_rx.try_recv().is_err());
+
+        // Room is left mid-page; the next stream event triggers the `!is_joined` exit.
+        joined.store(false, Ordering::Release);
+        diff_tx
+            .send(vec![VectorDiff::PushBack {
+                value: TestForwardItem::Event("$after_leave".to_owned()),
+            }])
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(1), forwarder)
+            .await
+            .expect("forward loop must exit promptly once room is left")
+            .unwrap();
+
+        let flushed = tokio::time::timeout(Duration::from_millis(100), events_rx.recv())
+            .await
+            .expect("deferred Paginated must flush when room leaves mid-page")
+            .unwrap();
+        assert!(matches!(
+            flushed,
+            crate::matrix::MatrixEvent::Paginated {
+                generation: 9,
+                reached_start: false,
+            }
+        ));
+    }
+
+    /// On exit the forwarder sends the answer it deferred, then every answer still queued
+    /// in `ctl`, in that order, and takes no more.
+    #[tokio::test]
+    async fn drain_ctl_on_exit_sends_the_deferred_answer_then_every_queued_one_in_order() {
+        use tokio::sync::mpsc::unbounded_channel;
+
+        let (ctl_tx, mut ctl_rx) = unbounded_channel();
+        let (events_tx, mut events_rx) = crate::matrix::matrix_event_channel();
+        let paginated = |generation| crate::matrix::MatrixEvent::Paginated {
+            generation,
+            reached_start: false,
+        };
+        for generation in [2, 3] {
+            ctl_tx
+                .send(super::ForwardCtl::FlushAndEmit {
+                    event: paginated(generation),
+                    wait_for_diff: None,
+                })
+                .unwrap();
+        }
+        ctl_tx.send(super::ForwardCtl::FlushNow).unwrap();
+        let mut deferred = Some((
+            paginated(1),
+            super::PageEffectFence {
+                before_first_event: None,
+            },
+            crate::time::Instant::now(),
+        ));
+        super::drain_ctl_on_exit(&mut ctl_rx, &mut deferred, &events_tx);
+
+        assert!(deferred.is_none());
+        let mut sent = Vec::new();
+        while let Ok(event) = events_rx.try_recv() {
+            match event {
+                crate::matrix::MatrixEvent::Paginated { generation, .. } => sent.push(generation),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!(sent, vec![1, 2, 3]);
+        assert!(
+            ctl_tx.send(super::ForwardCtl::FlushNow).is_err(),
+            "nothing more is taken once the forwarder is gone"
+        );
+    }
+
+    /// A plain flush (`NudgeSync`, a browser refocus) keeps a live page's deferred
+    /// answer until that page's diffs are in: it never comes before them.
+    #[tokio::test]
+    async fn a_plain_flush_never_releases_a_page_answer_before_the_pages_diffs() {
+        use futures::stream;
+        use matrix_sdk_ui::eyeball_im::{Vector, VectorDiff};
+        use tokio::sync::mpsc::unbounded_channel;
+        use tokio::sync::watch;
+
+        let (diff_tx, diff_rx) = unbounded_channel::<Vec<VectorDiff<TestForwardItem>>>();
+        let (ctl_tx, ctl_rx) = unbounded_channel();
+        let (events_tx, mut events_rx) = crate::matrix::matrix_event_channel();
+        let (_ignored_tx, ignored_rx) = watch::channel(0u64);
+        let (_own_tx, own_rx) = watch::channel(0u64);
+        let mut initial_items = Vector::new();
+        initial_items.push_back(TestForwardItem::Event("$e5".to_owned()));
+        let _forwarder = tokio::spawn(async move {
+            let changes =
+                stream::unfold(
+                    diff_rx,
+                    |mut rx| async move { rx.recv().await.map(|v| (v, rx)) },
+                );
+            super::run_forward_loop(
+                TestForwardHooks::new(9),
+                "!r:example.org".to_owned(),
+                events_tx,
+                initial_items,
+                changes,
+                stream::pending::<Vec<String>>(),
+                Some(Vec::<String>::new()),
+                || async { None },
+                ignored_rx,
+                own_rx,
+                None::<stream::Pending<()>>,
+                None,
+                ctl_rx,
+                Duration::from_secs(2),
+            )
+            .await;
+        });
+        let _pins = tokio::time::timeout(Duration::from_secs(1), events_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        ctl_tx
+            .send(super::ForwardCtl::FlushAndEmit {
+                event: crate::matrix::MatrixEvent::Paginated {
+                    generation: 9,
+                    reached_start: false,
+                },
+                wait_for_diff: Some(super::PageEffectFence {
+                    before_first_event: Some("$e5".to_owned()),
+                }),
+            })
+            .unwrap();
+        ctl_tx.send(super::ForwardCtl::FlushNow).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        while let Ok(event) = events_rx.try_recv() {
+            assert!(
+                !matches!(event, crate::matrix::MatrixEvent::Paginated { .. }),
+                "a plain flush must not release the page's answer early"
+            );
+        }
+
+        diff_tx
+            .send(vec![VectorDiff::PushFront {
+                value: TestForwardItem::Event("$e4".to_owned()),
+            }])
+            .unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(1), events_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(1), events_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(
+                first,
+                crate::matrix::MatrixEvent::Timeline { ref messages, .. }
+                    if messages.first().map(|m| m.id.as_str()) == Some("$e4")
+            ),
+            "the page's Timeline comes first, got {first:?}"
+        );
+        assert!(matches!(
+            second,
+            crate::matrix::MatrixEvent::Paginated { generation: 9, .. }
+        ));
+    }
+
+    /// A `ForwardCtl::FlushAndEmit` still queued in `ctl` when the forwarder exits (on
+    /// room-leave racing a diff in the same tick, or on a watch channel closing) is
+    /// drained and emitted so `loading_older` never wedges. (The two `select!` arms race
+    /// here, so this alone catches a missing drain only some of the time; the drain itself
+    /// is tested deterministically in
+    /// `drain_ctl_on_exit_sends_the_deferred_answer_then_every_queued_one_in_order`.)
+    #[tokio::test]
+    async fn queued_ctl_flush_and_emit_drains_on_every_forward_exit() {
+        use futures::stream;
+        use matrix_sdk_ui::eyeball_im::{Vector, VectorDiff};
+        use tokio::sync::mpsc::unbounded_channel;
+        use tokio::sync::watch;
+
+        // 1. Room left + diff + queued FlushAndEmit in the same tick.
+        let (diff_tx, diff_rx) = unbounded_channel::<Vec<VectorDiff<TestForwardItem>>>();
+        let (ctl_tx, ctl_rx) = unbounded_channel();
+        let (events_tx, mut events_rx) = crate::matrix::matrix_event_channel();
+        let (_ignored_tx, ignored_rx) = watch::channel(0u64);
+        let (_own_tx, own_rx) = watch::channel(0u64);
+
+        let hooks = TestForwardHooks::new(11);
+        let joined = Arc::clone(&hooks.joined);
+        let forwarder = tokio::spawn(async move {
+            let changes =
+                stream::unfold(
+                    diff_rx,
+                    |mut rx| async move { rx.recv().await.map(|v| (v, rx)) },
+                );
+            super::run_forward_loop(
+                hooks,
+                "!r:example.org".to_owned(),
+                events_tx,
+                Vector::new(),
+                changes,
+                stream::pending::<Vec<String>>(),
+                Some(Vec::<String>::new()),
+                || async { None },
+                ignored_rx,
+                own_rx,
+                None::<stream::Pending<()>>,
+                None,
+                ctl_rx,
+                Duration::from_secs(2),
+            )
+            .await;
+        });
+        let _ = tokio::time::timeout(Duration::from_secs(1), events_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        // Queue a FlushAndEmit, flip joined=false, and send a diff in the same tick so
+        // whichever select! arm runs first exits and MUST drain `ctl`.
+        joined.store(false, Ordering::Release);
+        ctl_tx
+            .send(super::ForwardCtl::FlushAndEmit {
+                event: crate::matrix::MatrixEvent::Paginated {
+                    generation: 11,
+                    reached_start: false,
+                },
+                wait_for_diff: None,
+            })
+            .unwrap();
+        diff_tx
+            .send(vec![VectorDiff::PushBack {
+                value: TestForwardItem::Event("$kicked".to_owned()),
+            }])
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), forwarder)
+            .await
+            .expect("forwarder must exit promptly after room leave")
+            .unwrap();
+        let mut saw_paginated = false;
+        while let Ok(ev) = events_rx.try_recv() {
+            if matches!(
+                ev,
+                crate::matrix::MatrixEvent::Paginated {
+                    generation: 11,
+                    reached_start: false,
+                }
+            ) {
+                saw_paginated = true;
+            }
+        }
+        assert!(
+            saw_paginated,
+            "queued FlushAndEmit must be drained even when diff arm sees !is_joined first"
+        );
+
+        // 2. Watch channel closes while a FlushAndEmit is queued in `ctl`.
+        let (_diff_tx2, diff_rx2) = unbounded_channel::<Vec<VectorDiff<TestForwardItem>>>();
+        let (ctl_tx2, ctl_rx2) = unbounded_channel();
+        let (events_tx2, mut events_rx2) = crate::matrix::matrix_event_channel();
+        let (ignored_tx2, ignored_rx2) = watch::channel(0u64);
+        let (_own_tx2, own_rx2) = watch::channel(0u64);
+        let forwarder2 = tokio::spawn(async move {
+            let changes = stream::unfold(diff_rx2, |mut rx| async move {
+                rx.recv().await.map(|v| (v, rx))
+            });
+            super::run_forward_loop(
+                TestForwardHooks::new(12),
+                "!r:example.org".to_owned(),
+                events_tx2,
+                Vector::new(),
+                changes,
+                stream::pending::<Vec<String>>(),
+                Some(Vec::<String>::new()),
+                || async { None },
+                ignored_rx2,
+                own_rx2,
+                None::<stream::Pending<()>>,
+                None,
+                ctl_rx2,
+                Duration::from_secs(2),
+            )
+            .await;
+        });
+        let _ = tokio::time::timeout(Duration::from_secs(1), events_rx2.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        ctl_tx2
+            .send(super::ForwardCtl::FlushAndEmit {
+                event: crate::matrix::MatrixEvent::Paginated {
+                    generation: 12,
+                    reached_start: true,
+                },
+                wait_for_diff: None,
+            })
+            .unwrap();
+        drop(ignored_tx2);
+        tokio::time::timeout(Duration::from_secs(1), forwarder2)
+            .await
+            .expect("forwarder must exit when ignored watch closes")
+            .unwrap();
+        let mut saw_paginated2 = false;
+        while let Ok(ev) = events_rx2.try_recv() {
+            if matches!(
+                ev,
+                crate::matrix::MatrixEvent::Paginated {
+                    generation: 12,
+                    reached_start: true,
+                }
+            ) {
+                saw_paginated2 = true;
+            }
+        }
+        assert!(
+            saw_paginated2,
+            "queued FlushAndEmit must be drained when ignored watch closes"
+        );
+    }
+
+    /// `ignored.changed()` and `own_refresh.changed()` inside `run_forward_loop` both
+    /// flush any held diff and emit a fresh `Timeline` snapshot.
+    #[tokio::test]
+    async fn forward_loop_flushes_pending_diffs_on_ignored_and_own_refresh() {
+        use futures::stream;
+        use matrix_sdk_ui::eyeball_im::{Vector, VectorDiff};
+        use tokio::sync::mpsc::unbounded_channel;
+        use tokio::sync::watch;
+
+        let (diff_tx, diff_rx) = unbounded_channel::<Vec<VectorDiff<TestForwardItem>>>();
+        let (_ctl_tx, ctl_rx) = unbounded_channel();
+        let (events_tx, mut events_rx) = crate::matrix::matrix_event_channel();
+        let (ignored_tx, ignored_rx) = watch::channel(0u64);
+        let (own_tx, own_rx) = watch::channel(0u64);
+
+        let hooks = TestForwardHooks::new(5);
+        let ignored_flushes = Arc::clone(&hooks.ignored_flushes);
+        let own_refresh_flushes = Arc::clone(&hooks.own_refresh_flushes);
+
+        let forwarder = tokio::spawn(async move {
+            let changes =
+                stream::unfold(
+                    diff_rx,
+                    |mut rx| async move { rx.recv().await.map(|v| (v, rx)) },
+                );
+            super::run_forward_loop(
+                hooks,
+                "!r:example.org".to_owned(),
+                events_tx,
+                Vector::new(),
+                changes,
+                stream::pending::<Vec<String>>(),
+                Some(Vec::<String>::new()),
+                || async { None },
+                ignored_rx,
+                own_rx,
+                None::<stream::Pending<()>>,
+                None,
+                ctl_rx,
+                super::LIVE_PAGE_DIFF_WAIT,
+            )
+            .await;
+        });
+
+        let _ = tokio::time::timeout(Duration::from_secs(1), events_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        // 1. First diff emits immediately (starts 20 ms settle window); second diff is held.
+        diff_tx
+            .send(vec![VectorDiff::PushBack {
+                value: TestForwardItem::Event("$e1".to_owned()),
+            }])
+            .unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(1), events_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            first,
+            crate::matrix::MatrixEvent::Timeline { ref messages, .. } if messages.len() == 1
+        ));
+        diff_tx
+            .send(vec![VectorDiff::PushBack {
+                value: TestForwardItem::Event("$e2".to_owned()),
+            }])
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(3)).await;
+
+        // Trigger ignored change while `$e2` is held -> flushes pending diff and emits len=2.
+        ignored_tx.send(1).unwrap();
+        let ev1 = tokio::time::timeout(Duration::from_secs(1), events_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            ev1,
+            crate::matrix::MatrixEvent::Timeline { ref messages, .. } if messages.len() == 2
+        ));
+        assert_eq!(ignored_flushes.load(Ordering::SeqCst), 1);
+
+        // 2. Third diff is held in the fresh settle window -> own_refresh flushes it too.
+        diff_tx
+            .send(vec![VectorDiff::PushBack {
+                value: TestForwardItem::Event("$e3".to_owned()),
+            }])
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(3)).await;
+        own_tx.send(1).unwrap();
+        let ev2 = tokio::time::timeout(Duration::from_secs(1), events_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            ev2,
+            crate::matrix::MatrixEvent::Timeline { ref messages, .. } if messages.len() == 3
+        ));
+        assert_eq!(own_refresh_flushes.load(Ordering::SeqCst), 1);
+
+        drop(diff_tx);
+        forwarder.await.unwrap();
+    }
+
+    /// `paginate_back_with_fence` captures the earliest real event BEFORE `page_back` runs
+    /// and attaches a `PageEffectFence` if and only if `page_back` succeeds on a joined
+    /// live timeline (skipping detached, threaded, left, and error cases).
+    #[tokio::test]
+    async fn paginate_back_with_fence_captures_first_event_before_paging_and_scopes_fence_to_joined_live_rooms()
+     {
+        use std::sync::Mutex;
+
+        // 1. Live + joined + Ok(false): captures BEFORE page_back mutates state.
+        let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let order_cap = Arc::clone(&order);
+        let order_page = Arc::clone(&order);
+        let (ev, fence) = super::paginate_back_with_fence(
+            true,
+            || true,
+            move || async move {
+                order_cap.lock().unwrap().push("capture");
+                Some("$e5".to_owned())
+            },
+            move || async move {
+                order_page.lock().unwrap().push("page_back");
+                Ok(false)
+            },
+            None,
+            11,
+        )
+        .await;
+        assert_eq!(*order.lock().unwrap(), vec!["capture", "page_back"]);
+        assert!(matches!(
+            ev,
+            crate::matrix::MatrixEvent::Paginated {
+                generation: 11,
+                reached_start: false,
+            }
+        ));
+        assert_eq!(
+            fence,
+            Some(super::PageEffectFence {
+                before_first_event: Some("$e5".to_owned()),
+            })
+        );
+
+        // 2. Live + joined + Ok(true) (final page) STILL attaches fence for async events.
+        let (ev, fence) = super::paginate_back_with_fence(
+            true,
+            || true,
+            || async { Some("$e3".to_owned()) },
+            || async { Ok(true) },
+            None,
+            12,
+        )
+        .await;
+        assert!(matches!(
+            ev,
+            crate::matrix::MatrixEvent::Paginated {
+                generation: 12,
+                reached_start: true,
+            }
+        ));
+        assert_eq!(
+            fence,
+            Some(super::PageEffectFence {
+                before_first_event: Some("$e3".to_owned()),
+            })
+        );
+
+        // 3. Live + left (`joined_after() == false`) omits the fence.
+        let (_, fence) = super::paginate_back_with_fence(
+            true,
+            || false,
+            || async { Some("$e3".to_owned()) },
+            || async { Ok(true) },
+            None,
+            13,
+        )
+        .await;
+        assert_eq!(fence, None);
+
+        // 4. Non-live (detached/threaded) skips capture, omits fence, and updates flag.
+        let detached_flag = Arc::new(AtomicBool::new(false));
+        let captured = Arc::new(AtomicBool::new(false));
+        let captured_check = Arc::clone(&captured);
+        let (ev, fence) = super::paginate_back_with_fence(
+            false,
+            || true,
+            move || async move {
+                captured_check.store(true, Ordering::SeqCst);
+                Some("$e1".to_owned())
+            },
+            || async { Ok(true) },
+            Some(Arc::clone(&detached_flag)),
+            14,
+        )
+        .await;
+        assert!(!captured.load(Ordering::SeqCst));
+        assert_eq!(fence, None);
+        assert!(detached_flag.load(Ordering::Acquire));
+        assert!(matches!(
+            ev,
+            crate::matrix::MatrixEvent::Paginated {
+                generation: 14,
+                reached_start: true,
+            }
+        ));
+
+        // 5. Panic-cleared error reports `reached_start: false` with no fence.
+        let (ev, fence) = super::paginate_back_with_fence(
+            true,
+            || true,
+            || async { Some("$e1".to_owned()) },
+            || async { Err(super::PageError::Panicked { cleared: true }) },
+            None,
+            15,
+        )
+        .await;
+        assert_eq!(fence, None);
+        assert!(matches!(
+            ev,
+            crate::matrix::MatrixEvent::Paginated {
+                generation: 15,
+                reached_start: false,
+            }
+        ));
+
+        // 6. Non-panic timeline error reports `PaginateFailed` without setting `detached_start`.
+        let err_detached = Arc::new(AtomicBool::new(false));
+        let (ev, fence) = super::paginate_back_with_fence(
+            false,
+            || true,
+            || async { Some("$e1".to_owned()) },
+            || async {
+                Err(super::PageError::Timeline(
+                    matrix_sdk_ui::timeline::Error::PaginationError(
+                        matrix_sdk_ui::timeline::PaginationError::NotSupported,
+                    ),
+                ))
+            },
+            Some(Arc::clone(&err_detached)),
+            16,
+        )
+        .await;
+        assert_eq!(fence, None);
+        assert!(!err_detached.load(Ordering::Acquire));
+        assert!(matches!(
+            ev,
+            crate::matrix::MatrixEvent::PaginateFailed { generation: 16 }
+        ));
+
+        // 7. Uncleared panic also reports `PaginateFailed` without setting `detached_start`.
+        let (ev, fence) = super::paginate_back_with_fence(
+            false,
+            || true,
+            || async { Some("$e1".to_owned()) },
+            || async { Err(super::PageError::Panicked { cleared: false }) },
+            Some(Arc::clone(&err_detached)),
+            17,
+        )
+        .await;
+        assert_eq!(fence, None);
+        assert!(!err_detached.load(Ordering::Acquire));
+        assert!(matches!(
+            ev,
+            crate::matrix::MatrixEvent::PaginateFailed { generation: 17 }
+        ));
+
+        // Privacy check: PageEffectFence Debug never prints event or transaction IDs.
+        let secret_fence = super::PageEffectFence {
+            before_first_event: Some("$secret-event-id:example.org".to_owned()),
+        };
+        let dbg = format!("{secret_fence:?}");
+        assert!(
+            !dbg.contains("secret-event-id"),
+            "PageEffectFence Debug must never leak event IDs: {dbg}"
+        );
+    }
+
+    /// A panic inside one parked cache-miss action reports `ActionFailed` for
+    /// that action and STILL executes subsequent actions parked behind it in FIFO order.
+    #[tokio::test]
+    async fn panicking_parked_action_reports_failure_and_still_runs_following_actions() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (events_tx, mut events_rx) = crate::matrix::matrix_event_channel();
+        let second_ran = Arc::new(AtomicBool::new(false));
+        let second_flag = Arc::clone(&second_ran);
+
+        type TestParkedWork =
+            Box<dyn FnOnce(()) -> matrix_sdk::BoxFuture<'static, anyhow::Result<()>> + Send>;
+        let actions: Vec<(&'static str, TestParkedWork)> = vec![
+            (
+                "Could not send",
+                Box::new(|()| Box::pin(async move { panic!("synthetic parked action panic") })),
+            ),
+            (
+                "Could not send",
+                Box::new(move |()| {
+                    Box::pin(async move {
+                        second_flag.store(true, Ordering::SeqCst);
+                        Ok(())
+                    })
+                }),
+            ),
+        ];
+
+        super::run_parked_actions_with(actions, (), events_tx).await;
+
+        assert!(
+            second_ran.load(Ordering::SeqCst),
+            "second parked action must still execute after first panics (L7)"
+        );
+        let ev = events_rx
+            .try_recv()
+            .expect("panicking parked action must emit ActionFailed");
+        assert!(
+            matches!(ev, crate::matrix::MatrixEvent::ActionFailed(ref msg) if msg.contains("Could not send")),
+            "expected ActionFailed for first action, got {ev:?}"
+        );
+        assert!(events_rx.try_recv().is_err());
+    }
+
+    /// Panics inside cache-miss room/standalone/event openers and edit-history,
+    /// thread-list, and date-lookup tasks emit their failure replies instead of wedging UI
+    /// loading states.
+    #[tokio::test]
+    async fn panicking_room_open_event_open_edit_history_threads_and_date_lookup_emit_fallbacks() {
+        let (open_tx, mut open_rx) = tokio::sync::mpsc::unbounded_channel();
+        super::run_guarded_open_room(open_tx.clone(), 42, "!a:x".to_owned(), |_, _| async {
+            panic!("synthetic room_opener panic");
+        })
+        .await;
+        assert!(matches!(
+            open_rx.try_recv(),
+            Ok(super::OpenedTimeline::LiveFailed {
+                generation: 42,
+                ref key,
+                ..
+            }) if key == "!a:x"
+        ));
+
+        super::run_guarded_standalone_build(open_tx.clone(), "!b:x".to_owned(), |_, _| async {
+            panic!("synthetic standalone_build panic");
+        })
+        .await;
+        assert!(matches!(
+            open_rx.try_recv(),
+            Ok(super::OpenedTimeline::CachedFailed { ref key, .. }) if key == "!b:x"
+        ));
+
+        super::run_guarded_open_event(open_tx, 99, |_| async {
+            panic!("synthetic event_opener panic");
+        })
+        .await;
+        assert!(matches!(
+            open_rx.try_recv(),
+            Ok(super::OpenedTimeline::Failed { generation: 99, .. })
+        ));
+
+        let (events_tx, mut events_rx) = crate::matrix::matrix_event_channel();
+        super::run_guarded_edit_history(11, events_tx.clone(), || async {
+            panic!("synthetic edit_history panic");
+        })
+        .await;
+        assert!(matches!(
+            events_rx.try_recv(),
+            Ok(crate::matrix::MatrixEvent::EditHistory {
+                request: 11,
+                result: Err(_),
+            })
+        ));
+
+        super::run_guarded_date_lookup(12, "!a:x".to_owned(), events_tx.clone(), || async {
+            panic!("synthetic date_lookup panic");
+        })
+        .await;
+        assert!(matches!(
+            events_rx.try_recv(),
+            Ok(crate::matrix::MatrixEvent::DateEvent {
+                request: 12,
+                ref room_id,
+                result: Err(crate::matrix::DateJumpError::Failed),
+            }) if room_id == "!a:x"
+        ));
+
+        super::run_guarded_list_threads("!a:x".to_owned(), 13, events_tx, || async {
+            panic!("synthetic list_threads panic");
+        })
+        .await;
+        assert!(matches!(
+            events_rx.try_recv(),
+            Ok(crate::matrix::MatrixEvent::ThreadsFailed {
+                ref room_id,
+                generation: 13,
+            }) if room_id == "!a:x"
+        ));
+    }
+
+    /// Coalescing preserves `saw_clear` and `had_start` across buffered batches so a
+    /// `TimelineReset` is never lost when a clear is followed immediately by new items.
+    #[test]
+    fn timeline_due_preserves_clear_and_had_start_across_coalesced_batches() {
+        let t0 = crate::time::Instant::now();
+        let mut due = super::TimelineDue::default();
+
+        // First diff emits immediately.
+        assert!(due.note(t0, false, false));
+        assert_eq!(due.take_emitted(t0), (false, false));
+
+        // 2 ms later: clear arrives while start was loaded -> buffered.
+        let t1 = t0 + Duration::from_millis(2);
+        assert!(!due.note(t1, true, true));
+        assert!(due.pending());
+
+        // 5 ms later: follow-up batch without clear and without start -> buffered, keeping flags.
+        let t2 = t0 + Duration::from_millis(5);
+        assert!(!due.note(t2, false, false));
+        assert!(due.pending());
+
+        // Flush consumes the preserved flags.
+        let (saw_clear, had_start) = due.take_emitted(t0 + super::TIMELINE_SETTLE);
+        assert!(saw_clear, "saw_clear must survive coalescing");
+        assert!(
+            had_start,
+            "had_start from before first buffered diff must survive"
+        );
+        assert!(!due.pending());
+    }
+
     /// The session's timelines, for a client of the stand-in server.
     fn timelines_of(
         client: matrix_sdk::Client,
         left: &crate::matrix::left::LeftRooms,
-    ) -> (
-        super::Timelines,
-        tokio::sync::mpsc::UnboundedReceiver<crate::matrix::MatrixEvent>,
-    ) {
-        let (events, received) = tokio::sync::mpsc::unbounded_channel();
+    ) -> (super::Timelines, crate::matrix::MatrixEventRx) {
+        let (events, received) = crate::matrix::matrix_event_channel();
         let (_, ignored) = tokio::sync::watch::channel(super::IgnoredSet::default());
         let (_, own_refresh) = tokio::sync::watch::channel(0);
         let timelines = super::Timelines::new(
@@ -3770,6 +7149,159 @@ mod tests {
             left.clone(),
         );
         (timelines, received)
+    }
+
+    /// A message whose room's timeline cannot be built is answered as not sent, once,
+    /// with the reason the build gave, so that the toast says why. Before, a toast said
+    /// why, and then the dropped work answered that the connection stopped.
+    #[tokio::test]
+    async fn a_message_whose_timeline_cannot_be_built_is_not_sent_for_the_real_reason() {
+        use crate::matrix::spaces::fake;
+        use crate::matrix::{MatrixCmd, MatrixEvent};
+
+        let server = fake::Server::answering(
+            serde_json::json!({ "join": { "!a:localhost": fake::joined(false, vec![]) } }),
+            Box::new(|_| None),
+        )
+        .await;
+        let client = fake::client(&server).await;
+        let (mut timelines, mut events) =
+            timelines_of(client, &crate::matrix::left::LeftRooms::default());
+        timelines
+            .handle(MatrixCmd::Send {
+                send: 4,
+                room_id: "!a:localhost".to_owned(),
+                message: crate::format::parse("hello"),
+                reply_to: None,
+            })
+            .await;
+        // Its timeline is being built: the build fails.
+        assert!(timelines.pending_builds.contains_key("!a:localhost"));
+        timelines
+            .on_opened(super::OpenedTimeline::CachedFailed {
+                key: "!a:localhost".to_owned(),
+                error: anyhow::anyhow!("the stand-in build failed"),
+            })
+            .await;
+
+        let mut answers = Vec::new();
+        while let Ok(answer) = events.try_recv() {
+            answers.push(answer);
+        }
+        match answers.as_slice() {
+            [MatrixEvent::TextNotSent { send: 4, reason }] => {
+                assert_eq!(reason, "Could not send: the stand-in build failed");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Timelines dropped by a panic's unwind (a worker that crashes) tell the app so
+    /// before the work they hold answers what it owed: the message parked behind a build
+    /// answers after the word that the worker crashes, and the crash's rescue gives it
+    /// back with the others. Dropped without a panic, they say nothing of a crash.
+    #[tokio::test]
+    async fn timelines_dropped_by_a_panic_tell_of_the_crash_before_their_work_answers() {
+        use crate::matrix::spaces::fake;
+        use crate::matrix::{MatrixCmd, MatrixEvent};
+
+        for panics in [true, false] {
+            let server = fake::Server::answering(
+                serde_json::json!({ "join": { "!a:localhost": fake::joined(false, vec![]) } }),
+                Box::new(|_| None),
+            )
+            .await;
+            let client = fake::client(&server).await;
+            let (mut timelines, mut events) =
+                timelines_of(client, &crate::matrix::left::LeftRooms::default());
+            timelines
+                .handle(MatrixCmd::Send {
+                    send: 4,
+                    room_id: "!a:localhost".to_owned(),
+                    message: crate::format::parse("hello"),
+                    reply_to: None,
+                })
+                .await;
+            assert!(timelines.pending_builds.contains_key("!a:localhost"));
+            if panics {
+                let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    let _held = timelines;
+                    panic!("synthetic worker panic");
+                }));
+                assert!(unwound.is_err());
+            } else {
+                drop(timelines);
+            }
+
+            let mut told = Vec::new();
+            while let Ok(event) = events.try_recv() {
+                told.push(event);
+            }
+            if panics {
+                assert!(
+                    matches!(
+                        told.as_slice(),
+                        [
+                            MatrixEvent::WorkerCrashing,
+                            MatrixEvent::TextNotSent { send: 4, .. }
+                        ]
+                    ),
+                    "{told:?}"
+                );
+            } else {
+                assert!(
+                    matches!(told.as_slice(), [MatrixEvent::TextNotSent { send: 4, .. }]),
+                    "{told:?}"
+                );
+            }
+        }
+    }
+
+    /// A worker that panics drops its timelines without stopping them first: the tasks
+    /// they hold by a handle alone (the threads popup's list, an edit's history) end all
+    /// the same, and do not run on against the session that is gone.
+    #[tokio::test]
+    async fn timelines_dropped_without_a_stop_end_the_tasks_they_started() {
+        struct Ends(Arc<AtomicBool>);
+        impl Drop for Ends {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let waits_for_ever = |ended: &Arc<AtomicBool>| {
+            let ends = Ends(Arc::clone(ended));
+            crate::rt::spawn(async move {
+                let _ends = ends;
+                std::future::pending::<()>().await;
+            })
+        };
+        // Nothing is asked of the server.
+        let client = matrix_sdk::Client::builder()
+            .homeserver_url("http://127.0.0.1:1")
+            .build()
+            .await
+            .unwrap();
+        let (mut timelines, _events) =
+            timelines_of(client, &crate::matrix::left::LeftRooms::default());
+        let lister = Arc::new(AtomicBool::new(false));
+        let history = Arc::new(AtomicBool::new(false));
+        timelines.thread_lister = Some(waits_for_ever(&lister));
+        timelines.edit_history = Some(waits_for_ever(&history));
+
+        drop(timelines);
+
+        let ended = tokio::time::timeout(Duration::from_secs(5), async {
+            while !(lister.load(Ordering::SeqCst) && history.load(Ordering::SeqCst)) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(
+            ended.is_ok(),
+            "a task of the dropped timelines runs on: list {}, history {}",
+            lister.load(Ordering::SeqCst),
+            history.load(Ordering::SeqCst)
+        );
     }
 
     /// The futures of handling a command stay small, and with them the stack it takes.
@@ -3802,7 +7334,7 @@ mod tests {
         let (mut timelines, _events) =
             timelines_of(client, &crate::matrix::left::LeftRooms::default());
 
-        let handle = timelines.handle(MatrixCmd::InThread {
+        let handle = timelines.handle_in_session(MatrixCmd::InThread {
             root: "$root:localhost".into(),
             command: Box::new(MatrixCmd::CloseRoom),
         });
@@ -3820,6 +7352,235 @@ mod tests {
                 "the future of Timelines::{what} is {size} bytes, over {TIMELINE}: is the SDK's build on the heap?"
             );
         }
+    }
+
+    /// A4-8: On a cache miss, `OpenRoom` starts building the SDK timeline off the worker
+    /// loop (`room_opener`) and returns immediately; `CloseRoom` cancels an in-flight open,
+    /// and a subsequent `OpenRoom` for the now-cached room hits cache synchronously.
+    #[tokio::test]
+    async fn open_room_cache_miss_runs_off_loop_and_cancels_on_close() {
+        use crate::matrix::MatrixCmd;
+        use crate::matrix::left::{LeftRooms, testing::Server};
+        use matrix_sdk::ruma::room_id;
+
+        let room = room_id!("!offloop:localhost");
+        let client = Server {
+            joined: vec![room.as_str()],
+            ..Server::default()
+        }
+        .client()
+        .await;
+        let left = LeftRooms::default();
+        let (mut timelines, _events) = timelines_of(client, &left);
+
+        // 1. Cache miss returns immediately with `room_opener` in flight and `active` still None.
+        timelines
+            .handle_in_session(MatrixCmd::OpenRoom {
+                room_id: room.to_string(),
+                generation: 1,
+            })
+            .await;
+        assert!(
+            timelines.room_opener.is_some(),
+            "cache-miss OpenRoom must offload timeline build to room_opener"
+        );
+        assert!(timelines.active.is_none());
+
+        // 2. Cancelling with CloseRoom clears `room_opener` and drops any stale reply.
+        timelines.handle_in_session(MatrixCmd::CloseRoom).await;
+        assert!(timelines.room_opener.is_none());
+        assert!(timelines.pending_open_room.is_none());
+
+        // 3. Re-opening and settling caches the timeline and starts the live forwarder.
+        timelines
+            .handle_in_session(MatrixCmd::OpenRoom {
+                room_id: room.to_string(),
+                generation: 2,
+            })
+            .await;
+        assert!(timelines.room_opener.is_some());
+        timelines.settle_open().await;
+        assert!(timelines.room_opener.is_none());
+        assert!(
+            timelines
+                .active
+                .as_ref()
+                .is_some_and(|a| a.room_id == room.as_str() && a.generation == 2)
+        );
+        assert!(timelines.forwarder.is_some());
+
+        // 4. Second open for the same room hits the cache synchronously without `room_opener`.
+        timelines
+            .handle_in_session(MatrixCmd::OpenRoom {
+                room_id: room.to_string(),
+                generation: 3,
+            })
+            .await;
+        assert!(
+            timelines.room_opener.is_none(),
+            "cache-hit OpenRoom must start synchronously without spawning room_opener"
+        );
+        assert!(
+            timelines
+                .active
+                .as_ref()
+                .is_some_and(|a| a.room_id == room.as_str() && a.generation == 3)
+        );
+    }
+
+    /// Actions arriving during a cache-miss `OpenRoom` park behind the single
+    /// in-flight build and execute strictly in FIFO order on that same `Arc<Timeline>`,
+    /// so two quick sends cannot race or build parallel timelines.
+    #[tokio::test]
+    async fn pending_open_parks_actions_in_strict_fifo_order() {
+        use std::sync::{Arc, Mutex};
+
+        use crate::matrix::MatrixCmd;
+        use crate::matrix::left::{LeftRooms, testing::Server};
+        use crate::rt;
+        use matrix_sdk::ruma::room_id;
+
+        let room = room_id!("!fifo:localhost");
+        let client = Server {
+            joined: vec![room.as_str()],
+            ..Server::default()
+        }
+        .client()
+        .await;
+        let left = LeftRooms::default();
+        let (mut timelines, _events) = timelines_of(client, &left);
+
+        // Start a cache-miss OpenRoom so `room_opener` is in flight.
+        timelines
+            .handle_in_session(MatrixCmd::OpenRoom {
+                room_id: room.to_string(),
+                generation: 1,
+            })
+            .await;
+        assert!(timelines.room_opener.is_some());
+
+        let order = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let ptrs = Arc::new(Mutex::new(Vec::<usize>::new()));
+
+        // Action 1 sleeps 20 ms before recording; action 2 records immediately. Without
+        // strict FIFO queueing behind `pending_open_room`, action 2 would overtake action 1
+        // and build a second `Timeline`.
+        let (o1, p1) = (Arc::clone(&order), Arc::clone(&ptrs));
+        timelines
+            .with_timeline(room.as_str(), "Could not send", move |tl| async move {
+                rt::sleep(Duration::from_millis(20)).await;
+                p1.lock().unwrap().push(Arc::as_ptr(&tl) as usize);
+                o1.lock().unwrap().push(1);
+                Ok(())
+            })
+            .await;
+        let (o2, p2) = (Arc::clone(&order), Arc::clone(&ptrs));
+        timelines
+            .with_timeline(room.as_str(), "Could not send", move |tl| async move {
+                p2.lock().unwrap().push(Arc::as_ptr(&tl) as usize);
+                o2.lock().unwrap().push(2);
+                Ok(())
+            })
+            .await;
+
+        let pending = timelines
+            .pending_builds
+            .get(room.as_str())
+            .expect("actions must park behind pending_open_room");
+        assert_eq!(pending.actions.len(), 2);
+        assert!(
+            pending.standalone_task.is_none(),
+            "must reuse PendingOpenRoom build instead of spawning a second build"
+        );
+
+        timelines.settle_open().await;
+        while timelines.actions.join_next().await.is_some() {}
+
+        assert_eq!(*order.lock().unwrap(), vec![1, 2]);
+        let seen_ptrs = ptrs.lock().unwrap();
+        assert_eq!(seen_ptrs.len(), 2);
+        assert_eq!(
+            seen_ptrs[0], seen_ptrs[1],
+            "both parked actions must run on the exact same built Timeline"
+        );
+    }
+
+    /// `next_background` observes a panicking timeline forwarder,
+    /// `ForwarderPanicked` / `ForwarderRestartDue` restarts it with bounded retries, and
+    /// exhausting the budget reports `MatrixEvent::ActionFailed` visibly.
+    #[tokio::test]
+    async fn forwarder_panic_restarts_and_reports_exhaustion() {
+        use super::TimelineBackground;
+        use crate::matrix::MatrixCmd;
+        use crate::matrix::left::{LeftRooms, testing::Server};
+        use crate::rt;
+        use matrix_sdk::ruma::room_id;
+
+        let room = room_id!("!fwdpanic:localhost");
+        let client = Server {
+            joined: vec![room.as_str()],
+            ..Server::default()
+        }
+        .client()
+        .await;
+        let left = LeftRooms::default();
+        let (mut timelines, mut events) = timelines_of(client, &left);
+
+        timelines
+            .handle_in_session(MatrixCmd::OpenRoom {
+                room_id: room.to_string(),
+                generation: 1,
+            })
+            .await;
+        timelines.settle_open().await;
+        assert!(timelines.forwarder.is_some());
+
+        // Replace forwarder with a panicking task and verify `next_background` catches it.
+        if let Some(old) = timelines.forwarder.take() {
+            old.abort();
+        }
+        timelines.forwarder = Some(rt::spawn(async {
+            panic!("synthetic forwarder panic");
+        }));
+        let bg = timelines.next_background().await;
+        assert!(matches!(bg, TimelineBackground::ForwarderPanicked));
+
+        timelines.on_background(bg).await;
+        assert_eq!(timelines.forwarder_restarts, 1);
+        assert!(timelines.forwarder_restart_at.is_some());
+
+        // Simulate restart timer firing: forwarder is restored and restart count kept.
+        timelines.forwarder_restart_at = None;
+        timelines
+            .on_background(TimelineBackground::ForwarderRestartDue)
+            .await;
+        assert!(timelines.forwarder.is_some());
+        assert_eq!(timelines.forwarder_restarts, 1);
+
+        // Drive past the 3-restart budget and assert visible `ActionFailed`.
+        timelines
+            .on_background(TimelineBackground::ForwarderPanicked)
+            .await;
+        timelines
+            .on_background(TimelineBackground::ForwarderPanicked)
+            .await;
+        assert_eq!(timelines.forwarder_restarts, 3);
+        timelines
+            .on_background(TimelineBackground::ForwarderPanicked)
+            .await;
+
+        let mut saw_stopped = false;
+        while let Ok(ev) = events.try_recv() {
+            if let MatrixEvent::ActionFailed(msg) = ev
+                && msg.contains("Live updates stopped")
+            {
+                saw_stopped = true;
+            }
+        }
+        assert!(
+            saw_stopped,
+            "exhausting forwarder restarts must emit ActionFailed"
+        );
     }
 
     #[tokio::test]
@@ -4110,7 +7871,7 @@ mod tests {
         client.sync_once(SyncSettings::default()).await.unwrap();
 
         let left = LeftRooms::default();
-        let (event_tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let (event_tx, mut events) = crate::matrix::matrix_event_channel();
         // Keep the watch senders alive so `forward` stays in its select loop.
         let (_ignored_tx, ignored) = tokio::sync::watch::channel(super::IgnoredSet::default());
         let (_own_refresh_tx, own_refresh) = tokio::sync::watch::channel(0);
@@ -4242,9 +8003,9 @@ mod tests {
     async fn a_command_for_another_thread_keeps_the_shown_thread() {
         use std::sync::Arc;
 
+        use crate::matrix::MatrixCmd;
         use crate::matrix::left::LeftRooms;
         use crate::matrix::spaces::fake;
-        use crate::matrix::{MatrixCmd, MatrixEvent};
         use matrix_sdk::authentication::SessionTokens;
         use matrix_sdk::authentication::matrix::MatrixSession;
         use matrix_sdk::{AuthSession, Client, SessionMeta};
@@ -4308,7 +8069,7 @@ mod tests {
             .unwrap();
         client.sync_once(SyncSettings::default()).await.unwrap();
 
-        let (event_tx, _events) = tokio::sync::mpsc::unbounded_channel::<MatrixEvent>();
+        let (event_tx, _events) = crate::matrix::matrix_event_channel();
         let (_ignored_tx, ignored) = tokio::sync::watch::channel(super::IgnoredSet::default());
         let (_own_refresh_tx, own_refresh) = tokio::sync::watch::channel(0);
         let mut timelines = super::Timelines::new(
@@ -4441,7 +8202,7 @@ mod tests {
 
         let (mut timelines, mut events, _watches) =
             live_timelines_of(client.clone(), &LeftRooms::default());
-        let wait_body = async |events: &mut tokio::sync::mpsc::UnboundedReceiver<MatrixEvent>,
+        let wait_body = async |events: &mut crate::matrix::MatrixEventRx,
                                want_room: &str,
                                want_gen: u64,
                                needle: &str| {
@@ -4558,13 +8319,13 @@ mod tests {
         left: &crate::matrix::left::LeftRooms,
     ) -> (
         super::Timelines,
-        tokio::sync::mpsc::UnboundedReceiver<crate::matrix::MatrixEvent>,
+        crate::matrix::MatrixEventRx,
         (
             tokio::sync::watch::Sender<super::IgnoredSet>,
             tokio::sync::watch::Sender<u64>,
         ),
     ) {
-        let (events, received) = tokio::sync::mpsc::unbounded_channel();
+        let (events, received) = crate::matrix::matrix_event_channel();
         let (ignored_tx, ignored) = tokio::sync::watch::channel(super::IgnoredSet::default());
         let (own_refresh_tx, own_refresh) = tokio::sync::watch::channel(0);
         let timelines = super::Timelines::new(
@@ -4608,7 +8369,7 @@ mod tests {
     }
 
     async fn wait_for_timeline(
-        events: &mut tokio::sync::mpsc::UnboundedReceiver<crate::matrix::MatrixEvent>,
+        events: &mut crate::matrix::MatrixEventRx,
         want_room: &str,
         want_gen: u64,
         needle: &str,
@@ -4642,7 +8403,7 @@ mod tests {
     }
 
     async fn wait_for_restored_timeline(
-        events: &mut tokio::sync::mpsc::UnboundedReceiver<crate::matrix::MatrixEvent>,
+        events: &mut crate::matrix::MatrixEventRx,
         want_room: &str,
         want_gen: u64,
         needle: &str,
@@ -5477,7 +9238,7 @@ mod tests {
         crate::matrix::spaces::fake::Server,
         matrix_sdk::Client,
         super::Timelines,
-        tokio::sync::mpsc::UnboundedReceiver<crate::matrix::MatrixEvent>,
+        crate::matrix::MatrixEventRx,
         (
             tokio::sync::watch::Sender<super::IgnoredSet>,
             tokio::sync::watch::Sender<u64>,
@@ -5494,7 +9255,7 @@ mod tests {
 
     /// The first timeline of `room` under `generation` that `ready` accepts.
     pub(super) async fn timeline_where(
-        events: &mut tokio::sync::mpsc::UnboundedReceiver<crate::matrix::MatrixEvent>,
+        events: &mut crate::matrix::MatrixEventRx,
         room: &str,
         generation: u64,
         ready: impl Fn(&[crate::model::Message]) -> bool,
@@ -7182,7 +10943,7 @@ mod tests {
         // Waits for a room list in which the room is marked or not, as wanted.
         // `None` for the room: any joined room that both clients know.
         async fn listed(
-            events: &mut tokio::sync::mpsc::UnboundedReceiver<MatrixEvent>,
+            events: &mut crate::matrix::MatrixEventRx,
             other: &Client,
             room_id: Option<&str>,
             marked: bool,
@@ -7441,7 +11202,7 @@ mod tests {
         // Waits for messages of the room, as asked for with `generation`, that
         // `check` accepts.
         async fn until<T>(
-            events: &mut tokio::sync::mpsc::UnboundedReceiver<MatrixEvent>,
+            events: &mut crate::matrix::MatrixEventRx,
             generation: u64,
             what: &str,
             check: impl Fn(&[Message]) -> Option<T>,
@@ -8031,11 +11792,11 @@ mod tests {
         let made = Arc::new(AtomicUsize::new(0));
         timelines.uploads.prepare_with(Arc::new({
             let made = Arc::clone(&made);
-            move |file, limit| {
+            move |file, limit, progress| {
                 if made.fetch_add(1, Ordering::SeqCst) == 1 {
                     let _ = held.lock().unwrap().recv();
                 }
-                super::super::upload::ready(file, limit)
+                super::super::upload::prepare(file, limit, progress)
             }
         }));
         timelines
@@ -8126,11 +11887,11 @@ mod tests {
         let made = Arc::new(AtomicUsize::new(0));
         timelines.uploads.prepare_with(Arc::new({
             let made = Arc::clone(&made);
-            move |file, limit| {
+            move |file, limit, progress| {
                 if made.fetch_add(1, Ordering::SeqCst) == 1 {
                     let _ = held.lock().unwrap().recv();
                 }
-                super::super::upload::ready(file, limit)
+                super::super::upload::prepare(file, limit, progress)
             }
         }));
         timelines
@@ -8287,7 +12048,7 @@ mod tests {
         };
         // Waits for upload `upload` to be where `at` says.
         async fn until(
-            events: &mut tokio::sync::mpsc::UnboundedReceiver<MatrixEvent>,
+            events: &mut crate::matrix::MatrixEventRx,
             upload: u64,
             at: impl Fn(&BigUploadState) -> bool,
         ) {
@@ -8358,7 +12119,7 @@ mod tests {
             [(ROOM, "two.pdf", 1000), (ROOM, "four.pdf", 1000)]
         );
         // Once the app has told of them, nothing more.
-        let (answers, _) = tokio::sync::mpsc::unbounded_channel();
+        let (answers, _) = crate::matrix::matrix_event_channel();
         crate::matrix::big_upload::BigUploads::new(client.clone(), answers)
             .told()
             .await;
@@ -8928,7 +12689,7 @@ mod tests {
 
         async fn run_case(
             timelines: &mut super::Timelines,
-            events: &mut tokio::sync::mpsc::UnboundedReceiver<MatrixEvent>,
+            events: &mut crate::matrix::MatrixEventRx,
             req: u64,
             ts_ms: u64,
         ) -> std::result::Result<String, DateJumpError> {
@@ -10128,7 +13889,7 @@ mod tests {
             .unwrap();
         client.sync_once(SyncSettings::default()).await.unwrap();
 
-        let (event_tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let (event_tx, mut events) = crate::matrix::matrix_event_channel();
         let (_ignored_tx, ignored) = tokio::sync::watch::channel(super::IgnoredSet::default());
         let (_own_refresh_tx, own_refresh) = tokio::sync::watch::channel(0);
         let mut timelines = super::Timelines::new(
@@ -10153,7 +13914,7 @@ mod tests {
             .await;
 
         async fn next_forward_result(
-            rx: &mut tokio::sync::mpsc::UnboundedReceiver<MatrixEvent>,
+            rx: &mut crate::matrix::MatrixEventRx,
         ) -> (String, Result<(), String>) {
             loop {
                 let ev = rx.recv().await.expect("event channel open");

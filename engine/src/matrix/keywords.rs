@@ -14,7 +14,6 @@ use matrix_sdk::ruma::push::{Action, HighlightTweakValue, RuleKind, SoundTweakVa
 use matrix_sdk::{Client, NotificationSettingsError};
 use tokio::sync::Notify;
 use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::mpsc::UnboundedSender;
 
 use super::MatrixEvent;
 use crate::rt::{self, JoinHandle, JoinSet};
@@ -65,6 +64,8 @@ pub enum KeywordsEvent {
         request: u64,
         result: Result<(), String>,
     },
+    /// The watcher stopped unexpectedly.
+    WatchEnded { watch: u64, reason: String },
 }
 
 /// Never prints a keyword, nor the reason of a failure.
@@ -79,6 +80,7 @@ impl std::fmt::Debug for KeywordsEvent {
             Self::Done { request, result } => {
                 write!(f, "Done(request {request}, ok: {})", result.is_ok())
             }
+            Self::WatchEnded { watch, .. } => write!(f, "WatchEnded(watch {watch})"),
         }
     }
 }
@@ -100,7 +102,7 @@ pub struct Keywords {
     /// The session's one instance: changes made through it show in it at once, and
     /// it hears of the changes other clients make.
     settings: NotificationSettings,
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     watcher: Option<JoinHandle<()>>,
     /// Asks the watcher to look again: a change made here is not announced by the
     /// settings until the server sends it back.
@@ -112,7 +114,7 @@ impl Keywords {
     pub fn new(
         client: Client,
         settings: NotificationSettings,
-        events: UnboundedSender<MatrixEvent>,
+        events: crate::matrix::MatrixEventTx,
     ) -> Self {
         Self {
             client,
@@ -134,12 +136,25 @@ impl Keywords {
                     old.abort();
                 }
                 if let Some(id) = watch_id {
-                    self.watcher = Some(rt::spawn(watch(
-                        self.settings.clone(),
-                        self.events.clone(),
-                        self.refresh.clone(),
-                        id,
-                    )));
+                    let settings = self.settings.clone();
+                    let events = self.events.clone();
+                    let events_fail = events.clone();
+                    let refresh = self.refresh.clone();
+                    self.watcher = Some(rt::spawn(async move {
+                        crate::reply_guard::run_or_reply_on_panic(
+                            "keywords::watch",
+                            watch(settings, events, refresh, id),
+                            move || {
+                                let _ = events_fail.send(MatrixEvent::Keywords(
+                                    KeywordsEvent::WatchEnded {
+                                        watch: id,
+                                        reason: "Keyword updates stopped unexpectedly.".to_owned(),
+                                    },
+                                ));
+                            },
+                        )
+                        .await;
+                    }));
                 }
             }
             KeywordsCmd::Add { request, keyword } => {
@@ -179,7 +194,7 @@ impl Drop for Keywords {
 /// One task does all the sending, so that an older list never arrives after a newer.
 async fn watch(
     settings: NotificationSettings,
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     refresh: Arc<Notify>,
     id: u64,
 ) {
@@ -213,21 +228,36 @@ async fn watch(
 }
 
 /// Runs one request and tells its outcome; the open popup is then sent the list as
-/// it is now.
+/// it is now. Guarded with `run_or_reply_on_panic` so a panic never wedges `popup.pending`.
 async fn answer(
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     refresh: Arc<Notify>,
     request: u64,
     work: impl Future<Output = Result<(), String>>,
 ) {
-    let result = work.await;
-    let _ = events.send(MatrixEvent::Keywords(KeywordsEvent::Done {
-        request,
-        result,
-    }));
-    // Also after a failure: a keyword can be added and then fail to be marked as a
-    // mention, and the list must show it for it to be removed.
-    refresh.notify_one();
+    let events_fail = events.clone();
+    let refresh_fail = refresh.clone();
+    crate::reply_guard::run_or_reply_on_panic(
+        "keywords::request",
+        async move {
+            let result = work.await;
+            let _ = events.send(MatrixEvent::Keywords(KeywordsEvent::Done {
+                request,
+                result,
+            }));
+            // Also after a failure: a keyword can be added and then fail to be marked as a
+            // mention, and the list must show it for it to be removed.
+            refresh.notify_one();
+        },
+        move || {
+            let _ = events_fail.send(MatrixEvent::Keywords(KeywordsEvent::Done {
+                request,
+                result: Err("Could not update the keyword.".to_owned()),
+            }));
+            refresh_fail.notify_one();
+        },
+    )
+    .await;
 }
 
 async fn add(
@@ -413,5 +443,24 @@ mod tests {
         handle.send(MatrixCmd::Shutdown);
         while events.recv().await.is_some() {}
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A panic inside `keywords::answer` delivers `KeywordsEvent::Done(Err)`
+    /// and notifies `refresh` so `popup.pending` clears instead of staying wedged.
+    #[tokio::test]
+    async fn panicking_keyword_request_delivers_done_error() {
+        let (tx, mut rx) = crate::matrix::matrix_event_channel();
+        let refresh = Arc::new(Notify::new());
+        answer(tx, refresh, 77, async {
+            panic!("synthetic keyword request panic");
+        })
+        .await;
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(MatrixEvent::Keywords(KeywordsEvent::Done {
+                request: 77,
+                result: Err(_),
+            }))
+        ));
     }
 }

@@ -619,7 +619,7 @@ impl App {
         let playing = self.audio.playing();
         AudioCaps {
             active: self.audio.current.is_some(),
-            can_play: selected.is_some() && self.matrix.is_some() && self.audio.offered(),
+            can_play: selected.is_some() && !self.is_demo() && self.audio.offered(),
             selected: is_it,
             can_pause: is_it && playing.is_some_and(|playing| playing.controllable),
             paused: playing.is_some_and(|playing| playing.reported.paused),
@@ -679,8 +679,12 @@ impl App {
             .as_ref()
             .and_then(|meta| meta.mime.as_deref())
             .and_then(Format::of);
-        if self.matrix.is_none() {
+        if self.is_demo() {
             self.show_toast("The demo has no account to play audio with");
+            return;
+        }
+        if !self.worker_live() {
+            self.show_toast("Not connected; cannot play audio right now");
             return;
         }
         if self.audio.take.is_some() {

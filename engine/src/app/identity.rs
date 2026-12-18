@@ -26,8 +26,8 @@ impl App {
     /// Called after every frame and a few times a second: moves the worker's watch to
     /// the room there is now, or ends it.
     pub(super) fn identity_watch(&mut self) {
-        // Without a worker (the demo) there is nothing to watch with.
-        if self.matrix.is_none() {
+        // Without a live worker (the demo, or while reconnecting) there is nothing to watch with.
+        if !self.worker_live() {
             return;
         }
         let wanted = self.identity_room().map(str::to_owned);
@@ -62,6 +62,17 @@ impl App {
             }
             IdentityEvent::Resolved { request, result } => {
                 self.on_identity_resolved(request, result)
+            }
+            IdentityEvent::WatchEnded { watch, reason } => {
+                if self
+                    .identities
+                    .watch
+                    .as_ref()
+                    .is_some_and(|w| w.id == watch)
+                {
+                    self.show_toast(&reason);
+                    self.dirty = true;
+                }
             }
         }
     }
@@ -102,8 +113,12 @@ impl App {
     /// verification. Returns the request, or `None` where it was not sent: one for
     /// them is under way already, or there is no account.
     pub(super) fn resolve_identity(&mut self, person: ChangedPerson) -> Option<u64> {
-        if self.matrix.is_none() {
+        if self.is_demo() {
             self.show_toast(super::rooms::NO_ACCOUNT);
+            return None;
+        }
+        if !self.worker_live() {
+            self.show_toast("Not connected; try again once reconnected");
             return None;
         }
         let request = self.next_request();

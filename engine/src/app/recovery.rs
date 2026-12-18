@@ -135,6 +135,8 @@ impl App {
 
     /// A control of the set-up steps or of the key page.
     pub(super) fn recovery_click(&mut self, click: Click) {
+        let connected = self.is_demo() || self.worker_live();
+        let offline_reason = self.offline_or_demo_reason();
         let Some(Modal::Keys(popup)) = &mut self.modal else {
             return;
         };
@@ -144,6 +146,10 @@ impl App {
                 Click::Cancel => self.recovery_back(),
                 // "I have it", on the offer of a new key: no start asks again.
                 Click::KeySaved if form.unconfirmed && form.armed() && form.request.is_none() => {
+                    if !connected {
+                        self.show_toast(offline_reason);
+                        return;
+                    }
                     self.modal = None;
                     self.send_matrix(MatrixCmd::Devices(DevicesCmd::KeyConfirmed));
                     self.show_toast("Keep your recovery key safe.");
@@ -222,6 +228,20 @@ impl App {
         if form.request.is_some() {
             return;
         }
+        if matches!(form.step, SetUpStep::BackupExists) {
+            return;
+        }
+        if !self.worker_live() {
+            let reason = self.offline_or_demo_reason();
+            self.show_toast(reason);
+            return;
+        }
+        let Some(Modal::Keys(popup)) = &mut self.modal else {
+            return;
+        };
+        let KeysStage::SetUp(form) = &mut popup.stage else {
+            return;
+        };
         let password = match &mut form.step {
             SetUpStep::Password { field, .. } if field.is_empty() => return,
             SetUpStep::Password { field, .. } => Some(field.take_secret()),
@@ -230,9 +250,6 @@ impl App {
             | SetUpStep::BackupExists
             | SetUpStep::Failed(_) => None,
         };
-        if matches!(form.step, SetUpStep::BackupExists) {
-            return;
-        }
         let (reset, from_hint) = (form.reset, form.from_hint);
         form.request = Some(request);
         form.focus = 0;
@@ -272,7 +289,11 @@ impl App {
         if busy {
             self.show_toast("Still under way: the recovery key is shown when it is ready.");
         } else if from_hint {
-            self.send_matrix(MatrixCmd::Devices(DevicesCmd::DismissRecoveryHint));
+            if !self.is_demo() && !self.worker_live() {
+                self.devices.pending_dismiss_hint = true;
+            } else {
+                self.send_matrix(MatrixCmd::Devices(DevicesCmd::DismissRecoveryHint));
+            }
         }
     }
 
@@ -316,6 +337,8 @@ impl App {
     /// Has the worker write the key file where the user said (a free name next to it
     /// if that one is taken: nothing is overwritten).
     fn recovery_save_submit(&mut self) {
+        let connected = self.worker_live();
+        let offline_reason = self.offline_or_demo_reason();
         let download_dir = self.download_dir();
         let user = self.user_id.clone().unwrap_or_default();
         let date = today();
@@ -331,6 +354,10 @@ impl App {
             return;
         };
         if save.request.is_some() {
+            return;
+        }
+        if !connected {
+            save.error = Some(offline_reason.to_owned());
             return;
         }
         let place = key_file_path(save.path.as_str(), &download_dir).and_then(|path| {
@@ -355,6 +382,10 @@ impl App {
 
     /// "I've saved it": the key goes, back to the status page.
     fn recovery_key_saved(&mut self) {
+        if !self.is_demo() && !self.worker_live() {
+            self.show_toast(self.offline_or_demo_reason());
+            return;
+        }
         let Some(Modal::Keys(popup)) = &mut self.modal else {
             return;
         };
@@ -655,7 +686,7 @@ impl App {
     pub(super) fn recovery_tick(&mut self) {
         if self.modal.is_some()
             || self.help_open
-            || self.matrix.is_none()
+            || !self.worker_live()
             || self.logged_out
             || self.user_id.is_none()
         {

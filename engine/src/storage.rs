@@ -336,9 +336,7 @@ impl Storage for FsStorage {
             .ok_or_else(|| io::Error::other("nothing to set aside"))?;
         match how {
             Aside::Move => {
-                let aside =
-                    free_name(&path, &name).ok_or_else(|| io::Error::other("no name left"))?;
-                std::fs::rename(&path, aside)?;
+                set_aside_path(&path, label)?;
             }
             Aside::Copy => {
                 let copy = free_name(&path, &name)
@@ -387,9 +385,21 @@ fn remove_if_there(file: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(target_family = "wasm"))]
+/// Moves `path` aside as `<name>.<label>` (or `.1`, `.2`…), never overwriting an
+/// existing file set aside earlier.
+pub(crate) fn set_aside_path(path: &Path, label: &str) -> io::Result<()> {
+    let name = path
+        .file_name()
+        .map(|name| format!("{}.{label}", name.to_string_lossy()))
+        .ok_or_else(|| io::Error::other("nothing to set aside"))?;
+    let aside = free_name(path, &name).ok_or_else(|| io::Error::other("no name left"))?;
+    std::fs::rename(path, aside)
+}
+
+#[cfg(not(target_family = "wasm"))]
 /// Removes `file` and everything next to it whose name starts with its name and a
 /// dot: what was put aside, and a write's leftover. Best effort.
-fn remove_with_siblings(file: &Path) {
+pub(crate) fn remove_with_siblings(file: &Path) {
     let (Some(dir), Some(name)) = (file.parent(), file.file_name().and_then(|n| n.to_str())) else {
         return;
     };
@@ -506,7 +516,7 @@ pub(crate) fn write_whole(path: &Path, bytes: &[u8], readers: Readers) -> io::Re
 #[cfg(not(target_family = "wasm"))]
 /// Removes what [`write_whole`] left of `file` when it was cut short
 /// (`<name>.<pid>-<n>.new`). Best effort.
-fn remove_written_halves(file: &Path) {
+pub(crate) fn remove_written_halves(file: &Path) {
     let (Some(dir), Some(name)) = (file.parent(), file.file_name().and_then(|n| n.to_str())) else {
         return;
     };

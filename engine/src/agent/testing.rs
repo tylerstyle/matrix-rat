@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 use super::proto::Msg;
 use super::serve::{Limits, Served};
@@ -149,7 +149,7 @@ pub const ROOM_NAME: &str = "Agents";
 pub struct Fake {
     pub served: Option<Served>,
     pub commands: UnboundedReceiver<MatrixCmd>,
-    pub events: UnboundedSender<MatrixEvent>,
+    pub events: crate::matrix::MatrixEventTx,
     pub socket: PathBuf,
     _dir: Dir,
 }
@@ -160,7 +160,7 @@ impl Fake {
         let dir = Dir::new(name);
         let socket = dir.path().join("run").join("t.sock");
         let (matrix, commands) = MatrixHandle::for_test();
-        let (events, received) = unbounded_channel();
+        let (events, received) = crate::matrix::matrix_event_channel();
         events
             .send(MatrixEvent::LoggedIn {
                 user_id: BOT.to_owned(),
@@ -369,7 +369,7 @@ impl World {
     }
 }
 
-fn tell_watched(state: &State, events: &UnboundedSender<MatrixEvent>) {
+fn tell_watched(state: &State, events: &crate::matrix::MatrixEventTx) {
     if state.watched {
         let _ = events.send(MatrixEvent::Agent(AgentEvent::Watched {
             room_id: ROOM.to_owned(),
@@ -381,7 +381,7 @@ fn tell_watched(state: &State, events: &UnboundedSender<MatrixEvent>) {
 /// The worker's part: answers what `serve` asks about [`ROOM`], and notes the rest.
 async fn play(
     mut commands: UnboundedReceiver<MatrixCmd>,
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     state: Arc<Mutex<State>>,
 ) {
     let tell = |event: AgentEvent| {

@@ -486,7 +486,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         complete::draw(frame, app, area, composer_area.y, keybar_top);
     }
     status::draw(frame, app, status_area);
-    let update_reload_rect = app.hits.rect_of(HitId::UpdateReload);
+    let pinned_status_hits = [
+        (HitId::UpdateReload, app.hits.rect_of(HitId::UpdateReload)),
+        (HitId::WorkerRestart, app.hits.rect_of(HitId::WorkerRestart)),
+    ];
     let bottom_active = bottom_band.map(|b_band| {
         let [top_margin_area, bottom_kb_area] = Layout::vertical([
             Constraint::Length(b_band.top_margin),
@@ -565,30 +568,32 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     } else if let Some(active) = bottom_active {
         keybar::draw(frame, app, active.kb);
     }
-    if let Some(reload_rect) = update_reload_rect
-        && app
-            .hits
-            .at_rect(reload_rect.x, reload_rect.y)
-            .is_some_and(|(_, id)| id == HitId::Backdrop)
-    {
-        if app.platform.is_browser() {
-            undim_backdrop(app, status_area);
-        } else {
-            let buf = frame.buffer_mut();
-            for col in status_area.x..status_area.right() {
-                for row in status_area.y..status_area.bottom() {
-                    if app
-                        .hits
-                        .at_rect(col, row)
-                        .is_some_and(|(_, id)| id == HitId::Backdrop)
-                        && let Some(cell) = buf.cell_mut((col, row))
-                    {
-                        cell.modifier.remove(ratatui::style::Modifier::DIM);
+    for (hit_id, rect) in pinned_status_hits {
+        if let Some(pill_rect) = rect
+            && app
+                .hits
+                .at_rect(pill_rect.x, pill_rect.y)
+                .is_some_and(|(_, id)| id == HitId::Backdrop)
+        {
+            if app.platform.is_browser() {
+                undim_backdrop(app, status_area);
+            } else {
+                let buf = frame.buffer_mut();
+                for col in status_area.x..status_area.right() {
+                    for row in status_area.y..status_area.bottom() {
+                        if app
+                            .hits
+                            .at_rect(col, row)
+                            .is_some_and(|(_, id)| id == HitId::Backdrop)
+                            && let Some(cell) = buf.cell_mut((col, row))
+                        {
+                            cell.modifier.remove(ratatui::style::Modifier::DIM);
+                        }
                     }
                 }
             }
+            app.hits.add(pill_rect, hit_id);
         }
-        app.hits.add(reload_rect, HitId::UpdateReload);
     }
     image::verify(frame, app);
 }
@@ -6008,6 +6013,63 @@ mod tests {
                     app.take_os_requests(),
                     vec![OsRequest::ApplyUpdate],
                     "clicking Reload over {kind} at {width}x{height}"
+                );
+            }
+        }
+
+        // Terminal WorkerRestart pill stays un-dimmed and clickable above open popups
+        // (Login, Recovery, Help) at both 80x24 and 100x30.
+        for (width, height) in [(80u16, 24u16), (100u16, 30u16)] {
+            for kind in ["login", "recovery", "help"] {
+                let (handle, _cmds) = crate::matrix::MatrixHandle::for_test();
+                let mut app = App::new_in_scheme(
+                    &crate::config::Config::default(),
+                    Box::new(crate::storage::MemStorage::default()),
+                    Box::new(crate::probes::TestProbes::default()),
+                    Some(handle),
+                    crate::theme::ColorScheme::Dark,
+                );
+                app.on_worker_crashed(false);
+                assert!(app.worker_stopped());
+                match kind {
+                    "login" => {
+                        app.modal = Some(Modal::Login(LoginForm::new(None)));
+                    }
+                    "recovery" => {
+                        app.modal = Some(Modal::Recovery(RecoveryForm::default()));
+                    }
+                    "help" => {
+                        app.help_open = true;
+                    }
+                    _ => unreachable!(),
+                }
+                let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+                term.draw(|frame| super::draw(frame, &mut app)).unwrap();
+                let restart_rect = app.hits.rect_of(HitId::WorkerRestart).unwrap_or_else(|| {
+                    panic!("missing WorkerRestart over {kind} at {width}x{height}")
+                });
+                assert_eq!(restart_rect.y, height - 1);
+                assert_eq!(
+                    app.hits.at(restart_rect.x, restart_rect.y),
+                    Some(HitId::WorkerRestart),
+                    "{kind} at {width}x{height}"
+                );
+                let buf = term.backend().buffer();
+                for col in restart_rect.x..restart_rect.right() {
+                    assert!(
+                        !buf[(col, restart_rect.y)].modifier.contains(Modifier::DIM),
+                        "Restart pill dimmed over {kind} at {width}x{height} col={col}"
+                    );
+                }
+                app.on_event(InputEvent::Mouse(MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: restart_rect.x,
+                    row: restart_rect.y,
+                    modifiers: KeyModifiers::NONE,
+                }));
+                assert!(
+                    app.take_worker_restart_request(),
+                    "clicking Restart over {kind} at {width}x{height}"
                 );
             }
         }

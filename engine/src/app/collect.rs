@@ -96,6 +96,11 @@ impl CollectState {
     fn look_up(&mut self, probes: &dyn Probes) {
         self.command = probes.summary(&self.summary_setting);
     }
+
+    #[cfg(test)]
+    pub(super) fn has_archive(&self) -> bool {
+        self.archive.is_some()
+    }
 }
 
 /// Where a finished archive ended up, for the popup to name (the bytes of a browser
@@ -328,8 +333,11 @@ impl App {
         if room.is_pending() {
             return Err(room.kind.pending_hint().to_owned());
         }
-        if self.matrix.is_none() {
+        if self.is_demo() {
             return Err("Not connected to an account".to_owned());
+        }
+        if !self.worker_live() {
+            return Err("Not connected; try again once reconnected".to_owned());
         }
         // The worker does one collection at a time, and an archive that runs (its
         // popup may have made way) must not be ended by the next one.
@@ -401,6 +409,10 @@ impl App {
                 ..
             })))
         ) {
+            return;
+        }
+        if !self.is_demo() && !self.worker_live() {
+            self.show_toast(self.offline_or_demo_reason());
             return;
         }
         let request = self.next_collect_request();

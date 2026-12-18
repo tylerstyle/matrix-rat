@@ -338,7 +338,10 @@ them off; a page closed meanwhile has the next start tell of them too). Files se
 no session
 to send them in come back the same way; several files sent at once whose sending stops
 part-way (the session ended: you were signed out, or it expired) go as far as they got, and
-you are told how many were not sent, to attach them again. Messages still waiting in the
+you are told how many were not sent, to attach them again. If the connection itself stops
+unexpectedly (and restarts), the messages and files on their way come back at once, the
+oldest message on top: of files sent together, those that did not go are attached again
+(their caption went with the first). Messages still waiting in the
 send queue from an earlier run go out once the app has caught up, without opening their
 room. Others see that you are typing only while you type: not for text that comes back
 into the composer (a discarded message, the editor's, a draft), nor while you scroll or
@@ -830,6 +833,24 @@ There is no command that lists or removes profiles; a profile is its two folders
   seconds to save and end (then kills it), and ends after it, as with an editor that
   ended by itself. If you kill matrix-rat outright (`kill -9`), the temporary folder stays
   behind and is removed at the next start (one in the system's temporary folder is not).
+- **Drafts kept while disconnected**: unsent message drafts are normally kept inside the
+  profile's encrypted store. If the background connection stops and you quit before it
+  reconnects, unsent drafts edited while disconnected are written to `pending-drafts.json`
+  in the profile's data folder, readable by you only (mode 0600), **as plain text outside
+  the encrypted store**, until that account reconnects and hands them back to the
+  encrypted store. So are drafts saved in the last 10 seconds before the connection
+  stopped (they may not have reached the store), and drafts kept when the session ends
+  without a logout (it expired, or another login is asked for). A file left by an earlier
+  run is read before a quit replaces it, and what it holds is kept below this run's
+  edits; one that cannot be read within 2 seconds is left as it is, and this run's drafts
+  are then not written. Once its drafts are back in the store the file is removed; if it
+  cannot be, it is renamed `pending-drafts.json.flushed`, or else emptied where it is, so
+  it is never applied twice. A damaged file is put aside next to it
+  (`pending-drafts.json.damaged`); a file written by a newer matrix-rat is left
+  untouched. A file of another account is kept while you are logged in as a different
+  one, but a quit while disconnected that has drafts of its own to write replaces it (the
+  file holds one account). Logging out removes it along with anything set aside or
+  half-written.
 - **Pasting a picture** (`Alt-I`, or "Paste picture from clipboard" in the command
   palette): a terminal pastes only text, so matrix-rat asks the desktop's clipboard tool
   for the picture: `wl-paste` from **wl-clipboard** on Wayland, else `xclip` on X11

@@ -44,7 +44,6 @@ use matrix_sdk_ui::timeline::{
     RoomExt, Timeline, TimelineFocus, TimelineItem, TimelineReadReceiptTracking, TimelineUniqueId,
     VirtualTimelineItem,
 };
-use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::watch;
 
 use super::paging::{self, PageError};
@@ -359,7 +358,7 @@ impl CollectEvent {
 /// Lives as long as a session.
 pub struct Collector {
     client: matrix_sdk::Client,
-    events: UnboundedSender<MatrixEvent>,
+    events: crate::matrix::MatrixEventTx,
     ignored: watch::Receiver<IgnoredSet>,
     left: super::left::LeftRooms,
     /// The collection that runs, if one does.
@@ -369,7 +368,7 @@ pub struct Collector {
 impl Collector {
     pub fn new(
         client: matrix_sdk::Client,
-        events: UnboundedSender<MatrixEvent>,
+        events: crate::matrix::MatrixEventTx,
         ignored: watch::Receiver<IgnoredSet>,
         left: super::left::LeftRooms,
     ) -> Self {
@@ -416,21 +415,36 @@ impl Collector {
                 let room = super::left::joined_room(&self.client, &self.left, &room_id);
                 let events = self.events.clone();
                 let ignored = self.ignored.clone();
-                self.running.spawn(async move {
-                    let result = async {
-                        let progress = Progress::new(&events, request);
-                        archive::archive(
-                            &room?,
-                            span,
-                            to,
-                            room_name,
-                            Some(file_name),
-                            &ignored,
-                            &progress,
-                        )
-                        .await
-                    }
-                    .await;
+                self.spawn_archive_work(request, async move {
+                    let progress = Progress::new(&events, request);
+                    archive::archive(
+                        &room?,
+                        span,
+                        to,
+                        room_name,
+                        Some(file_name),
+                        &ignored,
+                        &progress,
+                    )
+                    .await
+                });
+            }
+        }
+    }
+
+    /// Runs an archive future with panic catching so `App::collect.archive` never wedges
+    /// if archiving panics.
+    fn spawn_archive_work<F>(&mut self, request: u64, work: F)
+    where
+        F: std::future::Future<Output = Result<Archived>> + matrix_sdk::SendOutsideWasm + 'static,
+    {
+        let events = self.events.clone();
+        let events_fail = events.clone();
+        self.running.spawn(async move {
+            crate::reply_guard::run_or_reply_on_panic(
+                "collect::archive",
+                async move {
+                    let result = work.await;
                     if let Err(err) = &result {
                         tracing::warn!(why = %logsafe::kind_any(err), "could not archive a room");
                     }
@@ -438,9 +452,16 @@ impl Collector {
                         request,
                         result: result.map_err(|err| format!("{err:#}")),
                     }));
-                });
-            }
-        }
+                },
+                move || {
+                    let _ = events_fail.send(MatrixEvent::Collect(CollectEvent::Archived {
+                        request,
+                        result: Err("archiving failed unexpectedly".to_owned()),
+                    }));
+                },
+            )
+            .await;
+        });
     }
 
     /// Collects the text for a summary that `wanted` says, and answers with
@@ -448,29 +469,42 @@ impl Collector {
     fn summary_text(&mut self, request: u64, room_id: &str, wanted: Wanted) {
         let room = super::left::joined_room(&self.client, &self.left, room_id);
         let events = self.events.clone();
+        let events_fail = events.clone();
         let ignored = self.ignored.clone();
         self.running.spawn(async move {
-            let work = async {
-                let progress = Progress::new(&events, request);
-                let room = room?;
-                match wanted {
-                    Wanted::Unread { from, newest } => {
-                        unread(&room, from, newest, &ignored, &progress).await
+            crate::reply_guard::run_or_reply_on_panic(
+                "collect::summary",
+                async move {
+                    let work = async {
+                        let progress = Progress::new(&events, request);
+                        let room = room?;
+                        match wanted {
+                            Wanted::Unread { from, newest } => {
+                                unread(&room, from, newest, &ignored, &progress).await
+                            }
+                            Wanted::Last(count) => last(&room, count, &ignored, &progress).await,
+                        }
+                    };
+                    let result = match rt::timeout(UNREAD_BUDGET, work).await {
+                        Ok(result) => result,
+                        Err(_) => Err(anyhow!("loading the messages took too long")),
+                    };
+                    if let Err(err) = &result {
+                        tracing::warn!(why = %logsafe::kind_any(err), "could not collect the text for a summary");
                     }
-                    Wanted::Last(count) => last(&room, count, &ignored, &progress).await,
-                }
-            };
-            let result = match rt::timeout(UNREAD_BUDGET, work).await {
-                Ok(result) => result,
-                Err(_) => Err(anyhow!("loading the messages took too long")),
-            };
-            if let Err(err) = &result {
-                tracing::warn!(why = %logsafe::kind_any(err), "could not collect the text for a summary");
-            }
-            let _ = events.send(MatrixEvent::Collect(CollectEvent::Unread {
-                request,
-                result: result.map_err(|err| format!("{err:#}")),
-            }));
+                    let _ = events.send(MatrixEvent::Collect(CollectEvent::Unread {
+                        request,
+                        result: result.map_err(|err| format!("{err:#}")),
+                    }));
+                },
+                move || {
+                    let _ = events_fail.send(MatrixEvent::Collect(CollectEvent::Unread {
+                        request,
+                        result: Err("loading the messages failed unexpectedly".to_owned()),
+                    }));
+                },
+            )
+            .await;
         });
     }
 
@@ -485,39 +519,57 @@ impl Collector {
     ) {
         let room = super::left::joined_room(&self.client, &self.left, room_id);
         let events = self.events.clone();
+        let events_fail = events.clone();
         let ignored = self.ignored.clone();
+        let from_fail = from.clone();
         self.running.spawn(async move {
-            let (end, memory) = match room {
-                Ok(room) => {
-                    let tell = |found, gone, looked| {
-                        let _ = events.send(MatrixEvent::Collect(CollectEvent::Gallery {
-                            request,
-                            found,
-                            gone,
-                            looked,
-                        }));
+            crate::reply_guard::run_or_reply_on_panic(
+                "collect::gallery",
+                async move {
+                    let (end, memory) = match room {
+                        Ok(room) => {
+                            let tell = |found, gone, looked| {
+                                let _ = events.send(MatrixEvent::Collect(CollectEvent::Gallery {
+                                    request,
+                                    found,
+                                    gone,
+                                    looked,
+                                }));
+                            };
+                            let (end, learned) =
+                                gallery::walk_room(&room, from, most, memory, &ignored, tell).await;
+                            (end, Some(learned))
+                        }
+                        Err(err) => {
+                            tracing::warn!(why = %logsafe::kind_any(&err), "could not list a room's files");
+                            let end = GalleryEnd {
+                                cut: Some(Cut::LoadFailed),
+                                from,
+                            };
+                            // Nothing was looked at: the next walk goes on with what this one had.
+                            (end, memory)
+                        }
                     };
-                    let (end, learned) =
-                        gallery::walk_room(&room, from, most, memory, &ignored, tell).await;
-                    (end, Some(learned))
-                }
-                Err(err) => {
-                    tracing::warn!(why = %logsafe::kind_any(&err), "could not list a room's files");
-                    let end = GalleryEnd {
-                        cut: Some(Cut::LoadFailed),
-                        from,
-                    };
-                    // Nothing was looked at: the next walk goes on with what this one had.
-                    (end, memory)
-                }
-            };
-            // At the room's first message there is nothing left to walk.
-            let memory = memory.filter(|_| end.cut.is_some());
-            let _ = events.send(MatrixEvent::Collect(CollectEvent::GalleryDone {
-                request,
-                end,
-                memory,
-            }));
+                    // At the room's first message there is nothing left to walk.
+                    let memory = memory.filter(|_| end.cut.is_some());
+                    let _ = events.send(MatrixEvent::Collect(CollectEvent::GalleryDone {
+                        request,
+                        end,
+                        memory,
+                    }));
+                },
+                move || {
+                    let _ = events_fail.send(MatrixEvent::Collect(CollectEvent::GalleryDone {
+                        request,
+                        end: GalleryEnd {
+                            cut: Some(Cut::LoadFailed),
+                            from: from_fail,
+                        },
+                        memory: None,
+                    }));
+                },
+            )
+            .await;
         });
     }
 
@@ -535,12 +587,12 @@ enum Wanted {
 
 /// Tells the app how far a collection is.
 struct Progress<'a> {
-    events: &'a UnboundedSender<MatrixEvent>,
+    events: &'a crate::matrix::MatrixEventTx,
     request: u64,
 }
 
 impl<'a> Progress<'a> {
-    fn new(events: &'a UnboundedSender<MatrixEvent>, request: u64) -> Self {
+    fn new(events: &'a crate::matrix::MatrixEventTx, request: u64) -> Self {
         Self { events, request }
     }
 
@@ -3218,7 +3270,7 @@ mod tests {
     /// (theirs is a plain client), that our worker, logged in, has joined.
     struct Joined {
         handle: crate::matrix::MatrixHandle,
-        events: tokio::sync::mpsc::UnboundedReceiver<MatrixEvent>,
+        events: crate::matrix::MatrixEventRx,
         other: matrix_sdk::Client,
         other_room: matrix_sdk::Room,
         room_id: String,
@@ -3337,10 +3389,7 @@ mod tests {
     }
 
     // The answer to a collection, whatever else the worker says meanwhile.
-    async fn answer(
-        events: &mut tokio::sync::mpsc::UnboundedReceiver<MatrixEvent>,
-        request: u64,
-    ) -> CollectEvent {
+    async fn answer(events: &mut crate::matrix::MatrixEventRx, request: u64) -> CollectEvent {
         let wait = async {
             loop {
                 let MatrixEvent::Collect(event) = events.recv().await.expect("worker stopped")
@@ -3450,7 +3499,6 @@ mod tests {
     #[ignore = "needs a local homeserver"]
     async fn an_open_room_is_archived_whole_and_unread_is_what_came_after_reading_or_not_known() {
         use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
-        use tokio::sync::mpsc::UnboundedReceiver;
 
         use crate::matrix::MatrixCmd;
         use crate::model::MsgKind;
@@ -3480,7 +3528,7 @@ mod tests {
         // what the other one just sent).
         async fn unread_until(
             handle: &crate::matrix::MatrixHandle,
-            events: &mut UnboundedReceiver<MatrixEvent>,
+            events: &mut crate::matrix::MatrixEventRx,
             room_id: &str,
             first_request: u64,
             newest: usize,
@@ -3776,7 +3824,6 @@ mod tests {
         use matrix_sdk::config::SyncSettings;
         use matrix_sdk::ruma::api::client::room::create_room::v3::Request as CreateRoom;
         use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
-        use tokio::sync::mpsc::UnboundedReceiver;
 
         use crate::matrix::{MatrixCmd, MatrixHandle, RoomCategory, spawn};
 
@@ -3881,7 +3928,7 @@ mod tests {
         };
         // The answer to a collection, whatever else the worker says meanwhile.
         async fn answer(
-            events: &mut UnboundedReceiver<MatrixEvent>,
+            events: &mut crate::matrix::MatrixEventRx,
             request: u64,
         ) -> Result<UnreadText, String> {
             let wait = async {
@@ -3921,7 +3968,7 @@ mod tests {
         // behind what the other one just sent.
         async fn until(
             handle: &MatrixHandle,
-            events: &mut UnboundedReceiver<MatrixEvent>,
+            events: &mut crate::matrix::MatrixEventRx,
             first_request: u64,
             command: impl Fn(u64) -> CollectCmd,
             done: impl Fn(&UnreadText) -> bool,
@@ -4675,7 +4722,7 @@ mod tests {
 
         let dir = temp("archive-m3-empty");
         let (_ignored_tx, ignored_rx) = watch::channel(IgnoredSet::default());
-        let (ev_tx, _ev_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (ev_tx, _ev_rx) = crate::matrix::matrix_event_channel();
         let progress = Progress::new(&ev_tx, 1);
         let started = Instant::now();
         let err = archive::archive_at(
@@ -5397,7 +5444,7 @@ mod tests {
 
         let ignored_set: IgnoredSet = Arc::new([troll_id.clone()].into_iter().collect());
         let (_ignored_tx, ignored_rx) = watch::channel(ignored_set);
-        let (ev_tx, _ev_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (ev_tx, _ev_rx) = crate::matrix::matrix_event_channel();
         let progress = Progress::new(&ev_tx, 1);
         let now = crate::archive::Stamp::now();
 
@@ -6167,7 +6214,7 @@ mod tests {
                 });
 
                 let (_tx, ignored_rx) = watch::channel(IgnoredSet::default());
-                let (ev_tx, _ev_rx) = tokio::sync::mpsc::unbounded_channel();
+                let (ev_tx, _ev_rx) = crate::matrix::matrix_event_channel();
                 let progress = Progress::new(&ev_tx, 1);
                 let now = crate::archive::Stamp::now();
                 let dir = temp(label);
@@ -6407,7 +6454,7 @@ mod tests {
         let room_b = dev_b.get_room(&room_id).expect("room on B");
 
         let (_tx, ignored_rx) = watch::channel(IgnoredSet::default());
-        let (ev_tx, _ev_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (ev_tx, _ev_rx) = crate::matrix::matrix_event_channel();
         let progress = Progress::new(&ev_tx, 1);
         let archived = archive::archive_at(
             &room_b,
@@ -6581,7 +6628,7 @@ mod tests {
         let room_b = dev_b.get_room(&room_id).expect("room on B");
 
         let (_tx, ignored_rx) = watch::channel(IgnoredSet::default());
-        let (ev_tx, _ev_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (ev_tx, _ev_rx) = crate::matrix::matrix_event_channel();
         let progress = Progress::new(&ev_tx, 1);
 
         // Archive 1: backed-up message decrypts via targeted retry (1 retry attempt),
@@ -6807,7 +6854,7 @@ mod tests {
             .expect("A send encrypted msg");
 
         let (_tx, ignored_rx) = watch::channel(IgnoredSet::default());
-        let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (ev_tx, mut ev_rx) = crate::matrix::matrix_event_channel();
         let progress = Progress::new(&ev_tx, 1);
 
         // Trigger B's sync_once deterministically on the first CollectEvent::Progress with
@@ -6994,7 +7041,7 @@ mod tests {
         let room_b = dev_b.get_room(&room_id).expect("room on B");
 
         let (_tx, ignored_rx) = watch::channel(IgnoredSet::default());
-        let (ev_tx, _ev_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (ev_tx, _ev_rx) = crate::matrix::matrix_event_channel();
         let progress = Progress::new(&ev_tx, 1);
 
         let arch = archive::archive_at(
@@ -7160,7 +7207,7 @@ mod tests {
         );
 
         let (_tx, ignored_rx) = watch::channel(IgnoredSet::default());
-        let (ev_tx, _ev_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (ev_tx, _ev_rx) = crate::matrix::matrix_event_channel();
         let progress = Progress::new(&ev_tx, 1);
 
         let t0 = Instant::now();
@@ -7196,5 +7243,41 @@ mod tests {
         );
 
         let _ = dev_b2.matrix_auth().logout().await;
+    }
+
+    /// A4-6: A panic inside a `CollectCmd::Archive` task still delivers
+    /// `CollectEvent::Archived { request, result: Err(_) }` so `App::collect.archive`
+    /// never stays wedged for the rest of the session.
+    #[tokio::test]
+    async fn panicked_archive_task_delivers_failure_reply() {
+        let client = matrix_sdk::Client::builder()
+            .homeserver_url("http://127.0.0.1:1")
+            .build()
+            .await
+            .unwrap();
+        let (tx, mut rx) = crate::matrix::matrix_event_channel();
+        let (_ig_tx, ignored) = watch::channel(IgnoredSet::default());
+        let mut collector = Collector::new(
+            client,
+            tx,
+            ignored,
+            super::super::left::LeftRooms::default(),
+        );
+
+        collector.spawn_archive_work(42, async {
+            panic!("synthetic archive panic");
+        });
+
+        let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("timed out waiting for Archived failure")
+            .expect("events closed");
+        match event {
+            MatrixEvent::Collect(CollectEvent::Archived { request, result }) => {
+                assert_eq!(request, 42);
+                assert!(result.is_err(), "panic must report Archived Err");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
     }
 }

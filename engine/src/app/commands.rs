@@ -445,8 +445,11 @@ impl App {
                 let room_id = self.open_room_or_say()?;
                 let ts_ms =
                     date_to_local_midnight_ms(typed.arg, crate::time::Zone::Local.now().date())?;
-                if self.matrix.is_none() {
+                if self.is_demo() {
                     return Err(NO_ACCOUNT.into());
+                }
+                if !self.worker_live() {
+                    return Err("Not connected; try again once reconnected".into());
                 }
                 let request = self.next_request();
                 self.pending_date_jump = Some((request, room_id.clone()));
@@ -458,8 +461,11 @@ impl App {
                 Ok(false)
             }
             RoomCommand::Nick => {
-                if self.matrix.is_none() {
+                if self.is_demo() {
                     return Err(NO_ACCOUNT.into());
+                }
+                if !self.worker_live() {
+                    return Err("Not connected; try again once reconnected".into());
                 }
                 let name = checked_display_name(typed.arg)?
                     .ok_or_else(|| typed.command.usage(typed.name))?;
@@ -551,8 +557,11 @@ impl App {
     /// with the reason typed after the name already in it.
     fn moderation_command(&mut self, typed: &Typed<'_>) -> Result<(), String> {
         let room_id = self.open_room_or_say()?;
-        if self.matrix.is_none() {
+        if self.is_demo() {
             return Err(NO_ACCOUNT.into());
+        }
+        if !self.worker_live() {
+            return Err("Not connected; try again once reconnected".into());
         }
         let (person, reason) = self.named(typed)?;
         let own = self.user_id.as_deref();
@@ -643,8 +652,11 @@ impl App {
     /// name and topic can only be changed with the right to.
     fn room_text_command(&mut self, typed: &Typed<'_>) -> Result<(), String> {
         let room_id = self.open_room_or_say()?;
-        if self.matrix.is_none() {
+        if self.is_demo() {
             return Err(NO_ACCOUNT.into());
+        }
+        if !self.worker_live() {
+            return Err("Not connected; try again once reconnected".into());
         }
         let power = &self.room().ok_or("No room is open")?.power;
         let row = match typed.command {
