@@ -29,10 +29,23 @@
 # the opt-in real-panic smoke build (`check/crash-panic.sh`, `--features test-crash-hook`).
 # On a full run (no SMOKE_ONLY, no custom SMOKE_DIST, and SMOKE_SKIP_CRASH_HOOK unset),
 # smoke.sh automatically builds `--features test-crash-hook` into a temp dir and runs
-# `check/crash-panic.sh` at the end.
+# `check/crash-panic.sh` at the end. SMOKE_ONLY=crash-note-panic alone (no custom
+# SMOKE_DIST) does that hooked build and run only.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 custom_dist="${SMOKE_DIST:-}"
+
+# The part crash-note-panic needs the hooked build, which dist/ is not: asked for alone, it
+# is built into a temp dir as at the end of a full run, and check/crash-panic.sh runs it
+# (and this script again, with SMOKE_DIST set).
+if [ "${SMOKE_ONLY:-}" = crash-note-panic ] && [ -z "$custom_dist" ]; then
+  crash_work="$(mktemp -d)"
+  trap 'rm -rf "$crash_work"' EXIT
+  trunk build --release --cargo-profile web --locked --features test-crash-hook --dist "$crash_work/dist-crash"
+  SMOKE_DIST="$crash_work/dist-crash" check/crash-panic.sh "$@"
+  exit 0
+fi
+
 dist_dir="${custom_dist:-dist}"
 [ -f "$dist_dir/index.html" ] || { echo "smoke: build first (trunk build)" >&2; exit 2; }
 dist_dir="$(cd "$dist_dir" && pwd)"
