@@ -20,7 +20,6 @@
 //!
 //! `clippy.toml` refuses `now_or_never` and the no-op wakers outside tests.
 
-use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -44,7 +43,9 @@ pub(crate) async fn next_now<S: Stream + ?Sized>(
 }
 
 /// `future`'s output if it is ready now, polled with the waker of the task this runs in.
-/// The future stays where it is to be awaited further.
+/// The future stays where it is to be awaited further. (Only a video's turn uses it, and
+/// the browser does not convert videos.)
+#[cfg(any(not(target_family = "wasm"), test))]
 pub(crate) async fn now<F: Future + ?Sized>(mut future: Pin<&mut F>) -> Option<F::Output> {
     std::future::poll_fn(|cx| {
         Poll::Ready(match future.as_mut().poll(cx) {
