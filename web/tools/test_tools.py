@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for web/tools/{check_versions,post_build,check_dist}.py and maskable icon."""
+"""Unit tests for web/tools/{check_versions,post_build,check_dist}.py, maskable icon and check/smoke.sh."""
 
 from __future__ import annotations
 
@@ -1186,6 +1186,101 @@ class TrunkWatchTests(unittest.TestCase):
             post_hooks[0].get("command_arguments"),
             ["-I", "-B", "tools/post_build.py"],
         )
+
+
+class SmokeScriptTests(unittest.TestCase):
+    """web/check/smoke.sh, run on a copy beside stand-ins: `trunk` and check/crash-panic.sh
+    are `sh` scripts that write down what they were given, and a browser or `node` that
+    starts fails the test. Nothing is built and no browser runs."""
+
+    def _run(self, td: Path, env_extra: dict[str, str]) -> tuple[subprocess.CompletedProcess, Path]:
+        if shutil.which("bash") is None:
+            self.skipTest("bash not in PATH")
+        web = td / "web"
+        (web / "check").mkdir(parents=True)
+        shutil.copy2(REPO_ROOT / "web" / "check" / "smoke.sh", web / "check" / "smoke.sh")
+        # The plain build is there, as `fury-smoke.sh` leaves it: it has no test hook.
+        (web / "dist").mkdir()
+        (web / "dist" / "index.html").write_text("<!doctype html>", encoding="utf-8")
+        record = td / "record"
+        record.mkdir()
+        bin_dir = td / "bin"
+        bin_dir.mkdir()
+        scripts = {
+            web / "check" / "crash-panic.sh": (
+                '#!/bin/sh\n'
+                'printf "%s\\n" "$SMOKE_DIST" > "$RECORD/crash-dist"\n'
+                'printf "%s\\n" "$*" > "$RECORD/crash-args"\n'
+                '[ -f "$SMOKE_DIST/index.html" ] && touch "$RECORD/crash-saw-build"\n'
+                'exit "${FAKE_CRASH_RC:-0}"\n'
+            ),
+            bin_dir / "trunk": (
+                '#!/bin/sh\n'
+                'printf "%s\\n" "$*" > "$RECORD/trunk-args"\n'
+                'while [ $# -gt 0 ]; do\n'
+                '  if [ "$1" = --dist ]; then mkdir -p "$2" && touch "$2/index.html"; fi\n'
+                '  shift\n'
+                'done\n'
+            ),
+            bin_dir / "chromium": '#!/bin/sh\ntouch "$RECORD/browser"\nexit 1\n',
+            bin_dir / "node": '#!/bin/sh\ntouch "$RECORD/node"\nexit 1\n',
+        }
+        for path, text in scripts.items():
+            path.write_text(text, encoding="utf-8")
+            path.chmod(0o755)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("SMOKE_")}
+        env.update(
+            PATH=f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+            RECORD=str(record),
+            TMPDIR=str(td),
+            **env_extra,
+        )
+        done = subprocess.run(
+            ["bash", str(web / "check" / "smoke.sh"), str(td / "shots")],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        return done, record
+
+    def test_the_crash_note_panic_part_alone_builds_the_hooked_page_and_runs_crash_panic(self) -> None:
+        with tempfile.TemporaryDirectory() as td_str:
+            done, record = self._run(Path(td_str), {"SMOKE_ONLY": "crash-note-panic"})
+            self.assertEqual(done.returncode, 0, done.stderr)
+            trunk_args = (record / "trunk-args").read_text(encoding="utf-8").split()
+            for arg in ("build", "--release", "--locked", "--features", "test-crash-hook", "--dist"):
+                self.assertIn(arg, trunk_args)
+            self.assertEqual(trunk_args[trunk_args.index("--cargo-profile") + 1], "web")
+            dist = (record / "crash-dist").read_text(encoding="utf-8").strip()
+            self.assertEqual(trunk_args[trunk_args.index("--dist") + 1], dist)
+            self.assertTrue((record / "crash-saw-build").exists(), "crash-panic.sh ran before the build")
+            self.assertEqual((record / "crash-args").read_text(encoding="utf-8").strip(), str(Path(td_str) / "shots"))
+            self.assertFalse(Path(dist).exists(), "the hooked build's temp dir was left behind")
+            self.assertFalse((record / "browser").exists(), "a browser was started for the plain dist/")
+            self.assertFalse((record / "node").exists(), "smoke.mjs ran on the plain dist/")
+
+    def test_the_crash_note_panic_part_alone_fails_as_crash_panic_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as td_str:
+            done, record = self._run(
+                Path(td_str), {"SMOKE_ONLY": "crash-note-panic", "FAKE_CRASH_RC": "1"}
+            )
+            self.assertEqual(done.returncode, 1, done.stderr)
+            dist = (record / "crash-dist").read_text(encoding="utf-8").strip()
+            self.assertFalse(Path(dist).exists(), "the hooked build's temp dir was left behind")
+
+    def test_crash_panic_coming_back_with_its_build_is_not_sent_round_again(self) -> None:
+        # check/crash-panic.sh runs smoke.sh again with SMOKE_DIST and SMOKE_ONLY set: that
+        # run uses the dist it is given (missing here, so it stops) and builds nothing.
+        with tempfile.TemporaryDirectory() as td_str:
+            done, record = self._run(
+                Path(td_str),
+                {"SMOKE_ONLY": "crash-note-panic", "SMOKE_DIST": str(Path(td_str) / "given")},
+            )
+            self.assertEqual(done.returncode, 2, done.stderr)
+            self.assertIn("build first", done.stderr)
+            self.assertFalse((record / "trunk-args").exists())
+            self.assertFalse((record / "crash-dist").exists())
 
 
 class PrecompressTests(unittest.TestCase):
