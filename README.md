@@ -20,7 +20,7 @@ anything to focus it, or never leave the keyboard: you start in the composer, `E
 sends, `↑` walks into the messages. Encrypted chats, pictures in the terminal, threads,
 notifications and themes that follow your desktop are all there.
 
-> **Status: 1.7.** Used every day by its author, and checked against a real homeserver
+> **Status: 1.8.** Used every day by its author, and checked against a real homeserver
 > before each release. Some things are still done in another client (resetting your
 > encryption identity, see below); please report what breaks in the
 > [issues on GitHub](https://github.com/tylerstyle/matrix-rat/issues).
@@ -102,7 +102,7 @@ Ubuntu 22.04, Debian 12, Fedora 36 and later): releases from 0.7.0 on carry a
 are on [GitHub](https://github.com/tylerstyle/matrix-rat/releases)).
 
 ```sh
-f=matrix-rat-1.7.0-x86_64-unknown-linux-gnu   # the archive you downloaded, without .tar.gz
+f=matrix-rat-1.8.0-x86_64-unknown-linux-gnu   # the archive you downloaded, without .tar.gz
 sha256sum -c $f.tar.gz.sha256                 # the file is the one that was built
 tar -xzf $f.tar.gz
 install -Dm755 $f/matrix-rat ~/.local/bin/matrix-rat
@@ -794,7 +794,7 @@ There is no command that lists or removes profiles; a profile is its two folders
   A popup that waits on the server (sessions, keywords, ignoring, reporting, room and
   space settings) says when the server did not answer in time, and the search for people
   in the new chat and invite popups stops after 30 seconds. A download that brings less
-  than 4 kB in 30 seconds is given up; a slow one goes on, within its own time (a picture
+  than 4 KiB in 30 seconds is given up; a slow one goes on, within its own time (a picture
   gets a minute, a sound ten minutes, a video in the browser fifteen, a file forwarded
   between an encrypted and an unencrypted room half an hour). Saving an
   attachment into your download folder writes it as it arrives and goes on as long as

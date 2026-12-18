@@ -1,24 +1,59 @@
 # matrix-rat 1.8.0
 
-A release for safety and everyday polish. Both apps keep your encryption keys, unsent
-messages and session through crashes and failed starts; the terminal app also through
-hung network drives, the browser also on busy phones. Background services and untrusted
-input are hardened throughout, the 1.7.0 terminal typing stutter is fixed, and everyday
-reading and replying get dates beside older messages, picture-viewer stepping, a much
-faster emoji picker and blank lines in formatted messages.
+A release for security, safety and everyday polish. It updates `matrix-sdk` to `0.20.1`
+for six upstream security advisories (five critical, affecting 1.7.0 and earlier). Both
+apps keep your encryption keys, unsent messages and session through crashes, failed starts
+and network trouble; the terminal app also through hung network drives, the browser also on
+busy phones. Background services and untrusted input are hardened throughout, the 1.7.0
+terminal typing stutter is fixed, and everyday reading and replying get dates beside older
+messages, picture-viewer stepping, a much faster emoji picker and blank lines in formatted
+messages.
+
+## Security
+
+This release updates the `matrix-sdk` family from `0.20.0` to `0.20.1` in both apps,
+fixing six upstream security advisories published on 2026-12-17 (five critical, one
+moderate). **matrix-rat 1.7.0 and earlier are affected**; upgrading is strongly recommended.
+
+- **Emoji verification replaced mid-flight (`GHSA-45gv-27rj-p9hg`, critical).** A
+  malicious homeserver could make the app replace an emoji verification that had already
+  moved past its initial start. Affects matrix-rat (which verifies with emoji).
+- **Extra unverified keys in cross-signing (`GHSA-88h7-52fr-r3r8`, critical).** During
+  emoji verification, extra unverified keys in a cross-signing key object could be trusted
+  as the master key; cross-signing keys must now hold exactly one public key. Affects
+  matrix-rat.
+- **Recovery key trusting a server-supplied identity (`GHSA-f7mj-mq4w-h54w`, critical).**
+  Entering a recovery key could mark a homeserver-supplied cross-signing identity as
+  verified even when no private master key was imported. Affects matrix-rat when using
+  recovery.
+- **User verification leaking room history (`GHSA-5wm5-prvm-whmh`, critical,
+  `MATRIXSEC-2026-1896`).** Asking to verify another user can create a room and invite
+  them; a malicious homeserver could substitute an existing room so automatic history
+  sharing on invite leaked older messages. Verification invites now never share history.
+  Affects matrix-rat when verifying another user.
+- **New encrypted room treated as unencrypted (`GHSA-pmx6-3xfv-mh87`, moderate,
+  `MATRIXSEC-2026-1901`).** A newly created encrypted room could be treated as unencrypted
+  if the homeserver withheld its initial encryption event; encryption is now recorded
+  locally right away. Affects matrix-rat when creating an encrypted room.
+- **QR self-verification key injection and mismatched keys (`GHSA-847h-2gmw-xp5h`,
+  critical).** During QR verification of your own devices, a malicious homeserver could
+  inject its own master signing key; `matrix-sdk` 0.20.1 also refuses to start or continue
+  verification when local private cross-signing keys do not match your public identity.
+  matrix-rat offers only emoji verification (not QR), though the identity-match guard
+  applies to all verifications.
 
 ## Before you upgrade
 
-- **Terminal app and profile format mark:** `matrix-sdk` stays pinned at `=0.20.0`, so
-  1.8.0 reads and writes existing 1.7.0 profiles without migrating stores. After a good
-  open, 1.8.0 writes a small `format` mark beside `session.json` (`mr.format` in browser
-  `localStorage`) naming the profile format (`1`, since `1.8.0`). Future incompatible
-  releases will bump that mark so that 1.8.0 and later stop cleanly without opening or
-  altering the profile and tell you which version to use (and `serve` exits `78`; 1.7.0
-  and older do not read the mark). Going back to 1.7.0 works, with caveats: 1.7.0 ignores
-  the stores 1.8.0 set aside (`store.previous.<n>`), treats a 1.8.0 server-ended session
-  file as damaged and offers a login, and a login made in 1.7.0 replaces the current store
-  as 1.7.0 always did.
+- **Terminal app and profile format mark:** `matrix-sdk` moves from `=0.20.0` to the
+  `=0.20.1` security release (no store format change), so 1.8.0 reads and writes existing
+  1.7.0 profiles without migrating stores. After a good open, 1.8.0 writes a small
+  `format` mark beside `session.json` (`mr.format` in browser `localStorage`) naming the
+  profile format (`1`, since `1.8.0`). Future incompatible releases will bump that mark so
+  that 1.8.0 and later stop cleanly without opening or altering the profile and tell you
+  which version to use (and `serve` exits `78`; 1.7.0 and older do not read the mark).
+  Going back to 1.7.0 works, with caveats: 1.7.0 ignores the stores 1.8.0 set aside
+  (`store.previous.<n>`), treats a 1.8.0 server-ended session file as damaged and offers a
+  login, and a login made in 1.7.0 replaces the current store as 1.7.0 always did.
 - **Logs:** matrix-rat now keeps only the newest 14 daily log files
   (`matrix-rat.log.<date>`) in each profile's log folder (for both the terminal app and
   `serve`); the first start of 1.8.0 deletes older ones, so copy any you want to keep
@@ -41,17 +76,18 @@ faster emoji picker and blank lines in formatted messages.
   `Restart=on-failure` with `RestartPreventExitStatus=78` retry automatically after boot.
   `push-gateway` now also shuts down cleanly on `SIGHUP` (in addition to `SIGTERM` and
   `Ctrl-C`).
-- **For packagers:** No new crates are added and none changes version (apart from
-  matrix-rat's own three crates): `Cargo.lock` only promotes `hyper` 1.13.1 and
-  `hyper-util` 0.1.22, already in tree via `axum`, to direct dependencies of
-  `matrix-rat-engine`. `matrix-sdk`, `matrix-sdk-ui`, `matrix-sdk-base`, and
-  `matrix-sdk-indexeddb` stay pinned at `=0.20.0`, and `wasm-bindgen` stays at `=0.2.130`.
-  `Cargo.toml` excludes the new standalone `fuzz/` workspace; `matrix-rat-engine` adds an
-  opt-in `fuzzing` feature, two `web-sys` features (`IdbDatabase`, `IdbTransaction`), and
-  a native dev-dependency enabling `tokio`'s `test-util` (tests only); `matrix-rat-web` adds
-  an opt-in `test-crash-hook` feature and six `web-sys` features (`AbortController`,
-  `AbortSignal`, `BroadcastChannel`, `FocusOptions`, `ServiceWorkerState`, `StorageEvent`).
-  `shell.nix` adds `nodejs` for the browser tool tests. `default.nix` is unchanged.
+- **For packagers:** No new crates are added. Apart from matrix-rat's own three crates,
+  only the ten `matrix-sdk*` crates change version (`0.20.0` to `0.20.1`, security fixes
+  only; `matrix-sdk`, `matrix-sdk-ui`, `matrix-sdk-base` and `matrix-sdk-indexeddb` are
+  pinned at `=0.20.1`). `Cargo.lock` also promotes `hyper` 1.13.1 and `hyper-util` 0.1.22,
+  already in tree via `axum`, to direct dependencies of `matrix-rat-engine`, and
+  `wasm-bindgen` stays at `=0.2.130`. `Cargo.toml` excludes the new standalone `fuzz/`
+  workspace; `matrix-rat-engine` adds an opt-in `fuzzing` feature, two `web-sys` features
+  (`IdbDatabase`, `IdbTransaction`), and a native dev-dependency enabling `tokio`'s
+  `test-util` (tests only); `matrix-rat-web` adds an opt-in `test-crash-hook` feature and
+  six `web-sys` features (`AbortController`, `AbortSignal`, `BroadcastChannel`,
+  `FocusOptions`, `ServiceWorkerState`, `StorageEvent`). `shell.nix` adds `nodejs` for
+  the browser tool tests. `default.nix` is unchanged.
 
 ## What you notice
 
@@ -116,6 +152,16 @@ faster emoji picker and blank lines in formatted messages.
 - **`serve` exit code `75`.** Transient startup errors (such as a locked keyring after
   boot) now exit `75` instead of `78`, so supervisors configured to skip restarts on `78`
   retry automatically.
+- **Slow and stalled downloads.** In the terminal app, a picture, sound or file on a slow
+  connection is no longer cut off after 30 seconds; it now goes on while data comes,
+  within its usual time (a minute for a picture, ten for a sound). A file forwarded between
+  an encrypted and an unencrypted room now gets 30 minutes instead of one (both apps). In
+  both apps, a download that brings less than 4 KiB in 30 seconds is given up. In the
+  terminal app, saving an attachment into a folder now writes it to disk as it arrives, up
+  to 4 GB and 24 hours, instead of holding it in memory.
+- **Shorter request retries (terminal app, `serve` and `mcp`).** A request without its own
+  retry policy to a failing or rate-limiting server is now tried once more after at most
+  5 seconds instead of for up to 15 minutes (the sync and sending keep their own policies).
 
 ## Keeping your keys, text, and session safe
 
@@ -182,10 +228,38 @@ faster emoji picker and blank lines in formatted messages.
   note** buttons built into the page's own script so they still work if WebAssembly aborted.
   (`MATRIX_RAT_RAW_PANIC=1` also prints the raw panic message, which can contain message
   text, IDs or paths, to the terminal: for local debugging only.)
-- **Network trouble and recovery:** <!-- PLACEHOLDER: network-trouble -->
-  [TBD: fill before release with stalled sync and send recovery, automatic server
-  sync-position repair after repeated homeserver sync errors, and related details once
-  the network-trouble branch merges.]
+- **Network trouble and recovery.**
+  - **Stalled sync, wake and server sync errors.** A sync that gets no answer for
+    90 seconds is treated as stalled and restarted automatically; if the restart brings no
+    answer either, the status bar says `offline` instead of staying on `synced`. In the
+    terminal app, returning to the window after 30 seconds or more away checks the
+    connection (restarting a running sync only if no answer landed in the last 40 seconds,
+    leaving healthy 30-second long polls alone), and a 30-second clock jump (such as waking
+    from sleep) checks right away (restarting if no answer landed in the last 10 seconds).
+    When the homeserver itself fails on sync twice in a row (HTTP 500, not a 502, 503 or
+    504 gateway error), matrix-rat starts its sync afresh once, so a server stuck on one
+    sync position does not hold back new messages.
+  - **Automatic send retries.** Messages whose room send queue stopped on a passing
+    failure (lost connection, server restart or rate limit) now show `trying again` and
+    retry automatically once a sync answers again, with growing pauses (`5 s`, `10 s`,
+    `20 s`, `40 s`, `60 s`, resetting after 2 minutes quiet) and without spinning while
+    offline.
+  - **Failed history pages.** A history page that fails or hits its 45-second budget never
+    claims the start of the room or the end of a jumped-to slice. Older history shows
+    `older messages could not be loaded` and retries by itself while the view is not yet
+    full (after `5 s`, `15 s`, `45 s`, then every minute) or when you scroll up or
+    reconnect; newer history after a jump stops auto-filling after a failure until you
+    scroll down or reconnect. Searching within the room says so too (`Enter` tries again)
+    instead of finding no older matches.
+  - **Bounded popups and downloads.** Requests that popups wait on now have time budgets
+    and report `the server did not answer in time`: 30 seconds for sessions, ignoring,
+    reporting and unread marks; 60 seconds for signing a session out and for keyword
+    changes; up to 3 minutes for room and space settings and other room actions (joining,
+    leaving, inviting, moderating, upgrading). People search in the new-chat and invite
+    popups stops after 30 seconds (in the browser it could search on until you typed
+    again). Downloads follow the rules under **Changed**; in the terminal app, a folder
+    save refuses a file declared larger than 4 GB at once, leaves no file behind on
+    failure, and says when the disk is full.
 
 ## Browser and phone
 
@@ -256,30 +330,49 @@ faster emoji picker and blank lines in formatted messages.
   long runs.
 - **Background sync stopping race.** Fixed an SDK race where stopping sync right after
   starting could leave sync running in the background.
-- <!-- PLACEHOLDER: network-trouble-fixes -->
-  [TBD: fill if the network-trouble branch adds user-facing bug fixes, such as
-  picture-viewer zoom and pan stability when a full-resolution image arrives.]
+- **A joined room no longer stays stuck as an invitation or knock.** On homeservers that
+  do not resend your own membership event, a room joined right after an invitation, or
+  accepted on another device, could stay listed as an invitation across restarts. Both
+  apps now check rooms that look invited or knocked against the server's joined-room list
+  and mark them joined again; rooms left stuck by earlier versions are put right at start.
+- **A refused session renewal ends the session right away.** When a homeserver or OAuth
+  provider rejects a token refresh (an expired or soft-logged-out session), both apps now
+  ask you to sign in again immediately instead of briefly showing connection trouble
+  first; temporary refresh errors still retry without asking for a new login.
 
 ## Good to know (the browser)
 
 - **What only the terminal app does:** search across all rooms (`Ctrl-G`), converting HEVC
   videos, local transcripts, translations and catch-up summaries, writing in `$EDITOR`
   (and `kept-edits/` for edits over 1 MiB), opening a picture or file in the system's
-  viewer (`O`; the browser downloads the original), theme files of your own, exporting and
-  importing room keys to a file, **Restart connection** after a background connection crash,
-  drafts kept in `pending-drafts.json` across a quit while disconnected, protection against
-  hung network folders, and `serve`, `mcp` and `push-gateway`.
+  viewer (`O`; the browser downloads the original), streaming folder saves up to 4 GB,
+  theme files of your own, exporting and importing room keys to a file, **Restart
+  connection** after a background connection crash, drafts kept in `pending-drafts.json`
+  across a quit while disconnected, protection against hung network folders, and `serve`,
+  `mcp` and `push-gateway`.
 - **Not yet:** calls, and converting HEVC videos in the page.
-- **Size:** [TBD: update before tagging with final compressed and uncompressed browser
-  bundle sizes.]
-- **Testing:** [TBD: update before tagging with final unit, server-suite, browser-tool,
-  headless Chromium smoke counts, and the pre-release 14-target fuzzing summary.]
+- **Size:** the first visit loads about 4.91 MiB compressed where the server sends the
+  Brotli copies (4.60 MiB for the 17.27 MiB WebAssembly module; 18.19 MiB uncompressed
+  across 16 files, the grammars among them but fetched only with the first code block),
+  and 6.97 MiB where it compresses on the fly; 4.77 and 6.76 MiB with 1.7.0. Later visits
+  start from the browser's cache.
+- **Testing:** 3,528 unit tests (`matrix-rat` 8, `matrix-rat-engine` 3,292,
+  `matrix-rat-web` 228, plus 3 unit and 6 doc-tests in vendored `ratzilla`), 99 tests
+  against a real homeserver (the whole server suite passing in one run on Continuwuity
+  26.11.1 and in one on Tuwunel 2.1.0), 51 browser-tool tests, 29 tests of the release
+  workflow, 9 of the fuzz runner and 20 of the typing-latency measurement, and 422 headless
+  Chromium checks plus 13 around a deliberate crash (0 CSP violations, no console errors).
+  Each of the 14 fuzz targets ran 30 minutes before the release without a finding. The
+  emoji picker was measured in headless Chromium at 1920×1080 with colour emoji, typing in
+  a pseudo-terminal. The usual round on a OnePlus 8 Pro was blocked by an unrelated Chrome
+  crash on the phone (before any page loaded) and follows after the release.
 
 ## Dependencies
 
-- No new crates are added and none changes version (apart from matrix-rat's own three
-  crates). `matrix-sdk`, `matrix-sdk-ui`, `matrix-sdk-base`, and `matrix-sdk-indexeddb`
-  stay pinned at `=0.20.0`, and `wasm-bindgen` stays at `=0.2.130`.
+- No new crates are added. Apart from matrix-rat's own three crates, only the ten
+  `matrix-sdk*` crates move from `0.20.0` to `0.20.1` (`matrix-sdk`, `matrix-sdk-ui`,
+  `matrix-sdk-base` and `matrix-sdk-indexeddb` pinned at `=0.20.1`, security fixes only);
+  `wasm-bindgen` stays at `=0.2.130`.
 - `hyper` 1.13.1 (`server`, `http1`) and `hyper-util` 0.1.22 (`tokio`, `service`), already
   in the dependency tree via `axum`, are promoted to direct dependencies of
   `matrix-rat-engine` for `push-gateway` connection limits.
