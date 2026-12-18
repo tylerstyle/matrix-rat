@@ -58,6 +58,7 @@ pub(crate) use rooms::measure::sample_messages;
 pub(crate) use session::sqlite_store_config;
 mod source;
 mod spaces;
+mod still_joined;
 mod stores;
 mod sync_retry;
 mod threads;
@@ -3432,6 +3433,9 @@ impl Worker {
         // not missed; they wait in the channel until `people::follow_members` reads them.
         let room_updates = client.subscribe_to_all_room_updates();
         let bridge_updates = client.subscribe_to_all_room_updates();
+        // Before the start too: a late answer of the first ones can make a room the account
+        // is in look invited (`still_joined`).
+        let still_joined_updates = client.subscribe_to_all_room_updates();
         // Before `sync.start()` so to-device decryption failures in the very first sync
         // response are observed and can repair a wedged 1-to-1 Olm session.
         let unwedge = unwedge::Unwedge::start(client.clone()).await;
@@ -3701,6 +3705,18 @@ impl Worker {
                 ));
             })
         };
+        // Rooms the account is in that a late sync answer makes look invited or knocked:
+        // asked about and joined again (`still_joined`). Supervised as the member follower is.
+        let mut invitation_check = {
+            let mut initial = Some(still_joined_updates);
+            let client = client.clone();
+            crate::reply_guard::SupervisedTask::new("still_joined::follow", move |set, _| {
+                let updates = initial
+                    .take()
+                    .unwrap_or_else(|| client.subscribe_to_all_room_updates());
+                set.spawn(still_joined::follow(client.clone(), updates));
+            })
+        };
         let room_state_handlers = [
             watch_room_state::<matrix_sdk::ruma::events::room::join_rules::SyncRoomJoinRulesEvent>(
                 client,
@@ -3924,6 +3940,8 @@ impl Worker {
                             ));
                         }
                     }
+                    // Its end is logged; nothing for the user to do about it.
+                    _ = invitation_check.step() => {}
                     bg = timelines.next_background() => timelines.on_background(bg).await,
                     () = &mut beat => {
                         beat.set(client.wait_for_sync());
@@ -4460,6 +4478,7 @@ impl Worker {
         drop(rtc_notify_handler);
         drop(call_member_handler);
         member_follower.abort_all();
+        invitation_check.abort_all();
         bridge_tasks.abort_all();
         drop(emote_handlers);
         drop(room_state_handlers);
