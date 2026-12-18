@@ -576,7 +576,21 @@ fn status_of(head: &[u8]) -> u16 {
         .unwrap_or(0)
 }
 
-/// A body that came in chunks, whole; `None`: it is not one (or it is cut off).
+/// The body of an answer whose head says it comes in chunks, whole; `None`: it came as
+/// it is (or its chunks are cut off).
+fn unchunked(head: &[u8], body: &[u8]) -> Option<Vec<u8>> {
+    let head = String::from_utf8_lossy(head);
+    let chunked = head.split("\r\n").any(|line| {
+        line.split_once(':').is_some_and(|(name, value)| {
+            name.trim().eq_ignore_ascii_case("transfer-encoding")
+                && value.to_ascii_lowercase().contains("chunked")
+        })
+    });
+    chunked.then(|| dechunked(body)).flatten()
+}
+
+/// A body in chunks, whole; `None`: it is cut off. (An answer is read whole first, by
+/// `fetch`; a request's body is read as it comes, by `dechunk`.)
 fn dechunked(mut data: &[u8]) -> Option<Vec<u8>> {
     let mut body = Vec::new();
     loop {
@@ -744,7 +758,7 @@ async fn answer(
                     let (mut head, mut body) = (head, body);
                     let status = status_of(&head);
                     let tokens = state.lock().unwrap().tokens;
-                    let whole = dechunked(&body);
+                    let whole = unchunked(&head, &body);
                     let whole = whole.as_deref().unwrap_or(&body);
                     let changed = (status == 200 && request.is_login())
                         .then(|| login_with(tokens, whole, state))
@@ -898,6 +912,21 @@ mod tests {
                 .iter()
                 .any(|line| line.to_ascii_lowercase().starts_with("transfer-encoding"))
         );
+    }
+
+    /// An answer's body is read as chunks only when its head says it comes in them: a
+    /// body that only looks like chunks stays as it came.
+    #[test]
+    fn an_answer_is_read_as_chunks_only_when_its_head_says_so() {
+        let body = b"5\r\nhello\r\n0\r\n\r\n";
+        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+        let sized = b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\nConnection: close\r\n\r\n";
+        assert_eq!(
+            super::unchunked(chunked, body).as_deref(),
+            Some(&b"hello"[..])
+        );
+        assert_eq!(super::unchunked(sized, body), None);
+        assert_eq!(super::unchunked(chunked, b"5\r\nhel"), None, "cut off");
     }
 
     /// A login answer hands out what a test asks for of refresh tokens: none, when it hides
@@ -1526,7 +1555,7 @@ mod tests {
         };
         let (head, body) = super::fetch(&upstream, &request).await.expect("an answer");
         assert_eq!(super::status_of(&head), 200, "the server takes the token");
-        let body = super::dechunked(&body).unwrap_or(body);
+        let body = super::unchunked(&head, &body).unwrap_or(body);
         let answer: serde_json::Value = serde_json::from_slice(&body).unwrap();
         answer["device_id"].as_str().expect("a device").to_owned()
     }
