@@ -1670,6 +1670,25 @@ fn cancel_reason(info: &CancelInfo) -> String {
 
 // ----- the status watcher -------------------------------------------------------------
 
+/// Whether this device is verified, for a loop that turns for other things too, polled
+/// only when it woke: an eyeball subscriber, which keeps a waker on every poll that
+/// finds nothing new until the state changes (`wakers`).
+fn verification_states(
+    encryption: &matrix_sdk::encryption::Encryption,
+) -> crate::wakers::Woken<impl Stream<Item = VerificationState> + use<>> {
+    crate::wakers::Woken::new(encryption.verification_state())
+}
+
+/// Recovery's state, for a loop that turns for other things too (the session loop and
+/// [`watch_security`]), polled only when it woke: an eyeball subscriber, as
+/// [`verification_states`] says.
+pub(super) fn recovery_states(
+    encryption: &matrix_sdk::encryption::Encryption,
+) -> crate::wakers::Woken<impl Stream<Item = matrix_sdk::encryption::recovery::RecoveryState> + use<>>
+{
+    crate::wakers::Woken::new(encryption.recovery().state_stream())
+}
+
 /// Sends [`Security`] at the start and whenever it changes, for the whole session.
 async fn watch_security(
     client: Client,
@@ -1681,12 +1700,10 @@ async fn watch_security(
         return;
     };
     let encryption = client.encryption();
-    // Eyeball subscribers, which keep a waker on every poll that finds nothing new
-    // until their value changes: polled on every turn (each change of anyone's devices
-    // is one), they kept one more each time for the whole session. Polled only when
-    // they woke.
-    let mut verification = crate::wakers::Woken::new(encryption.verification_state());
-    let mut recovery = crate::wakers::Woken::new(encryption.recovery().state_stream());
+    // Polled on every turn (each change of anyone's devices is one), these kept a waker
+    // more each time for the whole session; now only when they woke.
+    let mut verification = verification_states(&encryption);
+    let mut recovery = recovery_states(&encryption);
     let backup = encryption.backups().state_stream();
     let devices = encryption.devices_stream().await.ok();
     let identities = encryption.user_identities_stream().await.ok();
@@ -1858,6 +1875,38 @@ pub(super) mod tests {
     use super::*;
     use crate::matrix::{MatrixCmd, MatrixHandle, spawn};
     use crate::paths::Paths;
+
+    /// Whether this device is verified, and recovery's state, keep no waker for the
+    /// security watch's turns for other things (each change of anyone's devices), as
+    /// eyeball's `Subscriber` kept one each.
+    #[tokio::test]
+    async fn the_security_states_keep_no_waker_for_turns_of_the_watch_they_did_not_wake() {
+        use crate::wakers::testing::kept_over_turns;
+
+        let client = crate::matrix::left::testing::Server::default()
+            .client()
+            .await;
+        let encryption = client.encryption();
+        let mut bare = encryption.verification_state();
+        assert!(
+            kept_over_turns(&mut bare, 50) >= 50,
+            "as the SDK hands it out"
+        );
+        let mut verification = verification_states(&encryption);
+        assert_eq!(kept_over_turns(&mut verification, 50), 0);
+        assert!(
+            verification.kept() <= 1,
+            "the verification state kept {} wakers",
+            verification.kept()
+        );
+        let mut recovery = recovery_states(&encryption);
+        assert_eq!(kept_over_turns(&mut recovery, 50), 0);
+        assert!(
+            recovery.kept() <= 1,
+            "recovery's state kept {} wakers",
+            recovery.kept()
+        );
+    }
 
     /// A device's id is the other side's to choose, like its name: made safe to show.
     #[test]

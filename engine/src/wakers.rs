@@ -10,13 +10,23 @@
 //!   (since 1.7.0). [`next_now`] and [`now`] poll with the task's own waker.
 //!   (1.7.0's typing lag was the same call on the terminal's input, see
 //!   `shell::terminal::TerminalInput`.)
-//! - eyeball's `Subscriber`, behind the SDK's states (the sync's, recovery's, a room's
-//!   info, the room list's and a timeline's window sizes), keeps a clone of the waker on
-//!   every poll that finds nothing new and lets them go only when the value changes. A
-//!   loop that polls one on every turn, also on the turns that something else started,
-//!   left it one more waker each time, for as long as the value stayed (the sync's state:
-//!   the whole session). Polling it from a pinned future of its own changes nothing,
-//!   each poll keeps one; [`Woken`] polls a stream only after it woke.
+//! - eyeball's `Subscriber`, behind the SDK's states (the sync's, the room list's,
+//!   recovery's, the verification state, a room's info, the ignore list), keeps a clone
+//!   of the waker on every poll that finds nothing new and lets them go only when the
+//!   value changes or the observable is gone. A loop that polls one on every turn, also
+//!   on the turns that something else started, left it one more waker each time, for as
+//!   long as the value stayed (the sync's state: the whole session). Polling it from a
+//!   pinned future of its own changes nothing, each poll keeps one; [`Woken`] polls a
+//!   stream only after it woke.
+//!
+//! What [`Woken`] cannot help: a stream made of several, which polls such a subscriber
+//! on each of its own polls beside the source that brings its items, keeps one waker
+//! there for each poll after a wake of that source (one or two a batch). The room list's
+//! page size was one, for the whole session; `matrix::room_list_entries` closes it. A
+//! timeline's skip count (where its window starts) is the other: it keeps one or two
+//! for each batch of the timeline until the count changes or the timeline is let go of
+//! (a watch of `serve` takes a new timeline once the old one has grown; the app's
+//! timeline of a room lives while the room is open or was looked at lately).
 //!
 //! `clippy.toml` refuses `now_or_never` and the no-op wakers outside tests.
 
@@ -30,6 +40,10 @@ use futures::task::AtomicWaker;
 
 /// What `stream` has ready now, as `now_or_never(stream.next())` gave it (`None`:
 /// nothing yet; `Some(None)`: it ended), polled with the waker of the task this runs in.
+///
+/// It is ready at its first poll and never waits: callers inside a branch of a
+/// `select!` rely on that (`matrix::rooms::next_diff_or_pin` drains the timeline in
+/// one, and a wait there would let another branch win and drop what was taken).
 pub(crate) async fn next_now<S: Stream + ?Sized>(
     mut stream: Pin<&mut S>,
 ) -> Option<Option<S::Item>> {
@@ -43,8 +57,8 @@ pub(crate) async fn next_now<S: Stream + ?Sized>(
 }
 
 /// `future`'s output if it is ready now, polled with the waker of the task this runs in.
-/// The future stays where it is to be awaited further. (Only a video's turn uses it, and
-/// the browser does not convert videos.)
+/// The future stays where it is to be awaited further. Like [`next_now`], it never
+/// waits. (Only a video's turn uses it, and the browser does not convert videos.)
 #[cfg(any(not(target_family = "wasm"), test))]
 pub(crate) async fn now<F: Future + ?Sized>(mut future: Pin<&mut F>) -> Option<F::Output> {
     std::future::poll_fn(|cx| {
@@ -63,7 +77,8 @@ pub(crate) async fn now<F: Future + ?Sized>(mut future: Pin<&mut F>) -> Option<F
 /// The stream is polled with one waker of this wrapper's for its whole life, so a
 /// stream that compares the waker it is polled with to the one it kept (`will_wake`)
 /// keeps one, and one that keeps them all (eyeball's `Subscriber`) keeps one between
-/// two wakes.
+/// two wakes. (A stream that polls such a subscriber beside another source keeps more;
+/// see the top of this module.)
 pub(crate) struct Woken<S> {
     stream: Pin<Box<S>>,
     gate: Arc<Gate>,
@@ -85,8 +100,22 @@ impl Wake for Gate {
     }
 
     fn wake_by_ref(self: &Arc<Self>) {
+        // Before the wake: the task it wakes finds the stream woken.
         self.woken.store(true, Ordering::Release);
         self.task.wake();
+    }
+}
+
+/// Opens the gate again should the stream's poll panic: someone who catches the panic
+/// and polls again gets the stream polled, not an answer that nothing woke it (a wake
+/// may have come during that poll, and none may follow).
+struct OpenOnUnwind<'a>(&'a AtomicBool);
+
+impl Drop for OpenOnUnwind<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.store(true, Ordering::Release);
+        }
     }
 }
 
@@ -108,6 +137,12 @@ impl<S> Woken<S> {
         }
     }
 
+    /// The stream, to look at what it holds.
+    #[cfg(test)]
+    pub(crate) fn inner(&self) -> &S {
+        &self.stream
+    }
+
     /// How many clones of its waker the stream holds now.
     #[cfg(test)]
     pub(crate) fn kept(&self) -> usize {
@@ -123,13 +158,16 @@ impl<S: Stream> Stream for Woken<S> {
         let this = self.get_mut();
         // Before the look at `woken`: a wake that comes after it wakes this task.
         this.gate.task.register(cx.waker());
+        // Before the stream's poll: a wake during that poll stays for the next.
         if !this.gate.woken.swap(false, Ordering::AcqRel) {
             return Poll::Pending;
         }
+        let unwind = OpenOnUnwind(&this.gate.woken);
         let polled = this
             .stream
             .as_mut()
             .poll_next(&mut Context::from_waker(&this.waker));
+        drop(unwind);
         if polled.is_ready() {
             // The next item may be ready already, and a stream that gave one has no
             // waker to say so: it is asked again at the next poll.
@@ -230,37 +268,46 @@ pub(crate) mod testing {
             Poll::Pending
         }
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use std::collections::VecDeque;
-    use std::time::Duration;
-
-    use futures::StreamExt;
-
-    use super::testing::keeper;
-    use super::*;
-
-    /// A stream that keeps one waker and chains the next to it when that one does not
-    /// `will_wake` it, as `async_cell` (the SDK's room list) does.
-    struct Chains {
+    /// A stream that keeps one waker as `async_cell` (the SDK's room list) does: a waker
+    /// that does not `will_wake` the one it kept is chained to it, and a chain wakes as
+    /// no single waker does, so after the first link every poll that waits adds one.
+    #[derive(Default)]
+    pub(crate) struct Chains {
         ready: VecDeque<u32>,
         kept: Option<Waker>,
+        linked: bool,
         chained: usize,
         polls: usize,
     }
 
     impl Chains {
-        fn give(&mut self, items: &[u32]) {
+        /// Items ready together; the kept waker (or chain) is woken.
+        pub(crate) fn give(&mut self, items: &[u32]) {
             self.ready.extend(items);
+            self.linked = false;
             if let Some(kept) = self.kept.take() {
                 kept.wake();
             }
         }
+
+        /// How many links were added to the waker kept.
+        pub(crate) fn chained(&self) -> usize {
+            self.chained
+        }
+
+        /// How often it was polled.
+        pub(crate) fn polls(&self) -> usize {
+            self.polls
+        }
+
+        /// Whether every item given was taken.
+        pub(crate) fn is_empty(&self) -> bool {
+            self.ready.is_empty()
+        }
     }
 
-    impl Stream for Chains {
+    impl futures::Stream for Chains {
         type Item = u32;
 
         fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<u32>> {
@@ -270,9 +317,10 @@ mod tests {
                 return Poll::Ready(Some(item));
             }
             match &this.kept {
-                Some(kept) if kept.will_wake(cx.waker()) => {}
+                Some(kept) if !this.linked && kept.will_wake(cx.waker()) => {}
                 Some(_) => {
                     this.chained += 1;
+                    this.linked = true;
                     this.kept = Some(cx.waker().clone());
                 }
                 None => this.kept = Some(cx.waker().clone()),
@@ -280,6 +328,49 @@ mod tests {
             Poll::Pending
         }
     }
+
+    /// A waker whose clones are counted: each one kept anywhere is one more strong count
+    /// of its `Arc`. Its wakes are counted too, which nothing needs to read.
+    #[derive(Default)]
+    struct Counted(std::sync::atomic::AtomicUsize);
+
+    impl std::task::Wake for Counted {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Polls `stream` until it has nothing (ten times at most), then `turns` times more,
+    /// as a loop's turns for something else poll it; gives how many of the waker it was
+    /// polled with it kept over those turns.
+    pub(crate) fn kept_over_turns<S: futures::Stream + Unpin>(
+        stream: &mut S,
+        turns: usize,
+    ) -> usize {
+        let counted = Arc::new(Counted::default());
+        let waker = Waker::from(Arc::clone(&counted));
+        let mut cx = Context::from_waker(&waker);
+        for _ in 0..10 {
+            if Pin::new(&mut *stream).poll_next(&mut cx).is_pending() {
+                break;
+            }
+        }
+        let before = Arc::strong_count(&counted);
+        for _ in 0..turns {
+            assert!(Pin::new(&mut *stream).poll_next(&mut cx).is_pending());
+        }
+        Arc::strong_count(&counted).saturating_sub(before)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use futures::StreamExt;
+
+    use super::testing::{Chains, keeper};
+    use super::*;
 
     /// The task's own waker, for a test to compare with.
     async fn own_waker() -> Waker {
@@ -409,12 +500,7 @@ mod tests {
     #[tokio::test]
     async fn a_stream_that_chains_wakers_is_polled_with_one_that_wakes_its_clones() {
         let (chained, polls) = tokio::spawn(async {
-            let mut stream = Woken::new(Chains {
-                ready: VecDeque::new(),
-                kept: None,
-                chained: 0,
-                polls: 0,
-            });
+            let mut stream = Woken::new(Chains::default());
             for round in 0..50 {
                 tokio::select! {
                     biased;
@@ -430,7 +516,7 @@ mod tests {
                 assert!(stream.next().await.is_some());
                 while next_now(Pin::new(&mut stream)).await.is_some() {}
             }
-            (stream.stream.chained, stream.stream.polls)
+            (stream.inner().chained(), stream.inner().polls())
         })
         .await
         .unwrap();
@@ -440,5 +526,174 @@ mod tests {
         );
         // Three a round: the item it woke for, the one ready with it, nothing.
         assert_eq!(polls, 1 + 50 * 3);
+    }
+
+    /// A stream whose poll panicked is polled again at the next poll: a wake that came
+    /// during the poll that failed may be the last.
+    #[test]
+    fn a_stream_whose_poll_panicked_is_polled_again() {
+        let mut first = true;
+        let mut stream = Woken::new(futures::stream::poll_fn(move |_| {
+            if std::mem::take(&mut first) {
+                panic!("the first poll fails");
+            }
+            Poll::Ready(Some(7))
+        }));
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            Pin::new(&mut stream).poll_next(&mut cx)
+        }));
+        assert!(failed.is_err());
+        assert_eq!(
+            Pin::new(&mut stream).poll_next(&mut cx),
+            Poll::Ready(Some(7))
+        );
+    }
+
+    /// What a [`Handoff`] and the thread that gives its items share.
+    #[derive(Default)]
+    struct Handed {
+        state: std::sync::Mutex<HandedState>,
+        /// How many items the stream gave.
+        taken: std::sync::atomic::AtomicU32,
+        /// The test gave up: the giving thread stops.
+        stop: AtomicBool,
+    }
+
+    #[derive(Default)]
+    struct HandedState {
+        next: Option<u32>,
+        ended: bool,
+        wakers: Vec<Waker>,
+    }
+
+    impl Handed {
+        /// Gives `item`, or the end, and wakes what waits for it.
+        fn give(&self, item: Option<u32>) {
+            let wakers = {
+                let mut state = self.state.lock().unwrap();
+                match item {
+                    Some(item) => state.next = Some(item),
+                    None => state.ended = true,
+                }
+                std::mem::take(&mut state.wakers)
+            };
+            for waker in wakers {
+                waker.wake();
+            }
+        }
+
+        fn came(&self) -> bool {
+            let state = self.state.lock().unwrap();
+            state.next.is_some() || state.ended
+        }
+    }
+
+    /// A stream whose items another thread gives, one at a time (the next once the last
+    /// was taken), and which, finding nothing, waits a moment for the next before it
+    /// says so: the wake comes while the wrapper is still in its poll.
+    struct Handoff(Arc<Handed>);
+
+    impl Stream for Handoff {
+        type Item = u32;
+
+        fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<u32>> {
+            {
+                let mut state = self.0.state.lock().unwrap();
+                if let Some(item) = state.next.take() {
+                    self.0.taken.fetch_add(1, Ordering::SeqCst);
+                    return Poll::Ready(Some(item));
+                }
+                if state.ended {
+                    return Poll::Ready(None);
+                }
+                state.wakers.push(cx.waker().clone());
+            }
+            let since = std::time::Instant::now();
+            while !self.0.came() && since.elapsed() < Duration::from_micros(200) {
+                std::hint::spin_loop();
+            }
+            Poll::Pending
+        }
+    }
+
+    /// Hands `items` from a thread of their own to a `Woken` stream that a loop polls
+    /// beside a branch that is often ready (it is told before each item), in one task or,
+    /// with `hop`, a new task every turn; gives what came, in order, and whether the end
+    /// came, within the time given.
+    async fn handed_over(items: u32, hop: bool) -> (u32, bool) {
+        let handed = Arc::new(Handed::default());
+        let other = Arc::new(tokio::sync::Notify::new());
+        let giving = {
+            let handed = Arc::clone(&handed);
+            let other = Arc::clone(&other);
+            std::thread::spawn(move || {
+                for item in 0..items {
+                    other.notify_one();
+                    handed.give(Some(item));
+                    while handed.taken.load(Ordering::SeqCst) <= item {
+                        if handed.stop.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        std::thread::yield_now();
+                    }
+                }
+                handed.give(None);
+            })
+        };
+        async fn turn(
+            mut stream: Woken<Handoff>,
+            other: Arc<tokio::sync::Notify>,
+        ) -> (Woken<Handoff>, Option<Option<u32>>) {
+            let got = tokio::select! {
+                item = stream.next() => Some(item),
+                () = other.notified() => None,
+            };
+            (stream, got)
+        }
+        let mut stream = Some(Woken::new(Handoff(Arc::clone(&handed))));
+        let mut came = 0;
+        let ended = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let Some(taken) = stream.take() else {
+                    return false;
+                };
+                let (back, got) = if hop {
+                    tokio::spawn(turn(taken, Arc::clone(&other))).await.unwrap()
+                } else {
+                    turn(taken, Arc::clone(&other)).await
+                };
+                stream = Some(back);
+                match got {
+                    Some(Some(item)) => {
+                        assert_eq!(item, came, "the items came out of order");
+                        came += 1;
+                    }
+                    Some(None) => return true,
+                    None => {}
+                }
+            }
+        })
+        .await
+        .unwrap_or(false);
+        handed.stop.store(true, Ordering::SeqCst);
+        giving.join().unwrap();
+        (came, ended)
+    }
+
+    /// Items woken from another thread while the loop is in its poll reach it, every one
+    /// and the end, also when the loop turns for something else in between: the order of
+    /// the wrapper's steps loses no wake.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn items_given_from_another_thread_all_come_in_one_task() {
+        assert_eq!(handed_over(5000, false).await, (5000, true));
+    }
+
+    /// As above, polled from a new task every turn: a wake reaches the task that polled
+    /// last.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn items_given_from_another_thread_all_come_to_whichever_task_polls() {
+        assert_eq!(handed_over(5000, true).await, (5000, true));
     }
 }
