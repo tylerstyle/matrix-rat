@@ -7,7 +7,7 @@
 //!   (`async_cell`) keeps a waker that does not wake the one it kept beside it, chained
 //!   to it: the session loop added a link on every turn, and dropping the list at the
 //!   session's end woke them one inside the other until the worker's stack overflowed
-//!   (1.7.0 to 1.8). [`next_now`] and [`now`] poll with the task's own waker.
+//!   (since 1.7.0). [`next_now`] and [`now`] poll with the task's own waker.
 //!   (1.7.0's typing lag was the same call on the terminal's input, see
 //!   `shell::terminal::TerminalInput`.)
 //! - eyeball's `Subscriber`, behind the SDK's states (the sync's, recovery's, a room's
