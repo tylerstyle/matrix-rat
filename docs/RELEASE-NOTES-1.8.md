@@ -1,24 +1,59 @@
 # matrix-rat 1.8.0
 
-A release for safety and everyday polish. Both apps keep your encryption keys, unsent
-messages and session through crashes, failed starts and network trouble; the terminal app
-also through hung network drives, the browser also on busy phones. Background services
-and untrusted input are hardened throughout, the 1.7.0 terminal typing stutter is fixed,
-and everyday reading and replying get dates beside older messages, picture-viewer
-stepping, a much faster emoji picker and blank lines in formatted messages.
+A release for security, safety and everyday polish. It updates `matrix-sdk` to `0.20.1`
+for six upstream security advisories (five critical, affecting 1.7.0 and earlier). Both
+apps keep your encryption keys, unsent messages and session through crashes, failed starts
+and network trouble; the terminal app also through hung network drives, the browser also on
+busy phones. Background services and untrusted input are hardened throughout, the 1.7.0
+terminal typing stutter is fixed, and everyday reading and replying get dates beside older
+messages, picture-viewer stepping, a much faster emoji picker and blank lines in formatted
+messages.
+
+## Security
+
+This release updates the `matrix-sdk` family from `0.20.0` to `0.20.1` in both apps,
+fixing six upstream security advisories published on 2026-12-17 (five critical, one
+moderate). **matrix-rat 1.7.0 and earlier are affected**; upgrading is strongly recommended.
+
+- **Emoji verification replaced mid-flight (`GHSA-45gv-27rj-p9hg`, critical).** A
+  malicious homeserver could make the app replace an emoji verification that had already
+  moved past its initial start. Affects matrix-rat (which verifies with emoji).
+- **Extra unverified keys in cross-signing (`GHSA-88h7-52fr-r3r8`, critical).** During
+  emoji verification, extra unverified keys in a cross-signing key object could be trusted
+  as the master key; cross-signing keys must now hold exactly one public key. Affects
+  matrix-rat.
+- **Recovery key trusting a server-supplied identity (`GHSA-f7mj-mq4w-h54w`, critical).**
+  Entering a recovery key could mark a homeserver-supplied cross-signing identity as
+  verified even when no private master key was imported. Affects matrix-rat when using
+  recovery.
+- **User verification leaking room history (`GHSA-5wm5-prvm-whmh`, critical,
+  `MATRIXSEC-2026-1896`).** Asking to verify another user can create a room and invite
+  them; a malicious homeserver could substitute an existing room so automatic history
+  sharing on invite leaked older messages. Verification invites now never share history.
+  Affects matrix-rat when verifying another user.
+- **New encrypted room treated as unencrypted (`GHSA-pmx6-3xfv-mh87`, moderate,
+  `MATRIXSEC-2026-1901`).** A newly created encrypted room could be treated as unencrypted
+  if the homeserver withheld its initial encryption event; encryption is now recorded
+  locally right away. Affects matrix-rat when creating an encrypted room.
+- **QR self-verification key injection and mismatched keys (`GHSA-847h-2gmw-xp5h`,
+  critical).** During QR verification of your own devices, a malicious homeserver could
+  inject its own master signing key; `matrix-sdk` 0.20.1 also refuses to start or continue
+  verification when local private cross-signing keys do not match your public identity.
+  matrix-rat offers only emoji verification (not QR), though the identity-match guard
+  applies to all verifications.
 
 ## Before you upgrade
 
-- **Terminal app and profile format mark:** `matrix-sdk` stays pinned at `=0.20.0`, so
-  1.8.0 reads and writes existing 1.7.0 profiles without migrating stores. After a good
-  open, 1.8.0 writes a small `format` mark beside `session.json` (`mr.format` in browser
-  `localStorage`) naming the profile format (`1`, since `1.8.0`). Future incompatible
-  releases will bump that mark so that 1.8.0 and later stop cleanly without opening or
-  altering the profile and tell you which version to use (and `serve` exits `78`; 1.7.0
-  and older do not read the mark). Going back to 1.7.0 works, with caveats: 1.7.0 ignores
-  the stores 1.8.0 set aside (`store.previous.<n>`), treats a 1.8.0 server-ended session
-  file as damaged and offers a login, and a login made in 1.7.0 replaces the current store
-  as 1.7.0 always did.
+- **Terminal app and profile format mark:** `matrix-sdk` moves from `=0.20.0` to the
+  `=0.20.1` security release (no store format change), so 1.8.0 reads and writes existing
+  1.7.0 profiles without migrating stores. After a good open, 1.8.0 writes a small
+  `format` mark beside `session.json` (`mr.format` in browser `localStorage`) naming the
+  profile format (`1`, since `1.8.0`). Future incompatible releases will bump that mark so
+  that 1.8.0 and later stop cleanly without opening or altering the profile and tell you
+  which version to use (and `serve` exits `78`; 1.7.0 and older do not read the mark).
+  Going back to 1.7.0 works, with caveats: 1.7.0 ignores the stores 1.8.0 set aside
+  (`store.previous.<n>`), treats a 1.8.0 server-ended session file as damaged and offers a
+  login, and a login made in 1.7.0 replaces the current store as 1.7.0 always did.
 - **Logs:** matrix-rat now keeps only the newest 14 daily log files
   (`matrix-rat.log.<date>`) in each profile's log folder (for both the terminal app and
   `serve`); the first start of 1.8.0 deletes older ones, so copy any you want to keep
@@ -41,17 +76,18 @@ stepping, a much faster emoji picker and blank lines in formatted messages.
   `Restart=on-failure` with `RestartPreventExitStatus=78` retry automatically after boot.
   `push-gateway` now also shuts down cleanly on `SIGHUP` (in addition to `SIGTERM` and
   `Ctrl-C`).
-- **For packagers:** No new crates are added and none changes version (apart from
-  matrix-rat's own three crates): `Cargo.lock` only promotes `hyper` 1.13.1 and
-  `hyper-util` 0.1.22, already in tree via `axum`, to direct dependencies of
-  `matrix-rat-engine`. `matrix-sdk`, `matrix-sdk-ui`, `matrix-sdk-base`, and
-  `matrix-sdk-indexeddb` stay pinned at `=0.20.0`, and `wasm-bindgen` stays at `=0.2.130`.
-  `Cargo.toml` excludes the new standalone `fuzz/` workspace; `matrix-rat-engine` adds an
-  opt-in `fuzzing` feature, two `web-sys` features (`IdbDatabase`, `IdbTransaction`), and
-  a native dev-dependency enabling `tokio`'s `test-util` (tests only); `matrix-rat-web` adds
-  an opt-in `test-crash-hook` feature and six `web-sys` features (`AbortController`,
-  `AbortSignal`, `BroadcastChannel`, `FocusOptions`, `ServiceWorkerState`, `StorageEvent`).
-  `shell.nix` adds `nodejs` for the browser tool tests. `default.nix` is unchanged.
+- **For packagers:** No new crates are added. Apart from matrix-rat's own three crates,
+  only the ten `matrix-sdk*` crates change version (`0.20.0` to `0.20.1`, security fixes
+  only; `matrix-sdk`, `matrix-sdk-ui`, `matrix-sdk-base` and `matrix-sdk-indexeddb` are
+  pinned at `=0.20.1`). `Cargo.lock` also promotes `hyper` 1.13.1 and `hyper-util` 0.1.22,
+  already in tree via `axum`, to direct dependencies of `matrix-rat-engine`, and
+  `wasm-bindgen` stays at `=0.2.130`. `Cargo.toml` excludes the new standalone `fuzz/`
+  workspace; `matrix-rat-engine` adds an opt-in `fuzzing` feature, two `web-sys` features
+  (`IdbDatabase`, `IdbTransaction`), and a native dev-dependency enabling `tokio`'s
+  `test-util` (tests only); `matrix-rat-web` adds an opt-in `test-crash-hook` feature and
+  six `web-sys` features (`AbortController`, `AbortSignal`, `BroadcastChannel`,
+  `FocusOptions`, `ServiceWorkerState`, `StorageEvent`). `shell.nix` adds `nodejs` for
+  the browser tool tests. `default.nix` is unchanged.
 
 ## What you notice
 
@@ -313,9 +349,10 @@ stepping, a much faster emoji picker and blank lines in formatted messages.
 
 ## Dependencies
 
-- No new crates are added and none changes version (apart from matrix-rat's own three
-  crates). `matrix-sdk`, `matrix-sdk-ui`, `matrix-sdk-base`, and `matrix-sdk-indexeddb`
-  stay pinned at `=0.20.0`, and `wasm-bindgen` stays at `=0.2.130`.
+- No new crates are added. Apart from matrix-rat's own three crates, only the ten
+  `matrix-sdk*` crates move from `0.20.0` to `0.20.1` (`matrix-sdk`, `matrix-sdk-ui`,
+  `matrix-sdk-base` and `matrix-sdk-indexeddb` pinned at `=0.20.1`, security fixes only);
+  `wasm-bindgen` stays at `=0.2.130`.
 - `hyper` 1.13.1 (`server`, `http1`) and `hyper-util` 0.1.22 (`tokio`, `service`), already
   in the dependency tree via `axum`, are promoted to direct dependencies of
   `matrix-rat-engine` for `push-gateway` connection limits.
