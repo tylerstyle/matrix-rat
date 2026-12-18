@@ -555,8 +555,9 @@ mod tests {
     #[derive(Default)]
     struct Handed {
         state: std::sync::Mutex<HandedState>,
-        /// How many items the stream gave.
-        taken: std::sync::atomic::AtomicU32,
+        /// One more than the number of the item a poll that found nothing waits for, and
+        /// is waiting for still (0: none yet).
+        waiting: std::sync::atomic::AtomicU32,
         /// The test gave up: the giving thread stops.
         stop: AtomicBool,
     }
@@ -564,6 +565,7 @@ mod tests {
     #[derive(Default)]
     struct HandedState {
         next: Option<u32>,
+        taken: u32,
         ended: bool,
         wakers: Vec<Waker>,
     }
@@ -588,11 +590,23 @@ mod tests {
             let state = self.state.lock().unwrap();
             state.next.is_some() || state.ended
         }
+
+        /// Waits until a poll waits for item `number` (the end: one past the last), or
+        /// the test gave up.
+        fn wait_for_a_poll_waiting_for(&self, number: u32) -> bool {
+            while self.waiting.load(Ordering::SeqCst) != number + 1 {
+                if self.stop.load(Ordering::SeqCst) {
+                    return false;
+                }
+                std::hint::spin_loop();
+            }
+            true
+        }
     }
 
-    /// A stream whose items another thread gives, one at a time (the next once the last
-    /// was taken), and which, finding nothing, waits a moment for the next before it
-    /// says so: the wake comes while the wrapper is still in its poll.
+    /// A stream whose items another thread gives one at a time, each while a poll of the
+    /// stream that found nothing still waits for it: the wake comes while the wrapper is
+    /// in its poll of the stream, the moment a wake is easiest to lose.
     struct Handoff(Arc<Handed>);
 
     impl Stream for Handoff {
@@ -602,69 +616,75 @@ mod tests {
             {
                 let mut state = self.0.state.lock().unwrap();
                 if let Some(item) = state.next.take() {
-                    self.0.taken.fetch_add(1, Ordering::SeqCst);
+                    state.taken += 1;
                     return Poll::Ready(Some(item));
                 }
                 if state.ended {
                     return Poll::Ready(None);
                 }
                 state.wakers.push(cx.waker().clone());
+                self.0.waiting.store(state.taken + 1, Ordering::SeqCst);
             }
+            // Bounded: a test that gave up does not hold a thread of the runtime.
             let since = std::time::Instant::now();
-            while !self.0.came() && since.elapsed() < Duration::from_micros(200) {
+            while !self.0.came() && since.elapsed() < Duration::from_millis(10) {
                 std::hint::spin_loop();
             }
             Poll::Pending
         }
     }
 
-    /// Hands `items` from a thread of their own to a `Woken` stream that a loop polls
-    /// beside a branch that is often ready (it is told before each item), in one task or,
-    /// with `hop`, a new task every turn; gives what came, in order, and whether the end
-    /// came, within the time given.
-    async fn handed_over(items: u32, hop: bool) -> (u32, bool) {
+    /// Hands `items` from a thread of their own to a `Woken` stream: given `other`, one
+    /// task polls it beside that branch, which is told before each item and so is often
+    /// ready; without, a new task waits for each item. Gives how many came, in order, and
+    /// whether the end came, within the time given.
+    async fn handed_over(items: u32, other: Option<Arc<tokio::sync::Notify>>) -> (u32, bool) {
         let handed = Arc::new(Handed::default());
-        let other = Arc::new(tokio::sync::Notify::new());
         let giving = {
             let handed = Arc::clone(&handed);
-            let other = Arc::clone(&other);
+            let other = other.clone();
             std::thread::spawn(move || {
                 for item in 0..items {
-                    other.notify_one();
-                    handed.give(Some(item));
-                    while handed.taken.load(Ordering::SeqCst) <= item {
-                        if handed.stop.load(Ordering::SeqCst) {
-                            return;
-                        }
-                        std::thread::yield_now();
+                    if let Some(other) = &other {
+                        other.notify_one();
                     }
+                    if !handed.wait_for_a_poll_waiting_for(item) {
+                        return;
+                    }
+                    handed.give(Some(item));
                 }
-                handed.give(None);
+                if handed.wait_for_a_poll_waiting_for(items) {
+                    handed.give(None);
+                }
             })
         };
-        async fn turn(
-            mut stream: Woken<Handoff>,
-            other: Arc<tokio::sync::Notify>,
-        ) -> (Woken<Handoff>, Option<Option<u32>>) {
-            let got = tokio::select! {
-                item = stream.next() => Some(item),
-                () = other.notified() => None,
-            };
-            (stream, got)
-        }
         let mut stream = Some(Woken::new(Handoff(Arc::clone(&handed))));
         let mut came = 0;
         let ended = tokio::time::timeout(Duration::from_secs(20), async {
             loop {
-                let Some(taken) = stream.take() else {
+                let Some(mut taken) = stream.take() else {
                     return false;
                 };
-                let (back, got) = if hop {
-                    tokio::spawn(turn(taken, Arc::clone(&other))).await.unwrap()
-                } else {
-                    turn(taken, Arc::clone(&other)).await
+                let got = match &other {
+                    Some(other) => {
+                        let got = tokio::select! {
+                            item = taken.next() => Some(item),
+                            () = other.notified() => None,
+                        };
+                        stream = Some(taken);
+                        got
+                    }
+                    None => {
+                        let (back, item) = tokio::spawn(async move {
+                            let item = taken.next().await;
+                            (taken, item)
+                        })
+                        .await
+                        .unwrap();
+                        stream = Some(back);
+                        Some(item)
+                    }
                 };
-                stream = Some(back);
                 match got {
                     Some(Some(item)) => {
                         assert_eq!(item, came, "the items came out of order");
@@ -683,17 +703,18 @@ mod tests {
     }
 
     /// Items woken from another thread while the loop is in its poll reach it, every one
-    /// and the end, also when the loop turns for something else in between: the order of
-    /// the wrapper's steps loses no wake.
+    /// and the end, also when the loop turns for something else in between: no step of
+    /// the wrapper's loses a wake (the stream's poll comes after the flag is taken).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn items_given_from_another_thread_all_come_in_one_task() {
-        assert_eq!(handed_over(5000, false).await, (5000, true));
+        let other = Arc::new(tokio::sync::Notify::new());
+        assert_eq!(handed_over(2000, Some(other)).await, (2000, true));
     }
 
-    /// As above, polled from a new task every turn: a wake reaches the task that polled
-    /// last.
+    /// As above, a new task waiting for each item: a wake reaches the task that polls
+    /// now, not the one before (the task's waker is taken before the stream's poll).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn items_given_from_another_thread_all_come_to_whichever_task_polls() {
-        assert_eq!(handed_over(5000, true).await, (5000, true));
+        assert_eq!(handed_over(2000, None).await, (2000, true));
     }
 }
