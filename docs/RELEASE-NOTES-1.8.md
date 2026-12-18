@@ -67,19 +67,20 @@ faster emoji picker and blank lines in formatted messages.
 - **Stepping through pictures in chat.** In the picture viewer opened from a chat message
   (`o`, `v`, or click/tap), `←` / `→` (or `h` / `l`, clicking/tapping `‹` / `›`, or swiping
   sideways at `1×` zoom in the browser) now steps through the room's pictures (`←` older,
-  `→` newer), loading older history automatically at the oldest loaded picture and staying
-  within the thread (including its root) when opened from a thread; `Esc` returns to the
-  message of the picture shown last. In **Media and files**, which already stepped through
-  pictures and videos with `←` / `→`, `h` / `l`, the `‹` / `›` buttons, sideways swipe in
-  the browser, the position counter, and `Esc` returning to the list are new (`Enter`
-  still opens a video).
+  `→` newer) with a position counter in the title, loading older history automatically at
+  the oldest loaded picture and staying within the thread (including its root) when opened
+  from a thread; `Esc` returns to the message of the picture shown last. In **Media and
+  files**, which already stepped through pictures and videos with `←` / `→` (or a click
+  on its sides), `h` / `l`, the `‹` / `›` buttons and a sideways swipe at `1×` in the
+  browser are new (`Enter` still opens a video, `Esc` still returns to the list).
 - **A much faster emoji picker.** On large windows, the emoji picker (terminal app and
   desktop browsers; phones unchanged) now stops growing at 55 × 16 cells (17 × 11 emoji
-  visible at once instead of painting 600+ colour glyphs), builds its list once on open
-  instead of on every redraw, and dims the browser behind popups with one see-through layer
-  that fades everything behind the popup, colour emoji included, instead of restyling every
-  cell. In headless Chromium at 1920×1080 with colour emoji, warm picker open drops from a
-  median of 102.5 ms to 34.0 ms (reacting from 97.3 ms to 32.4 ms), with no long tasks.
+  visible at once instead of painting 600+ colour glyphs), filters its list once when it
+  opens (up to four times before), and dims the browser behind popups with one see-through
+  layer that fades everything behind the popup, colour emoji included, instead of
+  restyling every cell. In headless Chromium at 1920×1080 with colour emoji, warm picker
+  open drops from a median of 102.5 ms to 34.0 ms (reacting from 97.3 ms to 32.4 ms), with
+  no long tasks.
 - **Blank lines in formatted messages.** Rich messages now show one blank line wherever the
   sender put one (between paragraphs, after lists or quotes, between loose list items, and
   between blockquotes), never at the top or bottom and never doubled.
@@ -96,8 +97,8 @@ faster emoji picker and blank lines in formatted messages.
 - **Emoji picker size cap.** On large windows, the emoji picker (terminal app and desktop
   browsers; phones unchanged) now stops growing at 55 × 16 cells.
 - **Log pruning (terminal app and `serve`).** Only the newest 14 daily log files
-  (`matrix-rat.log.<date>`) are kept per profile; older ones are deleted at start and at
-  midnight.
+  (`matrix-rat.log.<date>`) are kept per profile; older ones are deleted at start and
+  when a new day's log file begins (days in UTC).
 - **1 MiB limit on `$EDITOR` text (terminal app).** Text over 1 MiB that the editor leaves
   is no longer taken: the draft stays as it was, and the file is kept as `edit-….md`
   (readable by you only) in the profile's `kept-edits/` folder, which matrix-rat never
