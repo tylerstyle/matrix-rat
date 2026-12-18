@@ -3959,7 +3959,7 @@ impl Worker {
                             self.emit(MatrixEvent::SyncTrouble(told.clone()));
                             trouble = Some(told);
                             retry.started();
-                            sync_ops.enqueue(restart_stalled(sync.clone()));
+                            sync_ops.enqueue(restart_stalled(sync.clone(), sync_started.clone()));
                         }
                     }
                     // Rooms whose send queue a passing failure stopped are due to start
@@ -5268,13 +5268,22 @@ fn restarts_stalled(running: bool, paused: bool, fenced: bool) -> bool {
 }
 
 /// Starts a sync again that runs but got no answer for long (the session loop's
-/// watchdog): its request is dropped with the stop. Each step bounded, as for a nudge.
-async fn restart_stalled(sync: std::sync::Arc<SyncService>) {
-    if rt::timeout(SYNC_STOP_TIMEOUT, sync.stop()).await.is_err() {
+/// watchdog): its request is dropped with the stop. As every stop and start of the
+/// worker's, the stop is [`stop_sync`]'s and the start is noted in `started`
+/// ([`start_sync`]), so that a stop right after this start (a pause) waits for its loops.
+/// Each step bounded, as for a nudge.
+async fn restart_stalled(sync: std::sync::Arc<SyncService>, started: SyncStarted) {
+    if rt::timeout(SYNC_STOP_TIMEOUT, stop_sync(&sync, &started))
+        .await
+        .is_err()
+    {
         tracing::warn!("sync.stop timed out after a stall");
         let _ = rt::timeout(SYNC_STOP_TIMEOUT, wait_sync_not_running(&sync)).await;
     }
-    if rt::timeout(SYNC_START_TIMEOUT, sync.start()).await.is_err() {
+    if rt::timeout(SYNC_START_TIMEOUT, start_sync(&sync, &started))
+        .await
+        .is_err()
+    {
         tracing::warn!("sync.start timed out after a stall");
     }
 }
@@ -5482,7 +5491,7 @@ async fn start_sync(sync: &SyncService, started: &SyncStarted) {
 ///   ([`stop_for_pause`]);
 /// - a setup that failed, and a crash ([`SyncStopGuard`]): `SYNC_STOP_TIMEOUT`;
 /// - a stale sync's restart (`NudgeSync`): `SYNC_STOP_TIMEOUT`, then as long again for the
-///   state ([`run_nudge_restart`]);
+///   state ([`run_nudge_restart`]); the same for a stalled sync's ([`restart_stalled`]);
 /// - a repair by expiry: `SYNC_REPAIR_TIMEOUT`, the expiry included;
 /// - a session's end: 2 s.
 ///
@@ -10781,6 +10790,60 @@ mod tests {
         let (server, sync) = held_sync_service().await;
         stop_right_after_start(&server, &sync, 3, true).await;
         assert_eq!(log.text().matches(TOLD_AGAIN).count(), 3, "{}", log.text());
+    }
+
+    /// The watchdog's restart of a stalled sync stops it as every stop of the sync does
+    /// (`stop_sync`), and notes its start where the next stop reads it (`start_sync`). With
+    /// the SDK's plain stop, a restart right after a start lost the word on the room list's
+    /// loop and waited out its bound while that loop synced on; and a pause right after
+    /// the restart's start took that start for long ago and did not wait for its loops.
+    #[tokio::test]
+    async fn the_watchdog_s_restart_stops_the_sync_as_every_stop_does_and_notes_its_start() {
+        use std::sync::atomic::Ordering;
+
+        let log = ThreadLog::start();
+        let (server, sync) = held_sync_service().await;
+        let sync = std::sync::Arc::new(sync);
+        let started = SyncStarted::now();
+        // Right after a start: the room list's loop has had no turn yet.
+        start_sync(&sync, &started).await;
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            restart_stalled(sync.clone(), started.clone()),
+        )
+        .await
+        .expect("the restart ends");
+        assert!(
+            !log.text().contains("timed out after a stall"),
+            "{}",
+            log.text()
+        );
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while server.held_syncs.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the restarted sync syncs");
+
+        // As if the last start were a while ago: the restart's own start is noted.
+        let a_while_ago = crate::time::Instant::now()
+            .checked_sub(Duration::from_secs(10))
+            .unwrap();
+        started.set(a_while_ago);
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            restart_stalled(sync.clone(), started.clone()),
+        )
+        .await
+        .expect("the second restart ends");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the restart's start was not noted"
+        );
+        tokio::time::timeout(Duration::from_secs(10), stop_sync(&sync, &started))
+            .await
+            .expect("the sync stops");
     }
 
     /// A start made by a task of `SyncOpRunner` (a retry's, a resume's, a nudge's) is noted
