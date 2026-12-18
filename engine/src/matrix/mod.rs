@@ -1543,10 +1543,11 @@ pub enum MatrixEvent {
     /// so a second `Client` is never opened while the previous `Client` and its SQLite
     /// stores are still shutting down.
     WorkerCrashed,
-    /// The worker's session unwinds from a panic, before it drops what it holds: what
-    /// follows until [`Self::WorkerCrashed`] are the answers the work it stops owed. The
-    /// app leaves them to the crash's rescue, which gives every message back at once,
-    /// oldest on top, and the files that were not sent.
+    /// The worker's session unwinds from a panic: sent as its timelines, which hold all
+    /// the work that owes an answer, are dropped, before that work answers. What follows
+    /// until [`Self::WorkerCrashed`] are those answers. The app leaves them to the crash's
+    /// rescue, which gives every message back at once, oldest on top, and the files that
+    /// were not sent.
     WorkerCrashing,
     /// The worker refused to open a second `Client` after a session error because the
     /// previous `Client` did not drop within the drop fence. The shell
@@ -3708,9 +3709,6 @@ impl Worker {
         const MAX_PAUSED_COMMANDS: usize = 32;
         let mut paused_commands: std::collections::VecDeque<MatrixCmd> =
             std::collections::VecDeque::new();
-        // Declared after all the session holds, so that a panic's unwind drops it first:
-        // the app is told before the work stopped with the session answers what it owed.
-        let _crashing = TellCrashOnUnwind(self.events.clone());
         let end = loop {
             if is_browser_panic_abandoned_any() {
                 self.fenced.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -5312,17 +5310,6 @@ async fn send_what_waited(client: &Client) {
         .send_queue()
         .respawn_tasks_for_rooms_with_unsent_requests()
         .await;
-}
-
-/// Sends [`MatrixEvent::WorkerCrashing`] when dropped by a panic's unwind.
-struct TellCrashOnUnwind(crate::matrix::MatrixEventTx);
-
-impl Drop for TellCrashOnUnwind {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            let _ = self.0.send(MatrixEvent::WorkerCrashing);
-        }
-    }
 }
 
 /// The answer a piece of work owes the UI, given once: by [`Self::give`], or, if the
@@ -10375,55 +10362,6 @@ mod tests {
             ),
             "{told:?}"
         );
-    }
-
-    /// A panic in the session unwinds what it holds in the reverse order it was made in:
-    /// the app is told that the worker crashes before the work the session held answers
-    /// what it owed, and leaves those answers to the crash's rescue. A session that ends
-    /// without a panic says nothing of a crash.
-    #[tokio::test]
-    async fn a_session_that_panics_tells_of_the_crash_before_its_work_answers() {
-        async fn session(events: crate::matrix::MatrixEventTx, panics: bool) {
-            // As the timelines hold the work under way, made before the loop.
-            let _work = Owed::new(
-                events.clone(),
-                MatrixEvent::TextNotSent {
-                    send: 1,
-                    reason: STOPPED.to_owned(),
-                },
-            );
-            let _crashing = TellCrashOnUnwind(events);
-            tokio::task::yield_now().await;
-            if panics {
-                panic!("synthetic worker panic");
-            }
-        }
-        for panics in [true, false] {
-            let (events_tx, mut events_rx) = crate::matrix::matrix_event_channel();
-            let ended = rt::spawn(session(events_tx, panics)).await;
-            assert_eq!(ended.is_err(), panics);
-            let mut told = Vec::new();
-            while let Some(event) = events_rx.recv().await {
-                told.push(event);
-            }
-            if panics {
-                assert!(
-                    matches!(
-                        told.as_slice(),
-                        [
-                            MatrixEvent::WorkerCrashing,
-                            MatrixEvent::TextNotSent { send: 1, .. }
-                        ]
-                    ),
-                    "{told:?}"
-                );
-            } else {
-                assert!(
-                    matches!(told.as_slice(), [MatrixEvent::TextNotSent { send: 1, .. }]),
-                    "{told:?}"
-                );
-            }
-        }
     }
 
     /// After a crash, the restart is announced only once no file of the crashed

@@ -643,6 +643,13 @@ impl Timelines {
 /// being sent is answered as not sent then.
 impl Drop for Timelines {
     fn drop(&mut self) {
+        // The timelines hold all the work that owes the app an answer (`Owed`): parked
+        // here, in their sets of tasks and in the uploads'. Unwinding from a panic, the app
+        // is told first that the worker crashes, so that it leaves those answers to the
+        // crash's rescue; this runs before any field of `self` is dropped.
+        if std::thread::panicking() {
+            let _ = self.events.send(MatrixEvent::WorkerCrashing);
+        }
         self.abort_tasks();
     }
 }
@@ -7186,6 +7193,67 @@ mod tests {
                 assert_eq!(reason, "Could not send: the stand-in build failed");
             }
             other => panic!("{other:?}"),
+        }
+    }
+
+    /// Timelines dropped by a panic's unwind (a worker that crashes) tell the app so
+    /// before the work they hold answers what it owed: the message parked behind a build
+    /// answers after the word that the worker crashes, and the crash's rescue gives it
+    /// back with the others. Dropped without a panic, they say nothing of a crash.
+    #[tokio::test]
+    async fn timelines_dropped_by_a_panic_tell_of_the_crash_before_their_work_answers() {
+        use crate::matrix::spaces::fake;
+        use crate::matrix::{MatrixCmd, MatrixEvent};
+
+        for panics in [true, false] {
+            let server = fake::Server::answering(
+                serde_json::json!({ "join": { "!a:localhost": fake::joined(false, vec![]) } }),
+                Box::new(|_| None),
+            )
+            .await;
+            let client = fake::client(&server).await;
+            let (mut timelines, mut events) =
+                timelines_of(client, &crate::matrix::left::LeftRooms::default());
+            timelines
+                .handle(MatrixCmd::Send {
+                    send: 4,
+                    room_id: "!a:localhost".to_owned(),
+                    message: crate::format::parse("hello"),
+                    reply_to: None,
+                })
+                .await;
+            assert!(timelines.pending_builds.contains_key("!a:localhost"));
+            if panics {
+                let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    let _held = timelines;
+                    panic!("synthetic worker panic");
+                }));
+                assert!(unwound.is_err());
+            } else {
+                drop(timelines);
+            }
+
+            let mut told = Vec::new();
+            while let Ok(event) = events.try_recv() {
+                told.push(event);
+            }
+            if panics {
+                assert!(
+                    matches!(
+                        told.as_slice(),
+                        [
+                            MatrixEvent::WorkerCrashing,
+                            MatrixEvent::TextNotSent { send: 4, .. }
+                        ]
+                    ),
+                    "{told:?}"
+                );
+            } else {
+                assert!(
+                    matches!(told.as_slice(), [MatrixEvent::TextNotSent { send: 4, .. }]),
+                    "{told:?}"
+                );
+            }
         }
     }
 
