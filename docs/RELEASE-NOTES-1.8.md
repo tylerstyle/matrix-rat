@@ -116,12 +116,16 @@ stepping, a much faster emoji picker and blank lines in formatted messages.
 - **`serve` exit code `75`.** Transient startup errors (such as a locked keyring after
   boot) now exit `75` instead of `78`, so supervisors configured to skip restarts on `78`
   retry automatically.
-- **Streaming folder saves and stalled downloads.** Downloads now stop after 30 seconds
-  with less than 4 KiB received, while slow active downloads keep going within their
-  ceilings (1 minute for pictures, 10 minutes for audio, 15 minutes for browser video,
-  30 minutes for browser downloads and forwarded files). In the terminal app, saving an
-  attachment into a folder now streams directly to disk up to 4 GB and 24 hours instead
-  of buffering in memory.
+- **Slow and stalled downloads.** In the terminal app, a picture, sound or file on a slow
+  connection is no longer cut off after 30 seconds; it now goes on while data comes,
+  within its usual time (a minute for a picture, ten for a sound). A file forwarded between
+  an encrypted and an unencrypted room now gets 30 minutes instead of one (both apps). In
+  both apps, a download that brings less than 4 KiB in 30 seconds is given up. In the
+  terminal app, saving an attachment into a folder now writes it to disk as it arrives, up
+  to 4 GB and 24 hours, instead of holding it in memory.
+- **Shorter request retries (terminal app, `serve` and `mcp`).** A request without its own
+  retry policy to a failing or rate-limiting server is now tried once more after at most
+  5 seconds instead of for up to 15 minutes (the sync and sending keep their own policies).
 
 ## Keeping your keys, text, and session safe
 
@@ -189,16 +193,16 @@ stepping, a much faster emoji picker and blank lines in formatted messages.
   (`MATRIX_RAT_RAW_PANIC=1` also prints the raw panic message, which can contain message
   text, IDs or paths, to the terminal: for local debugging only.)
 - **Network trouble and recovery.**
-  - **Stalled sync, wake and server sync errors.** A sync that receives no answer for
-    90 seconds is treated as stalled, shows as offline in the status bar instead of
-    staying on `Synced`, and restarts automatically. In the terminal app, returning to the
-    window after 30 seconds or more away checks the connection (restarting a running sync
-    only if no answer landed in the last 40 seconds, leaving healthy 30-second long polls
-    alone), and a 30-second clock jump (such as waking from sleep) checks right away
-    (restarting if no answer landed in the last 10 seconds). When the homeserver itself
-    fails on sync twice in a row (HTTP 500, not a 502, 503 or 504 gateway error),
-    matrix-rat expires and restarts its sync sessions anew once so a server stuck on one
-    sync position does not block new messages.
+  - **Stalled sync, wake and server sync errors.** A sync that gets no answer for
+    90 seconds is treated as stalled and restarted automatically; if the restart brings no
+    answer either, the status bar says `offline` instead of staying on `synced`. In the
+    terminal app, returning to the window after 30 seconds or more away checks the
+    connection (restarting a running sync only if no answer landed in the last 40 seconds,
+    leaving healthy 30-second long polls alone), and a 30-second clock jump (such as waking
+    from sleep) checks right away (restarting if no answer landed in the last 10 seconds).
+    When the homeserver itself fails on sync twice in a row (HTTP 500, not a 502, 503 or
+    504 gateway error), matrix-rat starts its sync afresh once, so a server stuck on one
+    sync position does not hold back new messages.
   - **Automatic send retries.** Messages whose room send queue stopped on a passing
     failure (lost connection, server restart or rate limit) now show `trying again` and
     retry automatically once a sync answers again, with growing pauses (`5 s`, `10 s`,
@@ -206,21 +210,20 @@ stepping, a much faster emoji picker and blank lines in formatted messages.
     offline.
   - **Failed history pages.** A history page that fails or hits its 45-second budget never
     claims the start of the room or the end of a jumped-to slice. Older history shows
-    `older messages could not be loaded` and retries in a short view (`5 s`, `15 s`,
-    `45 s`, then every minute) or when you scroll up or reconnect; newer history after a
-    jump stops auto-filling after a failure until you scroll down or reconnect.
-  - **Bounded popups and downloads.** Requests that popups wait on (sessions, keywords,
-    ignoring, reporting, room and space settings, unread marks) now have time budgets
-    (30 seconds per step, 60 seconds for sign-out and keywords, up to 3 minutes for
-    multi-step room actions) and report `the server did not answer in time`; people
-    search in the new-chat and invite popups stops after 30 seconds instead of spinning
-    forever. Downloads stop after 30 seconds with less than 4 KiB received, while active
-    slow downloads keep going within their ceilings (1 minute for pictures, 20 seconds for
-    avatars, 10 minutes for audio, 15 minutes for browser video, 30 minutes for browser
-    downloads and files forwarded between encrypted and unencrypted rooms). In the
-    terminal app, saving an attachment into a download folder streams to disk with no
-    30-minute cutoff (up to 4 GB and 24 hours), refuses files declared larger upfront,
-    leaves no file behind on failure, and reports a full disk clearly.
+    `older messages could not be loaded` and retries by itself while the view is not yet
+    full (after `5 s`, `15 s`, `45 s`, then every minute) or when you scroll up or
+    reconnect; newer history after a jump stops auto-filling after a failure until you
+    scroll down or reconnect. Searching within the room says so too (`Enter` tries again)
+    instead of finding no older matches.
+  - **Bounded popups and downloads.** Requests that popups wait on now have time budgets
+    and report `the server did not answer in time`: 30 seconds for sessions, ignoring,
+    reporting and unread marks; 60 seconds for signing a session out and for keyword
+    changes; up to 3 minutes for room and space settings and other room actions (joining,
+    leaving, inviting, moderating, upgrading). People search in the new-chat and invite
+    popups stops after 30 seconds (in the browser it could search on until you typed
+    again). Downloads follow the rules under **Changed**; in the terminal app, a folder
+    save refuses a file declared larger than 4 GB at once, leaves no file behind on
+    failure, and says when the disk is full.
 
 ## Browser and phone
 
@@ -291,9 +294,6 @@ stepping, a much faster emoji picker and blank lines in formatted messages.
   long runs.
 - **Background sync stopping race.** Fixed an SDK race where stopping sync right after
   starting could leave sync running in the background.
-- **Swiping back in the browser picture viewer while a picture is loading.** Stepping to a
-  picture in the browser and starting a swipe back before it finishes loading is no longer
-  cut off when the picture arrives.
 
 ## Good to know (the browser)
 

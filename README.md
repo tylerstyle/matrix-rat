@@ -794,7 +794,7 @@ There is no command that lists or removes profiles; a profile is its two folders
   A popup that waits on the server (sessions, keywords, ignoring, reporting, room and
   space settings) says when the server did not answer in time, and the search for people
   in the new chat and invite popups stops after 30 seconds. A download that brings less
-  than 4 kB in 30 seconds is given up; a slow one goes on, within its own time (a picture
+  than 4 KiB in 30 seconds is given up; a slow one goes on, within its own time (a picture
   gets a minute, a sound ten minutes, a video in the browser fifteen, a file forwarded
   between an encrypted and an unencrypted room half an hour). Saving an
   attachment into your download folder writes it as it arrives and goes on as long as
