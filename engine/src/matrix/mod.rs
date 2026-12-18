@@ -3727,7 +3727,7 @@ impl Worker {
                 // A start or send-queue enable still on its way would write after the fence.
                 sync_ops.end().await;
                 client.send_queue().set_enabled(false).await;
-                stop_sync(&sync, &sync_started).await;
+                stop_for_pause(stop_sync(&sync, &sync_started), "fence").await;
             }
             let pending_cmd = if !self.is_fenced() && !sync_paused {
                 paused_commands.pop_front()
@@ -3753,7 +3753,7 @@ impl Worker {
                                 sync_paused = true;
                                 sync_ops.end().await;
                                 client.send_queue().set_enabled(false).await;
-                                stop_sync(&sync, &sync_started).await;
+                                stop_for_pause(stop_sync(&sync, &sync_started), "fence").await;
                             }
                         }
                     () = rooms_now => {
@@ -4090,7 +4090,7 @@ impl Worker {
                             // A start or send-queue enable still on its way would undo the pause.
                             sync_ops.end().await;
                             client.send_queue().set_enabled(false).await;
-                            stop_sync(&sync, &sync_started).await;
+                            stop_for_pause(stop_sync(&sync, &sync_started), "pause").await;
                         }
                     }
                     Some(MatrixCmd::ResumeSync) => {
@@ -5363,10 +5363,21 @@ async fn start_sync(sync: &SyncService, started: &SyncStarted) {
 /// What remains: the encryption loop's word is the SDK's alone (its `stop_sync` is not
 /// public). On the terminal it is lost only when a thread was held up for
 /// `SYNC_STOP_AGAIN` right after the start, so that the loop had no turn in that time, or
-/// when a start came during the stop after a crash; there each stop is bounded
-/// (`SYNC_STOP_TIMEOUT`, `SYNC_REPAIR_TIMEOUT` and the 2 s at a session's end). The browser
-/// runs its tasks on one thread, first in, first out: a loop spawned before an event comes
-/// has had its first turn by then.
+/// when a start came during the stop after a crash. The browser runs its tasks on one
+/// thread, first in, first out: a loop spawned before an event comes has had its first turn
+/// by then. A stop whose word is lost so would wait for ever; each caller bounds it:
+/// - a pause and a fence (they come from the browser's page): `SYNC_PAUSE_STOP_TIMEOUT`
+///   ([`stop_for_pause`]);
+/// - a setup that failed, and a crash ([`SyncStopGuard`]): `SYNC_STOP_TIMEOUT`;
+/// - a stale sync's restart (`NudgeSync`): `SYNC_STOP_TIMEOUT`, then as long again for the
+///   state ([`run_nudge_restart`]);
+/// - a repair by expiry: `SYNC_REPAIR_TIMEOUT`, the expiry included;
+/// - a session's end: 2 s.
+///
+/// Where an earlier stop was cut short, the SDK logs once, when this one finds its
+/// supervisor gone, its fixed error "The sync service was not properly started, the
+/// supervisor task doesn't exist": expected then, and seen only with the SDK's logs on
+/// (`MATRIX_RAT_LOG`).
 ///
 /// Remove this once an SDK release makes a loop's stop channel before the loop's first
 /// turn (upstream main of 2026-12-18 still makes it in the loop).
@@ -5417,6 +5428,21 @@ fn tell_room_list_again(sync: &SyncService, told_again: &mut bool) {
     if sync.room_list_service().stop_sync().is_ok() && !*told_again {
         *told_again = true;
         tracing::info!("the sync's stop had not ended the room list's loop; told it again");
+    }
+}
+
+/// How long a pause's or a fence's stop of the sync is waited for at most
+/// ([`stop_for_pause`]).
+const SYNC_PAUSE_STOP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Waits for `stop` ([`stop_sync`]) at a pause or a fence (`kind` says which), for
+/// `SYNC_PAUSE_STOP_TIMEOUT` at most. Past it the worker carries on as paused, with one
+/// warning: the fence still keeps it from writing, and a loop that syncs on would write
+/// to the store whether the worker waits or not, while a worker that waits for ever would
+/// handle no command, not even `Shutdown` or `Abandon`.
+async fn stop_for_pause(stop: impl std::future::Future<Output = ()>, kind: &'static str) {
+    if rt::timeout(SYNC_PAUSE_STOP_TIMEOUT, stop).await.is_err() {
+        tracing::warn!(kind, "the sync did not stop in time; carrying on as paused");
     }
 }
 
@@ -10200,6 +10226,56 @@ mod tests {
         assert!(
             done.load(Ordering::SeqCst),
             "the runner ended while its task was still at work"
+        );
+    }
+
+    /// S1: a pause's or a fence's stop that never ends (a loop that missed its word) is
+    /// waited for `SYNC_PAUSE_STOP_TIMEOUT` at most, with one warning that names only its
+    /// kind; then the worker handles the next command, `Shutdown` too. The loop below is the
+    /// worker's, cut down to the two commands; on paused time, so the bound passes at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_pause_whose_stop_never_ends_still_lets_the_worker_shut_down() {
+        let log = ThreadLog::start();
+        let (cmd_tx, mut cmd_rx) = unbounded_channel::<MatrixCmd>();
+        let begun = tokio::time::Instant::now();
+        let worker_loop = tokio::spawn(async move {
+            let mut handled = Vec::new();
+            while let Some(cmd) = cmd_rx.recv().await {
+                match cmd {
+                    MatrixCmd::PauseSync => {
+                        stop_for_pause(std::future::pending(), "pause").await;
+                        handled.push("pause");
+                    }
+                    MatrixCmd::Shutdown => {
+                        handled.push("shutdown");
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            handled
+        });
+        cmd_tx.send(MatrixCmd::PauseSync).unwrap();
+        cmd_tx.send(MatrixCmd::Shutdown).unwrap();
+        let handled = tokio::time::timeout(SYNC_PAUSE_STOP_TIMEOUT * 4, worker_loop)
+            .await
+            .expect("the worker must handle Shutdown after a stop that never ends")
+            .unwrap();
+        assert_eq!(handled, ["pause", "shutdown"]);
+        let waited = begun.elapsed();
+        assert!(
+            waited >= SYNC_PAUSE_STOP_TIMEOUT && waited < SYNC_PAUSE_STOP_TIMEOUT * 2,
+            "{waited:?}"
+        );
+        let text = log.text();
+        let warned: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains("the sync did not stop in time"))
+            .collect();
+        assert_eq!(warned.len(), 1, "{text}");
+        assert!(
+            warned[0].contains("WARN") && warned[0].contains("pause"),
+            "{text}"
         );
     }
 
