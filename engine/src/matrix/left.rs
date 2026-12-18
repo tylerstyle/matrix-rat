@@ -363,7 +363,7 @@ fn remember(rooms: &mut HashMap<OwnedRoomId, Entry>, room_id: &RoomId, now: Inst
 }
 
 /// The rooms the server says the account is in; `None` if it could not be asked.
-async fn server_joined(client: &Client) -> Option<HashSet<OwnedRoomId>> {
+pub(super) async fn server_joined(client: &Client) -> Option<HashSet<OwnedRoomId>> {
     let request = joined_rooms::v3::Request::new();
     let answer = rt::timeout(Duration::from_secs(20), client.send(request))
         .await
@@ -515,10 +515,18 @@ pub(super) mod testing {
         pub without_members: Vec<&'static str>,
         /// Rooms Bob invited the account to, each as a chat with him.
         pub invited: Vec<&'static str>,
+        /// Rooms that every sync answer after the first brings as invitations instead, as a
+        /// late answer does: for a room in `joined`, the same room then looks invited.
+        pub invited_later: Vec<&'static str>,
+        /// The sync answers given so far.
+        pub syncs: std::sync::atomic::AtomicUsize,
         /// Rooms the account data names as the chat with Bob.
         pub direct: Vec<&'static str>,
         /// What `/joined_rooms` lists.
         pub server_joined: Vec<&'static str>,
+        /// If set, each `/joined_rooms` is answered only once it has taken a permit from
+        /// here: a question held on its way.
+        pub joined_rooms_gate: Option<Arc<tokio::sync::Semaphore>>,
         /// What a request for a single event gets.
         pub event: Option<Value>,
         /// Hold MSC3575/MSC4186 sliding-sync requests open until the client closes the
@@ -603,6 +611,14 @@ pub(super) mod testing {
                 while matches!(stream.read(&mut sink).await, Ok(n) if n > 0) {}
                 return;
             }
+            if path.ends_with("/joined_rooms")
+                && let Some(gate) = &self.joined_rooms_gate
+            {
+                let Ok(permit) = gate.acquire().await else {
+                    return;
+                };
+                permit.forget();
+            }
             let body = self.body_for(path).to_string();
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -633,9 +649,21 @@ pub(super) mod testing {
         }
 
         fn sync(&self) -> Value {
+            let count = self
+                .syncs
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let later = count > 0;
+            // The SDK skips an answer whose token it has had already: a late answer comes
+            // with a token of its own. (Without one, every answer is the first again.)
+            let next_batch = if later && !self.invited_later.is_empty() {
+                format!("s{}", count + 1)
+            } else {
+                "s1".to_owned()
+            };
             let joined: serde_json::Map<String, Value> = self
                 .joined
                 .iter()
+                .filter(|room| !(later && self.invited_later.contains(*room)))
                 .map(|room| (room.to_string(), joined_room(room, true)))
                 .chain(
                     self.without_members
@@ -646,10 +674,11 @@ pub(super) mod testing {
             let invited: serde_json::Map<String, Value> = self
                 .invited
                 .iter()
+                .chain(self.invited_later.iter().filter(|_| later))
                 .map(|room| (room.to_string(), invited_room()))
                 .collect();
             json!({
-                "next_batch": "s1",
+                "next_batch": next_batch,
                 "rooms": { "join": joined, "invite": invited },
                 "account_data": {
                     "events": [{ "type": "m.direct", "content": { BOB: self.direct } }]
