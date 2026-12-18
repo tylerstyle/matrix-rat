@@ -402,6 +402,18 @@ impl FsReply {
     pub(crate) fn is_busy(&self) -> bool {
         matches!(self.kind, FsReplyKind::Busy)
     }
+
+    /// The options of a Tab completion's answer, if it is one that found any.
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(crate) fn completion_options(&self) -> Option<&[String]> {
+        match &self.kind {
+            FsReplyKind::UploadComplete {
+                completion: Some(completion),
+                ..
+            } => Some(&completion.options),
+            _ => None,
+        }
+    }
 }
 
 impl FsQuery {
@@ -460,17 +472,21 @@ impl FsQuery {
     /// Executes the filesystem query synchronously, invoking `on_avatar_decoding` once an
     /// `AvatarPrepare` query has finished open/stat and entered image decoding.
     pub fn run_with_progress(self, on_avatar_decoding: impl FnOnce()) -> FsReply {
-        self.run_with_hooks(on_avatar_decoding, &|_| {})
+        self.run_with_hooks(on_avatar_decoding, &|_| {}, &|_| true)
     }
 
     /// Executes the filesystem query synchronously, invoking `on_touch_path` right before
     /// touching each path on disk (so a detached-thread runner knows which exact folder or
     /// mount a multi-path query hung on) and `on_avatar_decoding` once `AvatarPrepare`
-    /// finishes open/stat and begins image decoding.
+    /// finishes open/stat and begins image decoding. Tab completion asks `may_follow` before it follows a link instead, and lists a link it
+    /// may not follow as a plain name. `on_touch_path` may unwind (a runner ends a query
+    /// that would go where a look already hangs that way), so it is called with no lock
+    /// held, outside any `catch_unwind`, on the query's own thread, never a scoped one.
     pub fn run_with_hooks(
         self,
         on_avatar_decoding: impl FnOnce(),
         on_touch_path: &dyn Fn(&std::path::Path),
+        may_follow: &dyn Fn(&std::path::Path) -> bool,
     ) -> FsReply {
         let id = self.id;
         let kind = match self.kind {
@@ -484,7 +500,7 @@ impl FsQuery {
                 FsReplyKind::UploadComplete {
                     command,
                     composer_snapshot,
-                    completion: upload::complete(&argument, on_touch_path),
+                    completion: upload::complete(&argument, may_follow),
                 }
             }
             FsQueryKind::UploadCommand {
@@ -544,7 +560,7 @@ impl FsQuery {
             FsQueryKind::PathFieldComplete { target, current } => {
                 #[cfg(not(target_family = "wasm"))]
                 on_touch_path(&upload::candidate_complete_dir(&current));
-                let completion = upload::complete(&current, on_touch_path);
+                let completion = upload::complete(&current, may_follow);
                 FsReplyKind::PathFieldComplete {
                     target,
                     current,
@@ -2307,7 +2323,7 @@ mod tests {
                 limit: Some(16 * 1024 * 1024),
             },
         }
-        .run_with_hooks(|| opened.set(true), &|_| {});
+        .run_with_hooks(|| opened.set(true), &|_| {}, &|_| true);
         let after = read_so_far();
 
         assert!(opened.get());

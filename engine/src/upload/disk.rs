@@ -301,10 +301,12 @@ pub fn command_files_with_hook(
 }
 
 /// Completes the last component of `typed` from the folder it is in. `None` when
-/// nothing matches. `on_path` gets each link entry right before it is followed: the
-/// listed folder is keyed by the caller, and a link may lead to a mount that does not
-/// answer, which is then what a runner marks, not the folder holding the link.
-pub fn complete(typed: &str, on_path: &dyn Fn(&Path)) -> Option<Completion> {
+/// nothing matches. `may_follow` is asked about each link entry right before it is
+/// followed: the listed folder is keyed by the caller, and a link may lead to a mount
+/// that does not answer, which is then what a runner marks, not the folder holding the
+/// link. A link it answers `false` for (where a look already hangs) is listed as a plain
+/// name, unfollowed, and the rest completes.
+pub fn complete(typed: &str, may_follow: &dyn Fn(&Path) -> bool) -> Option<Completion> {
     if typed == "~" {
         return Some(Completion {
             text: "~/".to_owned(),
@@ -338,8 +340,7 @@ pub fn complete(typed: &str, on_path: &dyn Fn(&Path)) -> Option<Completion> {
             let is_dir = match entry.file_type() {
                 Ok(kind) if kind.is_symlink() => {
                     let path = entry.path();
-                    on_path(&path);
-                    std::fs::metadata(&path).is_ok_and(|meta| meta.is_dir())
+                    may_follow(&path) && std::fs::metadata(&path).is_ok_and(|meta| meta.is_dir())
                 }
                 Ok(kind) => kind.is_dir(),
                 Err(_) => false,
@@ -753,7 +754,7 @@ mod tests {
         scratch.file("photos/.hidden", b"x");
         scratch.file("plan.md", b"x");
         let dir = text(&scratch.0).to_owned();
-        let complete_in = |typed: &str| complete(&format!("{dir}/{typed}"), &|_| {});
+        let complete_in = |typed: &str| complete(&format!("{dir}/{typed}"), &|_| true);
         let done = |typed: &str| Completion {
             text: format!("{dir}/{typed}"),
             options: Vec::new(),
@@ -786,10 +787,10 @@ mod tests {
         // Nothing matches; no such folder.
         assert_eq!(complete_in("zzz"), None);
         assert_eq!(complete_in("nowhere/x"), None);
-        assert_eq!(complete("~", &|_| {}).unwrap().text, "~/");
+        assert_eq!(complete("~", &|_| true).unwrap().text, "~/");
         // The home folder is looked into, and the text keeps its short form.
         if std::env::var_os("HOME").is_some()
-            && let Some(completion) = complete("~/", &|_| {})
+            && let Some(completion) = complete("~/", &|_| true)
         {
             assert!(completion.text.starts_with("~/"));
         }

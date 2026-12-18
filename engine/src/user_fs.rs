@@ -28,6 +28,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
+use std::ops::ControlFlow;
 #[cfg(unix)]
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Component, Path, PathBuf};
@@ -328,16 +329,17 @@ pub(crate) fn normalize_lexical(path: &Path) -> PathBuf {
 /// folder. Call ONLY from a detached OS thread, AFTER recording the lexical fallback key.
 #[cfg(test)]
 pub(crate) fn resolve_symlinks_bounded(path: &Path) -> PathBuf {
-    resolve_symlinks_bounded_with(path, |_, _, _| {})
+    resolve_symlinks_bounded_with(path, |_, _, _| ControlFlow::Continue(()))
 }
 
 /// [`resolve_symlinks_bounded`], calling `on_hop(link, target, now)` after each link is
 /// read and before the walk goes on into its target: `link` is the link's own path,
 /// `target` where it points, `now` the path as far as it is resolved (the target with
-/// the rest of `path` after it).
+/// the rest of `path` after it). A `Break` from `on_hop` ends the walk there, before it
+/// goes into the target: what it returns is then `now`.
 fn resolve_symlinks_bounded_with(
     path: &Path,
-    mut on_hop: impl FnMut(&Path, &Path, &Path),
+    mut on_hop: impl FnMut(&Path, &Path, &Path) -> ControlFlow<()>,
 ) -> PathBuf {
     let mut current = normalize_lexical(path);
     for _ in 0..MAX_SYMLINK_HOPS {
@@ -370,7 +372,9 @@ fn resolve_symlinks_bounded_with(
                             rebuilt.push(rest.as_os_str());
                         }
                         current = normalize_lexical(&rebuilt);
-                        on_hop(&built, &target, &current);
+                        if on_hop(&built, &target, &current).is_break() {
+                            return current;
+                        }
                         followed = true;
                         break;
                     }
@@ -389,17 +393,24 @@ fn resolve_symlinks_bounded_with(
 /// `on_step(Some((link, target)), key)` gets the link, where it points and the key of
 /// where the path now leads, so a walk that hangs inside a dead target has marked the
 /// target already (not the link's folder). At the end `on_step(None, key)` gets the key
-/// of the resolved path. Call ONLY from a detached OS thread.
+/// of the resolved path. A `Break` from `on_step` after a hop ends the walk before it
+/// goes into the target, and the result is `None`. Call ONLY from a detached OS thread.
 pub(crate) fn resolve_symlinks_keyed(
     path: &Path,
     mounts: &[MountEntry],
-    mut on_step: impl FnMut(Option<(&Path, &Path)>, PathBuf),
-) -> PathBuf {
+    mut on_step: impl FnMut(Option<(&Path, &Path)>, PathBuf) -> ControlFlow<()>,
+) -> Option<PathBuf> {
+    let mut stopped = false;
     let resolved = resolve_symlinks_bounded_with(path, |link, target, now| {
-        on_step(Some((link, target)), resolve_mount_key(now, mounts));
+        let step = on_step(Some((link, target)), resolve_mount_key(now, mounts));
+        stopped = step.is_break();
+        step
     });
-    on_step(None, resolve_mount_key(&resolved, mounts));
-    resolved
+    if stopped {
+        return None;
+    }
+    let _ = on_step(None, resolve_mount_key(&resolved, mounts));
+    Some(resolved)
 }
 
 /// Symlinks the runners walked through, each with where it points (bounded to
@@ -749,6 +760,7 @@ impl WorkerFsRunner {
                             resume.wait();
                         }
                     }
+                    ControlFlow::Continue(())
                 });
                 let result = crate::crash::catch_unwind_sync(move || work(progress));
                 let _ = done_tx.send(result);

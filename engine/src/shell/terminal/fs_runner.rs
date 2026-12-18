@@ -34,6 +34,7 @@
 //!   healthy paths receive [`FsReply::busy`] immediately.
 
 use std::collections::HashMap;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -64,7 +65,12 @@ fn refuse_hung_target() -> ! {
 /// concurrently across all query kinds and hung mounts.
 pub(crate) const MAX_IN_FLIGHT: usize = 4;
 
-type JobFn = Box<dyn FnOnce(&dyn Fn(), &dyn Fn(&Path)) -> FsReply + Send + 'static>;
+/// A query's work, given the hooks of [`FsQuery::run_with_hooks`]: that its file opened,
+/// the path about to be touched, whether a link may be followed. The touch hook may
+/// unwind ([`refuse_hung_target`]), so the work calls it with no lock held, outside any
+/// `catch_unwind`, on its own thread, never a scoped one.
+type JobFn =
+    Box<dyn FnOnce(&dyn Fn(), &dyn Fn(&Path), &dyn Fn(&Path) -> bool) -> FsReply + Send + 'static>;
 
 struct ActiveLane {
     kind: FsKindKey,
@@ -307,8 +313,8 @@ impl FsRunner {
             id,
             kind,
             target_paths,
-            Box::new(move |on_avatar_decoding, on_touch_path| {
-                query.run_with_hooks(on_avatar_decoding, on_touch_path)
+            Box::new(move |on_avatar_decoding, on_touch_path, may_follow| {
+                query.run_with_hooks(on_avatar_decoding, on_touch_path, may_follow)
             }),
         );
     }
@@ -496,7 +502,9 @@ impl FsRunner {
 
                     let touch_state = Arc::clone(&state);
                     let touch_mounts = mounts;
-                    let on_touch_path = move |path: &Path| {
+                    // Whether `path` may be gone into: `false` (or, when `refuse`, the
+                    // end of the job) for one through a link to where a look hangs.
+                    let touch = move |path: &Path, refuse: bool| -> bool {
                         // Record the lexical mount/folder key FIRST (in case symlink
                         // resolution itself hangs on the link's parent folder), then key
                         // each hop's target before the walk goes into it.
@@ -513,7 +521,10 @@ impl FsRunner {
                                 // hold one more slot for good.
                                 if guard.is_key_hung(std::slice::from_ref(&key)) {
                                     drop(guard);
-                                    refuse_hung_target();
+                                    if refuse {
+                                        refuse_hung_target();
+                                    }
+                                    return ControlFlow::Break(());
                                 }
                             }
                             if let Some(active) = guard.lanes.get_mut(&token) {
@@ -532,11 +543,17 @@ impl FsRunner {
                                     resume.wait();
                                 }
                             }
-                        });
+                            ControlFlow::Continue(())
+                        })
+                        .is_some()
                     };
+                    let on_touch_path = |path: &Path| {
+                        touch(path, true);
+                    };
+                    let may_follow = |path: &Path| touch(path, false);
 
                     let reply = match crate::crash::catch_unwind_sync(move || {
-                        cur_job(&on_avatar_decoding, &on_touch_path)
+                        cur_job(&on_avatar_decoding, &on_touch_path, &may_follow)
                     }) {
                         Ok(reply) => reply,
                         Err(stop) if stop.is::<HungTarget>() => FsReply::hung(cur_id),
@@ -615,7 +632,7 @@ impl FsRunner {
         paths: Vec<PathBuf>,
         work: impl FnOnce() -> FsReply + Send + 'static,
     ) {
-        self.submit_job(id, kind, paths, Box::new(move |_, _| work()));
+        self.submit_job(id, kind, paths, Box::new(move |_, _, _| work()));
     }
 
     #[cfg(test)]
@@ -626,7 +643,12 @@ impl FsRunner {
         paths: Vec<PathBuf>,
         work: impl FnOnce(&dyn Fn(&Path)) -> FsReply + Send + 'static,
     ) {
-        self.submit_job(id, kind, paths, Box::new(move |_, on_touch| work(on_touch)));
+        self.submit_job(
+            id,
+            kind,
+            paths,
+            Box::new(move |_, on_touch, _| work(on_touch)),
+        );
     }
 
     /// As [`Self::submit_custom_paths`], for a job that tells when its file opened.
@@ -638,7 +660,12 @@ impl FsRunner {
         paths: Vec<PathBuf>,
         work: impl FnOnce(&dyn Fn()) -> FsReply + Send + 'static,
     ) {
-        self.submit_job(id, kind, paths, Box::new(move |on_open, _| work(on_open)));
+        self.submit_job(
+            id,
+            kind,
+            paths,
+            Box::new(move |on_open, _, _| work(on_open)),
+        );
     }
 
     #[cfg(test)]
@@ -1456,6 +1483,67 @@ mod tests {
             .unwrap();
         assert_eq!(through.id, 3);
         assert!(through.is_hung(), "the link's target is marked hung");
+
+        let resume_wait = Arc::clone(&resume);
+        tokio::task::spawn_blocking(move || resume_wait.wait())
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await;
+    }
+
+    /// Tab in a folder that answers, beside a link into a mount already marked as not
+    /// answering: the link is listed as a plain name, unfollowed, and the rest completes.
+    /// Only a look that must go into the mount is refused.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn completing_beside_a_link_to_a_mount_that_does_not_answer_lists_the_rest() {
+        use crate::user_fs::tests::LinkedShare;
+
+        let share = LinkedShare::new("fs-runner-complete-beside");
+        std::fs::write(share.home.join("notes.txt"), b"plans").unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let runner = FsRunner::with_cap_and_timeout(tx, MAX_IN_FLIGHT, Duration::from_millis(25));
+        let at_hop = Arc::new(Barrier::new(2));
+        let resume = Arc::new(Barrier::new(2));
+        {
+            let mut state = lock_or_recover(&runner.state);
+            state.mounts_override = Some(share.mounts());
+            state.pause_after_hop = Some((Arc::clone(&at_hop), Arc::clone(&resume)));
+        }
+        // A look through the link hangs in its target, and outlives its bound.
+        let through_link = share.link.join("film.mkv");
+        let touched = through_link.clone();
+        runner.submit_custom_paths_with_touch(
+            1,
+            FsKindKey::ImportStat,
+            vec![through_link],
+            move |on_touch| {
+                on_touch(&touched);
+                FsReply::failed(1)
+            },
+        );
+        let hop_wait = Arc::clone(&at_hop);
+        tokio::task::spawn_blocking(move || hop_wait.wait())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let _ = lock_or_recover(&runner.state).promote_timed_out_lanes(Instant::now());
+
+        // `~/n` and Tab: the home folder answers; its link `nas` and `notes.txt` match.
+        runner.submit(crate::app::FsQuery::upload_complete_for_test(
+            2,
+            &format!("{}/n", share.home.display()),
+        ));
+        let reply = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply.id, 2);
+        assert!(!reply.is_hung(), "the folder that answers is refused");
+        assert_eq!(
+            reply.completion_options(),
+            Some(["nas".to_owned(), "notes.txt".to_owned()].as_slice())
+        );
 
         let resume_wait = Arc::clone(&resume);
         tokio::task::spawn_blocking(move || resume_wait.wait())
