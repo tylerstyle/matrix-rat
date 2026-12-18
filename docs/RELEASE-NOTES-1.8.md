@@ -330,6 +330,15 @@ moderate). **matrix-rat 1.7.0 and earlier are affected**; upgrading is strongly 
   long runs.
 - **Background sync stopping race.** Fixed an SDK race where stopping sync right after
   starting could leave sync running in the background.
+- **A joined room no longer stays stuck as an invitation or knock.** On homeservers that
+  do not resend your own membership event, a room joined right after an invitation, or
+  accepted on another device, could stay listed as an invitation across restarts. Both
+  apps now check rooms that look invited or knocked against the server's joined-room list
+  and mark them joined again; rooms left stuck by earlier versions are put right at start.
+- **A refused session renewal ends the session right away.** When a homeserver or OAuth
+  provider rejects a token refresh (an expired or soft-logged-out session), both apps now
+  ask you to sign in again immediately instead of briefly showing connection trouble
+  first; temporary refresh errors still retry without asking for a new login.
 
 ## Good to know (the browser)
 
