@@ -353,8 +353,9 @@ moderate). **matrix-rat 1.7.0 and earlier are affected**; upgrading is strongly 
 - **Not yet:** calls, and converting HEVC videos in the page.
 - **Size:** the first visit loads about 4.91 MiB compressed where the server sends the
   Brotli copies (4.60 MiB for the 17.27 MiB WebAssembly module; 18.19 MiB uncompressed
-  across 16 files, the grammars among them but fetched only with the first code block);
-  4.77 MiB with 1.7.0. Later visits start from the browser's cache.
+  across 16 files, the grammars among them but fetched only with the first code block),
+  and 6.97 MiB where it compresses on the fly; 4.77 and 6.76 MiB with 1.7.0. Later visits
+  start from the browser's cache.
 - **Testing:** 3,528 unit tests (`matrix-rat` 8, `matrix-rat-engine` 3,292,
   `matrix-rat-web` 228, plus 3 unit and 6 doc-tests in vendored `ratzilla`), 115 tests
   against a real homeserver (the whole server suite passing in one run on Continuwuity
