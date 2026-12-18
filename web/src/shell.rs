@@ -2308,17 +2308,18 @@ impl Shell {
                 vz.clear_gesture();
             }
         }
-        let mut last_viewer_id = self.last_viewer_id.get();
-        let reset_by_id =
-            pointer::sync_viewer_zoom_id(&mut last_viewer_id, viewer_open, active_viewer_id);
-        self.last_viewer_id.set(last_viewer_id);
         let mut last_viewer_gen = self.last_viewer_gen.get();
-        let reset_by_gen =
-            pointer::sync_viewer_zoom_generation(&mut last_viewer_gen, viewer_open, viewer_gen);
+        let mut last_viewer_id = self.last_viewer_id.get();
+        let reset = pointer::sync_viewer_zoom(
+            &mut last_viewer_gen,
+            &mut last_viewer_id,
+            viewer_open,
+            viewer_gen,
+            active_viewer_id,
+        );
         self.last_viewer_gen.set(last_viewer_gen);
-        if (reset_by_id || reset_by_gen)
-            && let Ok(mut vz) = self.viewer_zoom.try_borrow_mut()
-        {
+        self.last_viewer_id.set(last_viewer_id);
+        if reset && let Ok(mut vz) = self.viewer_zoom.try_borrow_mut() {
             vz.reset();
         }
         {

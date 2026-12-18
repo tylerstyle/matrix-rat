@@ -828,6 +828,25 @@ pub fn sync_viewer_zoom_generation(
     }
     false
 }
+/// Updates the viewer's last entry generation and picture and returns `true` when
+/// [`ViewerZoom`] should reset: the viewer closed, stepped to another entry (at once, while
+/// its picture still loads), or showed another picture within one entry. The first picture
+/// of an entry stepped to is no further switch: the step reset the zoom already, and a
+/// swipe begun while that picture loaded (a quick swipe back) must not be cut off by it.
+pub fn sync_viewer_zoom(
+    last_gen: &mut Option<u64>,
+    last_id: &mut Option<u64>,
+    viewer_open: bool,
+    viewer_gen: Option<u64>,
+    active_id: Option<u64>,
+) -> bool {
+    let stepped = sync_viewer_zoom_generation(last_gen, viewer_open, viewer_gen);
+    if stepped {
+        *last_id = None;
+    }
+    let switched = sync_viewer_zoom_id(last_id, viewer_open, active_id);
+    stepped || switched
+}
 /// Maximum zoom scale inside the picture viewer (`5.0x`).
 pub const VIEWER_ZOOM_MAX: f64 = 5.0;
 /// Zoom scale at or below which the viewer snaps cleanly back to `1.0x` centered.
@@ -2281,5 +2300,64 @@ mod tests {
         // Closed -> resets and clears last_gen.
         assert!(sync_viewer_zoom_generation(&mut last_gen, false, None));
         assert_eq!(last_gen, None);
+    }
+
+    #[test]
+    fn the_picture_of_an_entry_stepped_to_resets_nothing_more_when_it_comes() {
+        let mut last = (None, None);
+        let mut sync = |open, viewer_gen, active_id| {
+            sync_viewer_zoom(&mut last.0, &mut last.1, open, viewer_gen, active_id)
+        };
+        assert!(!sync(true, Some(1), Some(10)));
+        // Stepped: reset at once, while the next picture loads.
+        assert!(sync(true, Some(2), None));
+        // Its picture comes: no second reset.
+        assert!(!sync(true, Some(2), Some(20)));
+        // Covered by Palette or Help, then shown again: nothing.
+        assert!(!sync(true, Some(2), None));
+        assert!(!sync(true, Some(2), Some(20)));
+        // Another picture within the same entry still resets.
+        assert!(sync(true, Some(2), Some(21)));
+        // Stepped to an entry whose picture is there in the same frame: one reset.
+        assert!(sync(true, Some(3), Some(30)));
+        assert!(!sync(true, Some(3), Some(30)));
+        // Closed.
+        assert!(sync(false, None, None));
+        assert_eq!(last, (None, None));
+    }
+
+    #[test]
+    fn a_swipe_back_begun_while_the_picture_stepped_to_loads_still_steps() {
+        // What the shell does each frame: reset the zoom when told to.
+        fn frame(
+            vz: &mut ViewerZoom,
+            last: &mut (Option<u64>, Option<u64>),
+            viewer_gen: u64,
+            active_id: Option<u64>,
+        ) {
+            if sync_viewer_zoom(&mut last.0, &mut last.1, true, Some(viewer_gen), active_id) {
+                vz.reset();
+            }
+        }
+        let mut vz = ViewerZoom::default();
+        let rect = ViewerBox::from_rect(0.0, 20.0, 400.0, 600.0);
+        let mut last = (None, None);
+        // The newer picture is shown; a swipe right steps to the older one.
+        frame(&mut vz, &mut last, 1, Some(10));
+        vz.down(1, 100.0, 300.0, rect);
+        vz.move_to(1, 190.0, 300.0, rect);
+        assert_eq!(vz.up(1, 190.0, 300.0).swipe, Some(ViewerSwipe::Older));
+        frame(&mut vz, &mut last, 2, None);
+        // Its caption is there, its picture not yet: a swipe left begins.
+        vz.down(2, 280.0, 300.0, rect);
+        vz.move_to(2, 240.0, 300.0, rect);
+        // The older picture comes while the finger is down.
+        frame(&mut vz, &mut last, 2, Some(20));
+        vz.move_to(2, 200.0, 300.0, rect);
+        assert_eq!(
+            vz.up(2, 180.0, 300.0).swipe,
+            Some(ViewerSwipe::Newer),
+            "the swipe back was cut off"
+        );
     }
 }
