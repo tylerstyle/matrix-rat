@@ -4023,9 +4023,10 @@ impl Worker {
                         } else {
                             match state {
                                 State::Running => retry.observed_running(),
-                                // Unexpected Idle / Terminated (e.g. a timed-out nudge stop
-                                // finished late after `start()` was a no-op): schedule a
-                                // restart through `retry` so sync never stays parked (`L1`).
+                                // Unexpected Idle / Terminated (e.g. a timed-out nudge or
+                                // pause stop finished late, after a `start()` that was a
+                                // no-op): schedule a restart through `retry` so sync never
+                                // stays parked (`L1`).
                                 State::Idle | State::Terminated => {
                                     retry.schedule_start(
                                         crate::time::Instant::now(),
@@ -5440,6 +5441,12 @@ const SYNC_PAUSE_STOP_TIMEOUT: Duration = Duration::from_secs(30);
 /// warning: the fence still keeps it from writing, and a loop that syncs on would write
 /// to the store whether the worker waits or not, while a worker that waits for ever would
 /// handle no command, not even `Shutdown` or `Abandon`.
+///
+/// The SDK's supervisor that the timeout cut off still ends the loops on its own, and the
+/// state says running until it has: a `ResumeSync` meanwhile starts nothing
+/// (`SyncService::start` does nothing while running), and once that supervisor has ended,
+/// the session's loop sees the sync idle and starts it again through `retry` (its
+/// `sync_state` branch). Ended while still paused, it leaves the resume a start of its own.
 async fn stop_for_pause(stop: impl std::future::Future<Output = ()>, kind: &'static str) {
     if rt::timeout(SYNC_PAUSE_STOP_TIMEOUT, stop).await.is_err() {
         tracing::warn!(kind, "the sync did not stop in time; carrying on as paused");
@@ -10275,7 +10282,7 @@ mod tests {
             .collect();
         assert_eq!(warned.len(), 1, "{text}");
         assert!(
-            warned[0].contains("WARN") && warned[0].contains("pause"),
+            warned[0].contains("WARN") && warned[0].contains("kind=\"pause\""),
             "{text}"
         );
     }
