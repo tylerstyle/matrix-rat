@@ -35,7 +35,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
-use futures::{FutureExt, Stream, StreamExt};
+use futures::{Stream, StreamExt};
 use jiff::ZonedDateTime;
 use matrix_sdk::deserialized_responses::{
     EncryptionInfo, TimelineEvent, TimelineEventKind, UnsignedDecryptionResult,
@@ -506,7 +506,7 @@ fn record_room_keys(
     added
 }
 
-fn drain_ready_keys<S, E>(
+async fn drain_ready_keys<S, E>(
     mut stream: Pin<&mut S>,
     room_id: &RoomId,
     arrived: &mut HashSet<String>,
@@ -517,7 +517,7 @@ where
     S: Stream<Item = Result<Vec<RoomKeyInfo>, E>>,
 {
     let mut added = 0usize;
-    while let Some(item) = stream.as_mut().next().now_or_never() {
+    while let Some(item) = crate::wakers::next_now(stream.as_mut()).await {
         match item {
             Some(Ok(keys)) => added += record_room_keys(room_id, keys, arrived, None),
             Some(Err(_)) => {
@@ -591,7 +591,7 @@ async fn wait_for_room_keys<S, E>(
     }
     #[cfg(test)]
     LAST_WAITED_FOR_KEYS.store(true, Ordering::Relaxed);
-    let _ = drain_ready_keys(stream.as_mut(), room_id, arrived, lagged, lag_count);
+    let _ = drain_ready_keys(stream.as_mut(), room_id, arrived, lagged, lag_count).await;
     let total_needed = needed_sessions.len();
     let mut arrived_needed = needed_sessions
         .iter()
@@ -732,7 +732,8 @@ async fn retry_utd_events<S, E>(
             arrived_sessions,
             stream_lagged,
             stream_lag_count,
-        );
+        )
+        .await;
     }
 
     // If the broadcast stream lagged during paging, retry every UTD now so any dropped key
@@ -1030,7 +1031,8 @@ where
                 self.arrived,
                 self.lagged,
                 self.lag_count,
-            );
+            )
+            .await;
         }
         match result {
             Ok(Ok(page)) => Some(RawPage {
@@ -4567,7 +4569,8 @@ mod tests {
             &mut arrived_c,
             &mut lagged_c,
             &mut lag_count_c,
-        );
+        )
+        .await;
         assert!(
             !lagged_c,
             "concurrent draining must not lag capacity-10 channel"

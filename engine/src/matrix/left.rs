@@ -620,8 +620,12 @@ pub(super) mod testing {
                 json!({ "joined_rooms": self.server_joined })
             } else if path.contains("/event/") {
                 self.event.clone().unwrap_or_else(|| json!({}))
-            } else if let Some(target) = path.split("/join/").nth(1) {
-                // Any room can be joined.
+            } else if let Some(target) = path.split("/join/").nth(1).or_else(|| {
+                path.split("/rooms/")
+                    .nth(1)
+                    .and_then(|rest| rest.strip_suffix("/join"))
+            }) {
+                // Any room can be joined (by its address, or as a room by its id).
                 json!({ "room_id": target.replace("%21", "!").replace("%3A", ":") })
             } else {
                 json!({})

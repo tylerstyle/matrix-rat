@@ -3129,6 +3129,16 @@ async fn fetch_effective_retention(room: &Room) -> Option<RoomRetention> {
     (!retention.is_empty()).then_some(retention)
 }
 
+/// The changes of `room`'s info for [`watch`], polled only when they woke: an eyeball
+/// subscriber, which keeps a waker on every poll that finds nothing new until the info
+/// changes, so the watch's turns for a refresh or a postponed fetch left it one each
+/// (`wakers`).
+fn info_changes(
+    room: &matrix_sdk::Room,
+) -> crate::wakers::Woken<impl futures::Stream<Item = matrix_sdk::RoomInfo> + use<>> {
+    crate::wakers::Woken::new(room.subscribe_info())
+}
+
 /// Sends the room's details: at once from what is known here, again when the member
 /// list had to be asked for, and then whenever something that is shown changes.
 #[allow(clippy::too_many_arguments)]
@@ -3158,7 +3168,7 @@ async fn watch(
         }
     };
     let own = room.own_user_id().to_owned();
-    let mut changes = room.subscribe_info();
+    let mut changes = info_changes(&room);
     // The notification level is not part of the room: it is in the account's push
     // rules, and a change of those (made here or arriving) is news of its own.
     let mut notify_changes = notify_settings.subscribe_to_changes();
@@ -3393,7 +3403,7 @@ async fn watch(
         // Until the room changes, a moderation event or knock arrives, or a postponed fetch is due.
         let deadline = wait.map(|time| Instant::now() + time);
         let burst = tokio::select! {
-            change = changes.next() => {
+            change = futures::StreamExt::next(&mut changes) => {
                 if change.is_none() {
                     return;
                 }
@@ -3433,9 +3443,8 @@ async fn watch(
         if burst {
             // Changes come in bursts (a sync brings several); one look afterwards is enough.
             rt::sleep(Duration::from_millis(300)).await;
-            while futures::FutureExt::now_or_never(changes.next())
-                .flatten()
-                .is_some()
+            while let Some(Some(_)) =
+                crate::wakers::next_now(std::pin::Pin::new(&mut changes)).await
             {}
         }
     }
@@ -3450,6 +3459,33 @@ pub(super) mod tests {
     use crate::paths::Paths;
     use matrix_sdk::config::SyncSettings;
     use matrix_sdk::ruma::room_id;
+
+    /// The room's info keeps no waker for the watch's turns for other things (a
+    /// refresh, a postponed fetch), as eyeball's `Subscriber` kept one each.
+    #[tokio::test]
+    async fn a_room_s_info_keeps_no_waker_for_turns_of_the_watch_it_did_not_wake() {
+        use crate::wakers::testing::kept_over_turns;
+
+        let client = Server {
+            joined: vec!["!a:localhost"],
+            ..Server::default()
+        }
+        .client()
+        .await;
+        let room = client.get_room(room_id!("!a:localhost")).unwrap();
+        let mut bare = room.subscribe_info();
+        assert!(
+            kept_over_turns(&mut bare, 50) >= 50,
+            "as the SDK hands it out"
+        );
+        let mut changes = info_changes(&room);
+        assert_eq!(kept_over_turns(&mut changes, 50), 0);
+        assert!(
+            changes.kept() <= 1,
+            "the info kept {} wakers",
+            changes.kept()
+        );
+    }
 
     /// What a command left running holds the session's client: it is given up when the
     /// session ends, so that nothing of the session outlives it.

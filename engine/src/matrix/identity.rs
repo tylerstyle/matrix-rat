@@ -15,7 +15,7 @@
 use std::collections::BTreeMap;
 use std::pin::pin;
 
-use futures::{FutureExt, StreamExt};
+use futures::StreamExt;
 use matrix_sdk::ruma::{OwnedUserId, RoomId, UserId};
 use matrix_sdk::{Client, Room, RoomState};
 use matrix_sdk_base::crypto::{
@@ -255,7 +255,7 @@ async fn watch(client: Client, events: crate::matrix::MatrixEventTx, id: u64, ro
     // The stream's first item, the people who have a warning already, is ready before
     // it waits for anything (the SDK works it out when it is made). Taken before the
     // first list goes out, that list is the room as it is, not "nobody" for a moment.
-    if let Some(Some(first)) = stream.next().now_or_never() {
+    if let Some(Some(first)) = crate::wakers::next_now(stream.as_mut()).await {
         apply(&mut warned, first);
     }
     loop {

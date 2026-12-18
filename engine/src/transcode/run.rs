@@ -412,7 +412,7 @@ async fn run_with(
     // it; it says it waits only once it is in line. Told to stop meanwhile, it leaves
     // the line (the next one is not held up), and its file goes with `output`.
     let mut asking = std::pin::pin!(jobs.turn.acquire());
-    let waited = match futures::FutureExt::now_or_never(asking.as_mut()) {
+    let waited = match crate::wakers::now(asking.as_mut()).await {
         Some(at_once) => at_once,
         None => {
             tell(Event::Waiting);
