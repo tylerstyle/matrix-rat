@@ -6781,7 +6781,8 @@ mod tests {
                         });
                     }
                     MatrixCmd::Shutdown => {
-                        sync_ops.cancel();
+                        // As the worker at a session's end.
+                        sync_ops.end().await;
                         break;
                     }
                     _ => {}
