@@ -351,10 +351,20 @@ moderate). **matrix-rat 1.7.0 and earlier are affected**; upgrading is strongly 
   across a quit while disconnected, protection against hung network folders, and `serve`,
   `mcp` and `push-gateway`.
 - **Not yet:** calls, and converting HEVC videos in the page.
-- **Size:** [TBD: update before tagging with final compressed and uncompressed browser
-  bundle sizes.]
-- **Testing:** [TBD: update before tagging with final unit, server-suite, browser-tool,
-  headless Chromium smoke counts, and the pre-release 14-target fuzzing summary.]
+- **Size:** the first visit loads about 4.91 MiB compressed where the server sends the
+  Brotli copies (4.60 MiB for the 17.27 MiB WebAssembly module; 18.19 MiB uncompressed
+  across 16 files, the grammars among them but fetched only with the first code block);
+  4.77 MiB with 1.7.0. Later visits start from the browser's cache.
+- **Testing:** 3,528 unit tests (`matrix-rat` 8, `matrix-rat-engine` 3,292,
+  `matrix-rat-web` 228, plus 3 unit and 6 doc-tests in vendored `ratzilla`), 115 tests
+  against a real homeserver (the whole server suite passing in one run on Continuwuity
+  26.11.1 and in one on Tuwunel 2.1.0), 51 browser-tool tests, 29 tests of the release
+  workflow, 9 of the fuzz runner and 20 of the typing-latency measurement, and 422 headless
+  Chromium checks plus 13 around a deliberate crash (0 CSP violations, no console errors).
+  Each of the 14 fuzz targets ran 30 minutes before the release without a finding. The
+  emoji picker was measured in headless Chromium at 1920×1080 with colour emoji, typing in
+  a pseudo-terminal. The usual round on a OnePlus 8 Pro was blocked by a browser crash on
+  the phone and follows after the release.
 
 ## Dependencies
 
