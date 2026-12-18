@@ -1,11 +1,11 @@
 # matrix-rat 1.8.0
 
 A release for safety and everyday polish. Both apps keep your encryption keys, unsent
-messages and session through crashes and failed starts; the terminal app also through
-hung network drives, the browser also on busy phones. Background services and untrusted
-input are hardened throughout, the 1.7.0 terminal typing stutter is fixed, and everyday
-reading and replying get dates beside older messages, picture-viewer stepping, a much
-faster emoji picker and blank lines in formatted messages.
+messages and session through crashes, failed starts and network trouble; the terminal app
+also through hung network drives, the browser also on busy phones. Background services
+and untrusted input are hardened throughout, the 1.7.0 terminal typing stutter is fixed,
+and everyday reading and replying get dates beside older messages, picture-viewer
+stepping, a much faster emoji picker and blank lines in formatted messages.
 
 ## Before you upgrade
 
@@ -116,6 +116,12 @@ faster emoji picker and blank lines in formatted messages.
 - **`serve` exit code `75`.** Transient startup errors (such as a locked keyring after
   boot) now exit `75` instead of `78`, so supervisors configured to skip restarts on `78`
   retry automatically.
+- **Streaming folder saves and stalled downloads.** Downloads now stop after 30 seconds
+  with less than 4 KiB received, while slow active downloads keep going within their
+  ceilings (1 minute for pictures, 10 minutes for audio, 15 minutes for browser video,
+  30 minutes for browser downloads and forwarded files). In the terminal app, saving an
+  attachment into a folder now streams directly to disk up to 4 GB and 24 hours instead
+  of buffering in memory.
 
 ## Keeping your keys, text, and session safe
 
@@ -182,10 +188,39 @@ faster emoji picker and blank lines in formatted messages.
   note** buttons built into the page's own script so they still work if WebAssembly aborted.
   (`MATRIX_RAT_RAW_PANIC=1` also prints the raw panic message, which can contain message
   text, IDs or paths, to the terminal: for local debugging only.)
-- **Network trouble and recovery:** <!-- PLACEHOLDER: network-trouble -->
-  [TBD: fill before release with stalled sync and send recovery, automatic server
-  sync-position repair after repeated homeserver sync errors, and related details once
-  the network-trouble branch merges.]
+- **Network trouble and recovery.**
+  - **Stalled sync, wake and server sync errors.** A sync that receives no answer for
+    90 seconds is treated as stalled, shows as offline in the status bar instead of
+    staying on `Synced`, and restarts automatically. In the terminal app, returning to the
+    window after 30 seconds or more away checks the connection (restarting a running sync
+    only if no answer landed in the last 40 seconds, leaving healthy 30-second long polls
+    alone), and a 30-second clock jump (such as waking from sleep) checks right away
+    (restarting if no answer landed in the last 10 seconds). When the homeserver itself
+    fails on sync twice in a row (HTTP 500, not a 502, 503 or 504 gateway error),
+    matrix-rat expires and restarts its sync sessions anew once so a server stuck on one
+    sync position does not block new messages.
+  - **Automatic send retries.** Messages whose room send queue stopped on a passing
+    failure (lost connection, server restart or rate limit) now show `trying again` and
+    retry automatically once a sync answers again, with growing pauses (`5 s`, `10 s`,
+    `20 s`, `40 s`, `60 s`, resetting after 2 minutes quiet) and without spinning while
+    offline.
+  - **Failed history pages.** A history page that fails or hits its 45-second budget never
+    claims the start of the room or the end of a jumped-to slice. Older history shows
+    `older messages could not be loaded` and retries in a short view (`5 s`, `15 s`,
+    `45 s`, then every minute) or when you scroll up or reconnect; newer history after a
+    jump stops auto-filling after a failure until you scroll down or reconnect.
+  - **Bounded popups and downloads.** Requests that popups wait on (sessions, keywords,
+    ignoring, reporting, room and space settings, unread marks) now have time budgets
+    (30 seconds per step, 60 seconds for sign-out and keywords, up to 3 minutes for
+    multi-step room actions) and report `the server did not answer in time`; people
+    search in the new-chat and invite popups stops after 30 seconds instead of spinning
+    forever. Downloads stop after 30 seconds with less than 4 KiB received, while active
+    slow downloads keep going within their ceilings (1 minute for pictures, 20 seconds for
+    avatars, 10 minutes for audio, 15 minutes for browser video, 30 minutes for browser
+    downloads and files forwarded between encrypted and unencrypted rooms). In the
+    terminal app, saving an attachment into a download folder streams to disk with no
+    30-minute cutoff (up to 4 GB and 24 hours), refuses files declared larger upfront,
+    leaves no file behind on failure, and reports a full disk clearly.
 
 ## Browser and phone
 
@@ -256,19 +291,20 @@ faster emoji picker and blank lines in formatted messages.
   long runs.
 - **Background sync stopping race.** Fixed an SDK race where stopping sync right after
   starting could leave sync running in the background.
-- <!-- PLACEHOLDER: network-trouble-fixes -->
-  [TBD: fill if the network-trouble branch adds user-facing bug fixes, such as
-  picture-viewer zoom and pan stability when a full-resolution image arrives.]
+- **Swiping back in the browser picture viewer while a picture is loading.** Stepping to a
+  picture in the browser and starting a swipe back before it finishes loading is no longer
+  cut off when the picture arrives.
 
 ## Good to know (the browser)
 
 - **What only the terminal app does:** search across all rooms (`Ctrl-G`), converting HEVC
   videos, local transcripts, translations and catch-up summaries, writing in `$EDITOR`
   (and `kept-edits/` for edits over 1 MiB), opening a picture or file in the system's
-  viewer (`O`; the browser downloads the original), theme files of your own, exporting and
-  importing room keys to a file, **Restart connection** after a background connection crash,
-  drafts kept in `pending-drafts.json` across a quit while disconnected, protection against
-  hung network folders, and `serve`, `mcp` and `push-gateway`.
+  viewer (`O`; the browser downloads the original), streaming folder saves up to 4 GB,
+  theme files of your own, exporting and importing room keys to a file, **Restart
+  connection** after a background connection crash, drafts kept in `pending-drafts.json`
+  across a quit while disconnected, protection against hung network folders, and `serve`,
+  `mcp` and `push-gateway`.
 - **Not yet:** calls, and converting HEVC videos in the page.
 - **Size:** [TBD: update before tagging with final compressed and uncompressed browser
   bundle sizes.]
