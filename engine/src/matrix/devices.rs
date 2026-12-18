@@ -356,6 +356,9 @@ pub struct Devices {
     tasks: JoinSet<()>,
     imported_tx: UnboundedSender<()>,
     imported_rx: UnboundedReceiver<()>,
+    /// How long one request the popup waits on may take ([`super::requests::STEP`];
+    /// shorter in tests). The browser's SDK bounds none of them.
+    budget: Duration,
 }
 
 impl Devices {
@@ -369,6 +372,7 @@ impl Devices {
             tasks: JoinSet::new(),
             imported_tx,
             imported_rx,
+            budget: super::requests::STEP,
         }
     }
 
@@ -385,6 +389,7 @@ impl Devices {
         let client = self.client.clone();
         let events = self.events.clone();
         let refresh = self.refresh.clone();
+        let budget = self.budget;
         let send = move |event| {
             let _ = events.send(MatrixEvent::Devices(event));
         };
@@ -398,7 +403,7 @@ impl Devices {
                     self.watcher = Some(rt::spawn(run_guarded_devices_watch(
                         id,
                         events.clone(),
-                        watch(client, events, refresh, id),
+                        watch(client, events, refresh, id, budget),
                     )));
                 }
             }
@@ -411,11 +416,20 @@ impl Devices {
                     "devices::rename",
                     async move {
                         let device: OwnedDeviceId = device_id.into();
-                        let result = client
-                            .rename_device(&device, name.trim())
-                            .await
-                            .map(|_| ())
-                            .map_err(|err| format!("Could not rename the session: {err}"));
+                        let result =
+                            rt::timeout(budget, client.rename_device(&device, name.trim()))
+                                .await
+                                .map_err(|_| {
+                                    format!(
+                                        "Could not rename the session: {}",
+                                        super::requests::TOO_SLOW
+                                    )
+                                })
+                                .and_then(|renamed| {
+                                    renamed.map(|_| ()).map_err(|err| {
+                                        format!("Could not rename the session: {err}")
+                                    })
+                                });
                         // (What went wrong is told to the user; its text can name
                         // sessions and servers and stays out of the log.)
                         if result.is_err() {
@@ -439,7 +453,20 @@ impl Devices {
                 self.spawn_guarded_task(
                     "devices::sign_out",
                     async move {
-                        let outcome = sign_out(&client, &device_id, password).await;
+                        // Natively each request ends with the client's timeout; the
+                        // browser's SDK has none, so the wait is bounded here: the two
+                        // requests of a sign-out with a password.
+                        let outcome = rt::timeout(
+                            budget.saturating_mul(2),
+                            sign_out(&client, &device_id, password),
+                        )
+                        .await
+                        .unwrap_or_else(|_| {
+                            SignOutOutcome::Failed(format!(
+                                "Could not sign the session out: {}",
+                                super::requests::TOO_SLOW
+                            ))
+                        });
                         if matches!(outcome, SignOutOutcome::Failed(_)) {
                             tracing::warn!("a session could not be signed out");
                         }
@@ -447,7 +474,11 @@ impl Devices {
                             // The crypto store forgets the device when the keys are
                             // fetched again.
                             if let Some(user) = client.user_id() {
-                                let _ = client.encryption().request_user_identity(user).await;
+                                let _ = rt::timeout(
+                                    budget,
+                                    client.encryption().request_user_identity(user),
+                                )
+                                .await;
                             }
                         }
                         send(DevicesEvent::SignedOut { request, outcome });
@@ -693,6 +724,7 @@ async fn watch(
     events: crate::matrix::MatrixEventTx,
     refresh: Arc<Notify>,
     id: u64,
+    budget: Duration,
 ) {
     let Some(user_id) = client.user_id().map(ToOwned::to_owned) else {
         return;
@@ -711,7 +743,16 @@ async fn watch(
     let mut fetch = true;
     loop {
         if fetch {
-            let now = list(&client, &mut asked).await;
+            // Each look within its budget: one that is never answered would leave the
+            // popup at "loading" for good (in the browser nothing else ends it).
+            let now = rt::timeout(budget, list(&client, &mut asked))
+                .await
+                .unwrap_or_else(|_| {
+                    Err(format!(
+                        "Could not load the sessions: {}",
+                        super::requests::TOO_SLOW
+                    ))
+                });
             if last_list.as_ref() != Some(&now) {
                 let _ = events.send(MatrixEvent::Devices(DevicesEvent::List {
                     watch: id,
@@ -719,7 +760,9 @@ async fn watch(
                 }));
                 last_list = Some(now);
             }
-            server = server_backup(&client).await;
+            server = rt::timeout(budget, server_backup(&client))
+                .await
+                .unwrap_or_default();
         }
         let now = (server.clone(), upload);
         if last_backup.as_ref() != Some(&now) {
@@ -1311,6 +1354,78 @@ mod tests {
                 .map(|stages| AuthFlow::new(stages.to_vec()))
                 .collect(),
         )
+    }
+
+    /// Each request the sessions popup waits on has a budget: a server that never
+    /// answers the list, a rename or a sign-out is told as too slow. Nothing ended either wait in
+    /// the browser, and natively only the SDK's timeouts and retries, a minute later.
+    #[tokio::test]
+    async fn a_server_that_does_not_answer_the_sessions_popup_is_told_as_too_slow() {
+        use crate::matrix::spaces::fake;
+        let server = fake::Server::answering(
+            serde_json::json!({}),
+            // (A sign-out asks `/delete_devices`.)
+            Box::new(|request| {
+                request
+                    .path
+                    .contains("devices")
+                    .then_some(fake::Reply::Never)
+            }),
+        )
+        .await;
+        let client = fake::client(&server).await;
+        let (events, mut shown) = crate::matrix::matrix_event_channel();
+        let mut devices = Devices::new(client, events);
+        devices.budget = Duration::from_millis(300);
+        devices.handle(DevicesCmd::Watch(Some(1)));
+        devices.handle(DevicesCmd::Rename {
+            request: 2,
+            device_id: "OTHER".to_owned(),
+            name: "new name".to_owned(),
+        });
+        devices.handle(DevicesCmd::SignOut {
+            request: 3,
+            device_id: "OTHER".to_owned(),
+            password: None,
+        });
+        let (mut listed, mut renamed, mut signed_out) = (None, None, None);
+        let waited = tokio::time::timeout(Duration::from_secs(5), async {
+            while listed.is_none() || renamed.is_none() || signed_out.is_none() {
+                match shown.recv().await.expect("events closed") {
+                    MatrixEvent::Devices(DevicesEvent::List { watch: 1, list }) => {
+                        listed = Some(list.map(|_| ()));
+                    }
+                    MatrixEvent::Devices(DevicesEvent::Renamed { request: 2, result }) => {
+                        renamed = Some(result);
+                    }
+                    MatrixEvent::Devices(DevicesEvent::SignedOut {
+                        request: 3,
+                        outcome,
+                    }) => signed_out = Some(outcome),
+                    _ => {}
+                }
+            }
+        })
+        .await;
+        assert!(waited.is_ok(), "the popup waited on");
+        assert_eq!(
+            listed,
+            Some(Err(
+                "Could not load the sessions: the server did not answer in time".to_owned()
+            ))
+        );
+        assert_eq!(
+            renamed,
+            Some(Err(
+                "Could not rename the session: the server did not answer in time".to_owned()
+            ))
+        );
+        assert_eq!(
+            signed_out,
+            Some(SignOutOutcome::Failed(
+                "Could not sign the session out: the server did not answer in time".to_owned()
+            ))
+        );
     }
 
     /// `serve` has no screen to offer recovery on: its worker neither asks the server

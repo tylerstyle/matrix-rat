@@ -397,6 +397,8 @@ struct Late {
 
 impl OwnMembers {
     const AT_ONCE: usize = 2;
+    /// How long one fetch of a room's members (of `AT_ONCE` at a time) may take in all.
+    const FETCH_BUDGET: Duration = Duration::from_secs(120);
     /// Bounded concurrent local store checks so a large account neither blocks startup
     /// nor floods the store with hundreds of reads at once.
     const CHECKS_AT_ONCE: usize = 4;
@@ -407,6 +409,30 @@ impl OwnMembers {
     const PANIC_COOLDOWN: Duration = Duration::from_secs(5 * 60);
     /// After this many panics on the same room's check, stop retrying it for the session.
     const MAX_CHECK_PANICS: u8 = 3;
+
+    /// One room's members, asked of the server within `budget`: it holds one of
+    /// `AT_ONCE` slots, and a server that asks for minutes of patience (or, in the
+    /// browser, one that never answers) holds it no longer. The list of a big room is a
+    /// big answer, so not `requests::STEP`. The room and whether it has unread messages.
+    async fn fetch(room: Room, budget: Duration) -> Option<(OwnedRoomId, bool)> {
+        match rt::timeout(budget, room.sync_members()).await {
+            Ok(Ok(())) => Some((room.room_id().to_owned(), room.num_unread_messages() > 0)),
+            Ok(Err(err)) => {
+                tracing::debug!(
+                    why = %crate::logsafe::kind(&err),
+                    "could not fetch members for notifications"
+                );
+                None
+            }
+            Err(_) => {
+                tracing::debug!(
+                    why = %crate::logsafe::TIMED_OUT,
+                    "could not fetch members for notifications"
+                );
+                None
+            }
+        }
+    }
 
     /// Resolves when one of the running checks, fetches, or late-count tasks ends, so the
     /// next rooms can start without waiting for the room list to change: `true` when a
@@ -726,23 +752,9 @@ impl OwnMembers {
                 }
                 if self.fetches.len() < Self::AT_ONCE && self.tried.len() < Self::MOST {
                     self.tried.insert(id.to_owned());
-                    let room = room.clone();
+                    let room = Room::clone(room);
                     self.fetches.spawn(async move {
-                        let work = async {
-                            match room.sync_members().await {
-                                Ok(()) => Some((
-                                    room.room_id().to_owned(),
-                                    room.num_unread_messages() > 0,
-                                )),
-                                Err(err) => {
-                                    tracing::debug!(
-                                        why = %crate::logsafe::kind(&err),
-                                        "could not fetch members for notifications"
-                                    );
-                                    None
-                                }
-                            }
-                        };
+                        let work = Self::fetch(room, Self::FETCH_BUDGET);
                         match crate::crash::catch_unwind_future(work).await {
                             Ok(outcome) => outcome,
                             Err(_) => {
@@ -1712,6 +1724,38 @@ mod tests {
         assert_eq!(own.fine.len(), ids.len());
         assert!(own.tried.is_empty());
         assert!(own.fetches.is_empty());
+    }
+
+    /// A fetch of a room's members that the server never answers gives its slot back
+    /// after its budget (one of two: the browser never gave up, and both held for good
+    /// kept every other room's check waiting).
+    #[tokio::test]
+    async fn a_member_fetch_the_server_never_answers_gives_its_slot_back() {
+        use crate::matrix::spaces::fake;
+        let server = fake::Server::answering(
+            serde_json::json!({ "join": { "!r:localhost": fake::joined(false, vec![]) } }),
+            Box::new(|request| {
+                request
+                    .path
+                    .ends_with("/members")
+                    .then_some(fake::Reply::Never)
+            }),
+        )
+        .await;
+        let client = fake::client(&server).await;
+        let room = client.rooms().pop().expect("the room");
+        let fetched = tokio::time::timeout(
+            Duration::from_secs(5),
+            OwnMembers::fetch(room, Duration::from_millis(300)),
+        )
+        .await;
+        assert_eq!(fetched, Ok(None), "the slot was held on");
+        assert!(
+            server
+                .requests()
+                .iter()
+                .any(|request| request.path.ends_with("/members"))
+        );
     }
 
     /// A4-3: A panicking local membership check for `!a:example` enters cooldown instead

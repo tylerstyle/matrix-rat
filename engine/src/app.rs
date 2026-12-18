@@ -121,6 +121,9 @@ const NOTICE_MOST: usize = 6;
 /// Unread counts that rise right after login are the backlog arriving, not news.
 const SESSION_SETTLE: Duration = Duration::from_secs(20);
 const WHEEL_LINES: usize = 3;
+/// Requests for newer messages of a slice that brought nothing to show (only hidden
+/// events) before giving up on filling the view by ourselves.
+const MAX_EMPTY_FORWARD: u8 = 5;
 
 /// Where a key came from, for the one step that tells them apart (`App::on_key_from`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -563,7 +566,17 @@ pub struct TimelineState {
     pub selected_in_view: bool,
     /// Set by the draw when the oldest loaded message is on screen.
     pub want_older: bool,
+    /// The oldest loaded message was on screen in the last draw (kept, where
+    /// `want_older` is taken by the request it brings).
+    pub at_top: bool,
     pub loading_older: bool,
+    /// When the last request for older history could not be loaded (not the start). It
+    /// is asked again once the sync is back, when the user scrolls up, or after a pause
+    /// that grows with each failure in a row ([`older_retry_pause`]); not at once by itself
+    /// while the view is not full, which would ask a server that is down over and over.
+    pub older_failed: Option<crate::time::Instant>,
+    /// Requests for older history in a row that could not be loaded.
+    pub older_failures: u8,
     /// There is no older history to load.
     pub reached_start: bool,
     /// The user scrolled towards older messages since the last request.
@@ -618,9 +631,12 @@ impl std::fmt::Debug for TimelineState {
             .field("selected_in_view", &self.selected_in_view)
             .field("want_older", &self.want_older)
             .field("loading_older", &self.loading_older)
+            .field("older_failed", &self.older_failed.is_some())
+            .field("older_failures", &self.older_failures)
             .field("reached_start", &self.reached_start)
             .field("older_armed", &self.older_armed)
             .field("view_full", &self.view_full)
+            .field("at_top", &self.at_top)
             .field("count_at_request", &self.count_at_request)
             .field("empty_batches", &self.empty_batches)
             .field("auto_fill_failed", &self.auto_fill_failed)
@@ -771,6 +787,11 @@ pub struct App {
     room_history: Vec<String>,
     /// False while the terminal window is in the background.
     window_focused: bool,
+    /// When the terminal window went to the background, while it is there.
+    focus_lost_at: Option<Instant>,
+    /// Both clocks at the last tick, to tell a sleep of the machine or a stop of the app
+    /// ([`Self::clock_tick`]).
+    clock_seen: Option<(Instant, crate::time::SystemTime)>,
     /// The draft that was in the composer when an edit started.
     edit_stash: Option<String>,
     /// When we last told the room we are typing, if we did.
@@ -1372,6 +1393,8 @@ impl App {
             mention_from: None,
             room_history: Vec::new(),
             window_focused: true,
+            focus_lost_at: None,
+            clock_seen: None,
             edit_stash: None,
             typing_sent: None,
             typing_from: None,
@@ -3619,8 +3642,12 @@ impl App {
         self.timeline.loading_newer = false;
         self.timeline.want_newer = false;
         self.timeline.auto_fill_failed = false;
+        self.timeline.empty_forward_batches = 0;
         self.timeline.generation = None;
         self.cancel_viewer_dig();
+        // What failed before the restart is asked for afresh, from the first pause.
+        self.timeline.older_failed = None;
+        self.timeline.older_failures = 0;
         self.pending_jump = None;
         self.pending_date_jump = None;
         self.complete.clear_pending_member_fetch();
@@ -5071,6 +5098,8 @@ impl App {
         if !std::mem::take(&mut view.want_older) || view.loading_older || view.reached_start {
             return;
         }
+        // A failed page stops it (`auto_fill_failed`) until its pause is over, the sync is
+        // back, or a page loads (see `older_retry_tick`).
         let filling = !view.view_full && !view.auto_fill_failed && view.empty_batches < MAX_EMPTY;
         if !(view.older_armed || filling) {
             return;
@@ -5079,6 +5108,7 @@ impl App {
             return;
         }
         self.timeline.older_armed = false;
+        self.timeline.older_failed = None;
         self.timeline.loading_older = true;
         self.timeline.count_at_request = count;
         if let Some(room_id) = self.room_id() {
@@ -5092,7 +5122,6 @@ impl App {
     /// Loads newer messages when the newest loaded message of a detached `/context` slice
     /// is on screen and either the view is not full yet or the user scrolled downward.
     fn maybe_load_newer(&mut self) {
-        const MAX_EMPTY: u8 = 5;
         let count = self.messages().len();
         let view = &mut self.timeline;
         if !view.detached {
@@ -5102,7 +5131,7 @@ impl App {
         if !std::mem::take(&mut view.want_newer) || view.loading_newer || view.reached_end {
             return;
         }
-        let filling = !view.view_full && view.empty_forward_batches < MAX_EMPTY;
+        let filling = !view.view_full && view.empty_forward_batches < MAX_EMPTY_FORWARD;
         if !(view.newer_armed || filling) {
             return;
         }
@@ -6750,6 +6779,18 @@ impl App {
             MatrixEvent::Sync(status) => {
                 self.sync = Some(status);
                 if self.sync == Some(SyncStatus::Synced) {
+                    // The connection is back: older history that could not be loaded is
+                    // asked for again: at once if its place is on screen (also in a full
+                    // view, where only scrolling up asks otherwise), else once it is.
+                    if self.timeline.older_failed.take().is_some() {
+                        self.timeline.auto_fill_failed = false;
+                        self.timeline.older_armed |= self.timeline.at_top;
+                        self.dirty = true;
+                    }
+                    // So is a short slice's newer end, which stopped filling at a failure.
+                    if std::mem::take(&mut self.timeline.empty_forward_batches) > 0 {
+                        self.dirty = true;
+                    }
                     self.maybe_open_startup_target();
                 }
             }
@@ -6852,6 +6893,8 @@ impl App {
                     self.timeline.empty_batches = 0;
                     self.timeline.auto_fill_failed = false;
                     self.timeline.loading_older = false;
+                    self.timeline.older_failed = None;
+                    self.timeline.older_failures = 0;
                     self.timeline.reached_end = false;
                     self.timeline.empty_forward_batches = 0;
                     self.timeline.loading_newer = false;
@@ -6878,6 +6921,8 @@ impl App {
                     let shown = self.messages().len();
                     let view = &mut self.timeline;
                     view.loading_older = false;
+                    view.older_failed = None;
+                    view.older_failures = 0;
                     view.reached_start |= reached_start;
                     let grew = shown > view.count_at_request;
                     view.empty_batches = if grew {
@@ -6892,19 +6937,44 @@ impl App {
                     self.viewer_after_load();
                 }
             }
-            MatrixEvent::PaginateFailed { generation } => {
+            MatrixEvent::PaginateFailed {
+                generation,
+                newer: true,
+            } => {
+                // Not the end of the slice: scrolling down asks again. Filling the view by
+                // itself stops at once (asking a failing server again and again brings
+                // nothing) until the sync is back. Only a request in flight counts (a
+                // late refusal of a restart does not).
                 if generation == self.generation {
-                    let was_loading = self.timeline.loading_older;
-                    self.timeline.loading_older = false;
-                    // Only poison auto-fill when a load was actually in flight; a late
-                    // refusal emitted during `SessionRestarting` backoff must not
-                    // disable auto-fill for the reconnected session.
+                    let view = &mut self.timeline;
+                    if std::mem::take(&mut view.loading_newer) {
+                        view.empty_forward_batches = MAX_EMPTY_FORWARD;
+                    }
+                    self.dirty = true;
+                }
+            }
+            MatrixEvent::PaginateFailed {
+                generation,
+                newer: false,
+            } => {
+                if generation == self.generation {
+                    let view = &mut self.timeline;
+                    let was_loading = view.loading_older;
+                    view.loading_older = false;
+                    // Only a load that was actually in flight counts: a late refusal
+                    // emitted during `SessionRestarting` backoff must neither stop
+                    // auto-fill for the reconnected session nor say its history failed.
+                    // A failure is not the start: the view says so, and asks again once
+                    // the sync is back, the user scrolls up, or its pause is over.
                     if was_loading {
-                        self.timeline.older_armed = false;
-                        self.timeline.auto_fill_failed = true;
+                        view.older_armed = false;
+                        view.auto_fill_failed = true;
+                        view.older_failed = Some(crate::time::Instant::now());
+                        view.older_failures = view.older_failures.saturating_add(1);
                     }
                     self.search_after_load_failed();
                     self.viewer_after_load_failed();
+                    self.dirty = true;
                 }
             }
             MatrixEvent::PaginatedForwards {
@@ -7543,6 +7613,19 @@ impl App {
                 self.dirty = true;
             }
             InputEvent::FocusGained => {
+                // Back after a while: a sync that stalled meanwhile is seen to now, not
+                // after the worker's watchdog. The browser has its own (page shown again,
+                // back online).
+                if self
+                    .focus_lost_at
+                    .take()
+                    .is_some_and(|at| at.elapsed() >= AWAY_NUDGE)
+                    && !self.platform.is_browser()
+                    && !self.logged_out
+                    && self.worker_live()
+                {
+                    self.send_matrix(MatrixCmd::NudgeSyncAfterFocus);
+                }
                 self.window_focused = true;
                 self.found.focus_reports = true;
                 if let Some(room_id) = self.open_room_at_main_bottom().map(str::to_owned) {
@@ -7559,6 +7642,7 @@ impl App {
                     self.stop_recording();
                 }
                 self.window_focused = false;
+                self.focus_lost_at.get_or_insert_with(Instant::now);
                 self.found.focus_reports = true;
                 if self.composer.set_selection(None) {
                     self.dirty = true;
@@ -8889,8 +8973,13 @@ impl App {
     }
 
     pub fn on_tick(&mut self) {
+        // The browser has its own (page shown again, back online).
+        if !self.platform.is_browser() {
+            self.clock_tick(Instant::now(), crate::time::SystemTime::now());
+        }
         self.date_tick();
         self.tick_fs_queries();
+        self.older_retry_tick(crate::time::Instant::now());
         self.verify_tick();
         // Also after a window closed by itself (`on_event` sees the others close).
         self.gallery_back();
@@ -8931,6 +9020,39 @@ impl App {
         self.hide_left_replaced();
     }
 
+    /// The terminal asks the worker to see to the sync when the clocks say the machine
+    /// slept (the wall clock went on, the monotonic one stood still, and with it every
+    /// timer of the worker, its watchdog's too) or the app was stopped (Ctrl-Z): both went
+    /// on, but no tick came for long. A wall clock set back says nothing.
+    fn clock_tick(&mut self, mono: Instant, wall: crate::time::SystemTime) {
+        let Some((last_mono, last_wall)) = self.clock_seen.replace((mono, wall)) else {
+            return;
+        };
+        let mono_gap = mono.saturating_duration_since(last_mono);
+        let wall_gap = wall.duration_since(last_wall).unwrap_or_default();
+        let woke = mono_gap >= CLOCK_JUMP || wall_gap.saturating_sub(mono_gap) >= CLOCK_JUMP;
+        // A worker stopped or starting again has no sync to see to (nor has the demo).
+        if woke && !self.platform.is_browser() && !self.logged_out && self.worker_live() {
+            tracing::info!("the clock jumped: seeing to the sync");
+            self.nudge_sync();
+        }
+    }
+
+    /// Older history that could not be loaded is asked for again once its pause is over
+    /// (if it is still on screen and the view is not full; in a full one scrolling up
+    /// asks, and the note stays until then): the view may fill itself once more.
+    fn older_retry_tick(&mut self, now: crate::time::Instant) {
+        let view = &mut self.timeline;
+        if let Some(at) = view.older_failed
+            && !view.view_full
+            && now.saturating_duration_since(at) >= older_retry_pause(view.older_failures)
+        {
+            view.older_failed = None;
+            view.auto_fill_failed = false;
+            self.dirty = true;
+        }
+    }
+
     /// What the dates beside the times and the day lines are laid out with.
     pub(crate) fn dates(&self) -> crate::dates::Dates {
         crate::dates::Dates {
@@ -8951,6 +9073,25 @@ impl App {
 }
 
 const PATH_OPTIONS_SHOWN: usize = 6;
+
+/// Away from the terminal window this long, the sync is seen to when it comes back
+/// (`MatrixCmd::NudgeSyncAfterFocus`: started again if no answer came for longer than a
+/// long poll).
+const AWAY_NUDGE: Duration = Duration::from_secs(30);
+/// Ticks come four times a second; one that comes this much later, by either clock,
+/// follows a sleep of the machine or a stop of the app.
+const CLOCK_JUMP: Duration = Duration::from_secs(30);
+
+/// How long after the `failures`th failure in a row older history is asked for again by
+/// itself: 5 s, 15 s, 45 s, then a minute each time.
+fn older_retry_pause(failures: u8) -> Duration {
+    const FIRST: Duration = Duration::from_secs(5);
+    const LONGEST: Duration = Duration::from_secs(60);
+    let steps = u32::from(failures.saturating_sub(1)).min(8);
+    FIRST
+        .saturating_mul(3u32.saturating_pow(steps))
+        .min(LONGEST)
+}
 
 /// Formats up to [`PATH_OPTIONS_SHOWN`] file completion candidates for a notice or toast.
 pub(super) fn format_completion_options(options: &[String]) -> Option<String> {
@@ -11444,6 +11585,142 @@ mod tests {
         assert!(!drain(&mut commands).contains(&"Paginate(!a)".to_owned()));
     }
 
+    /// A page of older messages that could not be loaded is not the start of the
+    /// room (the worker said so before, and older history stayed out of reach until the
+    /// room was opened again). The view says it could not load them, does not ask again
+    /// at once (a server that is down would be asked over and over), and asks again once
+    /// the sync is back, or by itself after a pause that grows. An empty room says it
+    /// could not load its messages, not that it has none.
+    #[test]
+    fn a_failed_page_of_history_is_asked_again_and_never_reads_as_the_start() {
+        let paginate = "Paginate(!a)".to_owned();
+        let (mut app, mut terminal, mut commands) = connected();
+        drain(&mut commands);
+        app.on_matrix(timeline(&app, vec![remote("1", "ann", "hello")]));
+        redraw(&mut app, &mut terminal);
+        app.after_draw();
+        assert!(drain(&mut commands).contains(&paginate));
+
+        app.on_matrix(MatrixEvent::PaginateFailed {
+            generation: app.generation,
+            newer: false,
+        });
+        assert!(!app.timeline.reached_start && !app.timeline.loading_older);
+        redraw(&mut app, &mut terminal);
+        app.after_draw();
+        redraw(&mut app, &mut terminal);
+        app.after_draw();
+        assert!(!drain(&mut commands).contains(&paginate), "not at once");
+        find(&terminal, "could not");
+
+        // The sync is back: asked again as soon as the top is on screen.
+        app.on_matrix(MatrixEvent::Sync(SyncStatus::Synced));
+        redraw(&mut app, &mut terminal);
+        app.after_draw();
+        assert!(drain(&mut commands).contains(&paginate));
+        redraw(&mut app, &mut terminal);
+        find(&terminal, "loading older messages");
+
+        // It fails again: the second pause is longer than the first.
+        app.on_matrix(MatrixEvent::PaginateFailed {
+            generation: app.generation,
+            newer: false,
+        });
+        let failed = crate::time::Instant::now();
+        app.older_retry_tick(failed + Duration::from_secs(14));
+        redraw(&mut app, &mut terminal);
+        app.after_draw();
+        assert!(!drain(&mut commands).contains(&paginate), "not before 15 s");
+        app.older_retry_tick(failed + Duration::from_secs(16));
+        redraw(&mut app, &mut terminal);
+        app.after_draw();
+        assert!(drain(&mut commands).contains(&paginate), "after 15 s");
+        // Loaded at last: the next failure waits the first pause again.
+        app.on_matrix(MatrixEvent::Paginated {
+            generation: app.generation,
+            reached_start: false,
+        });
+        assert_eq!(app.timeline.older_failures, 0);
+        assert_eq!(older_retry_pause(1), Duration::from_secs(5));
+        assert_eq!(older_retry_pause(3), Duration::from_secs(45));
+        assert_eq!(older_retry_pause(u8::MAX), Duration::from_secs(60));
+
+        // An empty room whose messages could not be loaded.
+        app.open_room(1);
+        drain(&mut commands);
+        app.on_matrix(MatrixEvent::Timeline {
+            room_id: "!b".into(),
+            generation: app.generation,
+            messages: Vec::new(),
+            reached_start: false,
+            detached: None,
+        });
+        redraw(&mut app, &mut terminal);
+        app.after_draw();
+        assert!(drain(&mut commands).contains(&"Paginate(!b)".to_owned()));
+        app.on_matrix(MatrixEvent::PaginateFailed {
+            generation: app.generation,
+            newer: false,
+        });
+        redraw(&mut app, &mut terminal);
+        find(&terminal, "Could not load the messages");
+        assert!(
+            !screen_text(&terminal).contains("No messages yet"),
+            "an empty room it is not"
+        );
+    }
+
+    /// In a room with more than a screen of messages, older history that could not be
+    /// loaded keeps its note while its place is on screen (the pause alone asks nothing
+    /// there: scrolling up does), is asked for again once the sync is back, and its note
+    /// is not drawn over newer messages once scrolled down.
+    #[test]
+    fn a_failed_page_in_a_full_room_keeps_its_note_and_is_asked_again_when_the_sync_is_back() {
+        let paginate = "Paginate(!a)".to_owned();
+        let (mut app, mut terminal, mut commands) = connected();
+        let messages: Vec<Message> = (0..80)
+            .map(|n| remote(&n.to_string(), "ann", &format!("message {n}")))
+            .collect();
+        app.on_matrix(timeline(&app, messages));
+        redraw(&mut app, &mut terminal);
+        app.after_draw();
+        assert!(app.timeline.view_full);
+        drain(&mut commands);
+        // Up to the oldest: asked for.
+        app.perform(Action::JumpToOldest);
+        redraw(&mut app, &mut terminal);
+        app.after_draw();
+        assert!(drain(&mut commands).contains(&paginate));
+        app.on_matrix(MatrixEvent::PaginateFailed {
+            generation: app.generation,
+            newer: false,
+        });
+        redraw(&mut app, &mut terminal);
+        find(&terminal, "could not");
+
+        // The pause is over: in a full view nothing is asked by itself, and the note stays.
+        app.older_retry_tick(crate::time::Instant::now() + Duration::from_secs(6));
+        redraw(&mut app, &mut terminal);
+        app.after_draw();
+        assert!(!drain(&mut commands).contains(&paginate));
+        find(&terminal, "could not");
+
+        // The sync is back: asked again at once.
+        app.on_matrix(MatrixEvent::Sync(SyncStatus::Synced));
+        redraw(&mut app, &mut terminal);
+        app.after_draw();
+        assert!(drain(&mut commands).contains(&paginate));
+
+        // It fails again; scrolled down to the newest, the note is not drawn.
+        app.on_matrix(MatrixEvent::PaginateFailed {
+            generation: app.generation,
+            newer: false,
+        });
+        app.perform(Action::JumpToNewest);
+        redraw(&mut app, &mut terminal);
+        assert!(!screen_text(&terminal).contains("could not"));
+    }
+
     /// The start of the room was reached, then the SDK cleared it and kept only its
     /// latest messages (a sync that missed some): the worker says so before the timeline
     /// that follows, which is not empty, and the app asks for older messages again. A
@@ -11548,6 +11825,7 @@ mod tests {
         // Pagination error stops auto-fill without setting reached_start.
         app.on_matrix(MatrixEvent::PaginateFailed {
             generation: app.generation,
+            newer: false,
         });
         assert!(!app.timeline.loading_older);
         assert!(!app.timeline.reached_start);
@@ -14900,6 +15178,101 @@ mod tests {
         );
     }
 
+    /// A page of newer messages of a detached slice that could not be loaded is not its
+    /// end: the pill goes, and scrolling down asks again.
+    #[test]
+    fn a_failed_page_of_newer_messages_is_not_the_end_of_the_slice() {
+        let (mut app, mut terminal, mut commands) = connected();
+        drain(&mut commands);
+        app.jump_to_event("!a".into(), "$ev5".into(), None);
+        let generation = app.next_gen;
+        drain(&mut commands);
+        let slice: Vec<Message> = (0..25)
+            .map(|i| remote(&i.to_string(), "bob", &format!("msg {i:02}")))
+            .collect();
+        app.on_matrix(detached_timeline(
+            "!a", generation, "$ev5", None, false, slice,
+        ));
+        for _ in 0..8 {
+            app.on_event(key(KeyCode::PageDown));
+        }
+        frame(&mut app, &mut terminal);
+        assert_eq!(drain(&mut commands), ["PaginateForwards(!a)"]);
+
+        app.on_matrix(MatrixEvent::PaginateFailed {
+            generation: app.generation,
+            newer: true,
+        });
+        assert!(!app.timeline.loading_newer && !app.timeline.reached_end);
+        redraw(&mut app, &mut terminal);
+        assert!(!screen_text(&terminal).contains("loading newer messages"));
+        app.on_event(key(KeyCode::PageDown));
+        redraw(&mut app, &mut terminal);
+        app.after_draw();
+        assert_eq!(drain(&mut commands), ["PaginateForwards(!a)"]);
+    }
+
+    /// A short slice whose newer page fails asks once, not again and again by itself:
+    /// filling it starts again when the sync is back, or after a restart.
+    #[test]
+    fn a_short_slice_whose_newer_page_fails_asks_once_until_the_sync_is_back() {
+        let (mut app, mut terminal, mut commands) = connected();
+        drain(&mut commands);
+        app.jump_to_event("!a".into(), "$ev5".into(), None);
+        let generation = app.next_gen;
+        drain(&mut commands);
+        let slice: Vec<Message> = (0..3)
+            .map(|i| remote(&i.to_string(), "bob", &format!("msg {i:02}")))
+            .collect();
+        app.on_matrix(detached_timeline(
+            "!a", generation, "$ev5", None, false, slice,
+        ));
+        let forwards = |commands: &mut tokio::sync::mpsc::UnboundedReceiver<MatrixCmd>| {
+            drain(commands)
+                .iter()
+                .filter(|c| c.starts_with("PaginateForwards"))
+                .count()
+        };
+        let mut asked = 0;
+        for _ in 0..6 {
+            frame(&mut app, &mut terminal);
+            asked += forwards(&mut commands);
+            app.on_matrix(MatrixEvent::PaginateFailed {
+                generation: app.generation,
+                newer: true,
+            });
+        }
+        frame(&mut app, &mut terminal);
+        asked += forwards(&mut commands);
+        assert!(!app.timeline.view_full, "the slice is short");
+        assert_eq!(asked, 1, "one request, not one after each failure");
+
+        app.on_matrix(MatrixEvent::Sync(SyncStatus::Synced));
+        frame(&mut app, &mut terminal);
+        assert_eq!(
+            forwards(&mut commands),
+            1,
+            "asked again when the sync is back"
+        );
+
+        app.on_matrix(MatrixEvent::PaginateFailed {
+            generation: app.generation,
+            newer: true,
+        });
+        app.clear_in_flight_for_restart();
+        assert_eq!(
+            app.timeline.empty_forward_batches, 0,
+            "a restart starts afresh"
+        );
+        // The refusal of a request that went out before the restart comes late: it
+        // stops nothing (no request is in flight).
+        app.on_matrix(MatrixEvent::PaginateFailed {
+            generation: app.generation,
+            newer: true,
+        });
+        assert_eq!(app.timeline.empty_forward_batches, 0, "a late refusal");
+    }
+
     #[test]
     fn opening_links_handles_event_room_user_broken_and_http() {
         let (mut app, _terminal, mut commands) = connected();
@@ -16006,6 +16379,123 @@ mod tests {
         assert!(app.is_logged_out());
         app.nudge_sync();
         assert!(commands.try_recv().is_err());
+    }
+
+    /// The terminal asks the worker to see to the sync when its window comes back after
+    /// a while away (gently: a sync that answered within a long poll is left as it is),
+    /// and when the clocks say the machine slept or the app was stopped (the worker's
+    /// timers, its watchdog's too, stood still meanwhile); not for a short blur, a steady
+    /// clock, or a wall clock set back.
+    #[test]
+    fn the_terminal_sees_to_the_sync_after_time_away_and_after_a_sleep() {
+        let (mut app, _terminal, mut commands) = connected();
+        let count = |commands: &mut tokio::sync::mpsc::UnboundedReceiver<MatrixCmd>| {
+            let seen = drain(commands);
+            let of = |name: &str| seen.iter().filter(|command| *command == name).count();
+            (of("NudgeSyncAfterFocus"), of("NudgeSync"))
+        };
+        count(&mut commands);
+        app.on_event(InputEvent::FocusLost);
+        app.on_event(InputEvent::FocusGained);
+        assert_eq!(count(&mut commands), (0, 0), "a short blur");
+        app.on_event(InputEvent::FocusLost);
+        app.focus_lost_at = Instant::now().checked_sub(Duration::from_secs(31));
+        assert!(app.focus_lost_at.is_some());
+        app.on_event(InputEvent::FocusGained);
+        assert_eq!(count(&mut commands), (1, 0), "back after half a minute");
+
+        let mono = Instant::now();
+        let wall = crate::time::SystemTime::now();
+        let ms = Duration::from_millis;
+        app.clock_seen = None;
+        app.clock_tick(mono, wall);
+        app.clock_tick(mono + ms(250), wall + ms(250));
+        assert_eq!(count(&mut commands), (0, 0), "a steady clock");
+        // The machine slept ten minutes: the monotonic clock stood still.
+        app.clock_tick(mono + ms(500), wall + Duration::from_secs(600));
+        assert_eq!(count(&mut commands), (0, 1), "after a sleep");
+        // The app was stopped for a minute: both clocks went on, no tick came.
+        app.clock_tick(mono + ms(60_500), wall + Duration::from_secs(660));
+        assert_eq!(count(&mut commands), (0, 1), "after a stop");
+        // The wall clock was set back an hour.
+        app.clock_tick(mono + ms(60_750), wall);
+        assert_eq!(count(&mut commands), (0, 0), "a clock set back");
+    }
+
+    /// The browser has its own (page shown again, back online): neither the focus nor the
+    /// clocks nudge there, and the clocks are not even read. Logged out, nothing is sent.
+    #[test]
+    fn the_sync_is_left_alone_by_the_browser_a_logged_out_app_and_a_stopped_worker() {
+        let (mut app, _terminal, mut commands) = connected();
+        let ms = Duration::from_millis;
+        app.set_platform(crate::platform::Platform::Browser);
+        drain(&mut commands);
+        app.on_event(InputEvent::FocusLost);
+        app.focus_lost_at = Instant::now().checked_sub(Duration::from_secs(60));
+        app.on_event(InputEvent::FocusGained);
+        app.clock_seen = None;
+        app.on_tick();
+        assert!(
+            app.clock_seen.is_none(),
+            "the browser reads no clock for this"
+        );
+        let (mono, wall) = (Instant::now(), crate::time::SystemTime::now());
+        app.clock_tick(mono, wall);
+        app.clock_tick(mono + ms(250), wall + Duration::from_secs(600));
+        assert!(
+            !drain(&mut commands)
+                .iter()
+                .any(|c| c.starts_with("NudgeSync")),
+            "the browser"
+        );
+
+        let (mut app, _terminal, mut commands) = connected();
+        app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+        drain(&mut commands);
+        app.on_event(InputEvent::FocusLost);
+        app.focus_lost_at = Instant::now().checked_sub(Duration::from_secs(60));
+        app.on_event(InputEvent::FocusGained);
+        app.clock_seen = None;
+        app.clock_tick(mono, wall);
+        app.clock_tick(mono + ms(250), wall + Duration::from_secs(600));
+        assert!(
+            !drain(&mut commands)
+                .iter()
+                .any(|c| c.starts_with("NudgeSync")),
+            "logged out"
+        );
+
+        let (mut app, _terminal, mut commands) = connected();
+        app.worker_state = WorkerState::Stopped;
+        drain(&mut commands);
+        app.on_event(InputEvent::FocusLost);
+        app.focus_lost_at = Instant::now().checked_sub(Duration::from_secs(60));
+        app.on_event(InputEvent::FocusGained);
+        app.clock_seen = None;
+        app.clock_tick(mono, wall);
+        app.clock_tick(mono + ms(250), wall + Duration::from_secs(600));
+        assert!(
+            !drain(&mut commands)
+                .iter()
+                .any(|c| c.starts_with("NudgeSync")),
+            "the worker stopped"
+        );
+
+        let (mut app, _terminal, mut commands) = connected();
+        app.on_matrix(MatrixEvent::SessionRestarting);
+        drain(&mut commands);
+        app.on_event(InputEvent::FocusLost);
+        app.focus_lost_at = Instant::now().checked_sub(Duration::from_secs(60));
+        app.on_event(InputEvent::FocusGained);
+        app.clock_seen = None;
+        app.clock_tick(mono, wall);
+        app.clock_tick(mono + ms(250), wall + Duration::from_secs(600));
+        assert!(
+            !drain(&mut commands)
+                .iter()
+                .any(|c| c.starts_with("NudgeSync")),
+            "the session starting again"
+        );
     }
 
     #[test]

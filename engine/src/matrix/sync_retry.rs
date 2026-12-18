@@ -14,7 +14,9 @@
 //! - when the pauses start small again: once the sync has held [`STEADY`];
 //! - whether to repair what failed ([`REPAIR_AFTER`]) and, in the browser, to offer a
 //!   reload ([`RELOAD_AFTER`]): when the app itself failed with what the server sent, several
-//!   times in a row ([`local`]).
+//!   times in a row ([`local`]);
+//! - whether to start the sync sessions anew because the server fails on them
+//!   ([`SERVER_REPAIR_AFTER`]).
 //!
 //! What it was on the iPhone, as agy found it (Task 211): one write of the event cache to
 //! IndexedDB failed, and matrix-sdk 0.20 kept in memory what it could not store; every later
@@ -49,13 +51,23 @@ pub(super) const STEADY: Duration = Duration::from_secs(10);
 pub(super) const REPAIR_AFTER: u32 = 2;
 /// Failures in a row that were the app's own after which the browser offers a reload.
 pub(super) const RELOAD_AFTER: u32 = 3;
+/// Failures in a row that were the server's own error (HTTP 500) after which the session
+/// loop starts both sync sessions anew. A server can fail on one position of a session
+/// for good: Continuwuity did so for every request from a position whose changes it could
+/// not gather (2026-12-17, "pdu should have a shortstatehash", the same position failing
+/// for over a minute until the test gave up). The SDK asks from that position again and
+/// again, so the sync never came back, and what changed meanwhile (a member who joined)
+/// never came; a fresh start asks from no position, and the server answers it. Gateways
+/// that cannot reach the server (502, 503, 504) say nothing of the position and bring no
+/// repair.
+pub(super) const SERVER_REPAIR_AFTER: u32 = 2;
 
 /// What the session loop does after a failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Failed {
     /// Wait this long before starting the sync again (zero: at once).
     pub pause: Duration,
-    /// Repair what failed before that ([`REPAIR_AFTER`]).
+    /// Repair what failed before that ([`REPAIR_AFTER`], [`SERVER_REPAIR_AFTER`]).
     pub repair: bool,
     /// The sync was through until now: what waits for it should know (the search
     /// history's catching up).
@@ -87,6 +99,8 @@ pub(super) struct Retry {
     streak: u32,
     /// The last of those in a row that were the app's own ([`local`]).
     local: u32,
+    /// The last of those in a row that were the server's own error ([`server_failed`]).
+    server: u32,
     /// The sync is failing, since this first failure; until it has held [`SETTLE`].
     down_since: Option<Instant>,
     /// The bar says offline.
@@ -115,6 +129,11 @@ impl Retry {
         } else {
             0
         };
+        self.server = if server_failed(why) {
+            self.server + 1
+        } else {
+            0
+        };
         let went_offline = !self.offline && now >= since + GRACE;
         self.offline |= went_offline;
         self.offered |= self.local >= RELOAD_AFTER;
@@ -122,12 +141,23 @@ impl Retry {
         self.start_at = (!pause.is_zero()).then(|| now + pause);
         Failed {
             pause,
-            repair: self.local == REPAIR_AFTER,
+            repair: self.local == REPAIR_AFTER || self.server == SERVER_REPAIR_AFTER,
             went_down,
             went_offline,
             in_a_row: self.streak,
             reload: self.reload(),
         }
+    }
+
+    /// The sync stalled at `now`: it runs, and has had no answer for long (the session
+    /// loop's watchdog, which starts it again at once). A failure like one that got no
+    /// answer: answers before it say nothing of the app, so it is never the app's own
+    /// ([`local`]) and brings neither a repair nor the offer of a reload.
+    pub(super) fn stalled(&mut self, now: Instant) -> Failed {
+        // What holding brought before the stall still counts (the pauses start small).
+        self.steady(now);
+        self.answered_at = None;
+        self.failed(logsafe::TIMED_OUT, now)
     }
 
     /// The SDK took in an answer of the server at `now`.
@@ -156,12 +186,13 @@ impl Retry {
         self.start_at = Some(self.start_at.map_or(at, |existing| existing.min(at)));
     }
 
-    /// Clears a pending unexpected-idle restart once `SyncService` reports `Running`
-    /// while not in an error streak (`L1`).
+    /// Clears a pending restart once `SyncService` reports `Running`: a sync that runs
+    /// needs no start. Also in a streak of failures: a stall's restart stops the sync
+    /// (`Idle`, which schedules a start) and starts it at once; that start, left waiting,
+    /// came a second later over a sync that had answered meanwhile, forgot the answer, and
+    /// put the bar offline for a long poll.
     pub(super) fn observed_running(&mut self) {
-        if self.down_since.is_none() {
-            self.start_at = None;
-        }
+        self.start_at = None;
     }
 
     /// When [`Self::due`] has something to do (`None`: nothing waits).
@@ -228,6 +259,7 @@ impl Retry {
             self.down_since = None;
             self.offline = false;
             self.local = 0;
+            self.server = 0;
             self.offered = false;
         }
         self.steady(now);
@@ -265,6 +297,12 @@ fn local(why: Why, answered: bool) -> bool {
         why if why == logsafe::TIMED_OUT => answered,
         Why::Io(_) | Why::Word(_) => true,
     }
+}
+
+/// Whether the server itself failed on the sync (HTTP 500), as it can on one position of a
+/// session for good ([`SERVER_REPAIR_AFTER`]).
+fn server_failed(why: Why) -> bool {
+    matches!(why, Why::Http { status: 500, .. })
 }
 
 #[cfg(test)]
@@ -448,6 +486,48 @@ mod tests {
         }
     }
 
+    /// The server fails on the sync itself (500), start after start: the sync sessions start
+    /// anew once, at the second in a row, and not again while it goes on failing. A gateway
+    /// that cannot reach the server (502) brings no repair, nor does a 500 whose run another
+    /// failure broke; once the sync holds, a new run counts from one.
+    #[test]
+    fn a_server_that_fails_on_the_sync_twice_in_a_row_gets_fresh_sessions_once() {
+        const INTERNAL: Why = Why::Http {
+            status: 500,
+            code: None,
+        };
+        let t0 = Instant::now();
+        let mut retry = Retry::default();
+        let mut now = t0;
+        let mut repairs = Vec::new();
+        for _ in 0..5 {
+            now += ms(50);
+            let (failed, _, start) = fail_and_restart(&mut retry, INTERNAL, now);
+            repairs.push(failed.repair);
+            assert!(!failed.reload, "{failed:?}");
+            now = start;
+        }
+        assert_eq!(repairs, [false, true, false, false, false]);
+
+        let mut gateway = Retry::default();
+        for n in 0..5 {
+            assert!(!gateway.failed(SERVER, t0 + ms(n)).repair);
+        }
+
+        let mut broken = Retry::default();
+        assert!(!broken.failed(INTERNAL, t0).repair);
+        assert!(!broken.failed(NO_ANSWER, t0 + ms(1)).repair);
+        assert!(!broken.failed(INTERNAL, t0 + ms(2)).repair);
+        assert!(broken.failed(INTERNAL, t0 + ms(3)).repair);
+
+        // It holds: the trouble is over, and a new run is repaired again at its second.
+        broken.started();
+        broken.answered(t0 + ms(10));
+        assert!(broken.due(t0 + ms(10) + SETTLE).came_back);
+        assert!(!broken.failed(INTERNAL, t0 + ms(20) + SETTLE).repair);
+        assert!(broken.failed(INTERNAL, t0 + ms(30) + SETTLE).repair);
+    }
+
     /// Once offered, the reload stays offered through a failure that is not the app's own
     /// (the network goes too), until the sync holds again (agy, Task 212, L2).
     #[test]
@@ -560,5 +640,87 @@ mod tests {
         retry.answered(Instant::now());
         assert_eq!(retry.next_due(), None);
         assert!(!retry.down());
+    }
+
+    /// A sync that stalls (a hung server, a black-holed network): each stall is a failure
+    /// in a row, as one that got no answer is, and says offline after the grace (the
+    /// session loop starts a stalled sync again at once, whatever pause it brings: the
+    /// watchdog's wait is longer than any). Never the app's own, even with answers before it (they would count a
+    /// timeout as the app's): no repair, no reload offered.
+    #[test]
+    fn a_stalled_sync_fails_like_one_without_an_answer_and_is_never_the_apps_own() {
+        const STALL: Duration = Duration::from_secs(90);
+        let t0 = Instant::now();
+        let mut retry = Retry::default();
+        // It held for a while, then nothing came.
+        retry.answered(t0);
+        let mut now = t0 + Duration::from_secs(1);
+        retry.answered(now);
+        now += STALL;
+        let mut pauses = Vec::new();
+        let mut offline = false;
+        for n in 1..=6_u32 {
+            let failed = retry.stalled(now);
+            assert_eq!(failed.in_a_row, n);
+            assert_eq!(failed.went_down, n == 1);
+            assert!(!failed.repair && !failed.reload, "{failed:?}");
+            offline |= failed.went_offline;
+            pauses.push(failed.pause.as_secs());
+            if !failed.pause.is_zero() {
+                loop {
+                    let at = retry.next_due().expect("a start waits");
+                    let due = retry.due(at);
+                    offline |= due.went_offline;
+                    assert!(!due.came_back);
+                    if due.start {
+                        now = at;
+                        break;
+                    }
+                }
+            }
+            retry.started();
+            // The grace ends while the next start hangs.
+            if let Some(at) = retry.next_due() {
+                offline |= retry.due(at).went_offline;
+            }
+            now += STALL;
+        }
+        assert_eq!(pauses, [0, 1, 2, 4, 8, 16]);
+        assert!(offline && retry.offline() && !retry.reload());
+
+        // Answers came since the start, and it stalls once more: still not the app's.
+        retry.answered(now);
+        let failed = retry.stalled(now + STALL);
+        assert!(!failed.repair && !failed.reload, "{failed:?}");
+
+        // After the sync held STEADY, a stall is a first failure again.
+        let mut held = Retry::default();
+        held.answered(t0);
+        let failed = held.stalled(t0 + STEADY + STALL);
+        assert_eq!((failed.in_a_row, failed.pause), (1, Duration::ZERO));
+        assert!(failed.went_down);
+    }
+
+    /// A stall's restart: the stop brings `Idle` (a start scheduled a second later), the
+    /// start `Running`, then an answer. The scheduled start never comes, the bar never
+    /// says offline, and the sync is through once it has held.
+    #[test]
+    fn a_stalled_sync_started_again_and_answering_is_not_put_offline_by_its_own_stop() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let mut retry = Retry::default();
+        retry.answered(t0);
+        let stall = t0 + Duration::from_secs(90);
+        retry.stalled(stall);
+        retry.started();
+        retry.schedule_start(stall + ms(10), Duration::from_secs(1));
+        retry.observed_running();
+        retry.answered(stall + ms(200));
+        let due = retry.due(stall + ms(1100));
+        assert!(!due.start && !due.went_offline, "{due:?}");
+        let due = retry.due(stall + GRACE + ms(1));
+        assert!(!due.start && !due.went_offline, "{due:?}");
+        let due = retry.due(stall + ms(200) + SETTLE);
+        assert!(due.came_back, "{due:?}");
     }
 }

@@ -34,10 +34,6 @@ mod write {
         io::Error::from(io::ErrorKind::Unsupported)
     }
 
-    pub fn write_new(_dir: &Path, _name: &str, _bytes: &[u8]) -> io::Result<PathBuf> {
-        Err(refused())
-    }
-
     /// Never made: [`NewFile::create`] refuses.
     pub enum NewFile {}
 
@@ -67,11 +63,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub use home::{display, resolve_dir};
+pub use write::NewFile;
 #[cfg(not(target_family = "wasm"))]
 pub use write::remove_active_partials_bounded;
 #[cfg(not(target_family = "wasm"))]
 pub use write::remove_leftovers;
-pub use write::{NewFile, write_new};
+// The browser saves through its downloads only (`SaveTo::Download`).
+#[cfg(not(target_family = "wasm"))]
+pub use write::write_new;
 
 use crate::text::sanitize_line;
 
@@ -79,6 +78,27 @@ use crate::text::sanitize_line;
 /// browser takes in memory for uploads, archives, and phone downloads
 /// (docs/WEB-PHASE-2.md §4).
 pub const LARGE_FILE: u64 = 100 * 1000 * 1000;
+
+/// The most a file saved into a folder may have: it goes to the disk piece by piece, so
+/// its size costs no memory; the cap keeps a server from filling the disk.
+pub const SAVE_MAX: u64 = 4 * 1000 * 1000 * 1000;
+
+/// Why a file is not saved into a folder that takes at most `limit` bytes: its size, if
+/// it is known (the sender's word, or the server's), is over it.
+pub fn too_large_to_save(name: &str, size: Option<u64>, limit: u64) -> String {
+    use crate::images::{human_size_down, human_size_up};
+    match size {
+        Some(size) => format!(
+            "{name} is too large: {}, more than {} is not saved",
+            human_size_up(size),
+            human_size_down(limit)
+        ),
+        None => format!(
+            "{name} is too large: more than {} is not saved",
+            human_size_down(limit)
+        ),
+    }
+}
 
 /// Maximum in-memory download (and video playback) size on desktop browsers: 250 MB
 /// (decimal). Phones stay at [`LARGE_FILE`] (100 MB).

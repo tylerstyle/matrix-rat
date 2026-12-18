@@ -189,8 +189,19 @@ impl App {
             });
             return;
         }
-        // The whole file passes through memory, and the size is only the sender's
-        // word: ask once for large files and for those that do not state a size.
+        // Over the cap: refused at once, before the question and the request. (The
+        // size is only the sender's word: the worker holds the cap while it saves.)
+        if let Some(size) = file.size.filter(|size| *size > files::SAVE_MAX) {
+            self.confirm_large = None;
+            self.show_toast(files::too_large_to_save(
+                &files::safe_name(&file.name),
+                Some(size),
+                files::SAVE_MAX,
+            ));
+            return;
+        }
+        // A large file takes a while and fills the disk, and the size is only the
+        // sender's word: ask once for large files and for those that do not state one.
         let question = match file.size {
             Some(size) if size > files::LARGE_FILE => Some(format!(
                 "{} is {}. Press {again} again to download it",
@@ -394,6 +405,23 @@ mod tests {
             result: Err("the download failed".to_owned()),
         });
         assert_eq!(toast(&app), "Could not save: the download failed");
+    }
+
+    /// A file that says it is larger than a save into a folder takes is refused at once:
+    /// the user was asked to confirm, and the server was asked, for a save that could
+    /// only fail.
+    #[test]
+    fn a_file_over_the_save_cap_is_refused_before_anything_is_asked() {
+        let (mut app, mut commands) = app_with(vec![file_message("disk.img", 5_000_000_000)]);
+        app.timeline.selected = Some(0);
+        app.perform(Action::Save);
+        assert!(saves(&mut commands).is_empty());
+        assert_eq!(
+            toast(&app),
+            "disk.img is too large: 5.0 GB, more than 4.0 GB is not saved"
+        );
+        app.perform(Action::Save);
+        assert!(saves(&mut commands).is_empty(), "not when asked again");
     }
 
     #[test]

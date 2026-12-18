@@ -536,7 +536,12 @@ fn in_room_step(event: &AnySyncMessageLikeEvent, own: Option<&UserId>) -> bool {
 /// megolm session and only while another device of ours is verified), and it would wait
 /// for the encryption sync's next request like the answers above. Those wakes are
 /// rationed by [`KeyRequestWakes`].
-async fn send_queued(client: Client, wake: Arc<Notify>) {
+/// How long one nudge may take: a late one is worth nothing.
+const HURRY: Duration = Duration::from_secs(10);
+
+/// `bound`: [`HURRY`], shorter in a test. It is the browser's only bound (its SDK applies
+/// no request timeout); natively the request's own timeout ends it too.
+async fn send_queued(client: Client, wake: Arc<Notify>, bound: Duration) {
     loop {
         wake.notified().await;
         let (Some(user), Some(device)) = (client.user_id(), client.device_id()) else {
@@ -549,16 +554,22 @@ async fn send_queued(client: Client, wake: Arc<Notify>) {
         let messages = BTreeMap::from([(user.to_owned(), BTreeMap::from([(to, content)]))]);
         let request =
             SendToDevice::new_raw(ToDeviceEventType::Dummy, TransactionId::new(), messages);
-        // Once only, and not for long: a late nudge is worth nothing.
-        let config = RequestConfig::new()
-            .disable_retry()
-            .timeout(Duration::from_secs(10));
-        if let Err(err) = client.send(request).with_request_config(config).await {
-            // The queue is sent with the encryption sync's next request all the same.
-            tracing::warn!(
+        // Once only, and not for long. The browser's SDK does not apply a request's
+        // timeout, so the wait is bounded here too: without it one request that hangs
+        // stopped every later nudge.
+        let config = RequestConfig::new().disable_retry().timeout(HURRY);
+        let sent = rt::timeout(bound, client.send(request).with_request_config(config)).await;
+        // The queue is sent with the encryption sync's next request all the same.
+        match sent {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => tracing::warn!(
                 why = %crate::logsafe::kind(&err),
                 "could not hurry the answer to a verification step"
-            );
+            ),
+            Err(_) => tracing::warn!(
+                why = %crate::logsafe::TIMED_OUT,
+                "could not hurry the answer to a verification step"
+            ),
         }
     }
 }
@@ -670,7 +681,7 @@ impl Verifier {
             let client = client.clone();
             tasks.spawn(async move {
                 crate::reply_guard::supervise_background_loop("verify::send_queued", move || {
-                    send_queued(client.clone(), wake.clone())
+                    send_queued(client.clone(), wake.clone(), HURRY)
                 })
                 .await;
             });
@@ -2202,6 +2213,51 @@ pub(super) mod tests {
             password: Some(String::from("hunter2").into()),
         });
         assert!(!format!("{command:?}").contains("hunter2"));
+    }
+
+    /// A nudge the server never answers is given up after its bound, and the next wake
+    /// sends the next one. In the browser nothing else ended it, and every later nudge
+    /// waited behind it.
+    #[tokio::test]
+    async fn a_nudge_the_server_never_answers_does_not_hold_up_the_next() {
+        use crate::matrix::spaces::fake;
+        let server = fake::Server::answering(
+            serde_json::json!({}),
+            Box::new(|request| {
+                request
+                    .path
+                    .contains("/sendToDevice/")
+                    .then_some(fake::Reply::Never)
+            }),
+        )
+        .await;
+        let client = fake::client(&server).await;
+        let wake = Arc::new(Notify::new());
+        let nudges = tokio::spawn(send_queued(
+            client,
+            wake.clone(),
+            Duration::from_millis(200),
+        ));
+        let sent = || {
+            server
+                .requests()
+                .iter()
+                .filter(|request| request.path.contains("/sendToDevice/"))
+                .count()
+        };
+        let until = |n: usize| async move {
+            while sent() < n {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        wake.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), until(1))
+            .await
+            .expect("the first nudge");
+        wake.notify_one();
+        let next = tokio::time::timeout(Duration::from_secs(3), until(2)).await;
+        nudges.abort();
+        assert!(next.is_ok(), "the next nudge waited behind the first");
     }
 
     #[tokio::test]

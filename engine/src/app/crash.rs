@@ -3854,7 +3854,10 @@ mod tests {
         assert!(app.timeline.loading_older);
 
         // A real failure while loading DOES set auto_fill_failed.
-        app.on_matrix(MatrixEvent::PaginateFailed { generation });
+        app.on_matrix(MatrixEvent::PaginateFailed {
+            generation,
+            newer: false,
+        });
         assert!(app.timeline.auto_fill_failed);
         assert!(!app.timeline.loading_older);
 
@@ -3870,7 +3873,10 @@ mod tests {
             !app.viewer_can_paginate_older(),
             "viewer must not claim it can paginate during SessionRestarting"
         );
-        app.on_matrix(MatrixEvent::PaginateFailed { generation });
+        app.on_matrix(MatrixEvent::PaginateFailed {
+            generation,
+            newer: false,
+        });
         assert!(
             !app.timeline.auto_fill_failed,
             "late PaginateFailed after SessionRestarting must not poison auto_fill_failed"

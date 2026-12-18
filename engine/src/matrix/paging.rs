@@ -230,6 +230,18 @@ async fn unpanicked_dir(
     }
 }
 
+/// Loads a page with `page`, but for no longer than `budget`: in the browser nothing else
+/// ends a request that gets no answer, and natively a failing server is asked again for
+/// minutes. Dropping the page leaves the SDK's shared one to whoever else waits for it.
+pub(super) async fn within(
+    budget: Duration,
+    page: impl Future<Output = Result<bool, PageError>>,
+) -> Result<bool, PageError> {
+    rt::timeout(budget, page)
+        .await
+        .unwrap_or(Err(PageError::TimedOut))
+}
+
 /// Why a page of older messages was not loaded.
 pub(crate) enum PageError {
     /// The timeline said so.
@@ -238,6 +250,8 @@ pub(crate) enum PageError {
     /// caches were cleared after it, so the timeline starts afresh (its reset reaches its
     /// subscribers on its own) and a page asked for now is of the cleared caches.
     Panicked { cleared: bool },
+    /// It took longer than its budget ([`within`]).
+    TimedOut,
 }
 
 impl fmt::Display for PageError {
@@ -247,6 +261,7 @@ impl fmt::Display for PageError {
             Self::Panicked { .. } => {
                 f.write_str("the Matrix library failed while loading the page")
             }
+            Self::TimedOut => f.write_str("loading the page took too long"),
         }
     }
 }
@@ -257,6 +272,7 @@ impl fmt::Debug for PageError {
         match self {
             Self::Timeline(err) => write!(f, "Timeline({})", logsafe::kind(err)),
             Self::Panicked { cleared } => write!(f, "Panicked {{ cleared: {cleared} }}"),
+            Self::TimedOut => f.write_str("TimedOut"),
         }
     }
 }
@@ -265,7 +281,7 @@ impl std::error::Error for PageError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Timeline(err) => Some(err),
-            Self::Panicked { .. } => None,
+            Self::Panicked { .. } | Self::TimedOut => None,
         }
     }
 }

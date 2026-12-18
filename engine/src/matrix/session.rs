@@ -188,6 +188,7 @@ fn encryption_settings() -> EncryptionSettings {
 async fn discover_memory_client(homeserver: &str) -> Result<Client> {
     Client::builder()
         .server_name_or_homeserver_url(homeserver)
+        .request_config(super::requests::config())
         .with_encryption_settings(encryption_settings())
         .with_threading_support(super::threads::SUPPORT)
         .handle_refresh_tokens()
@@ -277,6 +278,7 @@ pub(super) async fn offline_client_tracked(
     };
     let client = Client::builder()
         .homeserver_url(homeserver)
+        .request_config(super::requests::config())
         .store_config(stores)
         .search_index_store(
             matrix_sdk::search_index::SearchIndexStoreKind::EncryptedDirectory(

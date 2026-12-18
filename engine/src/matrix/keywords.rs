@@ -7,6 +7,7 @@
 //! cares about: they stay out of logs and `Debug` output.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use matrix_sdk::notification_settings::NotificationSettings;
 use matrix_sdk::ruma::api::client::push::set_pushrule_actions;
@@ -97,6 +98,10 @@ pub fn shown_keywords(mut keywords: Vec<String>) -> (Vec<String>, usize) {
 // ----- the worker side ----------------------------------------------------------------
 
 /// Lives as long as a session.
+/// How long a change may take in all: an addition is two requests of
+/// [`super::requests::STEP`]. The browser's SDK bounds neither.
+const BUDGET: Duration = super::requests::STEP.saturating_mul(2);
+
 pub struct Keywords {
     client: Client,
     /// The session's one instance: changes made through it show in it at once, and
@@ -162,6 +167,7 @@ impl Keywords {
                     self.events.clone(),
                     self.refresh.clone(),
                     request,
+                    BUDGET,
                     add(self.client.clone(), self.settings.clone(), keyword),
                 ));
             }
@@ -170,6 +176,7 @@ impl Keywords {
                     self.events.clone(),
                     self.refresh.clone(),
                     request,
+                    BUDGET,
                     remove(self.settings.clone(), keyword),
                 ));
             }
@@ -228,11 +235,13 @@ async fn watch(
 }
 
 /// Runs one request and tells its outcome; the open popup is then sent the list as
-/// it is now. Guarded with `run_or_reply_on_panic` so a panic never wedges `popup.pending`.
+/// it is now. Guarded with `run_or_reply_on_panic` so a panic never wedges `popup.pending`,
+/// and given up after `budget`, which is told, for the same reason.
 async fn answer(
     events: crate::matrix::MatrixEventTx,
     refresh: Arc<Notify>,
     request: u64,
+    budget: Duration,
     work: impl Future<Output = Result<(), String>>,
 ) {
     let events_fail = events.clone();
@@ -240,7 +249,13 @@ async fn answer(
     crate::reply_guard::run_or_reply_on_panic(
         "keywords::request",
         async move {
-            let result = work.await;
+            let result = rt::timeout(budget, work).await.unwrap_or_else(|_| {
+                tracing::warn!(why = %crate::logsafe::TIMED_OUT, "a notification keyword could not be changed");
+                Err(format!(
+                    "Could not update the keyword: {}",
+                    super::requests::TOO_SLOW
+                ))
+            });
             let _ = events.send(MatrixEvent::Keywords(KeywordsEvent::Done {
                 request,
                 result,
@@ -445,13 +460,44 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// A change the server never answers is given up after its budget, and told: the
+    /// popup waited on it for ever in the browser.
+    #[tokio::test]
+    async fn a_keyword_change_the_server_never_answers_is_told_as_too_slow() {
+        let (tx, mut rx) = crate::matrix::matrix_event_channel();
+        let refresh = Arc::new(Notify::new());
+        let answered = tokio::time::timeout(
+            Duration::from_secs(5),
+            answer(
+                tx,
+                refresh,
+                78,
+                Duration::from_millis(50),
+                std::future::pending(),
+            ),
+        )
+        .await;
+        assert!(answered.is_ok(), "the popup waited on");
+        let Ok(MatrixEvent::Keywords(KeywordsEvent::Done {
+            request: 78,
+            result: Err(text),
+        })) = rx.try_recv()
+        else {
+            panic!("not told");
+        };
+        assert_eq!(
+            text,
+            "Could not update the keyword: the server did not answer in time"
+        );
+    }
+
     /// A panic inside `keywords::answer` delivers `KeywordsEvent::Done(Err)`
     /// and notifies `refresh` so `popup.pending` clears instead of staying wedged.
     #[tokio::test]
     async fn panicking_keyword_request_delivers_done_error() {
         let (tx, mut rx) = crate::matrix::matrix_event_channel();
         let refresh = Arc::new(Notify::new());
-        answer(tx, refresh, 77, async {
+        answer(tx, refresh, 77, BUDGET, async {
             panic!("synthetic keyword request panic");
         })
         .await;

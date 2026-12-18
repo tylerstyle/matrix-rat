@@ -287,6 +287,7 @@ impl App {
             return;
         }
         self.timeline.loading_older = true;
+        self.timeline.older_failed = None;
         self.timeline.count_at_request = self.messages().len();
         if let Some(room_id) = self.room_id() {
             self.send_matrix(MatrixCmd::Paginate {
@@ -551,6 +552,38 @@ mod tests {
             (app.focus, app.timeline.selected),
             (Pane::Timeline, Some(2))
         );
+    }
+
+    /// A page of older messages that could not be loaded stops the look further back and
+    /// says so (not "no older matches" of history never seen); Enter asks again, and the
+    /// timeline's own note of the failure goes with that new request.
+    #[test]
+    fn a_page_that_could_not_be_loaded_stops_the_look_back_and_enter_asks_again() {
+        let (mut app, mut commands) = app_with(&["x", "y"]);
+        let paginations = |commands: &mut tokio::sync::mpsc::UnboundedReceiver<MatrixCmd>| {
+            let mut n = 0;
+            while let Ok(command) = commands.try_recv() {
+                n += usize::from(matches!(command, MatrixCmd::Paginate { .. }));
+            }
+            n
+        };
+        app.perform(Action::Search);
+        type_text(&mut app, "needle");
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(paginations(&mut commands), 1);
+        app.on_matrix(MatrixEvent::PaginateFailed {
+            generation: app.generation,
+            newer: false,
+        });
+        assert_eq!(
+            bar(&app).note,
+            Some("could not load older messages · Enter tries again")
+        );
+        assert_eq!(bar(&app).digging, 0);
+        assert!(app.timeline.older_failed.is_some());
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(paginations(&mut commands), 1);
+        assert!(app.timeline.older_failed.is_none());
     }
 
     #[test]
@@ -900,7 +933,10 @@ mod tests {
         assert!(bar(&app).digging > 0);
 
         // Pagination failure stops digging with a retry hint and leaves reached_start false.
-        app.on_matrix(MatrixEvent::PaginateFailed { generation });
+        app.on_matrix(MatrixEvent::PaginateFailed {
+            generation,
+            newer: false,
+        });
         assert_eq!(bar(&app).digging, 0);
         assert!(!app.timeline.reached_start);
         assert_eq!(

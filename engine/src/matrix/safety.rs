@@ -98,14 +98,13 @@ impl IgnoreTracker {
                         tokio::select! {
                             op = op_rx.recv() => {
                                 let Some(op) = op else { break };
-                                let IgnoreOp::Set { user_id, ignore } = op;
                                 handle_ignore_op(
                                     &client,
                                     &events,
                                     &tx,
                                     &mut local_content,
-                                    user_id,
-                                    ignore,
+                                    op,
+                                    super::requests::STEP,
                                 )
                                 .await;
                             }
@@ -166,14 +165,16 @@ impl Drop for IgnoreTracker {
     }
 }
 
+/// One change of the ignore list; `budget` bounds its request.
 async fn handle_ignore_op(
     client: &Client,
     events: &crate::matrix::MatrixEventTx,
     tx: &watch::Sender<IgnoredSet>,
     local_content: &mut Option<(Instant, IgnoredUserListEventContent)>,
-    user_id: String,
-    ignore: bool,
+    op: IgnoreOp,
+    budget: Duration,
 ) {
+    let IgnoreOp::Set { user_id, ignore } = op;
     let Ok(parsed) = OwnedUserId::try_from(user_id.as_str()) else {
         let _ = events.send(MatrixEvent::IgnoreResult {
             user_id,
@@ -215,7 +216,15 @@ async fn handle_ignore_op(
         content.ignored_users.remove(&parsed);
     }
 
-    match client.account().set_account_data(content.clone()).await {
+    // In a queue: a server that asks for minutes of patience holds up the changes behind
+    // this one no longer than the budget.
+    let sent = rt::timeout(budget, client.account().set_account_data(content.clone()))
+        .await
+        .map_or_else(
+            |_| Err(super::requests::TOO_SLOW.to_owned()),
+            |sent| sent.map_err(|err| format!("{err:#}")),
+        );
+    match sent {
         Ok(_) => {
             let next: HashSet<OwnedUserId> = content.ignored_users.keys().cloned().collect();
             let ids = sorted_ids(&next);
@@ -228,11 +237,11 @@ async fn handle_ignore_op(
                 result: Ok(()),
             });
         }
-        Err(err) => {
+        Err(why) => {
             let _ = events.send(MatrixEvent::IgnoreResult {
                 user_id,
                 ignored: ignore,
-                result: Err(format!("{err:#}")),
+                result: Err(why),
             });
         }
     }
@@ -251,9 +260,22 @@ pub(super) async fn report_content(
     event_id: String,
     reason: Option<String>,
 ) {
-    let outcome = async {
-        let room_id = RoomId::parse(&room_id).map_err(|err| format!("{err:#}"))?;
-        let event_id = EventId::parse(&event_id).map_err(|err| format!("{err:#}"))?;
+    let outcome = report_within(&client, &room_id, &event_id, reason, super::requests::STEP).await;
+    let _ = events.send(MatrixEvent::ReportResult(outcome));
+}
+
+/// A report, given up after `budget`: the popup waits on it, and the browser's SDK
+/// bounds no request.
+async fn report_within(
+    client: &Client,
+    room_id: &str,
+    event_id: &str,
+    reason: Option<String>,
+    budget: Duration,
+) -> Result<(), String> {
+    async {
+        let room_id = RoomId::parse(room_id).map_err(|err| format!("{err:#}"))?;
+        let event_id = EventId::parse(event_id).map_err(|err| format!("{err:#}"))?;
         let room = client
             .get_room(&room_id)
             .ok_or_else(|| "Room is no longer available".to_owned())?;
@@ -261,13 +283,13 @@ pub(super) async fn report_content(
             let trimmed = text.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_owned())
         });
-        room.report_content(event_id, clean_reason)
+        rt::timeout(budget, room.report_content(event_id, clean_reason))
             .await
+            .map_err(|_| super::requests::TOO_SLOW.to_owned())?
             .map(|_| ())
             .map_err(|err| format!("{err:#}"))
     }
-    .await;
-    let _ = events.send(MatrixEvent::ReportResult(outcome));
+    .await
 }
 
 pub(super) struct UserSearcher {
@@ -275,6 +297,9 @@ pub(super) struct UserSearcher {
     events: crate::matrix::MatrixEventTx,
     ignored: watch::Receiver<IgnoredSet>,
     task: Option<JoinHandle<()>>,
+    /// How long a search may take: the popup says "Searching…" until it is answered,
+    /// and the browser's SDK bounds no request.
+    budget: Duration,
 }
 
 impl UserSearcher {
@@ -288,6 +313,7 @@ impl UserSearcher {
             events,
             ignored,
             task: None,
+            budget: super::requests::STEP,
         }
     }
 
@@ -304,12 +330,14 @@ impl UserSearcher {
         let client = self.client.clone();
         let events = self.events.clone();
         let ignored = self.ignored.clone();
+        let budget = self.budget;
         self.task = Some(rt::spawn(run_guarded_user_search(
             generation,
             events.clone(),
             async move {
-                let results = match client.search_users(&trimmed, USER_SEARCH_LIMIT).await {
-                    Ok(response) => response
+                let search = client.search_users(&trimmed, USER_SEARCH_LIMIT);
+                let results = match rt::timeout(budget, search).await {
+                    Ok(Ok(response)) => response
                         .results
                         .into_iter()
                         .filter(|user| !is_ignored_in(&ignored, &user.user_id))
@@ -322,9 +350,19 @@ impl UserSearcher {
                             avatar: user.avatar_url.as_deref().and_then(safe_mxc),
                         })
                         .collect(),
-                    Err(err) => {
+                    Ok(Err(err)) => {
                         // User directory may be disabled on the homeserver; degrade silently.
                         tracing::debug!(why = %crate::logsafe::kind(&err), generation, "user directory search failed");
+                        Vec::new()
+                    }
+                    // As a failure: the popup stops saying "Searching…", and an address
+                    // typed in full is still taken.
+                    Err(_) => {
+                        tracing::debug!(
+                            why = super::requests::TOO_SLOW,
+                            generation,
+                            "user directory search failed"
+                        );
                         Vec::new()
                     }
                 };
@@ -399,6 +437,98 @@ mod tests {
             changes.kept() <= 1,
             "the list kept {} wakers",
             changes.kept()
+        );
+    }
+
+    /// A change of the ignore list and a report the server never answers are given up
+    /// after their budget and told: the ignore queue waited on (and every change behind
+    /// it), and in the browser so did the report's popup, for ever.
+    #[tokio::test]
+    async fn an_ignore_and_a_report_the_server_never_answers_are_told_as_too_slow() {
+        use crate::matrix::spaces::fake;
+        let room = "!r:localhost";
+        let server = fake::Server::answering(
+            serde_json::json!({ "join": { room: fake::joined(false, vec![]) } }),
+            Box::new(|request| {
+                (request.method == "PUT" && request.path.contains("/account_data/")
+                    || request.path.contains("/report/"))
+                .then_some(fake::Reply::Never)
+            }),
+        )
+        .await;
+        let client = fake::client(&server).await;
+        let (events, mut shown) = crate::matrix::matrix_event_channel();
+        let (tx, _rx) = watch::channel(IgnoredSet::default());
+        let mut local = None;
+        let op = IgnoreOp::Set {
+            user_id: "@bob:localhost".to_owned(),
+            ignore: true,
+        };
+        let short = Duration::from_millis(300);
+        let ignored = tokio::time::timeout(
+            Duration::from_secs(5),
+            handle_ignore_op(&client, &events, &tx, &mut local, op, short),
+        )
+        .await;
+        assert!(ignored.is_ok(), "the ignore queue waited on");
+        let Ok(MatrixEvent::IgnoreResult {
+            result: Err(why), ..
+        }) = shown.try_recv()
+        else {
+            panic!("not told");
+        };
+        assert_eq!(why, "the server did not answer in time");
+
+        let reported = tokio::time::timeout(
+            Duration::from_secs(5),
+            report_within(&client, room, "$e:localhost", None, short),
+        )
+        .await
+        .expect("the report waited on");
+        assert_eq!(
+            reported,
+            Err("the server did not answer in time".to_owned())
+        );
+    }
+
+    /// A search of the user directory the server never answers ends after its budget,
+    /// with nothing found: the popup said "Searching…" until the user typed again.
+    #[tokio::test]
+    async fn a_user_search_the_server_never_answers_ends_after_its_budget() {
+        use crate::matrix::spaces::fake;
+        let server = fake::Server::answering(
+            serde_json::json!({ "join": {} }),
+            Box::new(|request| {
+                request
+                    .path
+                    .contains("/user_directory/")
+                    .then_some(fake::Reply::Never)
+            }),
+        )
+        .await;
+        let client = fake::client(&server).await;
+        let (events, mut shown) = crate::matrix::matrix_event_channel();
+        let (_ignored, watched) = watch::channel(IgnoredSet::default());
+        let mut searcher = UserSearcher::new(client, events, watched);
+        searcher.budget = Duration::from_millis(300);
+        searcher.start(7, "bob".to_owned());
+        let answer = tokio::time::timeout(Duration::from_secs(5), shown.recv())
+            .await
+            .expect("the search waited on");
+        let Some(MatrixEvent::UserSearchResults {
+            generation: 7,
+            results,
+        }) = answer
+        else {
+            panic!("not answered");
+        };
+        assert!(results.is_empty());
+        assert!(
+            server
+                .requests()
+                .iter()
+                .any(|request| request.path.contains("/user_directory/")),
+            "the server was asked"
         );
     }
 

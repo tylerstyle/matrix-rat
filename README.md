@@ -777,8 +777,30 @@ There is no command that lists or removes profiles; a profile is its two folders
   file, picture, sticker or poll), a discarded edit brings back the text before it,
   a discarded deletion keeps the message (`Del` once more deletes it), a discarded
   reaction is gone. The status line and the menu say which (`Del discard edit`,
-  `keep message`, `remove reaction`). What failed because the connection was lost goes
-  out by itself once matrix-rat is back online.
+  `keep message`, `remove reaction`). What failed in a way that passes (the connection
+  was lost, the server was restarting or asked to slow down) says `trying again` and
+  goes out by itself: after a pause of 5 seconds that grows to a minute, once the server
+  answers again.
+- **When the network is in trouble** the status line says so: a sync that gets no
+  answer for a minute and a half is started again and shows as offline (it no longer
+  says `synced` all along), and the terminal checks the connection at once when you come
+  back to its window after a while or the computer wakes from sleep. A sync the server
+  itself fails on twice in a row (an error of its own, not a gateway that cannot reach it)
+  starts afresh, so that a server stuck on where the app last was does not keep it from
+  what came since. Older messages that
+  could not be loaded say so (`older messages could not be loaded`) and are asked for
+  again when you scroll up or the connection is back, never shown as the start of the
+  room; so are newer ones after a jump, when you scroll down or the connection is back.
+  A popup that waits on the server (sessions, keywords, ignoring, reporting, room and
+  space settings) says when the server did not answer in time, and the search for people
+  in the new chat and invite popups stops after 30 seconds. A download that brings less
+  than 4 kB in 30 seconds is given up; a slow one goes on, within its own time (a picture
+  gets a minute, a sound ten minutes, a video in the browser fifteen, a file forwarded
+  between an encrypted and an unencrypted room half an hour). Saving an
+  attachment into your download folder writes it as it arrives and goes on as long as
+  data comes (up to 4 GB, and a day at most); it leaves nothing behind if it fails, and a
+  file that says it is larger is refused at once. A disk that is full says so. The
+  browser's own downloads get up to 30 minutes.
 - **Over SSH** notifications go through the terminal, and the dark/light mode is detected
   once at start.
 - **Notifications (terminal, browser, and Web Push):** See

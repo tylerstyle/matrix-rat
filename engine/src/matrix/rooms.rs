@@ -53,6 +53,10 @@ const KEEP_TIMELINES: usize = timeline_cache_limits(cfg!(target_family = "wasm")
 /// stay in the store; opened again, it starts from its latest ones and pages back.
 const IDLE_TIMELINE: Duration = timeline_cache_limits(cfg!(target_family = "wasm")).1;
 const PAGE: u16 = 40;
+/// What a page of older or newer messages the user waits for may take, the first page's
+/// second try included (see `page_back`): in the browser nothing else ends a request that
+/// gets no answer, and natively the SDK retries a failing server for minutes.
+const PAGE_BUDGET: Duration = Duration::from_secs(45);
 /// At a shutdown, the changes commands left running (a message on its way to the send
 /// queue, a reaction) are waited for this long at most. Stopping the sync (up to two
 /// seconds) and saving the session come after it, and all of it must end within the
@@ -914,7 +918,13 @@ impl Timelines {
                         let items = timeline_for_capture.items().await;
                         first_event_id(&items)
                     },
-                    move || async move { page_back(&timeline_for_page, live, &left_for_page).await },
+                    move || async move {
+                        paging::within(
+                            PAGE_BUDGET,
+                            page_back(&timeline_for_page, live, &left_for_page),
+                        )
+                        .await
+                    },
                     detached_start,
                     generation,
                 )
@@ -1815,7 +1825,10 @@ impl Timelines {
                         self.fail("Could not load older messages", err);
                         // The UI waits for an answer to every request; report failure
                         // without claiming the room's start was reached.
-                        let _ = self.events.send(MatrixEvent::PaginateFailed { generation });
+                        let _ = self.events.send(MatrixEvent::PaginateFailed {
+                            generation,
+                            newer: false,
+                        });
                     }
                 }
             }
@@ -1872,22 +1885,16 @@ impl Timelines {
                 let ctl = self.forward_ctl.clone();
                 self.forward_paginator = Some(Paging::spawn_with(
                     async move {
-                        let reached_end = if !is_joined(timeline.room(), &left) {
-                            true
+                        let page = if is_joined(timeline.room(), &left) {
+                            paging::within(PAGE_BUDGET, paging::forwards(&timeline, PAGE)).await
                         } else {
-                            match paging::forwards(&timeline, PAGE).await {
-                                Ok(reached_end) => reached_end,
-                                Err(err) => {
-                                    tracing::warn!(why = %logsafe::kind(&err), "could not load newer messages");
-                                    true
-                                }
-                            }
+                            Ok(true)
                         };
-                        reached_end_flag.store(reached_end, Ordering::Release);
-                        MatrixEvent::PaginatedForwards {
-                            generation,
-                            reached_end,
+                        let (answer, reached_end) = forward_answer(generation, page);
+                        if let Some(reached_end) = reached_end {
+                            reached_end_flag.store(reached_end, Ordering::Release);
                         }
+                        answer
                     },
                     move |answer| deliver_after_forward_flush(&ctl, &events, answer, None),
                 ));
@@ -2579,6 +2586,7 @@ impl Timelines {
             | MatrixCmd::Logout
             | MatrixCmd::Previews(_)
             | MatrixCmd::NudgeSync
+            | MatrixCmd::NudgeSyncAfterFocus
             | MatrixCmd::PauseSync
             | MatrixCmd::ResumeSync
             | MatrixCmd::Abandon
@@ -3609,6 +3617,16 @@ impl UnreadFlags {
 
     /// Ends when the last copy of the handle is dropped, or at [`Self::stop`].
     fn start(events: crate::matrix::MatrixEventTx, left: super::left::LeftRooms) -> Self {
+        Self::start_within(events, left, super::requests::STEP)
+    }
+
+    /// [`Self::start`], where each request may take `budget` in all: a server that asks
+    /// for minutes of patience holds up the marks behind it no longer than that.
+    fn start_within(
+        events: crate::matrix::MatrixEventTx,
+        left: super::left::LeftRooms,
+        budget: std::time::Duration,
+    ) -> Self {
         use matrix_sdk::ruma::events::marked_unread::MarkedUnreadEventContent;
         let (queue, mut wanted) = tokio::sync::mpsc::unbounded_channel::<(Room, bool)>();
         let task = rt::spawn(async move {
@@ -3635,24 +3653,28 @@ impl UnreadFlags {
                     if !Self::needs_request(synced, ours, unread) {
                         return;
                     }
-                    match room
-                        .set_account_data(MarkedUnreadEventContent::new(unread))
-                        .await
-                    {
-                        Ok(_) => {
+                    let request = room.set_account_data(MarkedUnreadEventContent::new(unread));
+                    let failed = match rt::timeout(budget, request).await {
+                        Ok(Ok(_)) => {
                             let at = crate::time::Instant::now();
                             sent.insert(room.room_id().to_owned(), (unread, at));
+                            None
                         }
-                        Err(err) => {
+                        Ok(Err(err)) => {
                             tracing::warn!(why = %logsafe::kind(&err), "could not change the unread mark");
-                            // Only the mark itself is worth a word: taking one back is
-                            // a side effect of reading, which went fine.
-                            if unread {
-                                let _ = events.send(MatrixEvent::ActionFailed(format!(
-                                    "Could not mark the room as unread: {err}"
-                                )));
-                            }
+                            Some(err.to_string())
                         }
+                        Err(_) => {
+                            tracing::warn!(why = %logsafe::TIMED_OUT, "could not change the unread mark");
+                            Some(super::requests::TOO_SLOW.to_owned())
+                        }
+                    };
+                    // Only the mark itself is worth a word: taking one back is a side
+                    // effect of reading, which went fine.
+                    if let Some(why) = failed.filter(|_| unread) {
+                        let _ = events.send(MatrixEvent::ActionFailed(format!(
+                            "Could not mark the room as unread: {why}"
+                        )));
                     }
                 };
                 if crate::reply_guard::run_guarded_step("rooms::unread_flags", &mut panics, step)
@@ -3961,6 +3983,31 @@ async fn page_back(
             paging::backwards(timeline, PAGE).await
         }
         answer => answer,
+    }
+}
+
+/// What the UI is told of a page of newer messages of a detached slice, and what the
+/// slice's end flag becomes (`None`: as it was). A failure is not the end: it used to be,
+/// and the slice then stayed short of the newer messages until it was opened again.
+fn forward_answer(generation: u64, page: Result<bool, PageError>) -> (MatrixEvent, Option<bool>) {
+    match page {
+        Ok(reached_end) => (
+            MatrixEvent::PaginatedForwards {
+                generation,
+                reached_end,
+            },
+            Some(reached_end),
+        ),
+        Err(err) => {
+            tracing::warn!(why = %logsafe::kind(&err), "could not load newer messages");
+            (
+                MatrixEvent::PaginateFailed {
+                    generation,
+                    newer: true,
+                },
+                None,
+            )
+        }
     }
 }
 
@@ -4304,7 +4351,13 @@ where
         ),
         Err(err) => {
             tracing::warn!(why = %logsafe::kind(&err), "could not load older messages");
-            (MatrixEvent::PaginateFailed { generation }, None)
+            (
+                MatrixEvent::PaginateFailed {
+                    generation,
+                    newer: false,
+                },
+                None,
+            )
         }
     }
 }
@@ -5333,6 +5386,150 @@ mod tests {
     use std::time::Duration;
 
     use super::ForwardHooks;
+
+    /// The "marked as unread" requests go out one after the other; one that a
+    /// server answers with "slow down, for ten minutes" ends after its budget, says so,
+    /// and the next goes out. Before, the SDK waited the ten minutes (and then again), and
+    /// every mark behind it with it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_mark_the_server_holds_back_does_not_hold_up_the_next() {
+        use serde_json::json;
+
+        use super::{MatrixEvent, UnreadFlags};
+        use crate::matrix::left::LeftRooms;
+        use crate::matrix::spaces::fake;
+
+        let rooms = json!({ "join": {
+            "!slow:localhost": fake::joined(false, vec![]),
+            "!fast:localhost": fake::joined(false, vec![]),
+        } });
+        let server = fake::Server::answering(
+            rooms,
+            Box::new(|request| {
+                (request.method == "PUT"
+                    && request.path.contains("account_data")
+                    && request.path.contains("slow"))
+                .then(|| {
+                    fake::Reply::Status(
+                        429,
+                        r#"{"errcode":"M_LIMIT_EXCEEDED","error":"slow down","retry_after_ms":600000}"#
+                            .to_owned(),
+                    )
+                })
+            }),
+        )
+        .await;
+        let client = fake::client(&server).await;
+        let room = |id: &str| {
+            client
+                .get_room(<&matrix_sdk::ruma::RoomId>::try_from(id).unwrap())
+                .unwrap()
+        };
+        let (events, mut told) = crate::matrix::matrix_event_channel();
+        let flags = UnreadFlags::start_within(events, LeftRooms::default(), Duration::from_secs(1));
+        flags.set(room("!slow:localhost"), true);
+        flags.set(room("!fast:localhost"), true);
+
+        let marks = |server: &fake::Server, room: &str| {
+            server
+                .requests()
+                .iter()
+                .filter(|request| {
+                    request.method == "PUT"
+                        && request.path.contains("account_data")
+                        && request.path.contains(room)
+                })
+                .count()
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while marks(&server, "fast") == 0 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the next mark goes out after the budget of the one held back");
+        assert_eq!(marks(&server, "slow"), 1, "no second try within the budget");
+        match told.try_recv() {
+            Ok(MatrixEvent::ActionFailed(text)) => {
+                assert_eq!(
+                    text,
+                    "Could not mark the room as unread: the server did not answer in time"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        flags.stop();
+    }
+
+    /// A page of newer messages of a detached slice that could not be loaded is told as
+    /// such, and leaves the slice's end as it was; before, it marked the end, and the
+    /// slice stayed short of the newer messages until it was opened again.
+    #[test]
+    fn a_failed_page_of_newer_messages_is_not_the_end_of_the_slice() {
+        use super::{MatrixEvent, PageError, forward_answer};
+
+        let (failed, end) = forward_answer(7, Err(PageError::TimedOut));
+        assert!(matches!(
+            failed,
+            MatrixEvent::PaginateFailed {
+                generation: 7,
+                newer: true
+            }
+        ));
+        assert_eq!(end, None);
+        let (loaded, end) = forward_answer(7, Ok(false));
+        assert!(matches!(
+            loaded,
+            MatrixEvent::PaginatedForwards {
+                generation: 7,
+                reached_end: false
+            }
+        ));
+        assert_eq!(end, Some(false));
+    }
+
+    /// A page of older messages with no answer within its budget fails, where the
+    /// browser used to wait for good, and is told as a failed page: never as the start
+    /// of the room (which a failure was: older history stayed out of reach until the
+    /// room was opened again, and an empty room opened offline said "No messages yet.").
+    /// No diff of the timeline follows it, so its answer waits for none, and a slice's
+    /// start stays as it was.
+    #[tokio::test]
+    async fn a_page_of_older_messages_with_no_answer_in_its_budget_fails_and_is_not_the_start() {
+        use super::{MatrixEvent, PageError, paging};
+
+        let began = crate::time::Instant::now();
+        let silent = paging::within(Duration::from_millis(50), std::future::pending()).await;
+        assert!(began.elapsed() < Duration::from_secs(2));
+        assert!(matches!(silent, Err(PageError::TimedOut)));
+
+        for live in [true, false] {
+            let start = Arc::new(AtomicBool::new(true));
+            let began = crate::time::Instant::now();
+            let (answer, fence) = super::paginate_back_with_fence(
+                live,
+                || true,
+                || async { Some("$e1".to_owned()) },
+                || paging::within(Duration::from_millis(50), std::future::pending()),
+                (!live).then(|| Arc::clone(&start)),
+                7,
+            )
+            .await;
+            assert!(began.elapsed() < Duration::from_secs(2));
+            assert!(
+                matches!(
+                    answer,
+                    MatrixEvent::PaginateFailed {
+                        generation: 7,
+                        newer: false
+                    }
+                ),
+                "{answer:?}"
+            );
+            assert_eq!(fence, None, "no diff follows a failed page");
+            assert!(start.load(Ordering::Acquire), "the slice's start as it was");
+        }
+    }
 
     /// The picker's choice becomes an `m.sticker` event: the pack's address and what
     /// it says about the file, with the name, made safe, as the event's text.
@@ -7041,7 +7238,10 @@ mod tests {
         assert!(!err_detached.load(Ordering::Acquire));
         assert!(matches!(
             ev,
-            crate::matrix::MatrixEvent::PaginateFailed { generation: 16 }
+            crate::matrix::MatrixEvent::PaginateFailed {
+                generation: 16,
+                newer: false
+            }
         ));
 
         // 7. Uncleared panic also reports `PaginateFailed` without setting `detached_start`.
@@ -7058,7 +7258,10 @@ mod tests {
         assert!(!err_detached.load(Ordering::Acquire));
         assert!(matches!(
             ev,
-            crate::matrix::MatrixEvent::PaginateFailed { generation: 17 }
+            crate::matrix::MatrixEvent::PaginateFailed {
+                generation: 17,
+                newer: false
+            }
         ));
 
         // Privacy check: PageEffectFence Debug never prints event or transaction IDs.
@@ -10030,7 +10233,10 @@ mod tests {
                 // falsely claiming `reached_start`.
                 if matches!(
                     events.recv().await,
-                    Some(MatrixEvent::PaginateFailed { generation: 4 })
+                    Some(MatrixEvent::PaginateFailed {
+                        generation: 4,
+                        newer: false
+                    })
                 ) {
                     return;
                 }
