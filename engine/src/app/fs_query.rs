@@ -472,19 +472,20 @@ impl FsQuery {
     /// Executes the filesystem query synchronously, invoking `on_avatar_decoding` once an
     /// `AvatarPrepare` query has finished open/stat and entered image decoding.
     pub fn run_with_progress(self, on_avatar_decoding: impl FnOnce()) -> FsReply {
-        self.run_with_hooks(on_avatar_decoding, &|_| {}, &|_| true)
+        self.run_with_hooks(|_| on_avatar_decoding(), &|_| {}, &|_| true)
     }
 
     /// Executes the filesystem query synchronously, invoking `on_touch_path` right before
     /// touching each path on disk (so a detached-thread runner knows which exact folder or
-    /// mount a multi-path query hung on) and `on_avatar_decoding` once `AvatarPrepare`
-    /// finishes open/stat and begins image decoding. Tab completion asks `may_follow` before it follows a link instead, and lists a link it
+    /// mount a multi-path query hung on) and `on_avatar_decoding` with the file that
+    /// opened once `AvatarPrepare` finishes open/stat and begins image decoding. Tab
+    /// completion asks `may_follow` before it follows a link instead, and lists a link it
     /// may not follow as a plain name. `on_touch_path` may unwind (a runner ends a query
     /// that would go where a look already hangs that way), so it is called with no lock
     /// held, outside any `catch_unwind`, on the query's own thread, never a scoped one.
     pub fn run_with_hooks(
         self,
-        on_avatar_decoding: impl FnOnce(),
+        on_avatar_decoding: impl FnOnce(&std::path::Path),
         on_touch_path: &dyn Fn(&std::path::Path),
         may_follow: &dyn Fn(&std::path::Path) -> bool,
     ) -> FsReply {
@@ -2323,7 +2324,7 @@ mod tests {
                 limit: Some(16 * 1024 * 1024),
             },
         }
-        .run_with_hooks(|| opened.set(true), &|_| {}, &|_| true);
+        .run_with_hooks(|_| opened.set(true), &|_| {}, &|_| true);
         let after = read_so_far();
 
         assert!(opened.get());

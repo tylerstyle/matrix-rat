@@ -65,12 +65,13 @@ fn refuse_hung_target() -> ! {
 /// concurrently across all query kinds and hung mounts.
 pub(crate) const MAX_IN_FLIGHT: usize = 4;
 
-/// A query's work, given the hooks of [`FsQuery::run_with_hooks`]: that its file opened,
+/// A query's work, given the hooks of [`FsQuery::run_with_hooks`]: the file that opened,
 /// the path about to be touched, whether a link may be followed. The touch hook may
 /// unwind ([`refuse_hung_target`]), so the work calls it with no lock held, outside any
 /// `catch_unwind`, on its own thread, never a scoped one.
-type JobFn =
-    Box<dyn FnOnce(&dyn Fn(), &dyn Fn(&Path), &dyn Fn(&Path) -> bool) -> FsReply + Send + 'static>;
+type JobFn = Box<
+    dyn FnOnce(&dyn Fn(&Path), &dyn Fn(&Path), &dyn Fn(&Path) -> bool) -> FsReply + Send + 'static,
+>;
 
 struct ActiveLane {
     kind: FsKindKey,
@@ -85,11 +86,11 @@ struct ActiveLane {
     current_key: Option<PathBuf>,
     /// The newest query of this kind for the same folders, run next on this lane's thread.
     queued: Option<QueuedJob>,
-    /// Once the current job's file opened (an avatar's, whose start is now read): the
-    /// paths the job names, lexically. Its folder answers, so a read that outlives the
-    /// lane is slow and marks nothing as hung, and no query waits behind it; the same file
-    /// is not read a second time beside it.
-    reading: Option<Vec<PathBuf>>,
+    /// Once the current job's file opened (an avatar's, whose start is now read): that
+    /// file, lexically. Its folder answers, so a read that outlives the lane is slow and
+    /// marks nothing as hung, and no query waits behind it; the same file is not read a
+    /// second time beside it.
+    reading: Option<PathBuf>,
 }
 
 struct QueuedJob {
@@ -110,8 +111,8 @@ struct RunnerState {
     /// Entries stay until the parked OS thread exits and drops its slot.
     hung_threads: HashMap<u64, Vec<PathBuf>>,
     /// Of those, the ones that outlived it reading a file that opened: their kind and
-    /// the paths their job names, until the thread exits.
-    reading_threads: HashMap<u64, (FsKindKey, Vec<PathBuf>)>,
+    /// that file, until the thread exits.
+    reading_threads: HashMap<u64, (FsKindKey, PathBuf)>,
     #[cfg(test)]
     spawned_threads: usize,
     /// Optional test hook pausing a worker thread in the exact window between releasing
@@ -150,16 +151,18 @@ impl RunnerState {
     }
 
     /// Whether a query of `kind` for `paths` would read a file that a lane or a thread
-    /// of that kind still reads after it opened. The whole list is compared: an unquoted
-    /// path with spaces brings each of its words as a candidate too, which two pictures
-    /// of one folder share (`/home/u/My Pictures/a.jpg` and `.../b.jpg` both bring
-    /// `/home/u/My`). A retry of the same text brings the same list.
+    /// of that kind still reads after it opened: whether any of its paths is that file.
+    /// Not whether the two share a path: an unquoted path with spaces brings each of its
+    /// words as a candidate too, which two pictures of one folder share
+    /// (`/home/u/My Pictures/a.jpg` and `.../b.jpg` both bring `/home/u/My`), while the
+    /// file that opened is the one the text names. The same file written another way
+    /// (quoted, or not) is the same file.
     fn still_reads(&self, kind: FsKindKey, paths: &[PathBuf]) -> bool {
         let wanted: Vec<PathBuf> = paths.iter().map(|path| normalize_lexical(path)).collect();
-        let named = |read: &[PathBuf]| read == wanted.as_slice();
+        let named = |read: &PathBuf| wanted.contains(read);
         self.lanes
             .values()
-            .any(|lane| lane.kind == kind && lane.reading.as_deref().is_some_and(named))
+            .any(|lane| lane.kind == kind && lane.reading.as_ref().is_some_and(named))
             || self
                 .reading_threads
                 .values()
@@ -467,18 +470,14 @@ impl FsRunner {
                     let progress_state = Arc::clone(&state);
                     let progress_tx = reply_tx.clone();
                     let progress_runner = runner.clone();
-                    let opened_paths: Vec<PathBuf> = cur_paths
-                        .iter()
-                        .map(|path| normalize_lexical(path))
-                        .collect();
-                    let on_avatar_decoding = move || {
+                    let on_avatar_decoding = move |opened: &Path| {
                         let waiting = {
                             let mut guard = lock_or_recover(&progress_state);
                             match guard.lanes.get_mut(&token) {
                                 Some(active) => {
                                     active.started_at = Instant::now();
                                     active.timeout = decode_timeout;
-                                    active.reading = Some(opened_paths.clone());
+                                    active.reading = Some(normalize_lexical(opened));
                                     // A query queued here before the file opened waits no
                                     // longer: the lane reads now, for as long as the file
                                     // takes, which may outlast that query's own bound.
@@ -658,7 +657,7 @@ impl FsRunner {
         id: u64,
         kind: FsKindKey,
         paths: Vec<PathBuf>,
-        work: impl FnOnce(&dyn Fn()) -> FsReply + Send + 'static,
+        work: impl FnOnce(&dyn Fn(&Path)) -> FsReply + Send + 'static,
     ) {
         self.submit_job(
             id,
@@ -1767,12 +1766,13 @@ mod tests {
         let opened = Arc::new(Barrier::new(2));
         {
             let (opened, release) = (Arc::clone(&opened), Arc::clone(&release));
+            let file = picture.clone();
             runner.submit_custom_paths_with_open(
                 1,
                 FsKindKey::AvatarPrepare,
                 vec![picture.clone()],
                 move |on_open| {
-                    on_open();
+                    on_open(&file);
                     opened.wait();
                     release.wait();
                     FsReply::failed(1)
@@ -1873,12 +1873,14 @@ mod tests {
         let release = Arc::new(Barrier::new(2));
         {
             let (opened, release) = (Arc::clone(&opened), Arc::clone(&release));
+            // The text names the file whole: its first candidate opens.
+            let file = candidates[0].clone();
             runner.submit_custom_paths_with_open(
                 id,
                 FsKindKey::AvatarPrepare,
                 candidates,
                 move |on_open| {
-                    on_open();
+                    on_open(&file);
                     opened.wait();
                     release.wait();
                     FsReply::failed(id)
@@ -1925,6 +1927,40 @@ mod tests {
             .await
             .unwrap();
         let _ = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await;
+    }
+
+    /// A picture whose read is under way is the same file whether its spaced path is
+    /// written with quotes or without, though the two bring different candidates: a retry
+    /// written the other way is told that it is still being read, and no second thread
+    /// reads it.
+    #[tokio::test]
+    async fn a_picture_written_another_way_is_not_read_a_second_time() {
+        let unquoted = crate::upload::candidate_command_paths("/mnt/slow-share/My Photos/a.jpg");
+        let quoted = crate::upload::candidate_command_paths("\"/mnt/slow-share/My Photos/a.jpg\"");
+        assert_ne!(unquoted, quoted);
+        for (read, retry) in [(&unquoted, &quoted), (&quoted, &unquoted)] {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let runner = FsRunner::with_cap_and_timeout(tx, MAX_IN_FLIGHT, Duration::from_secs(60));
+            lock_or_recover(&runner.state).mounts_override = Some(Vec::new());
+            let release =
+                an_avatar_read_of_candidates_that_opened(&runner, &mut rx, 1, read.clone()).await;
+
+            runner.submit_custom_paths(2, FsKindKey::AvatarPrepare, retry.clone(), || {
+                FsReply::failed(2)
+            });
+            let reply = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(reply.id, 2);
+            assert!(reply.is_still_reading(), "the file is read a second time");
+            assert_eq!(runner.spawned_threads(), 1);
+
+            tokio::task::spawn_blocking(move || release.wait())
+                .await
+                .unwrap();
+            let _ = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await;
+        }
     }
 
     /// Two pictures of a folder whose name has a space share a word of their paths: the
@@ -2098,6 +2134,7 @@ mod tests {
         {
             let (started, go, release) =
                 (Arc::clone(&started), Arc::clone(&go), Arc::clone(&release));
+            let file = picture.clone();
             runner.submit_custom_paths_with_open(
                 id,
                 FsKindKey::AvatarPrepare,
@@ -2105,7 +2142,7 @@ mod tests {
                 move |on_open| {
                     started.wait();
                     go.wait();
-                    on_open();
+                    on_open(&file);
                     release.wait();
                     FsReply::failed(id)
                 },

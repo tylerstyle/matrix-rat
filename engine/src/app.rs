@@ -8968,12 +8968,13 @@ pub(super) fn format_completion_options(options: &[String]) -> Option<String> {
 /// Validates a typed or dropped path as a single supported image within the server limit,
 /// from the picture's start only ([`crate::upload::avatar_header_check`]): the whole is
 /// read and decoded once, by the Matrix worker when it is sent, under that read's own
-/// progress bounds. Calls `on_open_ok` once the file is open and its metadata read, so
-/// the caller can switch from the short open/stat bound to the one for reading.
+/// progress bounds. Calls `on_open_ok` with the file once it is open and its metadata
+/// read, so the caller can switch from the short open/stat bound to the one for reading,
+/// and knows which of the paths the text may name is the one being read.
 pub(super) fn validate_avatar_path_with_hooks(
     raw: &str,
     limit: Option<u64>,
-    on_open_ok: impl FnOnce(),
+    on_open_ok: impl FnOnce(&std::path::Path),
     on_touch_path: &dyn Fn(&std::path::Path),
 ) -> Result<PathBuf, String> {
     let raw = raw.trim();
@@ -8991,7 +8992,7 @@ pub(super) fn validate_avatar_path_with_hooks(
     else {
         return Err("Choose a single image file.".to_owned());
     };
-    crate::upload::avatar_header_check(path, limit, on_open_ok)?;
+    crate::upload::avatar_header_check(path, limit, || on_open_ok(path))?;
     Ok(path.clone())
 }
 
