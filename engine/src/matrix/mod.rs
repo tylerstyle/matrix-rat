@@ -3706,7 +3706,9 @@ impl Worker {
             })
         };
         // Rooms the account is in that a late sync answer makes look invited or knocked:
-        // asked about and joined again (`still_joined`). Supervised as the member follower is.
+        // asked about, and handed to this loop to be marked joined again (`still_joined`),
+        // which it holds while paused or fenced. Supervised as the member follower is.
+        let (mut invitations, follower) = still_joined::hold();
         let mut invitation_check = {
             let mut initial = Some(still_joined_updates);
             let client = client.clone();
@@ -3714,7 +3716,11 @@ impl Worker {
                 let updates = initial
                     .take()
                     .unwrap_or_else(|| client.subscribe_to_all_room_updates());
-                set.spawn(still_joined::follow(client.clone(), updates));
+                set.spawn(still_joined::follow(
+                    client.clone(),
+                    updates,
+                    follower.clone(),
+                ));
             })
         };
         let room_state_handlers = [
@@ -3777,6 +3783,7 @@ impl Worker {
             // pause sync and disable the send queue before polling anything else.
             if self.is_fenced() && !sync_paused {
                 sync_paused = true;
+                invitations.pause();
                 // A start or send-queue enable still on its way would write after the fence.
                 sync_ops.end().await;
                 client.send_queue().set_enabled(false).await;
@@ -3805,6 +3812,7 @@ impl Worker {
                         () = self.fence_notify.notified(), if !sync_paused => {
                             if self.is_fenced() {
                                 sync_paused = true;
+                                invitations.pause();
                                 sync_ops.end().await;
                                 client.send_queue().set_enabled(false).await;
                                 stop_for_pause(stop_sync(&sync, &sync_started), "fence").await;
@@ -3987,6 +3995,13 @@ impl Worker {
                     Some(rooms) = send_due.recv(), if !sync_paused && !self.is_fenced() => {
                         let client = client.clone();
                         sync_ops.enqueue(async move { send_retry::restart(&client, rooms) });
+                    }
+                    // Rooms that look invited but that the server lists as joined: marked so
+                    // on the queue of sync operations, as it writes to the store. Not while
+                    // paused or fenced: a pause cancels what was queued, and a resume drops
+                    // what waits here, as its answer is old (`still_joined::Hold`).
+                    Some(rooms) = invitations.due(), if !sync_paused && !self.is_fenced() => {
+                        sync_ops.enqueue(invitations.join_again(client.clone(), rooms));
                     }
                     () = retry_due, if !sync_paused && !self.is_fenced() => {
                         let due = retry.due(crate::time::Instant::now());
@@ -4188,6 +4203,7 @@ impl Worker {
                     Some(MatrixCmd::PauseSync) => {
                         if !sync_paused {
                             sync_paused = true;
+                            invitations.pause();
                             // A start or send-queue enable still on its way would undo the pause.
                             sync_ops.end().await;
                             client.send_queue().set_enabled(false).await;
@@ -4197,6 +4213,9 @@ impl Worker {
                     Some(MatrixCmd::ResumeSync) => {
                         if !self.is_fenced() {
                             let was_paused = std::mem::replace(&mut sync_paused, false);
+                            if was_paused {
+                                invitations.resume();
+                            }
                             let current = sync.state().get();
                             // Off the loop like a nudge (`A4-8`): a stalled start must not
                             // hold up `Shutdown` or the commands buffered while paused. A

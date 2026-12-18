@@ -524,6 +524,9 @@ pub(super) mod testing {
         pub direct: Vec<&'static str>,
         /// What `/joined_rooms` lists.
         pub server_joined: Vec<&'static str>,
+        /// If set, each `/joined_rooms` is answered only once it has taken a permit from
+        /// here: a question held on its way.
+        pub joined_rooms_gate: Option<Arc<tokio::sync::Semaphore>>,
         /// What a request for a single event gets.
         pub event: Option<Value>,
         /// Hold MSC3575/MSC4186 sliding-sync requests open until the client closes the
@@ -607,6 +610,14 @@ pub(super) mod testing {
                 let mut sink = [0u8; 64];
                 while matches!(stream.read(&mut sink).await, Ok(n) if n > 0) {}
                 return;
+            }
+            if path.ends_with("/joined_rooms")
+                && let Some(gate) = &self.joined_rooms_gate
+            {
+                let Ok(permit) = gate.acquire().await else {
+                    return;
+                };
+                permit.forget();
             }
             let body = self.body_for(path).to_string();
             let response = format!(
