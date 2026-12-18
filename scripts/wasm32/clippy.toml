@@ -39,6 +39,15 @@ disallowed-methods = [
     # Nor this: `Room::display_name` reads info, awaits the store, and writes back to
     # `cached_display_name`, racing sync's `update_for_rooms` and overwriting `Named` with `Empty`.
     { path = "matrix_sdk_base::Room::display_name", reason = "races sync display-name updates and can overwrite Named with Empty; use `matrix::room_display_name`" },
+    # Nor these: they poll with a waker of no task's. The SDK's room list keeps each waker
+    # it is polled with that does not wake the one it kept, chained to it: the session
+    # loop's `now_or_never` added a link on every turn, and quitting woke the chain until
+    # the worker's stack overflowed (since 1.7.0, whose typing lag was the same call on
+    # the terminal's input). `wakers::next_now` and `wakers::now` poll with the task's own.
+    { path = "futures_util::future::future::FutureExt::now_or_never", reason = "polls with a waker of no task's, which the SDK's room list chains (the stack overflow on quitting); use `wakers::next_now` or `wakers::now`" },
+    { path = "futures_task::noop_waker::noop_waker", reason = "a waker of no task's, which the SDK's room list chains (the stack overflow on quitting); poll with the task's own (`wakers`)" },
+    { path = "futures_task::noop_waker::noop_waker_ref", reason = "a waker of no task's, which the SDK's room list chains (the stack overflow on quitting); poll with the task's own (`wakers`)" },
+    { path = "std::task::Waker::noop", reason = "a waker of no task's, which the SDK's room list chains (the stack overflow on quitting); poll with the task's own (`wakers`)" },
     # The browser's own rule (see the top of this file).
     { path = "std::time::Instant::now", reason = "panics in the browser; use `crate::time::Instant`" },
     { path = "std::time::SystemTime::now", reason = "panics in the browser; use `crate::time::SystemTime`" },

@@ -32,6 +32,9 @@
 // As in the engine: no `unwrap` or `expect` outside tests.
 #![warn(clippy::unwrap_used, clippy::expect_used)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+// As in the engine: a test may poll with a waker of no task's or wait for what it tests;
+// everywhere else `clippy.toml` refuses those calls unless the place says why it may.
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
 
 pub mod audio;
 pub mod avatars;
