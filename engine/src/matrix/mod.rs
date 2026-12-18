@@ -5863,7 +5863,10 @@ fn caught_up_in(state: &matrix_sdk_ui::room_list_service::State) -> bool {
 /// token, and if so whether it is a soft logout (the device may log in again), as the
 /// server said: what `SessionChange::UnknownToken` tells as well.
 fn token_rejected(err: &matrix_sdk_ui::sync_service::Error) -> Option<bool> {
+    use matrix_sdk::authentication::oauth::OAuthError;
+    use matrix_sdk::authentication::oauth::error::{BasicErrorResponseType, RequestTokenError};
     use matrix_sdk::ruma::api::error::ErrorKind;
+    use matrix_sdk::{HttpError, RefreshTokenError};
     use matrix_sdk_ui::sync_service::Error;
     use matrix_sdk_ui::{encryption_sync_service, room_list_service};
     let (Error::RoomList(room_list_service::Error::SlidingSync(err))
@@ -5871,6 +5874,37 @@ fn token_rejected(err: &matrix_sdk_ui::sync_service::Error) -> Option<bool> {
     else {
         return None;
     };
+    // In a session with a refresh token the SDK refreshes after such an answer; when the
+    // server turns the refresh down too, the sync ends with the refresh's error. What
+    // counts as turned down is the SDK's own rule (`RefreshTokenError::session_rejection`,
+    // which also picks the data it tells as the session change): a 401 "unknown token"
+    // says soft or not as a sync's would, an OAuth `invalid_grant` is a hard one. A
+    // refresh that just failed (a 502, no network, another OAuth error) is none.
+    if let matrix_sdk::Error::Http(http) = err
+        && let HttpError::RefreshToken(refresh) = http.as_ref()
+    {
+        return match refresh {
+            RefreshTokenError::MatrixAuth(refused) => {
+                let answer = refused.as_client_api_error()?;
+                let ErrorKind::UnknownToken(data) = refused.client_api_error_kind()? else {
+                    return None;
+                };
+                (answer.status_code.as_u16() == 401).then_some(data.soft_logout)
+            }
+            RefreshTokenError::OAuth(refused) => matches!(
+                refused.as_ref(),
+                OAuthError::RefreshToken(RequestTokenError::ServerResponse(answer))
+                    if *answer.error() == BasicErrorResponseType::InvalidGrant
+            )
+            .then_some(false),
+            // A session without a refresh token: the SDK never ends a request with this.
+            // It hands the request the server's own answer, which the lines below read,
+            // and tells the session change with that answer's data, soft or not. Alone
+            // it says neither; taken as hard it would forget the store of a device the
+            // server only logged out softly, so the session change decides.
+            RefreshTokenError::RefreshTokenRequired => None,
+        };
+    }
     let ErrorKind::UnknownToken(data) = err.client_api_error_kind()? else {
         return None;
     };
@@ -6527,6 +6561,76 @@ mod tests {
         assert_eq!(token_rejected(&rooms(token(false))), Some(false));
         assert_eq!(token_rejected(&keys(token(false))), Some(false));
         assert_eq!(token_rejected(&rooms(token(true))), Some(true));
+        // The refresh after it turned down as well (it was taken for a sync that just
+        // failed, retried as one until the session change came); one that failed is not.
+        let refresh = |refused: matrix_sdk::Error| {
+            let matrix_sdk::Error::Http(refused) = refused else {
+                unreachable!()
+            };
+            matrix_sdk::Error::from(matrix_sdk::HttpError::RefreshToken(
+                matrix_sdk::RefreshTokenError::MatrixAuth(std::sync::Arc::new(*refused)),
+            ))
+        };
+        assert_eq!(token_rejected(&rooms(refresh(token(true)))), Some(true));
+        assert_eq!(token_rejected(&keys(refresh(token(false)))), Some(false));
+        assert_eq!(
+            token_rejected(&rooms(refresh(refused(
+                StatusCode::BAD_GATEWAY,
+                ErrorKind::Unknown
+            )))),
+            None
+        );
+        let mut data = UnknownTokenErrorData::new();
+        data.soft_logout = true;
+        assert_eq!(
+            token_rejected(&rooms(refresh(refused(
+                StatusCode::BAD_REQUEST,
+                ErrorKind::UnknownToken(data)
+            )))),
+            None,
+            "a 401 only, as the SDK has it"
+        );
+        // An OAuth refresh the server turned down (`invalid_grant`) is a hard logout, as
+        // the SDK tells it; any other OAuth failure is none.
+        let oauth = |kind: matrix_sdk::authentication::oauth::error::BasicErrorResponseType| {
+            use matrix_sdk::authentication::oauth::error::{
+                RequestTokenError, StandardErrorResponse,
+            };
+            matrix_sdk::Error::from(matrix_sdk::HttpError::RefreshToken(
+                matrix_sdk::RefreshTokenError::OAuth(std::sync::Arc::new(
+                    matrix_sdk::authentication::oauth::OAuthError::RefreshToken(
+                        RequestTokenError::ServerResponse(StandardErrorResponse::new(
+                            kind, None, None,
+                        )),
+                    ),
+                )),
+            ))
+        };
+        {
+            use matrix_sdk::authentication::oauth::error::BasicErrorResponseType as Kind;
+            assert_eq!(
+                token_rejected(&rooms(oauth(Kind::InvalidGrant))),
+                Some(false)
+            );
+            assert_eq!(
+                token_rejected(&keys(oauth(Kind::InvalidGrant))),
+                Some(false)
+            );
+            assert_eq!(token_rejected(&rooms(oauth(Kind::InvalidRequest))), None);
+            assert_eq!(token_rejected(&rooms(oauth(Kind::InvalidClient))), None);
+        }
+        // A session without a refresh token: the request ends with the server's own
+        // answer, whose data counts (here: soft); alone, the refresh's "no refresh token"
+        // is left to the session change.
+        assert_eq!(token_rejected(&rooms(token(true))), Some(true));
+        assert_eq!(
+            token_rejected(&rooms(matrix_sdk::Error::from(
+                matrix_sdk::HttpError::RefreshToken(
+                    matrix_sdk::RefreshTokenError::RefreshTokenRequired
+                )
+            ))),
+            None
+        );
         assert_eq!(
             token_rejected(&rooms(refused(StatusCode::FORBIDDEN, ErrorKind::Forbidden))),
             None

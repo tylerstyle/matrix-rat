@@ -6,6 +6,9 @@
 //! method, a part of the path and a part of the body, from the `after`-th on and for
 //! `times` of them; the first rule with a fault for a request decides. `down_for` is a restart of the
 //! homeserver: connections that wait are reset, new ones are refused until it is over.
+//! `tokens` sets what login answers hand out of refresh tokens, so that a test of the
+//! session's end runs the same on a server that gives them (Tuwunel) and one that does not
+//! (Continuwuity).
 //!
 //! The tests are ignored (they need `scripts/dev-homeserver.sh`); run them with
 //! `cargo test chaos -- --ignored --test-threads=1`.
@@ -40,6 +43,33 @@ pub(super) enum Fault {
     Corrupt,
     /// Not passed on: 401 `M_UNKNOWN_TOKEN` with `soft_logout: true`.
     SoftLogout,
+}
+
+/// What login answers hand out of refresh tokens.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Tokens {
+    /// What the server gave.
+    #[default]
+    AsGiven,
+    /// None: the server's is taken out, as if it gave none.
+    Hidden,
+    /// One: the server's if it gave one, else one of the proxy's, whose refresh the proxy
+    /// answers itself with the access token there was (which the server still takes).
+    Given,
+}
+
+/// How the proxy's own refresh tokens begin.
+const OWN_REFRESH: &str = "chaos-refresh-";
+
+/// An answer the client got whole (but for faults, which the rules tell).
+#[derive(Clone)]
+pub(super) struct Answer {
+    pub path: String,
+    pub status: u16,
+    /// From the server; `false`: the proxy's own refresh.
+    pub from_server: bool,
+    /// Its body as the client got it; empty for syncs (they are many and large).
+    pub body: Vec<u8>,
 }
 
 /// Which requests a fault is for.
@@ -117,10 +147,46 @@ pub(super) struct Request {
     pub body: Vec<u8>,
 }
 
+impl Request {
+    /// The access token it was sent with.
+    pub(super) fn token(&self) -> Option<String> {
+        self.head.iter().skip(1).find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.trim()
+                .eq_ignore_ascii_case("authorization")
+                .then(|| value.trim().strip_prefix("Bearer "))
+                .flatten()
+                .map(str::to_owned)
+        })
+    }
+
+    fn is_login(&self) -> bool {
+        self.method == "POST" && self.path.ends_with("/login")
+    }
+
+    /// Whether it asks to refresh one of the proxy's own refresh tokens.
+    fn is_own_refresh(&self) -> bool {
+        self.method == "POST"
+            && self.path.ends_with("/refresh")
+            && serde_json::from_slice::<serde_json::Value>(&self.body).is_ok_and(|body| {
+                body["refresh_token"]
+                    .as_str()
+                    .is_some_and(|token| token.starts_with(OWN_REFRESH))
+            })
+    }
+}
+
 #[derive(Default)]
 struct State {
     rules: Vec<Rule>,
     seen: Vec<Request>,
+    /// In the order the proxy had them.
+    answers: Vec<Answer>,
+    tokens: Tokens,
+    /// The access token of the last login answer the proxy gave a refresh token of its
+    /// own to, and how many it made.
+    own_access: Option<String>,
+    own_refreshes: usize,
     /// When each request refused while the homeserver was "down" came, and its path
     /// (empty: none came). Never in `seen`: they got no further.
     refused: Vec<(tokio::time::Instant, String)>,
@@ -186,6 +252,23 @@ impl Proxy {
 
     pub(super) fn clear(&self) {
         self.state.lock().unwrap().rules.clear();
+    }
+
+    /// What login answers from now on hand out of refresh tokens.
+    pub(super) fn tokens(&self, tokens: Tokens) {
+        self.state.lock().unwrap().tokens = tokens;
+    }
+
+    /// The answers so far to requests whose path has `path` in it, in the order the proxy
+    /// had them.
+    pub(super) fn answers(&self, path: &str) -> Vec<Answer> {
+        let state = self.state.lock().unwrap();
+        state
+            .answers
+            .iter()
+            .filter(|answer| answer.path.contains(path))
+            .cloned()
+            .collect()
     }
 
     /// A restart of the homeserver: what waits is reset, and new connections are refused
@@ -258,7 +341,7 @@ async fn serve(
     let Some(request) = read_request(&mut client).await else {
         return;
     };
-    let (fault, poll_cap) = {
+    let (fault, poll_cap, tokens) = {
         let mut state = state.lock().unwrap();
         state.seen.push(request.clone());
         // Each rule counts every request it matches, also those an earlier rule took.
@@ -268,13 +351,21 @@ async fn serve(
             .map(|rule| rule.picks(&request))
             .collect();
         let fault = picked.into_iter().flatten().next();
-        (fault, state.poll_cap)
+        (fault, state.poll_cap, state.tokens)
     };
-    let request = match poll_cap {
+    let mut request = match poll_cap {
         Some(cap) if request.path.contains("/sync") => capped(request, cap),
         _ => request,
     };
-    let work = answer(&mut client, &upstream, &request, fault);
+    if tokens != Tokens::AsGiven && request.is_login() {
+        // A login answer the proxy changes must come plain.
+        request.head.retain(|line| {
+            !line
+                .split_once(':')
+                .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("accept-encoding"))
+        });
+    }
+    let work = answer(&mut client, &upstream, &request, fault, &state);
     // Also when the proxy is gone (its sender dropped): nothing is held after it.
     let went_down = async {
         while downs.changed().await.is_ok() {
@@ -476,7 +567,97 @@ async fn until_closed(client: &mut TcpStream) {
     while matches!(client.read(&mut buf).await, Ok(n) if n > 0) {}
 }
 
-async fn answer(client: &mut TcpStream, upstream: &str, request: &Request, fault: Option<Fault>) {
+/// The status an answer's head names (`HTTP/1.1 200 OK`; 0: none).
+fn status_of(head: &[u8]) -> u16 {
+    String::from_utf8_lossy(head)
+        .split(' ')
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .unwrap_or(0)
+}
+
+/// The body of an answer whose head says it comes in chunks, whole; `None`: it came as
+/// it is (or its chunks are cut off).
+fn unchunked(head: &[u8], body: &[u8]) -> Option<Vec<u8>> {
+    let head = String::from_utf8_lossy(head);
+    let chunked = head.split("\r\n").any(|line| {
+        line.split_once(':').is_some_and(|(name, value)| {
+            name.trim().eq_ignore_ascii_case("transfer-encoding")
+                && value.to_ascii_lowercase().contains("chunked")
+        })
+    });
+    chunked.then(|| dechunked(body)).flatten()
+}
+
+/// A body in chunks, whole; `None`: it is cut off. (An answer is read whole first, by
+/// `fetch`; a request's body is read as it comes, by `dechunk`.)
+fn dechunked(mut data: &[u8]) -> Option<Vec<u8>> {
+    let mut body = Vec::new();
+    loop {
+        let line_end = data.windows(2).position(|w| w == b"\r\n")?;
+        let size_line = String::from_utf8_lossy(&data[..line_end]).into_owned();
+        let size = usize::from_str_radix(size_line.split(';').next()?.trim(), 16).ok()?;
+        data = &data[line_end + 2..];
+        if size == 0 {
+            return Some(body);
+        }
+        body.extend_from_slice(data.get(..size)?);
+        data = data.get(size + 2..)?;
+    }
+}
+
+/// An answer's head (as `fetch` gives it) for a body of `length`, sent whole.
+fn reheaded(head: &[u8], length: usize) -> Vec<u8> {
+    let text = String::from_utf8_lossy(head).into_owned();
+    let mut out = String::new();
+    for line in text.split("\r\n").filter(|line| !line.is_empty()) {
+        let name = line.split(':').next().unwrap_or_default().trim();
+        if name.eq_ignore_ascii_case("content-length")
+            || name.eq_ignore_ascii_case("transfer-encoding")
+        {
+            continue;
+        }
+        out.push_str(line);
+        out.push_str("\r\n");
+    }
+    out.push_str(&format!("Content-Length: {length}\r\n\r\n"));
+    out.into_bytes()
+}
+
+/// A login answer as `tokens` has it (`None`: as it came).
+fn login_with(tokens: Tokens, body: &[u8], state: &Mutex<State>) -> Option<Vec<u8>> {
+    let mut answer: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let fields = answer.as_object_mut()?;
+    match tokens {
+        Tokens::AsGiven => return None,
+        Tokens::Hidden => {
+            fields.remove("refresh_token")?;
+            fields.remove("expires_in_ms");
+        }
+        Tokens::Given => {
+            if fields.contains_key("refresh_token") {
+                return None;
+            }
+            let access = fields.get("access_token")?.as_str()?.to_owned();
+            let mut state = state.lock().unwrap();
+            state.own_refreshes += 1;
+            fields.insert(
+                "refresh_token".to_owned(),
+                format!("{OWN_REFRESH}{}", state.own_refreshes).into(),
+            );
+            state.own_access = Some(access);
+        }
+    }
+    serde_json::to_vec(&answer).ok()
+}
+
+async fn answer(
+    client: &mut TcpStream,
+    upstream: &str,
+    request: &Request,
+    fault: Option<Fault>,
+    state: &Mutex<State>,
+) {
     match fault {
         Some(Fault::Reset) => {}
         Some(Fault::Status {
@@ -523,6 +704,32 @@ async fn answer(client: &mut TcpStream, upstream: &str, request: &Request, fault
             let _ = client.write_all(body.as_bytes()).await;
         }
         Some(Fault::Stall { after_head: false }) => until_closed(client).await,
+        None if request.is_own_refresh() => {
+            // The server knows nothing of this refresh token: the proxy refreshes, with the
+            // access token the server gave, and hands out its next own refresh token.
+            let body = {
+                let mut state = state.lock().unwrap();
+                state.own_refreshes += 1;
+                let body = serde_json::json!({
+                    "access_token": state.own_access.clone().unwrap(),
+                    "refresh_token": format!("{OWN_REFRESH}{}", state.own_refreshes),
+                })
+                .to_string();
+                state.answers.push(Answer {
+                    path: request.path.clone(),
+                    status: 200,
+                    from_server: false,
+                    body: body.clone().into_bytes(),
+                });
+                body
+            };
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = client.write_all(head.as_bytes()).await;
+            let _ = client.write_all(body.as_bytes()).await;
+        }
         other => {
             let Some((head, body)) = fetch(upstream, request).await else {
                 return;
@@ -548,6 +755,30 @@ async fn answer(client: &mut TcpStream, upstream: &str, request: &Request, fault
                     }
                 }
                 _ => {
+                    let (mut head, mut body) = (head, body);
+                    let status = status_of(&head);
+                    let tokens = state.lock().unwrap().tokens;
+                    let whole = unchunked(&head, &body);
+                    let whole = whole.as_deref().unwrap_or(&body);
+                    let changed = (status == 200 && request.is_login())
+                        .then(|| login_with(tokens, whole, state))
+                        .flatten();
+                    let kept = if request.path.contains("/sync") {
+                        Vec::new()
+                    } else {
+                        changed.clone().unwrap_or_else(|| whole.to_vec())
+                    };
+                    if let Some(changed) = changed {
+                        head = reheaded(&head, changed.len());
+                        body = changed;
+                    }
+                    // Kept before the client has it: a test that looks then finds it.
+                    state.lock().unwrap().answers.push(Answer {
+                        path: request.path.clone(),
+                        status,
+                        from_server: true,
+                        body: kept,
+                    });
                     let _ = client.write_all(&head).await;
                     let _ = client.write_all(&body).await;
                 }
@@ -565,7 +796,7 @@ mod tests {
     use matrix_sdk::Client;
     use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
 
-    use super::{Fault, Proxy, Rule};
+    use super::{Answer, Fault, Proxy, Request, Rule, Tokens};
     use crate::format::Outgoing;
     use crate::matrix::{
         MatrixCmd, MatrixEvent, MatrixEventRx, MatrixHandle, SecretStoreMode, SyncStatus,
@@ -681,6 +912,112 @@ mod tests {
                 .iter()
                 .any(|line| line.to_ascii_lowercase().starts_with("transfer-encoding"))
         );
+    }
+
+    /// An answer's body is read as chunks only when its head says it comes in them: a
+    /// body that only looks like chunks stays as it came.
+    #[test]
+    fn an_answer_is_read_as_chunks_only_when_its_head_says_so() {
+        let body = b"5\r\nhello\r\n0\r\n\r\n";
+        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+        let sized = b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\nConnection: close\r\n\r\n";
+        assert_eq!(
+            super::unchunked(chunked, body).as_deref(),
+            Some(&b"hello"[..])
+        );
+        assert_eq!(super::unchunked(sized, body), None);
+        assert_eq!(super::unchunked(chunked, b"5\r\nhel"), None, "cut off");
+    }
+
+    /// A login answer hands out what a test asks for of refresh tokens: none, when it hides
+    /// them; the server's when it gave one, else one of the proxy's.
+    #[test]
+    fn a_login_answer_hands_out_the_refresh_tokens_a_test_asks_for() {
+        let state = std::sync::Mutex::new(super::State::default());
+        let given =
+            br#"{"access_token":"a","device_id":"D","refresh_token":"r","expires_in_ms":5}"#;
+        let none = br#"{"access_token":"a","device_id":"D"}"#;
+        let json = |body: Vec<u8>| serde_json::from_slice::<serde_json::Value>(&body).unwrap();
+        assert!(super::login_with(Tokens::AsGiven, given, &state).is_none());
+        assert_eq!(
+            json(super::login_with(Tokens::Hidden, given, &state).unwrap()),
+            serde_json::json!({ "access_token": "a", "device_id": "D" })
+        );
+        assert!(super::login_with(Tokens::Hidden, none, &state).is_none());
+        assert!(
+            super::login_with(Tokens::Given, given, &state).is_none(),
+            "the server's stays"
+        );
+        let own = json(super::login_with(Tokens::Given, none, &state).unwrap());
+        assert_eq!(own["refresh_token"], "chaos-refresh-1");
+        assert_eq!(state.lock().unwrap().own_access.as_deref(), Some("a"));
+    }
+
+    /// Through the proxy, from a server that gives no refresh token: the login answer has
+    /// one of the proxy's (sent whole, with its length, though the server sent it in
+    /// chunks), and the proxy answers its refresh itself, with the access token there was
+    /// and a new refresh token, without asking the server.
+    #[tokio::test]
+    async fn the_proxy_answers_the_refresh_of_its_own_refresh_tokens_itself() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = server.local_addr().unwrap().to_string();
+        let asked = std::sync::Arc::new(AtomicUsize::new(0));
+        let counted = asked.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = server.accept().await {
+                counted.fetch_add(1, SeqCst);
+                let _ = super::read_request(&mut stream).await;
+                let body = r#"{"access_token":"real","device_id":"D"}"#;
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(answer.as_bytes()).await;
+            }
+        });
+        let proxy = Proxy::start(&upstream).await;
+        proxy.tokens(Tokens::Given);
+        let address = proxy.url.trim_start_matches("http://").to_owned();
+        let post = |path: &str, body: &str| {
+            let address = address.clone();
+            let request = format!(
+                "POST {path} HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            async move {
+                let mut client = tokio::net::TcpStream::connect(&address).await.unwrap();
+                client.write_all(request.as_bytes()).await.unwrap();
+                let mut answer = Vec::new();
+                client.read_to_end(&mut answer).await.unwrap();
+                let end = answer.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+                let head = String::from_utf8_lossy(&answer[..end]).to_ascii_lowercase();
+                let body: serde_json::Value = serde_json::from_slice(&answer[end + 4..]).unwrap();
+                (head, body)
+            }
+        };
+        let (head, login) = post("/_matrix/client/v3/login", "{}").await;
+        assert_eq!(login["refresh_token"], "chaos-refresh-1");
+        assert_eq!(login["access_token"], "real");
+        assert!(!head.contains("transfer-encoding"));
+        let (_, refreshed) = post(
+            "/_matrix/client/v3/refresh",
+            r#"{"refresh_token":"chaos-refresh-1"}"#,
+        )
+        .await;
+        assert_eq!(
+            refreshed,
+            serde_json::json!({ "access_token": "real", "refresh_token": "chaos-refresh-2" })
+        );
+        assert_eq!(asked.load(SeqCst), 1, "the server is not asked to refresh");
+        let answers: Vec<_> = proxy
+            .answers("")
+            .iter()
+            .map(|answer| (answer.from_server, answer.status))
+            .collect();
+        assert_eq!(answers, [(true, 200), (false, 200)]);
     }
 
     fn homeserver() -> String {
@@ -1193,15 +1530,78 @@ mod tests {
         session.end().await;
     }
 
-    /// 8. A real sync answered with "unknown token, soft logout": the app asks to log in
-    ///    again for the same device, and its local store stays.
-    #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "needs a local homeserver (scripts/dev-homeserver.sh)"]
-    async fn chaos_a_soft_logout_on_a_real_sync_keeps_the_device_and_its_store() {
-        let proxy = Proxy::start(&homeserver()).await;
-        proxy.short_polls(Duration::from_secs(1));
-        let mut session = log_in(&proxy, "softlogout", options(crate::matrix::SYNC_STALL)).await;
-        proxy.add(Rule::on(SYNC, Fault::SoftLogout).method("POST").times(1));
+    /// The device a login answer names.
+    fn device_in(login: &Answer) -> String {
+        let answer: serde_json::Value = serde_json::from_slice(&login.body).unwrap();
+        answer["device_id"].as_str().expect("a device").to_owned()
+    }
+
+    /// The device the server says `token` is of, asked straight.
+    async fn device_of(token: &str) -> String {
+        let upstream = homeserver()
+            .trim_start_matches("http://")
+            .trim_end_matches('/')
+            .to_owned();
+        let path = "/_matrix/client/v3/account/whoami";
+        let request = Request {
+            method: "GET".to_owned(),
+            path: path.to_owned(),
+            query: String::new(),
+            head: vec![
+                format!("GET {path} HTTP/1.1"),
+                format!("Authorization: Bearer {token}"),
+            ],
+            body: Vec::new(),
+        };
+        let (head, body) = super::fetch(&upstream, &request).await.expect("an answer");
+        assert_eq!(super::status_of(&head), 200, "the server takes the token");
+        let body = super::unchunked(&head, &body).unwrap_or(body);
+        let answer: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        answer["device_id"].as_str().expect("a device").to_owned()
+    }
+
+    /// The access token the latest sync request was sent with.
+    fn sync_token(proxy: &Proxy) -> String {
+        let syncs = proxy.seen(SYNC);
+        syncs.last().and_then(Request::token).unwrap_or_else(|| {
+            let with = syncs.iter().filter(|sync| sync.token().is_some()).count();
+            panic!("a sync with a token: {with} of {} had one", syncs.len())
+        })
+    }
+
+    /// Fails on a request to log in again, or a logout.
+    fn no_new_login(event: &MatrixEvent) {
+        assert!(
+            !matches!(
+                event,
+                MatrixEvent::NeedReauth { .. }
+                    | MatrixEvent::NeedLogin { .. }
+                    | MatrixEvent::LoggedOut
+            ),
+            "no new login is asked for: {event:?}"
+        );
+    }
+
+    /// Waits up to `secs` for `done`, failing on a request to log in again meanwhile.
+    async fn quietly(session: &mut Session, secs: u64, what: &str, mut done: impl FnMut() -> bool) {
+        let end = tokio::time::Instant::now() + Duration::from_secs(secs);
+        while !done() {
+            assert!(
+                tokio::time::Instant::now() < end,
+                "timed out waiting for {what}"
+            );
+            if let Ok(event) =
+                tokio::time::timeout(Duration::from_millis(100), session.events.recv()).await
+            {
+                no_new_login(&event.expect("the worker stopped"));
+            }
+        }
+    }
+
+    /// Waits for a request to log in again after a soft logout, for `device_id`; logs in
+    /// again and waits until the sync is through, then checks that the login was for the
+    /// same device.
+    async fn logged_in_again_for(session: &mut Session, proxy: &Proxy, device_id: &str) {
         let asked = until(
             &mut session.events,
             60,
@@ -1214,10 +1614,12 @@ mod tests {
             },
         )
         .await;
-        let device_id = match &asked {
-            MatrixEvent::NeedReauth { target, .. } => target.device_id.clone(),
+        match &asked {
+            MatrixEvent::NeedReauth { target, .. } => {
+                assert_eq!(target.device_id, device_id, "the same device");
+            }
             other => panic!("a soft logout keeps the device: {other:?}"),
-        };
+        }
         assert!(session.paths.store_dir().exists(), "the store stays");
         let (_, password) = account();
         session.handle.send(MatrixCmd::ReauthPassword {
@@ -1228,11 +1630,210 @@ mod tests {
         })
         .await;
         let logins = proxy.seen("/login");
-        let again = logins.last().expect("logged in again");
+        assert_eq!(logins.len(), 2, "logged in once again");
         assert!(
-            String::from_utf8_lossy(&again.body).contains(&device_id),
-            "the same device"
+            String::from_utf8_lossy(&logins[1].body).contains(device_id),
+            "for the same device"
         );
+    }
+
+    /// 8. A real sync answered with "unknown token, soft logout" in a session with a
+    ///    refresh token: the token is refreshed once, quietly, for the same device; no new
+    ///    login is asked for, the store stays, the sync goes on, and a restart takes up the
+    ///    refreshed session. A server that gives refresh tokens (Tuwunel) refreshes itself;
+    ///    for one that gives none (Continuwuity) the proxy hands out one and answers its
+    ///    refresh. (This test asked to log in again, and so failed on Tuwunel 2.1.)
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver (scripts/dev-homeserver.sh)"]
+    async fn chaos_a_soft_logout_with_a_refresh_token_is_refreshed_quietly_for_the_same_device() {
+        let proxy = Proxy::start(&homeserver()).await;
+        proxy.short_polls(Duration::from_secs(1));
+        proxy.tokens(Tokens::Given);
+        let mut session = log_in(&proxy, "refresh", options(crate::matrix::SYNC_STALL)).await;
+        let device_id = device_in(&proxy.answers("/login")[0]);
+        // "Synced" may come before the first sync's answer (it says the sync runs).
+        quietly(&mut session, 30, "a sync the server answered", || {
+            proxy
+                .answers(SYNC)
+                .iter()
+                .any(|answer| answer.status == 200)
+        })
+        .await;
+        let before = sync_token(&proxy);
+        proxy.add(Rule::on(SYNC, Fault::SoftLogout).method("POST").times(1));
+        until(
+            &mut session.events,
+            60,
+            "the refreshed tokens saved",
+            |event| {
+                no_new_login(event);
+                matches!(event, MatrixEvent::SessionSaved(true))
+            },
+        )
+        .await;
+        // The sync goes on: syncs the server answered after the refresh.
+        let synced_after = |proxy: &Proxy| {
+            let answers = proxy.answers("");
+            let Some(at) = answers
+                .iter()
+                .position(|answer| answer.path.ends_with("/refresh"))
+            else {
+                return 0;
+            };
+            answers[at..]
+                .iter()
+                .filter(|answer| answer.path.contains(SYNC) && answer.status == 200)
+                .count()
+        };
+        quietly(&mut session, 60, "three syncs after the refresh", || {
+            synced_after(&proxy) >= 3
+        })
+        .await;
+        let refreshes = proxy.answers("/refresh");
+        assert_eq!(proxy.seen("/refresh").len(), 1, "refreshed once");
+        assert_eq!(refreshes[0].status, 200);
+        let now = sync_token(&proxy);
+        // The server's refresh gives a new access token; the proxy's keeps the one there was.
+        assert_eq!(now != before, refreshes[0].from_server, "the token in use");
+        assert_eq!(device_of(&now).await, device_id, "the same device");
+        assert!(session.paths.store_dir().exists(), "the store stays");
+        assert_eq!(proxy.seen("/login").len(), 1, "no new login");
+        // A restart takes up the refreshed session: its syncs go with the refreshed token,
+        // with no new refresh and no new login. (A session file with the tokens from before
+        // would start with the old access token, and the server may have taken that back
+        // with its refresh token.)
+        session.handle.send(MatrixCmd::Shutdown);
+        let _ = tokio::time::timeout(Duration::from_secs(30), async {
+            while session.events.recv().await.is_some() {}
+        })
+        .await;
+        let answered = |proxy: &Proxy| {
+            proxy
+                .answers(SYNC)
+                .iter()
+                .filter(|answer| answer.status == 200)
+                .count()
+        };
+        let before_restart = answered(&proxy);
+        let (handle, events) =
+            spawn_with(session.paths.clone(), options(crate::matrix::SYNC_STALL));
+        session.handle = handle;
+        session.events = events;
+        quietly(&mut session, 90, "two syncs after a restart", || {
+            answered(&proxy) >= before_restart + 2
+        })
+        .await;
+        assert_eq!(
+            sync_token(&proxy),
+            now,
+            "the refreshed token after a restart"
+        );
+        assert_eq!(
+            proxy.seen("/refresh").len(),
+            1,
+            "no refresh after a restart"
+        );
+        assert_eq!(
+            proxy.seen("/login").len(),
+            1,
+            "no new login after a restart"
+        );
+        eprintln!(
+            "chaos: refreshed by the {}",
+            if refreshes[0].from_server {
+                "server"
+            } else {
+                "proxy"
+            }
+        );
+        session.end().await;
+    }
+
+    /// 9. The same in a session without a refresh token (Continuwuity gives none; the
+    ///    proxy takes the server's out of the login answer): the app asks to log in again
+    ///    for the same device, and its local store stays.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver (scripts/dev-homeserver.sh)"]
+    async fn chaos_a_soft_logout_without_a_refresh_token_asks_to_log_in_again_for_the_same_device()
+    {
+        let proxy = Proxy::start(&homeserver()).await;
+        proxy.short_polls(Duration::from_secs(1));
+        proxy.tokens(Tokens::Hidden);
+        let mut session = log_in(&proxy, "softlogout", options(crate::matrix::SYNC_STALL)).await;
+        let login = &proxy.answers("/login")[0];
+        assert!(
+            !String::from_utf8_lossy(&login.body).contains("refresh_token"),
+            "no refresh token"
+        );
+        let device_id = device_in(login);
+        proxy.add(Rule::on(SYNC, Fault::SoftLogout).method("POST").times(1));
+        logged_in_again_for(&mut session, &proxy, &device_id).await;
+        assert!(proxy.seen("/refresh").is_empty(), "nothing to refresh");
+        session.end().await;
+    }
+
+    /// 10. A refresh answered with "unknown token, soft logout" (agy's): the app asks to
+    ///     log in again for the same device, after that one refresh, and its local store
+    ///     stays.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver (scripts/dev-homeserver.sh)"]
+    async fn chaos_a_refresh_answered_with_a_soft_logout_asks_to_log_in_again_for_the_same_device()
+    {
+        let proxy = Proxy::start(&homeserver()).await;
+        proxy.short_polls(Duration::from_secs(1));
+        proxy.tokens(Tokens::Given);
+        let mut session = log_in(&proxy, "refused", options(crate::matrix::SYNC_STALL)).await;
+        let device_id = device_in(&proxy.answers("/login")[0]);
+        proxy.add(
+            Rule::on("/refresh", Fault::SoftLogout)
+                .method("POST")
+                .times(1),
+        );
+        proxy.add(Rule::on(SYNC, Fault::SoftLogout).method("POST").times(1));
+        logged_in_again_for(&mut session, &proxy, &device_id).await;
+        assert_eq!(proxy.seen("/refresh").len(), 1, "one refresh, refused");
+        session.end().await;
+    }
+
+    /// 11. A refresh that fails (a 502 on each try) is told, as trouble of the token's
+    ///     refresh, never as a logout, and the sync is through again once the server is.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver (scripts/dev-homeserver.sh)"]
+    async fn chaos_a_refresh_that_fails_is_told_and_asks_for_no_new_login() {
+        let proxy = Proxy::start(&homeserver()).await;
+        proxy.short_polls(Duration::from_secs(1));
+        proxy.tokens(Tokens::Given);
+        let mut session = log_in(&proxy, "refreshfails", options(crate::matrix::SYNC_STALL)).await;
+        let bad_gateway = Fault::Status {
+            code: 502,
+            errcode: "M_UNKNOWN",
+            retry_after: None,
+        };
+        proxy.add(Rule::on("/refresh", bad_gateway).method("POST"));
+        // The room list's sync only, so that each failure is one refresh's.
+        proxy.add(
+            Rule::on(SYNC, Fault::SoftLogout)
+                .method("POST")
+                .body("\"room-list\""),
+        );
+        let told = until(&mut session.events, 60, "the second failure", |event| {
+            no_new_login(event);
+            matches!(event, MatrixEvent::SyncTrouble(trouble) if trouble.in_a_row >= 2)
+        })
+        .await;
+        let MatrixEvent::SyncTrouble(trouble) = told else {
+            unreachable!()
+        };
+        assert_eq!(trouble.why, "token refresh");
+        assert!(!proxy.seen("/refresh").is_empty());
+        proxy.clear();
+        until(&mut session.events, 60, "synced again", |event| {
+            no_new_login(event);
+            matches!(event, MatrixEvent::Sync(SyncStatus::Synced))
+        })
+        .await;
+        assert_eq!(proxy.seen("/login").len(), 1, "no new login");
+        assert!(session.paths.store_dir().exists(), "the store stays");
         session.end().await;
     }
 }
