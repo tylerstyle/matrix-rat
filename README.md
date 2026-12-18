@@ -1190,6 +1190,17 @@ There is no command that lists or removes profiles; a profile is its two folders
   Rust's default panic hook after the sanitized handler; **this prints the raw panic message
   (which may contain message text, ids, or paths) to stderr** (the saved crash note itself
   stays redacted), so leave it unset for normal use.
+- **Background connection stopped (terminal app):** If the background Matrix connection
+  crashes or stops, matrix-rat stays open, returns in-flight messages, captions and files
+  to the composer (oldest first), and restarts the connection automatically up to 3 times
+  within 5 minutes (waiting 2 s, 5 s, then 15 s, after waiting up to 4 seconds for the
+  previous connection's local stores to close). Once those 3 automatic restarts are used
+  up, the status line shows `✕ connection stopped [ Restart ]` and the command palette
+  offers **Restart connection**; choosing either resets the restart budget and reconnects.
+  If the previous connection did not finish shutting down within 4 seconds, matrix-rat
+  does not open a second connection on the same stores and asks you to restart matrix-rat
+  instead. If you quit while disconnected, drafts are saved in `pending-drafts.json` (see
+  **Drafts kept while disconnected** above).
 - **Something stuck?** `Ctrl-Q` quits and `Ctrl-Z` suspends to the shell, also from
   behind a popup (unless you have bound those keys to something else).
 
