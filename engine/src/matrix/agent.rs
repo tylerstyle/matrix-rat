@@ -622,9 +622,11 @@ async fn follow(
     keep: usize,
     mut tell: impl FnMut(Vec<Msg>) -> bool,
 ) -> Followed {
-    // A timeline's changes keep a waker on every poll that finds nothing (its window's
-    // size is an eyeball subscriber): a change of the ignore list, or a watch that runs
-    // for days in `serve`, must not leave them one each time. Polled only when they woke.
+    // A timeline's changes keep a waker on every poll that finds nothing (its skip
+    // count, where its window starts, is an eyeball subscriber): a change of the ignore
+    // list must not leave them one each time. Polled only when they woke. What remains
+    // is one or two for each batch they bring, until the count changes or the timeline
+    // goes: a watch takes a new one once this one has grown (`Followed::Grown`).
     let mut changes = crate::wakers::Woken::new(changes);
     // What was told last. Most changes of a timeline change no message as it is
     // handed out (a read receipt, a date divider, an ignored user who said nothing

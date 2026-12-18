@@ -4383,6 +4383,10 @@ enum DiffPinEvent<T, P> {
     ChangesClosed,
 }
 
+/// `first` and the batches ready after it (at most `MAX_DRAIN_DIFF_BATCHES`), and
+/// whether the changes ended. Ready at its first poll, it never waits: it runs inside a
+/// branch of [`next_diff_or_pin`]'s `select!`, itself a branch of the forward loop's, and
+/// a wait there would let another branch win and drop the batches taken.
 async fn drain_ready_diffs<T, S>(
     changes: &mut std::pin::Pin<&mut S>,
     first: Option<Vec<VectorDiff<T>>>,
@@ -4744,11 +4748,14 @@ async fn run_forward_loop<H, S, PS, LS, PinLoad, PinFut, I, R>(
         {
             break 'run;
         }
-        // The timeline's changes poll its window's size, the pins a room's info: eyeball
-        // subscribers, which keep a waker on every poll that finds nothing new until
-        // their value changes. Polled on every turn of this loop (typing, a refresh, a
-        // flush), they kept one more each time for as long as the room was open; each
-        // is polled only when it woke (`wakers::Woken`).
+        // The timeline's changes poll its skip count (where its window starts), the pins
+        // a room's info: eyeball subscribers, which keep a waker on every poll that finds
+        // nothing new until their value changes. Polled on every turn of this loop
+        // (typing, a refresh, a flush), they kept one more each time for as long as the
+        // room was open; each is polled only when it woke (`wakers::Woken`). What
+        // remains: the skip count is polled on each poll of the changes, so it keeps one
+        // or two for each batch they bring, until it changes or the timeline goes (the
+        // top of `wakers` says more).
         let changes = crate::wakers::Woken::new(changes);
         let pin_stream = crate::wakers::Woken::new(pin_stream);
         let mut live_changes = live_changes.map(crate::wakers::Woken::new);
@@ -5595,10 +5602,10 @@ mod tests {
         }
     }
 
-    /// The timeline's changes and the pins keep a waker on every poll that finds nothing
-    /// (eyeball's `Subscriber` behind them): the turns of the loop for something else (a
-    /// refresh of names here; typing in a busy room) must not reach them, and what they
-    /// bring afterwards still comes through.
+    /// The timeline's changes (the open one's and the live one's) and the pins keep a
+    /// waker on every poll that finds nothing (eyeball's `Subscriber` behind them): the
+    /// turns of the loop for something else (a refresh of names here; typing in a busy
+    /// room) must not reach them, and what they bring afterwards still comes through.
     #[tokio::test]
     async fn the_forward_loop_leaves_the_timeline_no_waker_for_turns_it_did_not_wake() {
         use crate::wakers::testing::keeper;
@@ -5608,6 +5615,7 @@ mod tests {
 
         let (diffs, changes) = keeper::<Vec<VectorDiff<TestForwardItem>>>();
         let (pins, pin_stream) = keeper::<Vec<String>>();
+        let (live, live_changes) = keeper::<()>();
         let (snap_tx, mut snap_rx) = unbounded_channel::<Vec<TestForwardItem>>();
         let (_ctl_tx, ctl_rx) = unbounded_channel();
         let (events_tx, _events_rx) = crate::matrix::matrix_event_channel();
@@ -5626,7 +5634,7 @@ mod tests {
             || async { None },
             ignored_rx,
             own_rx,
-            None::<futures::stream::Pending<()>>,
+            Some(live_changes),
             None,
             ctl_rx,
             super::LIVE_PAGE_DIFF_WAIT,
@@ -5644,6 +5652,11 @@ mod tests {
                 pins.kept() <= 1,
                 "the pins kept {} wakers after {turn} turns",
                 pins.kept()
+            );
+            assert!(
+                live.kept() <= 1,
+                "the live timeline's changes kept {} wakers after {turn} turns",
+                live.kept()
             );
         }
 

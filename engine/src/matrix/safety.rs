@@ -63,6 +63,16 @@ async fn read_ignored_content(client: &Client) -> matrix_sdk::Result<IgnoredUser
     }))
 }
 
+/// The changes of the account's ignore list for the tracker's loop, polled only when they
+/// woke: an eyeball subscriber, which keeps a waker on every poll that finds nothing new
+/// until the list changes, so the loop's turns for the user's own changes left it one
+/// each (`wakers`).
+fn ignore_list_changes(
+    client: &Client,
+) -> crate::wakers::Woken<impl futures::Stream<Item = Vec<OwnedUserId>> + use<>> {
+    crate::wakers::Woken::new(client.subscribe_to_ignore_user_list_changes())
+}
+
 impl IgnoreTracker {
     pub(super) async fn start(client: Client, events: crate::matrix::MatrixEventTx) -> Self {
         let initial = match read_ignored_content(&client).await {
@@ -83,11 +93,7 @@ impl IgnoreTracker {
 
             loop {
                 let run_once = async {
-                    // An eyeball subscriber, which keeps a waker on every poll that finds
-                    // nothing new: polled only when it woke, the turns for the user's own
-                    // changes leave it none.
-                    let mut stream =
-                        crate::wakers::Woken::new(client.subscribe_to_ignore_user_list_changes());
+                    let mut stream = ignore_list_changes(&client);
                     loop {
                         tokio::select! {
                             op = op_rx.recv() => {
@@ -372,6 +378,29 @@ mod tests {
     use super::*;
     use crate::matrix::{ManageCmd, ManageEvent, MatrixCmd, spawn};
     use crate::paths::Paths;
+
+    /// The ignore list keeps no waker for the tracker's turns for the user's own changes,
+    /// as eyeball's `Subscriber` kept one each.
+    #[tokio::test]
+    async fn the_ignore_list_keeps_no_waker_for_turns_of_the_tracker_it_did_not_wake() {
+        use crate::wakers::testing::kept_over_turns;
+
+        let client = crate::matrix::left::testing::Server::default()
+            .client()
+            .await;
+        let mut bare = client.subscribe_to_ignore_user_list_changes();
+        assert!(
+            kept_over_turns(&mut bare, 50) >= 50,
+            "as the SDK hands it out"
+        );
+        let mut changes = ignore_list_changes(&client);
+        assert_eq!(kept_over_turns(&mut changes, 50), 0);
+        assert!(
+            changes.kept() <= 1,
+            "the list kept {} wakers",
+            changes.kept()
+        );
+    }
 
     #[test]
     fn safe_mxc_validates_scheme_authority_media_and_control_chars() {
