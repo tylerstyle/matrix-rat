@@ -83,7 +83,11 @@ impl IgnoreTracker {
 
             loop {
                 let run_once = async {
-                    let mut stream = client.subscribe_to_ignore_user_list_changes();
+                    // An eyeball subscriber, which keeps a waker on every poll that finds
+                    // nothing new: polled only when it woke, the turns for the user's own
+                    // changes leave it none.
+                    let mut stream =
+                        crate::wakers::Woken::new(client.subscribe_to_ignore_user_list_changes());
                     loop {
                         tokio::select! {
                             op = op_rx.recv() => {
@@ -99,7 +103,7 @@ impl IgnoreTracker {
                                 )
                                 .await;
                             }
-                            sync_list = stream.next() => {
+                            sync_list = futures::StreamExt::next(&mut stream) => {
                                 let Some(ids) = sync_list else { break };
                                 let synced: HashSet<OwnedUserId> = ids.into_iter().collect();
                                 if let Some((at, ref pending)) = local_content {

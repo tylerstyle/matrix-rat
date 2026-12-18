@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use futures::{FutureExt, Stream, StreamExt, pin_mut};
+use futures::{Stream, StreamExt, pin_mut};
 use matrix_sdk::deserialized_responses::{DeviceLinkProblem, VerificationLevel, VerificationState};
 use matrix_sdk::ruma::events::room::message::{MessageType, RoomMessageEventContent};
 use matrix_sdk::ruma::{EventId, UserId};
@@ -448,7 +448,7 @@ async fn read_latest(
     let mut done = false;
     loop {
         // What the timeline has worked in meanwhile, without waiting for more.
-        while let Some(Some(diffs)) = changes.next().now_or_never() {
+        while let Some(Some(diffs)) = crate::wakers::next_now(changes.as_mut()).await {
             for diff in diffs {
                 diff.apply(&mut items);
             }
@@ -550,7 +550,7 @@ async fn watch_timeline(
     // time, so that what is told first is what the room holds.
     let give_up = Instant::now() + WATCH_LOAD_BUDGET;
     for _ in 0..WATCH_LOAD_PAGES {
-        while let Some(Some(diffs)) = changes.next().now_or_never() {
+        while let Some(Some(diffs)) = crate::wakers::next_now(changes.as_mut()).await {
             for diff in diffs {
                 diff.apply(&mut items);
             }
@@ -582,7 +582,7 @@ async fn watch_timeline(
             break;
         }
     }
-    while let Some(Some(diffs)) = changes.next().now_or_never() {
+    while let Some(Some(diffs)) = crate::wakers::next_now(changes.as_mut()).await {
         for diff in diffs {
             diff.apply(&mut items);
         }
@@ -616,12 +616,16 @@ enum Followed {
 /// at that point; the changes not taken in go with the timeline).
 async fn follow(
     mut items: Vector<Arc<TimelineItem>>,
-    mut changes: impl Stream<Item = Vec<VectorDiff<Arc<TimelineItem>>>> + Unpin,
+    changes: impl Stream<Item = Vec<VectorDiff<Arc<TimelineItem>>>> + Unpin,
     own: &UserId,
     ignored: &mut watch::Receiver<IgnoredSet>,
     keep: usize,
     mut tell: impl FnMut(Vec<Msg>) -> bool,
 ) -> Followed {
+    // A timeline's changes keep a waker on every poll that finds nothing (its window's
+    // size is an eyeball subscriber): a change of the ignore list, or a watch that runs
+    // for days in `serve`, must not leave them one each time. Polled only when they woke.
+    let mut changes = crate::wakers::Woken::new(changes);
     // What was told last. Most changes of a timeline change no message as it is
     // handed out (a read receipt, a date divider, an ignored user who said nothing
     // here): those are not told.
@@ -653,7 +657,7 @@ async fn follow(
                 // What came meanwhile is taken in with it: one look for all of it,
                 // up to what a watch keeps.
                 while items.len() <= keep {
-                    match changes.next().now_or_never() {
+                    match crate::wakers::next_now(std::pin::Pin::new(&mut changes)).await {
                         Some(Some(diffs)) => {
                             for diff in diffs {
                                 diff.apply(&mut items);
@@ -1488,6 +1492,43 @@ mod tests {
             follow(Vector::new(), changes, &own, &mut ignored, usize::MAX, tell).await,
             Followed::Ended
         );
+        let told: Vec<_> = told.iter().map(|messages| said(messages)).collect();
+        assert_eq!(told, [vec![], vec![("$a", "hello")]]);
+    }
+
+    /// A timeline's changes keep a waker on every poll that finds nothing (eyeball's
+    /// `Subscriber` behind them): the turns of a watch for changes of the ignore list do
+    /// not reach them, and what they bring afterwards is still told.
+    #[tokio::test]
+    async fn a_watch_leaves_the_timeline_no_waker_for_turns_it_did_not_wake() {
+        let last = shown(&[("$a", "hello")]).await;
+        let (ignore, mut ignored) = watch::channel(IgnoredSet::default());
+        let own = UserId::parse(crate::matrix::spaces::fake::ME).unwrap();
+        let (giver, changes) = crate::wakers::testing::keeper();
+        let mut told = Vec::new();
+        let tell = |messages| {
+            told.push(messages);
+            true
+        };
+        let turns = async {
+            for turn in 1..=50 {
+                ignore.send_replace(IgnoredSet::default());
+                // The watch takes its turn (one task: `join!` polls both).
+                tokio::task::yield_now().await;
+                assert!(
+                    giver.kept() <= 1,
+                    "the changes kept {} wakers after {turn} turns",
+                    giver.kept()
+                );
+            }
+            giver.give(vec![VectorDiff::Reset { values: last }]);
+            giver.end();
+        };
+        let (followed, ()) = tokio::join!(
+            follow(Vector::new(), changes, &own, &mut ignored, usize::MAX, tell),
+            turns
+        );
+        assert_eq!(followed, Followed::Ended);
         let told: Vec<_> = told.iter().map(|messages| said(messages)).collect();
         assert_eq!(told, [vec![], vec![("$a", "hello")]]);
     }

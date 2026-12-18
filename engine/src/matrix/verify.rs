@@ -1681,12 +1681,16 @@ async fn watch_security(
         return;
     };
     let encryption = client.encryption();
-    let verification = encryption.verification_state();
-    let recovery = encryption.recovery().state_stream();
+    // Eyeball subscribers, which keep a waker on every poll that finds nothing new
+    // until their value changes: polled on every turn (each change of anyone's devices
+    // is one), they kept one more each time for the whole session. Polled only when
+    // they woke.
+    let mut verification = crate::wakers::Woken::new(encryption.verification_state());
+    let mut recovery = crate::wakers::Woken::new(encryption.recovery().state_stream());
     let backup = encryption.backups().state_stream();
     let devices = encryption.devices_stream().await.ok();
     let identities = encryption.user_identities_stream().await.ok();
-    pin_mut!(verification, recovery, backup);
+    pin_mut!(backup);
     let mut devices = devices.map(Box::pin);
     let mut identities = identities.map(Box::pin);
 

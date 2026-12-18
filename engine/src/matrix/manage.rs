@@ -3158,7 +3158,10 @@ async fn watch(
         }
     };
     let own = room.own_user_id().to_owned();
-    let mut changes = room.subscribe_info();
+    // The room's info is an eyeball subscriber, which keeps a waker on every poll that
+    // finds nothing new until the info changes: polled only when it woke, the turns for
+    // a refresh or a postponed fetch leave it none.
+    let mut changes = crate::wakers::Woken::new(room.subscribe_info());
     // The notification level is not part of the room: it is in the account's push
     // rules, and a change of those (made here or arriving) is news of its own.
     let mut notify_changes = notify_settings.subscribe_to_changes();
@@ -3393,7 +3396,7 @@ async fn watch(
         // Until the room changes, a moderation event or knock arrives, or a postponed fetch is due.
         let deadline = wait.map(|time| Instant::now() + time);
         let burst = tokio::select! {
-            change = changes.next() => {
+            change = futures::StreamExt::next(&mut changes) => {
                 if change.is_none() {
                     return;
                 }
@@ -3433,9 +3436,8 @@ async fn watch(
         if burst {
             // Changes come in bursts (a sync brings several); one look afterwards is enough.
             rt::sleep(Duration::from_millis(300)).await;
-            while futures::FutureExt::now_or_never(changes.next())
-                .flatten()
-                .is_some()
+            while let Some(Some(_)) =
+                crate::wakers::next_now(std::pin::Pin::new(&mut changes)).await
             {}
         }
     }

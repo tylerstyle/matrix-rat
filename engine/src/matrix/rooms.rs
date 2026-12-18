@@ -63,7 +63,8 @@ const ACTIONS_WAIT: Duration = Duration::from_millis(750);
 /// back-pages emit at most one snapshot per frame instead of queuing one full
 /// `Vec<Message>` copy per diff.
 const TIMELINE_SETTLE: Duration = Duration::from_millis(20);
-/// Upper bound on immediately ready diff batches drained per loop turn via `now_or_never`.
+/// Upper bound on immediately ready diff batches drained per loop turn
+/// (`wakers::next_now`).
 const MAX_DRAIN_DIFF_BATCHES: usize = 1024;
 /// Upper bound [`forward`] waits for `matrix-sdk-ui`'s async event-cache update task to
 /// deliver a live back-page's diffs when `live_paginate_backwards` returned before the
@@ -4382,7 +4383,7 @@ enum DiffPinEvent<T, P> {
     ChangesClosed,
 }
 
-fn drain_ready_diffs<T, S>(
+async fn drain_ready_diffs<T, S>(
     changes: &mut std::pin::Pin<&mut S>,
     first: Option<Vec<VectorDiff<T>>>,
 ) -> (Vec<Vec<VectorDiff<T>>>, bool)
@@ -4395,7 +4396,7 @@ where
     };
     let mut closed = false;
     while batches.len() < MAX_DRAIN_DIFF_BATCHES {
-        match futures::FutureExt::now_or_never(changes.next()) {
+        match crate::wakers::next_now(changes.as_mut()).await {
             Some(Some(more)) => batches.push(more),
             Some(None) => {
                 closed = true;
@@ -4407,8 +4408,8 @@ where
     (batches, closed)
 }
 
-/// Polls the timeline diff stream (draining all immediately ready batches via
-/// `now_or_never`), the coalescing/deferred-pagination flush deadline, `pin_stream`
+/// Polls the timeline diff stream (draining all immediately ready batches with
+/// `wakers::next_now`), the coalescing/deferred-pagination flush deadline, `pin_stream`
 /// (disabling the pin arm once `pin_stream` terminates so an ended stream never
 /// busy-spins), the optional off-startup initial pin load, and the forwarder control
 /// channel (`ForwardCtl`).
@@ -4432,7 +4433,7 @@ where
         tokio::select! {
             diffs = changes.next() => match diffs {
                 Some(first) => {
-                    let (batches, closed) = drain_ready_diffs(changes, Some(first));
+                    let (batches, closed) = drain_ready_diffs(changes, Some(first)).await;
                     return DiffPinEvent::Diffs { batches, closed };
                 }
                 None => return DiffPinEvent::ChangesClosed,
@@ -4478,7 +4479,7 @@ struct ForwardStepOutcome<P> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn handle_forward_stream_event<T, S, P>(
+async fn handle_forward_stream_event<T, S, P>(
     event: DiffPinEvent<T, P>,
     changes: &mut std::pin::Pin<&mut S>,
     items: &mut Vector<T>,
@@ -4565,7 +4566,7 @@ where
             exit: false,
         },
         DiffPinEvent::Ctl(ctl) => {
-            let (batches, closed) = drain_ready_diffs(changes, None);
+            let (batches, closed) = drain_ready_diffs(changes, None).await;
             let mut should_flush = due.pending();
             if !batches.is_empty() {
                 let had_start = has_start(items);
@@ -4698,7 +4699,7 @@ async fn run_forward_loop<H, S, PS, LS, PinLoad, PinFut, I, R>(
     load_initial_pins: PinLoad,
     mut ignored: watch::Receiver<I>,
     mut own_refresh: watch::Receiver<R>,
-    mut live_changes: Option<LS>,
+    live_changes: Option<LS>,
     mut typing: Option<tokio::sync::broadcast::Receiver<H::Typing>>,
     mut ctl: UnboundedReceiver<ForwardCtl>,
     live_page_wait: Duration,
@@ -4743,6 +4744,14 @@ async fn run_forward_loop<H, S, PS, LS, PinLoad, PinFut, I, R>(
         {
             break 'run;
         }
+        // The timeline's changes poll its window's size, the pins a room's info: eyeball
+        // subscribers, which keep a waker on every poll that finds nothing new until
+        // their value changes. Polled on every turn of this loop (typing, a refresh, a
+        // flush), they kept one more each time for as long as the room was open; each
+        // is polled only when it woke (`wakers::Woken`).
+        let changes = crate::wakers::Woken::new(changes);
+        let pin_stream = crate::wakers::Woken::new(pin_stream);
+        let mut live_changes = live_changes.map(crate::wakers::Woken::new);
         pin_mut!(changes);
         pin_mut!(pin_stream);
         let mut pin_open = true;
@@ -4781,7 +4790,8 @@ async fn run_forward_loop<H, S, PS, LS, PinLoad, PinFut, I, R>(
                         |items| hooks.first_event(items),
                         Instant::now(),
                         live_page_wait,
-                    );
+                    )
+                    .await;
                     if let Some((saw_clear, had_start)) = step.flush_snapshot
                         && hooks.is_joined()
                         && !hooks
@@ -5585,8 +5595,76 @@ mod tests {
         }
     }
 
+    /// The timeline's changes and the pins keep a waker on every poll that finds nothing
+    /// (eyeball's `Subscriber` behind them): the turns of the loop for something else (a
+    /// refresh of names here; typing in a busy room) must not reach them, and what they
+    /// bring afterwards still comes through.
+    #[tokio::test]
+    async fn the_forward_loop_leaves_the_timeline_no_waker_for_turns_it_did_not_wake() {
+        use crate::wakers::testing::keeper;
+        use matrix_sdk_ui::eyeball_im::{Vector, VectorDiff};
+        use tokio::sync::mpsc::unbounded_channel;
+        use tokio::sync::watch;
+
+        let (diffs, changes) = keeper::<Vec<VectorDiff<TestForwardItem>>>();
+        let (pins, pin_stream) = keeper::<Vec<String>>();
+        let (snap_tx, mut snap_rx) = unbounded_channel::<Vec<TestForwardItem>>();
+        let (_ctl_tx, ctl_rx) = unbounded_channel();
+        let (events_tx, _events_rx) = crate::matrix::matrix_event_channel();
+        let (_ignored_tx, ignored_rx) = watch::channel(0u64);
+        let (own_tx, own_rx) = watch::channel(0u64);
+        let mut hooks = TestForwardHooks::new(1);
+        hooks.snapshots = Some(snap_tx);
+        let forwarder = tokio::spawn(super::run_forward_loop(
+            hooks,
+            "!r:example.org".to_owned(),
+            events_tx,
+            Vector::new(),
+            changes,
+            pin_stream,
+            Some(Vec::<String>::new()),
+            || async { None },
+            ignored_rx,
+            own_rx,
+            None::<futures::stream::Pending<()>>,
+            None,
+            ctl_rx,
+            super::LIVE_PAGE_DIFF_WAIT,
+        ));
+
+        for turn in 1..=50u64 {
+            own_tx.send(turn).unwrap();
+            assert!(snap_rx.recv().await.is_some(), "the refresh was told");
+            assert!(
+                diffs.kept() <= 1,
+                "the timeline's changes kept {} wakers after {turn} turns",
+                diffs.kept()
+            );
+            assert!(
+                pins.kept() <= 1,
+                "the pins kept {} wakers after {turn} turns",
+                pins.kept()
+            );
+        }
+
+        diffs.give(vec![VectorDiff::PushBack {
+            value: TestForwardItem::Event("$late".to_owned()),
+        }]);
+        let late = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(items) = snap_rx.recv().await {
+                if items.contains(&TestForwardItem::Event("$late".to_owned())) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await;
+        assert_eq!(late, Ok(true), "what the timeline brought was not told");
+        forwarder.abort();
+    }
+
     /// 500 back-to-back diffs (including mixed Insert/Remove/Reset) driven through
-    /// `run_forward_loop` are drained via `now_or_never` and coalesced over
+    /// `run_forward_loop` are drained without waiting and coalesced over
     /// `TIMELINE_SETTLE` into < 10 snapshots with the exact final timeline state,
     /// flushing on `Flush` and `ChangesClosed`.
     #[tokio::test]
@@ -5666,7 +5744,7 @@ mod tests {
             .map(|i| TestForwardItem::Event(format!("$e{i}")))
             .collect();
 
-        // 1. Queued burst (`now_or_never` drain).
+        // 1. Queued burst (drained without waiting).
         let queued = run_burst(false).await;
         assert!(
             !queued.is_empty() && queued.len() < 10,
@@ -5834,7 +5912,8 @@ mod tests {
                 |items| items.front().map(ToString::to_string),
                 t1,
                 super::LIVE_PAGE_DIFF_WAIT,
-            );
+            )
+            .await;
             assert!(
                 step.flush_snapshot.is_some(),
                 "ready diff drained on post-settle FlushAndEmit must flush Timeline first"

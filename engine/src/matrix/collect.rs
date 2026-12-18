@@ -35,7 +35,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
-use futures::{FutureExt, StreamExt, pin_mut};
+use futures::{StreamExt, pin_mut};
 use matrix_sdk::ruma::events::fully_read::FullyReadEventContent;
 use matrix_sdk::ruma::{OwnedUserId, UserId};
 use matrix_sdk::{Room, RoomMemberships};
@@ -858,7 +858,7 @@ where
     let mut lazy_possible = true;
     loop {
         // What the timeline has worked in meanwhile, without waiting for more.
-        while let Some(next) = changes.next().now_or_never() {
+        while let Some(next) = crate::wakers::next_now(changes.as_mut()).await {
             match next {
                 Some(diffs) => {
                     if apply_diffs(&mut items, diffs) {
