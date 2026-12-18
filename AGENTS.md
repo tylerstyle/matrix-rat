@@ -40,7 +40,7 @@ New findings land in `fuzz/regressions/<target>/`, which `cargo test` replays (`
 fails on until each is fixed (or listed in its `OPEN` with an ignored test naming the finding).
 
 ## Key Rules & Safety
-- **Exact `matrix-sdk` pins**: `matrix-sdk`, `matrix-sdk-ui`, `matrix-sdk-base`, and `matrix-sdk-indexeddb` are pinned (`=0.20.0`) because minor releases break APIs; do not loosen carelessly.
+- **Exact `matrix-sdk` pins**: `matrix-sdk`, `matrix-sdk-ui`, `matrix-sdk-base`, and `matrix-sdk-indexeddb` are pinned (`=0.20.1`) because minor releases break APIs; do not loosen carelessly.
 - **No blocking calls in async/UI code**: Respect `clippy.toml` bans (including `Room::display_name`); justify rare exceptions with `#[expect(..., reason = "...")]`.
 - **No concurrent profile sharing**: Interactive `matrix-rat` and `matrix-rat serve` cannot share `--profile` simultaneously; stop `serve` before opening that profile interactively.
 - **Privacy & security**: Never log message content, typed text, secrets, IDs, paths, addresses, keywords, or raw SDK/server error text in logs or `Debug` output (use `logsafe.rs`, hand-written `Debug`, and extend the privacy tests). Never use `--allow-unverified` in agent MCP configs and never bind agents to direct chats.
