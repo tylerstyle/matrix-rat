@@ -1633,7 +1633,10 @@ mod tests {
             let mut io = FakeIo::of(&file);
             let gathered = block_on(gather(&mut io, &picked("data.bin", "", &file), true)).unwrap();
             assert_eq!(io.out.len(), len, "{len}");
-            if len > 0 {
+            // The key is random, so n encrypted bytes equal the plain ones by chance once in
+            // 256^n: for one byte in 256 runs. Only from a whole AES block on (odds 2^-128)
+            // does a match say the file went out as it is.
+            if len >= 16 {
                 assert_ne!(io.out, file, "{len}: not encrypted");
             }
             assert_eq!(gathered.size, len as u64);
