@@ -1862,19 +1862,30 @@ mod tests {
     }
 
     /// As [`an_avatar_read_that_opened`], for the candidates the avatar field's text
-    /// brings (`upload::candidate_command_paths`).
+    /// brings (`upload::candidate_command_paths`). The text names the file whole: its
+    /// first candidate opens.
     async fn an_avatar_read_of_candidates_that_opened(
         runner: &FsRunner,
         rx: &mut tokio::sync::mpsc::UnboundedReceiver<FsReply>,
         id: u64,
         candidates: Vec<PathBuf>,
     ) -> Arc<Barrier> {
+        let file = candidates[0].clone();
+        an_avatar_read_of_file_that_opened(runner, rx, id, candidates, file).await
+    }
+
+    /// As [`an_avatar_read_of_candidates_that_opened`], where `file` opens.
+    async fn an_avatar_read_of_file_that_opened(
+        runner: &FsRunner,
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<FsReply>,
+        id: u64,
+        candidates: Vec<PathBuf>,
+        file: PathBuf,
+    ) -> Arc<Barrier> {
         let opened = Arc::new(Barrier::new(2));
         let release = Arc::new(Barrier::new(2));
         {
             let (opened, release) = (Arc::clone(&opened), Arc::clone(&release));
-            // The text names the file whole: its first candidate opens.
-            let file = candidates[0].clone();
             runner.submit_custom_paths_with_open(
                 id,
                 FsKindKey::AvatarPrepare,
@@ -1961,6 +1972,48 @@ mod tests {
                 .unwrap();
             let _ = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await;
         }
+    }
+
+    /// A picture named by a relative path with a space, unquoted, is opened whole: a
+    /// retry of the same text while its read hangs, past the read's bound, is told that
+    /// it is still being read, and no second thread reads it.
+    #[tokio::test]
+    async fn a_relative_spaced_picture_retried_while_its_read_hangs_is_not_read_again() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let runner = FsRunner::with_cap_and_timeout(tx, MAX_IN_FLIGHT, Duration::from_secs(60));
+        lock_or_recover(&runner.state).mounts_override = Some(Vec::new());
+        let text = "Pictures/My photo.jpg";
+        // Not starting with a quote, the text is opened whole (`command_files_with_hook`).
+        let file = PathBuf::from(text);
+        let release = an_avatar_read_of_file_that_opened(
+            &runner,
+            &mut rx,
+            1,
+            crate::upload::candidate_command_paths(text),
+            file,
+        )
+        .await;
+        let later = Instant::now() + crate::app::AVATAR_PREPARE_TIMEOUT + Duration::from_secs(1);
+        let _ = lock_or_recover(&runner.state).promote_timed_out_lanes(later);
+
+        runner.submit_custom_paths(
+            2,
+            FsKindKey::AvatarPrepare,
+            crate::upload::candidate_command_paths(text),
+            || FsReply::failed(2),
+        );
+        let reply = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply.id, 2);
+        assert!(reply.is_still_reading(), "the file is read a second time");
+        assert_eq!(runner.spawned_threads(), 1);
+
+        tokio::task::spawn_blocking(move || release.wait())
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await;
     }
 
     /// Two pictures of a folder whose name has a space share a word of their paths: the

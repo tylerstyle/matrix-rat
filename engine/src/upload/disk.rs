@@ -185,13 +185,12 @@ pub fn candidate_command_paths(argument: &str) -> Vec<PathBuf> {
         && (words.len() > 1 || words.first().is_some_and(|w| w != argument))
     {
         let mut out = Vec::new();
-        // Only add the whole-argument candidate when it is itself an unquoted absolute /
-        // home / file: path (e.g. an unquoted path with spaces); never join a quoted
-        // string like `"/mnt/nas/a.jpg"` against cwd.
-        let unquoted_direct = argument.starts_with('/')
-            || argument.starts_with("~/")
-            || argument.starts_with("file:");
-        if unquoted_direct {
+        // The whole argument first, as [`command_files_with_hook`] tries it first: any
+        // text that does not start with a quote (an unquoted path with spaces, relative
+        // ones too), so the file a read opens is among the paths its text brings. Never
+        // a quoted string like `"/mnt/nas/a.jpg"`, joined against the working folder.
+        let unquoted = !(argument.starts_with('"') || argument.starts_with('\''));
+        if unquoted {
             out.push(typed_path(argument));
         }
         for word in words.iter().take(MAX_DROP_FILES) {
@@ -878,6 +877,28 @@ mod tests {
         assert_eq!(mime("fake.png", b"not a png"), "image/png");
         assert_eq!(mime("x.zst", &[0x28, 0xb5]), "application/zstd");
         assert!(BY_EXTENSION.is_sorted_by(|a, b| a.0 < b.0));
+    }
+
+    /// The paths an unquoted text brings hold the whole text, which is what
+    /// `command_files_with_hook` opens first, relative paths with spaces too; a quoted
+    /// one brings only what is inside its quotes.
+    #[test]
+    fn the_whole_unquoted_text_is_the_first_path_it_brings() {
+        for text in [
+            "Pictures/My photo.jpg",
+            "/mnt/nas/My Photos/a.jpg",
+            "~/My Photos/a.jpg",
+        ] {
+            assert_eq!(
+                candidate_command_paths(text).first(),
+                Some(&typed_path(text)),
+                "{text}"
+            );
+        }
+        assert_eq!(
+            candidate_command_paths("'Pictures/My photo.jpg'"),
+            vec![PathBuf::from("Pictures/My photo.jpg")]
+        );
     }
 
     #[test]
