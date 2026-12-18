@@ -9888,8 +9888,9 @@ mod tests {
         a_sync_stopped_right_after_its_start_stops(3).await;
     }
 
-    /// L3: `PauseSync` stops sync requests, gates retry timers, and suppresses sync errors
-    /// until `ResumeSync` restarts sync cleanly.
+    /// L3: `PauseSync` stops sync requests (the server sees the ones waiting there
+    /// closed, and no new one), gates retry timers, and suppresses sync errors until
+    /// `ResumeSync` restarts sync cleanly.
     #[tokio::test(flavor = "multi_thread")]
     async fn worker_pause_sync_stops_sync_and_suppresses_errors_until_resume() {
         use std::sync::atomic::Ordering;
@@ -9929,12 +9930,34 @@ mod tests {
         .await
         .expect("initial sync");
 
-        // Pause sync, drain any in-flight event briefly, then enable bad_sync and verify
-        // zero new /sync requests, zero SyncTrouble, and zero Offline transitions while paused.
+        // The worker says nothing once it has paused, and a fixed wait cannot tell a pause
+        // still to come from one that did not stop the sync (as when it came right after
+        // the start, see `stop_sync`). So the server tells: its sync requests are held
+        // open until both of the client's (the room list's and the encryption's) wait
+        // there, and only a sync that has stopped closes them.
+        let held = || server.held_syncs.load(Ordering::SeqCst);
+        server.hold_sync.store(true, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while held() < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("both syncs wait at the server");
         handle.send(MatrixCmd::PauseSync);
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while held() > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("PauseSync must end both sync requests");
+
+        // Paused: from here every sync request is answered at once, with what the client
+        // cannot read. None may come, nor any error or offline churn.
         while events.try_recv().is_ok() {}
         server.bad_sync.store(true, Ordering::SeqCst);
+        server.hold_sync.store(false, Ordering::SeqCst);
         let syncs_while_paused_start = server.syncs.load(Ordering::SeqCst);
         let mut paused_events = Vec::new();
         let _ = tokio::time::timeout(Duration::from_millis(1200), async {
