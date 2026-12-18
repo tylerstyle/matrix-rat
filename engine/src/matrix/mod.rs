@@ -3812,7 +3812,7 @@ impl Worker {
                         }
                         // Batches that came meanwhile are taken in with it: the members and
                         // the previews are seen to once for them all.
-                        while let Some(Some(diffs)) = futures::FutureExt::now_or_never(entries.next()) {
+                        while let Some(diffs) = ready_now(entries.as_mut()).await {
                             for diff in diffs {
                                 diff.apply(&mut rooms);
                             }
@@ -5688,6 +5688,24 @@ where
         }
     });
     client.event_handler_drop_guard(handle)
+}
+
+/// What `stream` has ready now, without waiting for more. It is polled with the waker of
+/// the task it runs in, the waker the session loop's `select!` polls it with as well.
+/// `now_or_never` polls with a waker of its own, and the SDK's room list keeps each waker
+/// it is polled with that does not wake the one it kept (`async_cell` chains the two): one
+/// more on each turn of the session loop for as long as the session ran, all woken one
+/// inside the other when the room list was dropped at the session's end. Against a quick
+/// test server, quitting after half a minute (a debug build: more than 32,000 deep) or a
+/// minute and a half (an optimised build) overflowed the worker thread's stack.
+async fn ready_now<S: futures::Stream + ?Sized>(
+    mut stream: std::pin::Pin<&mut S>,
+) -> Option<S::Item> {
+    std::future::poll_fn(|cx| match stream.as_mut().poll_next(cx) {
+        std::task::Poll::Ready(item) => std::task::Poll::Ready(item),
+        std::task::Poll::Pending => std::task::Poll::Ready(None),
+    })
+    .await
 }
 
 /// Whether the room list has had an answer from the server in this state.
@@ -11851,5 +11869,71 @@ mod tests {
         drop(client);
         assert!(!slot.is_alive());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stream that keeps the wakers it waits with as the SDK's room list does
+    /// (`async_cell`): a waker that does not wake the one it kept is kept besides it.
+    struct KeepsWakers {
+        ready: std::collections::VecDeque<u32>,
+        kept: Option<std::task::Waker>,
+        chained: usize,
+    }
+
+    impl futures::Stream for KeepsWakers {
+        type Item = u32;
+
+        fn poll_next(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<u32>> {
+            let this = &mut *self;
+            if let Some(item) = this.ready.pop_front() {
+                return std::task::Poll::Ready(Some(item));
+            }
+            match &this.kept {
+                Some(kept) if kept.will_wake(cx.waker()) => {}
+                Some(_) => {
+                    this.chained += 1;
+                    this.kept = Some(cx.waker().clone());
+                }
+                None => this.kept = Some(cx.waker().clone()),
+            }
+            std::task::Poll::Pending
+        }
+    }
+
+    #[tokio::test]
+    async fn the_room_list_is_taken_in_with_the_session_loop_s_own_waker_only() {
+        // In a task of its own, as the session loop runs: the waker `block_on` polls with
+        // can, in an optimised build, carry another copy of its vtable than its clones, and
+        // then does not `will_wake` them although it is the same waker.
+        let chained = tokio::spawn(async {
+            let mut stream = KeepsWakers {
+                ready: std::collections::VecDeque::new(),
+                kept: None,
+                chained: 0,
+            };
+            for round in 0..50 {
+                // A turn of the session loop for something else: the room list has nothing.
+                tokio::select! {
+                    biased;
+                    Some(_) = stream.next() => panic!("nothing was ready"),
+                    () = std::future::ready(()) => {}
+                }
+                // Then two batches at once: one waited for, the other taken in with it, as
+                // the session loop does.
+                stream.ready.extend([round, round + 1000]);
+                assert!(stream.next().await.is_some());
+                while ready_now(std::pin::Pin::new(&mut stream)).await.is_some() {}
+                assert!(stream.ready.is_empty());
+            }
+            stream.chained
+        })
+        .await
+        .expect("the loop ran to its end");
+        assert_eq!(
+            chained, 0,
+            "the room list was polled with a waker that is not the loop's"
+        );
     }
 }
