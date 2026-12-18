@@ -3387,7 +3387,7 @@ impl Worker {
         // Before the start: a subscriber only reports what changes after it was made, and
         // the service can end at once (a token the server no longer takes, see
         // `token_rejected`). Made here, the loop below sees whatever state it reached.
-        let mut sync_state = sync.state();
+        let sync_state = sync.state();
         // Before the start as well, so that the member events of the first responses are
         // not missed; they wait in the channel until `people::follow_members` reads them.
         let room_updates = client.subscribe_to_all_room_updates();
@@ -3414,7 +3414,9 @@ impl Worker {
         let (entries, controller) = room_list.entries_with_dynamic_adapters(ROOM_PAGE);
         // Nothing is emitted until a filter is set.
         controller.set_filter(Box::new(new_filter_non_left()));
-        pin_mut!(entries);
+        // Polled only when it woke (`wakers::Woken`): its page size is an eyeball
+        // subscriber, polled on every poll of the list, which keeps a waker each time.
+        let mut entries = crate::wakers::Woken::new(entries);
 
         // Emit `LoggedIn` only after `SyncService::build()` and `all_rooms()` both
         // succeeded so an early setup failure never falsely tells `App` it logged in
@@ -3454,11 +3456,17 @@ impl Worker {
         if !matches!(state, State::Error(_)) {
             self.emit(MatrixEvent::Sync(sync_status(&state)));
         }
+        // The states below are eyeball subscribers, which keep a waker on every poll
+        // that finds nothing new until their value changes: polled on every turn of
+        // the loop, the sync's state kept one more each time, for the whole session.
+        // Each is polled only when it woke (`wakers::Woken`).
+        let mut sync_state = crate::wakers::Woken::new(sync_state);
         // The room list leaves its first state when the first answer of the server
         // has been worked in.
-        let mut list_state = sync.room_list_service().state();
+        let list_state = sync.room_list_service().state();
         let mut caught_up = false;
         let caught_up_at_start = caught_up_in(&list_state.get());
+        let mut list_state = crate::wakers::Woken::new(list_state);
         if caught_up_at_start {
             caught_up = true;
             start_check.caught_up(client, left);
@@ -3468,8 +3476,8 @@ impl Worker {
         }
         // As the status line has it: not a stale "needs the key" of the SDK's
         // (`verify::recovery_here`).
-        let recovery_states = client.encryption().recovery().state_stream();
-        pin_mut!(recovery_states);
+        let mut recovery_states =
+            crate::wakers::Woken::new(client.encryption().recovery().state_stream());
         self.emit(MatrixEvent::Recovery(verify::recovery_here(client).await));
 
         let mut rooms: Vector<RoomListItem> = Vector::new();
@@ -3812,7 +3820,10 @@ impl Worker {
                         }
                         // Batches that came meanwhile are taken in with it: the members and
                         // the previews are seen to once for them all.
-                        while let Some(diffs) = ready_now(entries.as_mut()).await {
+                        // Asked with the task's own waker (`wakers::next_now` says why).
+                        while let Some(Some(diffs)) =
+                            crate::wakers::next_now(std::pin::Pin::new(&mut entries)).await
+                        {
                             for diff in diffs {
                                 diff.apply(&mut rooms);
                             }
@@ -5688,24 +5699,6 @@ where
         }
     });
     client.event_handler_drop_guard(handle)
-}
-
-/// What `stream` has ready now, without waiting for more. It is polled with the waker of
-/// the task it runs in, the waker the session loop's `select!` polls it with as well.
-/// `now_or_never` polls with a waker of its own, and the SDK's room list keeps each waker
-/// it is polled with that does not wake the one it kept (`async_cell` chains the two): one
-/// more on each turn of the session loop for as long as the session ran, all woken one
-/// inside the other when the room list was dropped at the session's end. Against a quick
-/// test server, quitting after half a minute (a debug build: more than 32,000 deep) or a
-/// minute and a half (an optimised build) overflowed the worker thread's stack.
-async fn ready_now<S: futures::Stream + ?Sized>(
-    mut stream: std::pin::Pin<&mut S>,
-) -> Option<S::Item> {
-    std::future::poll_fn(|cx| match stream.as_mut().poll_next(cx) {
-        std::task::Poll::Ready(item) => std::task::Poll::Ready(item),
-        std::task::Poll::Pending => std::task::Poll::Ready(None),
-    })
-    .await
 }
 
 /// Whether the room list has had an answer from the server in this state.
@@ -11924,7 +11917,9 @@ mod tests {
                 // the session loop does.
                 stream.ready.extend([round, round + 1000]);
                 assert!(stream.next().await.is_some());
-                while ready_now(std::pin::Pin::new(&mut stream)).await.is_some() {}
+                while let Some(Some(_)) =
+                    crate::wakers::next_now(std::pin::Pin::new(&mut stream)).await
+                {}
                 assert!(stream.ready.is_empty());
             }
             stream.chained
@@ -11934,6 +11929,109 @@ mod tests {
         assert_eq!(
             chained, 0,
             "the room list was polled with a waker that is not the loop's"
+        );
+    }
+
+    /// A waker whose clones are counted: each one kept anywhere is one more strong count
+    /// of its `Arc`. Its wakes are counted too, which nothing here needs to read.
+    #[derive(Default)]
+    struct Counted(std::sync::atomic::AtomicUsize);
+
+    impl std::task::Wake for Counted {
+        fn wake(self: std::sync::Arc<Self>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Polls `stream` until it has nothing, then `turns` times more, as the session loop's
+    /// turns for something else poll it; gives how many of the waker it was polled with
+    /// it kept over those turns.
+    fn kept_over_turns<S: futures::Stream + Unpin>(stream: &mut S, turns: usize) -> usize {
+        let counted = std::sync::Arc::new(Counted::default());
+        let waker = std::task::Waker::from(std::sync::Arc::clone(&counted));
+        let mut cx = std::task::Context::from_waker(&waker);
+        for _ in 0..10 {
+            if std::pin::Pin::new(&mut *stream)
+                .poll_next(&mut cx)
+                .is_pending()
+            {
+                break;
+            }
+        }
+        let before = std::sync::Arc::strong_count(&counted);
+        for _ in 0..turns {
+            assert!(
+                std::pin::Pin::new(&mut *stream)
+                    .poll_next(&mut cx)
+                    .is_pending()
+            );
+        }
+        std::sync::Arc::strong_count(&counted).saturating_sub(before)
+    }
+
+    const TURNS: usize = 50;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_state_of_the_sdk_keeps_no_waker_for_turns_of_the_loop_it_did_not_wake() {
+        let client = left::testing::Server::default().client().await;
+        let sync = SyncService::builder(client.clone()).build().await.unwrap();
+
+        // As the SDK hands it out (eyeball's `Subscriber`): a waker more on every turn
+        // while the state stays as it is. Not started, the sync stays idle.
+        let mut bare = sync.state();
+        let kept = kept_over_turns(&mut bare, TURNS);
+        assert!(kept >= TURNS, "the state kept {kept} wakers");
+
+        // Polled only when they woke, as the session loop polls them: the wrapper keeps
+        // the loop's waker once, the state one of the wrapper's (recovery's state may
+        // change meanwhile, which lets go of what it kept).
+        let mut state = crate::wakers::Woken::new(sync.state());
+        assert_eq!(kept_over_turns(&mut state, TURNS), 0);
+        assert!(state.kept() <= 1, "the state kept {} wakers", state.kept());
+        let mut recovery = crate::wakers::Woken::new(client.encryption().recovery().state_stream());
+        assert_eq!(kept_over_turns(&mut recovery, TURNS), 0);
+        assert!(
+            recovery.kept() <= 1,
+            "recovery's state kept {} wakers",
+            recovery.kept()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_room_list_keeps_no_waker_for_turns_of_the_loop_it_did_not_wake() {
+        let client = left::testing::Server {
+            joined: vec!["!a:localhost"],
+            ..Default::default()
+        }
+        .client()
+        .await;
+        let sync = SyncService::builder(client.clone()).build().await.unwrap();
+        let room_list = sync.room_list_service().all_rooms().await.unwrap();
+
+        // As the SDK hands it out: its page size (eyeball's `Subscriber`, polled on every
+        // poll of the list) keeps a waker more on every turn.
+        let (bare, controller) = room_list.entries_with_dynamic_adapters(ROOM_PAGE);
+        controller.set_filter(Box::new(new_filter_non_left()));
+        let mut bare = Box::pin(bare);
+        let kept = kept_over_turns(&mut bare, TURNS);
+        assert!(kept >= TURNS - 5, "the room list kept {kept} wakers");
+
+        // Polled only when it woke, as the session loop polls it.
+        let (entries, controller) = room_list.entries_with_dynamic_adapters(ROOM_PAGE);
+        controller.set_filter(Box::new(new_filter_non_left()));
+        let mut entries = crate::wakers::Woken::new(entries);
+        assert_eq!(kept_over_turns(&mut entries, TURNS), 0);
+        let settled = entries.kept();
+        assert_eq!(kept_over_turns(&mut entries, TURNS), 0);
+        // A stray wake would let the list be polled once more (and keep one more).
+        assert!(
+            entries.kept() <= settled + 2,
+            "the room list kept {} wakers, {settled} after its first turns",
+            entries.kept()
+        );
+        assert!(
+            settled < TURNS / 2,
+            "the room list kept {settled} wakers over its first turns"
         );
     }
 }

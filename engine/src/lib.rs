@@ -97,6 +97,7 @@ mod ui;
 mod upload;
 mod verify;
 mod video;
+mod wakers;
 
 // The terminal's and the OS's alone: `serve` and its clients, the desktop's portal and
 // window focus, the theme watch and the profile lock, the log file, the program's
