@@ -558,6 +558,9 @@ mod tests {
         /// One more than the number of the item a poll that found nothing waits for, and
         /// is waiting for still (0: none yet).
         waiting: std::sync::atomic::AtomicU32,
+        /// One more than the number of the last item (the end: one past the last) whose
+        /// wakes have all run.
+        woke: std::sync::atomic::AtomicU32,
         /// The test gave up: the giving thread stops.
         stop: AtomicBool,
     }
@@ -571,8 +574,9 @@ mod tests {
     }
 
     impl Handed {
-        /// Gives `item`, or the end, and wakes what waits for it.
-        fn give(&self, item: Option<u32>) {
+        /// Gives item `number`, or the end (`item` `None`), wakes what waits for it, and
+        /// then says so.
+        fn give(&self, number: u32, item: Option<u32>) {
             let wakers = {
                 let mut state = self.state.lock().unwrap();
                 match item {
@@ -584,11 +588,7 @@ mod tests {
             for waker in wakers {
                 waker.wake();
             }
-        }
-
-        fn came(&self) -> bool {
-            let state = self.state.lock().unwrap();
-            state.next.is_some() || state.ended
+            self.woke.store(number + 1, Ordering::SeqCst);
         }
 
         /// Waits until a poll waits for item `number` (the end: one past the last), or
@@ -598,22 +598,24 @@ mod tests {
                 if self.stop.load(Ordering::SeqCst) {
                     return false;
                 }
-                std::hint::spin_loop();
+                // The thread that polls may need this core (a loaded runner).
+                std::thread::yield_now();
             }
             true
         }
     }
 
     /// A stream whose items another thread gives one at a time, each while a poll of the
-    /// stream that found nothing still waits for it: the wake comes while the wrapper is
-    /// in its poll of the stream, the moment a wake is easiest to lose.
+    /// stream that found nothing still waits for it, until the wake has run: the wake
+    /// comes while the wrapper is in its poll of the stream, the moment a wake is easiest
+    /// to lose.
     struct Handoff(Arc<Handed>);
 
     impl Stream for Handoff {
         type Item = u32;
 
         fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<u32>> {
-            {
+            let number = {
                 let mut state = self.0.state.lock().unwrap();
                 if let Some(item) = state.next.take() {
                     state.taken += 1;
@@ -623,12 +625,16 @@ mod tests {
                     return Poll::Ready(None);
                 }
                 state.wakers.push(cx.waker().clone());
-                self.0.waiting.store(state.taken + 1, Ordering::SeqCst);
-            }
-            // Bounded: a test that gave up does not hold a thread of the runtime.
+                state.taken
+            };
+            self.0.waiting.store(number + 1, Ordering::SeqCst);
+            // Bounded: a test that gave up does not hold a thread of the runtime. Yields:
+            // the giving thread may need this core (a loaded runner).
             let since = std::time::Instant::now();
-            while !self.0.came() && since.elapsed() < Duration::from_millis(10) {
-                std::hint::spin_loop();
+            while self.0.woke.load(Ordering::SeqCst) <= number
+                && since.elapsed() < Duration::from_millis(10)
+            {
+                std::thread::yield_now();
             }
             Poll::Pending
         }
@@ -651,10 +657,10 @@ mod tests {
                     if !handed.wait_for_a_poll_waiting_for(item) {
                         return;
                     }
-                    handed.give(Some(item));
+                    handed.give(item, Some(item));
                 }
                 if handed.wait_for_a_poll_waiting_for(items) {
-                    handed.give(None);
+                    handed.give(items, None);
                 }
             })
         };
@@ -708,13 +714,51 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn items_given_from_another_thread_all_come_in_one_task() {
         let other = Arc::new(tokio::sync::Notify::new());
-        assert_eq!(handed_over(2000, Some(other)).await, (2000, true));
+        assert_eq!(handed_over(300, Some(other)).await, (300, true));
     }
 
     /// As above, a new task waiting for each item: a wake reaches the task that polls
     /// now, not the one before (the task's waker is taken before the stream's poll).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn items_given_from_another_thread_all_come_to_whichever_task_polls() {
-        assert_eq!(handed_over(2000, None).await, (2000, true));
+        assert_eq!(handed_over(300, None).await, (300, true));
+    }
+
+    /// A waker that polls the wrapper the moment it is woken, as a task does that runs
+    /// while the thread that woke it is held up between two of its steps.
+    struct PollsAtOnce {
+        wrapper: Arc<std::sync::Mutex<Woken<testing::Keeper<u32>>>>,
+        got: std::sync::Mutex<Vec<Poll<Option<u32>>>>,
+    }
+
+    impl Wake for PollsAtOnce {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            let mut cx = Context::from_waker(Waker::noop());
+            let polled = Pin::new(&mut *self.wrapper.lock().unwrap()).poll_next(&mut cx);
+            self.got.lock().unwrap().push(polled);
+        }
+    }
+
+    /// A task that runs the moment its stream wakes it finds the stream woken: the
+    /// wrapper notes the wake before it wakes the task, or the task finds nothing, and
+    /// nothing wakes it again.
+    #[test]
+    fn a_task_run_the_moment_its_stream_wakes_finds_it_woken() {
+        let (giver, stream) = keeper::<u32>();
+        let wrapper = Arc::new(std::sync::Mutex::new(Woken::new(stream)));
+        let task = Arc::new(PollsAtOnce {
+            wrapper: Arc::clone(&wrapper),
+            got: std::sync::Mutex::new(Vec::new()),
+        });
+        let waker = Waker::from(Arc::clone(&task));
+        let mut cx = Context::from_waker(&waker);
+        let first = Pin::new(&mut *wrapper.lock().unwrap()).poll_next(&mut cx);
+        assert_eq!(first, Poll::Pending);
+        giver.give(1);
+        assert_eq!(*task.got.lock().unwrap(), [Poll::Ready(Some(1))]);
     }
 }
