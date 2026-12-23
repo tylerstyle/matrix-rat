@@ -4158,6 +4158,21 @@ if (part("field")) {
   const userErr = boxErr(onUser.rect, await loginFieldCells("Username"));
   await phone.cmd("Input.insertText", { text: "alice" });
   await sleep(80);
+  // Record focusin relatedTarget across Username (field-line) -> Password (field-secret)
+  // to prove the new control is attached and focused before the old control is detached.
+  const loginFocusStart = await phone.eval(`(() => {
+    const startActive = document.activeElement?.id ?? null;
+    const events = [];
+    const onFocusIn = (e) => {
+      events.push({
+        target: e.target?.id ?? null,
+        relatedTarget: e.relatedTarget?.id ?? null,
+      });
+    };
+    window.__mrLoginFocusSwaps = { events, onFocusIn };
+    document.addEventListener('focusin', onFocusIn);
+    return startActive;
+  })()`);
   // Soft-keyboard Enter (beforeinput insertLineBreak) advances from Username to Password.
   await phone.eval(`(() => {
     const line = document.getElementById('field-line');
@@ -4165,6 +4180,12 @@ if (part("field")) {
     return true;
   })()`);
   await sleep(120);
+  const loginFocusSwaps = await phone.eval(`(() => {
+    const state = window.__mrLoginFocusSwaps;
+    delete window.__mrLoginFocusSwaps;
+    if (state) document.removeEventListener('focusin', state.onFocusIn);
+    return state ? state.events : [];
+  })()`);
   const onPass = await phone.fieldState();
   const passErr = boxErr(onPass.rect, await loginFieldCells("Password"));
   const passKb = await phone.keybarState();
@@ -4233,6 +4254,10 @@ if (part("field")) {
     onUser.mountedCount === 1 && onUser.ta === null && onUser.sec === null && onUser.passwordCount === 0 &&
     onUser.line?.type === "text" && onUser.line?.autocomplete === "username" && onUser.line?.enterHint === "next" &&
     onPass.activeId === "field-secret" && onPass.mountedCount === 1 &&
+    loginFocusStart === "field-line" &&
+    loginFocusSwaps.length === 1 &&
+    loginFocusSwaps[0].target === "field-secret" &&
+    loginFocusSwaps[0].relatedTarget === "field-line" &&
     onPass.ta === null && onPass.line === null && !onPass.sec?.hidden &&
     onPass.sec?.type === "password" && onPass.sec?.autocomplete === "current-password" &&
     onPass.sec?.autocorrect === "off" && onPass.sec?.autocapitalize === "off" &&
@@ -4244,7 +4269,7 @@ if (part("field")) {
     !!secDetached && !secDetached.connected && secDetached.value === "" &&
     secDetached.type === "text" && secDetached.placeholder === null &&
     secDetached.ariaLabel === null && secDetached.autocomplete === "off" && secDetached.disabled === true,
-    `loginRow=${loginKb.row}/${loginKb.rows}, compTop=${loginBoxBottom.compTop}, hasBottom=${loginBoxBottom.hasBottomBorder}, rectErr=(H:${homeErr.toFixed(1)},U:${userErr.toFixed(1)},P:${passErr.toFixed(1)}), home=${onHome.line?.type}/${onHome.line?.inputMode}, user=${onUser.activeId}/${onUser.line?.autocomplete}, pass=${onPass.activeId}/${onPass.sec?.autocomplete}, typedLen=${passTyped.sec?.valueLen}, left=${leftPass.activeId}/${leftPass.mountedCount}/pw=${leftPass.passwordCount}, secDetached=${JSON.stringify(secDetached)}`);
+    `loginRow=${loginKb.row}/${loginKb.rows}, compTop=${loginBoxBottom.compTop}, hasBottom=${loginBoxBottom.hasBottomBorder}, rectErr=(H:${homeErr.toFixed(1)},U:${userErr.toFixed(1)},P:${passErr.toFixed(1)}), home=${onHome.line?.type}/${onHome.line?.inputMode}, user=${onUser.activeId}/${onUser.line?.autocomplete}, pass=${onPass.activeId}/${onPass.sec?.autocomplete}, swap=${loginFocusStart}->${JSON.stringify(loginFocusSwaps)}, typedLen=${passTyped.sec?.valueLen}, left=${leftPass.activeId}/${leftPass.mountedCount}/pw=${leftPass.passwordCount}, secDetached=${JSON.stringify(secDetached)}`);
   await phone.close();
 
   // --- Candidate 4 (web3-ime): Safari post-compositionend Enter guard, 1-tick re-read &
@@ -4626,16 +4651,46 @@ if (part("kb")) {
   // keyboard stays up and the field keeps its focus (typed, and tapped without typing).
   await kb.cmd("Input.insertText", { text: "aa" });
   await kb.waitText("aa", 5000);
-  await kb.pressBar("palette", 71);
-  const o3Palette = await kb.waitText("Command palette", 5000);
-  const o3Listed = await kb.waitText("Line break", 5000);
-  const o3During = await fieldNow();
-  await kb.cmd("Input.insertText", { text: "line" });
-  await sleep(150);
-  await kb.key("Enter", "Enter", 13);
-  const o3Closed = await kb.waitGone("Command palette", 5000);
-  await sleep(150);
-  const o3After = await fieldNow();
+  // Record focusin relatedTarget across Composer (field-text) -> Palette (field-line) ->
+  // Composer (field-text) to prove attach+focus happens before detach on every swap.
+  const o3SwapStart = await kb.eval(`(() => {
+    const startActive = document.activeElement?.id ?? null;
+    const events = [];
+    const onFocusIn = (e) => {
+      events.push({
+        target: e.target?.id ?? null,
+        relatedTarget: e.relatedTarget?.id ?? null,
+      });
+    };
+    window.__mrO3FocusSwaps = { events, onFocusIn };
+    document.addEventListener('focusin', onFocusIn);
+    return startActive;
+  })()`);
+  let o3Swaps = [];
+  let o3Palette = false;
+  let o3Listed = false;
+  let o3During = {};
+  let o3Closed = false;
+  let o3After = {};
+  try {
+    await kb.pressBar("palette", 71);
+    o3Palette = await kb.waitText("Command palette", 5000);
+    o3Listed = await kb.waitText("Line break", 5000);
+    o3During = await fieldNow();
+    await kb.cmd("Input.insertText", { text: "line" });
+    await sleep(150);
+    await kb.key("Enter", "Enter", 13);
+    o3Closed = await kb.waitGone("Command palette", 5000);
+    await sleep(150);
+    o3After = await fieldNow();
+  } finally {
+    o3Swaps = await kb.eval(`(() => {
+      const state = window.__mrO3FocusSwaps;
+      delete window.__mrO3FocusSwaps;
+      if (state) document.removeEventListener('focusin', state.onFocusIn);
+      return state ? state.events : [];
+    })()`);
+  }
   await kb.cmd("Input.insertText", { text: "bb" });
   await sleep(150);
   await kb.pressBar("palette", 72);
@@ -4650,10 +4705,14 @@ if (part("kb")) {
     o3Palette && o3Listed && o3During.active === "field-line" &&
     o3During.type === "search" && o3During.inputMode === "search" &&
     !o3During.hasSecret && o3During.passwordCount === 0 &&
+    o3SwapStart === "field-text" &&
+    o3Swaps.length === 2 &&
+    o3Swaps[0].target === "field-line" && o3Swaps[0].relatedTarget === "field-text" &&
+    o3Swaps[1].target === "field-text" && o3Swaps[1].relatedTarget === "field-line" &&
     o3Closed && o3After.value === "aa\n" && o3After.start === 3 && o3After.active === "field-text" &&
     !!o3Row && o3Closed2 && o3Tapped.value === "aa\nbb\n" && o3Tapped.start === 6 &&
     o3Tapped.active === "field-text",
-    `during=${o3During.active}/${o3During.type}/${o3During.inputMode}/sec=${o3During.hasSecret}, typed=${JSON.stringify(o3After.value)}@${o3After.start}/${o3After.active}, tapped=${JSON.stringify(o3Tapped.value)}@${o3Tapped.start}/${o3Tapped.active}`);
+    `during=${o3During.active}/${o3During.type}/${o3During.inputMode}/sec=${o3During.hasSecret}, swaps=${o3SwapStart}->${JSON.stringify(o3Swaps)}, typed=${JSON.stringify(o3After.value)}@${o3After.start}/${o3After.active}, tapped=${JSON.stringify(o3Tapped.value)}@${o3Tapped.start}/${o3Tapped.active}`);
 
   // O4: typed text, a word selected by a long press, the keyboard closed by a tap on a
   // message, then the menu's Line break: at the caret the field had, not at the start.
