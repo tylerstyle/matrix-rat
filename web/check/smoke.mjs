@@ -3248,10 +3248,44 @@ if (part("demo")) {
     const openState = await phoneEmoji.eval(`(() => {
       const ov = document.getElementById('emoji-overlay');
       const s = document.getElementById('emoji-search');
+      const cell = ov?.querySelector('.mr-ep-cell');
+      const secHead = ov?.querySelector('.mr-ep-sec-head');
+      const tabs = document.getElementById('emoji-tabs');
+      const tabBtns = tabs ? [...tabs.querySelectorAll('.mr-ep-tab')] : [];
+      const lastTab = tabBtns.at(-1);
+      const tabsRect = tabs?.getBoundingClientRect();
+      const lastTabRect = lastTab?.getBoundingClientRect();
       return {
         open: !!ov && !ov.hidden,
         sheet: !!ov && ov.classList.contains('mr-ep-sheet'),
         searchFocused: document.activeElement === s,
+        cellUserSelect: cell ? getComputedStyle(cell).userSelect : null,
+        secHeadUserSelect: secHead ? getComputedStyle(secHead).userSelect : null,
+        searchUserSelect: s ? getComputedStyle(s).userSelect : null,
+        tabsCount: tabBtns.length,
+        tabsScrollW: tabs ? tabs.scrollWidth : -1,
+        tabsClientW: tabs ? tabs.clientWidth : -1,
+        lastTabFits: !!tabsRect && !!lastTabRect && lastTabRect.right <= tabsRect.right + 0.5,
+      };
+    })()`);
+    // Resize open bottom sheet to landscape (844x390, mobile: true) and verify responsive
+    // column count, compact cell size, and >= 2 visible rows in #emoji-scroll.
+    await phoneEmoji.cmd("Emulation.setDeviceMetricsOverride", {
+      width: 844, height: 390, deviceScaleFactor: 2, mobile: true,
+    });
+    await sleep(150);
+    const landscapeState = await phoneEmoji.eval(`(() => {
+      const grid = document.querySelector('#emoji-overlay .mr-ep-grid');
+      const sc = document.getElementById('emoji-scroll');
+      const cells = grid ? [...grid.querySelectorAll('.mr-ep-cell')] : [];
+      if (!grid || !sc || cells.length === 0) return { cols: 0, cellW: 0, cellH: 0, scrollH: 0 };
+      const firstRect = cells[0].getBoundingClientRect();
+      const cols = cells.filter((c) => Math.abs(c.getBoundingClientRect().top - firstRect.top) < 2).length;
+      return {
+        cols,
+        cellW: firstRect.width,
+        cellH: firstRect.height,
+        scrollH: sc.clientHeight,
       };
     })()`);
     await phoneEmoji.eval(`(() => {
@@ -3261,12 +3295,78 @@ if (part("demo")) {
     })()`);
     await sleep(120);
     const stayedOpen = await phoneEmoji.eval(`!document.getElementById('emoji-overlay').hidden`);
+    // Scroll down via a later category tab, close, reopen, and verify scrollTop resets to 0
+    // with the first tab active (F12a), and verify hover rules are gated by (hover: hover) (F12b).
+    const scrolledTab = await phoneEmoji.eval(`(() => {
+      const tabs = [...document.querySelectorAll('#emoji-tabs .mr-ep-tab')];
+      const target = tabs.find((b) => (b.getAttribute('aria-label') || '').includes('Animals')) || tabs[3];
+      if (!target) return { clicked: false, scrollTop: 0 };
+      target.click();
+      return { clicked: true, label: target.getAttribute('aria-label') || '', scrollTop: 0 };
+    })()`);
+    await sleep(150);
+    scrolledTab.scrollTop = await phoneEmoji.eval(`document.getElementById('emoji-scroll')?.scrollTop ?? -1`);
     await phoneEmoji.eval(`document.getElementById('emoji-close')?.click()`);
     await sleep(120);
     const closedByDone = await phoneEmoji.eval(`document.getElementById('emoji-overlay').hidden === true`);
-    ok("phone emoji sheet: opens unfocused (.mr-ep-sheet), compose tap stays open for multi-insert, Done closes",
-      openState.open && openState.sheet && !openState.searchFocused && stayedOpen && closedByDone,
-      JSON.stringify({ openState, stayedOpen, closedByDone }));
+    await phoneEmoji.key("e", "KeyE", 69, 1);
+    await sleep(150);
+    const reopenState = await phoneEmoji.eval(`(() => {
+      const ov = document.getElementById('emoji-overlay');
+      const sc = document.getElementById('emoji-scroll');
+      const tabs = [...document.querySelectorAll('#emoji-tabs .mr-ep-tab')];
+      const first = tabs[0];
+      const hoverAudit = { tabInHover: 0, tabOutside: 0, cellInHover: 0, cellOutside: 0 };
+      const walk = (rules, inHover) => {
+        for (const r of rules) {
+          if (r.type === CSSRule.MEDIA_RULE) {
+            const cond = r.conditionText || r.media?.mediaText || '';
+            walk(r.cssRules, inHover || /\\(\\s*hover\\s*:\\s*hover\\s*\\)/.test(cond));
+          } else if (r.type === CSSRule.STYLE_RULE) {
+            const sel = r.selectorText || '';
+            if (sel.includes('.mr-ep-tab:hover')) {
+              if (inHover) hoverAudit.tabInHover++;
+              else hoverAudit.tabOutside++;
+            }
+            if (sel.includes('.mr-ep-cell:hover')) {
+              if (inHover) hoverAudit.cellInHover++;
+              else hoverAudit.cellOutside++;
+            }
+          }
+        }
+      };
+      for (const sheet of document.styleSheets) {
+        try { walk(sheet.cssRules, false); } catch {}
+      }
+      return {
+        open: !!ov && !ov.hidden,
+        scrollTop: sc ? sc.scrollTop : -1,
+        firstActive: !!first && first.classList.contains('active') && first.getAttribute('aria-selected') === 'true',
+        hoverAudit,
+      };
+    })()`);
+    await phoneEmoji.eval(`document.getElementById('emoji-close')?.click()`);
+    await sleep(120);
+    const closedAgain = await phoneEmoji.eval(`document.getElementById('emoji-overlay').hidden === true`);
+    ok("phone emoji sheet: opens unfocused (.mr-ep-sheet), portrait tabs fit, disables grid selection, scales in landscape, compose tap stays open, Done closes, reopen resets scrollTop, touch hover gated",
+      openState.open && openState.sheet && !openState.searchFocused
+        && openState.cellUserSelect === "none"
+        && openState.secHeadUserSelect === "none"
+        && openState.searchUserSelect === "text"
+        && openState.tabsCount > 0
+        && openState.tabsScrollW <= openState.tabsClientW + 1
+        && openState.lastTabFits
+        && landscapeState.cols >= 10
+        && landscapeState.cellW > 0 && landscapeState.cellW <= 64
+        && landscapeState.cellH > 0 && landscapeState.cellH <= 64
+        && landscapeState.scrollH >= landscapeState.cellH * 1.9
+        && stayedOpen && closedByDone
+        && scrolledTab.clicked && scrolledTab.scrollTop > 0
+        && reopenState.open && reopenState.scrollTop === 0 && reopenState.firstActive
+        && reopenState.hoverAudit.tabInHover > 0 && reopenState.hoverAudit.tabOutside === 0
+        && reopenState.hoverAudit.cellInHover > 0 && reopenState.hoverAudit.cellOutside === 0
+        && closedAgain,
+      JSON.stringify({ openState, landscapeState, stayedOpen, scrolledTab, closedByDone, reopenState, closedAgain }));
   } finally {
     await phoneEmoji.close();
   }
@@ -5975,6 +6075,93 @@ if (part("kb")) {
     findState.type === "search" && findState.inputMode === "search" &&
     findState.enterHint === "search" && !findState.hasSecret && findState.passwordCount === 0,
     `state=${JSON.stringify(findState)}`);
+
+  // Phone Round 1 F2: "Find a room" from focused composer keeps #field-line focused
+  // (Gboard Go / beforeinput insertLineBreak, key bar ↵, and tapping the palette row),
+  // typing filters rooms without an extra tap, Palette -> Esc and Palette -> Find in room
+  // -> Esc preserve #field-line focus, and blurring #field-line keeps Palette -> Esc blurred.
+  const isFilterRooms = (s) => s.active === "field-line" && s.placeholder === "Filter rooms" &&
+    s.type === "search" && s.inputMode === "search" && !s.hasSecret && s.passwordCount === 0;
+  const openFindARoomPalette = async (id) => {
+    await kb.pressBar("palette", id);
+    await kb.waitText("Command palette", 5000);
+    await kb.cmd("Input.insertText", { text: "find a room" });
+    await kb.waitText("Find a room", 5000);
+    await sleep(100);
+  };
+  await tapComposer(125);
+  await openFindARoomPalette(126);
+  await kb.eval(`(() => {
+    const el = document.getElementById('field-line');
+    el.dispatchEvent(new InputEvent('beforeinput', { inputType: 'insertLineBreak', cancelable: true, bubbles: true }));
+    return true;
+  })()`);
+  await kb.waitGone("Command palette", 5000);
+  await sleep(150);
+  const f2GoState = await fieldNow();
+  await kb.cmd("Input.insertText", { text: "design" });
+  await kb.waitGone("off-topic", 5000);
+  const f2FilteredVal = (await fieldNow()).value;
+  await kb.key("Escape", "Escape", 27); // clear filter
+  await sleep(100);
+  await kb.key("Escape", "Escape", 27); // back to open room composer
+  await kb.waitText("3 Message", 5000);
+  await tapComposer(127);
+
+  await openFindARoomPalette(128);
+  await kb.pressBar("enter", 129);
+  await kb.waitGone("Command palette", 5000);
+  await sleep(150);
+  const f2BarState = await fieldNow();
+  await kb.key("Escape", "Escape", 27);
+  await kb.waitText("3 Message", 5000);
+  await tapComposer(130);
+
+  await openFindARoomPalette(131);
+  const f2RowPt = await kb.find("Find a room");
+  if (f2RowPt) await kb.tap(f2RowPt[0], f2RowPt[1], 132);
+  await kb.waitGone("Command palette", 5000);
+  await sleep(150);
+  const f2TapState = await fieldNow();
+
+  // From focused rooms filter -> Palette -> Esc preserves #field-line focus.
+  await kb.pressBar("palette", 133);
+  await kb.waitText("Command palette", 5000);
+  await kb.key("Escape", "Escape", 27);
+  await kb.waitGone("Command palette", 5000);
+  await sleep(150);
+  const f2PalEscState = await fieldNow();
+
+  // From focused rooms filter -> Palette -> "Find in this room" -> Esc preserves #field-line focus.
+  const f2FindOpen = await openFromPalette("find in this room", " Find ", 134);
+  await sleep(100);
+  const f2FindState = await fieldNow();
+  await kb.key("Escape", "Escape", 27);
+  await kb.waitGone(" Find ", 5000);
+  await sleep(150);
+  const f2FindEscState = await fieldNow();
+
+  // After explicit blur on #field-line (hiding Gboard), Palette -> Esc stays blurred.
+  await kb.eval("document.getElementById('field-line').blur(); true");
+  await sleep(150);
+  await kb.pressBar("palette", 135);
+  await kb.waitText("Command palette", 5000);
+  await kb.key("Escape", "Escape", 27);
+  await kb.waitGone("Command palette", 5000);
+  await sleep(150);
+  const f2BlurEscState = await fieldNow();
+  // Return to the open room with composer focused for subsequent checks.
+  await kb.key("Escape", "Escape", 27);
+  await kb.waitText("3 Message", 5000);
+  await tapComposer(136);
+  ok("Phone Round 1 F2: Find a room keeps #field-line focused (Go, key bar ↵, tap), Palette/Search Esc preserve focus, and blur stays closed",
+    isFilterRooms(f2GoState) && f2FilteredVal === "design" &&
+    isFilterRooms(f2BarState) && !!f2RowPt && isFilterRooms(f2TapState) &&
+    isFilterRooms(f2PalEscState) &&
+    f2FindOpen && f2FindState.active === "field-line" && f2FindState.placeholder === "Find in room" &&
+    isFilterRooms(f2FindEscState) &&
+    notFieldId(f2BlurEscState.active),
+    `go=${JSON.stringify(f2GoState)}, val=${JSON.stringify(f2FilteredVal)}, bar=${f2BarState.active}/${f2BarState.placeholder}, tap=${f2TapState.active}/${f2TapState.placeholder}, palEsc=${f2PalEscState.active}/${f2PalEscState.placeholder}, find=${f2FindState.active}/${f2FindState.placeholder}, findEsc=${f2FindEscState.active}/${f2FindEscState.placeholder}, blurEsc=${f2BlurEscState.active || "-"}`);
 
   await kb.size(390, 844, true);
   await sleep(250);
@@ -16293,7 +16480,11 @@ if (sessionUrl && part("emoji-web")) {
       const toggle = ov.querySelector('.mr-ep-pack-toggle');
       const img = ov.querySelector('.mr-ep-emote-img');
       if (!toggle || !img || !img.complete || img.naturalWidth <= 0) return false;
-      return img.src.startsWith('blob:') && getComputedStyle(img).objectFit === 'contain';
+      const r = img.getBoundingClientRect();
+      return img.src.startsWith('blob:')
+        && getComputedStyle(img).objectFit === 'contain'
+        && r.width > 0 && r.width <= 36
+        && r.height > 0 && r.height <= 36;
     })()`), 20000);
     // Scroll into "Big Smoke Pack" (first to the section header, then mid-pack after a
     // frame) and check DOM <img> bound + fallbacks.
@@ -16381,11 +16572,37 @@ if (sessionUrl && part("emoji-web")) {
       return window.__ewScrollCount ?? -1;
     })()`);
     const distinctSrcs = betaState.srcs.every((src) => src.startsWith("blob:") && !alphaState.srcs.includes(src));
+    await emotePage.cmd("Emulation.setDeviceMetricsOverride", {
+      width: 844, height: 390, deviceScaleFactor: 2, mobile: true,
+    });
+    await emotePage.cmd("Emulation.setTouchEmulationEnabled", {
+      enabled: true, configuration: "mobile", maxTouchPoints: 2,
+    });
+    const landscapeEmote = await pollEval(() => emotePage.eval(`(() => {
+      const ov = document.getElementById('emoji-overlay');
+      const img = ov?.querySelector('img.mr-ep-emote-img');
+      if (!ov || ov.hidden || !ov.classList.contains('mr-ep-sheet') || !img || !img.complete) return false;
+      const r = img.getBoundingClientRect();
+      return r.width > 0 && r.width <= 36 && r.height > 0 && r.height <= 36;
+    })()`), 5000);
+    const landscapeEmoteInfo = await emotePage.eval(`(() => {
+      const ov = document.getElementById('emoji-overlay');
+      const img = ov?.querySelector('img.mr-ep-emote-img');
+      const r = img?.getBoundingClientRect();
+      return {
+        sheet: !!ov && ov.classList.contains('mr-ep-sheet'),
+        w: r ? r.width : 0,
+        h: r ? r.height : 0,
+      };
+    })()`);
     await emotePage.key("Escape", "Escape", 27);
 
     ok("emoji-web: custom emoji renders as square blob: <img> in timeline and #emoji-overlay",
       !!timelineEmote && !!pickerEmote,
       `timeline=${!!timelineEmote}, picker=${!!pickerEmote}`);
+    ok("emoji-web: custom emoji image stays capped (<= 36px) in landscape phone sheet",
+      !!landscapeEmote,
+      JSON.stringify(landscapeEmoteInfo));
     ok("emoji-web: large 260-emoji pack bounds mounted <img> tiles to <= 128 with fallbacks",
       !!midPackBound && boundCounts.imgs > 0 && boundCounts.imgs <= 128 && boundCounts.fbs > 0,
       JSON.stringify(boundCounts));

@@ -2728,6 +2728,99 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn active_room_filter_keeps_focus_while_passive_still_blurs() {
+        let target = |kind, label, focused, auto_focus| FieldTarget {
+            kind,
+            label,
+            focused,
+            auto_focus,
+        };
+        let composer = target(TextKind::Composer, "Message", true, false);
+        let palette = target(
+            TextKind::Line(LineKind::Search),
+            "Find a command",
+            true,
+            true,
+        );
+        let search = target(TextKind::Line(LineKind::Search), "Find in room", true, true);
+        let filter_active = target(TextKind::Line(LineKind::Search), "Filter rooms", true, true);
+        let filter_passive = target(
+            TextKind::Line(LineKind::Search),
+            "Filter rooms",
+            true,
+            false,
+        );
+        let info_filter = target(TextKind::Line(LineKind::Search), "Filter", true, false);
+        let tap_other = GestureFocus::GridTap {
+            tapped_text_hit: false,
+        };
+
+        // Palette -> active RoomFilter under Preserve (Gboard Go), KeyOrBar (↵ / Esc),
+        // and GridTap (tapping the palette row) keeps #field-line focused without blurring.
+        for gesture in [GestureFocus::Preserve, GestureFocus::KeyOrBar, tap_other] {
+            assert!(!should_blur_after_gesture(
+                Some(palette),
+                Some(filter_active),
+                gesture,
+                true
+            ));
+            assert_eq!(
+                field_focus_plan(Some(palette), Some(filter_active), gesture, true),
+                FieldFocusPlan::Keep,
+                "gesture={gesture:?}"
+            );
+        }
+
+        // Search -> active RoomFilter under KeyOrBar (Esc) keeps #field-line focused.
+        assert!(!should_blur_after_gesture(
+            Some(search),
+            Some(filter_active),
+            GestureFocus::KeyOrBar,
+            true
+        ));
+        assert_eq!(
+            field_focus_plan(
+                Some(search),
+                Some(filter_active),
+                GestureFocus::KeyOrBar,
+                true
+            ),
+            FieldFocusPlan::Keep
+        );
+
+        // Composer or passive RoomFilter -> active RoomFilter under KeyOrBar (Ctrl-K)
+        // focuses #field-line even when DOM focus started closed.
+        for before in [composer, filter_passive] {
+            assert_eq!(
+                field_focus_plan(
+                    Some(before),
+                    Some(filter_active),
+                    GestureFocus::KeyOrBar,
+                    false
+                ),
+                FieldFocusPlan::Focus,
+                "before={before:?}"
+            );
+        }
+
+        // Passive RoomFilter ("Close chat" / after blur) and Room info "Filter" from
+        // Palette STILL blur.
+        for passive in [filter_passive, info_filter] {
+            for gesture in [GestureFocus::Preserve, GestureFocus::KeyOrBar, tap_other] {
+                assert!(
+                    should_blur_after_gesture(Some(palette), Some(passive), gesture, true),
+                    "passive={passive:?}, gesture={gesture:?}"
+                );
+                assert_eq!(
+                    field_focus_plan(Some(palette), Some(passive), gesture, true),
+                    FieldFocusPlan::Release,
+                    "passive={passive:?}, gesture={gesture:?}"
+                );
+            }
+        }
+    }
+
     // --- Phase 3, D5: "Enter on phones" ------------------------------------------------
 
     #[test]

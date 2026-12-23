@@ -20,6 +20,15 @@ pub fn use_sheet_layout(coarse_pointer: bool, viewport_w: f64) -> bool {
         || (viewport_w.is_finite() && viewport_w > 0.0 && viewport_w < SHEET_MAX_VIEWPORT_WIDTH)
 }
 
+/// Expected column count for the responsive phone bottom-sheet grid
+/// (`repeat(auto-fill, minmax(46px, 1fr))` with `5px` gap).
+pub fn sheet_grid_columns(grid_width_px: f64) -> usize {
+    if !grid_width_px.is_finite() || grid_width_px <= 0.0 {
+        return 7;
+    }
+    ((grid_width_px + 5.0) / (46.0 + 5.0)).floor().max(1.0) as usize
+}
+
 /// Clamps the desktop `#emoji-overlay` popover inside the viewport near its composer
 /// anchor (Compose mode) or target message anchor (React mode).
 pub fn clamp_popover_pos(
@@ -183,6 +192,13 @@ pub fn is_regional_indicator_flag(glyph: &str) -> bool {
     ('\u{1F1E6}'..='\u{1F1FF}').contains(&a) && ('\u{1F1E6}'..='\u{1F1FF}').contains(&b)
 }
 
+/// True when `glyph` contains a Unicode Fitzpatrick skin-tone modifier (U+1F3FB..=U+1F3FF).
+pub fn has_skin_tone_modifier(glyph: &str) -> bool {
+    glyph
+        .chars()
+        .any(|c| ('\u{1F3FB}'..='\u{1F3FF}').contains(&c))
+}
+
 /// Decides whether a Unicode emoji should be hidden from the browser picker.
 ///
 /// Fails open whenever probing is unavailable or the `.notdef` baseline is blank, and
@@ -190,6 +206,7 @@ pub fn is_regional_indicator_flag(glyph: &str) -> bool {
 pub fn should_hide_glyph(
     glyph: &str,
     tofu_baseline: Option<&GlyphProbe>,
+    double_tofu_baseline: Option<&GlyphProbe>,
     probe: Option<&GlyphProbe>,
     single_em_w: f64,
     rendered_w: f64,
@@ -209,7 +226,10 @@ pub fn should_hide_glyph(
     if sample == tofu {
         return true;
     }
-    if glyph.contains('\u{200D}')
+    if double_tofu_baseline.is_some_and(|dt| dt.ink_pixels > 0 && sample == dt) {
+        return true;
+    }
+    if (glyph.contains('\u{200D}') || has_skin_tone_modifier(glyph))
         && single_em_w.is_finite()
         && single_em_w > 0.0
         && rendered_w.is_finite()
@@ -383,6 +403,22 @@ mod tests {
     }
 
     #[test]
+    fn sheet_grid_columns_scales_from_portrait_to_landscape() {
+        // Portrait phones (375..=412 px viewport minus 20 px scroll padding = 355..=392 px).
+        assert_eq!(sheet_grid_columns(355.0), 7);
+        assert_eq!(sheet_grid_columns(370.0), 7);
+        assert_eq!(sheet_grid_columns(392.0), 7);
+        // Landscape phones.
+        assert_eq!(sheet_grid_columns(780.0), 15);
+        assert_eq!(sheet_grid_columns(895.0), 17);
+        // Degenerate inputs fall back to 7.
+        assert_eq!(sheet_grid_columns(0.0), 7);
+        assert_eq!(sheet_grid_columns(-10.0), 7);
+        assert_eq!(sheet_grid_columns(f64::NAN), 7);
+        assert_eq!(sheet_grid_columns(f64::INFINITY), 7);
+    }
+
+    #[test]
     fn tofu_filter_hides_notdef_keeps_ink_preserves_flags_and_fails_open() {
         let mut tofu_buf = solid_rgba(16, 16, [0, 0, 0, 0]);
         // Draw a small box outline for `.notdef` tofu baseline.
@@ -394,8 +430,21 @@ mod tests {
                 }
             }
         }
+        let mut double_tofu_buf = solid_rgba(16, 16, [0, 0, 0, 0]);
+        for x_off in [1u32, 9u32] {
+            for y in 2..14u32 {
+                for x in x_off..x_off + 6 {
+                    if x == x_off || x == x_off + 5 || y == 2 || y == 13 {
+                        let i = ((y * 16 + x) * 4) as usize;
+                        double_tofu_buf[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
+                    }
+                }
+            }
+        }
         let tofu = probe_from_rgba(&tofu_buf, 16, 16);
+        let double_tofu = probe_from_rgba(&double_tofu_buf, 16, 16);
         let identical = probe_from_rgba(&tofu_buf, 16, 16);
+        let double_identical = probe_from_rgba(&double_tofu_buf, 16, 16);
         let blank = probe_from_rgba(&solid_rgba(16, 16, [0, 0, 0, 0]), 16, 16);
         let distinct = probe_from_rgba(&solid_rgba(16, 16, [255, 200, 0, 255]), 16, 16);
 
@@ -403,6 +452,7 @@ mod tests {
         assert!(should_hide_glyph(
             "\u{1FAEB}",
             Some(&tofu),
+            Some(&double_tofu),
             Some(&identical),
             20.0,
             20.0
@@ -410,15 +460,27 @@ mod tests {
         assert!(should_hide_glyph(
             "\u{1FAEB}",
             Some(&tofu),
+            Some(&double_tofu),
             Some(&blank),
             20.0,
             20.0
+        ));
+
+        // Double `.notdef` box pair (`[X][X]`) is hidden even when narrower than 1.75 em.
+        assert!(should_hide_glyph(
+            "\u{1FAF9}\u{1F3FB}",
+            Some(&tofu),
+            Some(&double_tofu),
+            Some(&double_identical),
+            20.0,
+            23.0
         ));
 
         // Distinct colored glyph stays visible.
         assert!(!should_hide_glyph(
             "😀",
             Some(&tofu),
+            Some(&double_tofu),
             Some(&distinct),
             20.0,
             22.0
@@ -429,6 +491,7 @@ mod tests {
         assert!(should_hide_glyph(
             zwj,
             Some(&tofu),
+            Some(&double_tofu),
             Some(&distinct),
             20.0,
             40.0
@@ -436,9 +499,31 @@ mod tests {
         assert!(!should_hide_glyph(
             zwj,
             Some(&tofu),
+            Some(&double_tofu),
             Some(&distinct),
             20.0,
             24.0
+        ));
+
+        // Uncomposed wide skin-tone fallback (`[base][swatch]`) is hidden; normal toned emoji stays.
+        let toned = "\u{1FAF9}\u{1F3FB}";
+        assert!(has_skin_tone_modifier(toned));
+        assert!(!has_skin_tone_modifier("😀"));
+        assert!(should_hide_glyph(
+            toned,
+            Some(&tofu),
+            Some(&double_tofu),
+            Some(&distinct),
+            20.0,
+            40.0
+        ));
+        assert!(!should_hide_glyph(
+            "👍🏻",
+            Some(&tofu),
+            Some(&double_tofu),
+            Some(&distinct),
+            20.0,
+            22.0
         ));
 
         // Regional-indicator flags are ALWAYS preserved even if probe matches tofu or blank.
@@ -448,6 +533,7 @@ mod tests {
         assert!(!should_hide_glyph(
             "🇺🇸",
             Some(&tofu),
+            Some(&double_tofu),
             Some(&identical),
             20.0,
             20.0
@@ -455,6 +541,7 @@ mod tests {
         assert!(!should_hide_glyph(
             "🇩🇪",
             Some(&tofu),
+            Some(&double_tofu),
             Some(&blank),
             20.0,
             20.0
@@ -464,6 +551,7 @@ mod tests {
         assert!(!should_hide_glyph(
             "\u{1FAEB}",
             None,
+            Some(&double_tofu),
             Some(&identical),
             20.0,
             20.0
@@ -471,6 +559,7 @@ mod tests {
         assert!(!should_hide_glyph(
             "\u{1FAEB}",
             Some(&tofu),
+            Some(&double_tofu),
             None,
             20.0,
             20.0
@@ -478,7 +567,8 @@ mod tests {
         assert!(!should_hide_glyph(
             "\u{1FAEB}",
             Some(&blank),
-            Some(&blank),
+            Some(&double_tofu),
+            Some(&double_identical),
             20.0,
             20.0
         ));
