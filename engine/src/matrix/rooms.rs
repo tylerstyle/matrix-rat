@@ -2481,6 +2481,13 @@ impl Timelines {
             },
             MatrixCmd::FetchAvatar { url } => self.media.fetch_avatar(url),
             MatrixCmd::FetchEmotePicture { url } => self.media.fetch_emote(url),
+            MatrixCmd::FetchAnimation {
+                key,
+                media,
+                size,
+                viewer,
+                job,
+            } => self.media.fetch_animation(key, *media, size, viewer, job),
             MatrixCmd::LinkPreview { url } => self.previews.fetch(url),
             MatrixCmd::FetchImage {
                 key,

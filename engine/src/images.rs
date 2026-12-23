@@ -9,18 +9,23 @@
 //! The types, the sizes and decoding are here. Asking the terminal what it can draw is in
 //! [`detect`]; the cache, with what the terminal is sent (ratatui-image's encodings,
 //! made on a thread of their own for the viewer), is in [`store`]; the blurred preview of
-//! a picture that is not there yet is in [`blurhash`].
+//! a picture that is not there yet is in [`blurhash`]; the frames of one that moves are
+//! made in [`animation`].
 
 // The bytes come from a file of someone else's: they are read with `get` and the like,
 // and an index or slice that cannot fail says why.
 #![cfg_attr(not(test), warn(clippy::indexing_slicing))]
 
+pub mod animation;
 #[cfg(feature = "bench-pictures")]
 pub mod bench;
 mod blurhash;
+pub(crate) mod demo;
 #[cfg(not(target_family = "wasm"))]
 mod detect;
 pub(crate) mod halfblocks;
+#[cfg(test)]
+pub(crate) mod kitty_model;
 mod store;
 
 #[cfg(any(not(target_family = "wasm"), test, feature = "bench-pictures"))]
@@ -37,18 +42,22 @@ use matrix_sdk::ruma::events::room::MediaSource;
 use crate::model::{ImageInfo, ImageSource, MediaRef};
 use crate::platform::Platform;
 
+#[cfg(not(target_family = "wasm"))]
+pub use animation::prepare as prepare_animation;
+pub use animation::{Animation, Job, Refused};
 pub use blurhash::BlurHash;
+pub use demo::DEMO_ANIMATION_PIXELS;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use detect::{in_multiplexer, placeholders_broken};
 #[cfg(target_family = "wasm")]
 pub use store::SlicedProtocol;
+#[cfg(not(target_family = "wasm"))]
+pub use store::{ANIMATIONS_AT_ONCE, ANIMATIONS_MOST, EncodeDone, NATIVE_ENCODE_PER_FRAME};
 pub use store::{
     AvatarKind, AvatarPlacement, AvatarScaleError, BROWSER_ENCODE_PER_FRAME, Encoded, ImageStore,
-    PictureKind, PicturePlacement, ViewerContent,
+    MotionBadge, PictureKind, PicturePlacement, ViewerContent,
 };
 pub(crate) use store::{BrowserAvatarGuard, SavedAvatarCell};
-#[cfg(not(target_family = "wasm"))]
-pub use store::{EncodeDone, NATIVE_ENCODE_PER_FRAME};
 
 /// The largest picture drawn between messages, in cells.
 pub const MAX_COLS: u16 = 40;
@@ -601,6 +610,8 @@ pub struct Decoded {
     pub pixels: Pixels,
     /// Pixel size of the file before scaling down.
     pub original: (u32, u32),
+    /// The file is of a kind that can have more than one frame (see [`animation`]).
+    pub moves: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -824,7 +835,11 @@ fn decode_jpeg_scaled(
         (orig_w, orig_h)
     };
     let pixels = Arc::new(DynamicImage::ImageRgba8(image.into_rgba8()));
-    Ok(Decoded { pixels, original })
+    Ok(Decoded {
+        pixels,
+        original,
+        moves: false,
+    })
 }
 
 /// [`decode`] with explicit [`DecodeLimits`], so browser and native limits are both
@@ -903,7 +918,11 @@ pub fn decode_with_limits(
     };
     // One pixel format from here on.
     let pixels = Arc::new(DynamicImage::ImageRgba8(image.into_rgba8()));
-    Ok(Decoded { pixels, original })
+    Ok(Decoded {
+        pixels,
+        original,
+        moves: animation::may_move(bytes),
+    })
 }
 
 /// The picture of the demo data: a palette, warm to cool, light at the top.
@@ -956,6 +975,8 @@ pub fn decode_avatar(bytes: &[u8]) -> Result<Decoded, String> {
     Ok(Decoded {
         pixels: Arc::new(square),
         original: decoded.original,
+        // Room pictures stay still.
+        moves: false,
     })
 }
 
@@ -1083,6 +1104,7 @@ pub mod testing {
         Decoded {
             pixels: Arc::new(demo_picture(width, height)),
             original: (width, height),
+            moves: false,
         }
     }
 
@@ -1252,7 +1274,7 @@ mod tests {
     }
 
     /// One chunk of a PNG file: its length, its type and data, and their checksum.
-    fn png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+    pub(super) fn png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
         let mut chunk = (data.len() as u32).to_be_bytes().to_vec();
         chunk.extend(kind);
         chunk.extend(data);
@@ -1262,7 +1284,7 @@ mod tests {
     }
 
     /// The chunks of a PNG file as (type, data).
-    fn png_chunks(file: &[u8]) -> Vec<([u8; 4], Vec<u8>)> {
+    pub(super) fn png_chunks(file: &[u8]) -> Vec<([u8; 4], Vec<u8>)> {
         let mut chunks = Vec::new();
         let mut at = 8;
         while at + 8 <= file.len() {
@@ -1274,13 +1296,13 @@ mod tests {
         chunks
     }
 
-    const FIRST: Rgba<u8> = Rgba([220, 30, 30, 255]);
-    const SECOND: Rgba<u8> = Rgba([30, 30, 220, 255]);
-    const ANIMATED: (u32, u32) = (8, 6);
+    pub(super) const FIRST: Rgba<u8> = Rgba([220, 30, 30, 255]);
+    pub(super) const SECOND: Rgba<u8> = Rgba([30, 30, 220, 255]);
+    pub(super) const ANIMATED: (u32, u32) = (8, 6);
 
     /// Whether `pixel` is `colour`, give or take a shade: a GIF keeps its colours in a
     /// table, and an animated WebP rounds them when a frame is laid on its canvas.
-    fn same_colour(pixel: [u8; 4], colour: Rgba<u8>) -> bool {
+    pub(super) fn same_colour(pixel: [u8; 4], colour: Rgba<u8>) -> bool {
         pixel
             .iter()
             .zip(colour.0)
@@ -1288,7 +1310,7 @@ mod tests {
     }
 
     /// A GIF of two frames: the first all `FIRST`, the second all `SECOND`.
-    fn animated_gif() -> Vec<u8> {
+    pub(super) fn animated_gif() -> Vec<u8> {
         let mut gif = Vec::new();
         {
             let mut encoder = image::codecs::gif::GifEncoder::new(&mut gif);
@@ -1303,7 +1325,7 @@ mod tests {
 
     /// The same as an animated PNG: the picture of a plain PNG is the first frame, the
     /// second one follows in the chunks that only an animation has.
-    fn animated_png() -> Vec<u8> {
+    pub(super) fn animated_png() -> Vec<u8> {
         let still = |colour| {
             let mut png = Vec::new();
             DynamicImage::ImageRgba8(RgbaImage::from_pixel(ANIMATED.0, ANIMATED.1, colour))
@@ -1363,7 +1385,7 @@ mod tests {
     }
 
     /// The same as an animated WebP: two frames that each fill the canvas.
-    fn animated_webp() -> Vec<u8> {
+    pub(super) fn animated_webp() -> Vec<u8> {
         // The picture data of a still WebP of one colour, as the frames hold it.
         let still = |colour| {
             let mut webp = Vec::new();

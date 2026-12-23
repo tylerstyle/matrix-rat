@@ -481,6 +481,18 @@ pub enum MatrixCmd {
         /// Its `mxc://` address.
         url: String,
     },
+    /// Fetch the whole file of a picture that moves and prepare its frames for the
+    /// terminal; answered with [`MatrixEvent::Animation`]. The terminal's alone.
+    FetchAnimation {
+        /// The key it is looked up by, as for [`MatrixCmd::FetchImage`].
+        key: String,
+        media: Box<crate::model::MediaRef>,
+        /// File size as stated by the sender.
+        size: Option<u64>,
+        /// For the full-window viewer.
+        viewer: bool,
+        job: crate::images::Job,
+    },
     /// Like [`MatrixCmd::OpenRoom`], for the thread that starts at the event `root`
     /// (which may have no replies yet).
     OpenThread {
@@ -789,6 +801,9 @@ impl MatrixCmd {
             Self::FetchImage { full, .. } => ("FetchImage", vec![Some(format!("full: {full}"))]),
             Self::FetchAvatar { .. } => ("FetchAvatar", vec![]),
             Self::FetchEmotePicture { .. } => ("FetchEmotePicture", vec![]),
+            Self::FetchAnimation { viewer, .. } => {
+                ("FetchAnimation", vec![Some(format!("viewer: {viewer}"))])
+            }
             // The address is from a message.
             Self::LinkPreview { .. } => ("LinkPreview", vec![]),
             Self::Verification(command) => ("Verification", vec![Some(format!("{command:?}"))]),
@@ -1343,6 +1358,13 @@ pub enum MatrixEvent {
         url: String,
         result: Result<crate::images::Decoded, String>,
     },
+    /// Outcome of [`MatrixCmd::FetchAnimation`].
+    Animation {
+        key: String,
+        viewer: bool,
+        job: crate::images::Job,
+        result: Result<Box<crate::images::Animation>, crate::images::Refused>,
+    },
     /// The largest file the server accepts, in bytes.
     UploadLimit(u64),
     /// The first file of a [`MatrixCmd::SendFiles`] could not be sent, so none was:
@@ -1748,6 +1770,8 @@ impl MatrixEvent {
                 ],
             ),
             Self::EmotePicture { result, .. } => ("EmotePicture", vec![ok(result.is_ok())]),
+            // Why not, or how many frames: numbers and our own words.
+            Self::Animation { result, .. } => ("Animation", vec![Some(format!("{result:?}"))]),
             Self::LinkPreview { result, .. } => (
                 "LinkPreview",
                 vec![Some(format!("found: {}", result.is_some()))],
@@ -3109,6 +3133,7 @@ impl Worker {
                 | MatrixCmd::LinkPreview { .. }
                 | MatrixCmd::FetchAvatar { .. }
                 | MatrixCmd::FetchEmotePicture { .. }
+                | MatrixCmd::FetchAnimation { .. }
                 | MatrixCmd::OpenThread { .. }
                 | MatrixCmd::BigUpload(
                     BigUploadCmd::Cancel { .. }
@@ -4981,6 +5006,7 @@ fn refuse_command_during_restart(command: MatrixCmd, events: &crate::matrix::Mat
         | MatrixCmd::FetchImage { .. }
         | MatrixCmd::FetchAvatar { .. }
         | MatrixCmd::FetchEmotePicture { .. }
+        | MatrixCmd::FetchAnimation { .. }
         | MatrixCmd::LinkPreview { .. }
         | MatrixCmd::EnsureEmotePacks { .. }
         | MatrixCmd::FetchMembers { .. }
@@ -7711,6 +7737,31 @@ mod tests {
         for private in ["LEHV", "example.org", "cat.png"] {
             assert!(!debug.contains(private), "{debug}");
         }
+        // One that moves: neither its key nor where it is from.
+        let job = crate::images::Job {
+            id: 4_711,
+            size: (4, 3),
+            graphics: crate::images::testing::kitty_that_plays(),
+        };
+        let crate::model::ImageSource::Matrix(media) = picture.source.clone() else {
+            panic!("a picture of a room");
+        };
+        let command = MatrixCmd::FetchAnimation {
+            key: picture.key.clone(),
+            media,
+            size: Some(5),
+            viewer: true,
+            job,
+        };
+        assert_eq!(format!("{command:?}"), "FetchAnimation(viewer: true)");
+        assert_eq!(command.describe(), "FetchAnimation(viewer: true)");
+        let event = MatrixEvent::Animation {
+            key: picture.key.clone(),
+            viewer: true,
+            job,
+            result: Err(crate::images::Refused::TooMuch),
+        };
+        assert_eq!(format!("{event:?}"), "Animation(Err(TooMuch))");
         let event = MatrixEvent::Timeline {
             room_id: "!room:example.org".into(),
             generation: 2,

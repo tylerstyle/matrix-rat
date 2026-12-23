@@ -1538,6 +1538,9 @@ impl fmt::Debug for ThreadInfo {
 pub const OWN_NAME: &str = "you";
 /// Cache key of the picture in the demo data.
 pub const DEMO_IMAGE: &str = "demo:palette";
+/// Those of its pictures that move, and of the one that is too long to.
+pub const DEMO_ANIMATION: &str = "demo:orbit";
+pub const DEMO_LONG_ANIMATION: &str = "demo:marathon";
 
 fn msg(sender: &str, day: &str, time: &str, body: &str) -> Message {
     Message {
@@ -1782,6 +1785,45 @@ pub fn demo_rooms() -> Vec<Room> {
     );
     carol.bridges = vec!["Signal".into()];
 
+    let mut off_topic = room(
+        "off-topic",
+        RoomKind::Room,
+        12,
+        vec![
+            msg(
+                "grace",
+                "Today",
+                "10:09",
+                "🖼  marathon.gif\nToo many frames to play in a terminal.",
+            ),
+            msg("grace", "Today", "10:10", "🖼  orbit.gif\nThis one plays."),
+            msg(
+                "grace",
+                "Today",
+                "10:11",
+                "Anyone else watching the launch tonight?",
+            ),
+        ],
+    );
+    let moving = |key: &str, name: &str, caption: &str| ImageInfo {
+        key: key.into(),
+        source: ImageSource::Demo,
+        name: name.into(),
+        caption: Some(caption.into()),
+        dimensions: Some(crate::images::DEMO_ANIMATION_PIXELS),
+        size: None,
+        mime: Some("image/gif".into()),
+        sticker: false,
+        blurhash: None,
+        animated: Some(true),
+    };
+    off_topic.messages[0].image = Some(moving(
+        DEMO_LONG_ANIMATION,
+        "marathon.gif",
+        "Too many frames to play in a terminal.",
+    ));
+    off_topic.messages[1].image = Some(moving(DEMO_ANIMATION, "orbit.gif", "This one plays."));
+
     vec![
         rust,
         welcome,
@@ -1799,17 +1841,7 @@ pub fn demo_rooms() -> Vec<Room> {
                 "Unstable channel bumped the kernel again.",
             )],
         ),
-        room(
-            "off-topic",
-            RoomKind::Room,
-            12,
-            vec![msg(
-                "grace",
-                "Today",
-                "10:11",
-                "Anyone else watching the launch tonight?",
-            )],
-        ),
+        off_topic,
     ]
 }
 

@@ -1,0 +1,846 @@
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use ratatui::layout::Rect;
+
+use super::*;
+use crate::images::kitty_model::KittyModel;
+use crate::images::testing::{decoded, kitty, kitty_that_plays, remote_image};
+use crate::images::{Graphics, MAX_DOWNLOAD, prepare_animation};
+use crate::theme::{DEFAULT_THEME, Theme};
+use crate::ui::image::{Inline, draw_inline};
+
+/// The size the pictures are drawn at, in cells of ten by twenty pixels.
+const SIZE: (u16, u16) = (12, 3);
+/// What one frame of that size takes.
+const FRAME: usize = 12 * 10 * 3 * 20 * 4;
+
+/// A GIF of the pixels that `SIZE` has room for, each frame of a colour of its own.
+fn gif(frames: u8) -> Vec<u8> {
+    let (width, height) = (120, 60);
+    let palette: Vec<u8> = (0..=255u8).flat_map(|shade| [shade, 40, 90]).collect();
+    let mut file = Vec::new();
+    let mut encoder = gif::Encoder::new(&mut file, width, height, &palette).unwrap();
+    for frame in 0..frames {
+        encoder
+            .write_frame(&gif::Frame {
+                width,
+                height,
+                delay: 8,
+                buffer: vec![frame; usize::from(width) * usize::from(height)].into(),
+                ..gif::Frame::default()
+            })
+            .unwrap();
+    }
+    drop(encoder);
+    file
+}
+
+/// A message's GIF.
+fn moving(name: &str) -> ImageInfo {
+    ImageInfo {
+        mime: Some("image/gif".to_owned()),
+        ..remote_image(&format!("mxc://example.org/{name}"), Some((120, 60)))
+    }
+}
+
+/// The app's window with pictures one below the other, and the terminal it is in.
+struct Screen {
+    images: ImageStore,
+    window: Terminal<TestBackend>,
+    terminal: KittyModel,
+    size: (u16, u16),
+    focused: bool,
+    covered: bool,
+    /// Something is drawn over the first cell of each picture.
+    painted_over: bool,
+}
+
+impl Screen {
+    fn new() -> Self {
+        Self::with(kitty_that_plays(), AnimatedImages::Auto)
+    }
+
+    fn with(graphics: Graphics, mode: AnimatedImages) -> Self {
+        let mut images = ImageStore::new(graphics);
+        images.set_animated_images(mode);
+        images.playing.rest = Duration::ZERO;
+        // So that they are easy to tell: 1, 2, 3.
+        images.next_id = 0;
+        Self {
+            images,
+            window: Terminal::new(TestBackend::new(40, 24)).unwrap(),
+            terminal: KittyModel::default(),
+            size: SIZE,
+            focused: true,
+            covered: false,
+            painted_over: false,
+        }
+    }
+
+    /// Draws these pictures and nothing else. Returns what the terminal is told.
+    fn draw(&mut self, pictures: &[&ImageInfo]) -> Vec<String> {
+        let theme = Theme::builtin(DEFAULT_THEME).unwrap();
+        let before = self.window.backend().buffer().clone();
+        let images = &mut self.images;
+        images.begin_frame();
+        for info in pictures {
+            images.request(info);
+            if images.is_loading(&info.key) {
+                images.on_loaded(&info.key, false, Ok(decoded(120, 60)));
+            }
+        }
+        let (size, covered, painted_over) = (self.size, self.covered, self.painted_over);
+        self.window
+            .draw(|frame| {
+                for (row, info) in (0u16..).zip(pictures) {
+                    let inline = Inline {
+                        info,
+                        area: Rect::new(0, row * 5, size.0, size.1),
+                        skip: 0,
+                        size,
+                        play_mark: false,
+                        covered,
+                    };
+                    draw_inline(frame, images, &theme, inline);
+                    if painted_over {
+                        frame.buffer_mut()[(0, row * 5)].set_symbol("x");
+                    }
+                }
+                let buffer = frame.buffer_mut();
+                images.verify(|x, y| buffer[(x, y)].symbol().starts_with('\x1b'));
+            })
+            .unwrap();
+        for (_, _, cell) in before.diff(self.window.backend().buffer()) {
+            self.terminal.take(cell.symbol().as_bytes());
+        }
+        let mut tail = self.images.cleanup_sequence(false);
+        let (focused, covered) = (self.focused, self.covered);
+        tail.push_str(&self.images.motion_commands(focused, covered, false));
+        self.terminal.take(tail.as_bytes());
+        self.terminal.told()
+    }
+
+    /// The worker's answer to every request, with `file` for each. Returns how many
+    /// there were.
+    fn answer(&mut self, file: &[u8]) -> usize {
+        let requests = self.images.take_animation_requests();
+        for request in &requests {
+            let result = prepare_animation(file, request.job).map(Box::new);
+            self.images
+                .on_animation(&request.key, request.viewer, request.job, result);
+        }
+        requests.len()
+    }
+
+    /// One frame goes out.
+    fn send_one(&mut self) -> Vec<String> {
+        if let Some(frame) = self.images.next_frame_of_motion() {
+            self.terminal.take(&frame);
+        }
+        self.terminal.told()
+    }
+
+    /// All frames that are wanted go out.
+    fn send(&mut self) -> Vec<String> {
+        while let Some(frame) = self.images.next_frame_of_motion() {
+            self.terminal.take(&frame);
+        }
+        assert!(!self.images.has_frame_of_motion());
+        self.terminal.told()
+    }
+
+    /// Draws until every picture has its frames in the terminal.
+    fn play(&mut self, pictures: &[&ImageInfo], file: &[u8]) {
+        for _ in 0..8 {
+            self.draw(pictures);
+            self.answer(file);
+            self.draw(pictures);
+            self.send();
+        }
+    }
+
+    fn badge(&self, row: u16) -> String {
+        let buffer = self.window.backend().buffer();
+        (self.size.0 - 5..self.size.0)
+            .map(|x| buffer[(x, row * 5 + self.size.1 - 1)].symbol())
+            .collect()
+    }
+}
+
+/// The whole way: the still picture at once, the frames after it, one by one, and then
+/// nothing more to say however often it is drawn.
+#[test]
+fn a_gif_is_shown_still_at_first_then_sent_once_and_played() {
+    let mut screen = Screen::new();
+    let cat = moving("cat");
+    assert_eq!(screen.draw(&[&cat]), ["show 1"]);
+    // The still picture first: only once it is there is anything else asked for.
+    assert_eq!(screen.answer(&gif(3)), 0);
+    assert!(screen.draw(&[&cat]).is_empty());
+    assert_eq!(screen.answer(&gif(3)), 1);
+    assert!(screen.terminal.playing().is_empty());
+
+    // Its first frame takes the place of the still picture, in the cells.
+    assert_eq!(screen.draw(&[&cat]), ["show 2", "free 1"]);
+    assert!(screen.images.has_frame_of_motion());
+    assert_eq!(screen.send_one(), ["frame 2"]);
+    assert!(screen.terminal.playing().is_empty());
+    // It plays when all of it is there, and the first frame is shown as long as it should.
+    assert_eq!(screen.send_one(), ["frame 2", "gap 2", "play 2"]);
+    assert_eq!(screen.terminal.pictures[&2].gaps, [80, 80, 80]);
+    assert_eq!(screen.terminal.playing(), [2]);
+
+    for _ in 0..3 {
+        assert!(screen.draw(&[&cat]).is_empty());
+        assert!(screen.send().is_empty());
+        assert_eq!(screen.answer(&gif(3)), 0);
+    }
+}
+
+#[test]
+fn a_gif_that_nobody_looks_at_stops_and_goes_on_later() {
+    let mut screen = Screen::new();
+    let cat = moving("cat");
+    screen.play(&[&cat], &gif(3));
+    assert_eq!(screen.terminal.playing(), [2]);
+
+    // Scrolled away, or another room.
+    assert_eq!(screen.draw(&[]), ["stop 2"]);
+    assert!(!screen.images.in_motion());
+    assert!(screen.draw(&[]).is_empty());
+    // It is not sent again when it comes back.
+    assert_eq!(screen.draw(&[&cat]), ["play 2"]);
+    assert!(screen.images.in_motion());
+
+    // The window lost the focus.
+    screen.focused = false;
+    assert_eq!(screen.draw(&[&cat]), ["stop 2"]);
+    screen.focused = true;
+    assert_eq!(screen.draw(&[&cat]), ["play 2"]);
+
+    // Under a popup.
+    screen.covered = true;
+    assert_eq!(screen.draw(&[&cat]), ["stop 2"]);
+    assert!(screen.draw(&[&cat]).is_empty());
+    screen.covered = false;
+    assert_eq!(screen.draw(&[&cat]), ["play 2"]);
+}
+
+#[test]
+fn frames_go_out_only_while_the_picture_is_looked_at() {
+    let mut screen = Screen::new();
+    let cat = moving("cat");
+    screen.draw(&[&cat]);
+    screen.draw(&[&cat]);
+    screen.answer(&gif(5));
+    screen.draw(&[&cat]);
+    assert_eq!(screen.send_one(), ["frame 2"]);
+
+    for (focused, covered, pictures) in [
+        (true, false, &[][..]),
+        (false, false, &[&cat][..]),
+        (true, true, &[&cat][..]),
+    ] {
+        (screen.focused, screen.covered) = (focused, covered);
+        // It does not play yet: there is nothing to stop.
+        assert!(screen.draw(pictures).is_empty());
+        assert!(!screen.images.has_frame_of_motion());
+        assert!(screen.send().is_empty());
+    }
+
+    // Back again: the ones that are missing, no more.
+    (screen.focused, screen.covered) = (true, false);
+    assert!(screen.draw(&[&cat]).is_empty());
+    assert_eq!(
+        screen.send(),
+        ["frame 2", "frame 2", "frame 2", "gap 2", "play 2"]
+    );
+    assert_eq!(screen.terminal.pictures[&2].gaps.len(), 5);
+}
+
+/// While a popup is open nothing new is sent, not the first frame either.
+#[test]
+fn frames_that_arrive_under_a_popup_wait_for_it_to_close() {
+    let mut screen = Screen::new();
+    let cat = moving("cat");
+    screen.draw(&[&cat]);
+    screen.draw(&[&cat]);
+    screen.covered = true;
+    assert_eq!(screen.answer(&gif(3)), 1);
+    assert!(screen.draw(&[&cat]).is_empty());
+    assert!(screen.send().is_empty());
+    screen.covered = false;
+    assert_eq!(screen.draw(&[&cat]), ["show 2", "free 1"]);
+    screen.send();
+    assert_eq!(screen.terminal.playing(), [2]);
+}
+
+#[test]
+fn a_picture_the_cache_drops_takes_its_frames_along() {
+    let mut screen = Screen::new();
+    let cat = moving("cat");
+    screen.play(&[&cat], &gif(3));
+    // The terminal forgot everything, or is to.
+    screen.images.forget_encoded();
+    assert_eq!(screen.draw(&[]), ["free 2"]);
+    assert!(screen.terminal.pictures.is_empty());
+    assert!(screen.images.playing.motions.is_empty());
+
+    // Evicted for others.
+    let mut screen = Screen::new();
+    screen.play(&[&cat], &gif(3));
+    screen.images.entries.clear();
+    assert!(screen.draw(&[]).is_empty());
+    assert!(screen.images.playing.motions.is_empty());
+}
+
+/// The same through the cache's own limit, with pictures that do not move.
+#[test]
+fn a_gif_far_up_is_evicted_like_any_picture() {
+    let mut screen = Screen::new();
+    let cat = moving("cat");
+    screen.play(&[&cat], &gif(3));
+    for number in 0..300 {
+        let still = remote_image(&format!("mxc://example.org/{number}"), Some((120, 60)));
+        screen.draw(&[&still]);
+    }
+    assert!(!screen.images.entries.contains_key(&cat.key));
+    assert!(!screen.terminal.pictures.contains_key(&2));
+    assert!(screen.images.playing.motions.is_empty());
+}
+
+#[test]
+fn a_gif_drawn_at_another_size_is_made_anew() {
+    let mut screen = Screen::new();
+    let cat = moving("cat");
+    screen.play(&[&cat], &gif(3));
+    screen.size = (8, 2);
+    // Still first, as ever.
+    assert_eq!(screen.draw(&[&cat]), ["show 3", "free 2"]);
+    assert!(screen.terminal.playing().is_empty());
+    screen.play(&[&cat], &gif(3));
+    assert_eq!(screen.terminal.playing(), [4]);
+    assert_eq!(screen.terminal.pictures.len(), 1);
+
+    // The size changed while its frames were made: they are not sent, and made again
+    // only after a while. A picture shown in two sizes would keep the worker busy.
+    screen.size = (6, 2);
+    screen.draw(&[&cat]);
+    screen.draw(&[&cat]);
+    screen.size = (9, 2);
+    assert_eq!(screen.answer(&gif(3)), 1);
+    let told = screen.draw(&[&cat]);
+    assert!(
+        told.iter()
+            .all(|said| said.starts_with("show") || said.starts_with("free")),
+        "{told:?}"
+    );
+    screen.draw(&[&cat]);
+    assert_eq!(screen.answer(&gif(3)), 0);
+    assert!(screen.images.playing.motions.is_empty());
+}
+
+/// Before quitting, an editor, or Ctrl-Z: every picture goes, and nothing follows.
+#[test]
+fn nothing_is_left_playing_or_sent_when_the_terminal_is_handed_back() {
+    let mut screen = Screen::new();
+    let (cat, dog) = (moving("cat"), moving("dog"));
+    screen.play(&[&cat], &gif(3));
+    screen.draw(&[&cat, &dog]);
+    screen.draw(&[&cat, &dog]);
+    screen.answer(&gif(5));
+    screen.draw(&[&cat, &dog]);
+    screen.send_one();
+    assert!(screen.images.has_frame_of_motion());
+    assert_eq!(screen.images.ids_in_motion().count(), 2);
+
+    let last = screen.images.cleanup_sequence(true);
+    screen.terminal.take(last.as_bytes());
+    assert!(screen.terminal.pictures.is_empty());
+    assert!(!screen.images.has_frame_of_motion());
+    assert_eq!(screen.images.next_frame_of_motion(), None);
+    assert_eq!(screen.images.ids_in_motion().count(), 0);
+    assert!(!screen.images.in_motion());
+}
+
+/// The fourth of four that each take a third of the memory.
+#[test]
+fn gifs_that_would_take_too_much_memory_together_stay_still() {
+    let mut screen = Screen::new();
+    screen.images.playing.most_bytes = 9 * FRAME;
+    let gifs = ["one", "two", "three", "four"].map(moving);
+    let all: Vec<&ImageInfo> = gifs.iter().collect();
+    screen.play(&all, &gif(3));
+    assert_eq!(screen.terminal.playing().len(), 3);
+    assert_eq!(screen.images.playing.bytes(), 9 * FRAME);
+    assert_eq!(screen.badge(3), " GIF ");
+    // It is not asked for again and again.
+    screen.draw(&all);
+    assert_eq!(screen.answer(&gif(3)), 0);
+
+    // The first is scrolled away: the last gets its room, and the first is freed.
+    let first = screen.terminal.playing()[0];
+    screen.play(&all[1..], &gif(3));
+    assert_eq!(screen.terminal.playing().len(), 3);
+    assert!(!screen.terminal.pictures.contains_key(&first));
+    assert_ne!(screen.badge(2), " GIF ");
+    assert_eq!(screen.images.playing.bytes(), 9 * FRAME);
+
+    // One that is larger than all the room there is.
+    let mut screen = Screen::new();
+    screen.images.playing.most_bytes = 2 * FRAME;
+    screen.play(&all[..1], &gif(3));
+    assert!(screen.terminal.playing().is_empty());
+    assert_eq!(screen.badge(0), " GIF ");
+}
+
+#[test]
+fn a_first_frame_that_was_painted_over_is_not_built_on() {
+    let mut screen = Screen::new();
+    let cat = moving("cat");
+    screen.draw(&[&cat]);
+    screen.draw(&[&cat]);
+    screen.answer(&gif(3));
+    screen.painted_over = true;
+    let told = screen.draw(&[&cat]);
+    assert_eq!(told, ["free 1", "free 2"]);
+    // Frames of a picture the terminal never got would be refused by it.
+    assert!(screen.send().is_empty());
+    assert!(screen.images.take_redraw());
+
+    // The still picture is back at once; its frames are tried again after a while.
+    screen.painted_over = false;
+    assert_eq!(screen.draw(&[&cat]), ["show 3"]);
+    screen.draw(&[&cat]);
+    assert_eq!(screen.answer(&gif(3)), 0);
+    screen.images.playing.known.clear();
+    screen.play(&[&cat], &gif(3));
+    assert_eq!(screen.terminal.playing().len(), 1);
+}
+
+#[test]
+fn the_setting_stops_what_plays() {
+    let mut screen = Screen::new();
+    let cat = moving("cat");
+    screen.play(&[&cat], &gif(3));
+    screen.images.set_animated_images(AnimatedImages::Off);
+    assert_eq!(screen.draw(&[&cat]), ["show 3", "free 2"]);
+    screen.draw(&[&cat]);
+    assert_eq!(screen.answer(&gif(3)), 0);
+    // Off is off: nothing says that it could.
+    assert_ne!(screen.badge(0), " GIF ");
+    assert!(!screen.images.plays_on_click(&cat));
+
+    screen.images.set_animated_images(AnimatedImages::Auto);
+    screen.play(&[&cat], &gif(3));
+    assert_eq!(screen.terminal.playing().len(), 1);
+}
+
+#[test]
+fn on_click_a_gif_plays_when_it_is_told_to() {
+    let mut screen = Screen::with(kitty_that_plays(), AnimatedImages::Click);
+    let cat = moving("cat");
+    for _ in 0..3 {
+        screen.draw(&[&cat]);
+        assert_eq!(screen.answer(&gif(3)), 0);
+    }
+    assert_eq!(screen.badge(0), " GIF ");
+    assert!(screen.images.plays_on_click(&cat));
+
+    assert!(screen.images.start_on_click(&cat));
+    screen.draw(&[&cat]);
+    // On its way, and the next click is the viewer's.
+    assert!(screen.badge(0).ends_with("GIF "), "{:?}", screen.badge(0));
+    assert!(!screen.images.plays_on_click(&cat));
+    assert!(!screen.images.start_on_click(&cat));
+    screen.play(&[&cat], &gif(3));
+    assert_eq!(screen.terminal.playing().len(), 1);
+    assert!(!screen.badge(0).contains("GIF"));
+
+    // One that does not move has nothing to play.
+    let still = remote_image("mxc://example.org/still", Some((120, 60)));
+    assert!(!screen.images.start_on_click(&still));
+}
+
+/// Who clicked is told why nothing happens; and then a click opens the viewer again.
+#[test]
+fn a_click_that_cannot_play_says_why() {
+    for (result, still) in [
+        (Refused::Still, true),
+        (Refused::TooMuch, false),
+        (Refused::NoRoom, false),
+        (Refused::Failed, false),
+    ] {
+        let mut screen = Screen::with(kitty_that_plays(), AnimatedImages::Click);
+        let cat = moving("cat");
+        screen.draw(&[&cat]);
+        screen.images.start_on_click(&cat);
+        screen.draw(&[&cat]);
+        let asked = screen.images.take_animation_requests();
+        let job = asked[0].job;
+        let said = screen
+            .images
+            .on_animation(&cat.key, false, job, Err(result));
+        assert_eq!(said, Some(result));
+        screen.draw(&[&cat]);
+        assert_eq!(screen.badge(0) == " GIF ", !still, "{result:?}");
+        assert!(!screen.images.plays_on_click(&cat), "{result:?}");
+        assert_eq!(screen.answer(&gif(3)), 0);
+    }
+    // Nobody asked for it: nothing is said.
+    let mut screen = Screen::new();
+    let cat = moving("cat");
+    screen.draw(&[&cat]);
+    screen.draw(&[&cat]);
+    let job = screen.images.take_animation_requests()[0].job;
+    let failed = Err(Refused::Failed);
+    let said = screen.images.on_animation(&cat.key, false, job, failed);
+    assert_eq!(said, None);
+}
+
+#[test]
+fn a_picture_that_cannot_play_is_not_asked_for_over_and_over() {
+    // One frame: it is as still as any other from then on, at any size.
+    let mut screen = Screen::new();
+    let cat = moving("cat");
+    screen.play(&[&cat], &gif(1));
+    assert_ne!(screen.badge(0), " GIF ");
+    assert_eq!(screen.images.motion_of(&cat), Stated::Still);
+    screen.size = (6, 2);
+    screen.draw(&[&cat]);
+    screen.draw(&[&cat]);
+    assert_eq!(screen.answer(&gif(1)), 0);
+
+    // Too large at this size: tried again at another one.
+    let mut screen = Screen::new();
+    let result = |screen: &mut Screen, why: Refused| {
+        screen.draw(&[&moving("cat")]);
+        screen.draw(&[&moving("cat")]);
+        let asked = screen.images.take_animation_requests();
+        for request in &asked {
+            let answer = Err(why);
+            let images = &mut screen.images;
+            images.on_animation(&request.key, false, request.job, answer);
+        }
+        asked.len()
+    };
+    assert_eq!(result(&mut screen, Refused::TooMuch), 1);
+    assert_eq!(result(&mut screen, Refused::TooMuch), 0);
+    screen.size = (6, 2);
+    assert_eq!(result(&mut screen, Refused::TooMuch), 1);
+
+    // A file that could not be loaded: after a while.
+    let mut screen = Screen::new();
+    assert_eq!(result(&mut screen, Refused::Failed), 1);
+    assert_eq!(result(&mut screen, Refused::Failed), 0);
+    assert_eq!(screen.badge(0), " GIF ");
+    let place = Place {
+        key: cat.key.clone(),
+        viewer: false,
+    };
+    let again = Instant::now();
+    screen
+        .images
+        .playing
+        .known
+        .insert(place, Known::Failed { again });
+    assert_eq!(result(&mut screen, Refused::Failed), 1);
+}
+
+#[test]
+fn a_file_that_says_it_is_enormous_is_not_loaded() {
+    let mut screen = Screen::new();
+    let large = ImageInfo {
+        size: Some(MAX_DOWNLOAD + 1),
+        ..moving("large")
+    };
+    screen.draw(&[&large]);
+    screen.draw(&[&large]);
+    assert_eq!(screen.answer(&gif(3)), 0);
+    screen.draw(&[&large]);
+    assert_eq!(screen.badge(0), " GIF ");
+}
+
+/// A hundred GIFs scrolled past are not downloaded.
+#[test]
+fn only_a_gif_that_stays_on_screen_is_asked_for() {
+    let mut screen = Screen::new();
+    let (cat, dog, cow) = (moving("cat"), moving("dog"), moving("cow"));
+    screen.images.playing.rest = Duration::from_secs(3600);
+    for _ in 0..3 {
+        screen.draw(&[&cat, &dog, &cow]);
+    }
+    assert_eq!(screen.answer(&gif(3)), 0);
+    assert!(!screen.images.playing.due(screen.images.frame));
+
+    // It was there for long enough: the clock has it drawn, and it is asked for.
+    screen.images.playing.rest = Duration::ZERO;
+    assert!(screen.images.playing.due(screen.images.frame));
+    screen.draw(&[&cat, &dog, &cow]);
+    // Two at a time.
+    assert_eq!(screen.images.playing.loading(), 2);
+    assert_eq!(screen.answer(&gif(3)), 2);
+    screen.draw(&[&cat, &dog, &cow]);
+    assert_eq!(screen.answer(&gif(3)), 1);
+
+    // Under a popup it waits, and does not have the window drawn over and over.
+    let mut screen = Screen::new();
+    screen.covered = true;
+    screen
+        .images
+        .on_loaded(&cat.key, false, Ok(decoded(120, 60)));
+    screen.draw(&[&cat]);
+    screen.covered = false;
+    screen.draw(&[&cat]);
+    screen.covered = true;
+    screen.draw(&[&cat]);
+    screen.draw(&[&cat]);
+    assert!(!screen.images.playing.due(screen.images.frame));
+    assert_eq!(screen.answer(&gif(3)), 0);
+    screen.covered = false;
+    screen.draw(&[&cat]);
+    assert_eq!(screen.answer(&gif(3)), 1);
+
+    // One that is not on screen any more is not waited for.
+    let mut screen = Screen::new();
+    screen.images.playing.rest = Duration::from_secs(3600);
+    screen.draw(&[&cat]);
+    screen.draw(&[&cat]);
+    screen.draw(&[]);
+    screen.images.playing.rest = Duration::ZERO;
+    assert!(!screen.images.playing.due(screen.images.frame));
+}
+
+#[test]
+fn an_answer_nobody_waits_for_is_dropped() {
+    let mut screen = Screen::new();
+    let cat = moving("cat");
+    screen.draw(&[&cat]);
+    screen.draw(&[&cat]);
+    let asked = screen.images.take_animation_requests();
+    let job = asked[0].job;
+    let made = |job| prepare_animation(&gif(3), job).map(Box::new);
+    // Turned off and on meanwhile: that one is of the past.
+    screen.images.set_animated_images(AnimatedImages::Off);
+    screen.images.set_animated_images(AnimatedImages::Auto);
+    screen.images.on_animation(&cat.key, false, job, made(job));
+    assert!(screen.images.playing.motions.is_empty());
+    screen.draw(&[&cat]);
+    let again = screen.images.take_animation_requests();
+    assert_ne!(again[0].job.id, job.id);
+    screen.images.on_animation(&cat.key, false, job, made(job));
+    assert!(screen.images.playing.motions.is_empty());
+    // Another account.
+    screen.images.clear();
+    let job = again[0].job;
+    screen.images.on_animation(&cat.key, false, job, made(job));
+    assert!(screen.images.playing.motions.is_empty());
+}
+
+#[test]
+fn the_viewer_plays_a_picture_of_its_own() {
+    let mut screen = Screen::with(kitty_that_plays(), AnimatedImages::Click);
+    let cat = moving("cat");
+    screen.images.open_viewer(&cat);
+    screen
+        .images
+        .on_loaded(&cat.key, true, Ok(decoded(120, 60)));
+    let draw = |screen: &mut Screen, over: bool| {
+        let images = &mut screen.images;
+        images.begin_frame();
+        images.place_first_frame(&cat.key, true, SIZE, over);
+        let new = match images.viewer_content(SIZE, over) {
+            super::super::ViewerContent::Ready(encoded) => !encoded.shown,
+            _ => panic!("the viewer has its picture"),
+        };
+        if new {
+            images.sent_viewer(0, 0);
+            // It travels in the first cell.
+            let id = images
+                .viewer
+                .as_ref()
+                .and_then(|viewer| viewer.encoded.as_ref()?.kitty_id)
+                .unwrap();
+            let shown = format!("\x1b_Gq=2,i={id},a=T,U=1,m=0;\x1b\\");
+            screen.terminal.take(shown.as_bytes());
+        }
+        // Opening it is a click of its own: it plays with "On click" too.
+        assert_eq!(images.motion_drawn(&cat, true, SIZE, over), None);
+        images.verify(|_, _| true);
+        let mut tail = images.cleanup_sequence(false);
+        tail.push_str(&images.motion_commands(true, true, over));
+        screen.terminal.take(tail.as_bytes());
+        screen.terminal.told()
+    };
+    draw(&mut screen, false);
+    draw(&mut screen, false);
+    assert_eq!(screen.answer(&gif(3)), 1);
+    assert_eq!(draw(&mut screen, false), ["show 2", "free 1"]);
+    screen.send();
+    // The chat is covered by it, it is not.
+    assert_eq!(screen.terminal.playing(), [2]);
+    // The help over the viewer.
+    assert_eq!(draw(&mut screen, true), ["stop 2"]);
+    assert_eq!(draw(&mut screen, false), ["play 2"]);
+
+    screen.images.close_viewer();
+    screen.draw(&[]);
+    assert!(screen.terminal.pictures.is_empty());
+    assert!(screen.images.playing.motions.is_empty());
+}
+
+#[test]
+fn a_terminal_that_cannot_play_is_asked_nothing_and_shows_no_badge() {
+    for graphics in [kitty(), Graphics::halfblocks(), Graphics::off()] {
+        for mode in [AnimatedImages::Auto, AnimatedImages::Click] {
+            let mut screen = Screen::with(graphics, mode);
+            let cat = moving("cat");
+            for _ in 0..3 {
+                screen.draw(&[&cat]);
+            }
+            assert_eq!(screen.answer(&gif(3)), 0);
+            assert!(!screen.badge(0).contains("GIF"), "{graphics:?}");
+            assert!(!screen.images.plays_on_click(&cat));
+        }
+    }
+}
+
+/// What a message says is a hint; what the file is decides.
+#[test]
+fn a_picture_whose_file_moves_plays_although_its_message_does_not_say_so() {
+    let mut screen = Screen::with(kitty_that_plays(), AnimatedImages::Click);
+    let mut sticker = remote_image("mxc://example.org/sticker", Some((120, 60)));
+    screen.draw(&[&sticker]);
+    assert!(!screen.images.plays_on_click(&sticker));
+    screen.images.note_moves(&sticker.key, true);
+    assert!(screen.images.plays_on_click(&sticker));
+    screen.draw(&[&sticker]);
+    assert_eq!(screen.badge(0), " GIF ");
+    // Unless its sender looked and says that it does not.
+    sticker.animated = Some(false);
+    assert!(!screen.images.plays_on_click(&sticker));
+
+    // A WebP that may move is tried, and nothing is said about it before.
+    let mut screen = Screen::new();
+    let webp = ImageInfo {
+        mime: Some("image/webp".to_owned()),
+        ..remote_image("mxc://example.org/webp", Some((120, 60)))
+    };
+    screen.draw(&[&webp]);
+    screen.draw(&[&webp]);
+    assert_ne!(screen.badge(0), " GIF ");
+    assert_eq!(screen.answer(&gif(1)), 1);
+}
+
+/// The demo has no worker: what plays there, and what does not.
+#[test]
+fn the_demo_has_a_picture_that_plays_and_one_that_is_too_long() {
+    use crate::model::{DEMO_ANIMATION, DEMO_IMAGE, DEMO_LONG_ANIMATION, demo_rooms};
+    let rooms = demo_rooms();
+    let picture = |key: &str| {
+        let mut messages = rooms.iter().flat_map(|room| &room.messages);
+        messages
+            .find_map(|message| message.image.clone().filter(|info| info.key == key))
+            .unwrap()
+    };
+    let mut screen = Screen::new();
+    let (plays, long) = (picture(DEMO_ANIMATION), picture(DEMO_LONG_ANIMATION));
+    let still = picture(DEMO_IMAGE);
+    for _ in 0..4 {
+        screen.draw(&[&plays, &long, &still]);
+        screen.send();
+    }
+    assert_eq!(screen.terminal.playing().len(), 1);
+    let motion = &screen.images.playing.motions[0];
+    assert_eq!(motion.place.key, DEMO_ANIMATION);
+    assert_eq!(screen.badge(1), " GIF ");
+    assert!(!screen.badge(0).contains("GIF"));
+    assert!(!screen.badge(2).contains("GIF"));
+}
+
+/// The same, made on a thread, as in the running app.
+#[tokio::test]
+async fn the_demo_makes_its_frames_on_a_thread() {
+    use crate::model::{DEMO_ANIMATION, demo_rooms};
+    let rooms = demo_rooms();
+    let mut messages = rooms.iter().flat_map(|room| &room.messages);
+    let info = messages
+        .find_map(|message| {
+            message
+                .image
+                .clone()
+                .filter(|info| info.key == DEMO_ANIMATION)
+        })
+        .unwrap();
+    let mut screen = Screen::new();
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    screen.images.set_encoder(sender);
+    screen.draw(&[&info]);
+    screen.draw(&[&info]);
+    assert!(screen.images.playing.motions.is_empty());
+    let done = tokio::time::timeout(Duration::from_secs(30), receiver.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    screen.images.on_encoded(done);
+    screen.draw(&[&info]);
+    screen.send();
+    assert_eq!(screen.terminal.playing().len(), 1);
+}
+
+/// What the browser's part is told of each picture, once it says that it plays them.
+#[test]
+fn the_browser_is_told_which_pictures_play() {
+    use crate::app::{App, OsRequest};
+    use crate::matrix::MatrixEvent;
+    use crate::platform::Platform;
+    let plays = |browser: bool, mode: AnimatedImages, info: &ImageInfo, clicked: bool| {
+        let mut app = App::demo();
+        app.set_platform(Platform::Browser);
+        app.set_browser_metrics(9.0, 18.0, 2.0, (900.0, 600.0));
+        app.set_picture_animations(browser);
+        app.images.set_animated_images(mode);
+        app.images.request(info);
+        app.on_matrix(MatrixEvent::ImageBytes {
+            key: info.key.clone(),
+            full: false,
+            bytes: vec![1, 2, 3],
+            mime: "image/png",
+            original: (120, 60),
+            target: (120, 60),
+        });
+        let requests = app.take_os_requests();
+        let [OsRequest::DecodeImage { id, .. }] = requests.as_slice() else {
+            panic!("expected DecodeImage");
+        };
+        app.on_browser_image_decoded(*id, Ok((120, 60)));
+        assert_eq!(app.images.start_on_click(info), clicked);
+        app.images.begin_frame();
+        let mut window = Terminal::new(TestBackend::new(40, 24)).unwrap();
+        window
+            .draw(|frame| {
+                let inline = Inline {
+                    info,
+                    area: Rect::new(0, 0, SIZE.0, SIZE.1),
+                    skip: 0,
+                    size: SIZE,
+                    play_mark: false,
+                    covered: false,
+                };
+                draw_inline(frame, &mut app.images, &app.theme, inline);
+            })
+            .unwrap();
+        // The frames are the page's to make: none are asked of the worker.
+        assert!(app.images.take_animation_requests().is_empty());
+        app.picture_placements()[0].plays
+    };
+    let cat = moving("cat");
+    let still = remote_image("mxc://example.org/still", Some((120, 60)));
+    assert!(plays(true, AnimatedImages::Auto, &cat, false));
+    assert!(plays(true, AnimatedImages::Click, &cat, true));
+    assert!(!plays(true, AnimatedImages::Off, &cat, false));
+    assert!(!plays(true, AnimatedImages::Auto, &still, false));
+    // Until then all of them stand still.
+    assert!(!plays(false, AnimatedImages::Auto, &cat, false));
+    assert!(!plays(false, AnimatedImages::Click, &cat, false));
+}

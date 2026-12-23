@@ -169,13 +169,16 @@ impl App {
     pub(crate) fn start_images(&mut self, graphics: Graphics) -> UnboundedReceiver<EncodeDone> {
         let (sender, receiver) = unbounded_channel();
         self.images = ImageStore::new(graphics);
+        self.images.set_animated_images(self.animated_images);
         self.images.set_encoder(sender);
         receiver
     }
 
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn on_image_encoded(&mut self, done: EncodeDone) {
-        self.images.on_encoded(done);
+        if let Some(why) = self.images.on_encoded(done) {
+            self.say_why_still(why);
+        }
         self.dirty = true;
     }
 
@@ -216,14 +219,57 @@ impl App {
                 max_pixels: request.max_pixels,
             });
         }
+        for request in self.images.take_animation_requests() {
+            self.send_matrix(MatrixCmd::FetchAnimation {
+                key: request.key,
+                media: request.media,
+                size: request.size,
+                viewer: request.viewer,
+                job: request.job,
+            });
+        }
         self.send_avatar_requests();
+    }
+
+    /// The frames of a picture that moves are ready, or there will be none: said only to
+    /// somebody who clicked it to see them.
+    pub(super) fn on_animation(
+        &mut self,
+        key: &str,
+        viewer: bool,
+        job: crate::images::Job,
+        result: Result<Box<crate::images::Animation>, crate::images::Refused>,
+    ) {
+        if let Some(why) = self.images.on_animation(key, viewer, job, result) {
+            self.say_why_still(why);
+        }
+    }
+
+    fn say_why_still(&mut self, why: crate::images::Refused) {
+        use crate::images::Refused;
+        self.show_toast(match why {
+            Refused::Still => "This picture does not move",
+            Refused::TooMuch => "Too long or too large to play in the terminal",
+            Refused::NoRoom => "No room to play it beside the ones that play",
+            Refused::Failed => "The picture could not be played",
+        });
     }
 
     /// What tells the terminal to free the pictures that are no longer shown (`all`:
     /// every picture, before quitting), for the event loop to write between frames.
     #[cfg(any(not(target_family = "wasm"), test))]
     pub(crate) fn image_cleanup(&mut self, all: bool) -> String {
-        self.images.cleanup_sequence(all)
+        let mut out = self.images.cleanup_sequence(all);
+        if !all {
+            let covered = crate::ui::image::background_covered(self);
+            let viewer_covered = self.modal.is_some() || self.help_open;
+            out.push_str(&self.images.motion_commands(
+                self.window_focused,
+                covered,
+                viewer_covered,
+            ));
+        }
+        out
     }
 
     /// Whether the active room or open thread can ask the worker for older messages.

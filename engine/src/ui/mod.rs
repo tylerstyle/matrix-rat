@@ -19,7 +19,7 @@ pub mod hit;
 #[cfg(test)]
 mod html_cells;
 mod identity;
-mod image;
+pub(crate) mod image;
 pub(crate) mod jumbo;
 mod keybar;
 mod keybinds;

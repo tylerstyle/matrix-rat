@@ -847,6 +847,8 @@ pub struct App {
     pub(crate) skin_tone: crate::emoji::SkinTone,
     /// The setting "Big emoji": see `ui::jumbo`.
     pub(crate) big_emoji: bool,
+    /// The setting "Animated pictures": see `images::animation`.
+    pub(crate) animated_images: crate::config::AnimatedImages,
     /// Optional validated `quick_reactions` override from `config.toml` (`None` = default 7).
     pub(crate) quick_reactions_config: Option<Vec<String>>,
     /// Today, as the dates and the day lines were last laid out with; looked at again
@@ -1116,6 +1118,7 @@ impl std::fmt::Debug for App {
                 &(self.skin_tone != crate::emoji::SkinTone::Default),
             )
             .field("big_emoji", &self.big_emoji)
+            .field("animated_images", &self.animated_images)
             .field(
                 "quick_reactions_custom",
                 &self.quick_reactions_config.is_some(),
@@ -1283,6 +1286,8 @@ impl App {
         app.date_style = config.date_style;
         app.skin_tone = config.skin_tone;
         app.big_emoji = config.big_emoji;
+        app.animated_images = config.animated_images;
+        app.images.set_animated_images(config.animated_images);
         app.quick_reactions_config = config.quick_reactions.clone();
         app.phone_enter = config.phone_enter;
         app.text_size = config
@@ -1447,6 +1452,7 @@ impl App {
             date_style: crate::dates::DateStyle::DayMonth,
             skin_tone: crate::emoji::SkinTone::Default,
             big_emoji: true,
+            animated_images: crate::config::AnimatedImages::Auto,
             quick_reactions_config: None,
             today: crate::dates::Clock::System.today(),
             date_clock: crate::dates::Clock::System,
@@ -2192,6 +2198,14 @@ impl App {
         if self.images.layout_rev != rev_before {
             self.dirty = true;
         }
+    }
+
+    /// Tells the app that its shell plays the pictures it is told to
+    /// ([`plays`](crate::images::PicturePlacement::plays) of a placement). Until then they
+    /// stand still in the browser, and nothing says that they could move.
+    pub fn set_picture_animations(&mut self, on: bool) {
+        self.images.set_browser_animations(on);
+        self.dirty = true;
     }
 
     /// Real `<canvas>` message and viewer pictures placed over cells during the last
@@ -7190,6 +7204,12 @@ impl App {
                 self.images.on_avatar_bytes(&url, bytes, mime, original);
             }
             MatrixEvent::EmotePicture { url, result } => self.images.on_emote(&url, result),
+            MatrixEvent::Animation {
+                key,
+                viewer,
+                job,
+                result,
+            } => self.on_animation(&key, viewer, job, result),
             MatrixEvent::LinkPreview { url, result } => self.on_link_preview(&url, result),
             MatrixEvent::Spaces(_) if self.logged_out => {}
             MatrixEvent::Spaces(spaces) => self.apply_spaces(spaces),
@@ -14241,6 +14261,7 @@ mod tests {
             result: Ok(Decoded {
                 pixels: std::sync::Arc::new(image::DynamicImage::new_rgba8(96, 96)),
                 original: (96, 96),
+                moves: false,
             }),
         });
         app.shown_notices.clear();

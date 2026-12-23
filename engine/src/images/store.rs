@@ -30,12 +30,13 @@ use tokio::sync::mpsc::UnboundedSender;
 #[cfg(test)]
 use super::BROWSER_FULL_PIXELS;
 use super::blurhash::Previews;
+use super::demo::demo_still;
 use super::halfblocks::HalfblockGrid;
 use super::{
     BROWSER_MAX_DECODE_SIDE, BROWSER_THUMBNAIL_PIXELS, BlurHash, DecodeLimits, Decoded,
     EMOTE_IN_FLIGHT, Graphics, MAX_COLS, MAX_ROWS, Pixels, Protocol, Request, STICKER_MAX_CELLS,
     Slot, THUMBNAIL_PIXELS, UNKNOWN_CELLS, browser_bitmap_target, browser_skip_download_reason,
-    demo_picture, fit_cells, inline_limit,
+    fit_cells, inline_limit,
 };
 use crate::app::OsRequest;
 use crate::model::{DEMO_IMAGE, ImageInfo, ImageSource};
@@ -107,7 +108,12 @@ const BROWSER_AVATAR_RETRY_MAX: Duration = Duration::from_secs(60);
 /// supports it. Covers inline photos (typically ~50k-100k px) over SSH while leaving tiny
 /// 1-2 cell avatars/emotes uncompressed where zlib overhead is not worth it.
 #[cfg(any(not(target_family = "wasm"), test))]
-const COMPRESS_ABOVE: u32 = 16 * 1024;
+pub(super) const COMPRESS_ABOVE: u32 = 16 * 1024;
+
+mod playing;
+
+use playing::Playing;
+pub use playing::{AT_ONCE as ANIMATIONS_AT_ONCE, MOST as ANIMATIONS_MOST, MotionBadge};
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -123,7 +129,7 @@ pub struct Encoded {
     pub size: (u16, u16),
     pub protocol: SlicedProtocol,
     /// The id the terminal knows the picture by (kitty only).
-    kitty_id: Option<u32>,
+    pub(super) kitty_id: Option<u32>,
     /// The terminal has received it. Until then the picture travels inside the first
     /// cell it is drawn into, and is lost if something else is drawn over that cell.
     pub shown: bool,
@@ -426,13 +432,22 @@ pub enum ViewerContent<'a> {
     Ready(&'a mut Encoded),
 }
 
-/// A viewer encoding finished on another thread. The terminal's alone: the browser
-/// has no thread to encode on (`App::start_images` is the terminal's).
+/// A viewer encoding (or a demo's animation) finished on another thread. The terminal's
+/// alone: the browser has no thread to encode on (`App::start_images` is the terminal's).
 #[cfg(any(not(target_family = "wasm"), test))]
-pub struct EncodeDone {
-    key: String,
-    size: (u16, u16),
-    encoded: Option<Encoded>,
+pub enum EncodeDone {
+    Viewer {
+        key: String,
+        size: (u16, u16),
+        encoded: Option<Encoded>,
+    },
+    /// The frames of one of the demo's pictures: others come from the worker.
+    Animation {
+        key: String,
+        viewer: bool,
+        job: super::Job,
+        result: Result<Box<super::Animation>, super::Refused>,
+    },
 }
 
 /// Which picture a pending transmission belongs to.
@@ -541,6 +556,9 @@ pub struct PicturePlacement {
     pub skip: u16,
     pub total_rows: u16,
     pub kind: PictureKind,
+    /// The picture moves, and is to play here: off, it is shown still. Set only once the
+    /// shell says that it can play pictures ([`ImageStore::set_browser_animations`]).
+    pub plays: bool,
 }
 
 #[cfg(test)]
@@ -776,6 +794,8 @@ pub struct ImageStore {
     bitmap_requests: Vec<OsRequest>,
     /// Blurred previews of pictures that are not there yet, those drawn last.
     previews: Previews,
+    /// The pictures that move.
+    playing: Playing,
 }
 
 impl std::fmt::Debug for ImageStore {
@@ -851,6 +871,7 @@ impl ImageStore {
             busy_picture_retries: HashMap::new(),
             bitmap_requests: Vec::new(),
             previews: Previews::default(),
+            playing: Playing::default(),
         }
     }
 
@@ -1097,6 +1118,7 @@ impl ImageStore {
     // ----- frames --------------------------------------------------------------------
 
     pub fn begin_frame(&mut self) {
+        self.settle_motions();
         self.frame += 1;
         self.animating = false;
         self.unverified.clear();
@@ -1142,7 +1164,7 @@ impl ImageStore {
                 retry_due = true;
             }
         }
-        self.animating || retry_due
+        self.animating || retry_due || self.playing.due(self.frame)
     }
 
     /// The current frame of the loading indicator; calling this means it is on screen.
@@ -1196,8 +1218,8 @@ impl ImageStore {
         }
         match &info.source {
             ImageSource::Demo => {
-                let (width, height) = info.dimensions.unwrap_or(THUMBNAIL_PIXELS);
-                let pixels = Arc::new(demo_picture(width, height));
+                let size = info.dimensions.unwrap_or(THUMBNAIL_PIXELS);
+                let pixels = Arc::new(demo_still(&info.key, size));
                 self.insert(
                     &info.key,
                     State::Ready {
@@ -1343,6 +1365,7 @@ impl ImageStore {
         self.emote_requests.clear();
         self.emotes_painted_over.clear();
         self.previews.clear();
+        self.playing.clear();
         self.layout_rev += 1;
         self.emote_rev += 1;
     }
@@ -1809,6 +1832,7 @@ impl ImageStore {
             skip,
             total_rows: total_rows.max(area.height),
             kind: PictureKind::Inline { play_mark },
+            plays: false,
         });
         self.picture_guards.push(BrowserAvatarGuard::default());
         true
@@ -1842,6 +1866,7 @@ impl ImageStore {
             skip: 0,
             total_rows: area.height,
             kind: PictureKind::Viewer,
+            plays: false,
         });
         self.picture_guards.push(BrowserAvatarGuard::default());
         true
@@ -2361,6 +2386,7 @@ impl ImageStore {
         self.layout_rev += 1;
         match result {
             Ok(decoded) => {
+                self.note_moves(key, decoded.moves);
                 self.busy_picture_retries.remove(key);
                 self.learn(key, decoded.original);
                 self.insert(
@@ -2402,6 +2428,9 @@ impl ImageStore {
         });
         if let Some(old_id) = old_id {
             self.release_bitmap_id(old_id);
+        }
+        if let Ok(decoded) = &result {
+            self.note_moves(key, decoded.moves);
         }
         let Some(viewer) = self.viewer.as_mut() else {
             return;
@@ -2946,6 +2975,7 @@ impl ImageStore {
         } else {
             self.emotes_painted_over.clear();
         }
+        self.settle_motions();
     }
 
     /// After a frame: the terminal has `encoded` if its transmission was `kept`;
@@ -3004,6 +3034,7 @@ impl ImageStore {
     pub fn cleanup_sequence(&mut self, all: bool) -> String {
         if all {
             self.forget_encoded();
+            self.settle_motions();
         }
         let ids = std::mem::take(&mut self.garbage);
         if !self.is_kitty() {
@@ -3051,19 +3082,21 @@ impl ImageStore {
             ImageSource::Demo => {
                 // The demo picture is drawn at any size; natively make it worth a large
                 // window, while in the browser half-blocks need far fewer pixels.
-                let key = info.key.as_str();
-                debug_assert_eq!(key, DEMO_IMAGE);
                 #[cfg(not(target_family = "wasm"))]
-                let (w, h) = (1280, 720);
+                let size = (1280, 720);
                 #[cfg(target_family = "wasm")]
-                let (w, h) = (320, 180);
+                let size = (320, 180);
                 viewer.state = ViewerState::Ready {
-                    pixels: Some(Arc::new(demo_picture(w, h))),
+                    pixels: Some(Arc::new(demo_still(&info.key, size))),
                     bitmap_id: None,
                     bitmap_size: None,
                     sample_requested: false,
                 };
-                viewer.original = Some((1280, 720));
+                viewer.original = Some(if info.key == DEMO_IMAGE {
+                    (1280, 720)
+                } else {
+                    super::DEMO_ANIMATION_PIXELS
+                });
             }
             ImageSource::Matrix(media) => self.requests.push(Request {
                 key: info.key.clone(),
@@ -3250,26 +3283,43 @@ impl ImageStore {
         }
     }
 
-    /// An encoding for the viewer arrived from its thread.
+    /// An encoding for the viewer (or a demo's animation) arrived from its thread. Returns
+    /// what [`ImageStore::on_animation`] does.
     #[cfg(any(not(target_family = "wasm"), test))]
-    pub fn on_encoded(&mut self, done: EncodeDone) {
+    pub fn on_encoded(&mut self, done: EncodeDone) -> Option<super::Refused> {
+        match done {
+            EncodeDone::Viewer { key, size, encoded } => {
+                self.on_viewer_encoded(&key, size, encoded);
+                None
+            }
+            EncodeDone::Animation {
+                key,
+                viewer,
+                job,
+                result,
+            } => self.on_animation(&key, viewer, job, result),
+        }
+    }
+
+    #[cfg(any(not(target_family = "wasm"), test))]
+    fn on_viewer_encoded(&mut self, key: &str, size: (u16, u16), made: Option<Encoded>) {
         match self.viewer.as_mut() {
-            Some(viewer) if viewer.info.key == done.key && viewer.encoding == Some(done.size) => {
+            Some(viewer) if viewer.info.key == key && viewer.encoding == Some(size) => {
                 viewer.encoding = None;
                 if std::mem::take(&mut viewer.encoding_stale) {
                     // Made before the terminal forgot its pictures; the next draw
                     // starts over.
-                    Self::discard(&mut self.garbage, done.encoded);
+                    Self::discard(&mut self.garbage, made);
                     return;
                 }
                 Self::discard(&mut self.garbage, viewer.encoded.take());
-                viewer.encoded = done.encoded;
+                viewer.encoded = made;
                 if viewer.encoded.is_none() {
                     viewer.state = ViewerState::Failed("could not be prepared".to_owned());
                 }
             }
             // For a viewer that is closed by now.
-            _ => Self::discard(&mut self.garbage, done.encoded),
+            _ => Self::discard(&mut self.garbage, made),
         }
     }
 }
@@ -3292,7 +3342,7 @@ fn spawn_viewer_encode(
                 None
             }
         };
-        let _ = sender.send(EncodeDone { key, size, encoded });
+        let _ = sender.send(EncodeDone::Viewer { key, size, encoded });
     });
 }
 
@@ -3352,7 +3402,7 @@ mod tests {
 
         // Any shape of file becomes a square of the kept size, cut from the middle.
         let mut wide = Vec::new();
-        demo_picture(400, 100)
+        crate::images::demo_picture(400, 100)
             .write_to(&mut Cursor::new(&mut wide), image::ImageFormat::Png)
             .unwrap();
         let avatar = decode_avatar(&wide).unwrap();
@@ -3360,7 +3410,7 @@ mod tests {
         assert_eq!(avatar.original, (400, 100));
         // A small one is not blown up.
         let mut small = Vec::new();
-        demo_picture(30, 40)
+        crate::images::demo_picture(30, 40)
             .write_to(&mut Cursor::new(&mut small), image::ImageFormat::Png)
             .unwrap();
         let avatar = decode_avatar(&small).unwrap();
@@ -3542,7 +3592,7 @@ mod tests {
             ));
         }
         let first = receiver.blocking_recv().unwrap();
-        assert_eq!(first.size, (20, 10));
+        assert!(matches!(&first, EncodeDone::Viewer { size: (20, 10), .. }));
         // Nothing else was started.
         std::thread::sleep(std::time::Duration::from_millis(200));
         assert!(receiver.try_recv().is_err());
@@ -3553,7 +3603,7 @@ mod tests {
             ViewerContent::Preparing
         ));
         let second = receiver.blocking_recv().unwrap();
-        assert_eq!(second.size, (39, 10));
+        assert!(matches!(&second, EncodeDone::Viewer { size: (39, 10), .. }));
         store.on_encoded(second);
         assert!(matches!(
             store.viewer_content((39, 10), false),
@@ -4560,6 +4610,7 @@ mod tests {
         let rgb_decoded = || Decoded {
             pixels: Arc::new(DynamicImage::ImageRgb8(rgb.clone())),
             original: (32, 32),
+            moves: false,
         };
         let url = "mxc://example.org/terminal-avatar";
 
@@ -5001,6 +5052,7 @@ mod tests {
                 skip: 0,
                 total_rows: 12,
                 kind: PictureKind::Inline { play_mark: true },
+                plays: false,
             }]
         );
         assert!(store.take_os_requests().is_empty());
@@ -5969,9 +6021,11 @@ mod tests {
             .await
             .expect("timed out waiting for EncodeDone")
             .expect("encoder channel closed");
-        assert_eq!(done.key, img.key);
-        assert_eq!(done.size, size);
-        assert!(done.encoded.is_none());
+        assert!(matches!(
+            &done,
+            EncodeDone::Viewer { key, size: made_for, encoded: None }
+                if *key == img.key && *made_for == size
+        ));
 
         store.on_encoded(done);
         assert!(

@@ -115,6 +115,9 @@ hkdf = "0.13.0"
 sha2 = { version = "0.11", default-features = false }
 base64 = { version = "0.23", default-features = false, features = ["alloc"] }
 getrandom = "0.4.4"
+# The frames of an animated picture are sent to the terminal compressed, as ratatui-image
+# sends the pictures that stand still. The version and backend it already brings.
+flate2 = "1.1"
 
 # The browser (`wasm32-unknown-unknown`).
 [target.'cfg(target_family = "wasm")'.dependencies]

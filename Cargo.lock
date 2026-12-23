@@ -3138,6 +3138,7 @@ dependencies = [
  "crossterm",
  "emojis",
  "etcetera",
+ "flate2",
  "futures",
  "getrandom 0.4.4",
  "gif",
