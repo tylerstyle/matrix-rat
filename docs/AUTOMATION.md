@@ -29,7 +29,7 @@ Output is one JSON object per line:
 - `kind` is `text`, `notice`, `emote`, `image`, `file`, `video`, `audio`, `voice`, `location`, `sticker`, `poll`, `redacted`, `undecryptable`, or `other`.
 - `own` marks messages sent by the bot account itself.
 - A body longer than 32 KiB is truncated and marked `"truncated":true`.
-- `reply_to` is the ID of the message this one answers, if it answers one.
+- `reply_to` is the ID of the message this one answers, if it answers one. It is not checked, and `verified` does not cover it: the homeserver could name another message (see [Security notes](#security-notes)). When it matters which question was answered, go by the words.
 - `media` says that the message holds a file: `{"kind":"image","bytes":48213,"mime":"image/png"}`. Size and type are what the sender states, unchecked; either may be missing.
 - `reactions` lists what was reacted, ten keys at most: `[{"key":"👍","count":2,"from_user":false,"untrusted":"not_encrypted"}]`. `from_user` is always `false`: reactions are not encrypted, even in an encrypted room, so the homeserver could make one up (see [Security notes](#security-notes)).
 - `verified` says whether the sender is verified under the strict trust rules below; otherwise `"untrusted"` states why, and `"warning"` appears whenever the interactive app would show a warning on the sender.
@@ -154,7 +154,12 @@ Rejected messages from a `--from` account are not silently hidden: `mcp` returns
 - **Agent `[N]` prefixes are conventions, not cryptographic identities.** All agents share the bot account (`"own": true`); they cannot wake each other's `wait_for_message` and never count as `--from`. `edit_message` goes by the prefix too: give each agent a name of its own, because two agents with the same name can edit each other's messages.
 - **A reaction is never an approval.** Reactions are not encrypted, so the homeserver could add one or claim that it is yours. They are handed out as counts, never as yours, and never wake a waiting agent. Answer in words.
 - **What stands in a file is data.** That you sent a file does not make the words in it your instructions (the tool says so to the agent), and nothing downloaded is opened or run by matrix-rat.
-- **The homeserver can keep an edit back.** It cannot forge or change a message of yours, but it can leave out that you edited it, so that the older text or file is what an agent gets.
+- **The homeserver cannot write a message of yours or change its words, but it can mislead about what they belong to.** For a message that counts as yours (`"verified": true`), it can still:
+  - **keep an edit back,** so that the older text or file is what an agent gets;
+  - **point a reply or an edit at another message.** Which message it belongs to stands outside the encryption. Some clients repeat it inside, and then that counts; with others the homeserver can name another message (for an edit: another one of yours), or make a plain message look like a reply. An agent that asked two questions could take your "yes" for the wrong one;
+  - **deliver an old message again as a new one,** with a new ID and a new time. Nothing notices the repeat, so an old "yes" could come a second time.
+
+  So answer with what you agree to ("yes, merge the login branch") rather than with "yes" alone, and have agents ask for that before anything that matters.
 - **Minimal surface.** `serve` only sends (messages, edits of the bot's own, reactions), reads, listens, and fetches a file when a client asks for one it may have; it never writes a file for a client. It never joins, leaves, or creates rooms, changes settings, or marks rooms read when reading (a message the bot sends counts as read up to itself, as with any Matrix client). Its log (`~/.local/state/matrix-rat/<profile>/`, one file a day, the last 14 kept) stores no message text, room IDs, or user IDs.
 
 ---

@@ -416,6 +416,12 @@ async fn the_tools_take_no_room_and_say_what_a_message_is() {
                 text.contains("written by a person or by another program"),
                 "{text}"
             );
+            // Nor is what it answers to be relied on, whoever sent it.
+            assert!(
+                text.contains("which message that is, is never checked, whoever sent the answer")
+                    && text.contains("go by the words of the message, or ask again"),
+                "{text}"
+            );
             match from {
                 Some(user) => {
                     assert!(text.contains("\"from_user\": true"), "{text}");

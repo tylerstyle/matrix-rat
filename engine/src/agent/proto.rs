@@ -126,7 +126,8 @@ pub struct Msg {
     /// `undecryptable` or `redacted`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub untrusted: Option<String>,
-    /// The message this one answers: an event of the same room, as the sender says.
+    /// The message this one answers: an event of the same room, as the sender says, or
+    /// the homeserver. It stands outside the encryption, so `verified` does not cover it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<String>,
     /// For a picture or a file: what the sender says about it.
