@@ -25,6 +25,8 @@ use crate::text::{sanitize_line, truncate, width, wrap, wrap_at_spaces};
 use crate::theme::{Role, Theme};
 
 const USER_SEARCH_MAX_ROWS: usize = 5;
+/// The width of `[x] `, under whose label the line about the switch starts.
+const SHARE_INDENT: usize = 4;
 
 /// The `+` at the right end of the room list's title: new chat or room.
 pub fn new_button(frame: &mut Frame, app: &mut App, area: Rect) {
@@ -270,12 +272,19 @@ fn chooser(frame: &mut Frame, app: &mut App, area: Rect, form: &NewPopup) {
     }
 }
 
-/// Error, or what is being waited for, under a form.
+/// Error, or what is being waited for.
+fn message_text(form: &NewPopup) -> Option<(String, Role)> {
+    match (&form.busy, &form.error) {
+        (Some(busy), _) => Some(((*busy).to_owned(), Role::Muted)),
+        (None, Some(error)) => Some((crate::text::sanitize(error), Role::Error)),
+        (None, None) => None,
+    }
+}
+
+/// [`message_text`] under a form.
 fn message(frame: &mut Frame, theme: &Theme, form: &NewPopup, inner: Rect, top: u16) {
-    let (text, role) = match (&form.busy, &form.error) {
-        (Some(busy), _) => ((*busy).to_owned(), Role::Muted),
-        (None, Some(error)) => (crate::text::sanitize(error), Role::Error),
-        (None, None) => return,
+    let Some((text, role)) = message_text(form) else {
+        return;
     };
     let top = top.min(inner.height);
     frame.render_widget(
@@ -301,12 +310,16 @@ fn footer(form: &NewPopup) -> &'static str {
         } else {
             "Tab move · Enter confirm · Esc back"
         }
+    } else if form.share_offered() && form.focus == NewPopup::SHARE {
+        "Space on/off · Enter invite · Esc close"
     } else if matches!(form.stage, Stage::Direct | Stage::Invite) && !form.user_results.is_empty() {
         if form.single {
             "↑↓ pick · Enter · Esc close"
         } else {
             "↑↓ pick · Enter · Esc back"
         }
+    } else if form.share_offered() {
+        "Tab to sharing · Enter invite · Esc close"
     } else if form.single {
         "Enter continue · Esc close"
     } else {
@@ -351,43 +364,79 @@ fn one_field(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) 
     // Keep desktop identical when the hint fits in 1–2 rows (`hint_slot = 3`,
     // `height = 11 + list_rows + show_search`), and grow when narrow widths wrap further.
     let hint_slot = full_hint.max(2).saturating_add(1);
-    let controls_full = 6u16
+    // An invitation says what the person can read of the past, under the switch for it
+    // where the user has one.
+    let offered = form.share_offered();
+    let switch_row = u16::from(offered);
+    let note_indent = if offered { SHARE_INDENT } else { 0 };
+    let note_lines = form.past_note().map_or_else(Vec::new, |note| {
+        crate::text::wrap_at_spaces(note, inner_w.saturating_sub(note_indent).max(1))
+    });
+    let note_rows = u16::try_from(note_lines.len()).unwrap_or(u16::MAX);
+    // Two rows from the start: the popup does not jump when the switch comes.
+    let past_rows = if note_rows == 0 {
+        0
+    } else {
+        switch_row
+            .saturating_add(note_rows)
+            .max(2)
+            .saturating_add(1)
+    };
+    let msg_lines = message_text(form).map_or(0, |(text, _)| {
+        u16::try_from(wrap(&text, inner_w).len()).unwrap_or(u16::MAX)
+    });
+    let controls_full = 4u16
+        .saturating_add(msg_lines.max(2))
+        .saturating_add(past_rows)
         .saturating_add(list_rows)
         .saturating_add(u16::from(show_search));
     let height = hint_slot.saturating_add(controls_full).saturating_add(2);
     let Some(rect) = centered(area, 66, height) else {
         return;
     };
-    let inner = popup(frame, app, area, rect, form.stage.title(), footer(form));
-    let theme = app.theme.clone();
     let busy = form.busy.is_some();
+    let mut keys = footer(form);
+    // Too long for a phone, where the switch is tapped: its key gives way, not Enter.
+    if offered && !busy && width(keys) > usize::from(rect.width.saturating_sub(4)) {
+        keys = "Enter invite · Esc close";
+    }
+    let inner = popup(frame, app, area, rect, form.stage.title(), keys);
+    let theme = app.theme.clone();
     let has_msg = busy || form.error.is_some();
 
-    let (hint_h, input_y, shown_list_rows, btn_row, msg_row) =
-        if inner.height >= hint_slot.saturating_add(controls_full) {
-            let iy = hint_slot;
-            let by = iy + if show_search { 2 + list_rows } else { 2 };
-            (full_hint, iy, list_rows, by, by + 2)
+    let (hint_h, input_y, shown_list_rows, past_y, note_h, btn_row, msg_row) = if inner.height
+        >= hint_slot.saturating_add(controls_full)
+    {
+        let iy = hint_slot;
+        let py = iy + if show_search { 2 + list_rows } else { 2 };
+        let by = py + past_rows;
+        (full_hint, iy, list_rows, py, note_rows, by, by + 2)
+    } else {
+        // Short screen: explanation gives way first, and search result rows are capped
+        // so the input, the switch, the action button, and any error/status always stay
+        // visible. What is left goes to the rest of the error, to what the switch
+        // means, and then to the explanation.
+        let msg_min = u16::from(has_msg);
+        let shown_list_rows = list_rows.min(inner.height.saturating_sub(2 + switch_row + msg_min));
+        let min_controls = 1 + shown_list_rows + switch_row + 1 + msg_min;
+        let ib_gap = u16::from(inner.height > min_controls);
+        let bm_gap = u16::from(has_msg && inner.height >= min_controls + 2);
+        let controls = min_controls + ib_gap + bm_gap;
+        let spare = inner.height.saturating_sub(controls);
+        let spare = spare - msg_lines.saturating_sub(msg_min).min(spare);
+        let note_h = if note_rows <= spare { note_rows } else { 0 };
+        let spare = spare - note_h;
+        let (hh, hgap) = if spare >= 2 {
+            (full_hint.min(spare - 1), 1)
         } else {
-            // Short screen: explanation gives way first, and search result rows are capped
-            // so the input, action button, and any error/status always stay visible.
-            let msg_min = u16::from(has_msg);
-            let shown_list_rows = list_rows.min(inner.height.saturating_sub(2 + msg_min));
-            let min_controls = 1 + shown_list_rows + 1 + msg_min;
-            let ib_gap = u16::from(inner.height > min_controls);
-            let bm_gap = u16::from(has_msg && inner.height >= min_controls + 2);
-            let controls = min_controls + ib_gap + bm_gap;
-            let spare = inner.height.saturating_sub(controls);
-            let (hh, hgap) = if spare >= 2 {
-                (full_hint.min(spare - 1), 1)
-            } else {
-                (0, 0)
-            };
-            let iy = hh + hgap;
-            let by = iy + 1 + shown_list_rows + ib_gap;
-            let my = by + 1 + bm_gap;
-            (hh, iy, shown_list_rows, by, my)
+            (0, 0)
         };
+        let iy = hh + hgap;
+        let py = iy + 1 + shown_list_rows;
+        let by = py + switch_row + note_h + ib_gap;
+        let my = by + 1 + bm_gap;
+        (hh, iy, shown_list_rows, py, note_h, by, my)
+    };
 
     for (i, line) in hint_lines.into_iter().take(usize::from(hint_h)).enumerate() {
         frame.render_widget(
@@ -406,7 +455,8 @@ fn one_field(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) 
         | Stage::Browse
         | Stage::Preview => &mut form.user,
     };
-    let (cursor, value_rect) = field(frame, &theme, input, label, value, false, !busy);
+    let typing = !busy && form.focus == 0;
+    let (cursor, value_rect) = field(frame, &theme, input, label, value, false, typing);
     if !busy {
         app.hits
             .add(input, HitId::InputLabel(InputTarget::NewField(0)));
@@ -424,6 +474,24 @@ fn one_field(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) 
             form,
         );
     }
+    if offered {
+        let rect = row(inner, past_y);
+        share_switch(frame, &theme, rect, form, !busy);
+        app.hits.add(rect, hit(Click::Flip(NewPopup::SHARE)));
+    }
+    for (i, line) in note_lines.into_iter().take(usize::from(note_h)).enumerate() {
+        let rect = row(inner, past_y + switch_row + i as u16);
+        frame.render_widget(
+            Line::from(Span::styled(
+                format!("{:note_indent$}{line}", ""),
+                theme.style(Role::Muted),
+            )),
+            rect,
+        );
+        if offered {
+            app.hits.add(rect, hit(Click::Flip(NewPopup::SHARE)));
+        }
+    }
     let buttons = row(inner, btn_row);
     if !busy && buttons.width > 0 {
         let w = (width(action) as u16).min(buttons.width);
@@ -435,6 +503,31 @@ fn one_field(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) 
     if let Some(cursor) = cursor {
         frame.set_cursor_position(cursor);
     }
+}
+
+/// `[x] Share past messages`: whether the person invited is sent the keys to them.
+fn share_switch(frame: &mut Frame, theme: &Theme, rect: Rect, form: &NewPopup, live: bool) {
+    if rect.width == 0 {
+        return;
+    }
+    let (mark, mark_role) = if form.share_past {
+        ("[x] ", Role::StatusOk)
+    } else {
+        ("[ ] ", Role::Muted)
+    };
+    let label_role = if live && form.focus == NewPopup::SHARE {
+        Role::TitleFocused
+    } else {
+        Role::Text
+    };
+    crate::ui::draw_line(
+        frame.buffer_mut(),
+        rect,
+        &Line::from(vec![
+            Span::styled(mark, theme.style(mark_role)),
+            Span::styled("Share past messages", theme.style(label_role)),
+        ]),
+    );
 }
 
 fn browse(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {

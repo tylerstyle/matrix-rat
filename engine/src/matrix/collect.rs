@@ -1970,7 +1970,7 @@ fn write_bytes<I: Iterator<Item = Message>>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::path::PathBuf;
 
     use super::*;
@@ -4827,7 +4827,7 @@ mod tests {
         })
     }
 
-    async fn register_and_login_test_user(
+    pub(in crate::matrix) async fn register_and_login_test_user(
         homeserver: &str,
         name: &str,
         password: &str,

@@ -4999,6 +4999,88 @@ mod tests {
         }
     }
 
+    /// The invitation's popup with its switch for past messages: at 80x24, on a phone's
+    /// width, and with next to no height left by the keyboard.
+    #[test]
+    fn the_switch_for_past_messages_fits_every_screen() {
+        use crate::manage::{NewPopup, Stage};
+        use crate::matrix::PastMessages;
+        use crate::modal::Modal;
+        use crate::ui::hit::HitId;
+
+        let popup = |past, error: Option<&str>| {
+            let mut popup = NewPopup::new(Stage::Invite);
+            popup.room = Some(("!rats:example.org".into(), "Rats".into()));
+            popup.user = crate::lineedit::LineEdit::from("@erin:example.org");
+            popup.past = Some(past);
+            popup.error = error.map(Into::into);
+            Some(Modal::New(Box::new(popup)))
+        };
+        let flip = HitId::Do(crate::action::Action::Manage(crate::manage::Click::Flip(
+            NewPopup::SHARE,
+        )));
+        let failed = "Not invited. Past messages could not be shared: the server could not be \
+                      reached. Try again, or turn sharing off.";
+
+        let mut app = App::demo();
+        app.modal = popup(PastMessages::Shareable, None);
+        insta::assert_snapshot!("invite_past_messages_80x24", render(&mut app, 80, 24));
+        app.modal = popup(PastMessages::Shareable, Some(failed));
+        let view = render(&mut app, 80, 24);
+        for part in [
+            "[x] Share past messages",
+            "They can read what was written before they came.",
+            " Invite ",
+            "or turn sharing off.",
+            "Tab to sharing · Enter invite · Esc close",
+        ] {
+            assert!(view.contains(part), "{part:?} at 80x24:\n{view}");
+        }
+
+        let phone = || {
+            let mut app = App::demo();
+            app.set_platform(crate::platform::Platform::Browser);
+            app.set_coarse_pointer(true);
+            app.set_key_bar(true);
+            app
+        };
+        let mut app = phone();
+        app.modal = popup(PastMessages::Shareable, None);
+        insta::assert_snapshot!("invite_past_messages_phone", render(&mut app, 41, 30));
+        for width in [41, 36] {
+            for (height, error) in [
+                (30, None),
+                (30, Some(failed)),
+                (12, None),
+                (12, Some(failed)),
+            ] {
+                let mut app = phone();
+                app.modal = popup(PastMessages::Shareable, error);
+                let view = render(&mut app, width, height);
+                let at = format!("{width}x{height}, error: {}", error.is_some());
+                for part in [
+                    "User ID",
+                    "[x] Share past messages",
+                    " Invite ",
+                    "Enter invite · Esc close",
+                ] {
+                    assert!(view.contains(part), "{part:?} at {at}:\n{view}");
+                }
+                assert!(
+                    error.is_none() || view.contains("Not invited."),
+                    "{at}:\n{view}"
+                );
+                assert!(app.hits.rect_of(flip).is_some(), "{at}:\n{view}");
+            }
+            // The longest line, where there is no switch.
+            let mut app = phone();
+            app.modal = popup(PastMessages::NoCrossSigning, None);
+            let view = render(&mut app, width, 30);
+            assert!(view.contains("does not have yet."), "{width}:\n{view}");
+            assert!(app.hits.rect_of(flip).is_none());
+        }
+    }
+
     #[test]
     fn phone_round5_choice_wrapping_and_toast_lifetimes() {
         use std::path::PathBuf;
