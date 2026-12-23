@@ -76,7 +76,7 @@ pub(super) fn mark(row: &mut Row, read_by: &ReadBy, direct: bool, max_width: usi
     };
     let free = end.saturating_sub(taken + GAP);
     let fits = marker(read_by, direct, theme, free);
-    let cuts = row.image.is_none() && end >= CUT_MIN;
+    let cuts = row.image.is_none() && row.big.is_none() && end >= CUT_MIN;
     if fits.is_none()
         && !cuts
         && let Free::Before { at, .. } = row.free
@@ -103,7 +103,7 @@ pub(super) fn mark(row: &mut Row, read_by: &ReadBy, direct: bool, max_width: usi
         (text, at)
     } else if cuts {
         // "… ✓" over the end of the text. (Nothing can be written over a
-        // picture; who read that is in the menu.)
+        // picture or a big emoji; who read that is in the menu.)
         let aligned = take_aligned(row);
         let at = end - 3;
         // A picture of two cells that the marker would split is not drawn, and its
@@ -658,6 +658,7 @@ mod tests {
             source: 0,
             hits: Vec::new(),
             image: None,
+            big: None,
             emotes: vec![EmoteSpot {
                 col: 36,
                 url: "mxc://a/b".into(),
@@ -669,6 +670,31 @@ mod tests {
         let text = row.line.to_string();
         assert_eq!(text, format!("{}…  ✓", "x".repeat(36)));
         assert!(row.emotes.is_empty());
+    }
+
+    /// The "… ✓" goes over the end of text, never into the cells of a big emoji.
+    #[test]
+    fn a_big_emoji_is_not_cut_for_the_marker() {
+        use crate::rich::Rich;
+        use crate::ui::jumbo::{Block, Support};
+        use crate::ui::timeline::BigRow;
+        let theme = Theme::builtin(DEFAULT_THEME).unwrap();
+        let party = message("alice", "🎉");
+        let block = Block::of(&party, &Rich::of(None, "🎉"), Support::all(), 80).unwrap();
+        let mut row = Row {
+            big: Some(BigRow {
+                row: 2,
+                block: std::sync::Arc::new(block),
+            }),
+            ..Row::plain(Line::from(" ".repeat(38)), Some(0))
+        };
+        let before = row.clone();
+        mark(&mut row, &readers(&["bob"], 1), false, 40, &theme);
+        assert!(row == before, "{row:?}");
+        // Text of that length is.
+        row.big = None;
+        mark(&mut row, &readers(&["bob"], 1), false, 40, &theme);
+        assert!(row.line.to_string().ends_with("… ✓") || row.line.to_string().contains('…'));
     }
 
     /// The edges of that: a picture that starts at the "…", one that ends right before
@@ -684,6 +710,7 @@ mod tests {
                 source: 0,
                 hits: Vec::new(),
                 image: None,
+                big: None,
                 emotes: vec![EmoteSpot {
                     col,
                     url: "mxc://a/b".into(),

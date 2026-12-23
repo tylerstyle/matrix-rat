@@ -507,6 +507,7 @@ fn setting_status_text_role(
         | Setting::LinkPreviews
         | Setting::DateStyle
         | Setting::SkinTone
+        | Setting::BigEmoji
         | Setting::PhoneEnter
         | Setting::Mouse
         | Setting::EscClosesChat
@@ -600,6 +601,7 @@ fn push_setting_visuals(
         | Setting::ReadMarkers
         | Setting::SearchHistory
         | Setting::RoomPreviews
+        | Setting::BigEmoji
         | Setting::KeepNotes
         | Setting::RecordVoice
         | Setting::PushWhenClosed
@@ -1076,6 +1078,7 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
                     | Setting::ReadMarkers
                     | Setting::SearchHistory
                     | Setting::RoomPreviews
+                    | Setting::BigEmoji
                     | Setting::KeepNotes
                     | Setting::RecordVoice
                     | Setting::PushWhenClosed

@@ -105,6 +105,7 @@ fn note_rows(
             source: msg,
             hits: Vec::new(),
             image: None,
+            big: None,
             emotes: Vec::new(),
             audio: None,
             free: super::Free::End,

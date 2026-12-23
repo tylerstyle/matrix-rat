@@ -1,0 +1,28 @@
+---
+source: engine/src/ui/jumbo/tests.rs
+expression: watched.draw()
+---
+╭ 1 Rooms ────────── + ╮╭ 2 #rust ─────────────────────────────────────────────╮
+│ Filter rooms…        ││  🎉                                                 ││
+│ ○ Unread  ○ People   ││                                                     ││
+│ Favourites           ││· 👍🏽▒▒▒▒🇩🇪▒▒▒▒                                       ││
+│▌R  rust              ││  ▒▒▒▒▒▒▒▒▒▒▒▒                                       ││
+│ M  matrix-rat        ││  ▒▒▒▒▒▒▒▒▒▒▒▒ (edited)                              ┃│
+│ People               ││   👍 2                                              ┃│
+│ B  bob            2  ││                                                     ┃│
+│ C  carol             ││● alice  12:00                                       ┃│
+│ Rooms                ││  👨‍👩‍👧‍👦▒▒🦄▒▒❤️▒▒🎉▒▒🎉▒▒                               ┃│
+│ D  design         5  ││  ▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒                               ┃│
+│ N  nixos             ││                                                     ┃│
+│ O  off-topic     12  ││● you  12:00                                         ┃│
+│                      ││  ┃ alice: 🎉                                        ┃│
+│                      ││  🎉▒▒🎉▒▒🎉▒▒                                       ┃│
+│                      ││  ▒▒▒▒▒▒▒▒▒▒▒▒ ◌ sending                             ┃│
+│                      ││                                                     ┃│
+│                      ││● carol  12:00                                       ┃│
+│                      ││  🎉 is what I say                                   ┃│
+│                      │╰ carol is typing… ────────────────────────────────────╯
+│                      │╭ 3 Message ───────────────────────────────────────────╮
+│                      ││ Type a message…                                📎 🙂 │
+╰──────────────────────╯╰──────────────────────────────────────────────────────╯
+ ● demo data  Enter send      Ctrl-P palette  F1 help  F2 settings  F3 rat-dark

@@ -110,6 +110,7 @@ impl App {
             link_previews: self.link_previews,
             date_style: self.date_style,
             skin_tone: self.skin_tone,
+            big_emoji: self.big_emoji,
             notifications: self.notify_mode != crate::notify::NotifyMode::Off,
             notification_permission: self.notification_permission,
             download_dir: crate::files::display(&self.download_dir()),
@@ -496,6 +497,7 @@ impl App {
             | Setting::LinkPreviews
             | Setting::DateStyle
             | Setting::SkinTone
+            | Setting::BigEmoji
             | Setting::PhoneEnter
             | Setting::KeepNotes
             | Setting::RecordVoice

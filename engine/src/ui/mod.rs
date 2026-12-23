@@ -20,6 +20,7 @@ pub mod hit;
 mod html_cells;
 mod identity;
 mod image;
+pub(crate) mod jumbo;
 mod keybar;
 mod keybinds;
 mod keywords;
@@ -43,6 +44,7 @@ mod verify;
 pub use composer::Mic;
 #[cfg(test)]
 pub use composer::SYMBOLS;
+pub use jumbo::JumboPlacement;
 pub(crate) use status::sync_status_label;
 #[cfg(test)]
 pub(crate) use status::timeline_open_hint;
@@ -603,6 +605,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             app.hits.add(pill_rect, hit_id);
         }
     }
+    jumbo::settle(frame, app);
     image::verify(frame, app);
 }
 
