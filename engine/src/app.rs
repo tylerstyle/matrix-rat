@@ -2912,7 +2912,8 @@ impl App {
         )
     }
 
-    /// Monotonic revision of the active theme: increments whenever the theme changes.
+    /// Monotonic revision of the theme: increments whenever the active theme or the
+    /// dark/light pair changes.
     pub fn theme_rev(&self) -> u64 {
         self.theme_rev
     }
@@ -3036,6 +3037,14 @@ impl App {
             Some(name) => self.save_setting(key, name),
             None => self.remove_setting(key),
         }
+        self.theme_pair_changed();
+    }
+
+    /// Follows a changed dark/light pair. The other scheme's theme may be all that changed,
+    /// and what is kept for it ([`Self::page_colors_in`]) has to follow too: so
+    /// [`Self::theme_rev`] moves in any case.
+    fn theme_pair_changed(&mut self) {
+        self.theme_rev += 1;
         let desired = self.desired_theme();
         if desired != self.wanted_theme {
             self.set_theme(&desired);
@@ -3052,10 +3061,7 @@ impl App {
             self.config_theme_light = None;
             self.remove_setting("theme_dark");
             self.remove_setting("theme_light");
-            let desired = self.desired_theme();
-            if desired != self.wanted_theme {
-                self.set_theme(&desired);
-            }
+            self.theme_pair_changed();
             if let Some(Modal::Settings(menu)) = &mut self.modal {
                 menu.show_theme_pair = false;
             }
@@ -13816,6 +13822,21 @@ mod tests {
         assert_eq!(app.theme.name, dark_name);
         app.on_color_scheme(ColorScheme::Light);
         assert_eq!(app.theme.name, updated_light);
+
+        // The theme of the other scheme, or the pair alone, changes: what a browser's page
+        // keeps for its next start follows, so the revision moves with the theme in use
+        // staying.
+        let (rev, kept) = (app.theme_rev(), app.page_colors_in(ColorScheme::Dark));
+        app.step_slot_theme(ColorScheme::Dark, 1);
+        assert_eq!(app.theme.name, updated_light);
+        assert_ne!(app.page_colors_in(ColorScheme::Dark), kept);
+        assert!(app.theme_rev() > rev);
+        let rev = app.theme_rev();
+        app.base_theme = updated_light.clone();
+        app.toggle_theme_pairing();
+        assert!(!app.has_theme_pair());
+        assert_eq!(app.theme.name, updated_light);
+        assert!(app.theme_rev() > rev);
 
         let _ = std::fs::remove_dir_all(dir);
     }
