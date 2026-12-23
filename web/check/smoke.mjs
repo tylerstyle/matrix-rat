@@ -36,6 +36,19 @@ let expectSriRetry = false;
 // the addresses of all its requests, to look for secrets in.
 const networkLines = [];
 const networkUrls = [];
+// The rooms the test's own calls have taken an account out of. A page that is still open
+// there may have a request under way (a read receipt), which the server then refuses.
+const leftRooms = new Set();
+const roomOf = (pathname) => {
+  const m = /^\/_matrix\/client\/v3\/rooms\/([^/]+)\//.exec(pathname);
+  return m ? decodeURIComponent(m[1]) : null;
+};
+const plainFetch = globalThis.fetch;
+globalThis.fetch = (input, init) => {
+  const pathname = new URL(typeof input === "string" || input instanceof URL ? input : input.url).pathname;
+  if (/\/(?:leave|kick|ban)$/.test(pathname)) leftRooms.add(roomOf(pathname));
+  return plainFetch(input, init);
+};
 // What must never appear on the console (`secrets`), nor in an address asked for
 // (`hidden`, secrets other than account/device IDs which Matrix API paths name).
 const secrets = [];
@@ -202,7 +215,10 @@ ws.onmessage = (message) => {
       // Matrix API paths carry user, room, alias, event, session, device and media IDs: redact them.
       const shown = sanitizeNetworkPath(pathname);
       const media = sessionOrigin && pathname && new URL(url).origin === sessionOrigin ? mediaOf(pathname) : null;
-      networkLines.push({ level: entry.level, text: entry.text, path: shown, offline: cut, media });
+      // Rooms are only compared here, at once, and never kept or printed.
+      const left = leftRooms.has(roomOf(pathname));
+      const after = results.at(-1)?.step ?? "the start";
+      networkLines.push({ level: entry.level, text: entry.text, path: shown, offline: cut, media, left, after });
       consoleLines.push(`${mark}[network ${entry.level}] ${entry.text} (${shown})`);
     } else {
       consoleLines.push(`${mark}[browser ${entry.level}] ${entry.text}${pathname ? ` (${pathname})` : ""}`);
@@ -20734,7 +20750,17 @@ if (mediaAsked.length > 0 && sessionUrl) {
 // (refused), or no such file (404).
 const pushOfferAsked = (line) =>
   line.path === "/.well-known/matrix/client" && /ERR_CONNECTION_REFUSED|status of 404/.test(line.text);
+// Continuwuity 26.11.1 crashes on a sync that comes while an event is being stored ("pdu
+// should have a shortstatehash") and answers 500; the app asks again, and the checks above
+// show that it went on. A few in a run, that is: more would be something else.
+const SYNC_CRASHES_MOST = 6;
+const syncCrashes = networkLines.filter((line) =>
+  line.path.endsWith("/org.matrix.simplified_msc3575/sync") && line.text.includes("status of 500"));
+const crashesKnown = syncCrashes.length <= SYNC_CRASHES_MOST;
+if (syncCrashes.length > 0) info(`the server answered ${syncCrashes.length} sync request(s) with 500`);
 const unexpected = networkLines.filter((line) => line.level === "error" &&
+  !(line.left && line.text.includes("status of 403")) &&
+  !(crashesKnown && syncCrashes.includes(line)) &&
   !(line.text.includes("status of 404") && line.path.startsWith("/_matrix/client/")) &&
   !(line.media && notThere(line) && mediaMissing.has(line.media)) &&
   !pushOfferAsked(line) &&
@@ -20744,6 +20770,7 @@ ok("failed requests: only the Matrix API's 404s and media the server does not ha
   `${networkLines.length} line(s) of the browser's, ${unexpected.length} unexpected; ` +
   `${mediaMissing.size} of ${mediaAsked.length} failed media not on the server` +
   (mediaUnasked ? `, ${mediaUnasked} not asked about` : ""));
+for (const line of unexpected.slice(0, 20)) info(`unexpected: ${line.text} (${line.path}), after "${line.after}"`);
 const leaked = secrets.filter((value) => value && consoleLines.some((line) => line.includes(value)));
 ok("the console names no password, token, passphrase, store, account or device",
   leaked.length === 0, `${secrets.filter(Boolean).length} values looked for`);
