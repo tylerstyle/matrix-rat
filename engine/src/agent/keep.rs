@@ -2,36 +2,27 @@
 //! the user when the program starts, and nowhere else.
 //!
 //! The folder is opened once, and every file is made relative to that open folder, not
-//! by its path: whatever is done to the path afterwards (the folder is moved, or a link
-//! to another place is put where it was), nothing is written anywhere else. If the path
-//! no longer leads to the folder, nothing is written at all: whoever is told the path of
-//! a file has to find it there.
+//! by its path (see [`folder`](super::folder)). If the path no longer leads to the
+//! folder, nothing is written at all: whoever is told the path of a file has to find it
+//! there.
 //!
 //! A file is new, always: nothing is overwritten, no link is followed, only the user may
 //! read it (mode 0600), and it stands under its name only when it is complete. Its name
 //! is made here, from the time and the message's id. What the sender calls the file is
 //! no part of it.
 
-use std::ffi::CString;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{Error, ErrorKind, Result as IoResult, Write};
-use std::os::fd::{AsRawFd, FromRawFd, RawFd};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use sha2::{Digest, Sha256};
 
+use super::folder::OpenFolder;
 use crate::files;
 
 /// The folder, as it was found at the start.
-pub struct Folder {
-    /// Its real path: absolute, and without links in it at the time.
-    path: PathBuf,
-    open: File,
-    /// Which folder it is: the device and the number on it.
-    is: (u64, u64),
-}
+pub struct Folder(OpenFolder);
 
 /// Hand-written: where it is stays out of logs.
 impl std::fmt::Debug for Folder {
@@ -73,42 +64,18 @@ impl Folder {
     /// Opens the folder `path`, which has to be there: none is made. The answer for the
     /// user names no path but says what is wrong with it.
     pub fn open(path: &Path) -> Result<Self, String> {
-        let real = std::fs::canonicalize(path)
-            .map_err(|err| format!("the folder cannot be used: {}", err.kind()))?;
-        // Its files are told by their path, in JSON, to whoever asked for them.
-        if real
-            .to_str()
-            .is_none_or(|path| path.contains(char::is_control))
-        {
-            return Err("the folder cannot be used: its path is not plain text".to_owned());
-        }
-        let open = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(&real)
-            .map_err(|err| format!("the folder cannot be used: {}", err.kind()))?;
-        let about = open
-            .metadata()
-            .map_err(|err| format!("the folder cannot be used: {}", err.kind()))?;
-        // Whoever may put files there may also change which file a name leads to, unless
-        // the folder is one like /tmp, where only its owner may.
-        if about.mode() & 0o002 != 0 && about.mode() & 0o1000 == 0 {
-            return Err("the folder cannot be used: everyone can write into it".to_owned());
-        }
+        let folder = OpenFolder::open(path)?;
         // What a run that was killed while it wrote has left.
-        files::remove_leftovers(&real);
-        Ok(Self {
-            path: real,
-            open,
-            is: (about.dev(), about.ino()),
-        })
+        files::remove_leftovers(folder.path());
+        Ok(Self(folder))
     }
 
     /// Whether the folder still is where its path says.
     fn in_place(&self) -> Result<(), NotKept> {
-        match std::fs::metadata(&self.path) {
-            Ok(about) if (about.dev(), about.ino()) == self.is => Ok(()),
-            _ => Err(NotKept::Gone),
+        if self.0.in_place() {
+            Ok(())
+        } else {
+            Err(NotKept::Gone)
         }
     }
 
@@ -154,10 +121,10 @@ impl Folder {
         let name = self.name(&partial, stem, ending)?;
         // It moved in that very moment: then the path that would be told is wrong.
         if let Err(gone) = self.in_place() {
-            let _ = remove_at(self.open.as_raw_fd(), &name);
+            let _ = self.0.remove(&name);
             return Err(gone);
         }
-        Ok(self.path.join(name))
+        Ok(self.0.path().join(name))
     }
 
     /// A new hidden file for the bytes. It is removed when the first part of what is
@@ -165,7 +132,7 @@ impl Folder {
     fn partial(&self) -> IoResult<(Partial<'_>, File)> {
         for attempt in 0..100 {
             let name = files::partial_name(attempt);
-            match create_at(self.open.as_raw_fd(), &name) {
+            match self.0.create(&name) {
                 Ok(file) => return Ok((Partial::new(self, name), file)),
                 Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
                 Err(err) => return Err(err),
@@ -177,28 +144,27 @@ impl Folder {
     /// Gives the finished file its name, the first of `stem.ending`, `stem-2.ending`…
     /// that nothing has, a link included.
     fn name(&self, partial: &Partial<'_>, stem: &str, ending: &str) -> IoResult<String> {
-        let folder = self.open.as_raw_fd();
         for n in 1..1000 {
             let name = match n {
                 1 => format!("{stem}.{ending}"),
                 n => format!("{stem}-{n}.{ending}"),
             };
-            match link_at(folder, &partial.name, &name) {
+            match self.0.link(&partial.name, &name) {
                 Ok(()) => return Ok(name),
                 Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
                 Err(_) => {}
             }
             // A file system without hard links (FAT, some network shares): the name is
             // taken by a new empty file, and the data moved onto that one.
-            match create_at(folder, &name) {
+            match self.0.create(&name) {
                 Ok(_) => {}
                 Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
                 Err(err) => return Err(err),
             }
-            return match rename_at(folder, &partial.name, &name) {
+            return match self.0.rename(&partial.name, &name) {
                 Ok(()) => Ok(name),
                 Err(err) => {
-                    let _ = remove_at(folder, &name);
+                    let _ = self.0.remove(&name);
                     Err(err)
                 }
             };
@@ -229,64 +195,16 @@ struct Partial<'a> {
 impl<'a> Partial<'a> {
     fn new(folder: &'a Folder, name: String) -> Self {
         // For the end of the program, should it not wait for the disk.
-        files::register_partial(&folder.path.join(&name));
+        files::register_partial(&folder.0.path().join(&name));
         Self { folder, name }
     }
 }
 
 impl Drop for Partial<'_> {
     fn drop(&mut self) {
-        files::unregister_partial(&self.folder.path.join(&self.name));
-        let _ = remove_at(self.folder.open.as_raw_fd(), &self.name);
+        files::unregister_partial(&self.folder.0.path().join(&self.name));
+        let _ = self.folder.0.remove(&self.name);
     }
-}
-
-// The four calls that name a file by an open folder. The standard library has none of
-// them. Each gets a folder that is open (it belongs to a `Folder`, which outlives the
-// call) and names that end with a zero byte (`CString`).
-
-fn text(name: &str) -> IoResult<CString> {
-    CString::new(name).map_err(|_| ErrorKind::InvalidInput.into())
-}
-
-fn done(answer: libc::c_int) -> IoResult<()> {
-    if answer == 0 {
-        Ok(())
-    } else {
-        Err(Error::last_os_error())
-    }
-}
-
-/// A new file that only the user may read; never one that is there, nor a link.
-fn create_at(folder: RawFd, name: &str) -> IoResult<File> {
-    let name = text(name)?;
-    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-    // SAFETY: an open folder and a string that ends, see above.
-    let file = unsafe { libc::openat(folder, name.as_ptr(), flags, 0o600 as libc::c_uint) };
-    if file < 0 {
-        return Err(Error::last_os_error());
-    }
-    // SAFETY: just opened, and nobody else has it.
-    Ok(unsafe { File::from_raw_fd(file) })
-}
-
-/// Fails if the name is taken, by a link too.
-fn link_at(folder: RawFd, from: &str, to: &str) -> IoResult<()> {
-    let (from, to) = (text(from)?, text(to)?);
-    // SAFETY: an open folder and strings that end, see above.
-    done(unsafe { libc::linkat(folder, from.as_ptr(), folder, to.as_ptr(), 0) })
-}
-
-fn rename_at(folder: RawFd, from: &str, to: &str) -> IoResult<()> {
-    let (from, to) = (text(from)?, text(to)?);
-    // SAFETY: an open folder and strings that end, see above.
-    done(unsafe { libc::renameat(folder, from.as_ptr(), folder, to.as_ptr()) })
-}
-
-fn remove_at(folder: RawFd, name: &str) -> IoResult<()> {
-    let name = text(name)?;
-    // SAFETY: an open folder and a string that ends, see above.
-    done(unsafe { libc::unlinkat(folder, name.as_ptr(), 0) })
 }
 
 #[cfg(test)]

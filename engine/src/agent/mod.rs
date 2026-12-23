@@ -13,8 +13,9 @@
 //! - [`client`]: the other end of the socket, and the `send`, `read`, `listen` and
 //!   `download` commands.
 //! - [`mcp`]: an MCP server on stdin and stdout for one agent, bound to one room.
-//! - [`filetype`] and [`keep`]: what a downloaded file is, and how a client puts it
-//!   into its folder.
+//! - [`filetype`]: what a file is, by its bytes.
+//! - [`folder`] and [`keep`]: the folder the user named, and how a client puts a
+//!   downloaded file into it.
 //!
 //! Both ends treat each other as hostile: every line has a largest size, every wait a
 //! limit, and text from Matrix is cleaned for a terminal before it leaves `serve`.
@@ -22,6 +23,7 @@
 
 pub mod client;
 pub mod filetype;
+pub mod folder;
 pub mod keep;
 pub mod mcp;
 pub mod proto;
