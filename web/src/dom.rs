@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use js_sys::{Array, Function, Object, Promise, Reflect};
 use matrix_rat_engine::engine::{
-    ColorScheme, Instant, NotificationPermission, PageColors, StorageEstimate, sleep_until,
+    ColorScheme, CursorHint, Instant, NotificationPermission, PageColors, StorageEstimate,
+    sleep_until,
 };
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
@@ -110,6 +111,20 @@ type OverlayButtonSlot = RefCell<Option<(Element, Closure<dyn FnMut(JsValue)>)>>
 thread_local! {
     static OVERLAY_BUTTON_HANDLER: OverlayButtonSlot = const { RefCell::new(None) };
     static OVERLAY_SECONDARY_HANDLER: OverlayButtonSlot = const { RefCell::new(None) };
+    static SPLASH_HIDDEN: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Hides the static pre-Wasm `#splash` overlay once (idempotent; zero DOM writes after
+/// the first call).
+pub(crate) fn hide_splash() {
+    SPLASH_HIDDEN.with(|hidden| {
+        if hidden.replace(true) {
+            return;
+        }
+        if let Some(splash) = element("splash") {
+            let _ = splash.set_attribute("hidden", "");
+        }
+    });
 }
 
 fn clear_overlay_button_handlers() {
@@ -129,6 +144,7 @@ fn clear_overlay_button_handlers() {
 /// button with a listener: it works whatever state the module is in (after a panic the
 /// module runs no more).
 pub(crate) fn show_overlay(text: &str, link: Option<(&str, &str)>) {
+    hide_splash();
     clear_overlay_button_handlers();
     show_bar(true);
     set_text("overlay-text", text);
@@ -689,6 +705,61 @@ pub(crate) fn visual_viewport_metrics(viewport: &VisualViewport) -> VisualViewpo
     }
 }
 
+/// Layout viewport height in CSS pixels (stays full height on iOS Safari while the soft
+/// keyboard shrinks `visualViewport.height`).
+pub(crate) fn layout_viewport_height() -> f64 {
+    let doc_h = document()
+        .and_then(|d| d.document_element())
+        .map(|el| f64::from(el.client_height()))
+        .unwrap_or(0.0);
+    if doc_h.is_finite() && doc_h > 0.0 {
+        return doc_h;
+    }
+    window()
+        .and_then(|w| w.inner_height().ok())
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0)
+}
+
+/// Toggles `body.mr-kbd-open` so `padding-bottom` drops while the soft keyboard covers
+/// the bottom safe-area inset.
+pub(crate) fn set_kbd_open(open: bool) {
+    let Some(body) = document().and_then(|d| d.body()) else {
+        return;
+    };
+    let classes = body.class_list();
+    let _ = if open {
+        classes.add_1("mr-kbd-open")
+    } else {
+        classes.remove_1("mr-kbd-open")
+    };
+}
+
+/// Applies the hover cursor CSS class for `#term` (fine pointer only).
+pub(crate) fn set_term_cursor(hint: CursorHint) {
+    let Some(term) = element("term") else {
+        return;
+    };
+    let classes = term.class_list();
+    let _ = classes.remove_3(
+        "mr-cursor-pointer",
+        "mr-cursor-text",
+        "mr-cursor-col-resize",
+    );
+    match hint {
+        CursorHint::Default => {}
+        CursorHint::Pointer => {
+            let _ = classes.add_1("mr-cursor-pointer");
+        }
+        CursorHint::Text => {
+            let _ = classes.add_1("mr-cursor-text");
+        }
+        CursorHint::ColResize => {
+            let _ = classes.add_1("mr-cursor-col-resize");
+        }
+    }
+}
+
 /// Pins `body` to the visual viewport via CSS custom properties on `:root`, or removes
 /// them while pinch-zoomed so `body` keeps its full layout size (docs/WEB-PHASE-2.md §3).
 pub(crate) fn apply_viewport_pin(pin: Option<ViewportPin>) {
@@ -800,14 +871,19 @@ pub(crate) fn device_pixel_ratio() -> f64 {
         .unwrap_or(1.0)
 }
 
+/// Current `#term` bounding rect `(left, top, width, height)` in CSS pixels, when valid.
+pub(crate) fn term_rect() -> Option<(f64, f64, f64, f64)> {
+    let term = element("term")?;
+    let rect = term.get_bounding_client_rect();
+    let (left, top, w, h) = (rect.left(), rect.top(), rect.width(), rect.height());
+    (left.is_finite() && top.is_finite() && w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0)
+        .then_some((left, top, w, h))
+}
+
 /// Current `#term` (or window inner) CSS pixel size `(width, height)`.
 pub(crate) fn viewport_css_px() -> (f64, f64) {
-    if let Some(term) = element("term") {
-        let rect = term.get_bounding_client_rect();
-        let (w, h) = (rect.width(), rect.height());
-        if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 {
-            return (w, h);
-        }
+    if let Some((_, _, w, h)) = term_rect() {
+        return (w, h);
     }
     if let Some(win) = window() {
         let w = win

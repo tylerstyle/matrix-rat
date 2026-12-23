@@ -1663,8 +1663,183 @@ if (part("demo")) {
   const fontOk = await page.eval("document.fonts.check('15px MatrixRatMono') && document.fonts.check('bold 15px MatrixRatMono')");
   ok("the bundled font is loaded, regular and bold", fontOk === true);
 
+  // web-perf-1.9: pre-Wasm #splash is hidden after first draw, viewport-fit=cover meta is
+  // set, and fine-pointer hover cursors update cleanly with zero steady-frame class churn.
+  const splashAndViewport = await page.eval(`(() => {
+    const splash = document.getElementById('splash');
+    const vp = document.querySelector('meta[name="viewport"]')?.getAttribute('content') ?? '';
+    return {
+      splashExists: !!splash,
+      splashHidden: !!splash?.hidden,
+      viewportFitCover: vp.includes('viewport-fit=cover'),
+    };
+  })()`);
+  ok("?demo: #splash exists and is hidden once first frame renders",
+    splashAndViewport.splashExists && splashAndViewport.splashHidden,
+    JSON.stringify(splashAndViewport));
+  ok("?demo: <meta name=\"viewport\"> includes viewport-fit=cover",
+    splashAndViewport.viewportFitCover);
+
+  const cursorPts = await page.eval(`(() => {
+    const g = ${GRID};
+    if (!g || !g.children.length) return null;
+    const rows = [...g.children].map((r) => [...r.children].map((s) => s.textContent || ' ').join(''));
+    const center = (rowIdx, colIdx) => {
+      const cell = g.children[rowIdx]?.children[colIdx];
+      if (!cell) return null;
+      const r = cell.getBoundingClientRect();
+      return [r.left + r.width / 2, r.top + r.height / 2];
+    };
+    const roomRow = rows.findIndex((r) => r.slice(0, 25).includes(' rust'));
+    const splitCol = (() => {
+      const r = rows[0].indexOf('╮');
+      return r >= 0 ? r : rows[0].indexOf('┐');
+    })();
+    const compRow = rows.findIndex((r) => r.includes('3 Message'));
+    const tlStart = splitCol >= 0 ? splitCol + 2 : 30;
+    let bare = null;
+    for (let y = 2; y < (compRow > 2 ? compRow : rows.length - 2) && !bare; y++) {
+      const tail = rows[y].slice(tlStart, rows[y].length - 3);
+      if (tail.trim().length === 0) bare = center(y, Math.min(rows[y].length - 4, tlStart + 10));
+    }
+    return {
+      room: roomRow >= 0 ? center(roomRow, 6) : null,
+      splitter: splitCol >= 0 ? center(2, splitCol) : null,
+      composer: compRow >= 0 && rows[compRow + 1]
+        ? center(compRow + 1, Math.min(rows[compRow + 1].length - 3, tlStart + 4))
+        : null,
+      bare,
+    };
+  })()`);
+  const termCursorClass = () => page.eval(`(() => {
+    const c = document.getElementById('term')?.classList;
+    return {
+      pointer: !!c?.contains('mr-cursor-pointer'),
+      text: !!c?.contains('mr-cursor-text'),
+      colResize: !!c?.contains('mr-cursor-col-resize'),
+    };
+  })()`);
+  let hoverRoom = null, hoverSplit = null, dragSplit = null, origSplitCol = -1, newSplitCol = -1,
+    releaseSplit = null, dragBareToSplit = null, releaseBareToSplit = null,
+    hoverComp = null, hoverBare = null, hoverLeave = null,
+    hoverUnderPopup = null, hoverAfterPopup = null, idleClassMutations = -1;
+  if (cursorPts?.room && cursorPts?.splitter && cursorPts?.composer && cursorPts?.bare) {
+    await page.cmd("Input.dispatchMouseEvent", { type: "mouseMoved", x: cursorPts.room[0], y: cursorPts.room[1] });
+    hoverRoom = await termCursorClass();
+    await page.cmd("Input.dispatchMouseEvent", { type: "mouseMoved", x: cursorPts.splitter[0], y: cursorPts.splitter[1] });
+    hoverSplit = await termCursorClass();
+    // L4: dragging the splitter preserves col-resize across redraws even after the splitter
+    // leaves the starting cell, and release refreshes the cursor for the released cell.
+    const splitInfo = await page.eval(`(() => {
+      const g = ${GRID};
+      if (!g || !g.children.length) return null;
+      const r0 = [...g.children[0].children].map((s) => s.textContent || ' ').join('');
+      const col = r0.indexOf('╮') >= 0 ? r0.indexOf('╮') : r0.indexOf('┐');
+      const cell = g.children[2]?.children[col + 2];
+      if (col < 0 || !cell) return null;
+      const r = cell.getBoundingClientRect();
+      return { col, right2: [r.left + r.width / 2, r.top + r.height / 2] };
+    })()`);
+    if (splitInfo) {
+      origSplitCol = splitInfo.col;
+      await page.cmd("Input.dispatchMouseEvent", {
+        type: "mousePressed", x: cursorPts.splitter[0], y: cursorPts.splitter[1],
+        button: "left", buttons: 1, clickCount: 1,
+      });
+      await page.cmd("Input.dispatchMouseEvent", {
+        type: "mouseMoved", x: splitInfo.right2[0], y: splitInfo.right2[1],
+        button: "left", buttons: 1,
+      });
+      await sleep(80);
+      dragSplit = await termCursorClass();
+      newSplitCol = await page.eval(`(() => {
+        const g = ${GRID};
+        if (!g || !g.children.length) return -1;
+        const r0 = [...g.children[0].children].map((s) => s.textContent || ' ').join('');
+        return r0.indexOf('╮') >= 0 ? r0.indexOf('╮') : r0.indexOf('┐');
+      })()`);
+      await page.cmd("Input.dispatchMouseEvent", {
+        type: "mouseReleased", x: splitInfo.right2[0], y: splitInfo.right2[1],
+        button: "left", buttons: 0, clickCount: 1,
+      });
+      await sleep(80);
+      releaseSplit = await termCursorClass();
+      // Restore the original sidebar width so later checks keep default layout.
+      await page.cmd("Input.dispatchMouseEvent", {
+        type: "mousePressed", x: splitInfo.right2[0], y: splitInfo.right2[1],
+        button: "left", buttons: 1, clickCount: 1,
+      });
+      await page.cmd("Input.dispatchMouseEvent", {
+        type: "mouseMoved", x: cursorPts.splitter[0], y: cursorPts.splitter[1],
+        button: "left", buttons: 1,
+      });
+      await page.cmd("Input.dispatchMouseEvent", {
+        type: "mouseReleased", x: cursorPts.splitter[0], y: cursorPts.splitter[1],
+        button: "left", buttons: 0, clickCount: 1,
+      });
+      await sleep(80);
+    }
+    await page.cmd("Input.dispatchMouseEvent", { type: "mouseMoved", x: cursorPts.composer[0], y: cursorPts.composer[1] });
+    hoverComp = await termCursorClass();
+    await page.cmd("Input.dispatchMouseEvent", { type: "mouseMoved", x: cursorPts.bare[0], y: cursorPts.bare[1] });
+    hoverBare = await termCursorClass();
+    await page.eval(`(() => {
+      window.__mrCursorMut = 0;
+      window.__mrCursorObs = new MutationObserver((list) => { window.__mrCursorMut += list.length; });
+      window.__mrCursorObs.observe(document.getElementById('term'), { attributes: true, attributeFilter: ['class'] });
+    })()`);
+    await sleep(250);
+    idleClassMutations = await page.eval(`(() => { window.__mrCursorObs?.disconnect(); return window.__mrCursorMut; })()`);
+    // Dragging from a bare cell onto the splitter keeps default mid-drag, then updates
+    // to col-resize immediately on release without an extra mouseMoved.
+    await page.cmd("Input.dispatchMouseEvent", {
+      type: "mousePressed", x: cursorPts.bare[0], y: cursorPts.bare[1],
+      button: "left", buttons: 1, clickCount: 1,
+    });
+    await page.cmd("Input.dispatchMouseEvent", {
+      type: "mouseMoved", x: cursorPts.splitter[0], y: cursorPts.splitter[1],
+      button: "left", buttons: 1,
+    });
+    await sleep(80);
+    dragBareToSplit = await termCursorClass();
+    await page.cmd("Input.dispatchMouseEvent", {
+      type: "mouseReleased", x: cursorPts.splitter[0], y: cursorPts.splitter[1],
+      button: "left", buttons: 0, clickCount: 1,
+    });
+    await sleep(80);
+    releaseBareToSplit = await termCursorClass();
+    await page.cmd("Input.dispatchMouseEvent", { type: "mouseMoved", x: cursorPts.room[0], y: cursorPts.room[1] });
+    // Opening and closing Help with keys updates hover cursor without moving the pointer.
+    await page.key("F1", "F1", 112);
+    await page.waitText("This help");
+    await sleep(80);
+    hoverUnderPopup = await termCursorClass();
+    await page.key("Escape", "Escape", 27);
+    await page.waitGone("This help");
+    await sleep(80);
+    hoverAfterPopup = await termCursorClass();
+    await page.eval(`document.getElementById('term')?.dispatchEvent(new PointerEvent('pointerleave', { pointerType: 'mouse', bubbles: false }))`);
+    hoverLeave = await termCursorClass();
+  }
+  const only = (c, k) => !!c && c.pointer === (k === 'pointer') && c.text === (k === 'text') && c.colResize === (k === 'colResize');
+  ok("?demo: hover cursors switch between pointer, col-resize, text, and default with zero idle class mutations and update under a resting pointer",
+    only(hoverRoom, 'pointer') && only(hoverSplit, 'colResize') &&
+    origSplitCol >= 0 && newSplitCol === origSplitCol + 2 &&
+    only(dragSplit, 'colResize') && only(releaseSplit, 'colResize') &&
+    only(dragBareToSplit, 'none') && only(releaseBareToSplit, 'colResize') &&
+    only(hoverComp, 'text') && only(hoverBare, 'none') &&
+    only(hoverUnderPopup, 'none') && only(hoverAfterPopup, 'pointer') &&
+    only(hoverLeave, 'none') && idleClassMutations === 0,
+    JSON.stringify({
+      hoverRoom, hoverSplit, origSplitCol, newSplitCol, dragSplit, releaseSplit,
+      dragBareToSplit, releaseBareToSplit, hoverComp, hoverBare,
+      hoverUnderPopup, hoverAfterPopup, hoverLeave, idleClassMutations,
+    }));
+
   // Visible text cursor in the browser grid (CSS class mr-cursor, moves with Left/Right,
-  // hides when Help has focus, shows in modal line fields).
+  // hides when Help has focus, shows in modal line fields). Restore composer focus after
+  // the hover check's bare-cell drag moved focus to the timeline.
+  await page.key("3", "Digit3", 51, 1);
   await page.type("abcd");
   await page.waitText("abcd");
   await sleep(80);
@@ -3832,6 +4007,106 @@ if (part("viewport")) {
     narrowKb.enterWidth === narrowKb.arrowWidths[0] && narrowKb.submit === null &&
     narrowSb.visible && narrowSb.widthCells === 6 && narrowSb.heightRows === 3,
     `${sizeNote(narrowG)}, line=${JSON.stringify(narrowKb.line)}, arrows=${JSON.stringify(narrowKb.arrowWidths)}/${JSON.stringify(narrowKb.arrowGaps)}, sendBlock=${narrowSb.widthCells}x${narrowSb.heightRows}`);
+
+  // Safe-area insets (Emulation.setSafeAreaInsetsOverride): #term lies inside the insets,
+  // #bar and #overlay clear the top/side/bottom insets, #field.mr-field-overlay stays on
+  // the composer's grid cells, and tapping a room still selects the right room.
+  const safePage = await Page.open("viewport-safe-area", null, 390, 844);
+  try {
+    let insetErr = null;
+    try {
+      await safePage.cmd("Emulation.setSafeAreaInsetsOverride", {
+        insets: { top: 24, bottom: 20, left: 12, right: 12 },
+      });
+    } catch (err) {
+      insetErr = err?.message || String(err);
+    }
+    if (insetErr) {
+      ok("safe-area insets: Emulation.setSafeAreaInsetsOverride supported", false, insetErr);
+    } else {
+      await safePage.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, configuration: "mobile", maxTouchPoints: 2 });
+      await safePage.size(390, 844, true);
+      await safePage.navigate(demoUrl);
+      await safePage.waitFor((t) => t.includes("3 Message") || t.includes("📎"), "demo drawn with safe-area insets");
+      const fitsInset = (g) =>
+        g.rows > 0 && g.columns > 0 && g.barHidden === true &&
+        Math.abs(g.barHeight) < 0.5 &&
+        Math.abs(g.term.top - (g.bodyTop + 24)) < 0.5 &&
+        g.lastBottom <= g.term.bottom + 0.5 && g.term.bottom - g.lastBottom < g.cellH &&
+        g.rowRight <= g.term.right + 0.5 && g.term.right - g.rowRight < g.cellW;
+      const sg = await safePage.waitGeometry((x) => x.rows > 20 && fitsInset(x));
+      await sleep(80);
+      const safeLayout = await safePage.eval(`(() => {
+        const iw = window.innerWidth;
+        const ih = window.innerHeight;
+        const term = document.getElementById('term').getBoundingClientRect();
+        const bar = document.getElementById('bar');
+        const ov = document.getElementById('overlay');
+        const prevBarHidden = bar.hidden;
+        const prevOvHidden = ov.hidden;
+        bar.hidden = false;
+        ov.hidden = false;
+        const barRect = bar.getBoundingClientRect();
+        const ovRect = ov.getBoundingClientRect();
+        const ovCs = getComputedStyle(ov);
+        const pad = {
+          top: parseFloat(ovCs.paddingTop) || 0,
+          right: parseFloat(ovCs.paddingRight) || 0,
+          bottom: parseFloat(ovCs.paddingBottom) || 0,
+          left: parseFloat(ovCs.paddingLeft) || 0,
+        };
+        bar.hidden = prevBarHidden;
+        ov.hidden = prevOvHidden;
+        return {
+          iw, ih,
+          term: { left: term.left, top: term.top, right: term.right, bottom: term.bottom },
+          barTop: barRect.top,
+          barBottom: barRect.bottom,
+          barHeight: barRect.height,
+          ovTop: ovRect.top,
+          pad,
+        };
+      })()`);
+      const safeFld = (await safePage.fieldState()).rect;
+      const safeCells = await composerCellsRect(safePage);
+      const safeErr = rectErr(safeFld, safeCells);
+
+      await safePage.size(900, 600, true);
+      const wideG = await safePage.waitGeometry((x) => x.columns >= 60 && fitsInset(x));
+      await safePage.waitFor((t) => t.includes(" design") && t.includes(" rust"), "sidebar rooms visible under safe-area insets");
+      await sleep(80);
+      const topBefore = (await safePage.text()).split("\n")[0] || "";
+      const targetName = topBefore.includes("#design") ? "rust" : "design";
+      const targetPt = await safePage.find(` ${targetName}`, 0, 28);
+      if (targetPt) await safePage.tap(targetPt[0] + wideG.cellW, targetPt[1], 7);
+      const tappedRight = !!targetPt && (await safePage.waitFor(
+        (t) => (t.split("\n")[0] || "").includes(`#${targetName}`),
+        `#${targetName} opened under safe-area insets`,
+        5000,
+      ));
+      const wideTerm = await safePage.geometry();
+      const termInside =
+        safeLayout.term.left >= 11.5 &&
+        safeLayout.term.top >= 23.5 &&
+        safeLayout.term.right <= safeLayout.iw - 11.5 &&
+        safeLayout.term.bottom <= safeLayout.ih - 19.5;
+      const overlayClear =
+        safeLayout.barTop >= 23.5 &&
+        safeLayout.ovTop >= safeLayout.barBottom - 0.5 &&
+        safeLayout.ovTop >= safeLayout.barHeight + 23.5 &&
+        safeLayout.pad.left >= 27.5 &&
+        safeLayout.pad.right >= 27.5 &&
+        safeLayout.pad.bottom >= 35.5;
+      ok("safe-area insets: #term, #bar, #overlay, overlay #field, and room taps respect insets",
+        fitsInset(sg) && termInside && overlayClear && safeErr <= 2.0 && fitsInset(wideTerm) && tappedRight,
+        JSON.stringify({ safeLayout, safeErr: Number(safeErr.toFixed(2)), targetName, tappedRight }));
+    }
+  } finally {
+    await safePage.cmd("Emulation.setSafeAreaInsetsOverride", {
+      insets: { top: 0, bottom: 0, left: 0, right: 0 },
+    }).catch(() => {});
+    await safePage.close().catch(() => {});
+  }
 }
 
 // --- 2d. Invisible phone overlay field & mr.text_field=always (Task 129 / step 15) ---
@@ -18569,6 +18844,65 @@ if (part("crash-note")) {
       "non-blocking crash pill on login screen", 10000);
     ok("crash-note: non-demo startup surfaces status pill without hijacking the Login modal",
       loginShown && pillOnLogin);
+
+    // 4b. Failed Wasm load hides #splash and shows unobstructed #bar + #overlay.
+    const noWasmPage = await Page.open("crash-note-no-wasm", null, 1280, 800);
+    const wasmBlocked = [];
+    const onWasmPaused = (params) => {
+      const pathname = new URL(params.request.url).pathname;
+      wasmBlocked.push(pathname);
+      expectedFailures.push({ path: pathname, status: 503 });
+      noWasmPage.cmd("Fetch.fulfillRequest", {
+        requestId: params.requestId,
+        responseCode: 503,
+        responseHeaders: [{ name: "Content-Type", value: "text/plain" }],
+        body: "",
+      }).catch(() => {});
+    };
+    const fetchEntry = {
+      method: "Fetch.requestPaused",
+      predicate: (data) => data.sessionId === noWasmPage.sessionId,
+      resolve: (params) => {
+        onWasmPaused(params);
+        eventListeners.push(fetchEntry);
+      },
+    };
+    try {
+      await noWasmPage.cmd("Fetch.enable", { patterns: [{ urlPattern: "*.wasm*" }] });
+      eventListeners.push(fetchEntry);
+      await noWasmPage.navigate(pageUrl);
+      const overlayShown = await (async () => {
+        const end = Date.now() + 15000;
+        while (Date.now() < end) {
+          const shown = await noWasmPage.eval("!document.getElementById('overlay')?.hidden").catch(() => false);
+          if (shown) return true;
+          await sleep(100);
+        }
+        return false;
+      })();
+      const noWasmState = await noWasmPage.eval(`(() => {
+        const splash = document.getElementById('splash');
+        const bar = document.getElementById('bar');
+        const br = bar ? bar.getBoundingClientRect() : null;
+        const hit = br && br.width > 0 && br.height > 0
+          ? document.elementFromPoint(br.left + br.width / 2, br.top + br.height / 2)
+          : null;
+        return {
+          splashHidden: !!splash && splash.hidden === true,
+          barHidden: !bar || bar.hidden === true,
+          barUnobstructed: !!hit && !!bar && (hit === bar || bar.contains(hit)),
+          hitId: hit?.id ?? hit?.tagName ?? '',
+        };
+      })()`);
+      ok("crash-note: failed Wasm load hides #splash and leaves #bar visible and unobstructed",
+        wasmBlocked.length > 0 && overlayShown && noWasmState.splashHidden &&
+        !noWasmState.barHidden && noWasmState.barUnobstructed,
+        JSON.stringify({ wasmBlocked: wasmBlocked.length, overlayShown, ...noWasmState }));
+    } finally {
+      const idx = eventListeners.indexOf(fetchEntry);
+      if (idx >= 0) eventListeners.splice(idx, 1);
+      await noWasmPage.close().catch(() => {});
+    }
   } finally {
     await page.close().catch(() => {});
   }

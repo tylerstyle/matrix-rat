@@ -211,6 +211,11 @@ impl Playing {
         self.browser_requests.clear();
     }
 
+    /// Clears any pending transient retry deadline for `key` (e.g. on opening the viewer).
+    pub(super) fn clear_browser_anim_retry(&mut self, key: &str) {
+        self.browser_anim_retry.remove(key);
+    }
+
     /// Ends tracking of an in-flight `DecodeImage` carrying `anim_id`.
     pub(super) fn end_browser_anim_decode(&mut self, anim_id: u64) {
         self.browser_anim_in_decode.remove(&anim_id);

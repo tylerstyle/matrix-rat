@@ -705,6 +705,10 @@ const crashOverlay = (() => {{
       }}
     }} catch (_) {{}}
     try {{
+      const splash = byId("splash");
+      if (splash) splash.hidden = true;
+    }} catch (_) {{}}
+    try {{
       const vp = byId("video-player");
       if (vp && typeof vp.pause === "function") vp.pause();
     }} catch (_) {{}}

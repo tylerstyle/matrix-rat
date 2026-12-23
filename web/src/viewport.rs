@@ -10,6 +10,10 @@
 /// full layout size instead of shrinking the grid to the zoomed window.
 pub const ZOOM_EPSILON: f64 = 0.01;
 
+/// Minimum difference (CSS pixels) between the layout viewport height and the visual
+/// viewport height to treat the on-screen soft keyboard as open.
+pub const KEYBOARD_OPEN_THRESHOLD_PX: f64 = 120.0;
+
 /// Fixed chrome heights (in CSS pixels) around `#term` inside `body`.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct ChromeHeights {
@@ -76,6 +80,23 @@ pub fn viewport_pin(viewport: VisualViewportMetrics) -> Option<ViewportPin> {
         top: viewport.offset_top.max(0.0),
         left: viewport.offset_left.max(0.0),
     })
+}
+
+/// Whether the on-screen soft keyboard appears open (not pinch-zoomed, valid finite
+/// dimensions, and `layout_h - metrics.height >= KEYBOARD_OPEN_THRESHOLD_PX`).
+pub fn soft_keyboard_open(layout_h: f64, metrics: VisualViewportMetrics) -> bool {
+    if !layout_h.is_finite()
+        || layout_h <= 0.0
+        || !metrics.height.is_finite()
+        || metrics.height <= 0.0
+        || !metrics.scale.is_finite()
+    {
+        return false;
+    }
+    if (metrics.scale - 1.0).abs() > ZOOM_EPSILON {
+        return false;
+    }
+    layout_h - metrics.height >= KEYBOARD_OPEN_THRESHOLD_PX
 }
 
 /// Whether transitioning from `before` to `after` changes the pinned container's width or
@@ -535,5 +556,32 @@ mod tests {
         assert_eq!(wide_glyph_scale(9.0, 18.0, 60.0, 60.0), 0.5);
         assert_eq!(wide_glyph_scale(0.0, 18.0, 20.0, 20.0), 1.0);
         assert_eq!(wide_glyph_scale(9.0, f32::NAN, 20.0, 20.0), 1.0);
+    }
+
+    #[test]
+    fn soft_keyboard_open_checks_threshold_zoom_and_invalid_values() {
+        assert!(!soft_keyboard_open(844.0, vv(390.0, 844.0, 0.0, 0.0, 1.0)));
+        assert!(!soft_keyboard_open(844.0, vv(390.0, 725.0, 0.0, 0.0, 1.0)));
+        assert!(soft_keyboard_open(844.0, vv(390.0, 724.0, 0.0, 0.0, 1.0)));
+        assert!(soft_keyboard_open(844.0, vv(390.0, 500.0, 0.0, 0.0, 1.0)));
+        // Pinch-zoomed viewports never count as an open soft keyboard.
+        assert!(!soft_keyboard_open(844.0, vv(195.0, 422.0, 0.0, 0.0, 2.0)));
+        assert!(!soft_keyboard_open(844.0, vv(500.0, 600.0, 0.0, 0.0, 0.8)));
+        // Non-finite or non-positive inputs return false.
+        assert!(!soft_keyboard_open(0.0, vv(390.0, 400.0, 0.0, 0.0, 1.0)));
+        assert!(!soft_keyboard_open(-10.0, vv(390.0, 400.0, 0.0, 0.0, 1.0)));
+        assert!(!soft_keyboard_open(
+            f64::NAN,
+            vv(390.0, 400.0, 0.0, 0.0, 1.0)
+        ));
+        assert!(!soft_keyboard_open(
+            844.0,
+            vv(390.0, f64::NAN, 0.0, 0.0, 1.0)
+        ));
+        assert!(!soft_keyboard_open(844.0, vv(390.0, 0.0, 0.0, 0.0, 1.0)));
+        assert!(!soft_keyboard_open(
+            844.0,
+            vv(390.0, 500.0, 0.0, 0.0, f64::INFINITY)
+        ));
     }
 }

@@ -1057,6 +1057,7 @@ mod tests {
                         skip,
                         size: (16, 5),
                         play_mark: true,
+                        gif_loop: false,
                         covered: false,
                     };
                     draw_inline(frame, &mut app.images, &theme, inline);

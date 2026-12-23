@@ -140,7 +140,7 @@ mod watch;
 pub mod engine {
     pub use crate::app::{
         App, BrowserEmojiEntry, BrowserEmojiSection, BrowserEmojiState, BrowserQuickReact,
-        EnterHint, LineKind, OsRequest, ReadyNotices, SecretKind, TextFocus, TextKind,
+        CursorHint, EnterHint, LineKind, OsRequest, ReadyNotices, SecretKind, TextFocus, TextKind,
         UpdateBanner,
     };
     pub use crate::emoji::{EmojiCategory, SkinTone};
