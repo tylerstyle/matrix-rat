@@ -168,14 +168,16 @@ impl Deref for OpenCrypto<'_> {
 }
 
 #[cfg(all(test, not(target_family = "wasm")))]
-mod tests {
+pub(super) mod tests {
+    use matrix_sdk::authentication::SessionTokens;
+    use matrix_sdk::authentication::matrix::MatrixSession;
+    use matrix_sdk::config::RequestConfig;
     use matrix_sdk::ruma::api::client::keys::get_keys::v3::Response as KeysQueryResponse;
     use matrix_sdk::ruma::api::client::message::send_message_event::v3::Response as Sent;
     use matrix_sdk::ruma::events::MessageLikeEventContent;
     use matrix_sdk::ruma::events::key::verification::VerificationMethod;
     use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
     use matrix_sdk::ruma::{EventId, TransactionId, device_id, room_id, user_id};
-    use matrix_sdk_base::SessionMeta;
     use matrix_sdk_base::crypto::types::requests::{
         AnyIncomingResponse, AnyOutgoingRequest, OutgoingVerificationRequest, RoomMessageRequest,
     };
@@ -184,15 +186,15 @@ mod tests {
 
     use super::*;
 
-    const FLOW: &str = "$asked:localhost";
+    pub(in crate::matrix) const FLOW: &str = "$asked:localhost";
 
     fn room() -> &'static RoomId {
         room_id!("!two:localhost")
     }
 
     /// Someone's device, with what a server has of its keys.
-    struct Side {
-        user: &'static UserId,
+    pub(in crate::matrix) struct Side {
+        pub user: &'static UserId,
         machine: OlmMachine,
         published: Value,
     }
@@ -270,7 +272,7 @@ mod tests {
             (events, signature)
         }
 
-        async fn gets(&self, event: &AnyMessageLikeEvent) {
+        pub async fn gets(&self, event: &AnyMessageLikeEvent) {
             self.machine
                 .receive_verification_event(event)
                 .await
@@ -287,7 +289,7 @@ mod tests {
         /// Whether this side trusts the device of `other`: what the SDK notes at once when
         /// a verification is over. (That it trusts the person as well, it takes from the
         /// server, once that shows the signature.)
-        async fn trusts(&self, other: &Side) -> bool {
+        pub async fn trusts(&self, other: &Side) -> bool {
             let device = other.machine.device_id();
             let device = self.machine.get_device(other.user, device, None).await;
             device.unwrap().unwrap().is_locally_trusted()
@@ -312,34 +314,42 @@ mod tests {
         events.remove(0)
     }
 
-    /// Both people press "they match" at the same moment: the other device gets our
-    /// confirmation while its own is on the way, so its `done` can overtake that. Without
-    /// [`CryptoHandle::say_done`] our side waits for a `done` for good (which is what the
-    /// SDK does, see `still_stuck`), and nobody is signed.
-    #[tokio::test]
-    async fn a_done_that_overtook_the_confirmation_still_completes_the_verification() {
+    /// Two people whose devices have got as far as the emoji, with the messages carried
+    /// from one to the other by hand. Ours is a client as this app builds it.
+    pub(in crate::matrix) struct Two {
+        pub client: Client,
+        pub handle: CryptoHandle,
+        pub ours: Side,
+        pub theirs: Side,
+        their_sas: Sas,
+    }
+
+    /// There is no server.
+    pub(in crate::matrix) async fn up_to_the_emoji() -> Two {
+        up_to_the_emoji_at("http://127.0.0.1:1").await
+    }
+
+    pub(in crate::matrix) async fn up_to_the_emoji_at(server: &str) -> Two {
         let (store, handle) =
             CryptoHandle::share(matrix_sdk_base::crypto::store::MemoryStore::new());
         let stores = StoreConfig::new(CrossProcessLockConfig::SingleProcess).crypto_store(store);
-        let threads = crate::matrix::threads::SUPPORT;
-        let inner = Arc::new(BaseClient::new(
-            stores,
-            threads,
-            DmRoomDefinition::default(),
-        ));
-        let handle = CryptoHandle {
-            inner: Some(Arc::downgrade(&inner)),
-            ..handle
-        };
+        let builder = Client::builder()
+            .homeserver_url(server)
+            .request_config(RequestConfig::new().disable_retry());
+        let (client, handle) = handle.build(builder, stores).await.unwrap();
         let me = user_id!("@me:localhost");
-        let session = SessionMeta {
-            user_id: me.to_owned(),
-            device_id: device_id!("OURS").to_owned(),
-        };
-        inner
-            .activate(session, Default::default(), None)
-            .await
-            .unwrap();
+        let session = matrix_sdk::AuthSession::Matrix(MatrixSession {
+            meta: matrix_sdk::SessionMeta {
+                user_id: me.to_owned(),
+                device_id: device_id!("OURS").to_owned(),
+            },
+            tokens: SessionTokens {
+                access_token: "token".into(),
+                refresh_token: None,
+            },
+        });
+        client.restore_session(session).await.unwrap();
+        let inner = handle.inner.as_ref().and_then(Weak::upgrade).unwrap();
         let machine = inner.olm_machine().await.clone().unwrap();
         let ours = Side::new(me, machine).await;
         let them = user_id!("@them:localhost");
@@ -367,24 +377,57 @@ mod tests {
         ours.gets(&only(theirs.sends_what_waits().await.0)).await;
         theirs.gets(&only(ours.sends_what_waits().await.0)).await;
         assert!(sas.emoji().is_some() && sas.emoji() == their_sas.emoji());
+        Two {
+            client,
+            handle,
+            ours,
+            theirs,
+            their_sas,
+        }
+    }
 
-        // Both confirm; ours arrives there first, and their `done` here.
-        let our_mac = sas.confirm().await.unwrap().0.remove(0);
-        let their_mac = their_sas.confirm().await.unwrap().0.remove(0);
-        theirs.gets(&ours.sends_this(our_mac).await).await;
-        let their_done = only(theirs.sends_what_waits().await.0);
-        ours.gets(&their_done).await;
+    impl Two {
+        /// They say that they are done, out of turn.
+        pub async fn they_are_done_already(&self) {
+            let done = done(room(), self.theirs.user, FLOW).unwrap();
+            self.ours.gets(&done).await;
+        }
+
+        /// Both people press "they match" at the same moment: the other device gets our
+        /// confirmation while its own is on the way, and its `done` overtakes that. Their
+        /// confirmation is still to come: it is handed back.
+        pub async fn their_done_comes_first(&self) -> AnyMessageLikeEvent {
+            let (ours, theirs) = (&self.ours, &self.theirs);
+            let sas = ours.sas_with(theirs);
+            let our_mac = sas.confirm().await.unwrap().0.remove(0);
+            let their_mac = self.their_sas.confirm().await.unwrap().0.remove(0);
+            theirs.gets(&ours.sends_this(our_mac).await).await;
+            ours.gets(&only(theirs.sends_what_waits().await.0)).await;
+            theirs.sends_this(their_mac).await
+        }
+    }
+
+    /// Without [`CryptoHandle::say_done`] our side waits for a `done` for good (which is
+    /// what the SDK does, see `still_stuck`), and nobody is signed.
+    #[tokio::test]
+    async fn a_done_that_overtook_the_confirmation_still_completes_the_verification() {
+        let two = up_to_the_emoji().await;
+        let their_mac = two.their_done_comes_first().await;
+        let (ours, theirs, handle) = (&two.ours, &two.theirs, &two.handle);
+        let them = theirs.user;
+        let sas = ours.sas_with(theirs);
+        let request = ours.machine.get_verification_request(them, FLOW).unwrap();
         assert!(request.is_done(), "the SDK calls the request done");
         assert!(matches!(sas.state(), SasState::Confirmed));
 
         // Too early to say it again: their confirmation is not here, so nothing is signed.
         assert!(handle.say_done(room(), them, FLOW).await);
-        assert!(!sas.is_done() && !ours.trusts(&theirs).await);
+        assert!(!sas.is_done() && !ours.trusts(theirs).await);
 
-        ours.gets(&theirs.sends_this(their_mac).await).await;
+        ours.gets(&their_mac).await;
         let (our_done, signature) = ours.sends_what_waits().await;
         theirs.gets(&only(our_done)).await;
-        let still_stuck = !sas.is_done() && !signature && !ours.trusts(&theirs).await;
+        let still_stuck = !sas.is_done() && !signature && !ours.trusts(theirs).await;
         assert!(
             still_stuck,
             "the SDK completes it by itself now: this can go"
@@ -392,19 +435,24 @@ mod tests {
 
         assert!(handle.say_done(room(), them, FLOW).await);
         assert!(sas.is_done());
-        assert!(ours.trusts(&theirs).await);
-        assert!(
-            ours.sends_what_waits().await.1,
-            "our signature waits to be sent"
-        );
+        assert!(ours.trusts(theirs).await);
+        let signature = ours.sends_what_waits().await.1;
+        assert!(signature, "no signature waits to be sent");
         // The other side was never in trouble; and once more changes nothing.
-        assert!(their_sas.is_done() && theirs.trusts(&ours).await);
+        assert!(two.their_sas.is_done() && theirs.trusts(ours).await);
         assert!(handle.say_done(room(), them, FLOW).await);
         assert!(sas.is_done() && !sas.is_cancelled());
 
-        // Nothing holds the inner client.
-        drop(inner);
-        assert!(!handle.say_done(room(), them, FLOW).await);
+        // The inner client goes with the client.
+        let Two { client, handle, .. } = two;
+        drop(client);
+        let gone = async {
+            while handle.say_done(room(), them, FLOW).await {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        let gone = tokio::time::timeout(std::time::Duration::from_secs(5), gone).await;
+        assert!(gone.is_ok(), "something else holds the inner client");
     }
 
     #[test]

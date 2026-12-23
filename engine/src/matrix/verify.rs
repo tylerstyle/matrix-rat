@@ -1462,11 +1462,7 @@ impl Flow {
             }
             VerificationRequestState::Transitioned { verification } => {
                 if let Verification::SasV1(new) = verification {
-                    // Subscribe first, then handle the current state.
-                    *sas_changes = Some(Box::pin(new.changes()));
-                    *sas = Some(new.clone());
-                    let state = new.state();
-                    self.on_sas(client, &new, state).await;
+                    self.compare(client, new, sas, sas_changes).await;
                 } else {
                     // Only emoji comparison is offered, so this does not happen.
                     let _ = request.cancel().await;
@@ -1477,15 +1473,47 @@ impl Flow {
                 }
             }
             // Only the other side said so. Whether anything was verified, the comparison
-            // knows, and that is usually over a moment later.
-            VerificationRequestState::Done if sas.as_ref().is_some_and(|sas| !sas.is_done()) => {
+            // knows: its news end this, and mostly come a moment later.
+            VerificationRequestState::Done => {
                 self.early = Some(0);
+                if sas.is_some() {
+                    return;
+                }
+                // Of steps that come together only the last is told: the comparison may
+                // have begun unseen.
+                let begun = client
+                    .encryption()
+                    .get_verification(request.other_user_id(), request.flow_id())
+                    .await;
+                if let Some(Verification::SasV1(new)) = begun {
+                    self.compare(client, new, sas, sas_changes).await;
+                } else {
+                    self.show(VerifyStage::Cancelled {
+                        reason: "It ended without a comparison on this device, so nothing was \
+                                 verified here"
+                            .to_owned(),
+                    });
+                }
             }
-            VerificationRequestState::Done => self.finish(client, request.other_user_id()).await,
             VerificationRequestState::Cancelled(info) => self.show(VerifyStage::Cancelled {
                 reason: cancel_reason(&info),
             }),
         }
+    }
+
+    /// The comparison `new` has begun: from now on it says how this goes on.
+    async fn compare(
+        &mut self,
+        client: &Client,
+        new: SasVerification,
+        sas: &mut Option<SasVerification>,
+        sas_changes: &mut Option<SasStream>,
+    ) {
+        // Subscribe first, then handle the current state.
+        *sas_changes = Some(Box::pin(new.changes()));
+        *sas = Some(new.clone());
+        let state = new.state();
+        self.on_sas(client, &new, state).await;
     }
 
     async fn on_sas(&mut self, client: &Client, sas: &SasVerification, state: SasState) {
@@ -1628,23 +1656,28 @@ async fn signs(client: &Client, user: &UserId) -> bool {
         && matches!(encryption.get_user_identity(user).await, Ok(Some(_)))
 }
 
-/// Asks the server for the identity of `user` until our signature is on it, for about 20
-/// seconds. This also teaches this device's own store that they are verified: the SDK
-/// goes by what the server answers here, too.
+/// How long the server has to show our signature of a person.
+const STORED: Duration = Duration::from_secs(25);
+
+/// Asks the server for the identity of `user` until our signature is on it, for as long
+/// as [`STORED`]. This also teaches this device's own store that they are verified: the
+/// SDK goes by what the server answers here, too.
 async fn signature_arrived(client: &Client, user: &UserId, hurry: &Notify) -> bool {
     let encryption = client.encryption();
-    for delay in [0, 200, 400, 800, 1600, 3000, 6000, 8000] {
-        rt::sleep(Duration::from_millis(delay)).await;
-        let answer = rt::timeout(HURRY, encryption.request_user_identity(user)).await;
-        if matches!(answer, Ok(Ok(Some(them))) if them.is_verified()) {
-            return true;
-        }
-        // The first nudge came with the other side's confirmation.
-        if delay >= 800 {
+    let asking = async {
+        for delay in [0, 200, 400, 800, 1600, 3000, 6000, 8000] {
+            rt::sleep(Duration::from_millis(delay)).await;
+            let answer = rt::timeout(HURRY, encryption.request_user_identity(user)).await;
+            if matches!(answer, Ok(Ok(Some(them))) if them.is_verified()) {
+                return true;
+            }
+            // The last nudge was for a step of the other side; the signature may have been
+            // queued after it (`Flow::catch_up`).
             hurry.notify_one();
         }
-    }
-    false
+        false
+    };
+    rt::timeout(STORED, asking).await.unwrap_or(false)
 }
 
 /// Sends a verification request to all of the user's other devices.
@@ -2382,6 +2415,44 @@ pub(super) mod tests {
         let next = tokio::time::timeout(Duration::from_secs(3), until(2)).await;
         nudges.abort();
         assert!(next.is_ok(), "the next nudge waited behind the first");
+    }
+
+    /// The other side's steps can come faster than they are looked at, its `done` first
+    /// among them. Nothing is verified by that: the emoji are compared, and only when both
+    /// have confirmed them is it over, whatever came first.
+    #[tokio::test]
+    async fn steps_that_come_together_verify_nobody_before_the_comparison() {
+        use crate::matrix::crypto_handle::tests::{FLOW, up_to_the_emoji};
+        let two = up_to_the_emoji().await;
+        two.they_are_done_already().await;
+        let them = two.theirs.user;
+        let encryption = two.client.encryption();
+        let request = encryption.get_verification_request(them, FLOW).await;
+        let request = request.expect("the request");
+        assert!(request.is_done(), "the SDK calls the request done");
+
+        let (tx, mut rx) = crate::matrix::matrix_event_channel();
+        let mut verifier = Verifier::start(&two.client, &two.handle, tx);
+        verifier.launch(Some(request), Target::User(them.to_owned()));
+        let stage = next_update(&mut rx, "U").await.stage;
+        assert!(matches!(stage, VerifyStage::Compare { .. }), "{stage:?}");
+
+        let their_mac = two.their_done_comes_first().await;
+        two.ours.gets(&their_mac).await;
+        // (There is no server here that could store it.)
+        assert_eq!(next_update(&mut rx, "U").await.stage, VerifyStage::Saving);
+        assert!(two.ours.trusts(&two.theirs).await);
+    }
+
+    /// A server that takes requests and never answers does not hold up the end.
+    #[tokio::test(start_paused = true)]
+    async fn a_server_that_hangs_ends_the_wait_for_a_signature() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", server.local_addr().unwrap());
+        let two = crate::matrix::crypto_handle::tests::up_to_the_emoji_at(&address).await;
+        let began = tokio::time::Instant::now();
+        assert!(!signature_arrived(&two.client, two.theirs.user, &Notify::new()).await);
+        assert!(began.elapsed() < STORED * 2, "{:?}", began.elapsed());
     }
 
     #[tokio::test]
