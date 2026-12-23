@@ -2531,7 +2531,8 @@ if (part("demo")) {
     })()`);
 
     // 1. Standalone `r` opens native #quick-react-pill (7 slots + +, chat NOT dimmed);
-    //    clicking `+` morphs straight into native #emoji-overlay.
+    //    clicking `+` morphs straight into native #emoji-overlay. Measure first-open time
+    //    at 4× CPU throttling (cold TofuProbe strip-batching).
     await s3Page.key("2", "Digit2", 50, 1); // Alt-2 focus timeline
     await s3Page.key("r", "KeyR", 82, 0, "r");
     const qrOpen = await s3Page.eval(`(() => {
@@ -2540,15 +2541,37 @@ if (part("demo")) {
         && !!p.querySelector('[data-qr-more]');
     })()`);
     const qrBd = await backdropState();
-    await s3Page.eval(`document.querySelector('#quick-react-pill [data-qr-more]')?.click()`);
-    await sleep(100);
-    const morphedToPicker = await s3Page.eval(`(() => {
-      const ov = document.getElementById('emoji-overlay');
-      const qr = document.getElementById('quick-react-pill');
-      return !!ov && !ov.hidden && (!qr || qr.hidden);
-    })()`);
-    await s3Page.key("Escape", "Escape", 27);
-    await sleep(80);
+    const beforeCancelText = await s3Page.text();
+    let firstOpenMs = -1;
+    let morphedToPicker = false;
+    await s3Page.cmd("Emulation.setCPUThrottlingRate", { rate: 4 });
+    try {
+      const t0 = Date.now();
+      await s3Page.eval(`document.querySelector('#quick-react-pill [data-qr-more]')?.click()`);
+      morphedToPicker = await s3Page.waitFor(async () => s3Page.eval(`(() => {
+        const ov = document.getElementById('emoji-overlay');
+        const qr = document.getElementById('quick-react-pill');
+        return !!ov && !ov.hidden && (!qr || qr.hidden) && ov.querySelectorAll('.mr-ep-cell').length > 0;
+      })()`), "first #emoji-overlay open at 4x throttle", 10000).then(() => true).catch(() => false);
+      firstOpenMs = Date.now() - t0;
+    } finally {
+      await s3Page.cmd("Emulation.setCPUThrottlingRate", { rate: 1 }).catch(() => {});
+    }
+    ok("S3 emoji-overlay: first open completes promptly at 4x CPU throttle",
+      morphedToPicker && firstOpenMs < 1500,
+      `firstOpenMs=${firstOpenMs}`);
+
+    // Focus Cancel (#emoji-close) in React mode and press Enter -> must close WITHOUT
+    // sending any reaction.
+    await s3Page.eval(`document.getElementById('emoji-close')?.focus()`);
+    const cancelLabel = await s3Page.eval(`document.getElementById('emoji-close')?.textContent ?? ''`);
+    await s3Page.key("Enter", "Enter", 13);
+    await sleep(120);
+    const closedByCancel = await s3Page.eval(`document.getElementById('emoji-overlay')?.hidden === true`);
+    const afterCancelText = await s3Page.text();
+    ok("S3 emoji-overlay: Enter on Cancel in React mode closes without sending a reaction",
+      cancelLabel === "Cancel" && closedByCancel && afterCancelText === beforeCancelText,
+      `cancelLabel=${cancelLabel}, closed=${closedByCancel}, textUnchanged=${afterCancelText === beforeCancelText}`);
     ok("quick-react pill: standalone r floats 7 slots + '+' without dimming and '+' morphs into #emoji-overlay",
       qrOpen && qrBd?.hidden === true && morphedToPicker,
       `qrOpen=${qrOpen}, qrHiddenBd=${qrBd?.hidden}, morphed=${morphedToPicker}`);
@@ -2645,35 +2668,78 @@ if (part("demo")) {
       return inside.every(([x, y]) => !rectCoversPoint(rects, x, y));
     };
 
+    // Observe #emoji-overlay mutations over 600 ms while open and idle (must be 0).
+    await sleep(80);
+    const steadyEpMut = await s3Page.eval(`new Promise((resolve) => {
+      const ov = document.getElementById('emoji-overlay');
+      let count = 0;
+      const obs = new MutationObserver((list) => { count += list.length; });
+      obs.observe(ov, { childList: true, attributes: true, characterData: true, subtree: true });
+      setTimeout(() => { obs.disconnect(); resolve(count); }, 600);
+    })`);
+    ok("S3 emoji-overlay: steady-state idle picker performs zero DOM mutations",
+      steadyEpMut === 0,
+      `mutations=${steadyEpMut}`);
+
     // Observe #backdrop while searching inside #emoji-search.
     await s3Page.eval(`(() => {
       window.__s3BdMut = 0;
       window.__s3BdObs = new MutationObserver((list) => { window.__s3BdMut += list.length; });
       window.__s3BdObs.observe(document.getElementById('backdrop'), { childList: true, attributes: true, subtree: true });
-      const s = document.getElementById('emoji-search');
-      if (s) { s.value = 'rat'; s.dispatchEvent(new Event('input', { bubbles: true })); }
       return true;
     })()`);
+    // Type 'r', 'a' into the auto-focused #emoji-search, Shift+click a visible tile
+    // (real mousePressed/mouseReleased with Shift modifier so mousedown focus guard runs),
+    // then type 't' and verify #emoji-search retained focus and updated query to 'rat'.
+    await s3Page.key("r", "KeyR", 82, 0, "r");
+    await s3Page.key("a", "KeyA", 65, 0, "a");
     await sleep(120);
+    const shiftTarget = await s3Page.eval(`(() => {
+      const cells = [...document.querySelectorAll('#emoji-overlay .mr-ep-cell')];
+      const cell = cells.find((el) => el.textContent === '🐀') ?? cells[0];
+      if (!cell) return null;
+      const r = cell.getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2, picked: cell.textContent || '' };
+    })()`);
+    if (shiftTarget) {
+      await s3Page.cmd("Input.dispatchMouseEvent", {
+        type: "mousePressed",
+        x: shiftTarget.x,
+        y: shiftTarget.y,
+        button: "left",
+        buttons: 1,
+        clickCount: 1,
+        modifiers: 8,
+      });
+      await s3Page.cmd("Input.dispatchMouseEvent", {
+        type: "mouseReleased",
+        x: shiftTarget.x,
+        y: shiftTarget.y,
+        button: "left",
+        buttons: 0,
+        clickCount: 1,
+        modifiers: 8,
+      });
+    }
+    await sleep(100);
+    await s3Page.key("t", "KeyT", 84, 0, "t");
+    await sleep(120);
+    const shiftPick = shiftTarget ? { clicked: true, picked: shiftTarget.picked } : { clicked: false, picked: "" };
+    const afterShiftFocus = await s3Page.eval(`({
+      activeId: document.activeElement?.id ?? '',
+      searchVal: document.getElementById('emoji-search')?.value ?? '',
+    })`);
     const searchInfo = await s3Page.eval(`(() => {
       const ov = document.getElementById('emoji-overlay');
       const secs = ov ? ov.querySelectorAll('.mr-ep-section').length : -1;
       const glyphs = ov ? [...ov.querySelectorAll('.mr-ep-cell')].map((el) => el.textContent || '') : [];
       return { secs, hasRat: glyphs.includes('🐀'), count: glyphs.length, firstGlyph: glyphs[0] ?? '' };
     })()`);
-    // Shift+click keeps Compose picker open and inserts the clicked glyph into the draft.
-    // Pick the first visible result so minimal-font hosts without U+1F400 (where TofuProbe
-    // intentionally hides 🐀) still verify search + Shift+click + composer insertion cleanly.
-    const shiftPick = await s3Page.eval(`(() => {
-      const cells = [...document.querySelectorAll('#emoji-overlay .mr-ep-cell')];
-      const cell = cells.find((el) => el.textContent === '🐀') ?? cells[0];
-      if (!cell) return { clicked: false, picked: '' };
-      const picked = cell.textContent || '';
-      cell.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, shiftKey: true }));
-      return { clicked: true, picked };
-    })()`);
-    await sleep(100);
     const stillOpenAfterShift = await s3Page.eval(`!document.getElementById('emoji-overlay').hidden`);
+    ok("S3 emoji-overlay: Shift+click keeps #emoji-search focused so typing continues filtering",
+      afterShiftFocus.activeId === "emoji-search" && afterShiftFocus.searchVal === "rat"
+      && stillOpenAfterShift && searchInfo.secs === 0 && searchInfo.count > 0,
+      JSON.stringify({ afterShiftFocus, stillOpenAfterShift, searchInfo }));
     // Click Flags tab while searching -> clears query, restores sectioned grid, and performs
     // the deferred scroll jump straight to Flags.
     await s3Page.eval(`(() => {
@@ -14833,6 +14899,41 @@ if (sessionUrl && part("emoji-web")) {
         images: { ratblob: { url: mxc, body: "smoke blob" } },
       },
     ) : { ok: false };
+    // Second large pack (260 distinct tiny PNGs) to verify viewport-bounded DOM <img> mounting.
+    const bigImages = {};
+    let bigUploaded = 0;
+    if (roomId) {
+      const totalBig = 260;
+      const batch = 16;
+      for (let start = 0; start < totalBig; start += batch) {
+        const end = Math.min(totalBig, start + batch);
+        const jobs = [];
+        for (let i = start; i < end; i++) {
+          const tagged = Buffer.concat([tinyPng, Buffer.from(`e${i}`)]);
+          jobs.push(
+            cs("POST", `/_matrix/media/v3/upload?filename=big${i}.png`, bobToken, tagged, "image/png")
+              .then((res) => {
+                const uri = res.json?.content_uri;
+                if (uri) {
+                  secrets.push(uri.replace(/^mxc:\/\/[^/]+\//, ""));
+                  bigImages[`e${String(i).padStart(3, "0")}`] = { url: uri, body: `big ${i}` };
+                  bigUploaded++;
+                }
+              }),
+          );
+        }
+        await Promise.all(jobs);
+      }
+    }
+    const bigPackRes = bigUploaded >= 250 ? await cs(
+      "PUT",
+      `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/state/m.room.image_pack/big`,
+      bobToken,
+      {
+        pack: { display_name: "Big Smoke Pack" },
+        images: bigImages,
+      },
+    ) : { ok: false, status: 0 };
     const msgRes = mxc ? await cs(
       "PUT",
       `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/send/m.room.message/ew-1`,
@@ -14845,8 +14946,8 @@ if (sessionUrl && part("emoji-web")) {
       },
     ) : { ok: false };
     ok("emoji-web: custom emote pack and inline emoticon message posted",
-      !!(packRes.ok && msgRes.ok),
-      `pack=${packRes.status}, msg=${msgRes.status}`);
+      !!(packRes.ok && bigPackRes.ok && msgRes.ok),
+      `pack=${packRes.status}, bigPack=${bigPackRes.status} (${bigUploaded}), msg=${msgRes.status}`);
 
     await emotePage.navigate(sessionUrl);
     await emotePage.waitText("Log in to Matrix", 60000);
@@ -14873,8 +14974,20 @@ if (sessionUrl && part("emoji-web")) {
       return img.src.startsWith('blob:') && cs.borderRadius === '0px' && ics.objectFit === 'contain';
     })()`), "timeline inline emote picture", 20000).catch(() => false);
 
-    // Open #emoji-overlay and verify custom pack header + toggle + square blob: <img> tile.
+    // Open #emoji-overlay, scroll to Custom packs, verify toggle + square blob: <img> tile
+    // and that mounted <img> count stays bounded (<= 128) while off-screen tiles keep fallback.
     await emotePage.key("e", "KeyE", 69, 1);
+    await emotePage.waitFor(async () => emotePage.eval(`(() => {
+      const ov = document.getElementById('emoji-overlay');
+      return !!ov && !ov.hidden && ov.querySelectorAll('.mr-ep-pack-toggle').length >= 2;
+    })()`), "custom packs in #emoji-overlay", 20000).catch(() => false);
+    // Scroll to the first custom pack header ("Smoke Pack").
+    await emotePage.eval(`(() => {
+      const sc = document.getElementById('emoji-scroll');
+      const sec = [...document.querySelectorAll('#emoji-overlay .mr-ep-section')]
+        .find((el) => el.textContent?.includes('Smoke Pack'));
+      if (sc && sec) { sc.scrollTop = sec.offsetTop; sc.dispatchEvent(new Event('scroll')); }
+    })()`);
     const pickerEmote = await emotePage.waitFor(async () => emotePage.eval(`(() => {
       const ov = document.getElementById('emoji-overlay');
       if (!ov || ov.hidden) return false;
@@ -14883,11 +14996,32 @@ if (sessionUrl && part("emoji-web")) {
       if (!toggle || !img || !img.complete || img.naturalWidth <= 0) return false;
       return img.src.startsWith('blob:') && getComputedStyle(img).objectFit === 'contain';
     })()`), "picker custom emote tile", 20000).catch(() => false);
+    // Scroll to mid-pack inside "Big Smoke Pack" and check DOM <img> bound + fallbacks.
+    await emotePage.eval(`(() => {
+      const sc = document.getElementById('emoji-scroll');
+      const sec = [...document.querySelectorAll('#emoji-overlay .mr-ep-section')]
+        .find((el) => el.textContent?.includes('Big Smoke Pack'));
+      if (sc && sec) { sc.scrollTop = sec.offsetTop + Math.floor(sec.offsetHeight / 2); sc.dispatchEvent(new Event('scroll')); }
+    })()`);
+    const midPackBound = await emotePage.waitFor(async () => emotePage.eval(`(() => {
+      const ov = document.getElementById('emoji-overlay');
+      if (!ov || ov.hidden) return false;
+      const imgs = ov.querySelectorAll('img.mr-ep-emote-img');
+      const fbs = ov.querySelectorAll('.mr-ep-custom-fb');
+      return imgs.length > 0 && imgs.length <= 128 && fbs.length > 0;
+    })()`), "bounded custom emote imgs mid-pack", 20000).catch(() => false);
+    const boundCounts = await emotePage.eval(`({
+      imgs: document.querySelectorAll('#emoji-overlay img.mr-ep-emote-img').length,
+      fbs: document.querySelectorAll('#emoji-overlay .mr-ep-custom-fb').length,
+    })`);
     await emotePage.key("Escape", "Escape", 27);
 
     ok("emoji-web: custom emoji renders as square blob: <img> in timeline and #emoji-overlay",
       !!timelineEmote && !!pickerEmote,
       `timeline=${!!timelineEmote}, picker=${!!pickerEmote}`);
+    ok("emoji-web: large 260-emoji pack bounds mounted <img> tiles to <= 128 with fallbacks",
+      !!midPackBound && boundCounts.imgs > 0 && boundCounts.imgs <= 128 && boundCounts.fbs > 0,
+      JSON.stringify(boundCounts));
   } finally {
     await emotePage.close().catch(() => {});
     if (bobToken) {
