@@ -45,6 +45,7 @@ mod paging;
 mod people;
 mod previews;
 mod push;
+mod qr_login;
 mod receipts;
 mod recovery;
 mod requests;
@@ -127,6 +128,7 @@ pub use manage::{
 };
 pub use notify::Notice;
 pub use push::{PushCmd, PushEvent};
+pub use qr_login::{Left, QrLoginEnd, QrLoginStep};
 // For `crate::logsafe` too.
 pub use big_upload::{BigUploadCmd, BigUploadState, BigUploadUpdate, Interrupted, WaitingFile};
 pub(crate) use paging::PageError;
@@ -218,6 +220,25 @@ pub enum MatrixCmd {
     /// Log in through the homeserver's web page (OAuth 2.0).
     LoginBrowser {
         homeserver: String,
+    },
+    /// Log in with a code that a device already logged in scans. Each step is told by
+    /// [`MatrixEvent::LoginQr`]; [`Self::CancelLogin`] stops it, which is told too, once
+    /// nothing of it is left.
+    LoginQr {
+        request: u64,
+        homeserver: String,
+    },
+    /// The two digits the device shows that scanned the code of the login `request`.
+    LoginQrDigits {
+        request: u64,
+        #[cfg_attr(
+            target_family = "wasm",
+            expect(
+                dead_code,
+                reason = "only the login by a code reads them, which the browser has not"
+            )
+        )]
+        digits: u8,
     },
     CancelLogin,
     /// "Try again" on the login screen of a start that could not open the saved
@@ -743,6 +764,13 @@ impl MatrixCmd {
                 vec![ids.then(|| format!("{username} at {homeserver}"))],
             ),
             Self::LoginBrowser { homeserver } => ("LoginBrowser", vec![id(homeserver)]),
+            Self::LoginQr {
+                request,
+                homeserver,
+            } => ("LoginQr", vec![Some(request.to_string()), id(homeserver)]),
+            Self::LoginQrDigits { request, .. } => {
+                ("LoginQrDigits", vec![Some(request.to_string())])
+            }
             Self::CancelLogin => ("CancelLogin", vec![]),
             Self::RetryRestore => ("RetryRestore", vec![]),
             Self::Recover { .. } => ("Recover", vec![]),
@@ -1208,6 +1236,11 @@ pub enum MatrixEvent {
     SessionSaved(bool),
     /// The page the user has to open to continue a browser login.
     BrowserLoginUrl(String),
+    /// How far the login by a code ([`MatrixCmd::LoginQr`]) has come.
+    LoginQr {
+        request: u64,
+        step: QrLoginStep,
+    },
     /// The browser's, after `NeedLogin` or `NeedReauth` at a page start: a login by the
     /// browser came back without a session. `homeserver` is the one typed for it (a new
     /// login's), for the login screen to show again; `again`: it starts again by itself
@@ -1699,6 +1732,11 @@ impl MatrixEvent {
             Self::LoginFailed(error) => ("LoginFailed", vec![text(error)]),
             Self::SessionSaved(saved) => ("SessionSaved", vec![Some(saved.to_string())]),
             Self::BrowserLoginUrl(_) => ("BrowserLoginUrl", vec![]),
+            // Not in `describe` either: a code is as good as a password.
+            Self::LoginQr { request, step } => (
+                "LoginQr",
+                vec![Some(request.to_string()), Some(format!("{step:?}"))],
+            ),
             Self::BrowserLoginBack { homeserver, again } => (
                 "BrowserLoginBack",
                 vec![
@@ -3129,11 +3167,48 @@ impl Worker {
                 MatrixCmd::RetryRestore if blocked.is_some() => return Some(LoginNext::Retry),
                 MatrixCmd::LoginPassword { .. }
                 | MatrixCmd::LoginBrowser { .. }
+                | MatrixCmd::LoginQr { .. }
                 | MatrixCmd::ReauthPassword { .. }
                 | MatrixCmd::ReauthBrowser
                     if blocked == Some(Hold::Newer) =>
                 {
                     let _ = events.send(MatrixEvent::LoginFailed(NEWER_NO_LOGIN.to_owned()));
+                    continue;
+                }
+                // It is not dropped when it is stopped, as the others are: it may have a
+                // device to log out and a folder to delete.
+                #[cfg(not(target_family = "wasm"))]
+                MatrixCmd::LoginQr {
+                    request,
+                    homeserver,
+                } if reauth.is_none() => {
+                    match log_in_by_code(
+                        paths,
+                        options,
+                        commands,
+                        events,
+                        client_slot,
+                        request,
+                        &homeserver,
+                    )
+                    .await
+                    {
+                        ByCode::LoggedIn(active) => {
+                            client_slot.set(&active.client);
+                            return Some(LoginNext::Session(active, None));
+                        }
+                        ByCode::Ended => continue,
+                        ByCode::Closing => return None,
+                    }
+                }
+                // Not in the browser app, and not to renew a session: it makes a new
+                // device.
+                MatrixCmd::LoginQr { request, .. } => {
+                    let step = QrLoginStep::Ended {
+                        end: QrLoginEnd::NotOffered,
+                        left: Left::Nothing,
+                    };
+                    let _ = events.send(MatrixEvent::LoginQr { request, step });
                     continue;
                 }
                 request @ (MatrixCmd::LoginPassword { .. }
@@ -3168,8 +3243,9 @@ impl Worker {
                     refuse_send(events, &command, NOT_CONNECTED);
                     continue;
                 }
-                // Anything else was meant for a session that has ended.
+                // Anything else was meant for a session (or a login) that has ended.
                 MatrixCmd::CancelLogin
+                | MatrixCmd::LoginQrDigits { .. }
                 | MatrixCmd::RetryRestore
                 | MatrixCmd::Recover { .. }
                 | MatrixCmd::OpenRoom { .. }
@@ -5098,6 +5174,8 @@ fn refuse_command_during_restart(command: MatrixCmd, events: &crate::matrix::Mat
         // (or already handled by callers).
         MatrixCmd::LoginPassword { .. }
         | MatrixCmd::LoginBrowser { .. }
+        | MatrixCmd::LoginQr { .. }
+        | MatrixCmd::LoginQrDigits { .. }
         | MatrixCmd::ReauthPassword { .. }
         | MatrixCmd::ReauthBrowser
         | MatrixCmd::CancelLogin
@@ -5933,6 +6011,96 @@ impl Drop for Owed {
 
 /// What a message or files stopped half-way are answered with.
 const STOPPED: &str = "The connection stopped before it was sent";
+
+/// How the login by a code ended for the worker's loop.
+#[cfg(not(target_family = "wasm"))]
+enum ByCode {
+    LoggedIn(Box<session::ActiveSession>),
+    /// Told already; the login screen goes on.
+    Ended,
+    /// The app is closing.
+    Closing,
+}
+
+/// Runs the login `request` by a code beside the command channel, to its end: what stops
+/// it (the user, the app closing) is passed on to it, and then it is waited for.
+#[cfg(not(target_family = "wasm"))]
+async fn log_in_by_code(
+    paths: &Paths,
+    options: &mut WorkerOptions,
+    commands: &mut UnboundedReceiver<MatrixCmd>,
+    events: &MatrixEventTx,
+    client_slot: &ActiveClientSlot,
+    request: u64,
+    homeserver: &str,
+) -> ByCode {
+    use session::by_code::{Attempt, NotLoggedIn, Stop, Times, login};
+    let (typed, digits) = unbounded_channel();
+    let (stopper, stop) = tokio::sync::watch::channel(Stop::No);
+    let tell = |step| {
+        let _ = events.send(MatrixEvent::LoginQr { request, step });
+    };
+    // A copy: the setting may change while the login goes on.
+    let login_options = *options;
+    let login = login(
+        Attempt {
+            paths,
+            homeserver,
+            options: &login_options,
+            slot: Some(client_slot),
+            digits,
+            stop,
+            times: Times::default(),
+        },
+        tell,
+    );
+    tokio::pin!(login);
+    let mut closing = false;
+    let result = loop {
+        tokio::select! {
+            biased;
+            result = &mut login => break result,
+            command = commands.recv(), if !closing => match command {
+                Some(MatrixCmd::Shutdown | MatrixCmd::Abandon) | None => {
+                    closing = true;
+                    stopper.send_replace(Stop::Quit);
+                }
+                Some(MatrixCmd::CancelLogin) => {
+                    stopper.send_replace(Stop::Cancel);
+                }
+                Some(MatrixCmd::LoginQrDigits { request: of, digits }) => {
+                    if of == request {
+                        let _ = typed.send(digits);
+                    }
+                }
+                Some(MatrixCmd::SearchHistory { enabled }) => {
+                    options.search_history = enabled;
+                }
+                // Nothing is sent while a login is under way: a message or files go back
+                // to their conversation.
+                Some(command) => {
+                    refuse_send(events, &command, NOT_CONNECTED);
+                }
+            },
+        }
+    };
+    match result {
+        // Complete before it could be stopped: it is there at the next start.
+        Ok(active) if closing => {
+            session::close(paths, active).await;
+            ByCode::Closing
+        }
+        Ok(active) => ByCode::LoggedIn(Box::new(active)),
+        Err(NotLoggedIn { end, left }) => {
+            tell(QrLoginStep::Ended { end, left });
+            if closing {
+                ByCode::Closing
+            } else {
+                ByCode::Ended
+            }
+        }
+    }
+}
 
 /// A message or files handed over while there is no session to send them in (before a
 /// login, while one is under way, or while a failed session waits to start again) are
@@ -8812,6 +8980,45 @@ mod tests {
             assert!(text.contains(said), "{said} not in {text}");
         }
 
+        // The login by a code: not the code, the digits, or the code of the approval page.
+        let commands = [
+            MatrixCmd::LoginQr {
+                request: 1,
+                homeserver: "https://matrix.example.org".into(),
+            },
+            MatrixCmd::LoginQrDigits {
+                request: 2,
+                digits: 97,
+            },
+        ];
+        let steps = [
+            QrLoginStep::Code(CodeData(b"aaaa".to_vec())),
+            QrLoginStep::Scanned,
+            QrLoginStep::Approve {
+                user_code: Some("ABCD-EFGH".into()),
+            },
+            QrLoginStep::Keys,
+            QrLoginStep::Ended {
+                end: QrLoginEnd::WrongDigits,
+                left: Left::Nothing,
+            },
+        ];
+        let mut text = String::new();
+        for command in &commands {
+            text.push_str(&format!("{command:?}\n"));
+        }
+        text.push_str(&commands[1].describe());
+        for step in steps {
+            let event = MatrixEvent::LoginQr { request: 5, step };
+            text.push_str(&format!("{event:?} {}\n", event.describe()));
+        }
+        for secret in ["97", "aaaa", "[", "example", "ABCD"] {
+            assert!(!text.contains(secret), "{secret} in {text}");
+        }
+        for said in ["LoginQr(1)", "LoginQrDigits(2)", "Ended(WrongDigits"] {
+            assert!(text.contains(said), "{said} not in {text}");
+        }
+
         // Changed identities: neither the room watched, nor the people and their names,
         // nor what went wrong; not even in `describe`.
         use crate::identity::{ChangedPerson, Warning};
@@ -9984,6 +10191,10 @@ mod tests {
                 password: Secret::new("alicepass".to_owned()),
             },
             MatrixCmd::LoginBrowser {
+                homeserver: "http://127.0.0.1:9".to_owned(),
+            },
+            MatrixCmd::LoginQr {
+                request: 1,
                 homeserver: "http://127.0.0.1:9".to_owned(),
             },
         ] {

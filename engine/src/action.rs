@@ -79,6 +79,8 @@ pub enum Action {
     WithdrawKnock,
     LoginSubmit,
     LoginBrowser,
+    /// "Log in with a QR code" on the login screen: a device that is logged in scans it.
+    LoginQr,
     /// "Log out" on the re-authenticate form (asked once, then confirmed).
     LoginLogout,
     /// "Try again" on the login screen of a start that could not open the saved
@@ -354,6 +356,7 @@ impl Action {
             | Action::SidebarBottom
             | Action::LoginSubmit
             | Action::LoginBrowser
+            | Action::LoginQr
             | Action::LoginLogout
             | Action::LoginRetry
             | Action::RecoverySubmit

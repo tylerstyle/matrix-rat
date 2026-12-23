@@ -15,7 +15,7 @@ expression: login_term_view
 "││ Password     _____________________  ││"
 "││                                     ││"
 "││  Log in    Log in with browser      ││"
-"││                                     ││"
+"││  Log in with a QR code              ││"
 "││ Use the browser login for           ││"
 "││ matrix.org and other servers with   ││"
 "││ single sign-on.                     ││"

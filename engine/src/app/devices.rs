@@ -858,6 +858,12 @@ impl App {
     /// A click into one of the text fields of the two popups (`rel_col`: where in its
     /// value; `None` on its label).
     pub(super) fn click_devices_field(&mut self, slot: usize, rel_col: Option<usize>) {
+        if let Some(digits) = self.qr_login_mut().and_then(|qr| qr.digits_mut()) {
+            if let Some(col) = rel_col {
+                digits.field.place(col, false);
+            }
+            return;
+        }
         match &mut self.modal {
             Some(Modal::Sessions(popup)) => match &mut popup.stage {
                 SessionStage::Rename(rename) if rename.request.is_none() => {

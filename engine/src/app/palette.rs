@@ -662,6 +662,7 @@ fn palette_action_targets_message(
         | Action::WithdrawKnock
         | Action::LoginSubmit
         | Action::LoginBrowser
+        | Action::LoginQr
         | Action::LoginLogout
         | Action::LoginRetry
         | Action::RecoverySubmit

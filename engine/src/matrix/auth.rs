@@ -31,6 +31,27 @@ fn is_loopback(host: &str) -> bool {
     matches!(host, "localhost" | "127.0.0.1" | "[::1]")
 }
 
+/// Whether `url` names this machine, by any of the names it has everywhere. (More than
+/// [`is_loopback`], where plain http is let through: this is to keep a login out.)
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn names_this_machine(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(name)) => {
+            let name = name.trim_end_matches('.').to_ascii_lowercase();
+            name == "localhost" || name.ends_with(".localhost")
+        }
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_unspecified(),
+        Some(url::Host::Ipv6(ip)) => {
+            ip.is_loopback()
+                || ip.is_unspecified()
+                || ip
+                    .to_ipv4_mapped()
+                    .is_some_and(|ip| ip.is_loopback() || ip.is_unspecified())
+        }
+        None => false,
+    }
+}
+
 /// The homeserver gets the access token, and the page that approves a login the
 /// password: https, or http only on this machine.
 pub(crate) fn https_or_loopback(url: &url::Url) -> bool {

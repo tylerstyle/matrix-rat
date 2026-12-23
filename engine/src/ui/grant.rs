@@ -15,8 +15,8 @@ use crate::app::App;
 use crate::app::grant::APPROVE_BUTTONS;
 use crate::devices::Click;
 use crate::grant::{
-    Grant, MAY_STILL_COME, Modules, QUIET, QUIET_MIN, Refusal, Step, end_outcome, end_words,
-    may_try_again,
+    Digits, Grant, MAY_STILL_COME, Modules, QUIET, QUIET_MIN, Refusal, Step, end_outcome,
+    end_words, may_try_again,
 };
 use crate::matrix::ServerBackup;
 use crate::text::{sanitize_line, truncate, width, wrap};
@@ -143,14 +143,37 @@ fn draw_code(
     }
 }
 
-fn draw_code_step(frame: &mut Frame, app: &mut App, area: Rect, code: &Modules) {
+/// What stands beside the code: for the device that shows it to add another one, and for
+/// the one that logs in with it.
+pub(super) struct CodeWords {
+    pub title: &'static str,
+    /// What to do on the other device.
+    pub how: &'static str,
+    /// Whose device that has to be.
+    pub warning: &'static str,
+}
+
+const WORDS: CodeWords = CodeWords {
+    title: TITLE,
+    how: "On the new device, choose to log in with a QR code and scan this one.",
+    warning: "Only with a device of your own: whoever scans it and gets your approval is in \
+              your account.",
+};
+
+pub(super) fn draw_code_step(
+    frame: &mut Frame,
+    app: &mut App,
+    area: Rect,
+    code: &Modules,
+    said: &CodeWords,
+) {
     let Some(place) = place(area, code.side()) else {
-        return too_small(frame, app, area, code.side());
+        return too_small(frame, app, area, said.title, code.side());
     };
     let theme = app.theme.clone();
     let words = match place.frame {
         Some(rect) => {
-            popup(frame, app, area, rect, TITLE, "Esc cancel");
+            popup(frame, app, area, rect, said.title, "Esc cancel");
             place.words
         }
         None => {
@@ -182,17 +205,10 @@ fn draw_code_step(frame: &mut Frame, app: &mut App, area: Rect, code: &Modules) 
         );
     };
     if place.frame.is_none() {
-        say(TITLE, Role::TitleFocused);
+        say(said.title, Role::TitleFocused);
     }
-    say(
-        "On the new device, choose to log in with a QR code and scan this one.",
-        Role::Text,
-    );
-    say(
-        "Only with a device of your own: whoever scans it and gets your approval is in \
-         your account.",
-        Role::Error,
-    );
+    say(said.how, Role::Text);
+    say(said.warning, Role::Error);
     say("It works for a few minutes only.", Role::Muted);
     // The way out is always there: the button, and in the whole screen the hint that
     // else stands in the popup's border.
@@ -232,7 +248,7 @@ fn draw_code_step(frame: &mut Frame, app: &mut App, area: Rect, code: &Modules) 
 }
 
 /// Half a code helps nobody: says how large the window has to be.
-fn too_small(frame: &mut Frame, app: &mut App, area: Rect, side: u16) {
+fn too_small(frame: &mut Frame, app: &mut App, area: Rect, title: &str, side: u16) {
     let (w, h) = size(side, QUIET_MIN);
     let body = vec![
         (
@@ -254,7 +270,7 @@ fn too_small(frame: &mut Frame, app: &mut App, area: Rect, side: u16) {
         ),
     ];
     let dialog = Dialog {
-        title: TITLE,
+        title,
         footer: "Esc cancel",
         body,
         fields: Vec::new(),
@@ -266,10 +282,56 @@ fn too_small(frame: &mut Frame, app: &mut App, area: Rect, side: u16) {
     draw_dialog(frame, app, area, dialog);
 }
 
+/// The step in which the digits of the other device are typed, and the wait for it once
+/// they are sent.
+pub(super) fn digits_dialog<'a>(title: &'a str, digits: &'a mut Digits) -> Dialog<'a> {
+    let mut dialog = Dialog {
+        title,
+        footer: "Esc cancel",
+        body: Vec::new(),
+        fields: Vec::new(),
+        buttons: Vec::new(),
+        disabled: &[],
+        note: None,
+        paste_text: false,
+    };
+    if digits.sent {
+        dialog
+            .body
+            .push(("Waiting for the other device…".to_owned(), Role::Muted));
+        dialog.buttons.push((" Cancel ", Click::Cancel, false));
+        return dialog;
+    }
+    dialog.body.extend([
+        (
+            "A device has scanned the code. It shows two digits: type them here.".to_owned(),
+            Role::Text,
+        ),
+        (String::new(), Role::Text),
+        (
+            "They prove that it is your device that scanned the code. If yours shows none, \
+             somebody else's did: cancel."
+                .to_owned(),
+            Role::Muted,
+        ),
+    ]);
+    dialog.footer = "Enter send · Esc cancel";
+    dialog.note = digits.error.map(|error| (error.to_owned(), Role::Error));
+    dialog.fields.push(FieldSpec {
+        label: "Digits",
+        value: &mut digits.field,
+        masked: false,
+        focused: true,
+        slot: 0,
+    });
+    dialog.buttons.push((" Send ", Click::Confirm, true));
+    dialog.buttons.push((" Cancel ", Click::Cancel, false));
+    dialog
+}
+
 pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, grant: &mut Grant) {
     let approvable = grant.approvable;
     let mut body: Vec<(String, Role)> = Vec::new();
-    let mut fields = Vec::new();
     let mut buttons = Vec::new();
     let mut footer = "Esc cancel";
     let mut note = None;
@@ -277,7 +339,10 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, grant: &mut Gra
     let muted = |text: &str| (text.to_owned(), Role::Muted);
     let gap = || (String::new(), Role::Text);
     match &mut grant.step {
-        Step::Code(code) => return draw_code_step(frame, app, area, code),
+        Step::Code(code) => return draw_code_step(frame, app, area, code, &WORDS),
+        Step::Digits(digits) => {
+            return draw_dialog(frame, app, area, digits_dialog(TITLE, digits));
+        }
         Step::Asking => {
             body.push(muted("Asking what the server offers…"));
             buttons.push((" Cancel ", Click::Cancel, false));
@@ -296,31 +361,6 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, grant: &mut Gra
                 footer = "Enter · Esc back";
                 buttons.push((" Back ", Click::Cancel, true));
             }
-        }
-        Step::Digits(digits) if digits.sent => {
-            body.push(muted("Waiting for the other device…"));
-            buttons.push((" Cancel ", Click::Cancel, false));
-        }
-        Step::Digits(digits) => {
-            body.push(text(
-                "A device has scanned the code. It shows two digits: type them here.",
-            ));
-            body.push(gap());
-            body.push(muted(
-                "They prove that it is your device that scanned the code. If yours shows \
-                 none, somebody else's did: cancel.",
-            ));
-            footer = "Enter send · Esc cancel";
-            note = digits.error.map(|error| (error.to_owned(), Role::Error));
-            fields.push(FieldSpec {
-                label: "Digits",
-                value: &mut digits.field,
-                masked: false,
-                focused: true,
-                slot: 0,
-            });
-            buttons.push((" Send ", Click::Confirm, true));
-            buttons.push((" Cancel ", Click::Cancel, false));
         }
         Step::Approve {
             address,
@@ -408,7 +448,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, grant: &mut Gra
         title: TITLE,
         footer,
         body,
-        fields,
+        fields: Vec::new(),
         buttons,
         disabled: &[],
         note,

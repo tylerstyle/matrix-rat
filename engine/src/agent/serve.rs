@@ -721,6 +721,7 @@ impl Hub {
             | MatrixEvent::SessionSaved(_)
             | MatrixEvent::EarlierStores(_)
             | MatrixEvent::BrowserLoginUrl(_)
+            | MatrixEvent::LoginQr { .. }
             | MatrixEvent::BrowserLoginBack { .. }
             | MatrixEvent::Sync(_)
             | MatrixEvent::SyncTrouble(_)

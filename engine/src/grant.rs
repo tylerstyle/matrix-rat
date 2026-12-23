@@ -205,7 +205,7 @@ pub fn end_outcome(end: GrantEnd, approvable: bool) -> Option<&'static str> {
     }
 }
 
-const NO_DEVICE: &str = "No device was added.";
+pub(crate) const NO_DEVICE: &str = "No device was added.";
 
 /// Said where the login may have been approved before it ended.
 pub const MAY_STILL_COME: &str = "If you approved the login in the browser already, the new \
@@ -232,7 +232,7 @@ pub struct Digits {
 impl Digits {
     pub const COUNT: usize = 2;
 
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             // Its `Debug` tells how many bytes it holds, and nothing of them.
             field: LineEdit::new(),
@@ -266,6 +266,25 @@ impl Digits {
         (typed.len() == Self::COUNT)
             .then(|| typed.parse().ok())
             .flatten()
+    }
+
+    /// "Send": the number, on its way to the worker from here on. If it cannot be sent
+    /// (now), why stands beside the field.
+    pub fn send(&mut self, connected: bool) -> Option<u8> {
+        if self.sent {
+            return None;
+        }
+        let Some(number) = self.number() else {
+            self.error = Some("Type both digits the other device shows.");
+            return None;
+        };
+        if !connected {
+            self.error = Some("Not connected; try again once reconnected.");
+            return None;
+        }
+        self.sent = true;
+        self.field.clear();
+        Some(number)
     }
 }
 

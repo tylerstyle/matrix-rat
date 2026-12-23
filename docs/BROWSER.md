@@ -56,7 +56,7 @@ matrix-rat compiles to WebAssembly and runs directly in desktop and mobile brows
 
 ## Terminal-only features
 
-These remain in the Linux terminal app: HEVC video conversion, local transcripts, message translations and room summaries, editing in `$EDITOR`, cross-room search (`Ctrl-G`), opening files in external desktop viewers (`O`; the browser offers `"Download original"`), custom theme files on disk, room key export/import files, the agent commands (`serve`, `mcp`), and [`push-gateway`](PUSH-GATEWAY.md).
+These remain in the Linux terminal app: logging matrix-rat itself in with a QR code, HEVC video conversion, local transcripts, message translations and room summaries, editing in `$EDITOR`, cross-room search (`Ctrl-G`), opening files in external desktop viewers (`O`; the browser offers `"Download original"`), custom theme files on disk, room key export/import files, the agent commands (`serve`, `mcp`), and [`push-gateway`](PUSH-GATEWAY.md).
 
 ---
 
