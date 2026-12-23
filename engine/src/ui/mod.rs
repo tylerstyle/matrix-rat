@@ -7598,8 +7598,17 @@ mod tests {
         );
         assert!(app.hits.rect_of(HitId::QuickReact(0)).is_some());
         assert!(app.hits.rect_of(HitId::QuickReactMore).is_some());
-        // Click `+` opens full EmojiPicker directly.
+        // Click `+` opens full EmojiPicker directly; the padding columns beside `+`
+        // (from after `│` to the right border) also resolve to `QuickReactMore`.
         let more = app.hits.rect_of(HitId::QuickReactMore).unwrap();
+        assert_eq!(more.width, 3, "expected ' + ' hit area, got {more:?}");
+        for col in [more.x, more.x + 1, more.right() - 1] {
+            assert_eq!(
+                app.hits.at(col, more.y),
+                Some(HitId::QuickReactMore),
+                "col {col} should hit QuickReactMore ({more:?})"
+            );
+        }
         app.on_event(InputEvent::Mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: more.x,
@@ -7766,6 +7775,133 @@ mod tests {
             Some(Modal::Emoji(p)) if p.skin_tone() == SkinTone::Light
         ));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn action_react_toasts_when_message_cannot_be_reacted_to() {
+        use crate::action::Action;
+        use crate::model::{MsgKind, SendState};
+
+        for (label, modify) in [
+            (
+                "sending",
+                Box::new(|m: &mut crate::model::Message| m.state = SendState::Sending)
+                    as Box<dyn FnOnce(&mut crate::model::Message)>,
+            ),
+            (
+                "failed",
+                Box::new(|m: &mut crate::model::Message| m.state = SendState::Failed),
+            ),
+            (
+                "redacted",
+                Box::new(|m: &mut crate::model::Message| m.kind = MsgKind::Redacted),
+            ),
+            (
+                "undecryptable",
+                Box::new(|m: &mut crate::model::Message| m.kind = MsgKind::Undecryptable),
+            ),
+        ] {
+            let mut app = App::demo();
+            app.perform(Action::Focus(Pane::Timeline));
+            app.timeline.selected = Some(0);
+            modify(&mut app.rooms[0].messages[0]);
+            app.toast = None;
+            app.perform(Action::React);
+            assert!(app.modal.is_none(), "{label}: modal should stay closed");
+            assert_eq!(
+                app.toast.as_ref().map(|(msg, _)| msg.as_str()),
+                Some("This message cannot be reacted to"),
+                "{label}: expected toast"
+            );
+        }
+    }
+
+    #[test]
+    fn quick_react_falls_back_to_full_picker_when_screen_is_too_narrow() {
+        use crate::action::Action;
+        use crate::modal::Modal;
+
+        // Opening on a 25×24 screen opens Modal::Emoji directly.
+        let mut app = App::demo();
+        let _ = render(&mut app, 25, 24);
+        app.perform(Action::Focus(Pane::Timeline));
+        app.timeline.selected = Some(0);
+        app.perform(Action::React);
+        assert!(
+            matches!(&app.modal, Some(Modal::Emoji(p)) if p.react_to.is_some()),
+            "narrow screen should open full picker directly"
+        );
+
+        // Live resize shrinking from 80×24 to 25×24 while QuickReact is open promotes it
+        // during draw instead of leaving an invisible modal open.
+        let mut app = App::demo();
+        let _ = render(&mut app, 80, 24);
+        app.perform(Action::Focus(Pane::Timeline));
+        app.timeline.selected = Some(0);
+        app.perform(Action::React);
+        assert!(matches!(app.modal, Some(Modal::QuickReact(_))));
+        let drawn = render(&mut app, 25, 24);
+        assert!(
+            matches!(&app.modal, Some(Modal::Emoji(p)) if p.react_to.is_some()),
+            "shrunk screen should promote QuickReact to Emoji picker"
+        );
+        assert!(
+            drawn.contains("React"),
+            "promoted picker should draw:\n{drawn}"
+        );
+    }
+
+    #[test]
+    fn kitty_custom_emoji_tiles_show_two_letter_shortcode_fallback_and_full_footer() {
+        use crate::action::Action;
+        use crate::images::{ImageStore, testing::kitty};
+        use crate::matrix::{CustomEmoji, EmoteCatalog, EmotePack};
+
+        let mut app = App::demo();
+        app.images = ImageStore::new(kitty());
+        app.emotes.catalog = EmoteCatalog {
+            packs: vec![EmotePack {
+                id: "p1".into(),
+                name: "Blobs".into(),
+                emojis: vec![
+                    CustomEmoji {
+                        shortcode: "blob".into(),
+                        url: "mxc://example.org/blob".into(),
+                        body: None,
+                        pack_name: "Blobs".into(),
+                    },
+                    CustomEmoji {
+                        shortcode: "ratwave".into(),
+                        url: "mxc://example.org/ratwave".into(),
+                        body: None,
+                        pack_name: "Blobs".into(),
+                    },
+                ],
+                stickers: Vec::new(),
+                ..EmotePack::default()
+            }],
+        };
+        app.perform(Action::OpenEmoji);
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        term.draw(|f| super::draw(f, &mut app)).unwrap();
+        let buf = term.backend().buffer();
+        let cell_text = |idx: usize| -> String {
+            let r = app.hits.rect_of(super::hit::HitId::Emoji(idx)).unwrap();
+            (r.x..r.right())
+                .map(|x| buf[(x, r.y)].symbol())
+                .collect::<String>()
+        };
+        assert_eq!(cell_text(0), "bl ");
+        assert_eq!(cell_text(1), "ra ");
+        let screen = render(&mut app, 80, 24);
+        assert!(
+            !screen.contains('▫'),
+            "non-empty shortcodes should not render bare '▫':\n{screen}"
+        );
+        assert!(
+            screen.contains(":blob:  Blobs"),
+            "expected full shortcode and pack name in footer:\n{screen}"
+        );
     }
 
     #[test]

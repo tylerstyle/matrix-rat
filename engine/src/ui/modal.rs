@@ -21,7 +21,7 @@ use crate::modal::{
     ToastPopup,
 };
 use crate::notify::NotificationPermission;
-use crate::text::{sanitize, sanitize_line, truncate, width};
+use crate::text::{sanitize, sanitize_line, split_at_width, truncate, width};
 use crate::theme::{Role, Theme};
 
 pub(super) const FIELD_LABEL: usize = 13;
@@ -37,7 +37,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         Modal::Recovery(form) => recovery(frame, app, area, form),
         Modal::Emoji(picker) => emoji(frame, app, area, picker),
         Modal::QuickReact(popup) => {
-            let _ = super::menu::draw_quick_react_pill(
+            if !super::menu::draw_quick_react_pill(
                 frame,
                 app,
                 area,
@@ -45,7 +45,13 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
                 Some(popup.selected),
                 popup.anchor,
                 None,
-            );
+            ) {
+                let Some(mut picker) = app.promote_quick_react_for_draw(&popup.target) else {
+                    return;
+                };
+                emoji(frame, app, area, &mut picker);
+                modal = Modal::Emoji(picker);
+            }
         }
         Modal::Settings(menu) => settings(frame, app, area, menu),
         Modal::Verify(popup) => super::verify::draw(frame, app, area, popup),
@@ -2415,10 +2421,19 @@ fn emoji(frame: &mut Frame, app: &mut App, area: Rect, picker: &mut EmojiPicker)
                                     );
                                     pictures.push((tile_rect, custom.url.clone()));
                                 } else {
+                                    let (fallback, _) = split_at_width(
+                                        &custom.shortcode,
+                                        usize::from(tile_rect.width),
+                                    );
+                                    let shown = if crate::text::width(fallback) == 0 {
+                                        "▫"
+                                    } else {
+                                        fallback
+                                    };
                                     crate::ui::draw_line(
                                         frame.buffer_mut(),
                                         tile_rect,
-                                        &Line::from(Span::styled("▫ ", theme.style(Role::Muted))),
+                                        &Line::from(Span::styled(shown, theme.style(Role::Muted))),
                                     );
                                 }
                                 wanted.push(custom.url.clone());

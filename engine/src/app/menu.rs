@@ -395,6 +395,29 @@ impl App {
         self.open_emoji_picker_for_message(index, seed_query);
     }
 
+    /// Builds an [`crate::modal::EmojiPicker`] for `target` when a live resize leaves
+    /// `Modal::QuickReact` too narrow to draw; if `target` disappeared, shows the usual
+    /// toast and clears modal state.
+    pub(crate) fn promote_quick_react_for_draw(
+        &mut self,
+        target: &MessageRef,
+    ) -> Option<crate::modal::EmojiPicker> {
+        let Some(index) = self.find_message(target) else {
+            self.show_toast("That message has changed or is gone");
+            self.bump_modal_gen();
+            self.fs_queries.clear_modal();
+            return None;
+        };
+        let message_id = self.messages().get(index)?.id.clone();
+        self.want_emotes();
+        Some(crate::modal::EmojiPicker::open(
+            Some((index, message_id)),
+            self.recent_emoji.entries(),
+            &self.emotes.catalog,
+            self.skin_tone,
+        ))
+    }
+
     fn react_with_quick_emoji(&mut self, target: &MessageRef, emoji: &'static emojis::Emoji) {
         let Some(index) = self.find_message(target) else {
             self.show_toast("That message has changed or is gone");

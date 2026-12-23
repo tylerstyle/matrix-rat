@@ -1102,7 +1102,10 @@ impl std::fmt::Debug for App {
             .field("pending_notices", &self.pending_notices.len())
             .field("link_previews", &self.link_previews)
             .field("date_style", &self.date_style)
-            .field("skin_tone", &self.skin_tone)
+            .field(
+                "skin_tone_set",
+                &(self.skin_tone != crate::emoji::SkinTone::Default),
+            )
             .field(
                 "quick_reactions_custom",
                 &self.quick_reactions_config.is_some(),
@@ -5824,8 +5827,11 @@ impl App {
                 if let Some(i) = self.timeline.selected
                     && self.modal.is_none()
                     && let Some(message) = self.messages().get(i)
-                    && crate::menu::can_react(message, !self.is_demo())
                 {
+                    if !crate::menu::can_react(message, !self.is_demo()) {
+                        self.show_toast("This message cannot be reacted to");
+                        return;
+                    }
                     // Warm up custom emoji packs now so morphing into the full picker is instant.
                     self.want_emotes();
                     let Some(target) = self.message_ref(i) else {
@@ -5833,9 +5839,22 @@ impl App {
                     };
                     let anchor = self.message_anchor(i);
                     let slots = self.quick_reactions();
-                    self.open_modal(Modal::QuickReact(crate::modal::QuickReactPopup::new(
-                        target, slots, anchor,
-                    )));
+                    if self.screen.width > 0
+                        && self.screen.height > 0
+                        && crate::menu::Menu::place_quick_react(
+                            self.screen,
+                            slots.len(),
+                            anchor,
+                            None,
+                        )
+                        .is_none()
+                    {
+                        self.open_emoji_picker_for_message(i, None);
+                    } else {
+                        self.open_modal(Modal::QuickReact(crate::modal::QuickReactPopup::new(
+                            target, slots, anchor,
+                        )));
+                    }
                 }
             }
             Action::Delete => {
@@ -16005,6 +16024,7 @@ mod tests {
             "Hush",
             "secret_recent",
             "🐙",
+            "MediumDark",
         ];
         let mut app = App::demo();
         let (handle, _commands) = MatrixHandle::for_test();
@@ -16126,6 +16146,7 @@ mod tests {
             can_edit: true,
         }];
         app.link_previews = crate::config::LinkPreviews::All;
+        app.skin_tone = crate::emoji::SkinTone::MediumDark;
         app.download_dir = "/home/alice/Downloads".into();
         app.notification_click_command = Some("raise-alice-terminal".into());
         app.pending_copy = Some(zeroize::Zeroizing::new("copied secret".into()));
@@ -16199,7 +16220,9 @@ mod tests {
             );
         }
         assert!(app.texts_out());
-        shown.push(format!("{app:?}"));
+        let app_dbg = format!("{app:?}");
+        assert!(app_dbg.contains("skin_tone_set: true"), "{app_dbg}");
+        shown.push(app_dbg);
 
         app.set_crash_note(Some(crate::crash::format_note(
             crate::platform::Platform::Terminal,

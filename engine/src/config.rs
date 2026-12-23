@@ -209,7 +209,10 @@ impl std::fmt::Debug for Config {
             .field("room_previews", &self.room_previews)
             .field("link_previews", &self.link_previews)
             .field("date_style", &self.date_style)
-            .field("skin_tone", &self.skin_tone)
+            .field(
+                "skin_tone_set",
+                &(self.skin_tone != crate::emoji::SkinTone::Default),
+            )
             .field("quick_reactions_custom", &self.quick_reactions.is_some())
             .field("phone_enter", &self.phone_enter)
             .field("text_size", &self.text_size)
@@ -1266,6 +1269,17 @@ mod tests {
             assert_eq!(config.skin_tone, tone);
             assert!(!config.mouse);
         }
+        // Debug records only whether a non-default skin tone is set.
+        let toned = Config::parse("skin_tone = \"medium-dark\"").unwrap();
+        let dbg = format!("{toned:?}");
+        assert!(dbg.contains("skin_tone_set: true"), "{dbg}");
+        assert!(!dbg.contains("MediumDark"), "{dbg}");
+        assert!(!dbg.contains("skin_tone:"), "{dbg}");
+        let default_dbg = format!("{:?}", Config::default());
+        assert!(
+            default_dbg.contains("skin_tone_set: false"),
+            "{default_dbg}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

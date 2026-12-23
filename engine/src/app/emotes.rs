@@ -911,10 +911,17 @@ mod tests {
         app.on_matrix(packs(ROOM, stable_catalog(false)));
         let _ = sent(&mut commands);
 
-        // Draw once so pack headers and grid geometry are populated.
-        // Section 0 is the legacy pack (no `[○ all rooms]` toggle on its header);
-        // Section 1 is Stable Rats (has `[○ all rooms]` on its header right away).
-        // `set_custom` kept selection on `😀` when packs arrived; move Up twice to `:legacy_blob:`.
+        // Packs arriving while open keep the view anchored on SMILEYS & EMOTION and selection
+        // on `😀` rather than jumping to newly inserted pack rows. Move Up twice to reveal
+        // both custom packs and select `:legacy_blob:` (section 0, no `[○ all rooms]` toggle)
+        // above Stable Rats (section 1, `[○ all rooms]` on its header).
+        let initial = draw_frame(&mut app, 80, 24);
+        assert!(
+            !initial.contains("[○ all rooms]"),
+            "arriving packs must not jump the view away from SMILEYS:\n{initial}"
+        );
+        app.on_event(key(KeyCode::Up));
+        app.on_event(key(KeyCode::Up));
         let screen = draw_frame(&mut app, 80, 24);
         assert!(screen.contains("[○ all rooms]"), "{screen}");
         assert!(
@@ -927,8 +934,6 @@ mod tests {
                 .rect_of(crate::ui::hit::HitId::EmojiPackGlobal(1))
                 .is_some()
         );
-        app.on_event(key(KeyCode::Up));
-        app.on_event(key(KeyCode::Up));
         // With legacy_blob selected, Tab does nothing.
         app.on_event(key(KeyCode::Tab));
         assert!(sent(&mut commands).is_empty());

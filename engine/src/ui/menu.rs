@@ -86,20 +86,28 @@ pub(super) fn draw_quick_react_pill(
     if x < inner.right() {
         let sep = Rect::new(x, inner.y, 1, 1);
         frame.render_widget(Line::from(Span::styled("│", theme.style(Role::Muted))), sep);
-        x = x.saturating_add(2);
-    }
-    if x < inner.right() {
-        let more_w = 1.min(inner.right().saturating_sub(x));
-        let more = Rect::new(x, inner.y, more_w, 1);
-        let style = if selected == Some(slots.len()) {
-            theme
-                .style(Role::MessageSelected)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            theme.style(Role::TitleFocused)
-        };
-        frame.render_widget(Line::from(Span::styled("+", style)), more);
-        app.hits.add(more, HitId::QuickReactMore);
+        let more_left = x.saturating_add(1);
+        let plus_x = x.saturating_add(2);
+        if plus_x < inner.right() {
+            let plus = Rect::new(plus_x, inner.y, 1, 1);
+            let style = if selected == Some(slots.len()) {
+                theme
+                    .style(Role::MessageSelected)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                theme.style(Role::TitleFocused)
+            };
+            frame.render_widget(Line::from(Span::styled("+", style)), plus);
+        }
+        if more_left < inner.right() {
+            let more = Rect::new(
+                more_left,
+                inner.y,
+                inner.right().saturating_sub(more_left),
+                1,
+            );
+            app.hits.add(more, HitId::QuickReactMore);
+        }
     }
     true
 }

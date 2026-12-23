@@ -29,7 +29,8 @@ pub const DEFAULT_QUICK_REACTIONS: [&str; MAX_QUICK_REACTIONS] =
 
 /// User-selected skin tone preference (`Settings → Appearance → Skin tone`, persisted as
 /// `skin_tone` in `config.toml` / browser `localStorage`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(test, derive(Debug))]
+#[derive(Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SkinTone {
     #[default]
@@ -39,6 +40,14 @@ pub enum SkinTone {
     Medium,
     MediumDark,
     Dark,
+}
+
+/// Outside tests: the chosen skin tone stays out of logs.
+#[cfg(not(test))]
+impl fmt::Debug for SkinTone {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SkinTone")
+    }
 }
 
 impl SkinTone {
