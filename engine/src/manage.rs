@@ -14,6 +14,7 @@ use crate::matrix::{
     RoomJoinRule, RoomKnockRequest, RoomMember, RoomPermissions, SpaceChild,
 };
 use crate::model::RoomKind;
+use crate::time::Instant;
 
 // ----- addresses ---------------------------------------------------------------------
 
@@ -620,8 +621,12 @@ pub struct NewPopup {
     /// What someone invited to that room can read of its past, once the worker has said;
     /// never asked of a space, which has no messages.
     pub past: Option<crate::matrix::PastMessages>,
-    /// Number of the request for [`Self::past`].
+    /// Number of the first request for [`Self::past`]. The popup's room never changes, so
+    /// the answer to any request from this one on is good; those of a popup closed before
+    /// have lower numbers.
     pub past_request: Option<u64>,
+    /// When it was asked for last.
+    pub past_asked: Option<Instant>,
     /// Send the keys to past messages along. On, as the room's own setting says, until the
     /// user turns it off.
     pub share_past: bool,
@@ -725,6 +730,7 @@ impl NewPopup {
             into_space: false,
             past: None,
             past_request: None,
+            past_asked: None,
             share_past: true,
             inviting: None,
             request: None,
@@ -834,9 +840,10 @@ impl NewPopup {
         }
     }
 
-    /// The worker's answer to `request`.
+    /// The worker's answer to `request`. The first one counts: what the popup says does not
+    /// change under a user who has read it.
     pub fn answer_past(&mut self, request: u64, past: crate::matrix::PastMessages) {
-        if self.past_request != Some(request) {
+        if self.past.is_some() || self.past_request.is_none_or(|first| request < first) {
             return;
         }
         self.past = Some(past);

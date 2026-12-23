@@ -20,8 +20,8 @@ use crate::manage::{
 };
 use crate::matrix::{
     Change, DirectoryPage, InviteFailed, ManageCmd, ManageEvent, MatrixCmd, MemberRole,
-    NotifyLevel, PastMessages, PastShared, PreviewMembership, RoomDetails, RoomGuestAccess,
-    RoomHistory, RoomJoinRule, RoomMember,
+    NotifyLevel, PAST_LOOK, PastMessages, PastShared, PreviewMembership, RoomDetails,
+    RoomGuestAccess, RoomHistory, RoomJoinRule, RoomMember,
 };
 use crate::modal::Modal;
 use crate::model::{MsgKind, RoomKind};
@@ -232,11 +232,15 @@ impl App {
     }
 
     /// Asks what someone invited to the room of the open invitation could read of its past,
-    /// if that is not known yet.
+    /// if that is not known yet and no answer is on its way.
     fn ask_past_messages(&mut self) {
         let room_id = match &self.modal {
             Some(Modal::New(popup))
-                if popup.stage == Stage::Invite && !popup.into_space && popup.past.is_none() =>
+                if popup.stage == Stage::Invite
+                    && !popup.into_space
+                    && popup.past.is_none()
+                    // The worker looks no longer than this: after it, the answer was lost.
+                    && popup.past_asked.is_none_or(|asked| asked.elapsed() >= PAST_LOOK) =>
             {
                 popup.room.as_ref().map(|(room_id, _)| room_id.clone())
             }
@@ -247,7 +251,8 @@ impl App {
         };
         let request = self.next_request();
         if let Some(Modal::New(popup)) = &mut self.modal {
-            popup.past_request = Some(request);
+            popup.past_request.get_or_insert(request);
+            popup.past_asked = Some(Instant::now());
         }
         self.manage(ManageCmd::PastMessages { request, room_id });
     }
@@ -397,7 +402,7 @@ impl App {
             }
             Err(error) => {
                 popup.error = Some(error);
-                // Asked again: the first answer may be lost with a session that ended.
+                // The answer may have been lost with a session that ended.
                 if past_unknown {
                     self.ask_past_messages();
                 }
@@ -5275,40 +5280,85 @@ mod tests {
         }
     }
 
+    /// The number of the one question about the room's past among what was sent.
+    fn asked_past(commands: &mut UnboundedReceiver<MatrixCmd>) -> u64 {
+        let asked = sent(commands);
+        match asked.as_slice() {
+            [ManageCmd::PastMessages { request, room_id }] if room_id == ROOM => *request,
+            _ => panic!("{asked:?}"),
+        }
+    }
+
     #[test]
     fn nobody_is_invited_before_the_popup_has_said_what_they_can_read() {
         let (mut app, _terminal, mut commands) = connected();
         app.open_new(Stage::Invite);
-        let first = sent(&mut commands);
-        let [ManageCmd::PastMessages { request, .. }] = first.as_slice() else {
-            panic!("{first:?}");
-        };
-        let first = *request;
+        let older = asked_past(&mut commands);
+        app.on_event(key(KeyCode::Esc));
+        app.open_new(Stage::Invite);
+        let request = asked_past(&mut commands);
         type_text(&mut app, ERIN);
-        app.on_event(key(KeyCode::Enter));
-        assert_eq!(new_popup(&app).error.as_deref(), Some(PAST_NOT_YET));
-        // Asked again, and only the newer question's answer counts.
-        let again = sent(&mut commands);
-        let [ManageCmd::PastMessages { request, .. }] = again.as_slice() else {
-            panic!("{again:?}");
-        };
-        let request = *request;
-        let past = PastMessages::Shareable;
+        // However often: nobody is invited, and one question is enough.
+        for _ in 0..3 {
+            app.on_event(key(KeyCode::Enter));
+            assert_eq!(new_popup(&app).error.as_deref(), Some(PAST_NOT_YET));
+            assert!(sent(&mut commands).is_empty());
+        }
+        // The answer to a popup closed before is not this one's.
+        let past = PastMessages::Open;
         answer(
             &mut app,
             ManageEvent::PastMessages {
-                request: first,
-                past: PastMessages::Open,
+                request: older,
+                past,
             },
         );
         assert_eq!(new_popup(&app).past, None);
+        let past = PastMessages::Shareable;
         answer(&mut app, ManageEvent::PastMessages { request, past });
+        assert_eq!(new_popup(&app).past, Some(past));
         assert_eq!(new_popup(&app).error, None);
         app.on_event(key(KeyCode::Enter));
         assert!(matches!(
             sent(&mut commands).as_slice(),
             [ManageCmd::Invite { share: true, .. }]
         ));
+    }
+
+    /// The popup's room stays the same, so it does not matter which of its questions is
+    /// answered; what it then says stays.
+    #[test]
+    fn a_question_about_the_past_that_was_lost_is_asked_again_and_either_answer_counts() {
+        for late in [false, true] {
+            let (mut app, _terminal, mut commands) = connected();
+            app.open_new(Stage::Invite);
+            let first = asked_past(&mut commands);
+            type_text(&mut app, ERIN);
+            match &mut app.modal {
+                Some(Modal::New(popup)) => {
+                    popup.past_asked = Some(Instant::now().checked_sub(PAST_LOOK).unwrap());
+                }
+                other => panic!("the new popup is not open: {other:?}"),
+            }
+            app.on_event(key(KeyCode::Enter));
+            let second = asked_past(&mut commands);
+            assert!(second > first);
+            // That one is on its way now.
+            app.on_event(key(KeyCode::Enter));
+            assert!(sent(&mut commands).is_empty());
+            let (one, other) = if late {
+                (first, second)
+            } else {
+                (second, first)
+            };
+            for (request, past) in [
+                (one, PastMessages::Shareable),
+                (other, PastMessages::Unknown),
+            ] {
+                answer(&mut app, ManageEvent::PastMessages { request, past });
+                assert_eq!(new_popup(&app).past, Some(PastMessages::Shareable));
+            }
+        }
     }
 
     #[test]

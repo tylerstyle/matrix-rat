@@ -27,7 +27,7 @@ use crate::rt;
 
 /// How long it may take to find out what a room shows of its past. Everything is in the
 /// store, except in a room whose encryption is not known yet: there the server is asked.
-const LOOK: Duration = Duration::from_secs(10);
+pub const LOOK: Duration = Duration::from_secs(10);
 
 /// What someone invited to a room can read of what was written before.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
