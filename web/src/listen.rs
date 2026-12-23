@@ -680,10 +680,11 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
     // (window dragged to another monitor, or browser zoom).
     shell.arm_dpr_watch();
 
-    // Native text field (#field-text, #field-secret) and Send button (#field-send)
+    // Native text field (#field-text, #field-line, #field-secret) and Send button (#field-send)
     // (step 15 / Task 129, docs/WEB-PHASE-2.md §3).
-    let field_targets: [EventTarget; 2] = [
+    let field_targets: [EventTarget; 3] = [
         shell.field().textarea().clone().into(),
+        shell.field().line().clone().into(),
         shell.field().secret().clone().into(),
     ];
     for target in field_targets {
@@ -749,7 +750,9 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
         on(&target, "blur", {
             let shell = shell.clone();
             move |_| {
-                if !shell.stopped() {
+                // Ignore stale blur emitted when swapping/detaching one field control
+                // while another field control already holds DOM focus.
+                if !shell.stopped() && !shell.field().is_dom_focused() {
                     shell.cancel_composition_state();
                     shell.field().set_overlay_focused(false);
                     shell.set_composer_selection(None);
@@ -1013,7 +1016,7 @@ fn field_send_down(shell: &Rc<Shell>, event: &PointerEvent) {
     shell.observe_pointer_type(&event.pointer_type());
 }
 
-/// Intercepts `beforeinput` on `#field-text` / `#field-secret` for step 14's latched
+/// Intercepts `beforeinput` on `#field-text` / `#field-line` / `#field-secret` for step 14's latched
 /// `Ctrl`/`Alt` chords (phone soft keyboards) and mobile soft-keyboard line-break submits.
 fn field_beforeinput(shell: &Rc<Shell>, event: &DomInputEvent) {
     if shell.stopped() {

@@ -237,6 +237,12 @@ pub(crate) fn js_crash_teardown() {
     {
         secret.set_value("");
     }
+    for id in ["field-text", "field-line", "field-secret"] {
+        if let Some(el) = element(id).and_then(|el| el.dyn_into::<HtmlElement>().ok()) {
+            let _ = el.set_attribute("disabled", "");
+            let _ = el.blur();
+        }
+    }
     if let Some(active) = document()
         .and_then(|doc| doc.active_element())
         .and_then(|el| el.dyn_into::<HtmlElement>().ok())

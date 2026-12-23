@@ -732,6 +732,15 @@ const crashOverlay = (() => {{
       if (secret) secret.value = "";
     }} catch (_) {{}}
     try {{
+      for (const id of ["field-text", "field-line", "field-secret"]) {{
+        const el = byId(id);
+        if (el) {{
+          el.disabled = true;
+          if (typeof el.blur === "function") el.blur();
+        }}
+      }}
+    }} catch (_) {{}}
+    try {{
       const active = document.activeElement;
       const overlay = byId("overlay");
       const insideOverlay =
