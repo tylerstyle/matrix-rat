@@ -11,7 +11,9 @@
 
 use std::time::Duration;
 
-use matrix_rat_engine::engine::{BrowserThumbnail, MAX_VIDEO_THUMBNAIL_BYTES, SmallVersionBox};
+use matrix_rat_engine::engine::{
+    BlurHash, BrowserThumbnail, MAX_VIDEO_THUMBNAIL_BYTES, SmallVersionBox,
+};
 
 /// How long the browser may take for one picture's small version: past it, the picture
 /// goes without one.
@@ -30,8 +32,12 @@ pub fn small_mime(wanted: SmallVersionBox) -> &'static str {
     }
 }
 
+/// The longest side, in pixels, of the picture its blurred preview is made of: the
+/// preview says no more than a few broad waves of colour.
+pub const BLUR_SIDE: u32 = 32;
+
 /// The small version as handed to the engine, from what the canvas encoded
-/// (`width`×`height`, `bytes` as `mime`): `None` when it is not
+/// (`width`×`height`, `bytes` as `mime`), with its blurred preview: `None` when it is not
 /// [within the engine's bounds](BrowserThumbnail::within_bounds) (empty, outside the box,
 /// larger than [`MAX_VIDEO_THUMBNAIL_BYTES`], or not what its type says, as when a
 /// browser encodes another type than the one asked for), or no smaller than the picture
@@ -40,6 +46,7 @@ pub fn build_small(
     (width, height): (u32, u32),
     mime: &'static str,
     bytes: Vec<u8>,
+    blurhash: Option<BlurHash>,
     original_len: usize,
 ) -> Option<BrowserThumbnail> {
     if bytes.len() > MAX_VIDEO_THUMBNAIL_BYTES || bytes.len() >= original_len {
@@ -50,6 +57,7 @@ pub fn build_small(
         height,
         mime,
         bytes: bytes.into(),
+        blurhash,
     };
     small.within_bounds().then_some(small)
 }
@@ -77,7 +85,11 @@ mod tests {
             bytes.resize(len.max(3), 0);
             bytes
         };
+        // One without a blurred preview goes along as well.
+        let build_small =
+            |size, mime, bytes, original_len| build_small(size, mime, bytes, None, original_len);
         let small = build_small((800, 600), "image/jpeg", jpeg(5_000), 1_000_000).unwrap();
+        assert!(small.blurhash.is_none());
         assert_eq!(
             (small.width, small.height, small.mime, small.bytes.len()),
             (800, 600, "image/jpeg", 5_000)
@@ -105,5 +117,19 @@ mod tests {
         assert!(build_small((800, 600), "image/webp", jpeg(5_000), 1_000_000).is_none());
         let small = build_small((800, 600), "image/png", png, 1_000_000).unwrap();
         assert_eq!(small.mime, "image/png");
+    }
+
+    #[test]
+    fn a_small_version_brings_its_blurred_preview() {
+        let mut jpeg = vec![0xff, 0xd8, 0xff];
+        jpeg.resize(5_000, 0);
+        // As the canvas gives them: four bytes a pixel.
+        let blurhash = BlurHash::of_rgba(BLUR_SIDE, 24, vec![90; 32 * 24 * 4]);
+        assert!(blurhash.is_some());
+        let small =
+            build_small((800, 600), "image/jpeg", jpeg, blurhash.clone(), 1_000_000).unwrap();
+        assert_eq!(small.blurhash, blurhash);
+        // What the picture looks like is not printed.
+        assert!(format!("{small:?}").contains("blurhash: true"));
     }
 }

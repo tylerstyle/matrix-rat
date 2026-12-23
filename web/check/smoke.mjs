@@ -12283,6 +12283,14 @@ if (sessionUrl && part("video-poster")) {
       `chip=${photoChip} msgtype=${photoEv?.content?.msgtype} dims=${phInfo.w}x${phInfo.h} ` +
         `thumb=${phThumb.w}x${phThumb.h} ${phThumb.mimetype} (${phThumb.size} B, jpeg=${phThumbIsJpeg}) ` +
         `file bitmaps=${bitmapsAfter - bitmapsBefore}`);
+    // The blurred preview others see until they have it (a BlurHash of 4 by 3 waves, 28 of
+    // its characters), made of the same canvas as the small version.
+    const isPreview = (hash) => typeof hash === "string" && /^L[0-9A-Za-z#$%*+,\-.:;=?@[\]^_{|}~]{27}$/.test(hash);
+    ok("video-poster: the video and the picture go with a blurred preview, the one without a frame does not",
+      isPreview(wInfo["xyz.amorgan.blurhash"]) && isPreview(phInfo["xyz.amorgan.blurhash"]) &&
+        cInfo["xyz.amorgan.blurhash"] === undefined,
+      `video=${isPreview(wInfo["xyz.amorgan.blurhash"])} picture=${isPreview(phInfo["xyz.amorgan.blurhash"])} ` +
+        `without=${cInfo["xyz.amorgan.blurhash"] === undefined}`);
     ok("video-poster: sending a 12 MP picture grows the wasm memory by less than half of its 48 MB of pixels",
       memBefore > 0 && memAfter - memBefore < (PHOTO[0] * PHOTO[1] * 4) / 2,
       `${(memBefore / 1e6).toFixed(1)} MB -> ${(memAfter / 1e6).toFixed(1)} MB`);

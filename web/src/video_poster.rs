@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use matrix_rat_engine::engine::{
-    BrowserThumbnail, MAX_DECODE_SIDE, MAX_MEDIA_DURATION, MAX_VIDEO_THUMBNAIL_BYTES,
+    BlurHash, BrowserThumbnail, MAX_DECODE_SIDE, MAX_MEDIA_DURATION, MAX_VIDEO_THUMBNAIL_BYTES,
     UPLOAD_THUMBNAIL, VideoMeta, fit_within,
 };
 
@@ -141,24 +141,27 @@ pub fn check_thumbnail_bytes(bytes: &[u8]) -> bool {
         && bytes.starts_with(&[0xff, 0xd8, 0xff])
 }
 
-/// Assembles validated [`VideoMeta`] from raw browser measurements and optional JPEG bytes.
+/// Assembles validated [`VideoMeta`] from raw browser measurements and optional JPEG bytes
+/// with the blurred preview of the same frame.
 pub fn build_video_meta(
     width: u32,
     height: u32,
     duration_secs: f64,
-    thumb_bytes: Option<Vec<u8>>,
+    thumb: Option<(Vec<u8>, Option<BlurHash>)>,
 ) -> Option<VideoMeta> {
     let (width, height) = video_dimensions(width, height)?;
     let (thumb_w, thumb_h) = poster_size(width, height)?;
     let duration = video_duration(duration_secs);
-    let thumbnail = thumb_bytes
-        .filter(|bytes| check_thumbnail_bytes(bytes))
-        .map(|bytes| BrowserThumbnail {
-            width: thumb_w,
-            height: thumb_h,
-            mime: POSTER_MIME,
-            bytes: Arc::from(bytes),
-        });
+    let thumbnail =
+        thumb
+            .filter(|(bytes, _)| check_thumbnail_bytes(bytes))
+            .map(|(bytes, blurhash)| BrowserThumbnail {
+                width: thumb_w,
+                height: thumb_h,
+                mime: POSTER_MIME,
+                bytes: Arc::from(bytes),
+                blurhash,
+            });
     Some(VideoMeta {
         width,
         height,
@@ -279,17 +282,24 @@ mod tests {
     #[test]
     fn build_video_meta_validates_jpeg_bytes_and_fails_open() {
         let valid_jpeg = vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10];
-        let meta = build_video_meta(1920, 1080, 4.25, Some(valid_jpeg.clone())).unwrap();
+        let meta = build_video_meta(1920, 1080, 4.25, Some((valid_jpeg.clone(), None))).unwrap();
         assert_eq!((meta.width, meta.height), (1920, 1080));
         assert_eq!(meta.duration, Some(Duration::from_millis(4250)));
         let thumb = meta.thumbnail.unwrap();
         assert_eq!((thumb.width, thumb.height), (800, 450));
         assert_eq!(thumb.mime, "image/jpeg");
         assert_eq!(&*thumb.bytes, valid_jpeg.as_slice());
+        assert!(thumb.blurhash.is_none());
+        // With the blurred preview of the same frame.
+        let blurhash = BlurHash::of_rgba(32, 18, vec![90; 32 * 18 * 4]);
+        assert!(blurhash.is_some());
+        let poster = Some((valid_jpeg.clone(), blurhash.clone()));
+        let meta = build_video_meta(1920, 1080, 4.25, poster).unwrap();
+        assert_eq!(meta.thumbnail.unwrap().blurhash, blurhash);
 
         // Non-JPEG or empty or oversized bytes drop only the thumbnail (fail-open).
         let no_thumb =
-            build_video_meta(640, 360, f64::INFINITY, Some(b"not jpeg".to_vec())).unwrap();
+            build_video_meta(640, 360, f64::INFINITY, Some((b"not jpeg".to_vec(), None))).unwrap();
         assert_eq!((no_thumb.width, no_thumb.height), (640, 360));
         assert_eq!(no_thumb.duration, None);
         assert!(no_thumb.thumbnail.is_none());
@@ -300,13 +310,16 @@ mod tests {
             .collect();
         assert!(!check_thumbnail_bytes(&too_big));
         assert!(
-            build_video_meta(640, 360, 1.0, Some(too_big))
+            build_video_meta(640, 360, 1.0, Some((too_big, None)))
                 .unwrap()
                 .thumbnail
                 .is_none()
         );
 
         // Zero or out-of-bounds dimensions return None.
-        assert_eq!(build_video_meta(0, 360, 1.0, Some(valid_jpeg)), None);
+        assert_eq!(
+            build_video_meta(0, 360, 1.0, Some((valid_jpeg, None))),
+            None
+        );
     }
 }

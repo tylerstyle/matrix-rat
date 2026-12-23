@@ -7,13 +7,16 @@
 //! Privacy: nothing about the picture (name, size, dimensions or raw browser errors) is
 //! ever logged.
 
-use matrix_rat_engine::engine::{BrowserThumbnail, Instant, SmallVersionBox, timeout};
-use wasm_bindgen::JsCast;
+use js_sys::{Object, Reflect};
+use matrix_rat_engine::engine::{
+    BlurHash, BrowserThumbnail, Instant, SmallVersionBox, fit_within, timeout,
+};
+use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{CanvasRenderingContext2d, File, HtmlCanvasElement, ImageBitmap};
 
 use crate::bitmaps;
 use crate::dom;
-use crate::picture_small::{self, JPEG_QUALITY, SMALL_TIMEOUT};
+use crate::picture_small::{self, BLUR_SIDE, JPEG_QUALITY, SMALL_TIMEOUT};
 use crate::video_poster_dom::canvas_to_bytes;
 
 /// Closes the bitmap and empties the canvas on every way out (done, failed, timed out
@@ -74,8 +77,47 @@ pub(crate) async fn extract(
         bitmap.close();
     }
 
+    let blurhash = blurhash(&canvas);
     let mime = picture_small::small_mime(wanted);
     let bytes = canvas_to_bytes(&canvas, mime, JPEG_QUALITY, deadline).await?;
     drop(release);
-    picture_small::build_small(size, mime, bytes, original_len)
+    picture_small::build_small(size, mime, bytes, blurhash, original_len)
+}
+
+/// The blurred preview of what is drawn on `canvas`: drawn once more on a canvas of its
+/// own, some thirty pixels wide and kept in memory, whose pixels are read back. `None`
+/// whenever the browser gives none: the picture then goes without.
+pub(crate) fn blurhash(canvas: &HtmlCanvasElement) -> Option<BlurHash> {
+    let (width, height) = fit_within((canvas.width(), canvas.height()), (BLUR_SIDE, BLUR_SIDE));
+    let mut release = Release::default();
+    let tiny: HtmlCanvasElement = dom::document()?
+        .create_element("canvas")
+        .ok()?
+        .dyn_into()
+        .ok()?;
+    release.canvas = Some(tiny.clone());
+    tiny.set_width(width);
+    tiny.set_height(height);
+    let options = Object::new();
+    let _ = Reflect::set(
+        &options,
+        &JsValue::from_str("willReadFrequently"),
+        &JsValue::TRUE,
+    );
+    let ctx: CanvasRenderingContext2d = tiny
+        .get_context_with_context_options("2d", &options)
+        .ok()??
+        .dyn_into()
+        .ok()?;
+    // Scaled down this far, the pixels are averaged, not picked.
+    let _ = Reflect::set(
+        ctx.as_ref(),
+        &JsValue::from_str("imageSmoothingQuality"),
+        &JsValue::from_str("high"),
+    );
+    let (w, h) = (f64::from(width), f64::from(height));
+    ctx.draw_image_with_html_canvas_element_and_dw_and_dh(canvas, 0.0, 0.0, w, h)
+        .ok()?;
+    let pixels = ctx.get_image_data(0.0, 0.0, w, h).ok()?;
+    BlurHash::of_rgba(width, height, pixels.data().0)
 }

@@ -343,6 +343,8 @@ pub struct Video {
     pub height: u32,
     pub duration: Option<Duration>,
     pub thumbnail: Option<Thumbnail>,
+    /// A blurred preview of its small version ([`Picture::blurhash`]).
+    pub blurhash: Option<BlurHash>,
 }
 
 pub struct Thumbnail {
@@ -507,6 +509,7 @@ fn movie_video(movie: Movie) -> Option<Video> {
         height: movie.height,
         duration: movie.duration.and_then(crate::audio::bounded_duration),
         thumbnail: None,
+        blurhash: None,
     })
 }
 
@@ -544,6 +547,7 @@ fn validated_video(meta: &VideoMeta) -> Option<Video> {
         height: meta.height,
         duration,
         thumbnail,
+        blurhash: meta.thumbnail.as_ref().and_then(validated_blurhash),
     })
 }
 
@@ -578,6 +582,11 @@ fn validated_thumbnail(small: &BrowserThumbnail) -> Option<Thumbnail> {
     })
 }
 
+/// The blurred preview of a small version that passes the same check.
+fn validated_blurhash(small: &BrowserThumbnail) -> Option<BlurHash> {
+    small.blurhash.clone().filter(|_| small.within_bounds())
+}
+
 /// A file's bytes, read, with what the message about it will say: its type (for a
 /// picture this app can read, by its content; else by its name, then by `hint`, then
 /// by whether it looks like text), and for a picture its size and a small version
@@ -600,6 +609,7 @@ fn prepared(
             // A picture that is small already is its own small version; else only one
             // that saves anything goes along.
             if !fits_the_box(picture.width, picture.height) {
+                picture.blurhash = given.and_then(validated_blurhash);
                 picture.thumbnail = given
                     .and_then(validated_thumbnail)
                     .filter(|small| small.bytes.len() < bytes.len());
@@ -702,6 +712,7 @@ pub fn big_file(
         let pic = format.and_then(|format| {
             picture(head, format, false).map(|mut pic| {
                 if !fits_the_box(pic.width, pic.height) {
+                    pic.blurhash = small.and_then(validated_blurhash);
                     pic.thumbnail = small
                         .and_then(validated_thumbnail)
                         .filter(|thumb| (thumb.bytes.len() as u64) < size);
@@ -770,6 +781,7 @@ fn picture(bytes: &[u8], format: image::ImageFormat, small: bool) -> Option<Pict
             width,
             height,
             thumbnail: None,
+            blurhash: None,
         });
     }
     let Header {
@@ -781,8 +793,8 @@ fn picture(bytes: &[u8], format: image::ImageFormat, small: bool) -> Option<Pict
     let mut picture = Picture {
         width: shown_width,
         height: shown_height,
-            blurhash: None,
         thumbnail: None,
+        blurhash: None,
     };
     // A picture that is small already is its own small version.
     if fits_the_box(shown_width, shown_height) {
@@ -794,7 +806,6 @@ fn picture(bytes: &[u8], format: image::ImageFormat, small: bool) -> Option<Pict
         .saturating_mul(4);
     if decoder.total_bytes().max(as_rgba) > MAX_DECODE_ALLOC {
         return Some(picture);
-        blurhash: None,
     }
     let Ok(mut image) = DynamicImage::from_decoder(decoder) else {
         // Damaged somewhere past its header: still the user's file to send.
@@ -802,6 +813,7 @@ fn picture(bytes: &[u8], format: image::ImageFormat, small: bool) -> Option<Pict
     };
     image.apply_orientation(orientation);
     let small = image.thumbnail(THUMBNAIL.0, THUMBNAIL.1);
+    picture.blurhash = BlurHash::of(&small);
     let mut out = Vec::new();
     let (encoded, mime) = if small.color().has_alpha() {
         (
@@ -813,7 +825,6 @@ fn picture(bytes: &[u8], format: image::ImageFormat, small: bool) -> Option<Pict
         (small.to_rgb8().write_with_encoder(encoder), "image/jpeg")
     };
     // Only worth sending along if it saves anything.
-    picture.blurhash = BlurHash::of(&small);
     if encoded.is_ok() && out.len() < bytes.len() {
         picture.thumbnail = Some(Thumbnail {
             width: small.width(),
@@ -1371,6 +1382,7 @@ pub(crate) mod tests {
             mime: "image/png",
             width: 320,
             height: 240,
+            blurhash: None,
         };
         let spilled = big_file(
             "photo.dat".into(),
@@ -1718,6 +1730,7 @@ pub(crate) mod tests {
                 height: 450,
                 mime: "image/jpeg",
                 bytes: jpeg.clone(),
+                blurhash: BlurHash::parse("LEHV6nWB2yk8pyo0adR*.7kCMdnj"),
             }),
         };
         let src = Source::Bytes {
@@ -1732,12 +1745,14 @@ pub(crate) mod tests {
         let meta_dbg = format!("{valid:?}");
         assert!(meta_dbg.contains("bytes_len: 6"), "{meta_dbg}");
         assert!(!meta_dbg.contains("255"), "{meta_dbg}");
+        assert!(!meta_dbg.contains("LEHV"), "{meta_dbg}");
 
         let prep = prepare_source(&src, None).unwrap();
         assert_eq!(prep.mime, "video/mp4");
         let vid = prep.video.expect("validated video metadata");
         assert_eq!((vid.width, vid.height), (1920, 1080));
         assert_eq!(vid.duration, Some(Duration::from_millis(5_400)));
+        assert!(vid.blurhash.is_some());
         let thumb = vid.thumbnail.expect("poster thumbnail");
         assert_eq!((thumb.width, thumb.height), (800, 450));
         assert_eq!(thumb.mime, "image/jpeg");
@@ -1775,6 +1790,7 @@ pub(crate) mod tests {
                     height: 450,
                     mime: "image/jpeg",
                     bytes: jpeg.clone(),
+                    blurhash: None,
                 }),
             }),
             small: None,
@@ -1797,6 +1813,7 @@ pub(crate) mod tests {
                     height: 360,
                     mime: "image/jpeg",
                     bytes: b"<html>not jpeg</html>".as_slice().into(),
+                    blurhash: None,
                 }),
             }),
             small: None,
@@ -2004,6 +2021,7 @@ pub(crate) mod tests {
                 height: 600,
                 mime: "image/jpeg",
                 bytes: jpeg.clone(),
+                blurhash: None,
             }),
         };
         let picked = |data: Vec<u8>, duration| Source::Bytes {
@@ -2084,28 +2102,10 @@ pub(crate) mod tests {
             height,
             mime: "image/jpeg",
             bytes: bytes.into(),
+            blurhash: BlurHash::parse("LlMF%n00%#MwS|WCWEM{R*bbWBbH"),
         }
     }
 
-    /// In the browser a picture is never decoded for its small version: a phone's
-    /// photo would take its whole pixel size in wasm memory, which never shrinks. It
-    /// goes with its size, and with the browser's small version where there is one.
-    #[test]
-    fn the_browser_never_decodes_a_picture_to_send() {
-        assert!(matches!(Small::for_bytes(None, false), Small::Given(None)));
-        assert!(matches!(Small::for_bytes(None, true), Small::Decode));
-        let given = browser_jpeg(800, 466, 2_000);
-        assert!(matches!(
-            Small::for_bytes(Some(&given), true),
-            Small::Given(Some(_))
-        ));
-
-        let large = png(1200, 700);
-        // Natively: decoded here, a small version made.
-        let made = prepared("a.png".to_owned(), large.clone(), None, None, Small::Decode);
-        let picture = made.picture.unwrap();
-        assert_eq!((picture.width, picture.height), (1200, 700));
-        assert!(picture.thumbnail.is_some());
     /// The blurred preview is made of the pixels decoded for the small version, turned
     /// upright as they are, and whether or not that version is worth sending; a picture
     /// that is its own small version is not decoded for it.
@@ -2136,6 +2136,26 @@ pub(crate) mod tests {
         assert_eq!(shape(&made(png(400, 300))), None);
     }
 
+    /// In the browser a picture is never decoded for its small version: a phone's
+    /// photo would take its whole pixel size in wasm memory, which never shrinks. It
+    /// goes with its size, and with the browser's small version where there is one.
+    #[test]
+    fn the_browser_never_decodes_a_picture_to_send() {
+        assert!(matches!(Small::for_bytes(None, false), Small::Given(None)));
+        assert!(matches!(Small::for_bytes(None, true), Small::Decode));
+        let given = browser_jpeg(800, 466, 2_000);
+        assert!(matches!(
+            Small::for_bytes(Some(&given), true),
+            Small::Given(Some(_))
+        ));
+
+        let large = png(1200, 700);
+        // Natively: decoded here, a small version made.
+        let made = prepared("a.png".to_owned(), large.clone(), None, None, Small::Decode);
+        let picture = made.picture.unwrap();
+        assert_eq!((picture.width, picture.height), (1200, 700));
+        assert!(picture.thumbnail.is_some());
+        assert!(picture.blurhash.is_some());
         // Not decoded: the size from the header, no small version.
         let header_only = prepared(
             "a.png".to_owned(),
@@ -2148,6 +2168,7 @@ pub(crate) mod tests {
         let picture = header_only.picture.unwrap();
         assert_eq!((picture.width, picture.height), (1200, 700));
         assert!(picture.thumbnail.is_none());
+        assert!(picture.blurhash.is_none());
         // The browser's small version goes along as it was made.
         let with_small = prepared(
             "a.png".to_owned(),
@@ -2155,9 +2176,10 @@ pub(crate) mod tests {
             None,
             None,
             Small::Given(Some(&given)),
-        assert!(picture.blurhash.is_some());
         );
-        let small = with_small.picture.unwrap().thumbnail.unwrap();
+        let picture = with_small.picture.unwrap();
+        assert_eq!(picture.blurhash, given.blurhash);
+        let small = picture.thumbnail.unwrap();
         assert_eq!(
             (small.width, small.height, small.mime, small.bytes.len()),
             (800, 466, "image/jpeg", 2_000)
@@ -2168,7 +2190,6 @@ pub(crate) mod tests {
     /// goes only if it saves anything; a picture small enough is its own.
     #[test]
     fn a_small_version_from_the_browser_is_checked() {
-        assert!(picture.blurhash.is_none());
         let large = png(1200, 700);
         let kept = |small: &BrowserThumbnail| {
             prepared(
@@ -2179,9 +2200,13 @@ pub(crate) mod tests {
                 Small::Given(Some(small)),
             )
             .picture
+            .map(|picture| {
+                // Its blurred preview counts where it is one of the kind, worth sending
+                // itself or not.
+                assert_eq!(picture.blurhash.is_some(), small.within_bounds());
+                picture.thumbnail.is_some()
+            })
             .unwrap()
-            .thumbnail
-            .is_some()
         };
         assert!(kept(&browser_jpeg(800, 466, 2_000)));
         // Outside the box, empty, too large, or not the type it says.
@@ -2214,7 +2239,8 @@ pub(crate) mod tests {
             None,
             Small::Given(Some(&browser_jpeg(400, 300, 100))),
         );
-        assert!(fits.picture.unwrap().thumbnail.is_none());
+        let fits = fits.picture.unwrap();
+        assert!(fits.thumbnail.is_none() && fits.blurhash.is_none());
         // Through the source the browser hands over.
         let source = Source::Bytes {
             name: "c.png".to_owned(),

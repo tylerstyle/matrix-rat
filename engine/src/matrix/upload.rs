@@ -541,7 +541,10 @@ fn attachment(
             height: prepared.video.as_ref().map(|v| v.height.into()),
             duration: prepared.video.as_ref().and_then(|v| v.duration),
             size,
-            ..Default::default()
+            blurhash: prepared
+                .video
+                .as_ref()
+                .and_then(|v| blurhash_text(&v.blurhash)),
         }),
         mime::AUDIO => AttachmentInfo::Audio(BaseAudioInfo {
             size,
@@ -575,13 +578,13 @@ fn attachment(
     Ok((source, mime, config))
 }
 
-fn cannot(name: &str) -> String {
-    format!("Could not send {name}")
-}
-
 /// A blurred preview as an event says it.
 pub(super) fn blurhash_text(blurhash: &Option<BlurHash>) -> Option<String> {
     blurhash.as_ref().map(|hash| hash.as_str().to_owned())
+}
+
+fn cannot(name: &str) -> String {
+    format!("Could not send {name}")
 }
 
 /// Whether a send failed because the SDK found no file to upload: lost for good, so
@@ -720,11 +723,11 @@ mod tests {
                         width: 800,
                         height: 450,
                     }),
+                    blurhash: BlurHash::parse("LEHV6nWB2yk8pyo0adR*.7kCMdnj"),
                 }),
             ),
             None,
         )
-                    blurhash: BlurHash::parse("LEHV6nWB2yk8pyo0adR*.7kCMdnj"),
         .unwrap();
         assert_eq!(mime, mime::IMAGE_PNG);
         assert!(matches!(
@@ -738,14 +741,14 @@ mod tests {
             (info.width, info.height, info.size),
             (UInt::new(1600), UInt::new(900), UInt::new(3))
         );
-        let thumbnail = config.thumbnail.unwrap();
-        assert_eq!(thumbnail.content_type, mime::IMAGE_JPEG);
-        assert_eq!(u64::from(thumbnail.size), 10);
-
         assert_eq!(
             info.blurhash.as_deref(),
             Some("LEHV6nWB2yk8pyo0adR*.7kCMdnj")
         );
+        let thumbnail = config.thumbnail.unwrap();
+        assert_eq!(thumbnail.content_type, mime::IMAGE_JPEG);
+        assert_eq!(u64::from(thumbnail.size), 10);
+
         // A picture this app cannot read still goes out as one, without a size in pixels.
         let (_, _, config) =
             attachment(prepared("drawing.svg", "image/svg+xml", None), None).unwrap();
@@ -783,10 +786,6 @@ mod tests {
             assert!(check(config.info.as_ref().unwrap()), "{mime}");
         }
     }
-
-    #[test]
-    fn video_source_populates_base_video_info_and_thumbnail_and_fails_open() {
-        use crate::files::{BrowserThumbnail, VideoMeta};
 
     /// The blurred preview is content, as the picture is. In an encrypted room it goes out
     /// inside the encrypted event: no request says it where the server could read it, not
@@ -918,6 +917,10 @@ mod tests {
         }
     }
 
+    #[test]
+    fn video_source_populates_base_video_info_and_thumbnail_and_fails_open() {
+        use crate::files::{BrowserThumbnail, VideoMeta};
+
         let poster_bytes: Arc<[u8]> = vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46].into();
         let with_poster: OutgoingFile = Source::Bytes {
             name: "videos/../clip.webm".to_owned(),
@@ -932,6 +935,7 @@ mod tests {
                     height: 450,
                     mime: "image/jpeg",
                     bytes: poster_bytes.clone(),
+                    blurhash: None,
                 }),
             }),
             small: None,
@@ -1439,12 +1443,12 @@ mod tests {
                             panic!("not a Matrix source");
                         };
                         assert!(media.thumbnail.is_some(), "no small version was sent");
+                        assert!(image.blurhash.is_some(), "no blurred preview was sent");
                         // In the order they were attached.
                         let position = |wanted: &crate::model::Message| {
                             messages.iter().position(|m| m.id == wanted.id).unwrap()
                         };
                         assert!(position(file) < position(picture));
-                        assert!(image.blurhash.is_some(), "no blurred preview was sent");
                         fetched = true;
                         handle.send(MatrixCmd::FetchImage {
                             key: image.key.clone(),
