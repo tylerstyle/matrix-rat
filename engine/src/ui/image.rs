@@ -362,11 +362,15 @@ fn restore_cleared_cells(buffer: &mut ratatui::buffer::Buffer, restored: Vec<Sav
 /// Whether the open popup hides every picture behind it. The message menu and standalone
 /// Quick-React Pill do not in the browser: they dim nothing and punch CSS `clip-path`
 /// cutouts out of `#avatars` (`add_overlay_cutout`, as for the completion popup and
-/// timeline corner pills). In the terminal a picture sent where something is drawn over
-/// it never arrives, so there they, like every popup, keep untransmitted images back.
+/// timeline corner pills). Nor does the emoji picker there: it is an element of the page
+/// above the pictures and their dimming, and draws nothing into the grid. In the terminal a
+/// picture sent where something is drawn over it never arrives, so there they, like every
+/// popup, keep untransmitted images back.
 fn modal_hides_pictures(app: &App) -> bool {
+    use crate::modal::Modal;
+
     match &app.modal {
-        Some(crate::modal::Modal::Menu(_) | crate::modal::Modal::QuickReact(_)) => {
+        Some(Modal::Menu(_) | Modal::QuickReact(_) | Modal::Emoji(_)) => {
             !app.platform().is_browser()
         }
         Some(_) => true,
@@ -1829,6 +1833,17 @@ mod tests {
         draw(&mut app);
         assert!(app.overlay_cutouts().is_empty());
         assert_eq!(app.avatar_placements().len(), before.len());
+
+        // The emoji picker is an element of the page over the pictures: they stay, dimmed
+        // with everything else and standing still. In the terminal it is drawn over them.
+        app.modal = Some(Modal::Emoji(crate::modal::EmojiPicker::default()));
+        assert!(!background_covered(&app));
+        draw(&mut app);
+        assert_eq!(app.avatar_placements().len(), before.len());
+        assert!(!app.pictures_may_move());
+        app.set_platform(Platform::Terminal);
+        assert!(background_covered(&app));
+        app.set_platform(Platform::Browser);
 
         // A popup that dims what lies behind it still hides them all and adds no cutouts.
         app.perform(Action::OpenSettings);

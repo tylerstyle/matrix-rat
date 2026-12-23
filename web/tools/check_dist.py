@@ -96,6 +96,7 @@ ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 MAX_ZSTD_WINDOW_BYTES = 8 * 1024 * 1024
 
 HASHED_PATTERNS = {
+    "early": re.compile(r"^early-[0-9a-f]{16}\.js$"),
     "loader": re.compile(r"^loader-[0-9a-f]{16}\.js$"),
     "css": re.compile(r"^style-[0-9a-f]+\.css$"),
     "js": re.compile(r"^matrix-rat-web-[0-9a-f]+\.js$"),
@@ -849,6 +850,20 @@ def check_dist(
                 if integrity != actual:
                     errors.append(f"<script src={src}> SRI mismatch")
 
+        # The script for the first paint (web/early.js): the first in the page, ahead of the
+        # stylesheet, and one that blocks.
+        loads = [
+            (tag, attrs)
+            for tag, attrs in inspector.events
+            if tag == "script" or (tag == "link" and "stylesheet" in (attrs.get("rel") or "").lower())
+        ]
+        early = loads[0] if loads else ("", {})
+        early_name = (early[1].get("src") or "").removeprefix(public_url)
+        if not HASHED_PATTERNS["early"].fullmatch(early_name):
+            errors.append("early-<hash>.js is not the first script, ahead of the stylesheet")
+        elif {"async", "defer", "type"} & early[1].keys():
+            errors.append("early-<hash>.js must be a plain script that blocks")
+
         # Required manifest & icon links, and SRI/existence check for every <link>.
         found_manifest_link = False
         found_icon_link = False
@@ -923,6 +938,7 @@ def check_dist(
 
     # 5. No debug / test exports in release JS, sw.js, or wasm.
     code_targets = [
+        *matched_hashed["early"],
         *matched_hashed["loader"],
         *matched_hashed["js"],
         *matched_hashed["wasm"],

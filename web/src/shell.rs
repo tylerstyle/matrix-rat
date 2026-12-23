@@ -1809,6 +1809,32 @@ impl Shell {
     fn apply_theme_colors(&self, colors: PageColors) {
         dom::apply_page_colors(colors);
         self.apply_default_cell_colors(colors);
+        self.keep_page_colors();
+    }
+
+    /// Keeps the colours the page starts with next time, for the system in dark and in light
+    /// mode: `early.js` gives them to the page before the first paint. The demo writes
+    /// nothing.
+    fn keep_page_colors(&self) {
+        if self.demo {
+            return;
+        }
+        let schemes = [ColorScheme::Dark, ColorScheme::Light];
+        let Ok(kept) = self
+            .app
+            .try_borrow()
+            .map(|app| schemes.map(|scheme| app.page_colors_in(scheme).map(page::kept_colors)))
+        else {
+            return;
+        };
+        for (scheme, colors) in schemes.into_iter().zip(kept) {
+            let key = page::kept_colors_key(scheme);
+            // Refused by a full or forbidden storage: that start has the system's colours.
+            let _ = match colors {
+                Some(colors) => dom::local_set(key, &colors),
+                None => dom::local_remove(key),
+            };
+        }
     }
 
     fn apply_default_cell_colors(&self, colors: PageColors) {

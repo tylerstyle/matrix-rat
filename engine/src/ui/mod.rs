@@ -8727,14 +8727,21 @@ mod tests {
         use crate::config::Config;
         use crate::matrix::{MatrixEvent, MatrixHandle, SyncStatus};
 
-        // App::new() before LoggedIn keeps "no rooms yet" / "No rooms yet.".
+        // Before LoggedIn or NeedLogin nobody knows yet whether there are rooms: at every
+        // start the saved login is opened first.
         let (handle, _rx) = MatrixHandle::for_test();
         let mut app = App::new(&Config::default(), std::path::PathBuf::new(), Some(handle));
         let before_login = render(&mut app, 100, 30);
-        assert!(before_login.contains("│ no rooms yet"), "{before_login}");
-        assert!(before_login.contains("│ No rooms yet."), "{before_login}");
-        assert!(!before_login.contains("│ connecting…"), "{before_login}");
-        assert!(!before_login.contains("│ Connecting…"), "{before_login}");
+        assert!(before_login.contains("│ connecting…"), "{before_login}");
+        assert!(before_login.contains("│ Connecting…"), "{before_login}");
+        assert!(!before_login.contains("│ no rooms yet"), "{before_login}");
+        assert!(!before_login.contains("│ No rooms yet."), "{before_login}");
+
+        // Without a worker nothing is waited for.
+        let mut alone = App::new(&Config::default(), std::path::PathBuf::new(), None);
+        let alone = render(&mut alone, 100, 30);
+        assert!(alone.contains("│ no rooms yet"), "{alone}");
+        assert!(alone.contains("│ No rooms yet."), "{alone}");
 
         // Real worker order: LoggedIn -> Sync(Connecting) -> Sync(Synced) stays connecting
         // until MatrixEvent::CaughtUp arrives.

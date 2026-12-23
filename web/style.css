@@ -1,7 +1,8 @@
 /* The page around ratzilla's grid. Defaults to rat-dark (themes/rat-dark.toml) and
    rat-light (themes/rat-light.toml) under prefers-color-scheme: light so the first paint
-   before wasm starts never flashes dark; once the app runs, Shell updates --mr-* on
-   :root whenever the active theme changes (App::theme_rev). A file of its own, not a
+   before wasm starts never flashes dark; from the second start on early.js sets the
+   colours of the theme that was used before that paint. Once the app runs, Shell updates
+   --mr-* on :root whenever the active theme changes (App::theme_rev). A file of its own, not a
    <style> element: the content security policy allows stylesheets only from the page's
    own origin. The grid itself is coloured by the app's theme, cell by cell. */
 

@@ -2031,7 +2031,7 @@ mod tests {
         .await;
         assert_eq!(
             refused.unwrap(),
-            format!("IMG_1.heic was not sent: {}", upload::METADATA_STAYS)
+            upload::picture_not_sent("IMG_1.heic", upload::METADATA_STAYS)
         );
         send(3, vec![on_disk("after.txt", b"the next one")]);
 

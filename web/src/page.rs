@@ -3,7 +3,9 @@
 //! where a panic happened.
 
 use matrix_rat_engine::engine::crash::{self, CrashPart};
-use matrix_rat_engine::engine::{HeldEvents, MatrixEvent, NotificationPermission, Platform};
+use matrix_rat_engine::engine::{
+    ColorScheme, HeldEvents, MatrixEvent, NotificationPermission, PageColors, Platform,
+};
 
 /// The tab's title while the `window_title` setting is off (and before the app's first
 /// one): `index.html`'s.
@@ -98,6 +100,53 @@ pub fn notification_permission(answer: Option<&str>) -> NotificationPermission {
 /// and home directories.
 pub fn place(file: &str) -> &str {
     crash::place(file)
+}
+
+/// The page's custom properties (style.css) for a theme's colours, each as CSS writes it;
+/// `None` for one the theme leaves to the page.
+pub fn color_properties(colors: PageColors) -> [(&'static str, Option<String>); 9] {
+    [
+        ("--mr-bg", colors.bg),
+        ("--mr-surface", colors.surface),
+        ("--mr-surface-high", colors.surface_high),
+        ("--mr-fg", colors.fg),
+        ("--mr-muted", colors.muted),
+        ("--mr-outline", colors.outline),
+        ("--mr-primary", colors.primary),
+        ("--mr-on-primary", colors.on_primary),
+        ("--mr-accent", colors.accent),
+    ]
+    .map(|(name, rgb)| (name, rgb.map(css_color)))
+}
+
+/// A colour as CSS and `early.js` read it.
+pub fn css_color([r, g, b]: [u8; 3]) -> String {
+    format!("#{r:02x}{g:02x}{b:02x}")
+}
+
+/// Where the page keeps the colours it starts with next time while the system is in
+/// `scheme` ([`kept_colors`]).
+pub fn kept_colors_key(scheme: ColorScheme) -> &'static str {
+    match scheme {
+        ColorScheme::Dark => "mr.page_colors.dark",
+        ColorScheme::Light => "mr.page_colors.light",
+    }
+}
+
+/// A theme's colours for the page's next start, which `early.js` reads before anything is
+/// painted: whether it is `dark` or `light`, then its [`color_properties`] in their order,
+/// with `-` for what it leaves to the page.
+pub fn kept_colors(colors: PageColors) -> String {
+    let look = match colors.is_light() {
+        Some(true) => "light",
+        Some(false) => "dark",
+        None => "-",
+    };
+    color_properties(colors)
+        .into_iter()
+        .fold(look.to_owned(), |kept, (_, color)| {
+            kept + " " + color.as_deref().unwrap_or("-")
+        })
 }
 
 /// Formats the sanitized local crash note saved to `localStorage` (`mr.crash_note`) and
@@ -520,6 +569,57 @@ mod tests {
         assert!(!session_end_clears_unsent_draft(
             &MatrixEvent::ActionFailed(String::new())
         ));
+    }
+
+    /// `web/tools/test_tools.py` runs `early.js` on lines of this form.
+    #[test]
+    fn the_colours_for_the_next_start_are_kept_as_early_js_reads_them() {
+        let colors = PageColors {
+            bg: Some([0xf4, 0xf1, 0xea]),
+            surface: Some([0xe9, 0xe5, 0xda]),
+            surface_high: Some([0xdc, 0xd6, 0xc6]),
+            fg: Some([0, 0, 0]),
+            muted: Some([0x6b, 0x66, 0x5b]),
+            outline: None,
+            primary: Some([0x24, 0x47, 0x6b]),
+            on_primary: Some([0xf4, 0xf1, 0xea]),
+            accent: Some([0x7d, 0x5f, 0x0e]),
+        };
+        assert_eq!(
+            kept_colors(colors),
+            "light #f4f1ea #e9e5da #dcd6c6 #000000 #6b665b - #24476b #f4f1ea #7d5f0e"
+        );
+        let dark = PageColors {
+            bg: Some([0x16, 0x16, 0x1d]),
+            ..colors
+        };
+        assert!(kept_colors(dark).starts_with("dark #16161d "));
+        // A theme that takes the terminal's own colours leaves all to the page.
+        let none = PageColors {
+            bg: None,
+            surface: None,
+            surface_high: None,
+            fg: None,
+            muted: None,
+            outline: None,
+            primary: None,
+            on_primary: None,
+            accent: None,
+        };
+        assert_eq!(kept_colors(none), ["-"; 10].join(" "));
+
+        // The script reads the same names, in the same order.
+        let script = include_str!("../early.js");
+        let mut at = 0;
+        for (name, _) in color_properties(colors) {
+            let quoted = format!("\"{name}\"");
+            at += script[at..].find(&quoted).expect(name) + quoted.len();
+        }
+        assert_eq!(script.matches("\"--mr-").count(), 9);
+        for scheme in [ColorScheme::Dark, ColorScheme::Light] {
+            let quoted = format!("\"{}\"", kept_colors_key(scheme));
+            assert!(script.contains(&quoted), "{quoted}");
+        }
     }
 
     #[test]

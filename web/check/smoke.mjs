@@ -6573,6 +6573,58 @@ if (part("scheme")) {
   const backChrome = await page.eval(chromeColors);
   ok("and back to dark", again === dark && backChrome.bar === "rgb(31, 31, 40)",
     `${again}, bar=${backChrome.bar}`);
+  const demoKept = await page.eval("Object.keys(localStorage).filter((k) => k.startsWith('mr.page_colors'))");
+  ok("the demo keeps no colours for the next start", demoKept.length === 0, demoKept.join(","));
+  await page.close();
+
+  // A light theme on a dark system: from the second start on the page has its colours
+  // before the app runs, not only after it (web/early.js). Seen before the first script of
+  // the app, then with the stylesheet there, while the splash screen is up.
+  const splash = await Page.open("scheme-splash", null, 390, 844, "dark");
+  await splash.navigate(pageUrl);
+  await splash.eval(`localStorage.setItem('mr.config', 'theme = "rat-light"\\n')`);
+  await splash.cmd("Page.addScriptToEvaluateOnNewDocument", { source: `
+    window.__mrEarly = {};
+    const metas = () => ['theme-color-dark', 'theme-color-light']
+      .map((id) => document.getElementById(id)?.getAttribute('content') ?? '-').join(' ');
+    document.addEventListener('readystatechange', () => {
+      if (document.readyState !== 'interactive') return;
+      const style = document.documentElement.style;
+      window.__mrEarly.parsed = [style.getPropertyValue('--mr-bg'), style.getPropertyValue('--mr-fg'),
+        style.getPropertyValue('color-scheme'), metas()].join(' ');
+    });
+    document.addEventListener('DOMContentLoaded', () => {
+      const splash = document.getElementById('splash');
+      window.__mrEarly.styled = [getComputedStyle(document.body).backgroundColor,
+        splash && !splash.hidden ? getComputedStyle(splash).backgroundColor : 'no splash'].join(' ');
+    });` });
+  const early = async () => {
+    await splash.navigate(pageUrl);
+    await splash.waitText("Log in to Matrix", 60000);
+    let grid = null;
+    for (let i = 0; i < 50 && grid !== "rgb(244, 241, 234)"; i++) {
+      await sleep(100);
+      grid = await splash.eval("getComputedStyle(document.body).backgroundColor");
+    }
+    return { ...(await splash.eval("window.__mrEarly")), then: grid };
+  };
+  const first = await early();
+  const kept = await splash.eval("[localStorage.getItem('mr.page_colors.dark'), localStorage.getItem('mr.page_colors.light')]");
+  const second = await early();
+  ok("a light theme on a dark system: the page keeps its colours for the next start",
+    first.then === "rgb(244, 241, 234)" && kept.every((k) => k?.startsWith("light #f4f1ea ")),
+    `${first.then}, kept=${JSON.stringify(kept)}`);
+  ok("and the next start is light from its first paint, splash screen and browser bars too",
+    second.parsed === "#f4f1ea #000000 light #f4f1ea #f4f1ea" &&
+    second.styled === "rgb(244, 241, 234) rgb(244, 241, 234)",
+    JSON.stringify({ first, second }));
+  // Not what it keeps, but something else: nothing of it is used.
+  await splash.eval("localStorage.setItem('mr.page_colors.dark', 'light url(https://example.org) - - - - - - - -')");
+  const planted = await early();
+  ok("anything else in the place of the colours is not used",
+    planted.parsed.trim() === "#16161d #f4f1ea" && planted.styled.startsWith("rgb(22, 22, 29)"),
+    JSON.stringify(planted));
+  await splash.close();
 }
 
 // --- 5. The session: login, reload, soft logout, logout ------------------------------
@@ -12664,6 +12716,25 @@ if (sessionUrl && part("decode")) {
       afterMenuClip.clipPath === "none" && afterMenuClip.clipVar === "" && afterMenuClip.inlineCount === 3,
       `open=${JSON.stringify(menuClipCheck)}, closed=${JSON.stringify(afterMenuClip)}`);
 
+    // The emoji picker is an element of the page above the pictures: they stay sharp behind
+    // it, and are dimmed with the rest.
+    await decPage.key("e", "KeyE", 69, 1); // Alt-E
+    let pickerOpen = false;
+    for (let i = 0; i < 50 && !pickerOpen; i++) {
+      await sleep(100);
+      pickerOpen = await decPage.eval("document.getElementById('emoji-overlay')?.hidden === false");
+    }
+    await sleep(200);
+    const behindPicker = await scanPictures();
+    const dimsBehind = await decPage.eval("document.getElementById('backdrop')?.hidden === false");
+    await decPage.key("Escape", "Escape", 27);
+    await sleep(200);
+    const afterPicker = await scanPictures();
+    ok("realpics: the pictures stay sharp behind the emoji picker",
+      pickerOpen && dimsBehind && behindPicker.inlineCount === 3 && behindPicker.halfblocks === 0 &&
+      behindPicker.items.every((it) => it.bw > 0) && afterPicker.inlineCount === 3,
+      `open=${pickerOpen} dims=${dimsBehind} behind=${behindPicker.inlineCount}/${behindPicker.halfblocks} after=${afterPicker.inlineCount}`);
+
     // 2c. Timeline picture viewer (pictures only, Left=older, Right=newer,
     // ‹/› click, 1x touch swipe vs zoomed pan, Esc back to chat) + flipped gallery viewer.
     const openedSteps = await openRoomByQuickJump("Viewer Steps Room", "viewer steps");
@@ -14945,7 +15016,7 @@ if (sessionUrl && part("picture-metadata")) {
     const heicPicked = emptied && (await pick(HEIC));
     if (heicPicked) await page.key("Enter", "Enter", 13);
     const refused = heicPicked && (await page.waitFor(
-      (t) => t.includes(`${HEIC} was not sent: its metadata could not be removed`),
+      (t) => t.includes(`Not sent, its metadata could not be removed: ${HEIC}`),
       "the refusal",
       15000,
     ));

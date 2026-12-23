@@ -1238,9 +1238,9 @@ async fn gather<I: Io>(
     };
     let cleaned = match what {
         What::Other => false,
-        What::Uncleanable => return Err(upload::METADATA_STAYS.to_owned()),
+        What::Uncleanable => return Err(upload::picture_stays(upload::METADATA_STAYS)),
         What::Cleanable(_) if size > crate::files::BIG_FILE => {
-            return Err(upload::too_large_to_clean());
+            return Err(upload::picture_stays(&upload::too_large_to_clean()));
         }
         What::Cleanable(_) => {
             slice.reserve_exact(
@@ -1256,8 +1256,9 @@ async fn gather<I: Io>(
                     .map_err(|_| unreadable.clone())?;
                 slice.extend_from_slice(&next);
             }
-            slice = picture_metadata::clean(&name, Some(file.mime()), slice)
-                .map_err(|picture_metadata::CannotClean| upload::METADATA_STAYS.to_owned())?;
+            slice = picture_metadata::clean(&name, Some(file.mime()), slice).map_err(
+                |picture_metadata::CannotClean| upload::picture_stays(upload::METADATA_STAYS),
+            )?;
             size = slice.len() as u64;
             true
         }
@@ -1873,11 +1874,8 @@ mod tests {
                 let mut io = FakeIo::of(&file);
                 let given = picked(name, mime, &file);
                 let refused = block_on(gather(&mut io, &given, Metadata::Remove, encrypted));
-                assert_eq!(
-                    refused.err().as_deref(),
-                    Some(upload::METADATA_STAYS),
-                    "{name}"
-                );
+                let why = upload::picture_stays(upload::METADATA_STAYS);
+                assert_eq!(refused.err(), Some(why), "{name}");
                 assert!(io.parts.is_empty(), "{name}");
             }
             // Larger than what is held whole: refused after its first slice.
@@ -1886,7 +1884,8 @@ mod tests {
             let mut io = FakeIo::of(&huge);
             let given = picked("huge.jpg", "image/jpeg", &huge);
             let refused = block_on(gather(&mut io, &given, Metadata::Remove, encrypted));
-            assert_eq!(refused.err(), Some(upload::too_large_to_clean()));
+            let why = upload::picture_stays(&upload::too_large_to_clean());
+            assert_eq!(refused.err(), Some(why));
             assert_eq!(io.reads, [(0, SLICE)]);
             assert!(io.parts.is_empty());
 

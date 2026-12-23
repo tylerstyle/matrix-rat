@@ -796,21 +796,10 @@ pub(crate) fn apply_page_colors(colors: PageColors) {
         .and_then(|element| element.dyn_into::<HtmlElement>().ok())
     {
         let style = root.style();
-        let props: [(&str, Option<[u8; 3]>); 9] = [
-            ("--mr-bg", colors.bg),
-            ("--mr-surface", colors.surface),
-            ("--mr-surface-high", colors.surface_high),
-            ("--mr-fg", colors.fg),
-            ("--mr-muted", colors.muted),
-            ("--mr-outline", colors.outline),
-            ("--mr-primary", colors.primary),
-            ("--mr-on-primary", colors.on_primary),
-            ("--mr-accent", colors.accent),
-        ];
-        for (name, rgb) in props {
-            match rgb {
-                Some([r, g, b]) => {
-                    let _ = style.set_property(name, &format!("#{r:02x}{g:02x}{b:02x}"));
+        for (name, color) in page::color_properties(colors) {
+            match color {
+                Some(color) => {
+                    let _ = style.set_property(name, &color);
                 }
                 None => {
                     let _ = style.remove_property(name);
@@ -836,7 +825,7 @@ pub(crate) fn apply_page_colors(colors: PageColors) {
     ] {
         if let Some(meta) = element(id) {
             let value = match meta_rgb {
-                Some([r, g, b]) => format!("#{r:02x}{g:02x}{b:02x}"),
+                Some(rgb) => page::css_color(rgb),
                 None => fallback.to_owned(),
             };
             let _ = meta.set_attribute("content", &value);

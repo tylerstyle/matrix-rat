@@ -1115,10 +1115,8 @@ mod tests {
         let held = |name: &str, mime: &str, size: u64| {
             Picked::Read(Source::Picked(PickedFile::sized(name, mime, size)))
         };
-        let refusal = "was not sent: its metadata could not be removed. Turn off Remove picture \
-                       metadata to send it as it is";
-        let too_large = "was not sent: the browser removes the metadata of pictures of up to \
-                         20 MB only. Turn off Remove picture metadata to send it as it is";
+        let refusal = "its metadata could not be removed";
+        let too_large = "too large for the browser to remove its metadata (over 20 MB)";
         for (name, file, why) in [
             ("IMG_1.heic", bytes("IMG_1.heic", &heic()), refusal),
             // Nothing but its bytes says so.
@@ -1147,7 +1145,13 @@ mod tests {
                     )),
                     "{sent:?}"
                 );
-                assert_eq!(toast(&app), format!("{name} {why}"));
+                assert_eq!(
+                    toast(&app),
+                    format!(
+                        "Not sent, {why}: {name}. Turn off Remove picture metadata to send it as \
+                         it is"
+                    )
+                );
                 assert_eq!(app.attachments().len(), 2);
                 assert_eq!(app.composer.text(), "look");
             }
