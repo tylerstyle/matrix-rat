@@ -276,6 +276,10 @@ impl App {
         self.toggle_emoji_pack_target(target);
     }
 
+    pub(super) fn toggle_emoji_pack_target_pub(&mut self, target: Option<(String, String, bool)>) {
+        self.toggle_emoji_pack_target(target);
+    }
+
     pub(super) fn toggle_emoji_pack_at_section(&mut self, section_idx: usize) {
         let target = match &self.modal {
             Some(Modal::Emoji(picker)) => picker

@@ -1,0 +1,436 @@
+//! Browser-only read-only snapshots and mutation entry points for the native HTML
+//! `#emoji-overlay` picker and floating `#quick-react-pill` toolbar.
+//!
+//! All emoji state, recent history persistence, skin-tone application, custom pack
+//! metadata, global pack toggles, and Matrix commands stay inside `engine`.
+
+use super::App;
+use crate::emoji::{EmojiCategory, SkinTone};
+use crate::menu::Target;
+use crate::modal::{EmojiPicker, Modal, Pick};
+
+/// Snapshot of the floating Quick-React Pill placed by `ui::modal` / `ui::menu` on
+/// `Platform::Browser`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct BrowserQuickReact {
+    /// Grid cell rectangle `(x, y, width, height)` computed by `Menu::place_quick_react`.
+    pub rect: (u16, u16, u16, u16),
+    /// Live skin-tone-applied quick-reaction glyphs.
+    pub slots: Vec<&'static str>,
+    /// Selected slot when standalone (`0..slots.len()` for slots, `slots.len()` for `+`).
+    pub selected: Option<usize>,
+    /// `true` for standalone `Modal::QuickReact`, `false` when floated above `Modal::Menu`.
+    pub standalone: bool,
+}
+
+/// Hand-written: emoji glyphs stay out of logs.
+impl std::fmt::Debug for BrowserQuickReact {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BrowserQuickReact")
+            .field("rect", &self.rect)
+            .field("slot_count", &self.slots.len())
+            .field("selected", &self.selected)
+            .field("standalone", &self.standalone)
+            .finish()
+    }
+}
+
+/// Section header metadata exposed to `#emoji-overlay` (room IDs and state keys stay
+/// private inside `engine`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct BrowserEmojiSection {
+    pub index: usize,
+    pub category: EmojiCategory,
+    pub title: String,
+    pub range: std::ops::Range<usize>,
+    pub is_custom_pack: bool,
+    /// `Some(is_enabled_globally)` when this is a stable `m.room.image_pack` header with
+    /// an `[● all rooms]` toggle; `None` otherwise.
+    pub global_enabled: Option<bool>,
+}
+
+/// Hand-written: custom pack names stay out of logs.
+impl std::fmt::Debug for BrowserEmojiSection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BrowserEmojiSection")
+            .field("index", &self.index)
+            .field("category", &self.category)
+            .field("range", &self.range)
+            .field("is_custom_pack", &self.is_custom_pack)
+            .field("global_enabled", &self.global_enabled)
+            .finish()
+    }
+}
+
+/// One entry in the open browser emoji picker (never exposes raw `mxc://` URLs).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BrowserEmojiEntry<'a> {
+    Unicode {
+        glyph: &'a str,
+        name: &'a str,
+        shortcode: Option<&'a str>,
+        is_recent: bool,
+    },
+    Custom {
+        shortcode: &'a str,
+        pack_name: &'a str,
+        /// Opaque browser emote id for `App::avatar_bytes(id)` (`None` while loading/failed).
+        emote_id: Option<u64>,
+        is_recent: bool,
+    },
+}
+
+/// Borrowed zero-copy snapshot of the open `Modal::Emoji` picker for the browser overlay.
+pub struct BrowserEmojiState<'a> {
+    pub react_mode: bool,
+    /// Composer rect `(x, y, w, h)` in Compose mode, or target message anchor rect in
+    /// React mode.
+    pub anchor_rect: (u16, u16, u16, u16),
+    pub query: &'a str,
+    pub category: EmojiCategory,
+    pub categories: &'a [EmojiCategory],
+    pub skin_tone: SkinTone,
+    pub is_searching: bool,
+    pub selected: usize,
+    pub rev: u64,
+    pub emote_rev: u64,
+    picker: &'a EmojiPicker,
+    images: &'a crate::images::ImageStore,
+}
+
+impl<'a> BrowserEmojiState<'a> {
+    pub fn item_len(&self) -> usize {
+        self.picker.results.len()
+    }
+
+    pub fn sections(&self) -> Vec<BrowserEmojiSection> {
+        self.picker
+            .sections()
+            .iter()
+            .enumerate()
+            .map(|(index, sec)| BrowserEmojiSection {
+                index,
+                category: sec.category,
+                title: sec.title.clone(),
+                range: sec.range.clone(),
+                is_custom_pack: sec.is_custom_pack,
+                global_enabled: sec.pack_target.as_ref().map(|t| t.is_enabled_globally),
+            })
+            .collect()
+    }
+
+    pub fn item_at(&self, index: usize) -> Option<BrowserEmojiEntry<'a>> {
+        let pick = self.picker.results.get(index)?;
+        let is_recent = self.picker.is_recent(index);
+        match *pick {
+            Pick::Unicode(emoji) => Some(BrowserEmojiEntry::Unicode {
+                glyph: emoji.as_str(),
+                name: emoji.name(),
+                shortcode: emoji.shortcode(),
+                is_recent,
+            }),
+            Pick::Custom(at) => {
+                let custom = self.picker.custom.get(at)?;
+                Some(BrowserEmojiEntry::Custom {
+                    shortcode: &custom.shortcode,
+                    pack_name: &custom.pack_name,
+                    emote_id: self.images.emote_id(&custom.url),
+                    is_recent,
+                })
+            }
+        }
+    }
+
+    /// Whether result `index` belongs to a stable `m.room.image_pack` pack whose global
+    /// toggle can be flipped with `Tab`.
+    pub fn can_toggle_global_at(&self, index: usize) -> bool {
+        matches!(
+            self.picker.results.get(index),
+            Some(Pick::Custom(at)) if self.picker.pack_target_of(*at).is_some()
+        )
+    }
+}
+
+impl App {
+    /// Floating Quick-React Pill geometry and slots computed during the last browser draw.
+    pub fn browser_quick_react(&self) -> Option<&BrowserQuickReact> {
+        self.browser_quick_react.as_ref()
+    }
+
+    /// Whether the native HTML emoji picker overlay is currently open on `Platform::Browser`.
+    pub fn browser_emoji_open(&self) -> bool {
+        self.platform.is_browser() && matches!(self.modal, Some(Modal::Emoji(_)))
+    }
+
+    /// Read-only snapshot of the open `Modal::Emoji` picker for the browser overlay.
+    pub fn browser_emoji_state(&self) -> Option<BrowserEmojiState<'_>> {
+        if !self.platform.is_browser() {
+            return None;
+        }
+        let Some(Modal::Emoji(picker)) = &self.modal else {
+            return None;
+        };
+        let anchor_rect = match &picker.react_to {
+            Some((fallback_idx, id)) => {
+                let resolved = if id.is_empty() {
+                    Some(*fallback_idx)
+                } else {
+                    self.messages().iter().position(|m| m.id == *id)
+                };
+                resolved
+                    .map(|idx| {
+                        let anchor = self.message_anchor(idx);
+                        (
+                            anchor.column,
+                            anchor.top,
+                            1,
+                            anchor.bottom.saturating_sub(anchor.top).saturating_add(1),
+                        )
+                    })
+                    .unwrap_or((0, 0, 0, 0))
+            }
+            None => {
+                let area = self.composer_view.area;
+                (area.x, area.y, area.width, area.height)
+            }
+        };
+        Some(BrowserEmojiState {
+            react_mode: picker.react_to.is_some(),
+            anchor_rect,
+            query: picker.query.as_str(),
+            category: picker.category,
+            categories: picker.categories(),
+            skin_tone: picker.skin_tone(),
+            is_searching: picker.is_searching(),
+            selected: picker.selected,
+            rev: picker.browse_rev(),
+            emote_rev: self.images.emote_rev,
+            picker,
+            images: &self.images,
+        })
+    }
+
+    /// Opaque id, compressed bytes, and MIME type for a browser-ready custom emoji URL.
+    pub fn emote_image(&self, url: &str) -> Option<(u64, &[u8], &'static str)> {
+        self.images.emote_image(url)
+    }
+
+    /// Replaces the open emoji picker's search query and refilters results.
+    pub fn emoji_set_query(&mut self, query: String) {
+        if let Some(Modal::Emoji(picker)) = &mut self.modal {
+            picker.set_query_text(query);
+            self.dirty = true;
+        }
+    }
+
+    /// Jumps the open emoji picker to `category` (clearing any active search query).
+    pub fn emoji_set_category(&mut self, category: EmojiCategory) {
+        if let Some(Modal::Emoji(picker)) = &mut self.modal {
+            picker.set_category(category);
+            self.dirty = true;
+        }
+    }
+
+    /// Updates the open emoji picker's active tab from browser scroll-spy without scrolling.
+    pub fn emoji_note_scroll_category(&mut self, category: EmojiCategory) {
+        if let Some(Modal::Emoji(picker)) = &mut self.modal
+            && picker.category != category
+        {
+            picker.set_category_from_scroll(category);
+            self.dirty = true;
+        }
+    }
+
+    /// Moves selection to `index` inside the open emoji picker.
+    pub fn emoji_select(&mut self, index: usize) {
+        if let Some(Modal::Emoji(picker)) = &mut self.modal {
+            picker.set_selected_index(index);
+            self.dirty = true;
+        }
+    }
+
+    /// Picks result `index` in the open emoji picker (react closes always; compose stays
+    /// open when `keep_open` is `true`).
+    pub fn emoji_pick(&mut self, index: usize, keep_open: bool) {
+        self.pick_emoji(index, keep_open);
+        self.dirty = true;
+    }
+
+    /// Toggles the global `[● all rooms]` flag for pack section `section_idx`.
+    pub fn emoji_toggle_pack_global(&mut self, section_idx: usize) {
+        self.toggle_emoji_pack_at_section(section_idx);
+        self.dirty = true;
+    }
+
+    /// Toggles the global `[● all rooms]` flag for the pack containing result `index`.
+    pub fn emoji_toggle_pack_at_result(&mut self, index: usize) {
+        let Some(Modal::Emoji(picker)) = &self.modal else {
+            return;
+        };
+        let Some(Pick::Custom(at)) = picker.results.get(index).copied() else {
+            return;
+        };
+        let Some(sec_idx) = picker
+            .sections()
+            .iter()
+            .position(|s| s.range.contains(&index))
+        else {
+            if let Some((room_id, state_key, enabled)) = picker.pack_target_of(at) {
+                let target = (room_id.to_owned(), state_key.to_owned(), enabled);
+                self.toggle_emoji_pack_target_pub(Some(target));
+                self.dirty = true;
+            }
+            return;
+        };
+        let _ = at;
+        self.toggle_emoji_pack_at_section(sec_idx);
+        self.dirty = true;
+    }
+
+    /// Closes the open emoji picker through the normal `close_modal()` path.
+    pub fn emoji_close(&mut self) {
+        self.close_modal();
+        self.dirty = true;
+    }
+
+    /// Applies slot `slot_idx` from either standalone `Modal::QuickReact` or the pill
+    /// floated above `Modal::Menu`.
+    pub fn quick_react_pick(&mut self, slot_idx: usize) {
+        match &self.modal {
+            Some(Modal::QuickReact(_)) => {
+                self.pick_quick_react(slot_idx);
+                self.dirty = true;
+            }
+            Some(Modal::Menu(_)) => {
+                let picked = self.modal.take().and_then(|modal| {
+                    if let Modal::Menu(menu) = modal {
+                        let emoji = menu.quick_react.as_ref()?.get(slot_idx).copied()?;
+                        let Target::Message(target) = menu.target else {
+                            return None;
+                        };
+                        Some((target, emoji))
+                    } else {
+                        None
+                    }
+                });
+                if let Some((target, emoji)) = picked {
+                    self.react_with_quick_emoji_pub(&target, emoji);
+                }
+                self.dirty = true;
+            }
+            _ => {}
+        }
+    }
+
+    /// Morphs either standalone `Modal::QuickReact` or the pill floated above `Modal::Menu`
+    /// directly into the full `Modal::Emoji` picker.
+    pub fn quick_react_more(&mut self) {
+        match &self.modal {
+            Some(Modal::QuickReact(_)) => {
+                self.morph_quick_react_to_picker(None);
+                self.dirty = true;
+            }
+            Some(Modal::Menu(_)) => {
+                let target = self.modal.take().and_then(|modal| {
+                    if let Modal::Menu(menu) = modal
+                        && let Target::Message(target) = menu.target
+                    {
+                        Some(target)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(target) = target {
+                    if let Some(index) = self.find_message(&target) {
+                        self.open_emoji_picker_for_message(index, None);
+                    } else {
+                        self.show_toast("That message has changed or is gone");
+                    }
+                }
+                self.dirty = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::action::{Action, Pane};
+    use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
+    use crate::platform::Platform;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    #[test]
+    fn browser_emoji_and_quick_react_hooks_drive_engine_without_field_focus() {
+        let mut app = App::demo();
+        app.set_platform(Platform::Browser);
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+
+        // Standalone `r` records browser_quick_react without drawing ASCII pill or dimming.
+        app.perform(Action::Focus(Pane::Timeline));
+        app.timeline.selected = Some(0);
+        app.on_event(InputEvent::Key(KeyEvent::new(
+            KeyCode::Char('r'),
+            KeyModifiers::NONE,
+        )));
+        assert!(app.has_dismissible_overlay());
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        let pill = app.browser_quick_react().expect("browser quick-react pill");
+        assert!(pill.standalone);
+        assert_eq!(pill.slots.len(), 7);
+        assert_eq!(pill.selected, Some(0));
+        assert!(app.backdrop_dim().is_empty());
+
+        // Clicking `+` morphs straight into browser emoji picker with detached #field focus.
+        app.quick_react_more();
+        assert!(app.browser_emoji_open());
+        assert!(
+            app.text_focus().is_none(),
+            "browser #emoji-overlay must detach #field"
+        );
+        let state = app.browser_emoji_state().expect("emoji state");
+        assert!(state.react_mode);
+        let initial_rev = state.rev;
+        let _ = state;
+
+        app.emoji_set_query("rat".to_owned());
+        let state = app.browser_emoji_state().expect("emoji state");
+        assert!(state.is_searching);
+        assert!(state.rev > initial_rev);
+        let rat_idx = (0..state.item_len())
+            .find(|&idx| {
+                matches!(
+                    state.item_at(idx),
+                    Some(BrowserEmojiEntry::Unicode { glyph: "🐀", .. })
+                )
+            })
+            .expect("rat emoji in filtered results");
+        let _ = state;
+        // React mode always closes even if keep_open = true is passed.
+        app.emoji_pick(rat_idx, true);
+        assert!(!app.browser_emoji_open());
+        assert!(
+            app.rooms[0].messages[0]
+                .reactions
+                .iter()
+                .any(|r| r.key == "🐀")
+        );
+
+        // Compose mode supports stay-open multi-insert bursts.
+        app.perform(Action::OpenEmoji);
+        assert!(app.browser_emoji_open());
+        app.emoji_set_query("rat".to_owned());
+        app.emoji_pick(0, true);
+        assert!(
+            app.browser_emoji_open(),
+            "keep_open keeps compose picker open"
+        );
+        assert!(app.composer_text().contains('🐀'));
+        app.emoji_close();
+        assert!(!app.browser_emoji_open());
+    }
+}

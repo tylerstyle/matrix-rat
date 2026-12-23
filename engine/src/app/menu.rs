@@ -43,7 +43,7 @@ impl App {
     /// Where that message is now, if it is still among the messages shown and still
     /// what the menu was made for: one that was sent, failed or deleted meanwhile
     /// would need other entries (discarding is not deleting).
-    fn find_message(&self, wanted: &MessageRef) -> Option<usize> {
+    pub(super) fn find_message(&self, wanted: &MessageRef) -> Option<usize> {
         let index = self.locate_message(wanted)?;
         wanted.fits(self.messages().get(index)?).then_some(index)
     }
@@ -416,6 +416,14 @@ impl App {
             &self.emotes.catalog,
             self.skin_tone,
         ))
+    }
+
+    pub(super) fn react_with_quick_emoji_pub(
+        &mut self,
+        target: &MessageRef,
+        emoji: &'static emojis::Emoji,
+    ) {
+        self.react_with_quick_emoji(target, emoji);
     }
 
     fn react_with_quick_emoji(&mut self, target: &MessageRef, emoji: &'static emojis::Emoji) {

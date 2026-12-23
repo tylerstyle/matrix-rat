@@ -2056,6 +2056,17 @@ pub(crate) fn category_bar_layout(
 }
 
 fn emoji(frame: &mut Frame, app: &mut App, area: Rect, picker: &mut EmojiPicker) {
+    // On the browser, the native HTML `#emoji-overlay` replaces the ASCII box; keep the
+    // dimmed backdrop, swallow clicks outside, and keep requesting custom pack pictures.
+    if app.platform.is_browser() {
+        super::dim_backdrop(frame, app, area, None);
+        app.hits.add(area, HitId::Backdrop);
+        if !picker.custom.is_empty() {
+            app.images
+                .request_emotes(picker.custom.iter().map(|c| c.url.as_str()));
+        }
+        return;
+    }
     // Sits above the composer's right end, next to the button that opens it.
     // Clean Option A top-tab TUI: keeps 55×16 cap on desktop and fits 80×24 with its hint
     // line, with underline active tabs, hairline rule, continuous sectioned grid, per-pack

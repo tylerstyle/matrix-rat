@@ -376,6 +376,13 @@ pub fn draw_emote(
     area: Rect,
     covered: bool,
 ) {
+    if images.browser_emotes() {
+        if images.place_emote(url, area, covered) {
+            let guard = clear_browser_cells(frame, theme, area, true, None);
+            images.set_last_avatar_guard(guard);
+        }
+        return;
+    }
     // Where its data was painted over in the last frame, a copy does not carry it
     // again: another one does (see `ImageStore::verify`).
     let covered = covered || images.emote_painted_over(area.x, area.y);
@@ -1756,13 +1763,21 @@ mod tests {
         assert!(video.rect().intersects(rect), "{rect:?} {video:?}");
         assert!(below.rect().intersects(rect), "{rect:?} {below:?}");
         assert!(above.rect().intersects(pill), "{pill:?} {above:?}");
-        // Both menu and floating Quick-React Pill are recorded as disjoint cutouts; any
-        // picture with >= 1 uncovered cell stays mounted (clipped by `#avatars`), while any
-        // 100%-covered picture is dropped.
+        // On the browser, the floating Quick-React Pill renders as a native HTML toolbar
+        // (`#quick-react-pill` at z-index: 5 above `#avatars`, needing no rectangular
+        // cutout that would notch its rounded corners). The TUI context menu IS recorded
+        // as a disjoint cutout; any picture with >= 1 uncovered cell stays mounted
+        // (clipped by `#avatars`), while any 100%-covered picture is dropped.
+        let qr = app
+            .browser_quick_react()
+            .expect("browser quick-react pill snapshot");
+        assert!(!qr.standalone);
+        assert_eq!(qr.rect, (pill.x, pill.y, pill.width, pill.height));
+        assert!(menu.quick_react_shown);
         let cutouts = app.overlay_cutouts();
         assert!(
-            cutouts.len() >= 2,
-            "expected menu + Quick-React Pill cutouts: {cutouts:?}"
+            !cutouts.is_empty(),
+            "expected menu cutout: {cutouts:?}"
         );
         for i in 0..cutouts.len() {
             let ri = Rect::new(
@@ -1780,7 +1795,7 @@ mod tests {
             }
         }
         assert!(cutouts.iter().any(|c| c.contains(rect.x, rect.y)));
-        assert!(cutouts.iter().any(|c| c.contains(pill.x, pill.y)));
+        assert!(!cutouts.iter().any(|c| c.contains(pill.x, pill.y)));
         let after = app.picture_placements().to_vec();
         for p in &before {
             let fully_cut = p
@@ -1798,7 +1813,6 @@ mod tests {
             "partially covered video must stay mounted: {after:?} {rect:?} {video:?}"
         );
         assert_eq!(buffer[(rect.x, rect.y)].symbol(), "╭");
-        assert_eq!(buffer[(pill.x, pill.y)].symbol(), "╭");
         // Uncovered cells on the video's left stay cleared for the canvas overlay.
         assert_eq!(buffer[(video.x, video.y)].symbol(), " ");
         assert_eq!(
