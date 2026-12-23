@@ -583,7 +583,7 @@ pub fn animation(data: &[u8]) {
     };
     let count = animation.frame_count();
     assert!(
-        count >= 2 && count <= FEW_FRAMES.frames,
+        (2..=FEW_FRAMES.frames).contains(&count),
         "an animation of {count} frames"
     );
     assert!(
@@ -593,7 +593,7 @@ pub fn animation(data: &[u8]) {
     );
     let first = animation.first_cell();
     let start = first.find("\x1b_G").expect("a first frame without data");
-    let (width, height) = check_transmission(&first[start..], "a=T", true);
+    let (width, height) = check_transmission(&first[start..], "T", true);
     assert!(
         width <= shown.0 && height <= shown.1 && width * 2 >= shown.0 && height * 2 >= shown.1,
         "frames of {width}x{height} pixels for {}x{}",
@@ -605,7 +605,7 @@ pub fn animation(data: &[u8]) {
         later += 1;
         let text = text_of(frame).expect("a frame that is no text");
         assert_eq!(
-            check_transmission(text, "a=f", false),
+            check_transmission(text, "f", false),
             (width, height),
             "a frame of another size than the first"
         );
@@ -657,13 +657,10 @@ fn check_transmission(sequences: &str, action: &str, text: bool) -> (u32, u32) {
         let value = head.get(key).and_then(|value| value.parse::<i32>().ok());
         value.and_then(|value| u32::try_from(value).ok())
     };
-    assert_eq!(
-        head.get("a").map(|what| format!("a={what}")),
-        Some(action.to_owned())
-    );
+    assert_eq!(head.get("a"), Some(&action), "another command");
     assert_eq!(number("i"), Some(7), "a frame of another picture");
     assert!(
-        action == "a=T" || number("z") > Some(0),
+        action == "T" || number("z") > Some(0),
         "a frame without a time"
     );
     let size = (number("s").unwrap_or(0), number("v").unwrap_or(0));
