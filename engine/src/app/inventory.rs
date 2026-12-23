@@ -1548,6 +1548,7 @@ fn fixtures() -> Vec<Fixture> {
                     mime: None,
                     sticker: false,
                     blurhash: None,
+                    animated: None,
                 });
             },
             has_esc_footer: false,

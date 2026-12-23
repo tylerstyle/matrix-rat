@@ -46,6 +46,7 @@ use crate::format::Outgoing;
 use crate::locks::lock_or_recover;
 use crate::logsafe;
 use crate::movie::{self, Movie};
+use crate::picture_metadata::{self, Metadata, What};
 use crate::rt::{self, JoinSet};
 #[cfg(any(target_family = "wasm", test))]
 use crate::text::sanitize_line;
@@ -88,6 +89,8 @@ pub enum BigUploadCmd {
         caption: Option<Outgoing>,
         /// Event id of the message it answers.
         reply_to: Option<String>,
+        /// Whether a picture goes without its metadata, as the setting is at this attempt.
+        metadata: Metadata,
     },
     /// Stops the upload, if its message is not in the send queue yet: then nothing is
     /// sent. Answered with [`BigUploadState::Cancelled`], the last word on it, which
@@ -905,6 +908,7 @@ pub struct Started {
     pub file: PickedFile,
     pub caption: Option<Outgoing>,
     pub reply_to: Option<String>,
+    pub metadata: Metadata,
 }
 
 /// Uploads the file and hands the message about it to the send queue; or why not.
@@ -937,7 +941,7 @@ async fn send(
         tell(BigUploadState::Encrypting);
     }
     let mut io = PlatformIo::new(&command.file)?;
-    let gathered = gather(&mut io, &command.file, encrypted).await?;
+    let gathered = gather(&mut io, &command.file, command.metadata, encrypted).await?;
     let content_type = match gathered.keys {
         Some(_) => ENCRYPTED_TYPE,
         None => gathered.big.mime.as_str(),
@@ -1199,7 +1203,8 @@ type PlatformIo = MemoryIo;
 /// What was gathered of a big file, ready to go.
 struct Gathered {
     big: BigFile,
-    /// The file's size: what goes out is as long (AES-CTR adds nothing).
+    /// The file's size, a picture's once it is cleaned: what goes out is as long (AES-CTR
+    /// adds nothing).
     size: u64,
     /// The key and the hash of what goes out, in an encrypted room.
     keys: Option<MediaEncryptionInfo>,
@@ -1209,14 +1214,54 @@ struct Gathered {
 /// encrypted as it comes; in another the file as it is (its first slice rewritten when
 /// it is a QuickTime video that goes as an MP4). What its message says is found on the
 /// way: the type from the first slice, a video's size and length from its boxes.
-async fn gather<I: Io>(io: &mut I, file: &PickedFile, encrypted: bool) -> Result<Gathered, String> {
-    let size = file.size();
+///
+/// With [`Metadata::Remove`] a picture is read whole, once and into one buffer, and
+/// cleaned there before anything is made of it or gathered: it takes no more memory than a
+/// picture that did not wait as a picked file, as one larger than
+/// [`crate::files::BIG_FILE`] is refused, like one that cannot be cleaned.
+async fn gather<I: Io>(
+    io: &mut I,
+    file: &PickedFile,
+    metadata: Metadata,
+    encrypted: bool,
+) -> Result<Gathered, String> {
+    let mut size = file.size();
     let name = upload::bytes_name(file.name());
     let unreadable = format!("{name} could not be read (was it changed or moved?)");
     let mut slice = Vec::with_capacity(SLICE.min(usize::try_from(size).unwrap_or(SLICE)));
     io.read(0, slice_len(0, size), &mut slice)
         .await
         .map_err(|_| unreadable.clone())?;
+    let what = match metadata {
+        Metadata::Keep => What::Other,
+        Metadata::Remove => picture_metadata::what(&name, Some(file.mime()), &slice),
+    };
+    let cleaned = match what {
+        What::Other => false,
+        What::Uncleanable => return Err(upload::METADATA_STAYS.to_owned()),
+        What::Cleanable(_) if size > crate::files::BIG_FILE => {
+            return Err(upload::too_large_to_clean());
+        }
+        What::Cleanable(_) => {
+            slice.reserve_exact(
+                usize::try_from(size)
+                    .unwrap_or(0)
+                    .saturating_sub(slice.len()),
+            );
+            let mut next = Vec::new();
+            while (slice.len() as u64) < size {
+                let at = slice.len() as u64;
+                io.read(at, slice_len(at, size), &mut next)
+                    .await
+                    .map_err(|_| unreadable.clone())?;
+                slice.extend_from_slice(&next);
+            }
+            slice = picture_metadata::clean(&name, Some(file.mime()), slice)
+                .map_err(|picture_metadata::CannotClean| upload::METADATA_STAYS.to_owned())?;
+            size = slice.len() as u64;
+            true
+        }
+    };
     let mime = upload::big_file_type(&name, file.mime(), &slice);
     let movie = if mime.starts_with("video/") {
         read_movie(io, &slice, size).await
@@ -1233,7 +1278,9 @@ async fn gather<I: Io>(io: &mut I, file: &PickedFile, encrypted: bool) -> Result
         file.small(),
     );
     if !encrypted {
-        if big.rewritten {
+        if cleaned {
+            io.keep(&slice)?;
+        } else if big.rewritten {
             io.keep(&slice)?;
             io.keep_rest(slice.len() as u64)?;
         } else {
@@ -1248,10 +1295,11 @@ async fn gather<I: Io>(io: &mut I, file: &PickedFile, encrypted: bool) -> Result
     let mut encryptor = SliceEncryptor::new();
     let mut at = 0;
     loop {
-        encryptor
-            .encrypt(&mut slice)
-            .map_err(|_| unreadable.clone())?;
-        io.keep(&slice)?;
+        // One slice, or all of a cleaned picture: a slice of it at a time then.
+        for part in slice.chunks_mut(SLICE) {
+            encryptor.encrypt(part).map_err(|_| unreadable.clone())?;
+            io.keep(part)?;
+        }
         at += slice.len() as u64;
         if at >= size {
             break;
@@ -1633,7 +1681,13 @@ mod tests {
         ] {
             let file = noise(len);
             let mut io = FakeIo::of(&file);
-            let gathered = block_on(gather(&mut io, &picked("data.bin", "", &file), true)).unwrap();
+            let gathered = block_on(gather(
+                &mut io,
+                &picked("data.bin", "", &file),
+                Metadata::Keep,
+                true,
+            ))
+            .unwrap();
             assert_eq!(io.out.len(), len, "{len}");
             // The key is random, so n encrypted bytes equal the plain ones by chance once in
             // 256^n: for one byte in 256 runs. Only from a whole AES block on (odds 2^-128)
@@ -1662,7 +1716,7 @@ mod tests {
         };
         let file = PickedFile::from_bytes("photo.png", "image/png", full.clone()).with_small(small);
         let mut io = FakeIo::of(&full);
-        let gathered = block_on(gather(&mut io, &file, false)).unwrap();
+        let gathered = block_on(gather(&mut io, &file, Metadata::Keep, false)).unwrap();
         let pic = gathered
             .big
             .picture
@@ -1712,10 +1766,15 @@ mod tests {
     fn slices_encrypt_as_the_sdk_does_in_one_go() {
         let file = noise(3 * SLICE + 99);
         let mut io = FakeIo::of(&file);
-        let keys = block_on(gather(&mut io, &picked("x", "", &file), true))
-            .unwrap()
-            .keys
-            .unwrap();
+        let keys = block_on(gather(
+            &mut io,
+            &picked("x", "", &file),
+            Metadata::Keep,
+            true,
+        ))
+        .unwrap()
+        .keys
+        .unwrap();
         let mut plain = Cursor::new(file.clone());
         let mut one_go = AttachmentDecryptor::new(&mut plain, copy(&keys)).unwrap();
         let mut whole = vec![0; file.len()];
@@ -1735,13 +1794,111 @@ mod tests {
     fn an_unencrypted_room_gets_the_file_as_it_is() {
         let file = noise(2 * SLICE + 7);
         let mut io = FakeIo::of(&file);
-        let gathered = block_on(gather(&mut io, &picked("data.bin", "", &file), false)).unwrap();
+        let gathered = block_on(gather(
+            &mut io,
+            &picked("data.bin", "", &file),
+            Metadata::Keep,
+            false,
+        ))
+        .unwrap();
         assert!(gathered.keys.is_none());
         assert_eq!(io.reads, [(0, SLICE)]);
         assert_eq!(io.parts, [None]);
         assert_eq!(io.out, file);
         assert_eq!(gathered.big.mime, "application/octet-stream");
         assert_eq!(gathered.big.name, "data.bin");
+    }
+
+    /// With the setting on a picture that waited as a picked file goes without its metadata,
+    /// encrypted or not: read once, a slice at a time, and what is said of it is of the
+    /// clean file. Nothing of the original is kept to go out.
+    #[test]
+    fn a_picked_picture_goes_without_its_metadata() {
+        use crate::picture_metadata::tests::{full, tells};
+
+        // Longer than a slice when it is clean, too.
+        let mut large = Vec::new();
+        image::RgbImage::from_pixel(1000, 900, image::Rgb([9, 90, 200]))
+            .write_to(&mut Cursor::new(&mut large), image::ImageFormat::Bmp)
+            .unwrap();
+        large.extend_from_slice(b"SECRET tail");
+        for (name, file, shown) in [
+            ("photo.jpg", full(image::ImageFormat::Jpeg, 6), None),
+            // A name and a type that say otherwise change nothing.
+            ("IMG_1.heic", full(image::ImageFormat::Jpeg, 6), None),
+            ("large.bmp", large, Some((1000, 900))),
+        ] {
+            assert!(tells(&file));
+            let clean = picture_metadata::clean(name, None, file.clone()).unwrap();
+            let given = picked(name, "application/octet-stream", &file);
+
+            let mut io = FakeIo::of(&file);
+            let gathered = block_on(gather(&mut io, &given, Metadata::Remove, false)).unwrap();
+            assert_eq!(io.out, clean, "{name}");
+            assert!(!tells(&io.out));
+            assert_eq!(gathered.size, clean.len() as u64);
+            assert!(gathered.big.is_image);
+            assert_ne!(gathered.big.mime, "application/octet-stream");
+            let picture = gathered.big.picture.as_ref().unwrap();
+            if let Some(shown) = shown {
+                assert_eq!((picture.width, picture.height), shown);
+            }
+            assert!(io.reads.iter().all(|(_, read)| *read <= SLICE), "{name}");
+            assert_eq!(
+                io.reads.iter().map(|(_, read)| read).sum::<usize>(),
+                file.len()
+            );
+
+            let mut io = FakeIo::of(&file);
+            let gathered = block_on(gather(&mut io, &given, Metadata::Remove, true)).unwrap();
+            assert_eq!(gathered.size, clean.len() as u64);
+            assert_eq!(io.out.len(), clean.len());
+            assert!(io.parts.iter().all(|part| part.is_some_and(|n| n <= SLICE)));
+            assert_eq!(decrypted(&io.out, gathered.keys.unwrap()), clean, "{name}");
+
+            // The setting off: to the byte.
+            let mut io = FakeIo::of(&file);
+            let gathered = block_on(gather(&mut io, &given, Metadata::Keep, false)).unwrap();
+            assert_eq!(io.out, file, "{name}");
+            assert_eq!(gathered.size, file.len() as u64);
+        }
+    }
+
+    /// With the setting on a picked picture that cannot be cleaned does not go, nor one the
+    /// browser never holds whole: nothing is kept to go out. Any other file goes as it is.
+    #[test]
+    fn a_picked_picture_that_cannot_be_cleaned_does_not_go() {
+        for encrypted in [true, false] {
+            for (name, mime, file) in crate::upload::tests::uncleanable() {
+                let mut io = FakeIo::of(&file);
+                let given = picked(name, mime, &file);
+                let refused = block_on(gather(&mut io, &given, Metadata::Remove, encrypted));
+                assert_eq!(
+                    refused.err().as_deref(),
+                    Some(upload::METADATA_STAYS),
+                    "{name}"
+                );
+                assert!(io.parts.is_empty(), "{name}");
+            }
+            // Larger than what is held whole: refused after its first slice.
+            let mut huge = crate::picture_metadata::tests::full(image::ImageFormat::Jpeg, 6);
+            huge.resize(usize::try_from(crate::files::BIG_FILE).unwrap() + 1, 0);
+            let mut io = FakeIo::of(&huge);
+            let given = picked("huge.jpg", "image/jpeg", &huge);
+            let refused = block_on(gather(&mut io, &given, Metadata::Remove, encrypted));
+            assert_eq!(refused.err(), Some(upload::too_large_to_clean()));
+            assert_eq!(io.reads, [(0, SLICE)]);
+            assert!(io.parts.is_empty());
+
+            let file = big_mov(SLICE);
+            let given = picked("clip.mov", "video/quicktime", &file);
+            let sent = |metadata| {
+                let mut io = FakeIo::of(&file);
+                let gathered = block_on(gather(&mut io, &given, metadata, false)).unwrap();
+                (io.out, gathered.size, gathered.big.mime)
+            };
+            assert!(sent(Metadata::Remove) == sent(Metadata::Keep));
+        }
     }
 
     /// An iPhone's QuickTime video goes as an MP4: its brand rewritten in its first
@@ -1755,7 +1912,7 @@ mod tests {
         let given = picked("IMG_0042.MOV", "video/quicktime", &file);
 
         let mut io = FakeIo::of(&file);
-        let gathered = block_on(gather(&mut io, &given, true)).unwrap();
+        let gathered = block_on(gather(&mut io, &given, Metadata::Keep, true)).unwrap();
         assert_eq!(gathered.big.name, "IMG_0042.mp4");
         assert_eq!(gathered.big.mime, "video/mp4");
         let video = gathered.big.video.as_ref().unwrap();
@@ -1772,7 +1929,7 @@ mod tests {
         assert_eq!(io.reads[5], (SLICE as u64, SLICE));
 
         let mut io = FakeIo::of(&file);
-        let gathered = block_on(gather(&mut io, &given, false)).unwrap();
+        let gathered = block_on(gather(&mut io, &given, Metadata::Keep, false)).unwrap();
         assert!(gathered.keys.is_none() && gathered.big.rewritten);
         assert_eq!(io.parts, [Some(SLICE), None]);
         assert_eq!(io.out, expected);
@@ -1799,7 +1956,7 @@ mod tests {
             thumbnail: Some(poster),
         });
         let mut io = FakeIo::of(&file);
-        let gathered = block_on(gather(&mut io, &given, true)).unwrap();
+        let gathered = block_on(gather(&mut io, &given, Metadata::Keep, true)).unwrap();
         let video = gathered.big.video.unwrap();
         assert_eq!((video.width, video.height), (720, 1280));
         assert_eq!(video.duration, Some(std::time::Duration::from_millis(7500)));
@@ -2539,6 +2696,7 @@ mod tests {
     #[test]
     fn big_uploads_print_nothing_private() {
         let start = BigUploadCmd::Start {
+            metadata: Metadata::Keep,
             upload: 3,
             attempt: 2,
             room_id: "!secret-room:example.org".into(),
@@ -3037,6 +3195,7 @@ mod tests {
                             generation: 1,
                         });
                         handle.send(MatrixCmd::BigUpload(BigUploadCmd::Start {
+                            metadata: Metadata::Keep,
                             upload: 1,
                             attempt: 1,
                             room_id: room_id.to_string(),

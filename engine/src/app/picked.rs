@@ -4,11 +4,16 @@
 //! an avatar field waits with. The terminal takes paths, and never comes here.
 
 use super::{App, OsRequest};
-use crate::files::Picked;
+use crate::files::{Picked, Source};
 use crate::manage::SettingSubview;
 use crate::modal::Modal;
 use crate::people::OwnProfilePopup;
+use crate::picture_metadata::{self, Metadata, Told, What};
 use crate::upload::{self, Chosen};
+
+/// How much of a file is looked at here for what it is: it is not read through on this
+/// thread.
+const LOOKED_AT: usize = 64 * 1024;
 
 /// Where files handed over go.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -114,6 +119,43 @@ impl App {
                 upload::too_large(name, size, Some(server))
             }
             _ => upload::too_large_to_send(name, size),
+        }
+    }
+
+    /// What becomes of the metadata of the pictures sent from now on: said to the worker
+    /// with every command that sends one, as the setting is at that moment.
+    pub(super) fn picture_metadata(&self) -> Metadata {
+        Metadata::from_setting(self.remove_picture_metadata)
+    }
+
+    /// Why `file` is not sent while pictures lose their metadata, as far as its first
+    /// bytes, its name and its type tell: it is a picture none is removed from. Told
+    /// before anything is handed over, so that the files and the text stay as they are.
+    /// The worker reads the rest, and files on the disk, and refuses there what it cannot
+    /// clean.
+    pub(super) fn metadata_refusal(&self, file: &Chosen) -> Option<String> {
+        if self.picture_metadata() == Metadata::Keep {
+            return None;
+        }
+        match &file.source {
+            Source::Path(_) => None,
+            Source::Bytes {
+                name, mime, data, ..
+            } => {
+                let head = data.get(..LOOKED_AT).unwrap_or(data);
+                (picture_metadata::what(name, Some(mime), head) == What::Uncleanable)
+                    .then(|| upload::picture_not_sent(&file.name, upload::METADATA_STAYS))
+            }
+            // Its bytes stay with the browser until its turn comes.
+            Source::Picked(picked) => match picture_metadata::told(picked.name(), picked.mime()) {
+                Told::Uncleanable => {
+                    Some(upload::picture_not_sent(&file.name, upload::METADATA_STAYS))
+                }
+                Told::Picture if file.size > crate::files::BIG_FILE => Some(
+                    upload::picture_not_sent(&file.name, &upload::too_large_to_clean()),
+                ),
+                Told::Picture | Told::Other => None,
+            },
         }
     }
 
@@ -250,7 +292,7 @@ mod tests {
 
     use super::*;
     use crate::action::Action;
-    use crate::files::{BROWSER_SEND_LIMIT, LARGE_FILE, Source};
+    use crate::files::{BROWSER_SEND_LIMIT, LARGE_FILE};
     use crate::input::{
         InputEvent, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
     };
@@ -856,7 +898,7 @@ mod tests {
         assert!(
             matches!(
                 sent.as_slice(),
-                [MatrixCmd::SetOwnAvatar { source: Source::Bytes { data, .. } }] if **data == *small
+                [MatrixCmd::SetOwnAvatar { source: Source::Bytes { data, .. }, .. }] if **data == *small
             ),
             "{sent:?}"
         );
@@ -891,7 +933,7 @@ mod tests {
         key(&mut app, KeyCode::Enter);
         assert!(matches!(
             commands(&mut receiver).as_slice(),
-            [MatrixCmd::SetOwnAvatar { source: Source::Path(path) }] if *path == face
+            [MatrixCmd::SetOwnAvatar { source: Source::Path(path), .. }] if *path == face
         ));
     }
 
@@ -979,7 +1021,7 @@ mod tests {
         assert!(
             matches!(
                 sent.as_slice(),
-                [ManageCmd::SetRoomAvatar { room_id, source: Source::Bytes { data, .. } }]
+                [ManageCmd::SetRoomAvatar { room_id, source: Source::Bytes { data, .. }, .. }]
                     if room_id == "!a" && **data == *crest
             ),
             "{sent:?}"
@@ -1038,5 +1080,173 @@ mod tests {
         // RoomInfo on Picture subview while busy -> not accepting picks.
         picture_view(&mut app).busy = Some("Uploading…");
         assert!(!app.picking_avatar());
+    }
+
+    // ----- the metadata of pictures (`remove_picture_metadata`) -----------------------
+
+    fn turn_metadata_removal(app: &mut App) {
+        app.perform(Action::Setting(
+            crate::modal::Setting::RemovePictureMetadata,
+        ));
+    }
+
+    /// How the files of the one send among `sent` go.
+    fn send_of(sent: &[MatrixCmd]) -> Option<(usize, Metadata)> {
+        let mut sends = sent.iter().filter_map(|command| match command {
+            MatrixCmd::SendFiles {
+                files, metadata, ..
+            } => Some((files.len(), *metadata)),
+            _ => None,
+        });
+        let first = sends.next();
+        assert!(sends.next().is_none());
+        first
+    }
+
+    /// With the setting on a picture whose metadata cannot be removed stays in the
+    /// composer, with the other files and the text, whether it was picked, pasted or
+    /// dropped (its bytes) or is one the browser holds; nothing goes. Turned off, all of it
+    /// goes as it is.
+    #[test]
+    fn a_picture_that_cannot_be_cleaned_stays_in_the_composer_with_all_else() {
+        use crate::files::{BIG_FILE, PickedFile};
+        use crate::picture_metadata::tests::heic;
+
+        let held = |name: &str, mime: &str, size: u64| {
+            Picked::Read(Source::Picked(PickedFile::sized(name, mime, size)))
+        };
+        let refusal = "was not sent: its metadata could not be removed. Turn off Remove picture \
+                       metadata to send it as it is";
+        let too_large = "was not sent: the browser removes the metadata of pictures of up to \
+                         20 MB only. Turn off Remove picture metadata to send it as it is";
+        for (name, file, why) in [
+            ("IMG_1.heic", bytes("IMG_1.heic", &heic()), refusal),
+            // Nothing but its bytes says so.
+            ("photo", bytes("photo", &heic()), refusal),
+            ("IMG_2.heic", held("IMG_2.heic", "", 6_000_000), refusal),
+            ("shot", held("shot", "image/avif", 6_000_000), refusal),
+            (
+                "huge.jpg",
+                held("huge.jpg", "image/jpeg", BIG_FILE + 1),
+                too_large,
+            ),
+        ] {
+            let (mut app, mut receiver) = connected(Platform::Browser);
+            turn_metadata_removal(&mut app);
+            commands(&mut receiver);
+            type_text(&mut app, "look");
+            app.on_files(vec![bytes("notes.txt", b"some notes"), file]);
+            assert_eq!(app.attachments().len(), 2);
+            for _ in 0..2 {
+                key(&mut app, KeyCode::Enter);
+                let sent = commands(&mut receiver);
+                assert!(
+                    !sent.iter().any(|command| matches!(
+                        command,
+                        MatrixCmd::SendFiles { .. } | MatrixCmd::BigUpload(_)
+                    )),
+                    "{sent:?}"
+                );
+                assert_eq!(toast(&app), format!("{name} {why}"));
+                assert_eq!(app.attachments().len(), 2);
+                assert_eq!(app.composer.text(), "look");
+            }
+            turn_metadata_removal(&mut app);
+            key(&mut app, KeyCode::Enter);
+            let sent = commands(&mut receiver);
+            assert!(send_of(&sent).is_some_and(|(_, metadata)| metadata == Metadata::Keep));
+            assert!(app.attachments().is_empty() && app.composer.is_empty());
+        }
+    }
+
+    /// What can be cleaned, or may be, goes to the worker, which is told to clean it: also
+    /// a picture the browser holds, whose bytes are not looked at here.
+    #[test]
+    fn the_worker_is_told_with_every_send_whether_to_remove_metadata() {
+        use crate::files::PickedFile;
+        use crate::matrix::BigUploadCmd;
+        use crate::picture_metadata::tests::full;
+
+        let started = |sent: &[MatrixCmd]| {
+            sent.iter().find_map(|command| match command {
+                MatrixCmd::BigUpload(BigUploadCmd::Start { metadata, .. }) => Some(*metadata),
+                _ => None,
+            })
+        };
+        for (on, wanted) in [(false, Metadata::Keep), (true, Metadata::Remove)] {
+            let (mut app, mut receiver) = connected(Platform::Browser);
+            if on {
+                turn_metadata_removal(&mut app);
+            }
+            commands(&mut receiver);
+            let photo = full(image::ImageFormat::Jpeg, 6);
+            app.on_files(vec![
+                bytes("photo.jpg", &photo),
+                // By its bytes a JPEG.
+                bytes("IMG_1.heic", &photo),
+                bytes("notes.txt", b"some notes"),
+            ]);
+            key(&mut app, KeyCode::Enter);
+            assert_eq!(send_of(&commands(&mut receiver)), Some((3, wanted)));
+
+            for name in ["photo.jpg", "film.mp4", "notes"] {
+                let (mut app, mut receiver) = connected(Platform::Browser);
+                if on {
+                    turn_metadata_removal(&mut app);
+                }
+                commands(&mut receiver);
+                let file = PickedFile::sized(name, "", 6_000_000);
+                app.on_files(vec![Picked::Read(Source::Picked(file))]);
+                key(&mut app, KeyCode::Enter);
+                assert_eq!(started(&commands(&mut receiver)), Some(wanted), "{name}");
+            }
+        }
+    }
+
+    /// Your picture and the room's: the same, from the browser's picker and from a path.
+    #[test]
+    fn the_worker_is_told_with_every_avatar_whether_to_remove_metadata() {
+        let scratch = Scratch::new("avatar-setting");
+        let face = scratch.file("face.png", &png(16, 10));
+        for (on, wanted) in [(false, Metadata::Keep), (true, Metadata::Remove)] {
+            for platform in [Platform::Browser, Platform::Terminal] {
+                let given = |app: &mut App| {
+                    if platform.is_browser() {
+                        app.on_files(vec![bytes("face.png", &png(16, 10))]);
+                    } else {
+                        type_text(app, &face.display().to_string());
+                    }
+                    key(app, KeyCode::Enter);
+                };
+                let (mut app, mut receiver) = connected(platform);
+                if on {
+                    turn_metadata_removal(&mut app);
+                }
+                own_profile(&mut app).set_focus(OwnProfilePopup::AVATAR_PATH);
+                commands(&mut receiver);
+                given(&mut app);
+                let sent = commands(&mut receiver);
+                assert!(
+                    matches!(
+                        sent.as_slice(),
+                        [MatrixCmd::SetOwnAvatar { metadata, .. }] if *metadata == wanted
+                    ),
+                    "{sent:?}"
+                );
+
+                app.modal = None;
+                picture_view(&mut app);
+                given(&mut app);
+                let sent = commands(&mut receiver);
+                assert!(
+                    sent.iter().any(|command| matches!(
+                        command,
+                        MatrixCmd::Manage(ManageCmd::SetRoomAvatar { metadata, .. })
+                            if *metadata == wanted
+                    )),
+                    "{sent:?}"
+                );
+            }
+        }
     }
 }

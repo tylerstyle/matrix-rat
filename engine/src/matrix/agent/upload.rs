@@ -19,7 +19,10 @@ use tokio::sync::OwnedSemaphorePermit;
 use super::super::upload;
 use super::single;
 use crate::agent::filetype;
+use crate::picture_metadata::Metadata;
 use crate::rt;
+use crate::text::truncate;
+use crate::upload::NotReady;
 
 /// How long the server may take to accept a file and its message. `serve` gives up
 /// before.
@@ -45,8 +48,9 @@ impl std::fmt::Debug for FileToSend {
     }
 }
 
-/// Sends `file` to `room` and waits for the server to accept it; the id of its event.
-pub(super) async fn send(room: &Room, file: FileToSend) -> Result<String> {
+/// Sends `file` to `room` and waits for the server to accept it; the id of its event. A
+/// picture goes without its metadata if `metadata` says so, or it does not go.
+pub(super) async fn send(room: &Room, file: FileToSend, metadata: Metadata) -> Result<String> {
     let FileToSend {
         name,
         bytes,
@@ -69,12 +73,18 @@ pub(super) async fn send(room: &Room, file: FileToSend) -> Result<String> {
     // along, as that thread goes on when nobody waits for it any more.
     let ready = tokio::task::spawn_blocking(move || {
         let kind = filetype::of(&bytes);
-        (upload::ready_known(name, kind.mime, bytes, limit), place)
+        (
+            upload::ready_known(name, kind.mime, bytes, metadata, limit),
+            place,
+        )
     });
     let (ready, _place) = ready
         .await
         .map_err(|_| anyhow!("the file could not be made ready"))?;
-    let (name, source, mime, config) = ready.map_err(|why| anyhow!(why))?;
+    let (name, source, mime, config) = ready.map_err(|why| match why {
+        NotReady::Reason(why) => anyhow!(why),
+        NotReady::Metadata(name) => anyhow!(metadata_stays(&name)),
+    })?;
     let AttachmentSource::Data { bytes, filename } = source else {
         bail!("the file could not be made ready");
     };
@@ -95,6 +105,18 @@ pub(super) async fn send(room: &Room, file: FileToSend) -> Result<String> {
     .map_err(|_| anyhow!("timed out; the file may or may not have been sent"))?
     .context("could not send the file")?;
     Ok(sent.event_id.to_string())
+}
+
+/// Why the picture `name` is not sent: what the user reads of the same
+/// ([`crate::upload::METADATA_STAYS`]) says how to turn the setting off, which is not for
+/// an agent to do; it hears what it can send instead.
+fn metadata_stays(name: &str) -> String {
+    format!(
+        "{} was not sent: the user has pictures sent only without their metadata, and it could \
+         not be removed from this one. A JPEG, PNG, WebP, GIF or BMP picture that is not damaged \
+         can be sent",
+        truncate(name, 60)
+    )
 }
 
 /// What stands beside the file `name`, and who is mentioned in it: the caption with the

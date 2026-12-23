@@ -449,11 +449,13 @@ pub struct PaletteContext {
     /// The `window_title` setting: the unread count in the terminal's title.
     pub window_title: bool,
     pub read_markers: bool,
+    pub remove_picture_metadata: bool,
     pub room_previews: bool,
     pub link_previews: crate::config::LinkPreviews,
     pub date_style: crate::dates::DateStyle,
     pub skin_tone: crate::emoji::SkinTone,
     pub big_emoji: bool,
+    pub animated_images: crate::config::AnimatedImages,
     pub phone_enter: crate::config::PhoneEnter,
     pub text_size: u8,
     pub notifications: bool,
@@ -571,6 +573,7 @@ impl std::fmt::Debug for PaletteContext {
             .field("do_not_disturb", &self.do_not_disturb)
             .field("window_title", &self.window_title)
             .field("read_markers", &self.read_markers)
+            .field("remove_picture_metadata", &self.remove_picture_metadata)
             .field("room_previews", &self.room_previews)
             .field("link_previews", &self.link_previews)
             .field("date_style", &self.date_style)
@@ -579,6 +582,7 @@ impl std::fmt::Debug for PaletteContext {
                 &(self.skin_tone != crate::emoji::SkinTone::Default),
             )
             .field("big_emoji", &self.big_emoji)
+            .field("animated_images", &self.animated_images)
             .field("phone_enter", &self.phone_enter)
             .field("text_size", &self.text_size)
             .field("notifications", &self.notifications)
@@ -2707,6 +2711,20 @@ fn collect_settings(ctx: &PaletteContext, out: &mut Vec<Entry>) {
             enabled: true,
         },
         SettingItem {
+            target: Target::Action(Action::Setting(Setting::RemovePictureMetadata)),
+            title: Setting::RemovePictureMetadata.label(),
+            hint: Some(switch(ctx.remove_picture_metadata)),
+            aliases: &[
+                "toggle picture metadata",
+                "exif",
+                "photo location",
+                "gps",
+                "privacy",
+                "setting",
+            ],
+            enabled: true,
+        },
+        SettingItem {
             target: Target::Action(Action::Setting(Setting::RoomPreviews)),
             title: Setting::RoomPreviews.label(),
             hint: Some(switch(ctx.room_previews)),
@@ -2746,6 +2764,13 @@ fn collect_settings(ctx: &PaletteContext, out: &mut Vec<Entry>) {
             title: Setting::BigEmoji.label(),
             hint: Some(switch(ctx.big_emoji)),
             aliases: &["toggle big emoji", "jumbo emoji", "large emoji", "setting"],
+            enabled: true,
+        },
+        SettingItem {
+            target: Target::Action(Action::Setting(Setting::AnimatedImages)),
+            title: Setting::AnimatedImages.label(),
+            hint: Some(ctx.animated_images.label().to_owned()),
+            aliases: &["gif", "animated gifs", "autoplay", "animation", "setting"],
             enabled: true,
         },
         SettingItem {
@@ -3145,11 +3170,13 @@ mod tests {
             do_not_disturb: false,
             window_title: true,
             read_markers: true,
+            remove_picture_metadata: false,
             room_previews: true,
             link_previews: crate::config::LinkPreviews::Off,
             date_style: crate::dates::DateStyle::DayMonth,
             skin_tone: crate::emoji::SkinTone::Default,
             big_emoji: true,
+            animated_images: crate::config::AnimatedImages::Auto,
             phone_enter: crate::config::PhoneEnter::Newline,
             text_size: crate::config::TEXT_SIZE_DEFAULT,
             notifications: true,

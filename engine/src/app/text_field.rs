@@ -3114,6 +3114,7 @@ mod tests {
             mime: None,
             sticker: false,
             blurhash: None,
+            animated: None,
         });
         nothing(&mut app, "viewer");
     }

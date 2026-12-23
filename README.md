@@ -268,6 +268,10 @@ all of the room's threads, newest activity first, also those whose first message
 up: type to filter by text or sender, `Tab` shows only the ones you started or answered
 in, `Enter` opens one.
 
+GIFs and other pictures that move play in the chat by themselves, in terminals that can
+(kitty, Ghostty 1.4); with `animated_images = "click"` the first `o`, `v` or click plays
+one, and the next opens it. See Good to know.
+
 Opening a picture from a chat message (`o`, `v`, or a click/tap) opens the picture viewer,
 where `←` `→` (or `h` `l`, clicking/tapping `‹` `›` on its sides, or a horizontal swipe in
 the browser at `1×` zoom) step through the room's pictures in time order (`←` older, `→`
@@ -547,10 +551,11 @@ Everything is optional. The settings menu (`F2`) covers the common choices and w
 them into `~/.config/matrix-rat/config.toml`, keeping your comments; a few settings
 exist only in that file (marked below). If `config.toml` is a link (home-manager's, say),
 the file it points to is written and the link stays; where that file cannot be written,
-a change made in the menu lasts until you quit, and the app says so. A setting whose value is not understood keeps
-its default and is named when the app starts; the rest of the file still counts. Only a
-file that is not valid TOML at all stops the start; the browser app sets such settings
-aside in its storage instead, says so, and starts with the defaults.
+a change made in the menu lasts until you quit, and the app says so. A setting whose
+value is not understood keeps its default (only `remove_picture_metadata` counts as on)
+and is named when the app starts; the rest of the file still counts. Only a file that is
+not valid TOML at all stops the start; the browser app sets such settings aside in its
+storage instead, says so, and starts with the defaults.
 
 ### Themes
 
@@ -633,6 +638,7 @@ Setting `preset = "vim"` keeps the default keys and adds:
 | `date_style` | the date next to the time on messages from an earlier day (yesterday too), as in `14:05 - 16 Dec`; today's messages show the time only. `"day-month"` (default: `16 Dec`, and `16 Dec 2025` from twelve months back), `"dd.mm.yy"` (`16.12.25`), `"iso"` (`2025-12-16`), `"us"` (`12/16/25`) or `"off"` (the time only). Never guessed from the system's language settings; the day lines between days (`Today`, `Yesterday`, `Tue 3 Nov 2026`) stay as they are. In a narrow window the date goes before the time does. At midnight today's messages get their date without a restart. Also **Date style** in the settings (in the browser too) and the command palette |
 | `skin_tone` | skin tone applied live to modifiable emoji in the Quick-React Pill, the emoji picker and its recent row: `"default"` (default), `"light"`, `"medium-light"`, `"medium"`, `"medium-dark"` or `"dark"`. Also **Skin tone** in **Settings → Appearance** (`F2`) and the command palette |
 | `big_emoji` | `true` (default): a message of one to five emoji and nothing else is drawn big, one or two in three rows, more in two. In the browser, and in terminals with kitty's text sizing protocol ([kitty](https://sw.kovidgoyal.net/kitty/) 0.40 or later); see Good to know. Also **Big emoji** in **Settings → Appearance** and the command palette |
+| `animated_images` | GIFs, animated WebP and APNG pictures and stickers, in terminals that can play them (kitty, Ghostty 1.4): `"auto"` (default) plays them in the chat while they are on screen, `"click"` shows a `GIF` badge and plays one when you open it (`o`, `v` or a click; once more opens the viewer), `"off"` shows them still. Not in the browser yet. See Good to know. Also **Animated pictures** in **Settings → Appearance** and the command palette |
 | `quick_reactions` (file only) | up to 7 unique Unicode emoji or `:shortcode:` / `shortcode` names (each at most 64 UTF-8 bytes, no toned duplicates of the same base emoji) for the floating Quick-React Pill, e.g. `["👍", ":rocket:", "fire"]`. Empty, duplicate, over-long or unknown entries fall back to the 7 defaults (`👍`, `❤️`, `😂`, `🎉`, `😮`, `😢`, `🔥`) with a warning |
 | `do_not_disturb` | `true`: no notifications for now. The switch "Do not disturb" in the settings and the command palette (type `dnd`) changes it; the status line says when it is on |
 | `window_title` | `true` (default): the terminal's title is `matrix-rat (3)` while 3 messages wait, `matrix-rat` when none do: the numbers on the room list's badges added up (messages, not rooms; muted rooms, invitations and join requests do not count; do not disturb changes nothing), never a room's name. The title from before is put back when matrix-rat ends, and around `Ctrl-Z` and the editor, in terminals that keep a stack of titles (xterm, kitty, foot, Alacritty and others; elsewhere the shell usually sets its own again). `false` (or "Unread count in title" in the settings): the title is left alone |
@@ -641,6 +647,7 @@ Setting `preset = "vim"` keeps the default keys and adds:
 | `rooms_bar` | `true` (default): while the room list is out of sight (put away with `Ctrl-B`, or a chat is open in a window below 60 columns), a line above the chat with **☰ Rooms** and the rooms that have new notifications. `false` (or "Rooms bar" in the settings): no such line, the chat has it |
 | `esc_closes_chat` | `true` (default): `Esc` in the composer, with no reply, edit or thread left to step back from, closes the chat and goes to the room list. `false`: `Esc` stops at the composer |
 | `read_receipts`, `read_markers`, `typing_notices` | what others see of you, and what you see of them |
+| `remove_picture_metadata` | `false` (default). `true`: the pictures you send go without their metadata (the place, the time, the camera, comments), and a picture it cannot be removed from is not sent. **Not videos and other files**, see Good to know. Also **Remove picture metadata** in the settings (in the browser too) and the command palette; `matrix-rat serve` goes by it as well, as it was when `serve` started. A value that is neither `true` nor `false` counts as `true` |
 | `search_history` | `true` (default): once a session, shortly after the start, three months of every room's messages are fetched in the background, so that `Ctrl-G` finds them; it costs data and disk (see Good to know). `false` (or "Search history" in the settings): search finds what was loaded while you used matrix-rat |
 | `notifications` | on or off in the menu; in the file also `"desktop"` or `"terminal"` instead of `"auto"` |
 | `download_dir` | where `s` saves attachments. A file appears there under its name only once it is complete; the hidden `.matrix-rat-….part` file it is written into first is removed at the next start if matrix-rat was killed meanwhile |
@@ -1140,6 +1147,26 @@ There is no command that lists or removes profiles; a profile is its two folders
   as an MP4), as Safari on an iPhone hands the page the original: converting is the terminal
   app's. A video sent from the terminal app carries its size and length, read from the file,
   so other apps show it in the right shape.
+- **Picture metadata**: a photo holds more than the picture: often the place where it was
+  taken, the time, the camera, a smaller copy of itself. matrix-rat sends it as it is unless
+  you turn on **Remove picture metadata** (`remove_picture_metadata = true`, off by default).
+  Then only what is needed to show the picture right stays: how it is turned, and its colour
+  information (a colour profile stays whole, and may name the screen of a screenshot).
+  Nothing is encoded again, so the picture looks as it did, with two exceptions: the extra
+  brightness of an HDR photo (its gain map) goes, and so does the video of a motion photo,
+  as both are further files behind the picture. An animation still moves.
+  It works for JPEG, PNG, WebP, GIF and BMP. A picture of another kind (HEIC, AVIF, TIFF,
+  JPEG XL, SVG, a camera's raw file) or a damaged one is **not sent**: you are told, and the
+  files and your text stay in the message box; in the browser that is so for pictures over
+  20 MB too. (Of more than 20 MB of files at once the browser reads the later ones only when
+  their turn comes: a damaged picture among those shows in the chat as not sent.) It holds
+  for all the ways a picture of yours goes out: attached, dropped or pasted, as your profile
+  picture or a room's, and what agents and scripts send through `matrix-rat serve` (which
+  reads the setting when it starts).
+  What it does **not** cover: videos, which can hold the place too, and all other files (a
+  PDF, a document or an archive with photos in it); the name of a file; what is to be seen
+  in the picture; and forwarding, which passes on the picture as it is in the room, one that
+  you sent with its metadata too.
 - **Custom emoji and stickers** come from image packs: your own, the open room's, and
   those of other rooms you switched on for everywhere (packs are made in another client,
   such as Cinny or FluffyChat). They are loaded the first time something needs them
@@ -1167,6 +1194,24 @@ There is no command that lists or removes profiles; a profile is its two folders
   `matrix-rat doctor` says whether your terminal draws them, and `big_emoji = false` (or
   **Big emoji** in the settings) turns them off. Quotes, the room list, search and
   notifications always show normal size.
+- **Pictures that move**: GIFs, animated WebP and APNG pictures, and stickers of these kinds,
+  play in the chat and in the viewer, in terminals whose graphics protocol knows frames: kitty
+  and Ghostty 1.4 or later. matrix-rat asks the terminal at start; `matrix-rat doctor` says
+  what it answered. Others (WezTerm, everything inside tmux, zellij or screen), and the browser
+  for now, show the still picture.
+  The still picture comes first, as ever. Once it has been on screen for a moment the whole
+  file is fetched (up to 20 MiB) and its frames are sent to the terminal, once and a little at a
+  time, so that typing is not held up; it plays when all of them are there. Over SSH that takes
+  its time: half a megabyte in a second at most, so a large GIF may need a minute.
+  A picture stops when you do not look at it: scrolled away, in another room, under a popup, or
+  while the terminal window does not have the focus.
+  The frames are kept in the terminal's memory, so there are limits: 300 frames and 32 MiB for
+  one picture, 96 MiB for all together. What counts is the size it is shown at, so it depends
+  on your font: of a GIF 480 pixels wide, about 135 frames fit with cells of 8 × 16 pixels, 85
+  with 10 × 20 and 60 with 17 × 34. With more frames than that it plays at a lower resolution,
+  in the same place and size: down to half of it, which leaves room for four times as many. A
+  picture that is over the limits even so stays still, with a `GIF` badge in its corner.
+  "GIFs" that a bridge brings as MP4 are videos, and room pictures never move.
 - **Quick reactions and the emoji picker**: pressing `r` on a message (or opening its context
   menu when there is room above it) shows the floating **Quick-React Pill** with up to 7
   quick reactions (`1`–`7`, arrows/`Tab` + `Enter`, or click to react immediately; default
@@ -1318,7 +1363,7 @@ stays connected (`matrix-rat serve`); small commands talk to it over a private s
 | `matrix-rat read --room R [--limit N] [--from @user:server]…` | Prints recent messages as JSON lines (with `--from`, only verified messages from your account(s)). |
 | `matrix-rat listen --room R [--from @user:server]…` | Streams incoming messages and updates as JSON lines. |
 | `matrix-rat download --room R --from @user:server… --dir DIR EVENT_ID` | Saves the picture or file of one of your verified, encrypted messages in a folder, as a new file (25 MiB at most). |
-| `matrix-rat send-file --room R [--caption TEXT] [--reply-to EVENT_ID] FILE` | Sends one picture or file (25 MiB at most, no link, nothing hidden) and prints `{"event_id":"$…"}`. A photo keeps the place its camera wrote into it. |
+| `matrix-rat send-file --room R [--caption TEXT] [--reply-to EVENT_ID] FILE` | Sends one picture or file (25 MiB at most, no link, nothing hidden) and prints `{"event_id":"$…"}`. A photo keeps the place its camera wrote into it, unless `remove_picture_metadata` is on. |
 | `matrix-rat mcp --room R [--name N] [--from @user:server]… [--media-dir DIR] [--send-dir DIR]…` | An MCP server scoped to one room, requiring verified, encrypted messages for `--from`. Its tools: `send_message` (also as a reply), `edit_message` (the agent's own), `react`, `read_messages`, `wait_for_message`, with `--media-dir` `download_media` (your files only), and with `--send-dir` `send_media` (only files from that folder, and everyone in the room can see them). |
 
 Full setup, systemd user service, `.mcp.json` configuration, JSON schema, exit codes, and

@@ -839,8 +839,9 @@ impl Server {
                      begins with a dot) and no link. Everyone in the room can see it and keep \
                      it, and it cannot be taken back: look at what is in the file first, and \
                      never send secrets (passwords, tokens, keys, private data). It is sent \
-                     as it is: a photo keeps what the camera wrote into it, the place too. It \
-                     is signed with this agent's name (\"[{}] …\"), before the caption or \
+                     as it is: a photo keeps what the camera wrote into it, the place too, \
+                     unless the user has the metadata of pictures removed (a picture it \
+                     cannot be removed from is refused then). It is signed with this agent's name (\"[{}] …\"), before the caption or \
                      the file's name. With reply_to it is sent as an answer to that message. \
                      One file per call. Returns {{\"sent\":true,\"event_id\":…}}.",
                     folders.join(" or "),

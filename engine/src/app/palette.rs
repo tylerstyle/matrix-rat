@@ -106,11 +106,13 @@ impl App {
             do_not_disturb: self.do_not_disturb,
             window_title: self.window_title,
             read_markers: self.read_markers,
+            remove_picture_metadata: self.remove_picture_metadata,
             room_previews: self.room_previews,
             link_previews: self.link_previews,
             date_style: self.date_style,
             skin_tone: self.skin_tone,
             big_emoji: self.big_emoji,
+            animated_images: self.animated_images,
             notifications: self.notify_mode != crate::notify::NotifyMode::Off,
             notification_permission: self.notification_permission,
             download_dir: crate::files::display(&self.download_dir()),
@@ -493,12 +495,14 @@ impl App {
             | Setting::DoNotDisturb
             | Setting::WindowTitle
             | Setting::ReadMarkers
+            | Setting::RemovePictureMetadata
             | Setting::SearchHistory
             | Setting::RoomPreviews
             | Setting::LinkPreviews
             | Setting::DateStyle
             | Setting::SkinTone
             | Setting::BigEmoji
+            | Setting::AnimatedImages
             | Setting::PhoneEnter
             | Setting::KeepNotes
             | Setting::RecordVoice

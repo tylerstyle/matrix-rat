@@ -508,6 +508,7 @@ fn setting_status_text_role(
         | Setting::DateStyle
         | Setting::SkinTone
         | Setting::BigEmoji
+        | Setting::AnimatedImages
         | Setting::PhoneEnter
         | Setting::Mouse
         | Setting::EscClosesChat
@@ -515,6 +516,7 @@ fn setting_status_text_role(
         | Setting::TypingNotices
         | Setting::ReadReceipts
         | Setting::ReadMarkers
+        | Setting::RemovePictureMetadata
         | Setting::SearchHistory
         | Setting::DoNotDisturb
         | Setting::WindowTitle
@@ -558,6 +560,7 @@ fn push_setting_visuals(
         | Setting::LinkPreviews
         | Setting::DateStyle
         | Setting::SkinTone
+        | Setting::AnimatedImages
         | Setting::PhoneEnter => {
             if label_fits && 4 + width(&value) <= widths.inline_room {
                 out.push(SettingVisual::Inline { index, setting });
@@ -599,6 +602,7 @@ fn push_setting_visuals(
         | Setting::DoNotDisturb
         | Setting::WindowTitle
         | Setting::ReadMarkers
+        | Setting::RemovePictureMetadata
         | Setting::SearchHistory
         | Setting::RoomPreviews
         | Setting::BigEmoji
@@ -1040,6 +1044,7 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
                     | Setting::LinkPreviews
                     | Setting::DateStyle
                     | Setting::SkinTone
+                    | Setting::AnimatedImages
                     | Setting::PhoneEnter => {
                         spans.extend(cycle_spans(
                             app,
@@ -1076,6 +1081,7 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
                     | Setting::DoNotDisturb
                     | Setting::WindowTitle
                     | Setting::ReadMarkers
+                    | Setting::RemovePictureMetadata
                     | Setting::SearchHistory
                     | Setting::RoomPreviews
                     | Setting::BigEmoji

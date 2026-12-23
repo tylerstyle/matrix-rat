@@ -20,7 +20,7 @@ pub mod hit;
 #[cfg(test)]
 mod html_cells;
 mod identity;
-mod image;
+pub(crate) mod image;
 pub(crate) mod jumbo;
 mod keybar;
 mod keybinds;
@@ -1281,6 +1281,29 @@ mod tests {
             "{bottom}"
         );
         insta::assert_snapshot!("settings_small_bottom", bottom);
+    }
+
+    #[test]
+    fn the_setting_for_animated_pictures_and_its_hint_fit_a_low_and_a_narrow_window() {
+        use crate::modal::{Modal, Setting};
+        for width in [80, 41] {
+            let mut app = App::demo();
+            render(&mut app, width, 24);
+            app.perform(Action::OpenSettings);
+            let Some(Modal::Settings(menu)) = &mut app.modal else {
+                panic!("no settings");
+            };
+            let steps = Setting::ALL.len();
+            let reached = (0..steps).any(|_| {
+                menu.step(1);
+                menu.current() == Setting::AnimatedImages
+            });
+            assert!(reached);
+            insta::assert_snapshot!(
+                format!("settings_animated_pictures_{width}x24"),
+                render(&mut app, width, 24)
+            );
+        }
     }
 
     /// The text of cells `xs` of row `y`, as it reads on the screen: the cell a wide symbol
@@ -5545,7 +5568,7 @@ mod tests {
             // Top view: Theme and Notifications wrap cleanly and keep interactive hit targets.
             let top_menu = SettingsMenu::select_on(Setting::Notifications, false, app.platform);
             app.modal = Some(Modal::Settings(top_menu));
-            let top_v = render(&mut app, width, 39);
+            let top_v = render(&mut app, width, 41);
             assert!(
                 top_v.contains("◂ rat-dark ▸"),
                 "Theme cycle must not truncate at {width} cols:\n{top_v}"
@@ -5570,9 +5593,9 @@ mod tests {
                 .position(|&s| s == Setting::Notifications)
                 .unwrap();
             let has_theme_arrow = (0..width)
-                .any(|x| (0..36).any(|y| app.hits.at(x, y) == Some(HitId::Setting(theme_idx, 1))));
+                .any(|x| (0..41).any(|y| app.hits.at(x, y) == Some(HitId::Setting(theme_idx, 1))));
             let has_allow_hit = (0..width)
-                .any(|x| (0..36).any(|y| app.hits.at(x, y) == Some(HitId::Setting(notif_idx, 1))));
+                .any(|x| (0..41).any(|y| app.hits.at(x, y) == Some(HitId::Setting(notif_idx, 1))));
             assert!(
                 has_theme_arrow && has_allow_hit,
                 "wrapped Settings rows must keep interactive hit targets at {width} cols"
@@ -5616,11 +5639,11 @@ mod tests {
                 app.modal = Some(Modal::Settings(m));
                 app.on_event(key(KeyCode::Enter));
 
-                // Height 50 leaves headroom so any row wrapping would visibly grow and
+                // Height 60 leaves headroom so any row wrapping would visibly grow and
                 // re-centre the Settings popup.
                 let menu = SettingsMenu::select_on(setting, false, app.platform);
                 app.modal = Some(Modal::Settings(menu));
-                let before = render(&mut app, width, 50);
+                let before = render(&mut app, width, 60);
                 let bounds_before = popup_bounds(&before);
                 let setting_lines: Vec<&str> = before
                     .lines()
@@ -5653,7 +5676,7 @@ mod tests {
                     matches!(&app.modal, Some(Modal::Settings(m)) if m.editing.is_some()),
                     "Enter must start editing {label}"
                 );
-                let during = render(&mut app, width, 50);
+                let during = render(&mut app, width, 60);
                 let bounds_during = popup_bounds(&during);
                 assert_eq!(
                     bounds_during, bounds_before,

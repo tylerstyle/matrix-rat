@@ -148,9 +148,11 @@ enum Command {
         event_id: String,
     },
     /// Send a picture or a file through a running `matrix-rat serve`. It goes as it is:
-    /// a photo keeps what the camera wrote into it, the place too. Only a plain file of
-    /// at most 25 MiB is sent; no link, and nothing hidden (a name in the path that
-    /// begins with a dot). Exit codes as for `send`.
+    /// a photo keeps what the camera wrote into it, the place too, unless `serve` was
+    /// started with `remove_picture_metadata` on (then a picture it cannot be removed
+    /// from is refused). Only a plain file of at most 25 MiB is sent; no link, and
+    /// nothing hidden (a name in the path that begins with a dot). Exit codes as for
+    /// `send`.
     SendFile {
         /// The room: its id, its exact name, or its address.
         #[arg(long)]
@@ -374,7 +376,7 @@ fn main() -> Result<std::process::ExitCode> {
 
     let runtime = runtime::build_runtime(serve)?;
     let result = if serve {
-        runtime.block_on(agent::serve::run(&paths, config.secret_store))
+        runtime.block_on(agent::serve::run(&paths, &config))
     } else {
         runtime.block_on(shell::terminal::run(
             &paths,

@@ -169,13 +169,16 @@ impl App {
     pub(crate) fn start_images(&mut self, graphics: Graphics) -> UnboundedReceiver<EncodeDone> {
         let (sender, receiver) = unbounded_channel();
         self.images = ImageStore::new(graphics);
+        self.images.set_animated_images(self.animated_images);
         self.images.set_encoder(sender);
         receiver
     }
 
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn on_image_encoded(&mut self, done: EncodeDone) {
-        self.images.on_encoded(done);
+        if let Some(why) = self.images.on_encoded(done) {
+            self.say_why_still(why);
+        }
         self.dirty = true;
     }
 
@@ -216,14 +219,57 @@ impl App {
                 max_pixels: request.max_pixels,
             });
         }
+        for request in self.images.take_animation_requests() {
+            self.send_matrix(MatrixCmd::FetchAnimation {
+                key: request.key,
+                media: request.media,
+                size: request.size,
+                viewer: request.viewer,
+                job: request.job,
+            });
+        }
         self.send_avatar_requests();
+    }
+
+    /// The frames of a picture that moves are ready, or there will be none: said only to
+    /// somebody who clicked it to see them.
+    pub(super) fn on_animation(
+        &mut self,
+        key: &str,
+        viewer: bool,
+        job: crate::images::Job,
+        result: Result<Box<crate::images::Animation>, crate::images::Refused>,
+    ) {
+        if let Some(why) = self.images.on_animation(key, viewer, job, result) {
+            self.say_why_still(why);
+        }
+    }
+
+    fn say_why_still(&mut self, why: crate::images::Refused) {
+        use crate::images::Refused;
+        self.show_toast(match why {
+            Refused::Still => "This picture does not move",
+            Refused::TooMuch => "Too long or too large to play in the terminal",
+            Refused::NoRoom => "No room to play it beside the ones that play",
+            Refused::Failed => "The picture could not be played",
+        });
     }
 
     /// What tells the terminal to free the pictures that are no longer shown (`all`:
     /// every picture, before quitting), for the event loop to write between frames.
     #[cfg(any(not(target_family = "wasm"), test))]
     pub(crate) fn image_cleanup(&mut self, all: bool) -> String {
-        self.images.cleanup_sequence(all)
+        let mut out = self.images.cleanup_sequence(all);
+        if !all {
+            let covered = crate::ui::image::background_covered(self);
+            let viewer_covered = self.modal.is_some() || self.help_open;
+            out.push_str(&self.images.motion_commands(
+                self.window_focused,
+                covered,
+                viewer_covered,
+            ));
+        }
+        out
     }
 
     /// Whether the active room or open thread can ask the worker for older messages.
@@ -302,6 +348,22 @@ impl App {
                     }
             })
             .map(|(i, _)| i)
+    }
+
+    /// Plays the picture of a message where it is, with "Animated pictures" set to "On
+    /// click". False if there is nothing to play, or it plays already: the viewer opens.
+    pub(super) fn play_image(&mut self, index: usize) -> bool {
+        let Some(info) = self
+            .messages()
+            .get(index)
+            .and_then(|message| message.image.clone())
+        else {
+            return false;
+        };
+        let plays = self.images.start_on_click(&info);
+        // It is asked for with the next frame.
+        self.dirty |= plays;
+        plays
     }
 
     /// Opens the viewer for the picture of a message. False if it has none.
@@ -392,7 +454,7 @@ impl App {
             self.perform(crate::action::Action::PlayAudio);
         } else if has_file {
             self.save_attachment(true);
-        } else {
+        } else if !self.play_image(index) {
             self.open_image(index);
         }
     }
@@ -1819,6 +1881,208 @@ mod tests {
         assert!(cells[0].2.starts_with("\x1b_G"));
     }
 
+    /// A message with a GIF, in a terminal that plays them, and its still picture there.
+    fn app_with_a_gif(
+        mode: crate::config::AnimatedImages,
+    ) -> (App, Terminal<TestBackend>, UnboundedReceiver<MatrixCmd>) {
+        let gif = ImageInfo {
+            name: "cat.gif".into(),
+            mime: Some("image/gif".into()),
+            animated: Some(true),
+            ..remote_image(KEY, Some((320, 200)))
+        };
+        let (mut app, mut terminal, commands) = app_with(
+            crate::images::testing::kitty_that_plays(),
+            vec![text("0", "before"), picture("1", gif)],
+        );
+        app.animated_images = mode;
+        app.images.set_animated_images(mode);
+        app.on_matrix(loaded(320, 200));
+        frame(&mut app, &mut terminal);
+        frame(&mut app, &mut terminal);
+        (app, terminal, commands)
+    }
+
+    /// The frames that were asked for: for the viewer or not, and for which job.
+    fn asked_frames(
+        commands: &mut UnboundedReceiver<MatrixCmd>,
+    ) -> Vec<(bool, crate::images::Job)> {
+        std::iter::from_fn(|| commands.try_recv().ok())
+            .filter_map(|command| match command {
+                MatrixCmd::FetchAnimation { viewer, job, .. } => Some((viewer, job)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn frames_for(viewer: bool, job: crate::images::Job) -> MatrixEvent {
+        let file = crate::images::demo::demo_animation(crate::model::DEMO_ANIMATION);
+        MatrixEvent::Animation {
+            key: KEY.into(),
+            viewer,
+            job,
+            result: crate::images::prepare_animation(&file, job).map(Box::new),
+        }
+    }
+
+    /// "On click": the first press (a click, or `o` on the message) plays the picture
+    /// where it is, the next one opens the viewer, and the hint says which it is.
+    #[test]
+    fn with_on_click_the_first_press_plays_a_gif_and_the_next_opens_the_viewer() {
+        use crate::config::AnimatedImages;
+        for by_key in [false, true] {
+            let (mut app, mut terminal, mut commands) = app_with_a_gif(AnimatedImages::Click);
+            assert!(asked_frames(&mut commands).is_empty());
+            assert!(screen(&terminal).contains(" GIF "));
+            let press = |app: &mut App, terminal: &Terminal<TestBackend>| {
+                if by_key {
+                    app.on_event(key(KeyCode::Char('o')));
+                } else {
+                    let (x, y, _) = kitty_cells(terminal.backend().buffer())[40];
+                    app.on_event(click(x, y));
+                }
+            };
+            app.set_focus(Pane::Timeline);
+            app.timeline.selected = Some(1);
+            frame(&mut app, &mut terminal);
+            let hint = |app: &App| {
+                let message = &app.messages()[1];
+                crate::ui::timeline_open_hint(app, message, false)
+            };
+            assert_eq!(hint(&app), Some("play"));
+
+            app.take_dirty();
+            press(&mut app, &terminal);
+            assert!(!app.images.viewer_open(), "by key: {by_key}");
+            assert!(app.take_dirty());
+            frame(&mut app, &mut terminal);
+            let asked = asked_frames(&mut commands);
+            assert_eq!(asked.len(), 1);
+            assert!(!asked[0].0);
+            // On its way: the badge says that it is.
+            assert!(screen(&terminal).contains("⠋ GIF "));
+            assert_eq!(hint(&app), Some("view"));
+
+            app.on_matrix(frames_for(false, asked[0].1));
+            frame(&mut app, &mut terminal);
+            let _ = app.image_cleanup(false);
+            assert!(app.images.has_frame_of_motion());
+            assert!(app.toast.is_none());
+
+            press(&mut app, &terminal);
+            assert!(app.images.viewer_open(), "by key: {by_key}");
+        }
+    }
+
+    #[test]
+    fn a_gif_plays_by_itself_with_auto_and_a_press_opens_the_viewer() {
+        use crate::config::AnimatedImages;
+        let (mut app, mut terminal, mut commands) = app_with_a_gif(AnimatedImages::Auto);
+        let mut asked = asked_frames(&mut commands);
+        // Nobody scrolled past it: the clock has it asked for. (On a very busy machine the
+        // moment may be over already.)
+        if asked.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            app.take_dirty();
+            app.on_tick();
+            assert!(app.take_dirty());
+            frame(&mut app, &mut terminal);
+            asked = asked_frames(&mut commands);
+        }
+        assert_eq!(asked.len(), 1);
+        app.on_matrix(frames_for(false, asked[0].1));
+        frame(&mut app, &mut terminal);
+        assert!(!screen(&terminal).contains("GIF "));
+
+        // The viewer has one of its own, of the whole file.
+        app.set_focus(Pane::Timeline);
+        app.timeline.selected = Some(1);
+        app.on_event(key(KeyCode::Char('o')));
+        assert!(app.images.viewer_open());
+        app.on_matrix(MatrixEvent::Image {
+            key: KEY.into(),
+            full: true,
+            result: Ok(decoded(320, 200)),
+        });
+        frame(&mut app, &mut terminal);
+        frame(&mut app, &mut terminal);
+        let asked = asked_frames(&mut commands);
+        assert_eq!(asked.len(), 1);
+        assert!(asked[0].0);
+
+        // Off: neither.
+        let (mut app, mut terminal, mut commands) = app_with_a_gif(AnimatedImages::Off);
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        app.on_tick();
+        frame(&mut app, &mut terminal);
+        assert!(asked_frames(&mut commands).is_empty());
+        assert!(!screen(&terminal).contains("GIF "));
+        app.set_focus(Pane::Timeline);
+        app.timeline.selected = Some(1);
+        app.on_event(key(KeyCode::Char('o')));
+        assert!(app.images.viewer_open());
+    }
+
+    /// Who clicked is told why it does not play, in words, and gets the viewer next.
+    #[test]
+    fn a_gif_that_cannot_play_says_why_to_who_clicked_it() {
+        use crate::config::AnimatedImages;
+        use crate::images::Refused;
+        for (why, said) in [
+            (Refused::Still, "This picture does not move"),
+            (Refused::TooMuch, "Too long or too large"),
+            (Refused::NoRoom, "No room to play it"),
+            (Refused::Failed, "could not be played"),
+        ] {
+            let (mut app, mut terminal, mut commands) = app_with_a_gif(AnimatedImages::Click);
+            app.set_focus(Pane::Timeline);
+            app.timeline.selected = Some(1);
+            app.on_event(key(KeyCode::Char('o')));
+            frame(&mut app, &mut terminal);
+            let (viewer, job) = asked_frames(&mut commands)[0];
+            app.on_matrix(MatrixEvent::Animation {
+                key: KEY.into(),
+                viewer,
+                job,
+                result: Err(why),
+            });
+            let (toast, _) = app.toast.as_ref().unwrap();
+            assert!(toast.contains(said), "{why:?}: {toast}");
+            app.on_event(key(KeyCode::Char('o')));
+            assert!(app.images.viewer_open(), "{why:?}");
+        }
+    }
+
+    /// The badge is in the lower right corner, beside the picture's own cells, in a
+    /// usual window and in a narrow one; and there is none where it would not fit.
+    #[test]
+    fn a_gif_that_waits_for_a_click_says_what_it_is() {
+        use crate::config::AnimatedImages;
+        for width in [80, 41] {
+            let (mut app, _, _commands) = app_with_a_gif(AnimatedImages::Click);
+            let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+            app.on_event(InputEvent::Resize(width, 24));
+            frame(&mut app, &mut terminal);
+            frame(&mut app, &mut terminal);
+            // A kitty picture's cells say nothing to a reader: a sign for each of them.
+            let buffer = terminal.backend_mut().buffer().clone();
+            let shown: String = (0..24)
+                .map(|y| {
+                    let row = (0..width).map(|x| {
+                        let symbol = buffer[(x, y)].symbol();
+                        if symbol.contains('\u{10EEEE}') {
+                            "▒"
+                        } else {
+                            symbol
+                        }
+                    });
+                    row.collect::<String>().trim_end().to_owned() + "\n"
+                })
+                .collect();
+            insta::assert_snapshot!(format!("gif_badge_{width}x24"), shown);
+        }
+    }
+
     #[test]
     fn a_failure_dropped_from_the_cache_is_tried_again() {
         let (mut app, mut terminal, mut commands) = app_with(
@@ -2672,6 +2936,7 @@ mod tests {
             mime: mime.map(str::to_owned),
             sticker: false,
             blurhash: None,
+            animated: None,
         };
         let app_on_platform = |platform: crate::platform::Platform, messages: Vec<Message>| {
             let mut app = App::demo();

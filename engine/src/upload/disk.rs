@@ -7,9 +7,10 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use super::{
-    Chosen, Completion, FALLBACK_LIMIT, Prepared, Small, Source, display_name, prepared,
+    Chosen, Completion, FALLBACK_LIMIT, NotReady, Prepared, Small, Source, display_name, prepared,
     shell_words, too_large, unreadable,
 };
+use crate::picture_metadata::{self, Metadata, What};
 
 /// A paste longer than this is text, whatever it looks like.
 const MAX_DROP_TEXT: usize = 16 * 1024;
@@ -368,8 +369,8 @@ pub fn complete(typed: &str, may_follow: &dyn Fn(&Path) -> bool) -> Option<Compl
 /// Reads `path` and works out its type; for pictures also the size and a small
 /// version. Slow (disk, decoding): runs on a blocking thread. The error is a sentence
 /// for the user.
-pub fn prepare(path: &Path, limit: Option<u64>) -> Result<Prepared, String> {
-    prepare_as(path, display_name(path), limit)
+pub fn prepare(path: &Path, metadata: Metadata, limit: Option<u64>) -> Result<Prepared, NotReady> {
+    prepare_as(path, display_name(path), metadata, limit)
 }
 
 /// [`prepare`] reporting open/metadata completion, chunk read progress, and decoding
@@ -378,14 +379,16 @@ pub fn prepare(path: &Path, limit: Option<u64>) -> Result<Prepared, String> {
 /// [`prepare_as_with_progress`]).
 pub fn prepare_with_progress(
     path: &Path,
+    metadata: Metadata,
     limit: Option<u64>,
     on_opened: impl FnMut() -> bool,
     on_progress: impl FnMut(usize) -> bool,
     on_decoding: impl FnMut() -> bool,
-) -> Result<Prepared, String> {
+) -> Result<Prepared, NotReady> {
     prepare_as_with_progress(
         path,
         display_name(path),
+        metadata,
         limit,
         on_opened,
         on_progress,
@@ -395,8 +398,13 @@ pub fn prepare_with_progress(
 
 /// [`prepare`] for a file that is called `name` whatever its path says: what cannot
 /// be sent is then reported under that name.
-pub fn prepare_as(path: &Path, name: String, limit: Option<u64>) -> Result<Prepared, String> {
-    prepare_as_with_progress(path, name, limit, || true, |_| true, || true)
+pub fn prepare_as(
+    path: &Path,
+    name: String,
+    metadata: Metadata,
+    limit: Option<u64>,
+) -> Result<Prepared, NotReady> {
+    prepare_as_with_progress(path, name, metadata, limit, || true, |_| true, || true)
 }
 
 /// Chunked [`prepare_as`] reporting `on_opened` after `open` + `metadata` succeed,
@@ -407,16 +415,54 @@ pub fn prepare_as(path: &Path, name: String, limit: Option<u64>) -> Result<Prepa
 pub fn prepare_as_with_progress(
     path: &Path,
     name: String,
+    metadata: Metadata,
     limit: Option<u64>,
+    on_opened: impl FnMut() -> bool,
+    on_progress: impl FnMut(usize) -> bool,
+    mut on_decoding: impl FnMut() -> bool,
+) -> Result<Prepared, NotReady> {
+    let bytes = read(path, &name, limit, |_| true, on_opened, on_progress)?;
+    if !on_decoding() {
+        return Err(stopped(&name).into());
+    }
+    prepared(name, bytes, None, None, Small::Decode, metadata)
+}
+
+/// Whether the file at `path` can be sent with its metadata removed
+/// ([`Metadata::Remove`]), or is no picture: asked of each of several files before the
+/// first goes out, so that all of them stay where one is refused. Read as
+/// [`prepare_as_with_progress`] reads it, but of a file that is no picture only the
+/// beginning. What else may be wrong with it is found, and told, when it is sent.
+pub fn can_be_cleaned(
+    path: &Path,
+    limit: Option<u64>,
+    on_opened: impl FnMut() -> bool,
+    on_progress: impl FnMut(usize) -> bool,
+) -> Result<(), NotReady> {
+    let name = display_name(path);
+    let picture = |head: &[u8]| picture_metadata::what(&name, None, head) != What::Other;
+    let Ok(bytes) = read(path, &name, limit, picture, on_opened, on_progress) else {
+        return Ok(());
+    };
+    picture_metadata::check(&name, None, &bytes)
+        .map_err(|picture_metadata::CannotClean| NotReady::Metadata(name))
+}
+
+/// The whole file at `path`, called `name`, within `limit`; only its first chunk if that is
+/// not `wanted`. The error is a sentence for the user.
+fn read(
+    path: &Path,
+    name: &str,
+    limit: Option<u64>,
+    wanted: impl Fn(&[u8]) -> bool,
     mut on_opened: impl FnMut() -> bool,
     mut on_progress: impl FnMut(usize) -> bool,
-    mut on_decoding: impl FnMut() -> bool,
-) -> Result<Prepared, String> {
-    let file = open(path).map_err(|err| unreadable(&name, &err))?;
+) -> Result<Vec<u8>, String> {
+    let file = open(path).map_err(|err| unreadable(name, &err))?;
     // Asked of the open file, so it is the very thing that gets read.
-    let meta = file.metadata().map_err(|err| unreadable(&name, &err))?;
+    let meta = file.metadata().map_err(|err| unreadable(name, &err))?;
     if !on_opened() {
-        return Err(stopped(&name));
+        return Err(stopped(name));
     }
     if meta.is_dir() {
         return Err(format!("{name} is a folder; only files can be sent"));
@@ -424,7 +470,7 @@ pub fn prepare_as_with_progress(
     if !meta.is_file() {
         return Err(format!("{name} is not a regular file"));
     }
-    if let Some(reason) = too_large(&name, meta.len(), limit) {
+    if let Some(reason) = too_large(name, meta.len(), limit) {
         return Err(reason);
     }
     // The file may have grown since: never read past the limit.
@@ -437,22 +483,23 @@ pub fn prepare_as_with_progress(
         match reader.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
+                let first = bytes.is_empty();
                 bytes.extend_from_slice(&chunk[..n]);
                 if !on_progress(n) {
-                    return Err(stopped(&name));
+                    return Err(stopped(name));
+                }
+                if first && !wanted(&bytes) {
+                    break;
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(unreadable(&name, &err)),
+            Err(err) => return Err(unreadable(name, &err)),
         }
     }
-    if let Some(reason) = too_large(&name, bytes.len() as u64, limit) {
+    if let Some(reason) = too_large(name, bytes.len() as u64, limit) {
         return Err(reason);
     }
-    if !on_decoding() {
-        return Err(stopped(&name));
-    }
-    Ok(prepared(name, bytes, None, None, Small::Decode))
+    Ok(bytes)
 }
 
 /// Why a read stopped half-way: whoever waited for it gave up (and told the user why).
@@ -666,14 +713,17 @@ mod tests {
             check(Path::new("/dev/null")).unwrap_err(),
             "null is not a regular file"
         );
-        assert!(prepare(Path::new("/dev/zero"), None).is_err());
-        assert!(prepare(&scratch.0, None).is_err());
+        assert!(prepare(Path::new("/dev/zero"), Metadata::Keep, None).is_err());
+        assert!(prepare(&scratch.0, Metadata::Keep, None).is_err());
 
         // A link is followed to the file it names.
         let link = scratch.0.join("link.txt");
         std::os::unix::fs::symlink(&file, &link).unwrap();
         assert_eq!(check(&link).unwrap().size, 5);
-        assert_eq!(prepare(&link, None).unwrap().name, "link.txt");
+        assert_eq!(
+            prepare(&link, Metadata::Keep, None).unwrap().name,
+            "link.txt"
+        );
 
         // No permission (root reads anything, so only checked when it fails to).
         use std::os::unix::fs::PermissionsExt;
@@ -684,7 +734,7 @@ mod tests {
                 check(&locked).unwrap_err(),
                 "locked.txt cannot be read (permission denied)"
             );
-            assert!(prepare(&locked, None).is_err());
+            assert!(prepare(&locked, Metadata::Keep, None).is_err());
         }
 
         // Control characters in a name never reach the screen.
@@ -696,9 +746,12 @@ mod tests {
     fn size_limits_when_a_file_is_read() {
         let scratch = Scratch::new("limit");
         let file = scratch.file("big.bin", &[0; 2000]);
-        assert!(prepare(&file, Some(2000)).is_ok());
+        assert!(prepare(&file, Metadata::Keep, Some(2000)).is_ok());
         assert_eq!(
-            prepare(&file, Some(1999)).err().unwrap(),
+            prepare(&file, Metadata::Keep, Some(1999))
+                .err()
+                .unwrap()
+                .told(),
             "big.bin is too large: 2.0 kB, the server takes up to 1.9 kB"
         );
     }
@@ -803,7 +856,7 @@ mod tests {
             .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
             .unwrap();
         // The name does not matter: the content says what it is.
-        let prepared = prepare(&scratch.file("large.dat", &png), None).unwrap();
+        let prepared = prepare(&scratch.file("large.dat", &png), Metadata::Keep, None).unwrap();
         assert_eq!(prepared.mime, "image/png");
         assert_eq!(prepared.bytes, png);
         let picture = prepared.picture.unwrap();
@@ -819,7 +872,7 @@ mod tests {
         crate::images::demo_picture(320, 200)
             .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
             .unwrap();
-        let picture = prepare(&scratch.file("small.png", &png), None)
+        let picture = prepare(&scratch.file("small.png", &png), Metadata::Keep, None)
             .unwrap()
             .picture
             .unwrap();
@@ -827,7 +880,7 @@ mod tests {
         assert!(picture.thumbnail.is_none());
 
         // A picture cut off after its header is still sent as what it says it is.
-        let prepared = prepare(&scratch.file("cut.png", &png[..60]), None).unwrap();
+        let prepared = prepare(&scratch.file("cut.png", &png[..60]), Metadata::Keep, None).unwrap();
         assert_eq!(prepared.mime, "image/png");
     }
 
@@ -840,14 +893,14 @@ mod tests {
         crate::images::demo_picture(MAX_DECODE_SIDE + 1, 2)
             .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
             .unwrap();
-        let prepared = prepare(&scratch.file("wide.png", &png), None).unwrap();
+        let prepared = prepare(&scratch.file("wide.png", &png), Metadata::Keep, None).unwrap();
         assert!(prepared.picture.is_none());
         assert_eq!(prepared.mime, "image/png");
         // A header that claims an absurd size is refused the same way, without the
         // arithmetic on it going wrong.
         let mut header = png[..33].to_vec();
         header[16..24].copy_from_slice(&[0x7f, 0xff, 0xff, 0xff, 0x7f, 0xff, 0xff, 0xff]);
-        let prepared = prepare(&scratch.file("absurd.png", &header), None).unwrap();
+        let prepared = prepare(&scratch.file("absurd.png", &header), Metadata::Keep, None).unwrap();
         assert!(prepared.picture.is_none());
         assert_eq!(prepared.mime, "image/png");
     }
@@ -856,7 +909,7 @@ mod tests {
     fn other_files_get_a_type() {
         let scratch = Scratch::new("mime");
         let mime = |name: &str, content: &[u8]| {
-            let prepared = prepare(&scratch.file(name, content), None).unwrap();
+            let prepared = prepare(&scratch.file(name, content), Metadata::Keep, None).unwrap();
             assert!(prepared.picture.is_none());
             prepared.mime
         };
@@ -931,6 +984,7 @@ mod tests {
         let prepared = prepare_as_with_progress(
             &path,
             "clip.bin".to_owned(),
+            Metadata::Keep,
             None,
             || {
                 seen.borrow_mut().push(Seen::Opened);
@@ -962,6 +1016,7 @@ mod tests {
         let stopped = prepare_as_with_progress(
             &path,
             "clip.bin".to_owned(),
+            Metadata::Keep,
             None,
             || {
                 seen.borrow_mut().push(Seen::Opened);
@@ -983,6 +1038,7 @@ mod tests {
         let stopped = prepare_as_with_progress(
             &path,
             "clip.bin".to_owned(),
+            Metadata::Keep,
             None,
             || false,
             |n| {
@@ -1050,5 +1106,39 @@ mod tests {
             avatar_header_check(&scratch.0.join("missing.png"), None, || opened.set(true)).is_err()
         );
         assert!(!opened.get());
+    }
+
+    /// Before the first of several files goes each is looked at: a picture whole, any other
+    /// file no further than its beginning; what cannot be read is told when it is sent.
+    #[test]
+    fn of_a_file_that_is_no_picture_only_the_beginning_is_looked_at() {
+        use crate::picture_metadata::tests::full;
+
+        let scratch = Scratch::new("metadata-looked");
+        let read = |path: &Path| {
+            let read = std::cell::Cell::new(0);
+            let looked = can_be_cleaned(
+                path,
+                None,
+                || true,
+                |n| {
+                    read.set(read.get() + n);
+                    true
+                },
+            );
+            (looked, read.get())
+        };
+        let film = scratch.file("film.mkv", &vec![7; 1 << 20]);
+        let (looked, length) = read(&film);
+        assert_eq!(looked, Ok(()));
+        assert!(length <= crate::user_fs::READ_CHUNK_BYTES, "{length}");
+        // What follows a picture is a part of it here.
+        let mut photo = full(image::ImageFormat::Jpeg, 6);
+        photo.resize(1 << 20, 7);
+        let path = scratch.file("photo.jpg", &photo);
+        assert_eq!(read(&path), (Ok(()), 1 << 20));
+        assert_eq!(read(&scratch.0.join("missing.heic")).0, Ok(()));
+        // Whoever waited for it gave up.
+        assert_eq!(can_be_cleaned(&path, None, || false, |_| true), Ok(()));
     }
 }

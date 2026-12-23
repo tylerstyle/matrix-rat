@@ -75,6 +75,7 @@ mod notify;
 mod palette;
 mod paths;
 mod people;
+mod picture_metadata;
 mod platform;
 mod previews;
 mod probes;
