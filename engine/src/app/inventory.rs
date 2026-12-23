@@ -1626,10 +1626,14 @@ fn every_popup_escape_footer_tap_and_backdrop_agree_and_fit_narrow() {
             }
 
             // 2. Footer Esc tap (wide)
+            // On Browser, the emoji picker renders as the native HTML `#emoji-overlay`
+            // (with its own Done/Cancel button and backdrop scrim instead of a TUI border).
+            let has_tui_esc_footer = fixture.has_esc_footer
+                && !(fixture.name == "emoji picker" && platform.is_browser());
             let mut wide_footer = String::new();
             let mut app_footer = make();
             let term_wide = render(&mut app_footer, 100, 35);
-            if fixture.has_esc_footer {
+            if has_tui_esc_footer {
                 let rect = app_footer
                     .hits
                     .last_rect_of(HitId::PopupEscape)
@@ -1692,7 +1696,7 @@ fn every_popup_escape_footer_tap_and_backdrop_agree_and_fit_narrow() {
             );
 
             // 4. Narrow 40-column screen: the footer's Esc part is drawn and works.
-            if fixture.has_esc_footer {
+            if has_tui_esc_footer {
                 let mut app_narrow = make();
                 let term_narrow = render(&mut app_narrow, 40, 30);
                 let rect = app_narrow
@@ -1988,11 +1992,14 @@ fn every_modal_chord_is_reported_by_app_binds() {
     assert!(poll.binds(ctrl_del));
 
     // Emoji picker (`app.rs`, not `emotes.rs::on_stickers_key`) has no Ctrl-P/Ctrl-N
-    // handler, while line-edit chords like Ctrl-U edit its search query.
-    let emoji = open("emoji picker", Platform::Browser);
+    // handler, while line-edit chords like Ctrl-U edit its search query on Terminal
+    // (on Browser, `#emoji-overlay` owns search editing natively and detaches `#field`).
+    let emoji = open("emoji picker", Platform::Terminal);
     assert!(!emoji.binds(ctrl('p')));
     assert!(!emoji.binds(ctrl('n')));
     assert!(emoji.binds(ctrl('u')));
+    let web_emoji = open("emoji picker", Platform::Browser);
+    assert!(web_emoji.text_focus().is_none());
 }
 
 /// Every popup kind (all `Modal` variants + sub-states, Help, and the Picture viewer)
@@ -2034,6 +2041,13 @@ fn every_popup_draws_non_empty_at_smallest_phone_sizes() {
                 seen_variants.insert(modal_variant(modal));
             }
             let drawn = buffer_lines(&render(&mut app, w, h));
+            if fixture.name == "emoji picker" {
+                // On Browser, `#emoji-overlay` renders natively above `#backdrop`, so
+                // `#term` only emits the dimmed backdrop rather than an ASCII popup box.
+                assert!(app.browser_emoji_open());
+                assert!(!app.backdrop_dim().is_empty());
+                continue;
+            }
             let has_popup_hit = app.hits.rect_of(HitId::PopupEscape).is_some()
                 || app.hits.rect_of(HitId::Menu(0)).is_some()
                 || app
@@ -2063,22 +2077,22 @@ fn every_popup_draws_non_empty_at_smallest_phone_sizes() {
             );
         }
     }
-    // Also verify the emoji picker's touch layout (`coarse_pointer = true`) draws
-    // non-empty at the smallest phone sizes.
+    // Also verify the emoji picker's TUI touch layout (`coarse_pointer = true`) draws
+    // non-empty at the smallest phone sizes (Browser uses the native HTML `#emoji-overlay`).
     let emoji_fixture = fixtures()
         .into_iter()
         .find(|f| f.name == "emoji picker")
         .expect("emoji picker fixture");
     for (w, h) in [(100u16, 8u16), (41, 12), (36, 12)] {
         let mut base = App::demo();
-        base.set_platform(Platform::Browser);
+        base.set_platform(Platform::Terminal);
         base.set_key_bar(true);
         base.coarse_pointer = true;
         base.composer.insert(multi_line_draft);
         let base_lines = buffer_lines(&render(&mut base, w, h));
 
         let mut app = App::demo();
-        app.set_platform(Platform::Browser);
+        app.set_platform(Platform::Terminal);
         app.set_key_bar(true);
         app.coarse_pointer = true;
         app.composer.insert(multi_line_draft);
