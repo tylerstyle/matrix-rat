@@ -86,6 +86,8 @@ for target in $targets; do
   # nothing after it), pictures decode for longer; everything else is quick.
   case "$target" in
     images) timeout=10 max_len=65536 ;;
+    # Twelve small frames at most, made twice over; and a second is all they are given.
+    animation) timeout=5 max_len=65536 ;;
     highlight) timeout=5 max_len=16384 ;;
     syntax_pack) timeout=5 max_len=65536 ;;
     addresses) timeout=2 max_len=4096 ;;

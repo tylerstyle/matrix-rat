@@ -52,6 +52,8 @@ pub const TARGETS: &[(&str, Check)] = &[
     ("edit_marks", edit_marks),
     ("webm_opus", webm_opus),
     #[cfg(not(target_family = "wasm"))]
+    ("animation", animation),
+    #[cfg(not(target_family = "wasm"))]
     ("osc11", osc11),
 ];
 
@@ -526,6 +528,161 @@ fn decoded(bytes: &[u8], max: (u32, u32)) {
             max.1
         );
     }
+}
+
+/// The limits of [`animation`]: small, so that many files are tried in a second. The time
+/// is looked at between frames; `fuzz/run.sh` has a limit for the whole.
+#[cfg(not(target_family = "wasm"))]
+const FEW_FRAMES: crate::images::animation::Caps = crate::images::animation::Caps {
+    frames: 12,
+    bytes: 1024 * 1024,
+    canvas: 256 * 256,
+    time: std::time::Duration::from_secs(1),
+};
+
+/// The frames of the file after the first byte, which says how many cells of which size it
+/// is shown in, and whether the terminal takes compressed data; and their size in pixels.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn frames_of(
+    data: &[u8],
+) -> Option<(
+    Result<crate::images::Animation, crate::images::Refused>,
+    (u32, u32),
+)> {
+    use crate::images::{Graphics, Job, Protocol};
+    let (&choice, file) = data.split_first()?;
+    let pick = |all: [(u16, u16); 4], choice: u8| all[usize::from(choice % 4)];
+    let size = pick([(1, 1), (3, 2), (7, 3), (20, 10)], choice);
+    let font = pick([(8, 16), (10, 20), (9, 19), (17, 34)], choice / 4);
+    let protocol = Protocol::Kitty {
+        compress: choice / 16 % 2 == 1,
+        animate: true,
+    };
+    let job = Job {
+        id: 7,
+        size,
+        graphics: Graphics {
+            protocol: Some(protocol),
+            font,
+        },
+    };
+    let shown = |cells: u16, cell: u16| u32::from(cells) * u32::from(cell);
+    let shown = (shown(size.0, font.0), shown(size.1, font.1));
+    let made = crate::images::animation::prepare_within(file, job, FEW_FRAMES);
+    Some((made, shown))
+}
+
+/// A picture that moves (GIF, WebP, APNG), made into what the terminal is sent: no more
+/// frames and bytes than the limits allow and than are counted, all of one size, none
+/// smaller than half of what is shown; and nothing but whole escape sequences, each within
+/// what the protocol allows, whose data are the pixels they announce.
+#[cfg(not(target_family = "wasm"))]
+pub fn animation(data: &[u8]) {
+    let Some((Ok(animation), shown)) = frames_of(data) else {
+        return;
+    };
+    let count = animation.frame_count();
+    assert!(
+        count >= 2 && count <= FEW_FRAMES.frames,
+        "an animation of {count} frames"
+    );
+    assert!(
+        animation.bytes() <= FEW_FRAMES.bytes,
+        "an animation of {} bytes",
+        animation.bytes()
+    );
+    let first = animation.first_cell();
+    let start = first.find("\x1b_G").expect("a first frame without data");
+    let (width, height) = check_transmission(&first[start..], "a=T", true);
+    assert!(
+        width <= shown.0 && height <= shown.1 && width * 2 >= shown.0 && height * 2 >= shown.1,
+        "frames of {width}x{height} pixels for {}x{}",
+        shown.0,
+        shown.1
+    );
+    let mut later = 0;
+    for frame in animation.later_frames() {
+        later += 1;
+        let text = text_of(frame).expect("a frame that is no text");
+        assert_eq!(
+            check_transmission(text, "a=f", false),
+            (width, height),
+            "a frame of another size than the first"
+        );
+    }
+    assert_eq!(later + 1, count, "another number of frames than is said");
+    assert_eq!(
+        (width * height * 4) as usize * count,
+        animation.bytes(),
+        "another amount of memory than is said"
+    );
+}
+
+/// The escape sequences of one frame, with what is drawn after them (`text`) or nothing.
+/// Returns the size its pixels have.
+#[cfg(not(target_family = "wasm"))]
+fn check_transmission(sequences: &str, action: &str, text: bool) -> (u32, u32) {
+    use std::io::Read;
+
+    use base64::Engine;
+
+    let mut head: Option<HashMap<&str, &str>> = None;
+    let mut data = String::new();
+    let mut more = true;
+    let mut rest = sequences;
+    while let Some(sequence) = rest.strip_prefix("\x1b_G") {
+        assert!(more, "a sequence after the last one of its frame");
+        let (sequence, after) = sequence
+            .split_once("\x1b\\")
+            .expect("a sequence that does not end");
+        let (keys, body) = sequence.split_once(';').expect("a sequence without data");
+        assert!(body.len() <= 4096, "{} characters at once", body.len());
+        let keys: HashMap<&str, &str> = keys
+            .split(',')
+            .map(|key| key.split_once('=').expect("a key without a value"))
+            .collect();
+        assert_eq!(keys.get("q"), Some(&"2"), "the terminal would answer");
+        more = keys.get("m") == Some(&"1");
+        head.get_or_insert(keys);
+        data.push_str(body);
+        rest = after;
+    }
+    assert!(!more, "a frame without an end");
+    assert!(
+        !rest.contains('\x1b') && (text || rest.is_empty()),
+        "something else after a frame"
+    );
+    let head = head.expect("a frame without a sequence");
+    let number = |key: &str| {
+        let value = head.get(key).and_then(|value| value.parse::<i32>().ok());
+        value.and_then(|value| u32::try_from(value).ok())
+    };
+    assert_eq!(
+        head.get("a").map(|what| format!("a={what}")),
+        Some(action.to_owned())
+    );
+    assert_eq!(number("i"), Some(7), "a frame of another picture");
+    assert!(
+        action == "a=T" || number("z") > Some(0),
+        "a frame without a time"
+    );
+    let size = (number("s").unwrap_or(0), number("v").unwrap_or(0));
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .expect("data that are not base64");
+    let most = (size.0 * size.1 * 4) as usize;
+    let pixels = if head.get("o") == Some(&"z") {
+        let mut unpacked = Vec::new();
+        flate2::read::ZlibDecoder::new(&raw[..])
+            .take(most as u64 + 1)
+            .read_to_end(&mut unpacked)
+            .expect("data that cannot be unpacked");
+        unpacked.len()
+    } else {
+        raw.len()
+    };
+    assert_eq!(pixels, most, "other pixels than are said");
+    size
 }
 
 /// F15: the blurred preview a sender puts with a picture: what passes is as long as its

@@ -7,6 +7,7 @@ no Rust needed):
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import shutil
 import stat
@@ -209,6 +210,17 @@ class RunScript(unittest.TestCase):
                 f"fuzz run {FLAGS} beta fuzz/work/beta fuzz/corpus/beta",
             ],
         )
+
+
+class AnimationSeeds(unittest.TestCase):
+    def test_the_seeds_are_what_their_script_makes(self) -> None:
+        here = Path(__file__).resolve().parent
+        spec = importlib.util.spec_from_file_location("animation_seeds", here / "animation_seeds.py")
+        made = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(made)
+        folder = here / "corpus" / "animation"
+        kept = {path.name: path.read_bytes() for path in folder.iterdir()}
+        self.assertEqual(made.seeds(), kept)
 
 
 if __name__ == "__main__":
