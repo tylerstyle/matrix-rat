@@ -377,10 +377,7 @@ pub fn draw_emote(
     covered: bool,
 ) {
     if images.browser_emotes() {
-        if images.place_emote(url, area, covered) {
-            let guard = clear_browser_cells(frame, theme, area, true, None);
-            images.set_last_avatar_guard(guard);
-        }
+        draw_emote_clipped(frame, images, theme, url, area, 0, area.height, covered);
         return;
     }
     // Where its data was painted over in the last frame, a copy does not carry it
@@ -413,6 +410,26 @@ pub fn draw_emote(
         .is_some_and(|cell| cell.symbol().starts_with('\x1b'));
     if pending && carries_data {
         images.sent_emote(url, cells, area.x, area.y);
+    }
+}
+
+/// Places a browser custom emoji tile with vertical scroll clipping (`skip` and
+/// `total_rows`), clearing the cells underneath so transparent pixels expose the row
+/// background cleanly.
+#[expect(clippy::too_many_arguments, reason = "internal frame drawing helper")]
+pub(super) fn draw_emote_clipped(
+    frame: &mut Frame,
+    images: &mut ImageStore,
+    theme: &Theme,
+    url: &str,
+    area: Rect,
+    skip: u16,
+    total_rows: u16,
+    covered: bool,
+) {
+    if images.place_emote_clipped(url, area, skip, total_rows, covered) {
+        let guard = clear_browser_cells(frame, theme, area, true, None);
+        images.set_last_avatar_guard(guard);
     }
 }
 

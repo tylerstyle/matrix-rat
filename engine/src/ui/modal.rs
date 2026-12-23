@@ -2057,13 +2057,23 @@ pub(crate) fn category_bar_layout(
 
 fn emoji(frame: &mut Frame, app: &mut App, area: Rect, picker: &mut EmojiPicker) {
     // On the browser, the native HTML `#emoji-overlay` replaces the ASCII box; keep the
-    // dimmed backdrop, swallow clicks outside, and keep requesting custom pack pictures.
+    // dimmed backdrop, swallow clicks outside, and request only the custom pack pictures
+    // reported as visible (or near view) by the browser DOM.
     if app.platform.is_browser() {
         super::dim_backdrop(frame, app, area, None);
         app.hits.add(area, HitId::Backdrop);
-        if !picker.custom.is_empty() {
-            app.images
-                .request_emotes(picker.custom.iter().map(|c| c.url.as_str()));
+        if let Some(visible) = &picker.browser_visible_emotes {
+            app.images.request_emotes(
+                visible
+                    .iter()
+                    .take(crate::modal::MAX_BROWSER_PICKER_EMOTE_REQUESTS)
+                    .filter_map(|&idx| {
+                        let Pick::Custom(at) = picker.results.get(idx).copied()? else {
+                            return None;
+                        };
+                        Some(picker.custom.get(at)?.url.as_str())
+                    }),
+            );
         }
         return;
     }

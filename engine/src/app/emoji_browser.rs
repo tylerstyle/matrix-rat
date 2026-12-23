@@ -140,15 +140,6 @@ impl<'a> BrowserEmojiState<'a> {
             }
         }
     }
-
-    /// Whether result `index` belongs to a stable `m.room.image_pack` pack whose global
-    /// toggle can be flipped with `Tab`.
-    pub fn can_toggle_global_at(&self, index: usize) -> bool {
-        matches!(
-            self.picker.results.get(index),
-            Some(Pick::Custom(at)) if self.picker.pack_target_of(*at).is_some()
-        )
-    }
 }
 
 impl App {
@@ -249,6 +240,22 @@ impl App {
         }
     }
 
+    /// Records which custom emoji result indices are currently visible in (or near) the
+    /// browser picker viewport, capped at [`crate::modal::MAX_BROWSER_PICKER_EMOTE_REQUESTS`].
+    /// Marks the app dirty only when the canonical index set changed.
+    pub fn set_browser_visible_emotes(&mut self, mut indices: Vec<usize>) {
+        let Some(Modal::Emoji(picker)) = &mut self.modal else {
+            return;
+        };
+        indices.sort_unstable();
+        indices.dedup();
+        indices.truncate(crate::modal::MAX_BROWSER_PICKER_EMOTE_REQUESTS);
+        if picker.browser_visible_emotes.as_deref() != Some(indices.as_slice()) {
+            picker.browser_visible_emotes = Some(indices);
+            self.dirty = true;
+        }
+    }
+
     /// Picks result `index` in the open emoji picker (react closes always; compose stays
     /// open when `keep_open` is `true`).
     pub fn emoji_pick(&mut self, index: usize, keep_open: bool) {
@@ -256,34 +263,21 @@ impl App {
         self.dirty = true;
     }
 
-    /// Toggles the global `[● all rooms]` flag for pack section `section_idx`.
-    pub fn emoji_toggle_pack_global(&mut self, section_idx: usize) {
-        self.toggle_emoji_pack_at_section(section_idx);
-        self.dirty = true;
-    }
-
-    /// Toggles the global `[● all rooms]` flag for the pack containing result `index`.
-    pub fn emoji_toggle_pack_at_result(&mut self, index: usize) {
+    /// Picks result `index` only if the picker's revision still matches `rev`, dropping
+    /// stale browser clicks/Enter presses that raced with a live pack update or refilter.
+    pub fn emoji_pick_at(&mut self, index: usize, rev: u64, keep_open: bool) {
         let Some(Modal::Emoji(picker)) = &self.modal else {
             return;
         };
-        let Some(Pick::Custom(at)) = picker.results.get(index).copied() else {
+        if picker.browse_rev() != rev {
             return;
-        };
-        let Some(sec_idx) = picker
-            .sections()
-            .iter()
-            .position(|s| s.range.contains(&index))
-        else {
-            if let Some((room_id, state_key, enabled)) = picker.pack_target_of(at) {
-                let target = (room_id.to_owned(), state_key.to_owned(), enabled);
-                self.toggle_emoji_pack_target_pub(Some(target));
-                self.dirty = true;
-            }
-            return;
-        };
-        let _ = at;
-        self.toggle_emoji_pack_at_section(sec_idx);
+        }
+        self.emoji_pick(index, keep_open);
+    }
+
+    /// Toggles the global `[● all rooms]` flag for pack section `section_idx`.
+    pub fn emoji_toggle_pack_global(&mut self, section_idx: usize) {
+        self.toggle_emoji_pack_at_section(section_idx);
         self.dirty = true;
     }
 
@@ -314,7 +308,7 @@ impl App {
                     }
                 });
                 if let Some((target, emoji)) = picked {
-                    self.react_with_quick_emoji_pub(&target, emoji);
+                    self.react_with_quick_emoji(&target, emoji);
                 }
                 self.dirty = true;
             }
@@ -395,12 +389,14 @@ mod tests {
         let state = app.browser_emoji_state().expect("emoji state");
         assert!(state.react_mode);
         let initial_rev = state.rev;
+        let stale_rev = initial_rev;
         let _ = state;
 
         app.emoji_set_query("rat".to_owned());
         let state = app.browser_emoji_state().expect("emoji state");
         assert!(state.is_searching);
         assert!(state.rev > initial_rev);
+        let search_rev = state.rev;
         let rat_idx = (0..state.item_len())
             .find(|&idx| {
                 matches!(
@@ -410,8 +406,12 @@ mod tests {
             })
             .expect("rat emoji in filtered results");
         let _ = state;
+        // Stale revision is ignored cleanly without closing or reacting.
+        app.emoji_pick_at(rat_idx, stale_rev, true);
+        assert!(app.browser_emoji_open());
+        assert!(app.rooms[0].messages[0].reactions.is_empty());
         // React mode always closes even if keep_open = true is passed.
-        app.emoji_pick(rat_idx, true);
+        app.emoji_pick_at(rat_idx, search_rev, true);
         assert!(!app.browser_emoji_open());
         assert!(
             app.rooms[0].messages[0]
@@ -424,7 +424,8 @@ mod tests {
         app.perform(Action::OpenEmoji);
         assert!(app.browser_emoji_open());
         app.emoji_set_query("rat".to_owned());
-        app.emoji_pick(0, true);
+        let compose_rev = app.browser_emoji_state().unwrap().rev;
+        app.emoji_pick_at(0, compose_rev, true);
         assert!(
             app.browser_emoji_open(),
             "keep_open keeps compose picker open"
@@ -432,5 +433,41 @@ mod tests {
         assert!(app.composer_text().contains('🐀'));
         app.emoji_close();
         assert!(!app.browser_emoji_open());
+    }
+
+    #[test]
+    fn browser_emoji_pick_ignores_stale_rev_after_pack_update() {
+        let mut app = App::demo();
+        app.set_platform(Platform::Browser);
+        app.perform(Action::OpenEmoji);
+        app.emoji_set_query("smoke".to_owned());
+        let rev_before = app.browser_emoji_state().unwrap().rev;
+        let mut catalog = crate::matrix::EmoteCatalog::default();
+        catalog.packs.push(crate::matrix::EmotePack {
+            id: "new-pack".into(),
+            room_id: Some("!pack:example.org".into()),
+            state_key: Some(String::new()),
+            name: "New Pack".into(),
+            is_enabled_globally: false,
+            emojis: vec![crate::matrix::CustomEmoji {
+                shortcode: "smoke".into(),
+                url: "mxc://example.org/smoke".into(),
+                body: None,
+                pack_name: "New Pack".into(),
+            }],
+            stickers: Vec::new(),
+        });
+        if let Some(Modal::Emoji(picker)) = &mut app.modal {
+            picker.set_custom(&catalog);
+        }
+        let rev_after = app.browser_emoji_state().unwrap().rev;
+        assert!(rev_after > rev_before);
+        let before_text = app.composer_text().to_owned();
+        app.emoji_pick_at(0, rev_before, false);
+        assert!(app.browser_emoji_open());
+        assert_eq!(app.composer_text(), before_text);
+        app.emoji_pick_at(0, rev_after, false);
+        assert!(!app.browser_emoji_open());
+        assert_ne!(app.composer_text(), before_text);
     }
 }

@@ -245,6 +245,9 @@ pub enum OsRequest {
         bytes: Vec<u8>,
         mime: &'static str,
         original: (u32, u32),
+        /// `true` crops square for avatars (`96×96`); `false` preserves aspect ratio for
+        /// custom emoji (`<= 128×128`).
+        crop: bool,
     },
     /// The browser's: sample a small RGBA buffer (`max` ceiling) from a decoded
     /// `ImageBitmap` for half-block rendering; answered with [`App::on_browser_image_rgba`].
@@ -436,6 +439,7 @@ impl std::fmt::Debug for OsRequest {
                 bytes,
                 mime,
                 original,
+                crop,
             } => {
                 return f
                     .debug_struct("DownscaleAvatar")
@@ -443,6 +447,7 @@ impl std::fmt::Debug for OsRequest {
                     .field("bytes_len", &bytes.len())
                     .field("mime", mime)
                     .field("original", original)
+                    .field("crop", crop)
                     .finish();
             }
             Self::SampleBitmapRgba { id, max } => {

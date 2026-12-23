@@ -418,15 +418,11 @@ impl App {
         ))
     }
 
-    pub(super) fn react_with_quick_emoji_pub(
+    pub(super) fn react_with_quick_emoji(
         &mut self,
         target: &MessageRef,
         emoji: &'static emojis::Emoji,
     ) {
-        self.react_with_quick_emoji(target, emoji);
-    }
-
-    fn react_with_quick_emoji(&mut self, target: &MessageRef, emoji: &'static emojis::Emoji) {
         let Some(index) = self.find_message(target) else {
             self.show_toast("That message has changed or is gone");
             return;

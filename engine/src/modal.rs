@@ -548,6 +548,10 @@ impl QuickReactPopup {
     }
 }
 
+/// Maximum number of visible custom emoji result indices the browser picker may report
+/// and request per frame (bounds downloads and memory even for huge packs).
+pub const MAX_BROWSER_PICKER_EMOTE_REQUESTS: usize = 96;
+
 #[derive(Clone)]
 pub struct EmojiPicker {
     /// Index and id of the message to react to; `None` inserts into the draft.
@@ -605,6 +609,9 @@ pub struct EmojiPicker {
     /// skin tone, or pack global toggles change (used by the browser HTML overlay to skip
     /// DOM work on steady frames).
     rev: u64,
+    /// Result indices of custom emoji currently in or near the browser picker viewport
+    /// (`None` until the browser DOM reports its first layout, requesting 0 emotes).
+    pub(crate) browser_visible_emotes: Option<Vec<usize>>,
     /// Counts `refilter()` calls so tests can verify `open()` filters once.
     #[cfg(test)]
     refilter_count: usize,
@@ -684,6 +691,7 @@ impl EmojiPicker {
             reveal_header: None,
             goal: None,
             rev: 0,
+            browser_visible_emotes: None,
             #[cfg(test)]
             refilter_count: 0,
         };
@@ -1324,6 +1332,7 @@ impl EmojiPicker {
         self.scroll = 0;
         self.goal = None;
         self.reveal_header = None;
+        self.browser_visible_emotes = None;
         self.rev = self.rev.wrapping_add(1);
     }
 

@@ -2050,6 +2050,7 @@ impl ImageStore {
                 bytes,
                 mime,
                 original,
+                crop: true,
             });
             return;
         }
@@ -2376,6 +2377,7 @@ impl ImageStore {
                 bytes,
                 mime,
                 original,
+                crop: false,
             });
             return;
         }
@@ -2384,6 +2386,7 @@ impl ImageStore {
         let id = self.next_avatar_id;
         self.next_avatar_id = self.next_avatar_id.wrapping_add(1).max(1);
         small.state = SmallState::BrowserReady { id };
+        small.used = self.frame;
         self.insert_browser_emote(id, BrowserAvatar { bytes, mime });
         self.evict_emotes();
         self.emote_rev += 1;
@@ -2407,6 +2410,7 @@ impl ImageStore {
                 let id = self.next_avatar_id;
                 self.next_avatar_id = self.next_avatar_id.wrapping_add(1).max(1);
                 small.state = SmallState::BrowserReady { id };
+                small.used = self.frame;
                 self.insert_browser_emote(id, BrowserAvatar { bytes, mime });
                 self.evict_emotes();
                 self.emote_rev += 1;
@@ -2440,7 +2444,21 @@ impl ImageStore {
 
     /// Records a square custom emoji placement for the current browser frame.
     /// Returns `true` when the emote is ready, not covered, and not in retry cooldown.
+    #[cfg(test)]
     pub fn place_emote(&mut self, url: &str, area: Rect, covered: bool) -> bool {
+        self.place_emote_clipped(url, area, 0, area.height, covered)
+    }
+
+    /// Records a custom emoji placement for the current browser frame, preserving `skip`
+    /// and `total_rows` so scrolled jumbo custom emoji clip cleanly via `#avatars` CSS.
+    pub fn place_emote_clipped(
+        &mut self,
+        url: &str,
+        area: Rect,
+        skip: u16,
+        total_rows: u16,
+        covered: bool,
+    ) -> bool {
         if !self.browser_emotes() || area.width == 0 || area.height == 0 {
             return false;
         }
@@ -2467,8 +2485,8 @@ impl ImageStore {
             y: area.y,
             width: area.width,
             height: area.height,
-            skip: 0,
-            total_rows: area.height,
+            skip,
+            total_rows: total_rows.max(area.height),
             kind: AvatarKind::Emote,
         });
         self.avatar_guards.push(BrowserAvatarGuard::default());
@@ -4614,8 +4632,14 @@ mod tests {
         assert!(!store.emote_ready(url_anim));
         let reqs = store.take_os_requests();
         let rescale_id = match reqs.as_slice() {
-            [OsRequest::DownscaleAvatar { id, .. }] => *id,
-            other => panic!("expected DownscaleAvatar for animated emote, got {other:?}"),
+            [
+                OsRequest::DownscaleAvatar {
+                    id, crop: false, ..
+                },
+            ] => *id,
+            other => {
+                panic!("expected DownscaleAvatar(crop=false) for animated emote, got {other:?}")
+            }
         };
         assert!(store.has_pending_avatar_rescale(rescale_id));
         assert!(store.on_browser_avatar_scaled(
@@ -4638,6 +4662,183 @@ mod tests {
         assert!(!store.emote_ready(url_anim));
         assert_eq!(store.emote_bytes_total, 0);
         assert!(store.avatar_placements().is_empty());
+    }
+
+    #[test]
+    fn browser_late_emote_arrival_refreshes_used_before_eviction() {
+        let png = b"\x89PNG\r\n\x1a\nlate".to_vec();
+
+        // 1. Direct `on_emote_bytes` arrival path into a full BROWSER_EMOTE_BYTES cache:
+        //    without `small.used = self.frame`, `late_url` (`used = 1`) would be evicted
+        //    immediately when its bytes push total past BROWSER_EMOTE_BYTES.
+        {
+            let mut store = ImageStore::new(Graphics::halfblocks());
+            store.set_platform(Platform::Browser);
+            let late_url = "mxc://example.org/late-direct";
+            store.begin_frame();
+            store.request_emotes([late_url]);
+            assert_eq!(store.take_emote_requests(), [late_url]);
+
+            let fill = vec![0x42u8; 64 * 1024];
+            for i in 0..BROWSER_EMOTE_ENTRIES - 2 {
+                let url = format!("mxc://example.org/fill-{i}");
+                store.frame = (i as u64) + 2;
+                store.request_emotes([url.as_str()]);
+                let _ = store.take_emote_requests();
+                store.on_emote_bytes(&url, fill.clone(), "image/png", (32, 32));
+            }
+            // One 128 KiB scaled entry fills total to exactly BROWSER_EMOTE_BYTES (16 MiB)
+            // while keeping total entries at BROWSER_EMOTE_ENTRIES (256).
+            let extra_url = "mxc://example.org/fill-extra";
+            store.frame = (BROWSER_EMOTE_ENTRIES as u64) + 10;
+            store.request_emotes([extra_url]);
+            let _ = store.take_emote_requests();
+            store.on_emote_bytes(extra_url, b"GIF89a-anim".to_vec(), "image/gif", (64, 64));
+            let reqs = store.take_os_requests();
+            let [OsRequest::DownscaleAvatar { id: extra_id, .. }] = reqs.as_slice() else {
+                panic!("expected DownscaleAvatar for fill-extra");
+            };
+            assert!(
+                store.on_browser_avatar_scaled(
+                    *extra_id,
+                    Ok((vec![0x43u8; 128 * 1024], "image/png"))
+                )
+            );
+            assert_eq!(store.emotes.len(), BROWSER_EMOTE_ENTRIES);
+            assert_eq!(store.emote_bytes_total, BROWSER_EMOTE_BYTES);
+
+            // Late arrival pushes total to 16 MiB + 64 KiB, forcing byte eviction.
+            store.frame = (BROWSER_EMOTE_ENTRIES as u64) + 50;
+            store.on_emote_bytes(late_url, fill, "image/png", (32, 32));
+            assert!(
+                store.emote_ready(late_url),
+                "late direct emote must refresh used before evict_emotes()"
+            );
+            assert!(store.emotes.len() <= BROWSER_EMOTE_ENTRIES);
+            assert!(store.emote_bytes_total <= BROWSER_EMOTE_BYTES);
+        }
+
+        // 2. Async `finish_browser_emote_scale` arrival path into a full byte budget cache.
+        {
+            let mut store = ImageStore::new(Graphics::halfblocks());
+            store.set_platform(Platform::Browser);
+            let late_url = "mxc://example.org/late-scaled";
+            store.begin_frame();
+            store.request_emotes([late_url]);
+            let _ = store.take_emote_requests();
+            store.on_emote_bytes(late_url, b"GIF89a-anim".to_vec(), "image/gif", (64, 64));
+            let reqs = store.take_os_requests();
+            let [OsRequest::DownscaleAvatar { id: scale_id, .. }] = reqs.as_slice() else {
+                panic!("expected DownscaleAvatar");
+            };
+            let scale_id = *scale_id;
+
+            // Fill to BROWSER_EMOTE_BYTES with 2 MiB scaled PNGs across earlier frames
+            // (stays far below BROWSER_EMOTE_ENTRIES so eviction is purely byte-driven).
+            let chunk = vec![1u8; 2 * 1024 * 1024];
+            for i in 0..8usize {
+                let url = format!("mxc://example.org/big-{i}");
+                store.frame = (i as u64) + 2;
+                store.request_emotes([url.as_str()]);
+                let _ = store.take_emote_requests();
+                store.on_emote_bytes(&url, b"GIF89a-anim".to_vec(), "image/gif", (64, 64));
+                let reqs = store.take_os_requests();
+                let [OsRequest::DownscaleAvatar { id: cid, .. }] = reqs.as_slice() else {
+                    panic!("expected DownscaleAvatar for big-{i}");
+                };
+                assert!(store.on_browser_avatar_scaled(*cid, Ok((chunk.clone(), "image/png"))));
+            }
+            assert_eq!(store.emote_bytes_total, BROWSER_EMOTE_BYTES);
+
+            // Scaled emote arrives on frame 50: must evict an older 2 MiB entry and survive!
+            store.frame = 50;
+            assert!(store.on_browser_avatar_scaled(scale_id, Ok((png, "image/png"))));
+            assert!(
+                store.emote_ready(late_url),
+                "late scaled emote must refresh used before evict_emotes()"
+            );
+            assert!(store.emote_bytes_total <= BROWSER_EMOTE_BYTES);
+        }
+    }
+
+    #[test]
+    fn browser_picker_with_1000_custom_emoji_respects_cache_and_request_bounds() {
+        use crate::action::Action;
+        use crate::matrix::{CustomEmoji, EmoteCatalog, EmotePack};
+        use crate::modal::{MAX_BROWSER_PICKER_EMOTE_REQUESTS, Modal};
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut app = crate::app::App::demo();
+        app.set_platform(Platform::Browser);
+        let mut catalog = EmoteCatalog::default();
+        let emojis: Vec<CustomEmoji> = (0..1000)
+            .map(|i| CustomEmoji {
+                shortcode: format!("e{i}"),
+                url: format!("mxc://example.org/e{i}"),
+                body: None,
+                pack_name: "Huge".into(),
+            })
+            .collect();
+        catalog.packs.push(EmotePack {
+            id: "huge-pack".into(),
+            room_id: Some("!huge:example.org".into()),
+            state_key: Some(String::new()),
+            name: "Huge".into(),
+            is_enabled_globally: false,
+            emojis,
+            stickers: Vec::new(),
+        });
+        app.perform(Action::OpenEmoji);
+        if let Some(Modal::Emoji(picker)) = &mut app.modal {
+            picker.set_custom(&catalog);
+        }
+        let custom_indices: Vec<usize> = {
+            let Some(Modal::Emoji(picker)) = &app.modal else {
+                panic!("picker open");
+            };
+            (0..picker.results.len())
+                .filter(|&i| matches!(picker.results[i], crate::modal::Pick::Custom(_)))
+                .collect()
+        };
+        assert_eq!(custom_indices.len(), 1000);
+
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        // Before the browser reports visible tiles, zero custom emoji are requested.
+        term.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        assert!(app.images.take_emote_requests().is_empty());
+
+        // Slide a 64-tile visible window across all 1,000 custom emoji, answering every
+        // request with a 64 KiB PNG (64 MiB total across the pack > 16 MiB budget).
+        let payload = vec![0x42u8; 64 * 1024];
+        let mut seen_requests = 0usize;
+        for start in (0..1000).step_by(32) {
+            let end = (start + 64).min(1000);
+            let window = custom_indices[start..end].to_vec();
+            app.set_browser_visible_emotes(window);
+            // Pump enough frames for EMOTE_IN_FLIGHT batches to drain.
+            for _ in 0..12 {
+                term.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+                let reqs = app.images.take_emote_requests();
+                assert!(reqs.len() <= MAX_BROWSER_PICKER_EMOTE_REQUESTS);
+                if reqs.is_empty() {
+                    break;
+                }
+                seen_requests += reqs.len();
+                for url in reqs {
+                    app.images
+                        .on_emote_bytes(&url, payload.clone(), "image/png", (64, 64));
+                }
+                assert!(app.images.emote_bytes_by_id.len() <= BROWSER_EMOTE_ENTRIES);
+                assert!(app.images.emote_bytes_total <= BROWSER_EMOTE_BYTES);
+            }
+        }
+        assert!(
+            seen_requests > 100,
+            "expected sliding window to fetch emotes"
+        );
+        assert!(app.images.emote_bytes_by_id.len() <= BROWSER_EMOTE_ENTRIES);
+        assert!(app.images.emote_bytes_total <= BROWSER_EMOTE_BYTES);
     }
 
     #[test]
@@ -4930,11 +5131,12 @@ mod tests {
             OsRequest::DownscaleAvatar {
                 id: scale_id,
                 original,
+                crop: true,
                 ..
             },
         ] = reqs.as_slice()
         else {
-            panic!("expected DownscaleAvatar, got {reqs:?}");
+            panic!("expected DownscaleAvatar(crop=true), got {reqs:?}");
         };
         assert_eq!(*original, (2048, 2048));
         let scale_id = *scale_id;
@@ -5470,11 +5672,13 @@ mod tests {
             bytes: vec![0xDD; 77],
             mime: "image/webp",
             original: (2048, 2048),
+            crop: true,
         };
         let scale_dbg = format!("{req_scale:?}");
         assert!(scale_dbg.contains("DownscaleAvatar"), "{scale_dbg}");
         assert!(scale_dbg.contains("bytes_len: 77"), "{scale_dbg}");
         assert!(scale_dbg.contains("image/webp"), "{scale_dbg}");
+        assert!(scale_dbg.contains("crop: true"), "{scale_dbg}");
         assert!(!scale_dbg.contains("221"), "{scale_dbg}"); // 0xDD
 
         let req_rel = OsRequest::ReleaseImages(vec![7, 8]);
