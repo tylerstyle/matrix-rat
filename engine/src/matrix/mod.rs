@@ -3673,7 +3673,7 @@ impl Worker {
         );
         let mut own_members = notify::OwnMembers::default();
         let mut previews = Previews::default();
-        let mut verifier = verify::Verifier::start(client, self.events.clone());
+        let mut verifier = verify::Verifier::start(client, &active.crypto, self.events.clone());
         if caught_up_at_start {
             verifier.caught_up();
         }

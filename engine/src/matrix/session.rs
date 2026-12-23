@@ -288,7 +288,7 @@ pub(super) async fn offline_client_tracked(
         matrix_sdk::SqliteMediaStore::open_with_config(&config),
         matrix_sdk::SqliteCryptoStore::open_with_config(&config),
     );
-    let (stores, crypto) = match (state, events, media, crypto) {
+    let (stores, handle) = match (state, events, media, crypto) {
         (Ok(state), Ok(events), Ok(media), Ok(crypto)) => {
             let (crypto, handle) = CryptoHandle::share(crypto);
             let stores = matrix_sdk::config::StoreConfig::new(
@@ -309,29 +309,25 @@ pub(super) async fn offline_client_tracked(
             };
         }
     };
-    let client = Client::builder()
+    // Only one process ever opens a profile's stores: the app and `serve` take the profile
+    // lock (`lock.rs`) before any store is opened, and the agent clients open none. The
+    // SDK's default lock between processes would renew a lease in SQLite every 50 ms for as
+    // long as the encryption sync holds it, so even at rest it writes 20 times a second and
+    // keeps blocking threads awake.
+    let builder = Client::builder()
         .homeserver_url(homeserver)
         .request_config(super::requests::config())
-        .store_config(stores)
         .search_index_store(
             matrix_sdk::search_index::SearchIndexStoreKind::EncryptedDirectory(
                 paths.search_dir(),
                 passphrase.to_owned(),
             ),
         )
-        // Only one process ever opens a profile's stores: the app and `serve` take the
-        // profile lock (`lock.rs`) before any store is opened, and the agent clients open
-        // none. The SDK's default lock between processes would renew a lease in SQLite
-        // every 50 ms for as long as the encryption sync holds it, so even at rest it
-        // writes 20 times a second and keeps blocking threads awake.
-        .cross_process_store_config(
-            matrix_sdk_base::cross_process_lock::CrossProcessLockConfig::SingleProcess,
-        )
         .with_encryption_settings(encryption_settings())
-        .with_threading_support(super::threads::SUPPORT)
         .with_enable_automatic_back_pagination(back_pagination)
-        .handle_refresh_tokens()
-        .build()
+        .handle_refresh_tokens();
+    let (client, crypto) = handle
+        .build(builder, stores)
         .await
         .context(STORES_NOT_OPENED)?;
     if let Some(slot) = slot {
