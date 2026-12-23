@@ -17820,17 +17820,10 @@ if (part("browser-crash-safety")) {
           audioPlayingBefore = !appAudio.paused;
         }
         const fld = document.getElementById('field');
-        let sec = document.getElementById('field-secret');
+        const sec = document.getElementById('field-secret');
         const vo = document.getElementById('video-overlay');
+        const hadSecretBefore = !!sec;
         if (fld) fld.hidden = false;
-        // Normal login keeps #field-secret detached until Password is focused; mount one
-        // here solely to exercise the trap handler's secret wipe path.
-        if (!sec && fld) {
-          sec = document.createElement('input');
-          sec.id = 'field-secret';
-          sec.type = 'password';
-          fld.appendChild(sec);
-        }
         if (sec) { sec.hidden = false; sec.value = 'CANARY_H4_SECRET'; sec.focus(); }
         if (vo) vo.hidden = false;
         window.dispatchEvent(new ErrorEvent("error", {
@@ -17847,7 +17840,9 @@ if (part("browser-crash-safety")) {
           noteText: document.getElementById('overlay-note')?.textContent || '',
           stored: localStorage.getItem('mr.crash_note') || '',
           fieldHidden: !!document.getElementById('field')?.hidden,
-          secretVal: document.getElementById('field-secret')?.value ?? 'x',
+          hadSecretBefore,
+          secretVal: sec?.value ?? 'x',
+          secretDetached: !document.getElementById('field-secret') && sec?.isConnected === false,
           videoHidden: !!document.getElementById('video-overlay')?.hidden,
           resetHiddenNoSession: !!document.getElementById('overlay-reset-cache')?.hidden,
           crashLoop: sessionStorage.getItem('mr.crash_loop') || '',
@@ -17869,10 +17864,11 @@ if (part("browser-crash-safety")) {
         trapRes.audioDetached && trapRes.audioPlayingBefore && trapRes.audioPausedAfter &&
         trapRes.overlayShown && trapRes.noteText.includes("where: wasm-oom-or-trap\n") &&
         trapRes.stored === trapRes.noteText && noCanary &&
-        trapRes.fieldHidden && trapRes.secretVal === "" && trapRes.videoHidden &&
+        trapRes.fieldHidden && trapRes.hadSecretBefore && trapRes.secretVal === "" &&
+        trapRes.secretDetached && trapRes.videoHidden &&
         trapRes.resetHiddenNoSession && /^[0-9]+$/.test(trapRes.crashLoop) &&
         tabBStarted && tabBElapsed < 15000,
-        `before=${JSON.stringify(beforeLocks)}, after=${JSON.stringify(afterLocks)}, detached=${trapRes.audioDetached}, audio=${trapRes.audioPlayingBefore}->${trapRes.audioPausedAfter}, tabB=${tabBStarted} (${tabBElapsed}ms)`);
+        `before=${JSON.stringify(beforeLocks)}, after=${JSON.stringify(afterLocks)}, detached=${trapRes.audioDetached}, audio=${trapRes.audioPlayingBefore}->${trapRes.audioPausedAfter}, overlay=${trapRes.overlayShown}, storedMatch=${trapRes.stored === trapRes.noteText}, noCanary=${noCanary}, fieldHidden=${trapRes.fieldHidden}, sec=${trapRes.hadSecretBefore}/${JSON.stringify(trapRes.secretVal)}/detached=${trapRes.secretDetached}, videoHidden=${trapRes.videoHidden}, resetHidden=${trapRes.resetHiddenNoSession}, loop=${JSON.stringify(trapRes.crashLoop)}, tabB=${tabBStarted} (${tabBElapsed}ms)`);
     } finally {
       if (tabB) await tabB.close().catch(() => {});
       await tabA.close().catch(() => {});
