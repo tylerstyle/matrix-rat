@@ -3289,7 +3289,10 @@ pub(super) mod tests {
 
     /// A plain SDK client logged in to the account, which it sets up cross-signing for,
     /// syncing in the background.
-    async fn plain_login(name: &str, password: &str) -> (Client, JoinHandle<()>) {
+    pub(in crate::matrix) async fn plain_login(
+        name: &str,
+        password: &str,
+    ) -> (Client, JoinHandle<()>) {
         use matrix_sdk::config::SyncSettings;
         let client = Client::builder()
             .homeserver_url(homeserver())
@@ -3384,34 +3387,21 @@ pub(super) mod tests {
         }
     }
 
-    /// Other people verify a matrix-rat user in a direct chat: the request names us and
-    /// is accepted; a second person asking meanwhile is declined (not left waiting);
-    /// the comparison ends with each side trusting the other.
-    /// `cargo test other_people -- --ignored --nocapture`
-    #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "needs a local homeserver"]
-    async fn other_people_verify_in_a_direct_chat() {
+    /// The worker `u` accepts the invitations to these rooms.
+    pub(in crate::matrix) async fn accept_invitations(
+        u: &MatrixHandle,
+        u_events: &mut crate::matrix::MatrixEventRx,
+        rooms: &std::collections::HashSet<String>,
+    ) {
         use std::collections::HashSet;
 
         use crate::matrix::RoomCategory;
 
-        trace();
-        let (name, password) = new_account("ratpeer").await;
-        let root = std::env::temp_dir().join(format!("matrix-rat-{name}"));
-        let (u, mut u_events) = first_device(&root, &name, &password).await;
-        let (v, v_sync) = plain_client("ratpeerv").await;
-        let (w, w_sync) = plain_client("ratpeerw").await;
-        let server = v.user_id().unwrap().server_name().to_owned();
-        let u_id = UserId::parse(format!("@{name}:{server}")).unwrap();
-        let chats: HashSet<String> =
-            [direct_chat(&v, &u_id).await, direct_chat(&w, &u_id).await].into();
-
-        // matrix-rat accepts both invitations.
         let mut asked = HashSet::new();
         let mut joined = HashSet::new();
-        wait_for(&mut u_events, "U in both chats", |e| {
-            if let MatrixEvent::Rooms(rooms) = e {
-                for room in rooms.iter().filter(|r| chats.contains(&r.id)) {
+        wait_for(u_events, "the invited one in the rooms", |e| {
+            if let MatrixEvent::Rooms(listed) = e {
+                for room in listed.iter().filter(|r| rooms.contains(&r.id)) {
                     if room.category == RoomCategory::Invite {
                         if asked.insert(room.id.clone()) {
                             u.send(MatrixCmd::Join {
@@ -3423,15 +3413,21 @@ pub(super) mod tests {
                     }
                 }
             }
-            joined.len() == 2
+            joined.len() == rooms.len()
         })
         .await;
+    }
 
-        // V asks. U may not know V's device yet and then ignores it: ask again.
-        let mut v_request = None;
-        let mut u_flow = None;
+    /// `v` asks the worker of `u_id` for verification, until the worker has seen it: it
+    /// may not know V's device yet and then ignores the request. Returns the request and
+    /// the worker's number for it.
+    async fn ask_worker(
+        v: &Client,
+        u_id: &UserId,
+        u_events: &mut crate::matrix::MatrixEventRx,
+    ) -> (VerificationRequest, u64) {
         for _ in 0..4 {
-            let request = request_user(&v, &u_id).await;
+            let request = request_user(v, u_id).await;
             let seen = tokio::time::timeout(Duration::from_secs(10), async {
                 loop {
                     match u_events.recv().await.expect("worker stopped") {
@@ -3447,16 +3443,68 @@ pub(super) mod tests {
                     assert_eq!(update.stage, VerifyStage::Requested);
                     assert!(!update.own);
                     assert_eq!(update.peer, v.user_id().unwrap().as_str());
-                    u_flow = Some(update.flow);
-                    v_request = Some(request);
-                    break;
+                    return (request, update.flow);
                 }
                 Err(_) => {
                     let _ = request.cancel().await;
                 }
             }
         }
-        let (v_request, u_flow) = (v_request.expect("U never saw V's request"), u_flow.unwrap());
+        panic!("U never saw V's request");
+    }
+
+    /// The worker `u` and the plain client `v` verify each other, in a direct chat made
+    /// for it: afterwards the account of `u` trusts what `v` sends.
+    pub(in crate::matrix) async fn verify_each_other(
+        u: &MatrixHandle,
+        u_events: &mut crate::matrix::MatrixEventRx,
+        u_id: &UserId,
+        v: &Client,
+    ) {
+        let chat = direct_chat(v, u_id).await;
+        accept_invitations(u, u_events, &[chat].into()).await;
+        let (request, flow) = ask_worker(v, u_id, u_events).await;
+        let answer = |answer| {
+            u.send(MatrixCmd::Verification(VerifyCmd::Answer { flow, answer }));
+        };
+        answer(Answer::Accept);
+        let requester = tokio::spawn(run_requester(request));
+        loop {
+            match next_update(u_events, "U").await.stage {
+                VerifyStage::Compare { .. } => answer(Answer::Match),
+                VerifyStage::Done => break,
+                VerifyStage::Cancelled { reason } => panic!("cancelled: {reason}"),
+                _ => {}
+            }
+        }
+        requester.await.expect("V failed");
+    }
+
+    /// Other people verify a matrix-rat user in a direct chat: the request names us and
+    /// is accepted; a second person asking meanwhile is declined (not left waiting);
+    /// the comparison ends with each side trusting the other.
+    /// `cargo test other_people -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver"]
+    async fn other_people_verify_in_a_direct_chat() {
+        use std::collections::HashSet;
+
+        trace();
+        let (name, password) = new_account("ratpeer").await;
+        let root = std::env::temp_dir().join(format!("matrix-rat-{name}"));
+        let (u, mut u_events) = first_device(&root, &name, &password).await;
+        let (v, v_sync) = plain_client("ratpeerv").await;
+        let (w, w_sync) = plain_client("ratpeerw").await;
+        let server = v.user_id().unwrap().server_name().to_owned();
+        let u_id = UserId::parse(format!("@{name}:{server}")).unwrap();
+        let chats: HashSet<String> =
+            [direct_chat(&v, &u_id).await, direct_chat(&w, &u_id).await].into();
+
+        // matrix-rat accepts both invitations.
+        accept_invitations(&u, &mut u_events, &chats).await;
+
+        // V asks.
+        let (v_request, u_flow) = ask_worker(&v, &u_id, &mut u_events).await;
 
         // W asks meanwhile: U is busy and says no, rather than leave W waiting. (Again
         // U may not know W's device at first.)

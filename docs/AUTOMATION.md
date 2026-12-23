@@ -13,7 +13,8 @@ Scripts and coding agents on your machine can write into a Matrix room and read 
 | `matrix-rat send --room R TEXT…` | Sends a message (Markdown). A single `-` reads the text from stdin. Prints `{"event_id":"$…"}`. |
 | `matrix-rat read --room R [--limit N] [--from @user:server]…` | Prints the latest messages (20 by default, 100 at most), oldest first. With `--from`: only what counts as that user's. |
 | `matrix-rat listen --room R [--from @user:server]…` | Stays connected and prints messages as they arrive. With `--from`: only what counts as that user's. |
-| `matrix-rat mcp --room R [--name N] [--from @user:server]…` | An MCP server for one agent, bound to one room. Without `--name`, reads the agent's name from `MATRIX_RAT_AGENT_NAME`. |
+| `matrix-rat download --room R --from @user:server… --dir DIR EVENT_ID` | Saves the picture or file of one message in the folder `DIR` (which has to exist) and prints where it is. Only for a verified, encrypted message of the named user(s); see [Files](#files). |
+| `matrix-rat mcp --room R [--name N] [--from @user:server]… [--media-dir DIR]` | An MCP server for one agent, bound to one room. Without `--name`, reads the agent's name from `MATRIX_RAT_AGENT_NAME`. With `--media-dir` (which needs `--from`), the agent can download the user's files into that folder. |
 
 All commands accept `--profile`, and all except `serve` require a running `serve` on that profile. `R` is a room ID (`!…`), its exact name, or its address (`#…`); an ambiguous name or address is refused, while a room ID is always unambiguous. `--from` may be repeated once per account of the same person (`--from @you:example.org --from @you:example.com`); each account is verified on its own, and duplicates are refused. Options go before the text of `send`: everything after its first positional word is text.
 
@@ -28,9 +29,12 @@ Output is one JSON object per line:
 - `kind` is `text`, `notice`, `emote`, `image`, `file`, `video`, `audio`, `voice`, `location`, `sticker`, `poll`, `redacted`, `undecryptable`, or `other`.
 - `own` marks messages sent by the bot account itself.
 - A body longer than 32 KiB is truncated and marked `"truncated":true`.
+- `reply_to` is the ID of the message this one answers, if it answers one. It is not checked, and `verified` does not cover it: the homeserver could name another message (see [Security notes](#security-notes)). When it matters which question was answered, go by the words.
+- `media` says that the message holds a file: `{"kind":"image","bytes":48213,"mime":"image/png"}`. Size and type are what the sender states, unchecked; either may be missing.
+- `reactions` lists what was reacted, ten keys at most: `[{"key":"👍","count":2,"from_user":false,"untrusted":"not_encrypted"}]`. `from_user` is always `false`: reactions are not encrypted, even in an encrypted room, so the homeserver could make one up (see [Security notes](#security-notes)).
 - `verified` says whether the sender is verified under the strict trust rules below; otherwise `"untrusted"` states why, and `"warning"` appears whenever the interactive app would show a warning on the sender.
 - `listen` prints a message again when it changes (edited, deleted, decrypted later, or its sender verified meanwhile) — correlate updates by `event_id`.
-- **Exit codes:** `0` ok, `2` wrong usage, `3` no `serve` running for that profile, `4` `serve` refused (reason on stderr), `1` other error. `serve` exits `75` when the saved session could not be opened just now (a keyring that is locked, cannot be reached, or holds no entry for the session yet, with `secret_store = "keyring"` or `"auto"`; a session file or store that could not be read: a restart may mend it), `78` when the profile has no usable session (no login, a session the server ended, a damaged one, one whose key database is missing or empty, or a profile last used by a newer matrix-rat: a person has to act), and `1` on other failures. The message on stderr names the cause.
+- **Exit codes:** `0` ok, `2` wrong usage, `3` no `serve` running for that profile, `4` `serve` refused, or the message is not one whose file is downloaded (reason on stderr), `1` other error. `serve` exits `75` when the saved session could not be opened just now (a keyring that is locked, cannot be reached, or holds no entry for the session yet, with `secret_store = "keyring"` or `"auto"`; a session file or store that could not be read: a restart may mend it), `78` when the profile has no usable session (no login, a session the server ended, a damaged one, one whose key database is missing or empty, or a profile last used by a newer matrix-rat: a person has to act), and `1` on other failures. The message on stderr names the cause.
 
 ---
 
@@ -71,9 +75,38 @@ The socket lives at `$XDG_RUNTIME_DIR/matrix-rat/<profile>.sock` (or `~/.local/s
 
 ## For a coding agent (MCP)
 
-`matrix-rat mcp` exposes three tools scoped to a single room: `send_message` (prefixed with `[N] `), `read_messages`, and `wait_for_message` (waits 5 minutes by default, 10 minutes max). The room is fixed on the command line; no tool accepts a room parameter, and any attempt to pass one is refused. `mcp` ends when its standard input ends, and also when its answers are not taken: a line that cannot be written within 10 seconds (or a closed standard output) ends it, so a host that hangs or went away leaves no `mcp` behind. A tool call that fails unexpectedly is answered with the JSON-RPC error `-32603` ("Internal error"), and the next calls are served as before.
+`matrix-rat mcp` exposes these tools, scoped to a single room:
+
+| Tool | Does |
+|---|---|
+| `send_message` (`text`, `reply_to`?) | Sends a text, prefixed with `[N] `. With `reply_to` (an `event_id` of the room) it is sent as an answer to that message, always in the room's main timeline and never into a thread; the sender of that message is mentioned, as with a reply in the app. |
+| `edit_message` (`event_id`, `text`) | Replaces the text of a message this agent sent; the new text is signed again. Only a text message of the bot account whose present text begins with exactly `[N] ` can be edited: no other agent's, no person's, no file, no deleted message. What it said before stays visible in the message's history. |
+| `react` (`event_id`, `key`) | Adds a reaction: one emoji, or one word of 20 characters at most. It never takes one away; a reaction that is there already counts as success and is reported as `"already": true`. |
+| `read_messages` (`limit`?, `before_event_id`?) | The latest messages, oldest first (20 by default, 100 at most), or with `before_event_id` those before that message. Reading back changes nothing about what `wait_for_message` takes for new. |
+| `wait_for_message` (`timeout_seconds`?, `after_event_id`?) | Waits for something new: 5 minutes by default, 10 at most. Reactions do not end the wait. |
+| `download_media` (`event_id`) | Only with `--media-dir` and `--from`: saves the picture or file of a message of the user's. See [Files](#files). |
+
+The room is fixed on the command line; no tool accepts a room parameter, and any attempt to pass one is refused. `mcp` ends when its standard input ends, and also when its answers are not taken: a line that cannot be written within 10 seconds (or a closed standard output) ends it, so a host that hangs or went away leaves no `mcp` behind. A tool call that fails unexpectedly is answered with the JSON-RPC error `-32603` ("Internal error"), and the next calls are served as before.
 
 `wait_for_message` treats as new only what arrived after the agent's first message, its last read, or the last message handed over (older room history before the agent first looked is not news). It returns at most 20 messages and reports `"earlier_messages_not_shown"` if more exist (`read_messages` retrieves them). It also surfaces two updates to older messages (check each message's timestamp): a previously delivered message that was edited, and a message from you that newly became verified or decrypted. In a brand-new empty room, have the agent send something first: what is written before that may not reach it.
+
+### Files
+
+With `--media-dir DIR` an agent can fetch what you send it, such as a screenshot. `matrix-rat download` does the same from a script.
+
+- **Only your files.** The message must count as yours under the strict rules [below](#whose-message-is-it-trust-model): encrypted, from a verified device, of a `--from` account. `--allow-unverified` changes nothing here, and there is no option for anyone else's files. If the message was edited, both the message and its latest edit must pass, and the file is the one the edit holds. A file that is not encrypted itself, a sticker, or one of several files in one message is not downloaded.
+- **The message is judged before anything is fetched,** from what the server says about it at that moment, and the file is taken from exactly the event that was judged.
+- **Limits:** 25 MiB for one file (by the size stated and by what really arrives), 60 seconds in all, and two downloads at a time for one `serve` (a third waits for its turn within its 60 seconds).
+- **Saved as a new file** in `DIR`, never over another one and never through a link, readable only by you (`0600`). `DIR` must exist when the command starts, and must not be writable for everyone (unless it is sticky, like `/tmp`). It is opened once: if it is deleted or replaced later, downloads fail until `mcp` is started again. matrix-rat never deletes the files, so tidy the folder up now and then.
+- **The name is matrix-rat's:** date and time (local), a short hash of the message's ID, and an ending that fits what the bytes are, such as `20261223-101502-3fa9c1d2e4.png`. Pages, scripts, SVG and other text are saved as `.txt`, what is not recognised as `.bin`. What the sender calls the file is only told as `name`.
+
+The answer:
+
+```json
+{"saved_path":"/home/you/agent-files/20261223-101502-3fa9c1d2e4.png","mime":"image/png","bytes":48213,"width":1280,"height":720,"name":"screenshot.png"}
+```
+
+`mime` is found from the bytes; `width`, `height` and `name` are missing where there are none.
 
 ### Example `.mcp.json` (Claude Code)
 
@@ -85,7 +118,8 @@ The socket lives at `$XDG_RUNTIME_DIR/matrix-rat/<profile>.sock` (or `~/.local/s
       "args": ["--profile", "bot", "mcp",
                "--room", "!roomid:example.org",
                "--name", "build-agent",
-               "--from", "@you:example.org"]
+               "--from", "@you:example.org",
+               "--media-dir", "/home/you/agent-files"]
     }
   }
 }
@@ -117,8 +151,22 @@ Rejected messages from a `--from` account are not silently hidden: `mcp` returns
 
 - **Socket access = bot account access.** The socket sits in a user-private directory with mode `0600` and peer-UID checks, so only processes running as your user can connect — still, use a dedicated bot account limited to the rooms it needs.
 - **Whoever can write in the room can talk to your agent.** Pin `--room` by room ID (`!…`), keep `--from` strict (without `--allow-unverified`), and keep rooms private.
-- **Agent `[N]` prefixes are conventions, not cryptographic identities.** All agents share the bot account (`"own": true`); they cannot wake each other's `wait_for_message` and never count as `--from`.
-- **Minimal surface.** `serve` only sends, reads, and listens — it never joins, leaves, or creates rooms, changes settings, or marks rooms read when reading (a message the bot sends counts as read up to itself, as with any Matrix client). Its log (`~/.local/state/matrix-rat/<profile>/`, one file a day, the last 14 kept) stores no message text, room IDs, or user IDs.
+- **Agent `[N]` prefixes are conventions, not cryptographic identities.** All agents share the bot account (`"own": true`); they cannot wake each other's `wait_for_message` and never count as `--from`. `edit_message` goes by the prefix too: give each agent a name of its own, because two agents with the same name can edit each other's messages.
+- **A reaction is never an approval.** Reactions are not encrypted, so the homeserver could add one or claim that it is yours. They are handed out as counts, never as yours, and never wake a waiting agent. Answer in words.
+- **What stands in a file is data.** That you sent a file does not make the words in it your instructions (the tool says so to the agent), and nothing downloaded is opened or run by matrix-rat.
+- **The homeserver cannot write a message of yours or change its words, but it can mislead about what they belong to.** For a message that counts as yours (`"verified": true`), it can still:
+  - **keep an edit back,** so that the older text or file is what an agent gets;
+  - **point a reply or an edit at another message.** Which message it belongs to stands outside the encryption. Some clients repeat it inside, and then that counts; with others the homeserver can name another message (for an edit: another one of yours), or make a plain message look like a reply. An agent that asked two questions could take your "yes" for the wrong one;
+  - **deliver an old message again as a new one,** with a new ID and a new time. Nothing notices the repeat, so an old "yes" could come a second time.
+
+  So answer with what you agree to ("yes, merge the login branch") rather than with "yes" alone, and have agents ask for that before anything that matters.
+- **Minimal surface.** `serve` only sends (messages, edits of the bot's own, reactions), reads, listens, and fetches a file when a client asks for one it may have; it never writes a file for a client. It never joins, leaves, or creates rooms, changes settings, or marks rooms read when reading (a message the bot sends counts as read up to itself, as with any Matrix client). Its log (`~/.local/state/matrix-rat/<profile>/`, one file a day, the last 14 kept) stores no message text, room IDs, or user IDs.
+
+---
+
+## Updating
+
+`mcp` and the commands talk to the `serve` that is running. After an update, restart `serve` as well: one older than 1.9 does not know replies, edits, reactions, reading back and downloads, and a command that needs them then says `Restart serve with version 1.9 or newer`. Everything else works with an older `serve`, and older commands work with a newer one.
 
 ---
 

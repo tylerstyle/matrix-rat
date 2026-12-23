@@ -15,11 +15,11 @@ use super::safe_name;
 static ACTIVE_PARTIALS: LazyLock<Mutex<HashSet<PathBuf>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 
-fn register_partial(path: &Path) {
+pub(crate) fn register_partial(path: &Path) {
     crate::locks::lock_or_recover(&ACTIVE_PARTIALS).insert(path.to_path_buf());
 }
 
-fn unregister_partial(path: &Path) {
+pub(crate) fn unregister_partial(path: &Path) {
     crate::locks::lock_or_recover(&ACTIVE_PARTIALS).remove(path);
 }
 
@@ -188,6 +188,16 @@ impl Drop for NewFile {
 
 /// The start of the name of a file being written (`.matrix-rat-<pid>-<nanos>-<attempt>.part`).
 const PARTIAL: &str = ".matrix-rat-";
+
+/// Such a name, for those who write such a file themselves (`agent::keep`):
+/// [`remove_leftovers`] knows it.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn partial_name(attempt: u32) -> String {
+    let nanos = crate::time::SystemTime::now()
+        .duration_since(crate::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    format!("{PARTIAL}{}-{nanos}-{attempt}.part", std::process::id())
+}
 
 /// Removes what a run of ours that was killed while writing left in `dir`: hidden
 /// `.part` files, which hold a decrypted attachment or archive. Only those of a process

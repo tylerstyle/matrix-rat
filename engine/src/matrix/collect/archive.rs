@@ -1577,6 +1577,10 @@ struct AggItem {
     unedited_kind: Option<Box<AggKind>>,
     in_reply_to: Option<OwnedEventId>,
     edited: bool,
+    /// How the edit that `kind` is taken from came: `Some(None)` for one in the clear,
+    /// `None` when the message is as it was sent.
+    /// Only the agent channel asks for it (`vouched`).
+    edit_info: Option<Option<Arc<EncryptionInfo>>>,
     /// Active reactions in `IndexMap::swap_remove` key order with O(1) updates.
     reactions: ReactionOrder,
     /// User who deleted this event (from `unsigned.redacted_because.sender` or a live
@@ -1606,6 +1610,7 @@ impl AggItem {
             unedited_kind: None,
             in_reply_to: None,
             edited: false,
+            edit_info: None,
             reactions: ReactionOrder::default(),
             redacted_by: None,
             thread_summary: None,
@@ -1674,6 +1679,7 @@ impl AggItem {
                 self.unedited_kind = None;
                 self.in_reply_to = None;
                 self.edited = false;
+                self.edit_info = None;
                 self.reactions.clear();
                 self.redacted_by = by;
             }
@@ -2623,6 +2629,7 @@ fn apply_winning_edit(
             (base, _) => base,
         };
         item.edited = false;
+        item.edit_info = None;
     }
 
     let winner = match (best_standalone, valid_bundled) {
@@ -2664,6 +2671,7 @@ fn apply_winning_edit(
     };
     if applied {
         item.unedited_kind = Some(Box::new(orig_snapshot));
+        item.edit_info = Some(edit.encryption_info.clone());
     }
 }
 
@@ -2842,6 +2850,76 @@ pub(super) async fn messages_from(
         load_profiles_into(room, &aggregated.items, profiles, yielder).await;
     }
     build_messages(&aggregated, &profiles.known, own, ignored, now, yielder).await
+}
+
+/// What a [`Vouched`] message holds.
+#[cfg(not(target_family = "wasm"))]
+pub(in crate::matrix) enum Said {
+    /// As it stands now: after an edit, what the edit says.
+    Message(Box<MessageType>),
+    Sticker,
+    Poll,
+    Redacted,
+    Undecryptable,
+    /// A kind of message that is not known here.
+    Unknown,
+}
+
+/// A message as [`messages_from`] makes it, together with what it takes to judge whose
+/// word it is. What it says and how that came are taken from the same event here, so
+/// the one cannot be judged by the other's sender or key.
+#[cfg(not(target_family = "wasm"))]
+pub(in crate::matrix) struct Vouched {
+    pub message: Message,
+    pub said: Said,
+    /// How the message came: `None` for one in the clear.
+    pub original: Option<Arc<EncryptionInfo>>,
+    /// The same of the edit that says what it says now, if one does.
+    pub edit: Option<Option<Arc<EncryptionInfo>>>,
+}
+
+/// [`messages_from`] for the agent channel: only what are messages (not who joined or
+/// what was set), each with how it came. `raw`: oldest first.
+#[cfg(not(target_family = "wasm"))]
+pub(in crate::matrix) async fn vouched(
+    raw: Vec<TimelineEvent>,
+    rules: &RoomVersionRules,
+    room: Option<&Room>,
+    own: &UserId,
+    ignored: &HashSet<OwnedUserId>,
+) -> Vec<Vouched> {
+    let mut yielder = Yielder::new();
+    let aggregated = aggregate_events(raw, rules, &mut yielder).await;
+    let mut profiles = Profiles::default();
+    if let Some(room) = room {
+        load_profiles_into(room, &aggregated.items, &mut profiles, &mut yielder).await;
+    }
+    let now = crate::time::Zone::Local.now();
+    aggregated
+        .items
+        .iter()
+        .filter_map(|item| {
+            let said = match &item.kind {
+                AggKind::Message { msgtype } => Said::Message(Box::new(msgtype.clone())),
+                AggKind::Sticker(_) => Said::Sticker,
+                AggKind::Poll(_) => Said::Poll,
+                AggKind::Redacted => Said::Redacted,
+                AggKind::UnableToDecrypt => Said::Undecryptable,
+                AggKind::UnsupportedMessage => Said::Unknown,
+                AggKind::MembershipChange { .. }
+                | AggKind::ProfileChange
+                | AggKind::OtherState(_)
+                | AggKind::Call
+                | AggKind::UnreadableEvent => return None,
+            };
+            Some(Vouched {
+                message: convert_agg_item(item, &aggregated, &profiles.known, own, ignored, &now)?,
+                said,
+                original: item.encryption_info.clone(),
+                edit: item.edit_info.clone(),
+            })
+        })
+        .collect()
 }
 
 // ----- Converting aggregated items to `Message` (matching `convert::event_message`) -----

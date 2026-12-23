@@ -253,8 +253,8 @@ pub mod cli {
     pub mod agent {
         pub mod client {
             pub use crate::agent::client::{
-                ClientError, Sender, check_from_args, check_room_arg, exit, listen, read, rooms,
-                send, text_arg,
+                ClientError, Sender, check_event_arg, check_from_args, check_room_arg, download,
+                exit, folder_arg, listen, read, rooms, send, text_arg,
             };
         }
         pub mod mcp {

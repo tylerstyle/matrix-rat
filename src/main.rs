@@ -66,8 +66,8 @@ enum Command {
     /// Takes no lock and logs nobody in, so it also runs beside a running matrix-rat.
     Doctor,
     /// Run without the screen, for agents and scripts: stay in sync on a profile
-    /// that is already logged in, and serve `rooms`, `send`, `read`, `listen` and
-    /// `mcp` over a private socket. Accepts no invitation and never asks for a login.
+    /// that is already logged in, and serve `rooms`, `send`, `read`, `listen`,
+    /// `download` and `mcp` over a private socket. Accepts no invitation and never asks for a login.
     /// Ends on SIGTERM, SIGHUP or Ctrl-C.
     Serve,
     /// Print the rooms the account is in (id, name, encrypted, direct), one JSON
@@ -124,9 +124,32 @@ enum Command {
         #[arg(long, requires = "from")]
         allow_unverified: bool,
     },
+    /// Save the picture or file of one message in a folder, through a running
+    /// `matrix-rat serve`, and print where it is and what it is, as a JSON object. Only
+    /// a message of the user named with `--from` counts, and only end-to-end encrypted
+    /// from a device and an identity that are verified. At most 25 MiB. Exit codes as
+    /// for `send`.
+    Download {
+        /// The room: its id, its exact name, or its address.
+        #[arg(long)]
+        room: String,
+        /// The user whose file it is (`@user:server`). Give it again for each other
+        /// account of the same person.
+        #[arg(long, value_name = "USER", required = true)]
+        from: Vec<String>,
+        /// The folder the file is saved in, which has to be there. The file gets a new
+        /// name (the time, and an ending that fits what it is); nothing is
+        /// overwritten.
+        #[arg(long, value_name = "DIR")]
+        dir: PathBuf,
+        /// The id of the message (`event_id`, as `read` prints it).
+        #[arg(value_name = "EVENT_ID")]
+        event_id: String,
+    },
     /// An MCP server on standard input and output for one agent, bound to one room,
-    /// through a running `matrix-rat serve`: tools to send, to read, and to wait for
-    /// a message. No tool can reach another room.
+    /// through a running `matrix-rat serve`: tools to send, answer, edit and react, to
+    /// read, to wait for a message, and to download the user's files. No tool can
+    /// reach another room.
     Mcp {
         /// The one room: its id (best), its exact name, or its address.
         #[arg(long)]
@@ -148,6 +171,12 @@ enum Command {
         /// that are verified (each account's own).
         #[arg(long, requires = "from")]
         allow_unverified: bool,
+        /// With `--from`: let the agent download pictures and files of the user's into
+        /// this folder, which has to be there. Always only from messages that came
+        /// end-to-end encrypted from a verified device and identity, with
+        /// `--allow-unverified` too. Without this the agent can download nothing.
+        #[arg(long, value_name = "DIR", requires = "from")]
+        media_dir: Option<PathBuf>,
     },
     /// A Matrix push gateway for the browser app's notifications while it is closed,
     /// for those who run a homeserver (see docs/PUSH-GATEWAY.md): it takes the homeserver's
@@ -197,6 +226,7 @@ impl fmt::Debug for Command {
             Self::Send { .. } => "Send",
             Self::Read { .. } => "Read",
             Self::Listen { .. } => "Listen",
+            Self::Download { .. } => "Download",
             Self::Mcp { .. } => "Mcp",
             Self::PushGateway(GatewayCommand::Keygen { .. }) => "PushGateway(Keygen)",
             Self::PushGateway(GatewayCommand::PublicKey { .. }) => "PushGateway(PublicKey)",
@@ -270,6 +300,7 @@ fn main() -> Result<std::process::ExitCode> {
                 | Command::Send { .. }
                 | Command::Read { .. }
                 | Command::Listen { .. }
+                | Command::Download { .. }
                 | Command::Doctor
                 | Command::Serve
                 | Command::PushGateway(_) => crash::CrashPart::Cli,
@@ -390,7 +421,7 @@ fn push_gateway(command: GatewayCommand) -> Result<std::process::ExitCode> {
     Ok(std::process::ExitCode::SUCCESS)
 }
 
-/// Runs `send`, `read`, `listen` or `mcp` against the profile's `serve` and returns
+/// Runs `send`, `read`, `listen`, `download` or `mcp` against the profile's `serve` and returns
 /// the exit code. What is wrong is said on standard error, where it is the user's (or
 /// the agent's) to read; nothing is logged. `env_name` is the agent's name from the
 /// environment, which only `mcp` looks at.
@@ -416,6 +447,7 @@ fn client_command(
         Command::Send { room, .. } => (Some(room), &[][..]),
         Command::Read { room, from, .. }
         | Command::Listen { room, from, .. }
+        | Command::Download { room, from, .. }
         | Command::Mcp { room, from, .. } => (Some(room), from.as_slice()),
         Command::Doctor | Command::Serve | Command::PushGateway(_) => return exit::USAGE,
     };
@@ -480,14 +512,41 @@ fn client_command(
             let from = client::Sender::of(&from, trust(allow_unverified));
             runtime.block_on(client::listen(&socket, &room, from, &mut out, &mut notes))
         }
+        Command::Download {
+            room,
+            from,
+            dir,
+            event_id,
+        } => {
+            if let Err(what) = client::check_event_arg(&event_id) {
+                return usage(what);
+            }
+            let folder = match client::folder_arg("--dir", &dir) {
+                Ok(folder) => folder,
+                Err(what) => return usage(what),
+            };
+            runtime.block_on(client::download(
+                &socket, &room, &event_id, &from, &folder, &mut out,
+            ))
+        }
         Command::Mcp {
             room,
             name,
             from,
             allow_unverified,
+            media_dir,
         } => {
             let name = match agent::mcp::agent_name(name.as_deref(), env_name) {
                 Ok(name) => name,
+                Err(what) => return usage(what),
+            };
+            // The folder is opened here, once: whatever its path leads to later, the
+            // agent's files go into the one the user named.
+            let media = match media_dir
+                .map(|dir| client::folder_arg("--media-dir", &dir))
+                .transpose()
+            {
+                Ok(media) => media,
                 Err(what) => return usage(what),
             };
             // Speaks until its input ends. What goes wrong with `serve` meanwhile is
@@ -499,12 +558,15 @@ fn client_command(
                 name,
                 from,
                 trust: trust(allow_unverified),
+                media,
             }));
             // Standard input and output are read and written on threads of the
             // runtime that cannot be stopped. One still in a read (the input is open
             // while nobody takes the answers) or a write (nobody reads them) would
             // hold the end of the program for good when the runtime is dropped.
             runtime.shutdown_timeout(std::time::Duration::from_secs(1));
+            // A file that was still being written then.
+            files::remove_active_partials_bounded(std::time::Duration::from_millis(500));
             Ok(())
         }
         Command::Doctor | Command::Serve | Command::PushGateway(_) => return exit::USAGE,
@@ -649,6 +711,46 @@ mod tests {
                 name: Some("builder".into()),
                 from: Vec::new(),
                 allow_unverified: false,
+                media_dir: None,
+            })
+        );
+        // A folder for the user's files, and the command that takes one of them.
+        assert_eq!(
+            parse(&[
+                "mcp",
+                "--room",
+                "Agents",
+                "--from",
+                "@ann:example.org",
+                "--media-dir",
+                "/srv/files"
+            ])
+            .command,
+            Some(Command::Mcp {
+                room: "Agents".into(),
+                name: None,
+                from: vec!["@ann:example.org".into()],
+                allow_unverified: false,
+                media_dir: Some("/srv/files".into()),
+            })
+        );
+        assert_eq!(
+            parse(&[
+                "download",
+                "--room",
+                "Agents",
+                "--from",
+                "@ann:example.org",
+                "--dir",
+                "files",
+                "$event"
+            ])
+            .command,
+            Some(Command::Download {
+                room: "Agents".into(),
+                from: vec!["@ann:example.org".into()],
+                dir: "files".into(),
+                event_id: "$event".into(),
             })
         );
         // Taking what is not verified is said in so many words, and only makes
@@ -670,6 +772,7 @@ mod tests {
                 name: Some("builder".into()),
                 from: vec!["@ann:example.org".into()],
                 allow_unverified: true,
+                media_dir: None,
             })
         );
         assert!(matches!(
@@ -725,6 +828,31 @@ mod tests {
             &["read", "--room", "Agents", "--allow-unverified"],
             &["listen", "--room", "Agents", "--allow-unverified"],
             &["serve", "--room", "Agents"],
+            // Files are the user's or nobody's, and go into a folder that is named.
+            &["mcp", "--room", "Agents", "--media-dir", "/srv/files"],
+            &["download", "--room", "R", "--dir", "/srv/files", "$event"],
+            &["download", "--room", "R", "--from", "@a:b.c", "$event"],
+            &["download", "--room", "R", "--from", "@a:b.c", "--dir", "d"],
+            &[
+                "download",
+                "--from",
+                "@a:b.c",
+                "--dir",
+                "/srv/files",
+                "$event",
+            ],
+            // There is no way to take one that is not verified.
+            &[
+                "download",
+                "--room",
+                "R",
+                "--from",
+                "@a:b.c",
+                "--dir",
+                "/srv/files",
+                "--allow-unverified",
+                "$event",
+            ],
         ] {
             let err =
                 Args::try_parse_from(std::iter::once("matrix-rat").chain(words.iter().copied()))
@@ -757,6 +885,18 @@ mod tests {
                 "raise-alice",
                 "--from",
                 "@alice:example.org",
+                "--media-dir",
+                "/home/alice/hidden",
+            ],
+            &[
+                "download",
+                "--room",
+                "Secret Garden",
+                "--from",
+                "@alice:example.org",
+                "--dir",
+                "/home/alice/hidden",
+                "$launch",
             ],
         ] {
             let shown = format!("{:?}", parse(words));
@@ -775,6 +915,7 @@ mod tests {
                 name: None,
                 from: Vec::new(),
                 allow_unverified: false,
+                media_dir: None,
             })
         );
     }
@@ -1034,6 +1175,38 @@ mod tests {
                 "mcp", "--room", "Agents", "--name", "builder", "--from", "@ann",
             ],
             &["send", "--room", "Agents", "  "],
+            // A folder that is not there is not made; what is no event's id names none.
+            &[
+                "mcp",
+                "--room",
+                "Agents",
+                "--name",
+                "builder",
+                "--from",
+                "@ann:example.org",
+                "--media-dir",
+                "/nowhere/files",
+            ],
+            &[
+                "download",
+                "--room",
+                "Agents",
+                "--from",
+                "@ann:example.org",
+                "--dir",
+                "/nowhere/files",
+                "$event",
+            ],
+            &[
+                "download",
+                "--room",
+                "Agents",
+                "--from",
+                "@ann:example.org",
+                "--dir",
+                "/",
+                "event",
+            ],
         ] {
             let command = parse(words).command.unwrap();
             assert_eq!(client_command(command, &paths, None), 2, "{words:?}");
@@ -1072,5 +1245,17 @@ mod tests {
             assert_eq!(client_command(command, &paths, None), 3, "{words:?}");
         }
         assert!(!root.exists(), "a client made a folder");
+        // `download` looks for `serve` once its folder is there.
+        let files = std::env::temp_dir().join(format!("mr-main-files-{}", std::process::id()));
+        std::fs::create_dir_all(&files).unwrap();
+        let command = Command::Download {
+            room: "Agents".into(),
+            from: vec!["@ann:example.org".into()],
+            dir: files.clone(),
+            event_id: "$event".into(),
+        };
+        assert_eq!(client_command(command, &paths, None), 3);
+        assert_eq!(std::fs::read_dir(&files).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&files);
     }
 }

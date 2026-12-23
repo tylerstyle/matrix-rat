@@ -5,8 +5,10 @@
 //! - The **hub** ([`Hub`]) is the only one that talks to the worker. It keeps what the
 //!   worker tells (the joined rooms, whether the first sync is through), resolves room
 //!   names, hands requests on as [`AgentCmd`]s and their answers back, and passes the
-//!   news of watched rooms to the listeners. It asks the worker for exactly four
-//!   things: send a text, read a room, watch a room, stop watching it.
+//!   news of watched rooms to the listeners. It asks the worker for nothing but these:
+//!   send a text (also as an answer), read a room (its end, or what stands before a
+//!   message), watch a room and stop watching it, change a signed message of the
+//!   account's own, add a reaction, and find and fetch the file of a message.
 //! - A **connection** ([`connection`]) reads request lines and writes answers; it
 //!   knows the hub only through [`HubHandle`].
 //! - The **accept loop** ([`accept`]) lets in this user's programs, a bounded number
@@ -14,7 +16,8 @@
 //!
 //! Everything waits with a limit and keeps a bounded amount: a line, a queue of
 //! requests, the messages held for a listener (one that does not read fast enough is
-//! dropped, not buffered for).
+//! dropped, not buffered for), and two files at a time on their way to a client (they
+//! are held in memory; `serve` writes none to the disk).
 
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
@@ -24,23 +27,26 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::UnixListener;
 use tokio::signal::unix::{Signal, SignalKind, signal};
-use tokio::sync::{Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 
-use super::proto::{self, Code, LineReader, Msg, Read, Refusal, Request, RoomInfo};
+use super::filetype;
+use super::proto::{self, Code, LineReader, Msg, Read, Refusal, Request, RoomInfo, Trust};
 use super::socket::{self, BindError, SocketFile};
 use crate::logsafe;
 use crate::matrix::{
-    AgentCmd, AgentEvent, Hold, MatrixCmd, MatrixEvent, MatrixHandle, RoomCategory, RoomSummary,
-    SecretStoreMode, WorkerOptions,
+    AgentCmd, AgentEvent, Found, HeldFile, Hold, MatrixCmd, MatrixEvent, MatrixHandle,
+    RoomCategory, RoomSummary, SecretStoreMode, WorkerOptions,
 };
 use crate::paths::Paths;
 
 /// Requests held until the account's rooms are known.
 const MAX_WAITING: usize = 64;
-/// Sends and reads the worker is busy with at once.
+/// Requests the worker is busy with at once.
 const MAX_PENDING: usize = 64;
+/// Files fetched and handed over at once.
+const MAX_TRANSFERS: usize = 2;
 /// Rooms watched at once (the worker's own limit).
 const MAX_WATCHED: usize = crate::matrix::AGENT_MAX_WATCHED;
 /// Messages of a watched room that are remembered as told.
@@ -63,6 +69,8 @@ pub struct Limits {
     pub ready: Duration,
     /// How long a `listen` waits for the first sync to be through.
     pub sync: Duration,
+    /// How long a `download` may take in all, from its request to its last byte.
+    pub transfer: Duration,
     /// How long the worker gets to stop.
     pub stop: Duration,
     /// How long, on stopping, the connections get to write down that it is over.
@@ -82,6 +90,7 @@ impl Default for Limits {
             answer: Duration::from_secs(120),
             ready: Duration::from_secs(20),
             sync: Duration::from_secs(30),
+            transfer: Duration::from_secs(60),
             stop: Duration::from_secs(5),
             grace: Duration::from_secs(2),
             backlog: 64,
@@ -93,6 +102,17 @@ impl Default for Limits {
 type Reply<T> = oneshot::Sender<Result<T, Refusal>>;
 /// Where the answer to a read goes: the room's id, and its messages.
 type ReadReply = Reply<(String, Vec<Msg>)>;
+/// The same for a reaction: whether it was there before.
+type ReactReply = Reply<(String, bool)>;
+/// The same for a message with a file.
+type FindReply = Reply<(String, Box<Found>)>;
+
+/// A file on its way to a client. As long as it is kept, it takes one of the
+/// [`MAX_TRANSFERS`] places.
+pub struct Transfer {
+    bytes: Vec<u8>,
+    place: OwnedSemaphorePermit,
+}
 
 /// What a connection asks of the hub.
 pub enum HubRequest {
@@ -113,6 +133,43 @@ pub enum HubRequest {
         room: String,
         reply: Reply<Listening>,
     },
+    Answer {
+        room: String,
+        event_id: String,
+        text: String,
+        reply: Reply<String>,
+    },
+    Page {
+        room: String,
+        before: String,
+        limit: usize,
+        reply: ReadReply,
+    },
+    /// Answered with the room's id.
+    Edit {
+        room: String,
+        event_id: String,
+        signature: String,
+        text: String,
+        reply: Reply<String>,
+    },
+    React {
+        room: String,
+        event_id: String,
+        key: String,
+        reply: ReactReply,
+    },
+    Find {
+        room: String,
+        event_id: String,
+        reply: FindReply,
+    },
+    /// Fetch a file that was found; `place`: one of the [`MAX_TRANSFERS`].
+    Fetch {
+        file: HeldFile,
+        place: OwnedSemaphorePermit,
+        reply: Reply<Transfer>,
+    },
     /// Whether the account has something unread in a room, as the worker told last.
     #[cfg(test)]
     Unread {
@@ -127,10 +184,19 @@ impl HubRequest {
             Self::Rooms { reply } => {
                 let _ = reply.send(Err(refusal));
             }
-            Self::Send { reply, .. } => {
+            Self::Send { reply, .. } | Self::Answer { reply, .. } | Self::Edit { reply, .. } => {
                 let _ = reply.send(Err(refusal));
             }
-            Self::Read { reply, .. } => {
+            Self::Read { reply, .. } | Self::Page { reply, .. } => {
+                let _ = reply.send(Err(refusal));
+            }
+            Self::React { reply, .. } => {
+                let _ = reply.send(Err(refusal));
+            }
+            Self::Find { reply, .. } => {
+                let _ = reply.send(Err(refusal));
+            }
+            Self::Fetch { reply, .. } => {
                 let _ = reply.send(Err(refusal));
             }
             Self::Listen { reply, .. } => {
@@ -447,6 +513,13 @@ pub struct Hub {
     sends: HashMap<u64, Reply<String>>,
     /// By request: the room's id, and where the answer goes.
     reads: HashMap<u64, (String, ReadReply)>,
+    /// The same for edits (answered with the room's id), reactions, and messages looked
+    /// up for their file.
+    edits: HashMap<u64, (String, Reply<String>)>,
+    reactions: HashMap<u64, (String, ReactReply)>,
+    finds: HashMap<u64, (String, FindReply)>,
+    /// Files that are being fetched, each with the place it takes.
+    fetches: HashMap<u64, (Reply<Transfer>, OwnedSemaphorePermit)>,
     /// By room id.
     watched: HashMap<String, Watch>,
 }
@@ -461,6 +534,10 @@ impl std::fmt::Debug for Hub {
             .field("waiting", &self.waiting.len())
             .field("sends", &self.sends.len())
             .field("reads", &self.reads.len())
+            .field("edits", &self.edits.len())
+            .field("reactions", &self.reactions.len())
+            .field("finds", &self.finds.len())
+            .field("fetches", &self.fetches.len())
             .field("watched", &self.watched.len())
             .field(
                 "listeners",
@@ -496,6 +573,10 @@ impl Hub {
             next_request: 0,
             sends: HashMap::new(),
             reads: HashMap::new(),
+            edits: HashMap::new(),
+            reactions: HashMap::new(),
+            finds: HashMap::new(),
+            fetches: HashMap::new(),
             watched: HashMap::new(),
         };
         (
@@ -503,6 +584,7 @@ impl Hub {
             HubHandle {
                 requests: sender,
                 limits,
+                transfers: Arc::new(Semaphore::new(MAX_TRANSFERS)),
                 closed,
                 #[cfg(test)]
                 saw_survivable: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -706,12 +788,7 @@ impl Hub {
             "the connection to Matrix was started again; for a send, the message \
              may or may not have been sent",
         );
-        for (_, reply) in self.sends.drain() {
-            let _ = reply.send(Err(lost.clone()));
-        }
-        for (_, (_, reply)) in self.reads.drain() {
-            let _ = reply.send(Err(lost.clone()));
-        }
+        self.refuse_all(&lost);
         for (room_id, watch) in &mut self.watched {
             // What the old session's watch told is no baseline for the new one: a
             // room that has none yet takes it from what the new watch tells first.
@@ -722,16 +799,33 @@ impl Hub {
         }
     }
 
-    fn session_over(&mut self, refusal: &Refusal) {
-        for (_, request) in self.waiting.drain(..) {
-            request.refuse(refusal.clone());
-        }
+    /// Everyone who waits for an answer of the worker is told `refusal` instead.
+    fn refuse_all(&mut self, refusal: &Refusal) {
         for (_, reply) in self.sends.drain() {
             let _ = reply.send(Err(refusal.clone()));
         }
         for (_, (_, reply)) in self.reads.drain() {
             let _ = reply.send(Err(refusal.clone()));
         }
+        for (_, (_, reply)) in self.edits.drain() {
+            let _ = reply.send(Err(refusal.clone()));
+        }
+        for (_, (_, reply)) in self.reactions.drain() {
+            let _ = reply.send(Err(refusal.clone()));
+        }
+        for (_, (_, reply)) in self.finds.drain() {
+            let _ = reply.send(Err(refusal.clone()));
+        }
+        for (_, (reply, _)) in self.fetches.drain() {
+            let _ = reply.send(Err(refusal.clone()));
+        }
+    }
+
+    fn session_over(&mut self, refusal: &Refusal) {
+        for (_, request) in self.waiting.drain(..) {
+            request.refuse(refusal.clone());
+        }
+        self.refuse_all(refusal);
         for (_, watch) in self.watched.drain() {
             watch.end(refusal);
         }
@@ -807,6 +901,13 @@ impl Hub {
                         Err(reason) => Err(Refusal::failed(&reason)),
                     };
                     let _ = reply.send(sent);
+                } else if let Some((room_id, reply)) = self.edits.remove(&request) {
+                    // The message keeps its id; that of the edit is nobody's business.
+                    let _ = reply.send(
+                        result
+                            .map(|_| room_id)
+                            .map_err(|reason| Refusal::failed(&reason)),
+                    );
                 }
             }
             AgentEvent::Read { request, result } => {
@@ -840,6 +941,33 @@ impl Hub {
             AgentEvent::WatchEnded { room_id, reason } => {
                 if let Some(watch) = self.watched.remove(&room_id) {
                     watch.end(&Refusal::failed(&reason));
+                }
+            }
+            AgentEvent::Reacted { request, result } => {
+                if let Some((room_id, reply)) = self.reactions.remove(&request) {
+                    let _ = reply.send(
+                        result
+                            .map(|already| (room_id, already))
+                            .map_err(|reason| Refusal::failed(&reason)),
+                    );
+                }
+            }
+            AgentEvent::Found { request, result } => {
+                if let Some((room_id, reply)) = self.finds.remove(&request) {
+                    let _ = reply.send(
+                        result
+                            .map(|found| (room_id, found))
+                            .map_err(|reason| Refusal::failed(&reason)),
+                    );
+                }
+            }
+            AgentEvent::Fetched { request, result } => {
+                if let Some((reply, place)) = self.fetches.remove(&request) {
+                    let _ = reply.send(
+                        result
+                            .map(|bytes| Transfer { bytes, place })
+                            .map_err(|reason| Refusal::failed(&reason)),
+                    );
                 }
             }
         }
@@ -907,6 +1035,111 @@ impl Hub {
                 }
             }
             HubRequest::Listen { room, reply } => self.listen(&room, reply),
+            HubRequest::Answer {
+                room,
+                event_id,
+                text,
+                reply,
+            } => match proto::check_text(&text).and_then(|()| self.begin(&room)) {
+                Ok((room_id, request)) => {
+                    self.matrix.send(MatrixCmd::Agent(AgentCmd::Reply {
+                        request,
+                        room_id,
+                        event_id,
+                        text: proto::clean_outgoing(&text),
+                    }));
+                    self.sends.insert(request, reply);
+                }
+                Err(refusal) => {
+                    let _ = reply.send(Err(refusal));
+                }
+            },
+            HubRequest::Page {
+                room,
+                before,
+                limit,
+                reply,
+            } => match self.begin(&room) {
+                Ok((room_id, request)) => {
+                    self.matrix.send(MatrixCmd::Agent(AgentCmd::Page {
+                        request,
+                        room_id: room_id.clone(),
+                        before,
+                        limit: limit.clamp(1, proto::READ_MAX),
+                    }));
+                    self.reads.insert(request, (room_id, reply));
+                }
+                Err(refusal) => {
+                    let _ = reply.send(Err(refusal));
+                }
+            },
+            HubRequest::Edit {
+                room,
+                event_id,
+                signature,
+                text,
+                reply,
+            } => match proto::check_signed(&signature, &text).and_then(|()| self.begin(&room)) {
+                Ok((room_id, request)) => {
+                    self.matrix.send(MatrixCmd::Agent(AgentCmd::Edit {
+                        request,
+                        room_id: room_id.clone(),
+                        event_id,
+                        signature,
+                        text: proto::clean_outgoing(&text),
+                    }));
+                    self.edits.insert(request, (room_id, reply));
+                }
+                Err(refusal) => {
+                    let _ = reply.send(Err(refusal));
+                }
+            },
+            HubRequest::React {
+                room,
+                event_id,
+                key,
+                reply,
+            } => match proto::check_key(&key).and_then(|()| self.begin(&room)) {
+                Ok((room_id, request)) => {
+                    self.matrix.send(MatrixCmd::Agent(AgentCmd::React {
+                        request,
+                        room_id: room_id.clone(),
+                        event_id,
+                        key,
+                    }));
+                    self.reactions.insert(request, (room_id, reply));
+                }
+                Err(refusal) => {
+                    let _ = reply.send(Err(refusal));
+                }
+            },
+            HubRequest::Find {
+                room,
+                event_id,
+                reply,
+            } => match self.begin(&room) {
+                Ok((room_id, request)) => {
+                    self.matrix.send(MatrixCmd::Agent(AgentCmd::Find {
+                        request,
+                        room_id: room_id.clone(),
+                        event_id,
+                    }));
+                    self.finds.insert(request, (room_id, reply));
+                }
+                Err(refusal) => {
+                    let _ = reply.send(Err(refusal));
+                }
+            },
+            HubRequest::Fetch { file, place, reply } => match self.slot() {
+                Ok(request) => {
+                    self.matrix
+                        .send(MatrixCmd::Agent(AgentCmd::Fetch { request, file }));
+                    self.fetches.insert(request, (reply, place));
+                }
+                Err(refusal) => {
+                    let _ = reply.send(Err(refusal));
+                }
+            },
             #[cfg(test)]
             HubRequest::Unread { room_id, reply } => {
                 let unread = self
@@ -946,9 +1179,21 @@ impl Hub {
         }
     }
 
+    /// The id of the room that `room` names, and a number for a request about it.
+    fn begin(&mut self, room: &str) -> Result<(String, u64), Refusal> {
+        let room_id = self.resolve(room)?;
+        Ok((room_id, self.slot()?))
+    }
+
     /// A number for a request to the worker, unless it is busy with too many.
     fn slot(&mut self) -> Result<u64, Refusal> {
-        if self.sends.len() + self.reads.len() >= MAX_PENDING {
+        let pending = self.sends.len()
+            + self.reads.len()
+            + self.edits.len()
+            + self.reactions.len()
+            + self.finds.len()
+            + self.fetches.len();
+        if pending >= MAX_PENDING {
             return Err(busy());
         }
         self.next_request += 1;
@@ -1007,6 +1252,20 @@ impl Hub {
         }
         self.sends.retain(|_, reply| !reply.is_closed());
         self.reads.retain(|_, (_, reply)| !reply.is_closed());
+        self.edits.retain(|_, (_, reply)| !reply.is_closed());
+        self.reactions.retain(|_, (_, reply)| !reply.is_closed());
+        // Nobody waits for these any more: the worker need not go on, and the place of
+        // a file is free again.
+        let finds = self.finds.extract_if(|_, (_, reply)| reply.is_closed());
+        let fetches = self.fetches.extract_if(|_, (reply, _)| reply.is_closed());
+        let given_up: Vec<u64> = finds
+            .map(|(request, _)| request)
+            .chain(fetches.map(|(request, _)| request))
+            .collect();
+        for request in given_up {
+            self.matrix
+                .send(MatrixCmd::Agent(AgentCmd::GiveUp { request }));
+        }
         let sync = self.limits.sync;
         let mut idle = Vec::new();
         for (room_id, watch) in &mut self.watched {
@@ -1048,6 +1307,8 @@ fn busy() -> Refusal {
 pub struct HubHandle {
     requests: mpsc::Sender<HubRequest>,
     limits: Limits,
+    /// The places for files on their way ([`MAX_TRANSFERS`]).
+    transfers: Arc<Semaphore>,
     /// Turns true (or closes) when `serve` is stopping.
     closed: watch::Receiver<bool>,
     #[cfg(test)]
@@ -1095,6 +1356,103 @@ impl HubHandle {
     pub async fn listen(&self, room: String) -> Result<Listening, Refusal> {
         let limit = self.limits.ready + self.limits.sync + self.limits.write;
         self.ask(limit, |reply| HubRequest::Listen { room, reply })
+            .await
+    }
+
+    pub async fn answer(
+        &self,
+        room: String,
+        event_id: String,
+        text: String,
+    ) -> Result<String, Refusal> {
+        let limit = self.limits.ready + self.limits.answer;
+        self.ask(limit, |reply| HubRequest::Answer {
+            room,
+            event_id,
+            text,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn page(
+        &self,
+        room: String,
+        before: String,
+        limit: usize,
+    ) -> Result<(String, Vec<Msg>), Refusal> {
+        let wait = self.limits.ready + self.limits.answer;
+        self.ask(wait, |reply| HubRequest::Page {
+            room,
+            before,
+            limit,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn edit(
+        &self,
+        room: String,
+        event_id: String,
+        signature: String,
+        text: String,
+    ) -> Result<String, Refusal> {
+        let limit = self.limits.ready + self.limits.answer;
+        self.ask(limit, |reply| HubRequest::Edit {
+            room,
+            event_id,
+            signature,
+            text,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn react(
+        &self,
+        room: String,
+        event_id: String,
+        key: String,
+    ) -> Result<(String, bool), Refusal> {
+        let limit = self.limits.ready + self.limits.answer;
+        self.ask(limit, |reply| HubRequest::React {
+            room,
+            event_id,
+            key,
+            reply,
+        })
+        .await
+    }
+
+    /// The message a `download` is about, and its file, not fetched. `until`: when the
+    /// download has to be over.
+    pub async fn find(
+        &self,
+        room: String,
+        event_id: String,
+        until: Instant,
+    ) -> Result<(String, Box<Found>), Refusal> {
+        let limit = until.saturating_duration_since(Instant::now());
+        self.ask(limit, |reply| HubRequest::Find {
+            room,
+            event_id,
+            reply,
+        })
+        .await
+    }
+
+    /// The bytes of a file that was found, as soon as one of the [`MAX_TRANSFERS`]
+    /// places is free.
+    pub async fn fetch(&self, file: HeldFile, until: Instant) -> Result<Transfer, Refusal> {
+        let place = self.transfers.clone().acquire_owned();
+        let place = match tokio::time::timeout_at(until, place).await {
+            Ok(Ok(place)) => place,
+            Ok(Err(_)) => return Err(Refusal::stopping()),
+            Err(_) => return Err(busy()),
+        };
+        let limit = until.saturating_duration_since(Instant::now());
+        self.ask(limit, |reply| HubRequest::Fetch { file, place, reply })
             .await
     }
 
@@ -1182,15 +1540,7 @@ where
                 Err(refusal) => refuse(&mut writer, &refusal, &limits).await,
             },
             Ok(Request::Read { room, limit }) => match hub.read(room, limit).await {
-                Ok((room_id, messages)) => {
-                    let header = proto::read_line(&room_id, messages.len());
-                    let mut going = say(&mut writer, &header, &limits).await;
-                    for message in &messages {
-                        going =
-                            going && say(&mut writer, &proto::message_line(message), &limits).await;
-                    }
-                    going
-                }
+                Ok((room_id, messages)) => tell(&mut writer, &room_id, &messages, &limits).await,
                 Err(refusal) => refuse(&mut writer, &refusal, &limits).await,
             },
             Ok(Request::Listen { room }) => match hub.listen(room).await {
@@ -1201,6 +1551,48 @@ where
                 }
                 Err(refusal) => refuse(&mut writer, &refusal, &limits).await,
             },
+            Ok(Request::Reply {
+                room,
+                event_id,
+                text,
+            }) => match hub.answer(room, event_id, text).await {
+                Ok(event_id) => say(&mut writer, &proto::sent_line(&event_id), &limits).await,
+                Err(refusal) => refuse(&mut writer, &refusal, &limits).await,
+            },
+            Ok(Request::Page {
+                room,
+                before,
+                limit,
+            }) => match hub.page(room, before, limit).await {
+                Ok((room_id, messages)) => tell(&mut writer, &room_id, &messages, &limits).await,
+                Err(refusal) => refuse(&mut writer, &refusal, &limits).await,
+            },
+            Ok(Request::Edit {
+                room,
+                event_id,
+                signature,
+                text,
+            }) => match hub.edit(room, event_id.clone(), signature, text).await {
+                Ok(room_id) => {
+                    let line = proto::edited_line(&room_id, &event_id);
+                    say(&mut writer, &line, &limits).await
+                }
+                Err(refusal) => refuse(&mut writer, &refusal, &limits).await,
+            },
+            Ok(Request::React {
+                room,
+                event_id,
+                key,
+            }) => match hub.react(room, event_id.clone(), key).await {
+                Ok((room_id, already)) => {
+                    let line = proto::reacted_line(&room_id, &event_id, already);
+                    say(&mut writer, &line, &limits).await
+                }
+                Err(refusal) => refuse(&mut writer, &refusal, &limits).await,
+            },
+            Ok(Request::Download { room, event_id }) => {
+                download(&mut lines, &mut writer, &hub, room, event_id).await
+            }
         };
         if !going {
             return;
@@ -1217,6 +1609,116 @@ async fn say<W: AsyncWrite + Unpin>(writer: &mut W, line: &str, limits: &Limits)
 /// is that `serve` is stopping: then this was the connection's last word.
 async fn refuse<W: AsyncWrite + Unpin>(writer: &mut W, refusal: &Refusal, limits: &Limits) -> bool {
     say(writer, &refusal.line(), limits).await && refusal.code != Code::Stopping
+}
+
+/// Writes the messages a `read` or a `page` found; `false` if the client is gone.
+async fn tell<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    room_id: &str,
+    messages: &[Msg],
+    limits: &Limits,
+) -> bool {
+    let header = proto::read_line(room_id, messages.len());
+    let mut going = say(writer, &header, limits).await;
+    for message in messages {
+        going = going && say(writer, &proto::message_line(message), limits).await;
+    }
+    going
+}
+
+/// A `download`: says which message it is, waits for the client to want its file, and
+/// only then fetches it and hands it over. `false` if this was the connection's last
+/// word: the client is gone, does not read, or said something else than it could.
+///
+/// The client judges whose message it is, by the users it was started with, which
+/// `serve` does not know. What `serve` can judge itself it does as well: no file goes
+/// out that is not from a verified sender, whatever the client asks for.
+async fn download<R, W>(
+    lines: &mut LineReader<R>,
+    writer: &mut W,
+    hub: &HubHandle,
+    room: String,
+    event_id: String,
+) -> bool
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let limits = &hub.limits;
+    let until = Instant::now() + limits.transfer;
+    let (room_id, found) = match hub.find(room, event_id, until).await {
+        Ok(found) => found,
+        Err(refusal) => return refuse(writer, &refusal, limits).await,
+    };
+    let Found {
+        message,
+        name,
+        file,
+    } = *found;
+    let line = proto::found_line(&room_id, &message, name.as_deref());
+    if !say(writer, &line, limits).await {
+        return false;
+    }
+    let mut closed = hub.closed.clone();
+    let wanted = tokio::select! {
+        wanted = lines.next(Some(limits.line), Some(limits.line)) => wanted,
+        () = closing(&mut closed) => return false,
+    };
+    match wanted {
+        Ok(Read::Line(line)) if proto::is_fetch(&line) => {}
+        Ok(Read::Line(_)) => {
+            let refusal = Refusal::bad("the message was told: ask for its file, or go away");
+            say(writer, &refusal.line(), limits).await;
+            return false;
+        }
+        // Turned down: nothing was fetched, and nothing will be.
+        Ok(Read::Eof | Read::Idle | Read::Stalled | Read::TooLong | Read::Invalid) | Err(_) => {
+            return false;
+        }
+    }
+    if message.doubt(Trust::Verified).is_some() {
+        let refusal = Refusal::new(
+            Code::Failed,
+            "the message is not from a verified sender; its file is not handed over",
+        );
+        return refuse(writer, &refusal, limits).await;
+    }
+    let file = match file {
+        Ok(file) => file,
+        Err(reason) => return refuse(writer, &Refusal::failed(reason), limits).await,
+    };
+    // From here on the client has nothing to say. Whatever comes from it, its end above
+    // all, stops the transfer.
+    let fetched = tokio::select! {
+        fetched = hub.fetch(file, until) => fetched,
+        _ = lines.next(None, None) => return false,
+    };
+    let Transfer { bytes, place } = match fetched {
+        Ok(transfer) => transfer,
+        Err(refusal) => return refuse(writer, &refusal, limits).await,
+    };
+    // All of a long text is looked at to call it one: off this thread.
+    let typed = tokio::task::spawn_blocking(move || {
+        let mime = filetype::of(&bytes).mime;
+        (bytes, mime)
+    });
+    let Ok((bytes, mime)) = typed.await else {
+        let refusal = Refusal::failed("could not look at the file");
+        return refuse(writer, &refusal, limits).await;
+    };
+    let hand_over = async {
+        say(writer, &proto::file_line(bytes.len(), mime), limits).await
+            && proto::write_bytes(writer, &bytes, limits.write)
+                .await
+                .is_ok()
+    };
+    let handed = tokio::select! {
+        // Out of time half-way: the connection ends, which says that this is no file.
+        handed = tokio::time::timeout_at(until, hand_over) => handed.unwrap_or(false),
+        _ = lines.next(None, None) => false,
+    };
+    drop(place);
+    handed
 }
 
 /// Waits until `serve` is stopping (or whoever would say so is gone).

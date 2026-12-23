@@ -2234,6 +2234,32 @@ async fn get_within(
     Ok(bytes)
 }
 
+/// The file of an encrypted message, for the agent channel: at most `limit` bytes,
+/// fetched from the server, decrypted, and checked against the hash that the message
+/// carries. The SDK's cache is neither asked nor filled: it goes by the file's address,
+/// and what lies there may have come from another message that names the same one.
+#[cfg(not(target_family = "wasm"))]
+pub(super) async fn fetch_encrypted(
+    client: &Client,
+    file: &matrix_sdk::ruma::events::room::EncryptedFile,
+    limit: u64,
+) -> Result<Vec<u8>, Refused> {
+    if is_local_send_queue_uri(&file.url) {
+        return Err(Refused::Failed);
+    }
+    let url = media_url(client, &file.url, None, true)?;
+    let bytes = match bounded_get_idle(client, url, true, limit, None, IDLE).await? {
+        Some(bytes) => bytes,
+        None => {
+            let url = media_url(client, &file.url, None, false)?;
+            bounded_get_idle(client, url, false, limit, None, IDLE)
+                .await?
+                .ok_or(Refused::Failed)?
+        }
+    };
+    decrypt_media(bytes, MediaEncryptionInfo::from(file.clone())).await
+}
+
 /// Whether a download of `len` bytes goes into the SDK's cache. In the browser not when
 /// it is large: its store keeps nothing that large (`matrix::media_store`), and the copy
 /// made for it would only take the page's memory.
@@ -3200,6 +3226,57 @@ mod tests {
         left.sort();
         assert_eq!(left, ["data.bin", "note.txt"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The agent channel's fetch: what comes is decrypted and has to be what the message
+    /// said, and what does not end is not read to its end, whatever size it was said to
+    /// have. The SDK's cache is not filled, and not asked: it could hold another file
+    /// under the same address.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_for_an_agent_is_capped_checked_and_never_from_the_cache() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use matrix_sdk::ruma::events::room::EncryptedFile;
+        use matrix_sdk_base::crypto::AttachmentEncryptor;
+
+        let plain = b"a file of the user's".to_vec();
+        let mut input = std::io::Cursor::new(plain.clone());
+        let mut encryptor = AttachmentEncryptor::new(&mut input);
+        let mut secret = Vec::new();
+        encryptor.read_to_end(&mut secret).unwrap();
+        let keys = encryptor.finish();
+        let sent = Arc::new(AtomicU64::new(0));
+        let client = serve_with(sent.clone(), secret).await;
+        let file = |name: &str| {
+            let uri = <&MxcUri>::from(name).to_owned();
+            EncryptedFile::new(uri, keys.encryption_info.clone(), keys.hashes.clone())
+        };
+        let limit = crate::agent::proto::MAX_FILE as u64;
+        let fetch = async |name: &str| fetch_encrypted(&client, &file(name), limit).await;
+
+        assert_eq!(fetch("mxc://example.org/secret").await, Ok(plain));
+        let cached = MediaRequestParameters {
+            source: MediaSource::Encrypted(Box::new(file("mxc://example.org/secret"))),
+            format: MediaFormat::File,
+        };
+        let store = client.media_store().lock().await.unwrap();
+        let cached = store.get_media_content(&cached).await.unwrap();
+        drop(store);
+        assert!(cached.is_none());
+        assert_eq!(
+            fetch("mxc://example.org/tampered").await,
+            Err(Refused::Failed)
+        );
+        assert!(matches!(
+            fetch("mxc://example.org/declared").await,
+            Err(Refused::TooLarge(_) | Refused::LargerThanDeclared { .. })
+        ));
+        // Goes on for 256 MB if allowed to.
+        assert!(matches!(
+            fetch("mxc://example.org/endless").await,
+            Err(Refused::TooLarge(_) | Refused::LargerThanDeclared { .. })
+        ));
+        assert!(sent.load(Ordering::SeqCst) < 64 * 1024 * 1024);
     }
 
     /// Fault proxy, media: through a proxy in front of a real homeserver that drips,

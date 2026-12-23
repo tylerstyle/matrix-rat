@@ -7,17 +7,22 @@
 //! - [`socket`]: where the socket is, who may reach it, and its removal.
 //! - [`serve`]: the program behind the socket. It owns no SDK type: it drives the
 //!   worker through [`crate::matrix::MatrixCmd`] and [`crate::matrix::MatrixEvent`]
-//!   like the app does, and its only requests are the four of the protocol. It never
-//!   joins, leaves or creates a room, accepts no invitation and changes no setting.
-//! - [`client`]: the other end of the socket, and the `send`, `read` and `listen`
-//!   commands.
+//!   like the app does, and its only requests are those of the protocol. It never
+//!   joins, leaves or creates a room, accepts no invitation, changes no setting and
+//!   opens no file for a client.
+//! - [`client`]: the other end of the socket, and the `send`, `read`, `listen` and
+//!   `download` commands.
 //! - [`mcp`]: an MCP server on stdin and stdout for one agent, bound to one room.
+//! - [`filetype`] and [`keep`]: what a downloaded file is, and how a client puts it
+//!   into its folder.
 //!
 //! Both ends treat each other as hostile: every line has a largest size, every wait a
 //! limit, and text from Matrix is cleaned for a terminal before it leaves `serve`.
 //! Nothing of it is logged beyond kinds and counts.
 
 pub mod client;
+pub mod filetype;
+pub mod keep;
 pub mod mcp;
 pub mod proto;
 pub mod serve;
