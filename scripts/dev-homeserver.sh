@@ -106,6 +106,9 @@ CONF
 fi
 
 if [ "$server" = "continuwuity-oauth" ]; then
+  # Two devices that wait for each other ask once a second each, and its default is 30
+  # requests a minute for all of an address: a few codes in a row end with a 429.
+  echo "unauthenticated_request_ratelimit = 100000" >> "$dir/config.toml"
   # The address its login server gives out: one that browsers and clients reach it by.
   cat >> "$dir/config.toml" <<CONF
 

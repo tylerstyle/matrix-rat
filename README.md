@@ -466,11 +466,14 @@ The palette (`Ctrl-P`) offers the same while a room warns.
   approve the login on your server's page, which `o` opens and `c` copies the address of
   (on any device; nothing opens by itself). The new device is then logged in, verified
   and has your keys, and older messages come from your key backup. `Esc` ends it at any
-  step, and a code nobody used ends by itself after about ten minutes; a login you had
-  approved already may then still go through, without the keys, and can be signed out in
-  the list. This needs a server with a login service (OAuth) that offers it, a
-  matrix-rat that logged in **by the browser** (not with a password), and this device
-  verified, with your signing keys; else the entry is greyed and says which is missing.
+  step, and a code nobody used ends by itself after a few minutes (ten on Tuwunel, five
+  on Continuwuity); a login you had approved already may then still go through, without
+  the keys, and can be signed out in the list. Continuwuity also counts requests: with its
+  default of 30 a minute (`unauthenticated_request_ratelimit`) a code dies after about a
+  minute, so have the new device ready. This needs a server with a login service (OAuth)
+  that offers it, a matrix-rat that logged in **by the browser** (not with a password),
+  and this device verified, with your signing keys; else the entry is greyed and says
+  which is missing.
   The code needs a window of 80×24 on current servers (it then takes the whole window);
   where it is larger, matrix-rat says which size it needs.
 - **Key backup** says in plain words what the server has (asked when you open it; if it

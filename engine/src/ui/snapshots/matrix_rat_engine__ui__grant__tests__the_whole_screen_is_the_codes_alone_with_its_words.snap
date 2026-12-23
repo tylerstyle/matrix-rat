@@ -12,7 +12,7 @@ expression: "text.lines().map(|line|\nline.chars().skip(45).collect::<String>().
  whoever scans it and gets your
  approval is in your account.
 
- It works for about ten minutes.
+ It works for a few minutes only.
 
   Cancel
 

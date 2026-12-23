@@ -108,12 +108,22 @@ pub enum GrantEnd {
     NoCommonWay,
     /// The server did not answer in time, or could not be reached.
     Unreachable,
+    /// The server refused a request because there were too many: while they wait for each
+    /// other, both devices ask it once a second, and Continuwuity by default lets one
+    /// address ask thirty times a minute without a login.
+    TooManyRequests,
     Failed,
 }
 
 impl From<&QRCodeGrantLoginError> for GrantEnd {
     fn from(err: &QRCodeGrantLoginError) -> Self {
         use QRCodeGrantLoginError as E;
+        if matches!(
+            crate::logsafe::kind(err),
+            crate::logsafe::Why::Http { status: 429, .. }
+        ) {
+            return Self::TooManyRequests;
+        }
         #[expect(
             clippy::wildcard_enum_match_arm,
             reason = "a reason nobody here knows is the other device's own word"
@@ -396,6 +406,8 @@ mod tests {
         expired: bool,
         /// Whether the login was approved (or refused) on the page.
         approved: Option<bool>,
+        /// The server answers every question about a session with "too many requests".
+        limited: bool,
         /// The server names no way to log a device in from another.
         no_device_grant: bool,
         /// Where the approval page is said to be; at the server unless set.
@@ -461,6 +473,10 @@ mod tests {
                     reply(json!({ "id": id, "sequence_token": "1", "expires_in_ms": 600_000 }))
                 }
                 _ if state.expired => Some(not_found()),
+                _ if state.limited => {
+                    let body = json!({ "errcode": "M_LIMIT_EXCEEDED", "error": "slow down" });
+                    Some(fake::Reply::Status(429, body.to_string()))
+                }
                 ("GET", id) => match state.sessions.get(id) {
                     Some((data, token)) => reply(json!({
                         "data": data,
@@ -530,6 +546,7 @@ mod tests {
     async fn client(server: &fake::Server) -> Client {
         let client = Client::builder()
             .homeserver_url(&server.url)
+            .request_config(crate::matrix::requests::config())
             .build()
             .await
             .unwrap();
@@ -790,6 +807,30 @@ mod tests {
             step(&mut shown, 2).await,
             GrantStep::Ended(GrantEnd::Expired)
         );
+    }
+
+    /// As Continuwuity answers a code that is shown for longer than its limit of requests
+    /// lasts. The client has the app's own patience: one more try.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_server_with_too_many_requests_ends_it_and_is_named() {
+        let (server, state) = server().await;
+        let client = client(&server).await;
+        let (events, mut shown) = matrix_event_channel();
+        let mut devices = Devices::new(client, events);
+        devices.handle(DevicesCmd::Grant { request: 1 });
+        code(&mut shown, 1).await;
+        state.lock().unwrap().limited = true;
+        assert_eq!(
+            step(&mut shown, 1).await,
+            GrantStep::Ended(GrantEnd::TooManyRequests)
+        );
+        // It was not the code: the next one works.
+        state.lock().unwrap().limited = false;
+        devices.handle(DevicesCmd::Grant { request: 2 });
+        let data = code(&mut shown, 2).await;
+        let (_phone, login) = scan(&data, &server.url);
+        assert_eq!(step(&mut shown, 2).await, GrantStep::Scanned);
+        login.abort();
     }
 
     #[tokio::test(flavor = "multi_thread")]
