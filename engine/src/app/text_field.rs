@@ -154,6 +154,31 @@ pub enum TextKind {
     Secret { masked: bool, kind: SecretKind },
 }
 
+impl TextKind {
+    /// The password of the Matrix account.
+    pub const ACCOUNT_PASSWORD: Self = Self::Secret {
+        masked: true,
+        kind: SecretKind::LoginPassword,
+    };
+    /// A passphrase, for a file of keys.
+    pub const PASSPHRASE: Self = Self::Secret {
+        masked: true,
+        kind: SecretKind::OneOffSecret,
+    };
+    /// The recovery key: shown as typed, and never to be taken for a password (a browser
+    /// would offer to save it).
+    pub const RECOVERY_KEY: Self = Self::Secret {
+        masked: false,
+        kind: SecretKind::OneOffSecret,
+    };
+}
+
+impl From<LineKind> for TextKind {
+    fn from(kind: LineKind) -> Self {
+        Self::Line(kind)
+    }
+}
+
 /// What the Enter key of an on-screen keyboard says for a target; named after the
 /// values of HTML's `enterkeyhint`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -231,7 +256,7 @@ enum Focused<'a> {
     Line {
         target: LineTarget,
         field: &'a LineEdit,
-        line_kind: LineKind,
+        kind: TextKind,
         label: &'static str,
         submit: &'static str,
         submit_enabled: bool,
@@ -239,36 +264,20 @@ enum Focused<'a> {
     },
 }
 
-/// Classifies secret targets: `Login(2)`, `VerifyPassword`, and `Devices(0)` (used as a
-/// secret only in `SessionStage::SignOut` and `KeysStage::SetUp`) all ask for the Matrix
-/// account password; `Recovery` and `Devices(1 | 2)` are one-off keys/passphrases.
-const fn secret_kind_for(target: LineTarget) -> SecretKind {
-    if matches!(
-        target,
-        LineTarget::Input(
-            InputTarget::Login(2) | InputTarget::VerifyPassword | InputTarget::Devices(0)
-        )
-    ) {
-        SecretKind::LoginPassword
-    } else {
-        SecretKind::OneOffSecret
-    }
-}
-
 fn line<'a>(
     target: InputTarget,
-    line_kind: LineKind,
+    kind: impl Into<TextKind>,
     field: &'a LineEdit,
     label: &'static str,
     submit: &'static str,
     enter: EnterHint,
 ) -> Option<Focused<'a>> {
-    line_when(target, line_kind, field, label, submit, true, enter)
+    line_when(target, kind, field, label, submit, true, enter)
 }
 
 fn line_when<'a>(
     target: InputTarget,
-    line_kind: LineKind,
+    kind: impl Into<TextKind>,
     field: &'a LineEdit,
     label: &'static str,
     submit: &'static str,
@@ -278,7 +287,7 @@ fn line_when<'a>(
     Some(Focused::Line {
         target: LineTarget::Input(target),
         field,
-        line_kind,
+        kind: kind.into(),
         label,
         submit,
         submit_enabled,
@@ -315,19 +324,16 @@ impl App {
             Focused::Line {
                 target,
                 field,
-                line_kind,
+                kind,
                 label,
                 submit,
                 submit_enabled,
                 enter,
             } => TextFocus {
-                kind: if field.is_secret() {
-                    TextKind::Secret {
-                        masked: target != LineTarget::Input(InputTarget::Recovery),
-                        kind: secret_kind_for(target),
-                    }
-                } else {
-                    TextKind::Line(line_kind)
+                kind: match kind {
+                    // Never a plain line, should one not say what it holds.
+                    TextKind::Line(_) if field.is_secret() => TextKind::PASSPHRASE,
+                    kind => kind,
                 },
                 label,
                 text: Zeroizing::new(field.as_str().to_owned()),
@@ -641,7 +647,7 @@ impl App {
                 Pane::Sidebar => Focused::Line {
                     target: LineTarget::RoomFilter,
                     field: &self.sidebar.filter,
-                    line_kind: K::Search,
+                    kind: K::Search.into(),
                     label: "Filter rooms",
                     submit: "Open",
                     submit_enabled: self.cursor_room().is_some(),
@@ -675,7 +681,7 @@ impl App {
                     1 => line(T::Login(slot), K::Username, field, "Username", "Next", Next),
                     _ => line(
                         T::Login(slot),
-                        K::Identifier,
+                        TextKind::ACCOUNT_PASSWORD,
                         field,
                         "Password",
                         "Log in",
@@ -689,7 +695,7 @@ impl App {
                 }
                 line(
                     T::Recovery,
-                    K::Identifier,
+                    TextKind::RECOVERY_KEY,
                     &form.key,
                     "Recovery key",
                     "Unlock",
@@ -799,7 +805,7 @@ impl App {
                 let field = popup.password.as_ref()?;
                 line(
                     T::VerifyPassword,
-                    K::Identifier,
+                    TextKind::ACCOUNT_PASSWORD,
                     field,
                     "Password",
                     "Set up",
@@ -1103,7 +1109,7 @@ impl App {
                     let field = sign_out.password.as_ref()?;
                     line(
                         T::Devices(0),
-                        K::Identifier,
+                        TextKind::ACCOUNT_PASSWORD,
                         field,
                         "Password",
                         "Sign out",
@@ -1131,7 +1137,7 @@ impl App {
                         0 => line(T::Devices(slot), K::Identifier, field, "File", "Next", Next),
                         1 => line(
                             T::Devices(slot),
-                            K::Identifier,
+                            TextKind::PASSPHRASE,
                             field,
                             "Passphrase",
                             "Next",
@@ -1139,7 +1145,7 @@ impl App {
                         ),
                         _ => line(
                             T::Devices(slot),
-                            K::Identifier,
+                            TextKind::PASSPHRASE,
                             field,
                             "Once more",
                             "Export",
@@ -1154,7 +1160,7 @@ impl App {
                         0 => line(T::Devices(slot), K::Identifier, field, "File", "Next", Next),
                         _ => line(
                             T::Devices(slot),
-                            K::Identifier,
+                            TextKind::PASSPHRASE,
                             field,
                             "Passphrase",
                             "Import",
@@ -1164,7 +1170,7 @@ impl App {
                 }
                 KeysStage::SetUp(form) => line(
                     T::Devices(0),
-                    K::Identifier,
+                    TextKind::ACCOUNT_PASSWORD,
                     form.password()?,
                     "Password",
                     "Continue",
@@ -1178,7 +1184,7 @@ impl App {
                 },
                 KeysStage::Catch(form) => line(
                     T::Devices(0),
-                    K::Identifier,
+                    TextKind::RECOVERY_KEY,
                     form.field()?,
                     "Recovery key",
                     "Continue",
@@ -1724,6 +1730,7 @@ mod tests {
     use tokio::sync::mpsc::UnboundedReceiver;
 
     use super::*;
+    use crate::catching::CatchForm;
     use crate::complete::{Member, MentionKind, MentionMark};
     use crate::devices::{ExportForm, ImportForm, KeysPopup, Rename, SessionsPopup, SignOut};
     use crate::grant::{Grant, Step};
@@ -1816,18 +1823,9 @@ mod tests {
     const USERNAME: TextKind = TextKind::Line(LineKind::Username);
     const PROSE: TextKind = TextKind::Line(LineKind::Prose);
     const IDENT: TextKind = TextKind::Line(LineKind::Identifier);
-    const LOGIN_PW: TextKind = TextKind::Secret {
-        masked: true,
-        kind: SecretKind::LoginPassword,
-    };
-    const ONEOFF_PW: TextKind = TextKind::Secret {
-        masked: true,
-        kind: SecretKind::OneOffSecret,
-    };
-    const RECOVERY: TextKind = TextKind::Secret {
-        masked: false,
-        kind: SecretKind::OneOffSecret,
-    };
+    const LOGIN_PW: TextKind = TextKind::ACCOUNT_PASSWORD;
+    const ONEOFF_PW: TextKind = TextKind::PASSPHRASE;
+    const RECOVERY: TextKind = TextKind::RECOVERY_KEY;
 
     /// One text target: how to get it into focus, what `text_focus` says of it then, what
     /// is typed into it, and the mark its hook leaves (none before the edit, there after).
@@ -2664,6 +2662,20 @@ mod tests {
                     matches!(&app.modal, Some(Modal::Keys(p))
                         if matches!(&p.stage, KeysStage::Import(f) if f.error.is_none()))
                 }),
+            },
+            Case {
+                setup: |app| {
+                    let form = CatchForm::open(Some(crate::matrix::Catching::Off));
+                    app.modal = keys(KeysStage::Catch(form));
+                },
+                kind: RECOVERY,
+                label: "Recovery key",
+                text: "",
+                cursor: 0,
+                submit: "Continue",
+                enter: EnterHint::Go,
+                typed: "EsTx",
+                hook: None,
             },
             Case {
                 setup: |app| own_profile(app, OwnProfilePopup::NAME_INPUT),
