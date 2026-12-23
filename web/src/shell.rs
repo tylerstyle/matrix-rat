@@ -475,6 +475,9 @@ pub(crate) struct Shell {
     last_cursor: Cell<CursorHint>,
     /// Last hovered grid cell under a non-touch pointer, re-evaluated on `draw()`.
     last_hover_cell: Cell<Option<(u16, u16)>>,
+    /// Whether a non-touch mouse/pen press is currently held on `#term` (keeps the
+    /// drag-start hover cursor across redraws until release).
+    pointer_held: Cell<bool>,
     /// Work that came while other work was under way.
     queue: RefCell<VecDeque<(Work, GestureFocus)>>,
     /// Work is under way (a listener's, or a frame's): new work waits in the queue.
@@ -770,6 +773,7 @@ impl Shell {
             cached_grid: Cell::new(None),
             last_cursor: Cell::new(CursorHint::Default),
             last_hover_cell: Cell::new(None),
+            pointer_held: Cell::new(false),
             queue: RefCell::new(VecDeque::new()),
             busy: Cell::new(false),
             frame_asked: Cell::new(false),
@@ -2612,7 +2616,9 @@ impl Shell {
         });
         if video_interactive || self.emoji_interactive() {
             self.reset_hover_cursor();
-        } else if let Some((col, row)) = self.last_hover_cell.get() {
+        } else if !self.pointer_held.get()
+            && let Some((col, row)) = self.last_hover_cell.get()
+        {
             self.set_term_cursor(app.cursor_kind_at(col, row));
         }
         self.sync_overlay_rect_for(
@@ -3249,6 +3255,7 @@ impl Shell {
         files_dom::revoke_pending_downloads();
         service_worker::set_listener(None);
         dom::show_bar(true);
+        self.pointer_held.set(false);
         self.reset_hover_cursor();
         self.cached_grid.set(None);
         dom::sync_grid_cursor(&mut self.cursor_el.borrow_mut(), None);
@@ -3390,6 +3397,12 @@ impl Shell {
         let hint = app.cursor_kind_at(col, row);
         drop(app);
         self.set_term_cursor(hint);
+    }
+
+    /// Tracks whether a non-touch mouse/pen press is currently held on `#term` so
+    /// redraws during a drag preserve the drag-start hover cursor.
+    pub(crate) fn set_pointer_held(&self, held: bool) {
+        self.pointer_held.set(held);
     }
 
     /// Resets `#term`'s hover cursor class to the default arrow and clears the resting cell.

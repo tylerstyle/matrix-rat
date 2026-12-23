@@ -463,6 +463,8 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
                     }
                     if pressed(&held, event).is_some() {
                         held.set(None);
+                        shell.set_pointer_held(false);
+                        refresh_hover_cursor(&shell, event);
                     }
                 }
             }
@@ -681,6 +683,8 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
                     }
                     if pressed(&held, event).is_some() {
                         held.set(None);
+                        shell.set_pointer_held(false);
+                        refresh_hover_cursor(&shell, event);
                     }
                 }
             }
@@ -880,6 +884,7 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
         move |_| {
             shell.cancel_glide();
             held.set(None);
+            shell.set_pointer_held(false);
             bar_hold.set(None);
             touch.borrow_mut().clear();
             pinch.borrow_mut().clear();
@@ -903,6 +908,7 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
                 shell.run(Work::StopRecording);
                 shell.cancel_glide();
                 held.set(None);
+                shell.set_pointer_held(false);
                 bar_hold.set(None);
                 touch.borrow_mut().clear();
                 pinch.borrow_mut().clear();
@@ -1393,6 +1399,23 @@ fn is_touch(event: &PointerEvent) -> bool {
     event.pointer_type() == "touch"
 }
 
+/// Refreshes `#term`'s hover cursor class for a non-touch pointer event's cell.
+fn refresh_hover_cursor(shell: &Shell, event: &PointerEvent) {
+    if shell.stopped() {
+        return;
+    }
+    if shell.emoji_interactive() || shell.video_interactive() {
+        shell.reset_hover_cursor();
+    } else if let Some(cell) = shell
+        .cached_grid()
+        .and_then(|grid| grid.cell_at(event.client_x().into(), event.client_y().into()))
+    {
+        shell.update_hover_cursor(cell.0, cell.1);
+    } else {
+        shell.reset_hover_cursor();
+    }
+}
+
 /// The press held, if `event` is its pointer's.
 fn pressed(held: &Held, event: &PointerEvent) -> Option<Press> {
     held.get()
@@ -1607,6 +1630,7 @@ fn pointer_down(
         cell,
         moved: false,
     }));
+    shell.set_pointer_held(true);
     let gesture = if button == MouseButton::Left {
         if shell.is_paste_text_hit(cell.0, cell.1) {
             GestureFocus::Preserve
@@ -1684,16 +1708,7 @@ fn pointer_move(
         return;
     }
     if !is_touch(event) && held.get().is_none() {
-        if shell.emoji_interactive() || shell.video_interactive() {
-            shell.reset_hover_cursor();
-        } else if let Some(cell) = shell
-            .cached_grid()
-            .and_then(|grid| grid.cell_at(event.client_x().into(), event.client_y().into()))
-        {
-            shell.update_hover_cursor(cell.0, cell.1);
-        } else {
-            shell.reset_hover_cursor();
-        }
+        refresh_hover_cursor(shell, event);
     }
     let Some(press) = pressed(held, event) else {
         return;
@@ -1761,6 +1776,7 @@ fn pointer_up(
         return;
     };
     held.set(None);
+    shell.set_pointer_held(false);
     if shell.stopped() {
         return;
     }
@@ -1773,6 +1789,7 @@ fn pointer_up(
         press.cell
     };
     shell.run(mouse(MouseEventKind::Up(press.button), cell, event));
+    refresh_hover_cursor(shell, event);
 }
 
 /// Wheel over the grid: pixel, line and page modes brought to signed whole lines. With

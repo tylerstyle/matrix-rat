@@ -1014,6 +1014,12 @@ pub struct App {
     /// True once at least one `MatrixEvent::Rooms` list was received in this session.
     rooms_received: bool,
     /// True once `MatrixEvent::CaughtUp` arrived in this session (or in `App::demo()`).
+    ///
+    /// Ordering note: `CaughtUp` can arrive before the first `MatrixEvent::Rooms`
+    /// (`caught_up_at_start` emits it before the session loop, and `list_state` fires
+    /// in its own `select!` branch separate from `entries` and `rooms_due`). Because
+    /// the worker does not guarantee an empty `MatrixEvent::Rooms(vec![])` on a
+    /// zero-room account, `initial_sync_pending()` must not wait on `rooms_received`.
     caught_up: bool,
     /// Matrix user IDs currently ignored by this account (`m.ignored_user_list`).
     pub(crate) ignored_users: std::collections::BTreeSet<String>,

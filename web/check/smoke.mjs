@@ -1719,13 +1719,66 @@ if (part("demo")) {
       colResize: !!c?.contains('mr-cursor-col-resize'),
     };
   })()`);
-  let hoverRoom = null, hoverSplit = null, hoverComp = null, hoverBare = null, hoverLeave = null,
+  let hoverRoom = null, hoverSplit = null, dragSplit = null, origSplitCol = -1, newSplitCol = -1,
+    releaseSplit = null, dragBareToSplit = null, releaseBareToSplit = null,
+    hoverComp = null, hoverBare = null, hoverLeave = null,
     hoverUnderPopup = null, hoverAfterPopup = null, idleClassMutations = -1;
   if (cursorPts?.room && cursorPts?.splitter && cursorPts?.composer && cursorPts?.bare) {
     await page.cmd("Input.dispatchMouseEvent", { type: "mouseMoved", x: cursorPts.room[0], y: cursorPts.room[1] });
     hoverRoom = await termCursorClass();
     await page.cmd("Input.dispatchMouseEvent", { type: "mouseMoved", x: cursorPts.splitter[0], y: cursorPts.splitter[1] });
     hoverSplit = await termCursorClass();
+    // L4: dragging the splitter preserves col-resize across redraws even after the splitter
+    // leaves the starting cell, and release refreshes the cursor for the released cell.
+    const splitInfo = await page.eval(`(() => {
+      const g = ${GRID};
+      if (!g || !g.children.length) return null;
+      const r0 = [...g.children[0].children].map((s) => s.textContent || ' ').join('');
+      const col = r0.indexOf('╮') >= 0 ? r0.indexOf('╮') : r0.indexOf('┐');
+      const cell = g.children[2]?.children[col + 2];
+      if (col < 0 || !cell) return null;
+      const r = cell.getBoundingClientRect();
+      return { col, right2: [r.left + r.width / 2, r.top + r.height / 2] };
+    })()`);
+    if (splitInfo) {
+      origSplitCol = splitInfo.col;
+      await page.cmd("Input.dispatchMouseEvent", {
+        type: "mousePressed", x: cursorPts.splitter[0], y: cursorPts.splitter[1],
+        button: "left", buttons: 1, clickCount: 1,
+      });
+      await page.cmd("Input.dispatchMouseEvent", {
+        type: "mouseMoved", x: splitInfo.right2[0], y: splitInfo.right2[1],
+        button: "left", buttons: 1,
+      });
+      await sleep(80);
+      dragSplit = await termCursorClass();
+      newSplitCol = await page.eval(`(() => {
+        const g = ${GRID};
+        if (!g || !g.children.length) return -1;
+        const r0 = [...g.children[0].children].map((s) => s.textContent || ' ').join('');
+        return r0.indexOf('╮') >= 0 ? r0.indexOf('╮') : r0.indexOf('┐');
+      })()`);
+      await page.cmd("Input.dispatchMouseEvent", {
+        type: "mouseReleased", x: splitInfo.right2[0], y: splitInfo.right2[1],
+        button: "left", buttons: 0, clickCount: 1,
+      });
+      await sleep(80);
+      releaseSplit = await termCursorClass();
+      // Restore the original sidebar width so later checks keep default layout.
+      await page.cmd("Input.dispatchMouseEvent", {
+        type: "mousePressed", x: splitInfo.right2[0], y: splitInfo.right2[1],
+        button: "left", buttons: 1, clickCount: 1,
+      });
+      await page.cmd("Input.dispatchMouseEvent", {
+        type: "mouseMoved", x: cursorPts.splitter[0], y: cursorPts.splitter[1],
+        button: "left", buttons: 1,
+      });
+      await page.cmd("Input.dispatchMouseEvent", {
+        type: "mouseReleased", x: cursorPts.splitter[0], y: cursorPts.splitter[1],
+        button: "left", buttons: 0, clickCount: 1,
+      });
+      await sleep(80);
+    }
     await page.cmd("Input.dispatchMouseEvent", { type: "mouseMoved", x: cursorPts.composer[0], y: cursorPts.composer[1] });
     hoverComp = await termCursorClass();
     await page.cmd("Input.dispatchMouseEvent", { type: "mouseMoved", x: cursorPts.bare[0], y: cursorPts.bare[1] });
@@ -1737,6 +1790,24 @@ if (part("demo")) {
     })()`);
     await sleep(250);
     idleClassMutations = await page.eval(`(() => { window.__mrCursorObs?.disconnect(); return window.__mrCursorMut; })()`);
+    // Dragging from a bare cell onto the splitter keeps default mid-drag, then updates
+    // to col-resize immediately on release without an extra mouseMoved.
+    await page.cmd("Input.dispatchMouseEvent", {
+      type: "mousePressed", x: cursorPts.bare[0], y: cursorPts.bare[1],
+      button: "left", buttons: 1, clickCount: 1,
+    });
+    await page.cmd("Input.dispatchMouseEvent", {
+      type: "mouseMoved", x: cursorPts.splitter[0], y: cursorPts.splitter[1],
+      button: "left", buttons: 1,
+    });
+    await sleep(80);
+    dragBareToSplit = await termCursorClass();
+    await page.cmd("Input.dispatchMouseEvent", {
+      type: "mouseReleased", x: cursorPts.splitter[0], y: cursorPts.splitter[1],
+      button: "left", buttons: 0, clickCount: 1,
+    });
+    await sleep(80);
+    releaseBareToSplit = await termCursorClass();
     await page.cmd("Input.dispatchMouseEvent", { type: "mouseMoved", x: cursorPts.room[0], y: cursorPts.room[1] });
     // Opening and closing Help with keys updates hover cursor without moving the pointer.
     await page.key("F1", "F1", 112);
@@ -1752,13 +1823,23 @@ if (part("demo")) {
   }
   const only = (c, k) => !!c && c.pointer === (k === 'pointer') && c.text === (k === 'text') && c.colResize === (k === 'colResize');
   ok("?demo: hover cursors switch between pointer, col-resize, text, and default with zero idle class mutations and update under a resting pointer",
-    only(hoverRoom, 'pointer') && only(hoverSplit, 'colResize') && only(hoverComp, 'text') &&
-    only(hoverBare, 'none') && only(hoverUnderPopup, 'none') && only(hoverAfterPopup, 'pointer') &&
+    only(hoverRoom, 'pointer') && only(hoverSplit, 'colResize') &&
+    origSplitCol >= 0 && newSplitCol === origSplitCol + 2 &&
+    only(dragSplit, 'colResize') && only(releaseSplit, 'colResize') &&
+    only(dragBareToSplit, 'none') && only(releaseBareToSplit, 'colResize') &&
+    only(hoverComp, 'text') && only(hoverBare, 'none') &&
+    only(hoverUnderPopup, 'none') && only(hoverAfterPopup, 'pointer') &&
     only(hoverLeave, 'none') && idleClassMutations === 0,
-    JSON.stringify({ hoverRoom, hoverSplit, hoverComp, hoverBare, hoverUnderPopup, hoverAfterPopup, hoverLeave, idleClassMutations }));
+    JSON.stringify({
+      hoverRoom, hoverSplit, origSplitCol, newSplitCol, dragSplit, releaseSplit,
+      dragBareToSplit, releaseBareToSplit, hoverComp, hoverBare,
+      hoverUnderPopup, hoverAfterPopup, hoverLeave, idleClassMutations,
+    }));
 
   // Visible text cursor in the browser grid (CSS class mr-cursor, moves with Left/Right,
-  // hides when Help has focus, shows in modal line fields).
+  // hides when Help has focus, shows in modal line fields). Restore composer focus after
+  // the hover check's bare-cell drag moved focus to the timeline.
+  await page.key("3", "Digit3", 51, 1);
   await page.type("abcd");
   await page.waitText("abcd");
   await sleep(80);
