@@ -2807,6 +2807,82 @@ if (part("demo")) {
       && steadyBdMut === 0 && afterCloseHidden && closedBd?.hidden === true && closedBd?.display === "none",
       JSON.stringify({ pickerOpenInfo, searchInfo, shiftPick, stillOpenAfterShift, draftHasPicked, clearedInfo, altLeftTab, openMutated, closeMutated, steadyBdMut }));
 
+    // Focused tile arrow navigation: tiles carry tabindex="-1" (not Tab stops), and when
+    // a tile is focused (e.g. by a screen reader), ArrowRight steps from THAT tile and
+    // carries focus + .selected along so Enter picks the highlighted tile, not the old one.
+    const draftBodyNow = () => s3Page.eval(`(() => {
+      const g = ${GRID}; if (!g) return '';
+      const rows = [...g.children].map((r) => [...r.children].map((c) => c.textContent || '').join(''));
+      const start = rows.findIndex((r) => r.includes('3 Message'));
+      if (start < 0) return '';
+      const end = rows.findIndex((r, i) => i > start && r.includes('╰'));
+      return rows.slice(start + 1, end > start ? end : rows.length).join('');
+    })()`);
+    const beforeTileDraft = await draftBodyNow();
+    await s3Page.key("e", "KeyE", 69, 1); // Alt-E
+    await sleep(120);
+    const tileSetup = await s3Page.eval(`((existing) => {
+      const cells = [...document.querySelectorAll('#emoji-overlay .mr-ep-cell')];
+      const allTabNeg = cells.length > 0 && cells.every((el) => el.getAttribute('tabindex') === '-1');
+      const grids = [...document.querySelectorAll('#emoji-overlay .mr-ep-grid')];
+      let orig = null;
+      let next = null;
+      let origIdx = -1;
+      for (const grid of grids) {
+        const gridCells = [...grid.querySelectorAll('.mr-ep-cell')];
+        for (let i = 2; i + 1 < gridCells.length; i++) {
+          const a = gridCells[i].textContent || '';
+          const b = gridCells[i + 1].textContent || '';
+          if (a && b && a !== b && !existing.includes(a) && !existing.includes(b)) {
+            orig = gridCells[i];
+            next = gridCells[i + 1];
+            origIdx = i;
+            break;
+          }
+        }
+        if (orig) break;
+      }
+      if (!orig || !next) return { allTabNeg, ok: false, count: cells.length };
+      orig.focus();
+      return {
+        allTabNeg,
+        ok: document.activeElement === orig,
+        origIdx,
+        origGlyph: orig.textContent || '',
+        nextGlyph: next.textContent || '',
+        origDataIdx: orig.getAttribute('data-emoji-idx'),
+        nextDataIdx: next.getAttribute('data-emoji-idx'),
+      };
+    })(${JSON.stringify(beforeTileDraft)})`);
+    if (tileSetup.ok) {
+      await s3Page.key("ArrowRight", "ArrowRight", 39);
+      await sleep(80);
+    }
+    const afterArrow = tileSetup.ok ? await s3Page.eval(`(() => {
+      const active = document.activeElement;
+      const orig = document.querySelector('#emoji-overlay [data-emoji-idx="${tileSetup.origDataIdx}"]');
+      const next = document.querySelector('#emoji-overlay [data-emoji-idx="${tileSetup.nextDataIdx}"]');
+      return {
+        activeDataIdx: active?.getAttribute?.('data-emoji-idx') ?? null,
+        nextSelected: !!next && next.classList.contains('selected'),
+        origSelected: !!orig && orig.classList.contains('selected'),
+      };
+    })()`) : { activeDataIdx: null, nextSelected: false, origSelected: false };
+    if (tileSetup.ok) {
+      await s3Page.key("Enter", "Enter", 13, 0, "\r");
+      await sleep(120);
+    }
+    const tileClosed = await s3Page.eval(`document.getElementById('emoji-overlay')?.hidden === true`);
+    const afterTileDraft = await draftBodyNow();
+    ok("S3 emoji-overlay: tiles use tabindex=-1 and ArrowRight moves focus + selection so Enter picks the highlighted tile",
+      tileSetup.allTabNeg && tileSetup.ok
+      && afterArrow.activeDataIdx === tileSetup.nextDataIdx
+      && afterArrow.nextSelected && !afterArrow.origSelected
+      && tileClosed
+      && afterTileDraft.includes(tileSetup.nextGlyph)
+      && !afterTileDraft.includes(tileSetup.origGlyph),
+      JSON.stringify({ tileSetup, afterArrow, tileClosed, afterTileDraft }));
+
     // Centered Command Palette shows 4 #backdrop strips covering everything outside it;
     // pointer events pass through #backdrop to #term spans and clicking a dimmed cell closes it;
     // F3 light theme tints #backdrop with rat-light --mr-bg.
@@ -14912,6 +14988,8 @@ if (sessionUrl && part("emoji-web")) {
       },
     ) : { ok: false };
     // Second large pack (260 distinct tiny PNGs) to verify viewport-bounded DOM <img> mounting.
+    // Includes two disjoint 8-item prefixes ("zxqalpha0..7" and "zxqbeta0..7") matching zero
+    // Unicode emoji so equal-index search replacement can be verified without scrolling.
     const bigImages = {};
     let bigUploaded = 0;
     if (roomId) {
@@ -14921,14 +14999,20 @@ if (sessionUrl && part("emoji-web")) {
         const end = Math.min(totalBig, start + batch);
         const jobs = [];
         for (let i = start; i < end; i++) {
-          const tagged = Buffer.concat([tinyPng, Buffer.from(`e${i}`)]);
+          const shortcode = i < 8
+            ? `zxqalpha${i}`
+            : (i < 16 ? `zxqbeta${i - 8}` : `e${String(i).padStart(3, "0")}`);
+          const body = i < 8
+            ? `alpha ${i}`
+            : (i < 16 ? `beta ${i - 8}` : `big ${i}`);
+          const tagged = Buffer.concat([tinyPng, Buffer.from(shortcode)]);
           jobs.push(
-            cs("POST", `/_matrix/media/v3/upload?filename=big${i}.png`, bobToken, tagged, "image/png")
+            cs("POST", `/_matrix/media/v3/upload?filename=${shortcode}.png`, bobToken, tagged, "image/png")
               .then((res) => {
                 const uri = res.json?.content_uri;
                 if (uri) {
                   secrets.push(uri.replace(/^mxc:\/\/[^/]+\//, ""));
-                  bigImages[`e${String(i).padStart(3, "0")}`] = { url: uri, body: `big ${i}` };
+                  bigImages[shortcode] = { url: uri, body };
                   bigUploaded++;
                 }
               }),
@@ -15028,8 +15112,8 @@ if (sessionUrl && part("emoji-web")) {
       if (!toggle || !img || !img.complete || img.naturalWidth <= 0) return false;
       return img.src.startsWith('blob:') && getComputedStyle(img).objectFit === 'contain';
     })()`), 20000);
-    // Scroll into "Big Smoke Pack" (two-step so content-visibility: auto expands height
-    // before seeking to mid-pack) and check DOM <img> bound + fallbacks.
+    // Scroll into "Big Smoke Pack" (first to the section header, then mid-pack after a
+    // frame) and check DOM <img> bound + fallbacks.
     await emotePage.eval(`new Promise((resolve) => {
       const sc = document.getElementById('emoji-scroll');
       const sec = [...document.querySelectorAll('#emoji-overlay .mr-ep-section')]
@@ -15056,6 +15140,64 @@ if (sessionUrl && part("emoji-web")) {
       fbs: document.querySelectorAll('#emoji-overlay .mr-ep-custom-fb').length,
       totalCustom: document.querySelectorAll('#emoji-overlay .mr-ep-cell-custom').length,
     })`);
+
+    // Equal-index search replacement without scrolling: switch #emoji-search in one step
+    // to "zxqalpha" (8 custom hits, indices 0..8), wait for all 8 blob: <img> tiles, then
+    // switch in one step to "zxqbeta" (8 different custom hits, same indices 0..8) and
+    // verify all 8 load new blob: URLs with zero scroll events.
+    const setSearchOnce = (val) => emotePage.eval(`(() => {
+      const s = document.getElementById('emoji-search');
+      if (!s) return false;
+      s.value = ${JSON.stringify(val)};
+      s.dispatchEvent(new Event('input', { bubbles: true }));
+      return true;
+    })()`);
+    const readCustomSearch = () => emotePage.eval(`(() => {
+      const ov = document.getElementById('emoji-overlay');
+      if (!ov || ov.hidden) return { total: 0, custom: 0, loaded: 0, srcs: [], labels: [] };
+      const cells = [...ov.querySelectorAll('.mr-ep-cell')];
+      const customCells = [...ov.querySelectorAll('.mr-ep-cell-custom')];
+      const imgs = customCells.map((el) => el.querySelector('img.mr-ep-emote-img'));
+      const loaded = imgs.filter((img) => img && img.complete && img.naturalWidth > 0 && img.src.startsWith('blob:')).length;
+      return {
+        total: cells.length,
+        custom: customCells.length,
+        loaded,
+        srcs: imgs.map((img) => img ? img.src : '').sort(),
+        labels: customCells.map((el) => el.getAttribute('aria-label') || '').sort(),
+      };
+    })()`);
+    await setSearchOnce("zxqalpha");
+    const alphaLoaded = await pollEval(async () => {
+      const st = await readCustomSearch();
+      return st.total === 8 && st.custom === 8 && st.loaded === 8
+        && st.labels.every((l) => l.startsWith("zxqalpha"));
+    }, 20000);
+    const alphaState = await readCustomSearch();
+    await emotePage.eval(`new Promise((resolve) => {
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        window.__ewScrollCount = 0;
+        const sc = document.getElementById('emoji-scroll');
+        if (sc) {
+          window.__ewOnScroll = () => { window.__ewScrollCount++; };
+          sc.addEventListener('scroll', window.__ewOnScroll);
+        }
+        resolve(sc ? sc.scrollTop : -1);
+      }));
+    })`);
+    await setSearchOnce("zxqbeta");
+    const betaLoaded = await pollEval(async () => {
+      const st = await readCustomSearch();
+      return st.total === 8 && st.custom === 8 && st.loaded === 8
+        && st.labels.every((l) => l.startsWith("zxqbeta"));
+    }, 20000);
+    const betaState = await readCustomSearch();
+    const betaScrollCount = await emotePage.eval(`(() => {
+      const sc = document.getElementById('emoji-scroll');
+      if (sc && window.__ewOnScroll) sc.removeEventListener('scroll', window.__ewOnScroll);
+      return window.__ewScrollCount ?? -1;
+    })()`);
+    const distinctSrcs = betaState.srcs.every((src) => src.startsWith("blob:") && !alphaState.srcs.includes(src));
     await emotePage.key("Escape", "Escape", 27);
 
     ok("emoji-web: custom emoji renders as square blob: <img> in timeline and #emoji-overlay",
@@ -15064,6 +15206,9 @@ if (sessionUrl && part("emoji-web")) {
     ok("emoji-web: large 260-emoji pack bounds mounted <img> tiles to <= 128 with fallbacks",
       !!midPackBound && boundCounts.imgs > 0 && boundCounts.imgs <= 128 && boundCounts.fbs > 0,
       JSON.stringify(boundCounts));
+    ok("emoji-web: equal-index search switch loads new custom emoji pictures without scrolling",
+      !!alphaLoaded && !!betaLoaded && distinctSrcs && betaScrollCount === 0,
+      JSON.stringify({ alphaLoaded, betaLoaded, distinctSrcs, betaScrollCount, alphaLabels: alphaState.labels, betaLabels: betaState.labels }));
   } finally {
     await emotePage.close().catch(() => {});
     if (bobToken) {

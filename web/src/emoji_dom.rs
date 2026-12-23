@@ -231,6 +231,9 @@ pub(crate) struct EmojiOverlay {
     item_buttons: RefCell<HashMap<usize, HtmlButtonElement>>,
     /// Tracks rendered custom emoji buttons so arriving `EmoteBytes` patch only `<img>` nodes.
     emote_slots: RefCell<Vec<EmoteDomSlot>>,
+    /// Indices into `emote_slots` that currently have a mounted `<img>` element, so scroll
+    /// updates detach off-screen slots in O(mounted) without walking all slots.
+    mounted_slot_indices: RefCell<Vec<usize>>,
     /// Cached metadata for footer preview updates without re-reading the full grid.
     item_meta: RefCell<HashMap<usize, (String, String, String, bool)>>,
     /// Visible ordered result indices after lazy tofu filtering (for arrow-key stepping).
@@ -285,6 +288,7 @@ impl EmojiOverlay {
             section_headers: RefCell::new(Vec::new()),
             item_buttons: RefCell::new(HashMap::new()),
             emote_slots: RefCell::new(Vec::new()),
+            mounted_slot_indices: RefCell::new(Vec::new()),
             item_meta: RefCell::new(HashMap::new()),
             visible_indices: RefCell::new(Vec::new()),
             emote_urls: RefCell::new(AvatarUrlCache::new(MAX_PICKER_EMOTE_URLS)),
@@ -524,9 +528,29 @@ impl EmojiOverlay {
                     PickerKeyAction::MoveGrid { dx, dy } => {
                         ke.prevent_default();
                         ke.stop_propagation();
-                        let next = emoji.step_visible_selection(dx, dy);
+                        let focused_tile = match target {
+                            PickerKeyTarget::Tile(idx) => Some(idx),
+                            PickerKeyTarget::Search
+                            | PickerKeyTarget::Overlay
+                            | PickerKeyTarget::Button => None,
+                        };
+                        let next = emoji.step_visible_selection_from(
+                            focused_tile.or_else(|| emoji.last_selected.get()),
+                            dx,
+                            dy,
+                        );
                         if let Some(next_idx) = next {
                             emoji.apply_selection_visual(next_idx, true);
+                            if focused_tile.is_some() {
+                                let next_btn = emoji.item_buttons.borrow().get(&next_idx).cloned();
+                                if let Some(btn) = next_btn {
+                                    let opts = FocusOptions::new();
+                                    opts.set_prevent_scroll(true);
+                                    if btn.focus_with_options(&opts).is_err() {
+                                        let _ = btn.focus();
+                                    }
+                                }
+                            }
                             shell.run(Work::EmojiSelect(next_idx));
                         }
                     }
@@ -1305,6 +1329,8 @@ impl EmojiOverlay {
         for slot in self.emote_slots.borrow_mut().drain(..) {
             detach_imgs(&slot.button);
         }
+        self.mounted_slot_indices.borrow_mut().clear();
+        self.last_visible_emotes.borrow_mut().clear();
         self.scroll.set_text_content(Some(""));
         self.section_headers.borrow_mut().clear();
         self.item_buttons.borrow_mut().clear();
@@ -1443,6 +1469,7 @@ impl EmojiOverlay {
         };
         let idx = item.idx();
         let _ = btn.set_attribute("type", "button");
+        let _ = btn.set_attribute("tabindex", "-1");
         let _ = btn.set_attribute("data-emoji-idx", &idx.to_string());
         let _ = btn.class_list().add_1("mr-ep-cell");
 
@@ -1516,14 +1543,19 @@ impl EmojiOverlay {
     /// Mounts `<img>` only on custom emoji slots within `#emoji-scroll`'s visible band
     /// (±[`EMOTE_VIEWPORT_MARGIN_PX`], capped at [`MAX_VISIBLE_EMOTE_REQUESTS`]), reverts
     /// off-screen slots to their 2-letter fallback, revokes off-screen `blob:` URLs, and
-    /// returns `Some(indices)` only when the canonical visible index list changed.
-    pub(crate) fn sync_visible_emotes(&self, app: &App, force_prune: bool) -> Option<Vec<usize>> {
+    /// returns `Some(indices)` when the canonical visible index list changed or when
+    /// `after_rebuild` is `true` (so the engine always receives a report after `refilter()`
+    /// clears `browser_visible_emotes`).
+    pub(crate) fn sync_visible_emotes(&self, app: &App, after_rebuild: bool) -> Option<Vec<usize>> {
         let doc = dom::document()?;
         let mut slots = self.emote_slots.borrow_mut();
         if slots.is_empty() {
             drop(slots);
-            if force_prune {
+            self.mounted_slot_indices.borrow_mut().clear();
+            if after_rebuild {
                 self.prune_emote_urls(app, &HashSet::new());
+                self.last_visible_emotes.borrow_mut().clear();
+                return Some(Vec::new());
             }
             let mut prev = self.last_visible_emotes.borrow_mut();
             if !prev.is_empty() {
@@ -1538,70 +1570,49 @@ impl EmojiOverlay {
         let max_y = scroll_top + client_h + EMOTE_VIEWPORT_MARGIN_PX;
 
         let mut candidates: Vec<(usize, bool, f64)> = Vec::new();
-        for (slot_idx, slot) in slots.iter().enumerate() {
-            let h = f64::from(slot.button.offset_height());
-            let top = offset_top_in(&slot.button, &self.scroll);
-            let bottom = top + h;
-            if client_h > 0.0 && bottom >= min_y && top <= max_y {
-                let on_screen = bottom >= scroll_top && top <= scroll_top + client_h;
-                let center = scroll_top + client_h * 0.5;
-                let dist = ((top + bottom) * 0.5 - center).abs();
-                candidates.push((slot_idx, on_screen, dist));
+        if client_h > 0.0 {
+            // `emote_slots` are in ascending DOM order, so jump straight to the first
+            // slot whose bottom reaches `min_y` and stop once `top` passes `max_y`.
+            let first = slots.partition_point(|slot| {
+                offset_top_in(&slot.button, &self.scroll) + f64::from(slot.button.offset_height())
+                    < min_y
+            });
+            for (offset, slot) in slots[first..].iter().enumerate() {
+                let top = offset_top_in(&slot.button, &self.scroll);
+                if top > max_y {
+                    break;
+                }
+                let h = f64::from(slot.button.offset_height());
+                let bottom = top + h;
+                if bottom >= min_y {
+                    let on_screen = bottom >= scroll_top && top <= scroll_top + client_h;
+                    let center = scroll_top + client_h * 0.5;
+                    let dist = ((top + bottom) * 0.5 - center).abs();
+                    candidates.push((first + offset, on_screen, dist));
+                }
             }
         }
         // Prioritize strictly on-screen slots first, then nearest lookahead slots up to the cap.
         candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.total_cmp(&b.2)));
-        let mut selected_slots =
-            HashSet::with_capacity(candidates.len().min(MAX_VISIBLE_EMOTE_REQUESTS));
-        for (slot_idx, _, _) in candidates.into_iter().take(MAX_VISIBLE_EMOTE_REQUESTS) {
-            selected_slots.insert(slot_idx);
-        }
+        let mut selected_list: Vec<usize> = candidates
+            .into_iter()
+            .take(MAX_VISIBLE_EMOTE_REQUESTS)
+            .map(|(slot_idx, _, _)| slot_idx)
+            .collect();
+        selected_list.sort_unstable();
+        let selected_set: HashSet<usize> = selected_list.iter().copied().collect();
 
-        let mut visible_indices = Vec::with_capacity(selected_slots.len());
+        let mut visible_indices = Vec::with_capacity(selected_list.len());
         let mut active_ids = HashSet::new();
+        let mut next_mounted = Vec::with_capacity(selected_list.len());
         let mut dom_changed = false;
 
-        for (slot_idx, slot) in slots.iter_mut().enumerate() {
-            let in_view = selected_slots.contains(&slot_idx);
-            if in_view {
-                visible_indices.push(slot.index);
-                match slot.desired_id {
-                    Some(id) => {
-                        if slot.mounted_id != Some(id) {
-                            detach_imgs(&slot.button);
-                            slot.button.set_text_content(Some(""));
-                            if let Some(url) = self.ensure_emote_url(app, id)
-                                && let Ok(img) = doc.create_element("img").and_then(|el| {
-                                    el.dyn_into::<HtmlImageElement>().map_err(Into::into)
-                                })
-                            {
-                                let _ = img.class_list().add_1("mr-ep-emote-img");
-                                let _ = img.set_attribute("alt", "");
-                                let _ = img.set_attribute("draggable", "false");
-                                img.set_src(&url);
-                                let _ = slot.button.append_child(&img);
-                                slot.mounted_id = Some(id);
-                            } else {
-                                mount_fallback(&doc, &slot.button, &slot.fallback);
-                                slot.mounted_id = None;
-                            }
-                            dom_changed = true;
-                        }
-                        if let Some(id) = slot.mounted_id {
-                            active_ids.insert(id);
-                        }
-                    }
-                    None => {
-                        if slot.mounted_id.is_some() {
-                            detach_imgs(&slot.button);
-                            slot.button.set_text_content(Some(""));
-                            mount_fallback(&doc, &slot.button, &slot.fallback);
-                            slot.mounted_id = None;
-                            dom_changed = true;
-                        }
-                    }
-                }
-            } else if slot.mounted_id.is_some() {
+        // Detach any previously-mounted slot that scrolled out of view.
+        for slot_idx in self.mounted_slot_indices.borrow_mut().drain(..) {
+            if !selected_set.contains(&slot_idx)
+                && let Some(slot) = slots.get_mut(slot_idx)
+                && slot.mounted_id.is_some()
+            {
                 detach_imgs(&slot.button);
                 slot.button.set_text_content(Some(""));
                 mount_fallback(&doc, &slot.button, &slot.fallback);
@@ -1609,14 +1620,60 @@ impl EmojiOverlay {
                 dom_changed = true;
             }
         }
+
+        // Mount or refresh selected slots in ascending DOM order.
+        for slot_idx in selected_list {
+            let Some(slot) = slots.get_mut(slot_idx) else {
+                continue;
+            };
+            visible_indices.push(slot.index);
+            match slot.desired_id {
+                Some(id) => {
+                    if slot.mounted_id != Some(id) {
+                        detach_imgs(&slot.button);
+                        slot.button.set_text_content(Some(""));
+                        if let Some(url) = self.ensure_emote_url(app, id)
+                            && let Ok(img) = doc.create_element("img").and_then(|el| {
+                                el.dyn_into::<HtmlImageElement>().map_err(Into::into)
+                            })
+                        {
+                            let _ = img.class_list().add_1("mr-ep-emote-img");
+                            let _ = img.set_attribute("alt", "");
+                            let _ = img.set_attribute("draggable", "false");
+                            img.set_src(&url);
+                            let _ = slot.button.append_child(&img);
+                            slot.mounted_id = Some(id);
+                        } else {
+                            mount_fallback(&doc, &slot.button, &slot.fallback);
+                            slot.mounted_id = None;
+                        }
+                        dom_changed = true;
+                    }
+                    if let Some(id) = slot.mounted_id {
+                        active_ids.insert(id);
+                        next_mounted.push(slot_idx);
+                    }
+                }
+                None => {
+                    if slot.mounted_id.is_some() {
+                        detach_imgs(&slot.button);
+                        slot.button.set_text_content(Some(""));
+                        mount_fallback(&doc, &slot.button, &slot.fallback);
+                        slot.mounted_id = None;
+                        dom_changed = true;
+                    }
+                }
+            }
+        }
+        *self.mounted_slot_indices.borrow_mut() = next_mounted;
         drop(slots);
-        if dom_changed || force_prune {
+        if dom_changed || after_rebuild {
             self.prune_emote_urls(app, &active_ids);
         }
         visible_indices.sort_unstable();
         visible_indices.dedup();
         let mut prev = self.last_visible_emotes.borrow_mut();
-        if *prev != visible_indices {
+        if after_rebuild || *prev != visible_indices {
             *prev = visible_indices.clone();
             Some(visible_indices)
         } else {
@@ -1781,13 +1838,18 @@ impl EmojiOverlay {
         }
     }
 
-    fn step_visible_selection(&self, dx: isize, dy: isize) -> Option<usize> {
+    fn step_visible_selection_from(
+        &self,
+        start: Option<usize>,
+        dx: isize,
+        dy: isize,
+    ) -> Option<usize> {
         let visible = self.visible_indices.borrow();
         if visible.is_empty() {
             return None;
         }
         let cols: isize = if self.last_sheet_mode.get() { 7 } else { 8 };
-        let current = self.last_selected.get().unwrap_or(visible[0]);
+        let current = start.unwrap_or(visible[0]);
         let pos = visible.iter().position(|&i| i == current).unwrap_or(0) as isize;
         let next_pos = (pos + dx + dy * cols).clamp(0, (visible.len() - 1) as isize) as usize;
         visible.get(next_pos).copied()
@@ -1844,6 +1906,7 @@ impl EmojiOverlay {
         for slot in self.emote_slots.borrow_mut().drain(..) {
             detach_imgs(&slot.button);
         }
+        self.mounted_slot_indices.borrow_mut().clear();
         self.scroll.set_text_content(Some(""));
         self.tabs.set_text_content(Some(""));
         self.footer.set_text_content(Some(""));
