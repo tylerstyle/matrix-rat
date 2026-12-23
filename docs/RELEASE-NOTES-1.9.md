@@ -36,9 +36,9 @@ used it.
 
 - **GIFs and animated stickers play in the chat** and in the picture viewer: in the browser,
   and in terminals that can show moving pictures (kitty, Ghostty 1.4 or later). They pause when
-  they are out of sight or the window is not in use. `animated_images` chooses between always,
-  on a click, and never. In the browser, a system set to reduced motion counts as "on a
-  click". `matrix-rat doctor` says what your terminal can do.
+  they are out of sight or the window is not in use. `animated_images` is `"auto"`, `"click"`
+  (they start when you click them) or `"off"`. In the browser, a system set to reduced motion
+  counts as `"click"`. `matrix-rat doctor` says what your terminal can do.
 - **A new emoji picker.** One list to scroll through: recent ones, custom emoji by pack, then
   all the others in their groups, with a search over everything. In the browser it is a window
   of its own, and on phones a sheet at the bottom that stays open for several emoji. A **skin
@@ -56,12 +56,12 @@ used it.
 ### Logging in, devices and encryption
 
 - **Log in with a QR code** (terminal app). Choose it on the login screen and scan the code with
-  a device that is logged in. That device shows two digits: type them into matrix-rat, then
-  approve the login on the other device. No password and no recovery key are needed: the new
-  session is verified and has all your keys.
+  a device that is logged in and verified. That device shows two digits: type them into
+  matrix-rat, then approve the login on the other device. No password and no recovery key are
+  needed: the new session is verified and has all your keys.
 - **Add a device with a QR code** (both apps). The other way round: matrix-rat shows the code,
   and a new phone or computer scans it. This needs a matrix-rat that was logged in by the
-  browser and is verified.
+  browser or by a QR code, and is verified.
 - Both need a homeserver with a login service (OAuth) that offers it, such as Tuwunel or
   Continuwuity with their own one switched on, or Synapse with Matrix Authentication Service.
   matrix-rat asks the server and says what is missing.
@@ -88,9 +88,9 @@ used it.
 - **Menus over a picture** cover only what they lie on. Before, the whole picture vanished.
 - **On a narrow screen** the list of your sessions shows names in full and every button, and
   the settings of a room are found in the command palette (`Ctrl-P`) by their names.
-- **While it starts** you see a start screen and "Connecting…" instead of an empty page. The
-  mouse pointer shows what can be clicked, scrollbars are slimmer, and the page keeps clear of
-  camera notches and rounded corners.
+- **While it starts** you see a start screen in your theme's colours and "Connecting…" instead
+  of an empty page. The mouse pointer shows what can be clicked, scrollbars are slimmer, and the
+  page keeps clear of camera notches and rounded corners.
 
 ### Agents and scripts
 
