@@ -769,8 +769,10 @@ fn marks(
     let mut marked = false;
     for line in lines {
         let with_end = format!("{line}\n");
-        let ops = state.parse_line(&with_end, syntaxes);
-        // Looked at after the line, so that one slow line counts as well.
+        // Asked within the line as well: a single line can be made to take very long.
+        let ops = state.parse_line_until(&with_end, syntaxes, &mut || {
+            block_started.elapsed() > BUDGET || spent(started)
+        });
         if block_started.elapsed() > BUDGET {
             OVERRUNS.fetch_add(1, Ordering::Relaxed);
             return Ok(None);
@@ -899,6 +901,41 @@ mod tests {
         let mut rich = from_html(html);
         colour(&mut rich);
         rich
+    }
+
+    /// Found by the fuzzer: two contexts of the grammar that hand over to each other
+    /// without reading anything kept the parser at one character forever, and the app
+    /// with it. It moves on now, and what follows is coloured as ever.
+    #[test]
+    fn a_grammar_that_goes_in_circles_moves_on() {
+        let syntaxes = loaded_syntaxes().expect("the built-in grammars");
+        let lines = [":m@?".to_owned(), "// a comment".to_owned()];
+        let asked = std::cell::Cell::new(0usize);
+        let mut state = ParseState::new(syntax_for(syntaxes, "scala").expect("scala"));
+        for line in &lines {
+            let ops = state.parse_line_until(&format!("{line}\n"), syntaxes, &mut || {
+                asked.set(asked.get() + 1);
+                asked.get() > 100_000
+            });
+            assert!(ops.is_ok(), "still at it after {} matches", asked.get());
+        }
+        let marks = marks(syntaxes, "scala", &lines, Instant::now());
+        assert!(matches!(marks, Ok(Some(marks)) if marks.len() == 2));
+    }
+
+    /// The time is looked at within a line, not only after it.
+    #[test]
+    fn a_line_that_takes_too_long_is_given_up() {
+        let syntaxes = loaded_syntaxes().expect("the built-in grammars");
+        let mut state = ParseState::new(syntax_for(syntaxes, "rust").expect("rust"));
+        let line = "let a = 1; ".repeat(100);
+        let mut asked = 0;
+        let ops = state.parse_line_until(&line, syntaxes, &mut || {
+            asked += 1;
+            asked == 5
+        });
+        assert!(ops.is_err());
+        assert_eq!(asked, 5);
     }
 
     /// The pieces of one line as (text, mark).

@@ -88,8 +88,7 @@ jobs:
           brotli --version
           zstd --version
           sh .forgejo/as-builder.sh node --version
-          # The crates' sources: a tool test reads syntect's grammar file from them, as the
-          # browser build does (builder's cargo home is empty until now). Fetching only
+          # The crates' sources (builder's cargo home is empty until now). Fetching only
           # downloads and checks the lock; it runs no crate code.
           sh .forgejo/as-builder.sh cargo fetch --locked
           sh .forgejo/as-builder.sh python3 -I -B web/tools/test_tools.py
