@@ -267,6 +267,7 @@ mod tests {
                 mime: None,
             })),
             mime: None,
+            gif_loop: false,
         }
     }
 

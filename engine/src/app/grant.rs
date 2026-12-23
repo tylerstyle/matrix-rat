@@ -740,6 +740,7 @@ mod tests {
         for (end, words) in [
             (GrantEnd::Expired, "The code has expired"),
             (GrantEnd::WrongDigits, "Somebody else may have scanned"),
+            (GrantEnd::TooManyRequests, "Wait a minute"),
         ] {
             let (mut app, mut terminal, mut commands, request) = making();
             app.on_matrix(step(request, GrantStep::Code(data(SHORT))));
@@ -760,6 +761,7 @@ mod tests {
         // It ended while the login could be approved: what the app says is not both.
         for (end, open) in [
             (GrantEnd::Unreachable, true),
+            (GrantEnd::TooManyRequests, true),
             (GrantEnd::Failed, true),
             (GrantEnd::NotApproved, false),
         ] {
@@ -846,6 +848,7 @@ mod tests {
             GrantEnd::NotListed,
             GrantEnd::NoCommonWay,
             GrantEnd::Unreachable,
+            GrantEnd::TooManyRequests,
             GrantEnd::Failed,
         ];
         let refusals = [

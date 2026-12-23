@@ -2090,6 +2090,7 @@ mod tests {
             size: Some(8),
             audio: None,
             mime: Some("application/pdf".to_owned()),
+            gif_loop: false,
         };
         app.saved.insert(att.key.clone(), file_path.clone());
         app.save_file_for(att, true, "o");

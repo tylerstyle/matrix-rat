@@ -10,7 +10,6 @@
 use std::collections::VecDeque;
 
 use super::Graphics;
-#[cfg(any(not(target_family = "wasm"), test, feature = "bench-pictures"))]
 use super::is_animated_png;
 use super::store::Encoded;
 use crate::model::{ImageInfo, MediaRef};
@@ -106,6 +105,46 @@ pub struct AnimationRequest {
     pub job: Job,
 }
 
+/// A thumbnailed inline picture whose full file the browser worker should fetch once so
+/// the page can animate it.
+pub struct BrowserAnimRequest {
+    pub key: String,
+    pub media: Box<MediaRef>,
+    /// File size as stated by the sender.
+    pub size: Option<u64>,
+    /// Hard byte cap for this browser animation (`10 MiB` desktop / `4 MiB` touch).
+    pub max_bytes: u64,
+}
+
+/// Outcome payload of a browser full-file animated picture fetch.
+pub struct BrowserAnim {
+    /// Compressed bytes (empty when `moves == false` so still files are dropped in the worker).
+    pub bytes: Vec<u8>,
+    pub mime: &'static str,
+    pub moves: bool,
+}
+
+impl std::fmt::Debug for BrowserAnim {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BrowserAnim")
+            .field("bytes_len", &self.bytes.len())
+            .field("mime", &self.mime)
+            .field("moves", &self.moves)
+            .finish()
+    }
+}
+
+/// Why a browser full-file animated picture fetch did not yield playable bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowserAnimError {
+    TooLarge,
+    /// Invalid or unreadable image header: final for the session.
+    Invalid,
+    /// Timeout, busy budget, or network failure: retried after `RETRY` (or immediately on
+    /// explicit click in `Click` mode).
+    Transient,
+}
+
 /// What a message says about its picture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stated {
@@ -133,13 +172,11 @@ impl Stated {
 
 /// Whether a file is of a kind that can have more than one frame, from its first bytes.
 /// Any GIF is: how many frames it has is only known at its end.
-#[cfg(any(not(target_family = "wasm"), test, feature = "bench-pictures"))]
-pub(super) fn may_move(file: &[u8]) -> bool {
+pub(crate) fn may_move(file: &[u8]) -> bool {
     file.starts_with(b"GIF8") || is_animated_webp(file) || is_animated_png(file)
 }
 
 /// Whether the extended header of a WebP file has the animation flag.
-#[cfg(any(not(target_family = "wasm"), test, feature = "bench-pictures"))]
 fn is_animated_webp(file: &[u8]) -> bool {
     file.starts_with(b"RIFF")
         && file.get(8..16) == Some(b"WEBPVP8X")

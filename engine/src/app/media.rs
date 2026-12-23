@@ -228,6 +228,14 @@ impl App {
                 job: request.job,
             });
         }
+        for request in self.images.take_browser_anim_requests() {
+            self.send_matrix(MatrixCmd::FetchBrowserAnim {
+                key: request.key,
+                media: request.media,
+                size: request.size,
+                max_bytes: request.max_bytes,
+            });
+        }
         self.send_avatar_requests();
     }
 
@@ -3113,6 +3121,7 @@ mod tests {
             )),
             audio: None,
             mime: None,
+            gif_loop: false,
         }
     }
 

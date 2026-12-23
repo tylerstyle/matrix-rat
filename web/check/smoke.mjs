@@ -3232,6 +3232,254 @@ if (part("demo")) {
   }
 }
 
+// --- 2a. Animated pictures in the browser (GIF overlay, settings, viewer, reduced motion) ---
+
+if (part("gif-browser")) {
+  const animState = (p) => p.eval(`(() => {
+    const anims = [...document.querySelectorAll("#avatars .mr-picture-anim")];
+    const imgs = anims.map((el) => {
+      const img = el.querySelector("img.mr-picture-anim-img");
+      const r = el.getBoundingClientRect();
+      return {
+        viewer: el.classList.contains("mr-picture-viewer"),
+        src: img?.getAttribute("src") ?? "",
+        complete: !!img?.complete,
+        naturalWidth: img?.naturalWidth ?? 0,
+        naturalHeight: img?.naturalHeight ?? 0,
+        rect: { x: r.x, y: r.y, w: r.width, h: r.height },
+      };
+    });
+    const canvases = [...document.querySelectorAll("#avatars canvas.mr-picture")].map((c) => {
+      const r = c.getBoundingClientRect();
+      return {
+        viewer: c.classList.contains("mr-picture-viewer"),
+        zoom: parseFloat(c.getAttribute("data-zoom") ?? "0"),
+        w: c.width,
+        h: c.height,
+        rect: { x: r.x, y: r.y, w: r.width, h: r.height },
+      };
+    });
+    return { anims: imgs, canvases };
+  })()`);
+  const waitAnim = async (p, pred, desc, ms = 6000) => {
+    const end = Date.now() + ms;
+    let last = null;
+    while (Date.now() < end) {
+      last = await animState(p);
+      if (pred(last)) return last;
+      await sleep(80);
+    }
+    return last;
+  };
+  const openOffTopic = async (p) => {
+    await p.key("k", "KeyK", 75, 2); // Ctrl-K room filter
+    await sleep(80);
+    for (const [ch, code, keyCode] of [
+      ["o", "KeyO", 79], ["f", "KeyF", 70], ["f", "KeyF", 70], ["-", "Minus", 189],
+      ["t", "KeyT", 84], ["o", "KeyO", 79], ["p", "KeyP", 80], ["i", "KeyI", 73], ["c", "KeyC", 67],
+    ]) {
+      await p.key(ch, code, keyCode, 0, ch);
+    }
+    await sleep(100);
+    await p.key("Enter", "Enter", 13);
+    await p.waitText("This one plays.", 8000);
+  };
+  const stepAnimatedSetting = async (p, expectLabel) => {
+    await p.key("F2", "F2", 113);
+    await p.waitText("Animated pictures", 5000);
+    const row = await p.find("Animated pictures");
+    if (!row) {
+      await p.key("Escape", "Escape", 27);
+      return false;
+    }
+    // Clicking a cycle row advances it once immediately.
+    await p.click(row[0] + 40, row[1]);
+    const hit = await p.waitFor(
+      (t) => new RegExp(`Animated pictures\\s+◂\\s+${expectLabel}\\s+▸`).test(t),
+      `Animated pictures set to ${expectLabel}`,
+      3000,
+    );
+    await p.key("Escape", "Escape", 27);
+    await p.waitGone("Animated pictures", 5000);
+    return hit;
+  };
+
+  const gifPage = await Page.open("gif-browser", demoUrl, 1280, 800);
+  try {
+    await gifPage.waitText("Rooms", 10000);
+    await openOffTopic(gifPage);
+
+    // 1. Auto (default): orbit.gif mounts as .mr-picture-anim img[src^="blob:"].
+    const autoState = await waitAnim(
+      gifPage,
+      (s) => s.anims.some((a) => !a.viewer && a.src.startsWith("blob:") && a.complete && a.naturalWidth > 0),
+      "auto anim mounts",
+    );
+    const autoAnim = autoState.anims.find((a) => !a.viewer);
+    ok("gif-browser: Auto mounts .mr-picture-anim img[src^='blob:'] with loaded GIF in off-topic",
+      !!autoAnim && autoAnim.src.startsWith("blob:") && autoAnim.complete && autoAnim.naturalWidth > 0,
+      JSON.stringify(autoState));
+
+    // 2. Switch Settings -> Animated pictures -> on click: unmounts anim, shows still canvas.
+    const setClick = await stepAnimatedSetting(gifPage, "on click");
+    const clickStill = await waitAnim(
+      gifPage,
+      (s) => s.anims.length === 0 && s.canvases.some((c) => !c.viewer && c.w > 0 && c.h > 0),
+      "on click stops auto play",
+    );
+    ok("gif-browser: switching Animated pictures to on click swaps back to still canvas",
+      setClick && clickStill.anims.length === 0 && clickStill.canvases.some((c) => !c.viewer && c.w > 0),
+      JSON.stringify({ setClick, clickStill }));
+
+    // 3. First click on orbit.gif plays it inline; second click opens viewer playing at 1x.
+    const picRect = clickStill.canvases.find((c) => !c.viewer)?.rect;
+    if (picRect) {
+      await gifPage.click(picRect.x + picRect.w * 0.5, picRect.y + picRect.h * 0.5);
+    }
+    const clickPlaying = await waitAnim(
+      gifPage,
+      (s) => s.anims.some((a) => !a.viewer && a.src.startsWith("blob:") && a.complete && a.naturalWidth > 0),
+      "first click plays inline",
+    );
+    ok("gif-browser: first click in on click mode plays orbit.gif inline",
+      clickPlaying.anims.some((a) => !a.viewer && a.src.startsWith("blob:") && a.complete && a.naturalWidth > 0),
+      JSON.stringify(clickPlaying));
+
+    const playRect = clickPlaying.anims.find((a) => !a.viewer)?.rect;
+    if (playRect) {
+      await gifPage.click(playRect.x + playRect.w * 0.5, playRect.y + playRect.h * 0.5);
+    }
+    const viewerPlaying = await waitAnim(
+      gifPage,
+      (s) => s.anims.some((a) => a.viewer && a.src.startsWith("blob:") && a.complete && a.naturalWidth > 0),
+      "second click opens viewer playing",
+    );
+    ok("gif-browser: second click opens viewer playing .mr-picture-anim at 1x zoom",
+      viewerPlaying.anims.some((a) => a.viewer && a.src.startsWith("blob:") && a.complete && a.naturalWidth > 0),
+      JSON.stringify(viewerPlaying));
+
+    // Pinch-zoom inside viewer swaps back to zoomed still canvas.
+    const gViewer = await gifPage.geometry();
+    const vcx = gViewer.term.left + gViewer.columns * gViewer.cellW * 0.5;
+    const vcy = gViewer.term.top + gViewer.rows * gViewer.cellH * 0.5;
+    await gifPage.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 2 });
+    await gifPage.pinch(vcx, vcy, 40, 120, 6);
+    const viewerZoomed = await waitAnim(
+      gifPage,
+      (s) => s.anims.length === 0 && s.canvases.some((c) => c.viewer && c.zoom > 1.5),
+      "viewer zoom swaps back to still canvas",
+    );
+    await gifPage.cmd("Emulation.setTouchEmulationEnabled", { enabled: false });
+    ok("gif-browser: zooming viewer swaps .mr-picture-anim back to zoomed still canvas",
+      viewerZoomed.anims.length === 0 && viewerZoomed.canvases.some((c) => c.viewer && c.zoom > 1.5),
+      JSON.stringify(viewerZoomed));
+
+    await gifPage.key("Escape", "Escape", 27);
+    await sleep(150);
+
+    // 4. Switch Settings -> off: unmounts anim and keeps still canvas.
+    const setOff = await stepAnimatedSetting(gifPage, "off");
+    const offState = await waitAnim(
+      gifPage,
+      (s) => s.anims.length === 0 && s.canvases.some((c) => !c.viewer && c.w > 0),
+      "off keeps still canvas",
+    );
+    ok("gif-browser: switching Animated pictures to off keeps still canvas",
+      setOff && offState.anims.length === 0 && offState.canvases.some((c) => !c.viewer && c.w > 0),
+      JSON.stringify({ setOff, offState }));
+
+    // 5. Switch back to auto; verify modal cover (F1) and room switch unmount immediately.
+    const setAuto = await stepAnimatedSetting(gifPage, "auto");
+    const backAuto = await waitAnim(
+      gifPage,
+      (s) => s.anims.some((a) => !a.viewer && a.src.startsWith("blob:")),
+      "auto remounts",
+    );
+    await gifPage.key("F1", "F1", 112);
+    await gifPage.waitText("This help", 5000);
+    const coveredState = await waitAnim(gifPage, (s) => s.anims.length === 0, "help unmounts anim");
+    await gifPage.key("Escape", "Escape", 27);
+    await gifPage.waitGone("This help", 5000);
+    const uncoveredState = await waitAnim(
+      gifPage,
+      (s) => s.anims.some((a) => !a.viewer && a.src.startsWith("blob:")),
+      "closing help remounts anim",
+    );
+    // Window blur swaps animated <img> back to still <canvas> synchronously (without waiting for rAF).
+    const blurredSync = await gifPage.eval(`(() => {
+      window.dispatchEvent(new Event("blur"));
+      return {
+        anims: document.querySelectorAll("#avatars .mr-picture-anim").length,
+        stills: [...document.querySelectorAll("#avatars canvas.mr-picture")]
+          .filter((c) => !c.classList.contains("mr-picture-viewer") && c.width > 0 && c.height > 0).length,
+      };
+    })()`);
+    await gifPage.eval(`window.dispatchEvent(new Event("focus"))`);
+    const refocusedState = await waitAnim(
+      gifPage,
+      (s) => s.anims.some((a) => !a.viewer && a.src.startsWith("blob:")),
+      "window focus remounts anim",
+    );
+    ok("gif-browser: window blur swaps .mr-picture-anim to still canvas synchronously and focus restores it",
+      blurredSync.anims === 0 && blurredSync.stills > 0 &&
+      refocusedState.anims.some((a) => !a.viewer && a.src.startsWith("blob:")),
+      JSON.stringify({ blurredSync, refocused: refocusedState.anims.length }));
+    await gifPage.key("k", "KeyK", 75, 2);
+    await sleep(80);
+    for (const [ch, code, keyCode] of [["r", "KeyR", 82], ["u", "KeyU", 85], ["s", "KeyS", 83], ["t", "KeyT", 84]]) {
+      await gifPage.key(ch, code, keyCode, 0, ch);
+    }
+    await sleep(100);
+    await gifPage.key("Enter", "Enter", 13);
+    await gifPage.waitGone("This one plays.", 5000);
+    const roomSwitched = await waitAnim(gifPage, (s) => s.anims.length === 0, "room switch unmounts anim");
+    ok("gif-browser: Help overlay and room switch unmount .mr-picture-anim cleanly",
+      setAuto && backAuto.anims.length > 0 && coveredState.anims.length === 0 &&
+      uncoveredState.anims.length > 0 && roomSwitched.anims.length === 0,
+      JSON.stringify({
+        setAuto,
+        back: backAuto.anims.length,
+        covered: coveredState.anims.length,
+        uncovered: uncoveredState.anims.length,
+        switched: roomSwitched.anims.length,
+      }));
+  } finally {
+    await gifPage.close();
+  }
+
+  // 6. prefers-reduced-motion: reduce pauses Auto to still canvas and resumes live when cleared.
+  const rmPage = await Page.open("gif-reduced-motion", null, 1280, 800);
+  try {
+    await rmPage.cmd("Emulation.setEmulatedMedia", {
+      features: [{ name: "prefers-reduced-motion", value: "reduce" }],
+    });
+    await rmPage.navigate(demoUrl);
+    await rmPage.waitText("Rooms", 10000);
+    await openOffTopic(rmPage);
+    await sleep(300);
+    const reducedState = await waitAnim(
+      rmPage,
+      (s) => s.canvases.some((c) => !c.viewer && c.w > 0),
+      "reduced motion shows still canvas",
+    );
+    await rmPage.cmd("Emulation.setEmulatedMedia", {
+      features: [{ name: "prefers-reduced-motion", value: "no-preference" }],
+    });
+    const resumedState = await waitAnim(
+      rmPage,
+      (s) => s.anims.some((a) => !a.viewer && a.src.startsWith("blob:") && a.complete && a.naturalWidth > 0),
+      "clearing reduced motion plays live",
+    );
+    ok("gif-browser: prefers-reduced-motion pauses Auto to still canvas and resumes live when cleared",
+      reducedState.anims.length === 0 &&
+      reducedState.canvases.some((c) => !c.viewer && c.w > 0) &&
+      resumedState.anims.some((a) => !a.viewer && a.src.startsWith("blob:") && a.complete && a.naturalWidth > 0),
+      JSON.stringify({ reducedState, resumedState }));
+  } finally {
+    await rmPage.close();
+  }
+}
+
 // --- 2b. Touch: tap selects, long press opens context menu, swipe scrolls, page fixed --
 
 if (part("touch")) {
@@ -11478,6 +11726,71 @@ if (sessionUrl && part("decode")) {
     }
     return Buffer.concat([hdr, imgDesc, ...subBlocks, Buffer.from([0x00, 0x3b])]);
   };
+  const makeAnimatedGif = (w, h, colors) => {
+    const hdr = Buffer.alloc(25);
+    hdr.write("GIF89a", 0, "ascii");
+    hdr.writeUInt16LE(w, 6);
+    hdr.writeUInt16LE(h, 8);
+    hdr[10] = 0x81; // global color table, 4 entries
+    for (let i = 0; i < 4; i++) {
+      const [r, g, b] = colors[i] ?? [0, 0, 0];
+      hdr[13 + i * 3] = r;
+      hdr[14 + i * 3] = g;
+      hdr[15 + i * 3] = b;
+    }
+    const parts = [hdr];
+    for (let f = 0; f < 2; f++) {
+      const gce = Buffer.from([0x21, 0xf9, 0x04, 0x00, 0x0a, 0x00, 0x00, 0x00]);
+      const imgDesc = Buffer.alloc(11);
+      imgDesc[0] = 0x2c;
+      imgDesc.writeUInt16LE(w, 5);
+      imgDesc.writeUInt16LE(h, 7);
+      imgDesc[10] = 0x02;
+      let bitBuf = 0;
+      let bitCnt = 0;
+      const stream = [];
+      const emit = (code) => {
+        bitBuf |= (code & 0x7) << bitCnt;
+        bitCnt += 3;
+        while (bitCnt >= 8) {
+          stream.push(bitBuf & 0xff);
+          bitBuf >>= 8;
+          bitCnt -= 8;
+        }
+      };
+      const pix = f === 0 ? 1 : 2;
+      emit(4);
+      for (let i = 0; i < w * h; i++) {
+        emit(pix);
+        if ((i + 1) % 2 === 0) emit(4);
+      }
+      emit(5);
+      if (bitCnt > 0) stream.push(bitBuf & 0xff);
+      parts.push(gce, imgDesc);
+      for (let off = 0; off < stream.length; off += 255) {
+        const slice = stream.slice(off, off + 255);
+        parts.push(Buffer.from([slice.length]), Buffer.from(slice));
+      }
+      parts.push(Buffer.from([0x00]));
+    }
+    parts.push(Buffer.from([0x3b]));
+    return Buffer.concat(parts);
+  };
+  const makeCorruptGif = (w, h) => {
+    const hdr = Buffer.alloc(19);
+    hdr.write("GIF89a", 0, "ascii");
+    hdr.writeUInt16LE(w, 6);
+    hdr.writeUInt16LE(h, 8);
+    hdr[10] = 0x80; // global color table, 2 entries
+    hdr[16] = 200; hdr[17] = 60; hdr[18] = 60;
+    const imgDesc = Buffer.alloc(11);
+    imgDesc[0] = 0x2c;
+    imgDesc.writeUInt16LE(w, 5);
+    imgDesc.writeUInt16LE(h, 7);
+    imgDesc[10] = 0x02;
+    const garbage = Buffer.from([0x08, 0xff, 0xff, 0xff, 0xfe, 0xfd, 0xfc, 0xfb, 0xfa, 0x00, 0x3b]);
+    return Buffer.concat([hdr, imgDesc, garbage]);
+  };
   const b64url = (buf) => buf.toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
   const b64std = (buf) => buf.toString("base64").replace(/=+$/, "");
   const cs = async (method, path, token, body, contentType = "application/json") => {
@@ -11584,6 +11897,13 @@ if (sessionUrl && part("decode")) {
     const webpBuf = Buffer.from(encodedFixtures.webpB64, "base64");
     const pngBuf = makePng(120, 80, [224, 132, 48, 255], [48, 64, 128, 255]);
     const gifBuf = makeGif(120, 80, [180, 90, 220]);
+    const plainAnimGifBuf = makeAnimatedGif(640, 480, [
+      [0, 0, 0],
+      [40, 180, 220],
+      [230, 160, 40],
+      [255, 255, 255],
+    ]);
+    const corruptGifBuf = makeCorruptGif(120, 80);
     const bombPng = makeBombPng(30000, 30000);
     const bombJpg = makeBombJpeg(30000, 30000);
     const corruptBuf = Buffer.from("not a real image at all -- corrupt payload");
@@ -11612,6 +11932,23 @@ if (sessionUrl && part("decode")) {
       });
       await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(validRoomId)}/send/m.room.message/dec-gif`, bobToken, {
         msgtype: "m.image", body: "sample.gif", file: gifFile, info: { mimetype: "image/gif", w: 120, h: 80, size: gifBuf.length },
+      });
+    }
+
+    // Room 1b: Unencrypted thumbnailed animated GIF (640x480 > viewer target 480x360).
+    const rPlainGif = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
+      name: "Plain GIF Room",
+      preset: "private_chat",
+    });
+    const plainGifRoomId = rPlainGif.json?.room_id;
+    if (plainGifRoomId) {
+      createdRooms.push(plainGifRoomId);
+      const plainGifMxc = await csUploadPlain(bobToken, "plain-anim.gif", plainAnimGifBuf, "image/gif");
+      await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(plainGifRoomId)}/send/m.room.message/dec-plain-gif`, bobToken, {
+        msgtype: "m.image",
+        body: "plain-anim.gif",
+        url: plainGifMxc,
+        info: { mimetype: "image/gif", w: 640, h: 480, size: plainAnimGifBuf.length },
       });
     }
 
@@ -11713,12 +12050,16 @@ if (sessionUrl && part("decode")) {
       createdRooms.push(refuseRoomId);
       const bombPngFile = await csUploadEncrypted(bobToken, "bomb.png", bombPng);
       const bombJpgFile = await csUploadEncrypted(bobToken, "bomb.jpg", bombJpg);
+      const corruptGifFile = await csUploadEncrypted(bobToken, "corrupt-gif.gif", corruptGifBuf);
       const corruptFile = await csUploadEncrypted(bobToken, "corrupt.png", corruptBuf);
       await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(refuseRoomId)}/send/m.room.message/dec-bomb-png`, bobToken, {
         msgtype: "m.image", body: "bomb.png", file: bombPngFile, info: { mimetype: "image/png", size: bombPng.length },
       });
       await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(refuseRoomId)}/send/m.room.message/dec-bomb-jpg`, bobToken, {
         msgtype: "m.image", body: "bomb.jpg", file: bombJpgFile, info: { mimetype: "image/jpeg", size: bombJpg.length },
+      });
+      await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(refuseRoomId)}/send/m.room.message/dec-corrupt-gif`, bobToken, {
+        msgtype: "m.image", body: "corrupt-gif.gif", file: corruptGifFile, info: { mimetype: "image/gif", w: 120, h: 80, size: corruptGifBuf.length },
       });
       await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(refuseRoomId)}/send/m.room.message/dec-corrupt`, bobToken, {
         msgtype: "m.image", body: "corrupt.png", file: corruptFile, info: { mimetype: "image/png", size: corruptBuf.length },
@@ -11884,20 +12225,33 @@ if (sessionUrl && part("decode")) {
       };
     })()`);
 
-    // 1. Decode Formats Room: PNG, WebP, GIF all render as real <canvas class="mr-picture"> with zero half-blocks.
+    // 1. Decode Formats Room: PNG and WebP render as real <canvas class="mr-picture">,
+    //    and GIF plays as .mr-picture-anim img[src^="blob:"] with zero half-blocks.
     const openedFormats = await openRoomByQuickJump("Decode Formats Room", "formats");
     let formatsReady = false;
     let formatsSnap = null;
+    let formatsAnims = [];
     let lastFormatsTxt = "";
     for (let i = 0; i < 120; i++) {
       lastFormatsTxt = await decPage.text();
       formatsSnap = await scanPictures();
+      formatsAnims = await decPage.eval(`[...document.querySelectorAll("#avatars .mr-picture-anim:not(.mr-picture-viewer) img.mr-picture-anim-img")].map((img) => ({
+        src: img.getAttribute("src") ?? "",
+        complete: !!img.complete,
+        nw: img.naturalWidth,
+        nh: img.naturalHeight,
+      }))`);
       if (
         !lastFormatsTxt.includes("An event this app cannot read") &&
         !lastFormatsTxt.includes("sample.png") &&
         !lastFormatsTxt.includes("sample.webp") &&
         !lastFormatsTxt.includes("sample.gif") &&
-        formatsSnap.inlineCount === 3 &&
+        formatsSnap.inlineCount === 2 &&
+        formatsAnims.length === 1 &&
+        formatsAnims[0].src.startsWith("blob:") &&
+        formatsAnims[0].complete &&
+        formatsAnims[0].nw > 0 &&
+        formatsAnims[0].nh > 0 &&
         formatsSnap.halfblocks === 0 &&
         formatsSnap.items.every((it) => it.bw > 0 && it.bh > 0 && it.midPx?.[3] === 255 && it.gridNonSpace === 0)
       ) {
@@ -11906,9 +12260,69 @@ if (sessionUrl && part("decode")) {
       }
       await sleep(100);
     }
-    ok("decode: PNG, WebP, and GIF decode via createImageBitmap and render real <canvas class=\"mr-picture\"> (zero half-blocks)",
+    ok("decode: PNG and WebP render real <canvas class=\"mr-picture\"> and GIF plays as .mr-picture-anim (zero half-blocks)",
       syncedDec && openedFormats && formatsReady,
-      `canvases=${formatsSnap?.inlineCount ?? 0}, halfblocks=${formatsSnap?.halfblocks ?? -1}${formatsReady ? "" : " text=" + JSON.stringify(lastFormatsTxt)}`);
+      `canvases=${formatsSnap?.inlineCount ?? 0}, anims=${formatsAnims.length}, halfblocks=${formatsSnap?.halfblocks ?? -1}${formatsReady ? "" : " text=" + JSON.stringify(lastFormatsTxt)}`);
+
+    // 1b. Plain GIF Room (M2): unencrypted 640x480 GIF (server-thumbnailed) plays inline via
+    //     live StoreAnimBlob AND plays in the viewer (.mr-picture-anim.mr-picture-viewer).
+    const openedPlainGif = await openRoomByQuickJump("Plain GIF Room", "plain gif");
+    let plainInlineOk = false;
+    let plainInlineAnims = [];
+    for (let i = 0; i < 150; i++) {
+      plainInlineAnims = await decPage.eval(`[...document.querySelectorAll("#avatars .mr-picture-anim:not(.mr-picture-viewer) img.mr-picture-anim-img")].map((img) => ({
+        src: img.getAttribute("src") ?? "",
+        complete: !!img.complete,
+        nw: img.naturalWidth,
+        nh: img.naturalHeight,
+        loading: img.closest(".mr-picture-anim")?.classList.contains("mr-picture-anim-loading") ?? false,
+      }))`);
+      if (
+        plainInlineAnims.length === 1 &&
+        plainInlineAnims[0].src.startsWith("blob:") &&
+        plainInlineAnims[0].complete &&
+        plainInlineAnims[0].nw === 640 &&
+        plainInlineAnims[0].nh === 480 &&
+        !plainInlineAnims[0].loading
+      ) {
+        plainInlineOk = true;
+        break;
+      }
+      await sleep(100);
+    }
+    await decPage.key("2", "Digit2", 50, 1);
+    await sleep(100);
+    await decPage.key("ArrowUp", "ArrowUp", 38);
+    await sleep(100);
+    await decPage.key("o", "KeyO", 79);
+    let plainViewerOk = false;
+    let plainViewerAnims = [];
+    for (let i = 0; i < 120; i++) {
+      plainViewerAnims = await decPage.eval(`[...document.querySelectorAll("#avatars .mr-picture-anim.mr-picture-viewer img.mr-picture-anim-img")].map((img) => ({
+        src: img.getAttribute("src") ?? "",
+        complete: !!img.complete,
+        nw: img.naturalWidth,
+        nh: img.naturalHeight,
+        loading: img.closest(".mr-picture-anim")?.classList.contains("mr-picture-anim-loading") ?? false,
+      }))`);
+      if (
+        plainViewerAnims.length === 1 &&
+        plainViewerAnims[0].src.startsWith("blob:") &&
+        plainViewerAnims[0].complete &&
+        plainViewerAnims[0].nw === 640 &&
+        plainViewerAnims[0].nh === 480 &&
+        !plainViewerAnims[0].loading
+      ) {
+        plainViewerOk = true;
+        break;
+      }
+      await sleep(100);
+    }
+    await decPage.key("Escape", "Escape", 27);
+    await sleep(120);
+    ok("decode: unencrypted thumbnailed GIF plays inline (live StoreAnimBlob) and in the viewer",
+      openedPlainGif && plainInlineOk && plainViewerOk,
+      `opened=${openedPlainGif} inline=${JSON.stringify(plainInlineAnims)} viewer=${JSON.stringify(plainViewerAnims)}`);
 
     // 2. Decode EXIF Room: 240x80 JPEG + Rotate90 renders as 80x240 portrait <canvas> (top red, bottom blue) + viewer canvas + Download original + tap-to-close.
     if (downloadsDir) {
@@ -12333,7 +12747,26 @@ if (sessionUrl && part("decode")) {
       "corrupt.png refused",
       15000,
     );
-    const refuseText = (bombPngRefused && bombJpgRefused && corruptRefused) ? "" : await decPage.text();
+    let corruptGifState = { anims: 0, canvases: 0 };
+    let corruptGifOk = false;
+    for (let i = 0; i < 100; i++) {
+      corruptGifState = await decPage.eval(`(() => {
+        const anims = document.querySelectorAll("#avatars .mr-picture-anim").length;
+        const canvases = [...document.querySelectorAll("#avatars canvas.mr-picture")]
+          .filter((c) => c.width > 0 && c.height > 0).length;
+        return { anims, canvases };
+      })()`);
+      const corruptGifText = await decPage.text();
+      if (
+        corruptGifState.anims === 0 &&
+        (corruptGifState.canvases > 0 || /corrupt-gif\.gif\s+—/.test(corruptGifText))
+      ) {
+        corruptGifOk = true;
+        break;
+      }
+      await sleep(100);
+    }
+    const refuseText = (bombPngRefused && bombJpgRefused && corruptRefused && corruptGifOk) ? "" : await decPage.text();
     await decPage.key("2", "Digit2", 50, 1);
     await sleep(100);
     await decPage.key("ArrowUp", "ArrowUp", 38);
@@ -12342,8 +12775,8 @@ if (sessionUrl && part("decode")) {
     await decPage.key("s", "KeyS", 83);
     const saveDownload = await saveDownloadP;
     ok("decode: 30000x30000 PNG/JPEG and corrupt bytes are refused cleanly and Save stays usable",
-      openedRefuse && bombPngRefused && bombJpgRefused && corruptRefused && !!saveDownload,
-      `opened=${openedRefuse} bombPng=${bombPngRefused} bombJpg=${bombJpgRefused} corrupt=${corruptRefused} download=${saveDownload?.suggestedFilename ?? "none"}${refuseText ? " text=" + JSON.stringify(refuseText) : ""}`);
+      openedRefuse && bombPngRefused && bombJpgRefused && corruptRefused && corruptGifOk && !!saveDownload,
+      `opened=${openedRefuse} bombPng=${bombPngRefused} bombJpg=${bombJpgRefused} corrupt=${corruptRefused} corruptGif=${JSON.stringify(corruptGifState)}/${corruptGifOk} download=${saveDownload?.suggestedFilename ?? "none"}${refuseText ? " text=" + JSON.stringify(refuseText) : ""}`);
 
     // 4. 50 distinct image decodes: verify bounded wasm linear memory growth.
     const readWasmMem = async () => {

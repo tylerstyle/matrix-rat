@@ -259,6 +259,10 @@ pub struct Media {
     /// The pictures that move have their own: a still picture never waits for frames.
     #[cfg(not(target_family = "wasm"))]
     animation_slots: Arc<Semaphore>,
+    /// Browser animated full-file fetches have their own slots so large GIFs never
+    /// starve still pictures.
+    #[cfg(target_family = "wasm")]
+    anim_slots: Arc<Semaphore>,
     /// Shared inflight-byte budget across browser in-memory downloads (pictures, saves,
     /// audio, video, and cross-boundary forwards) so concurrent transfers cannot stack
     /// past the phone memory envelope. `None` on native terminals outside tests.
@@ -303,6 +307,8 @@ impl Media {
             emote_slots: Arc::new(Semaphore::new(2)),
             #[cfg(not(target_family = "wasm"))]
             animation_slots: Arc::new(Semaphore::new(images::ANIMATIONS_AT_ONCE)),
+            #[cfg(target_family = "wasm")]
+            anim_slots: Arc::new(Semaphore::new(2)),
             inflight_budget,
             save_slot: Arc::new(Semaphore::new(1)),
             fetches: Mutex::default(),
@@ -402,6 +408,8 @@ impl Media {
                                 mime: payload.mime,
                                 original: payload.original,
                                 target: payload.target,
+                                moves: payload.moves,
+                                from_full: payload.from_full,
                             },
                             Err(reason) => MatrixEvent::Image {
                                 key,
@@ -555,6 +563,85 @@ impl Media {
                         answer(&events, key, result.map(Box::new));
                     },
                     move || answer(&events_fail, key_fail, Err(images::Refused::Failed)),
+                )
+                .await;
+            });
+        }
+    }
+
+    /// Fetches the full file of an inline picture for browser animation, strictly capped
+    /// by `max_bytes` and sharing the browser inflight byte budget. Drops bytes in the
+    /// worker when header inspection shows the file cannot move.
+    pub fn fetch_browser_anim(
+        &self,
+        key: String,
+        media: MediaRef,
+        size: Option<u64>,
+        max_bytes: u64,
+    ) {
+        let answer = move |events: &crate::matrix::MatrixEventTx, key, result| {
+            let _ = events.send(MatrixEvent::BrowserAnim { key, result });
+        };
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let _ = (media, size, max_bytes);
+            answer(&self.events, key, Err(images::BrowserAnimError::Invalid));
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            if max_bytes == 0 || size.is_some_and(|declared| declared > max_bytes) {
+                answer(&self.events, key, Err(images::BrowserAnimError::TooLarge));
+                return;
+            }
+            let id = (format!("anim {key}"), false);
+            if !lock_or_recover(&self.busy).insert(id.clone()) {
+                return;
+            }
+            let client = self.client.clone();
+            let events = self.events.clone();
+            let busy = self.busy.clone();
+            let anim_slots = self.anim_slots.clone();
+            let inflight_budget = self.inflight_budget.clone();
+            let mut fetches = lock_or_recover(&self.fetches);
+            while fetches.try_join_next().is_some() {}
+            let key_fail = key.clone();
+            let events_fail = events.clone();
+            fetches.spawn(async move {
+                crate::reply_guard::run_or_reply_on_panic(
+                    "media::browser_anim",
+                    async move {
+                        let busy_guard = crate::reply_guard::ReplyOnDrop::new({
+                            let busy = busy.clone();
+                            let id = id.clone();
+                            move || {
+                                lock_or_recover(&busy).remove(&id);
+                            }
+                        });
+                        let result = async {
+                            let _slot = anim_slots
+                                .acquire()
+                                .await
+                                .map_err(|_| images::BrowserAnimError::Transient)?;
+                            load_browser_anim(
+                                &client,
+                                &media,
+                                size,
+                                max_bytes,
+                                inflight_budget.as_ref(),
+                            )
+                            .await
+                        }
+                        .await;
+                        drop(busy_guard);
+                        answer(&events, key, result);
+                    },
+                    move || {
+                        answer(
+                            &events_fail,
+                            key_fail,
+                            Err(images::BrowserAnimError::Transient),
+                        )
+                    },
                 )
                 .await;
             });
@@ -1572,7 +1659,8 @@ async fn load(
         budget,
         &mut deadline,
     )
-    .await?;
+    .await?
+    .bytes;
     let max = pixel_limit(false, full);
     // Decoding is CPU work and must not hold up the async threads; it shares the single
     // picture deadline with the fetch steps (`downloads N1`).
@@ -1629,12 +1717,28 @@ async fn load_animation(
         })?
 }
 
+struct DownloadedBytes {
+    bytes: Vec<u8>,
+    from_full: bool,
+}
+
+impl std::fmt::Debug for DownloadedBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DownloadedBytes")
+            .field("bytes_len", &self.bytes.len())
+            .field("from_full", &self.from_full)
+            .finish()
+    }
+}
+
 #[cfg(target_family = "wasm")]
 struct BrowserImagePayload {
     bytes: Vec<u8>,
     mime: &'static str,
     original: (u32, u32),
     target: (u32, u32),
+    moves: bool,
+    from_full: bool,
 }
 
 #[cfg(target_family = "wasm")]
@@ -1647,7 +1751,7 @@ async fn load_browser(
     budget: Option<&ByteBudget>,
 ) -> Result<BrowserImagePayload, String> {
     let mut deadline = TimeoutBudget::new(TIMEOUT);
-    let bytes = download_for_budgeted(
+    let downloaded = download_for_budgeted(
         client,
         media,
         size,
@@ -1658,14 +1762,68 @@ async fn load_browser(
         &mut deadline,
     )
     .await?;
-    let header = images::check_browser_bitmap_header(&bytes)?;
+    let header = images::check_browser_bitmap_header(&downloaded.bytes)?;
+    let moves = images::animation::may_move(&downloaded.bytes);
     let ceiling = max_pixels.unwrap_or_else(|| images::browser_bitmap_target(full));
     let target = images::fit_within(header.oriented_dimensions, ceiling);
     Ok(BrowserImagePayload {
-        bytes,
+        bytes: downloaded.bytes,
         mime: header.mime,
         original: header.oriented_dimensions,
         target,
+        moves,
+        from_full: downloaded.from_full,
+    })
+}
+
+#[cfg(target_family = "wasm")]
+async fn load_browser_anim(
+    client: &Client,
+    media: &MediaRef,
+    size: Option<u64>,
+    max_bytes: u64,
+    budget: Option<&ByteBudget>,
+) -> Result<images::BrowserAnim, images::BrowserAnimError> {
+    let mut deadline = TimeoutBudget::new(TIMEOUT);
+    let bytes = match get_timed_budgeted(
+        client,
+        &media.full,
+        None,
+        max_bytes,
+        size,
+        max_bytes,
+        budget,
+        &mut deadline,
+    )
+    .await
+    {
+        TimedGet::Ok(bytes) => bytes,
+        TimedGet::Refused(Refused::TooLarge(_) | Refused::LargerThanDeclared { .. }) => {
+            return Err(images::BrowserAnimError::TooLarge);
+        }
+        TimedGet::Refused(Refused::Busy | Refused::Failed)
+        | TimedGet::TimedOut
+        | TimedGet::Busy => {
+            return Err(images::BrowserAnimError::Transient);
+        }
+    };
+    if bytes.len() as u64 > max_bytes {
+        return Err(images::BrowserAnimError::TooLarge);
+    }
+    let header = images::check_browser_bitmap_header(&bytes)
+        .map_err(|_| images::BrowserAnimError::Invalid)?;
+    let moves = images::animation::may_move(&bytes);
+    if !moves {
+        return Ok(images::BrowserAnim {
+            bytes: Vec::new(),
+            mime: header.mime,
+            moves: false,
+        });
+    }
+    Ok(images::BrowserAnim {
+        bytes,
+        mime: header.mime,
+        moves: true,
     })
 }
 
@@ -2608,6 +2766,7 @@ async fn download_for(
         &mut deadline,
     )
     .await
+    .map(|downloaded| downloaded.bytes)
 }
 
 /// Single remaining-time budget shared across all picture fallback steps and native
@@ -2732,7 +2891,7 @@ async fn download_for_budgeted(
     browser_target: Option<(u32, u32)>,
     budget: Option<&ByteBudget>,
     deadline: &mut TimeoutBudget,
-) -> Result<Vec<u8>, String> {
+) -> Result<DownloadedBytes, String> {
     if fetch_small_file_directly(browser, size, full) {
         let (reserve, effective_limit) = if budget.is_some() {
             let (res, lim) = budget_reservation(size, SMALL_FILE_LIMIT);
@@ -2752,7 +2911,12 @@ async fn download_for_budgeted(
         )
         .await
         {
-            TimedGet::Ok(bytes) => return Ok(bytes),
+            TimedGet::Ok(bytes) => {
+                return Ok(DownloadedBytes {
+                    bytes,
+                    from_full: true,
+                });
+            }
             TimedGet::TimedOut => return Err("took too long to load".to_owned()),
             TimedGet::Busy => return Err(BUSY_DOWNLOAD.to_owned()),
             TimedGet::Refused(_) => {}
@@ -2785,7 +2949,12 @@ async fn download_for_budgeted(
                 )
                 .await
                 {
-                    TimedGet::Ok(bytes) => return Ok(bytes),
+                    TimedGet::Ok(bytes) => {
+                        return Ok(DownloadedBytes {
+                            bytes,
+                            from_full: false,
+                        });
+                    }
                     TimedGet::TimedOut => return Err("took too long to load".to_owned()),
                     TimedGet::Busy => return Err(BUSY_DOWNLOAD.to_owned()),
                     TimedGet::Refused(_) => {}
@@ -2807,7 +2976,12 @@ async fn download_for_budgeted(
                 )
                 .await
                 {
-                    TimedGet::Ok(bytes) => return Ok(bytes),
+                    TimedGet::Ok(bytes) => {
+                        return Ok(DownloadedBytes {
+                            bytes,
+                            from_full: false,
+                        });
+                    }
                     TimedGet::TimedOut => return Err("took too long to load".to_owned()),
                     TimedGet::Busy => return Err(BUSY_DOWNLOAD.to_owned()),
                     TimedGet::Refused(_) => {}
@@ -2828,7 +3002,12 @@ async fn download_for_budgeted(
             )
             .await
             {
-                TimedGet::Ok(bytes) => return Ok(bytes),
+                TimedGet::Ok(bytes) => {
+                    return Ok(DownloadedBytes {
+                        bytes,
+                        from_full: false,
+                    });
+                }
                 TimedGet::TimedOut => return Err("took too long to load".to_owned()),
                 TimedGet::Busy => return Err(BUSY_DOWNLOAD.to_owned()),
                 TimedGet::Refused(_) => {}
@@ -2850,7 +3029,12 @@ async fn download_for_budgeted(
                 )
                 .await
                 {
-                    TimedGet::Ok(bytes) => return Ok(bytes),
+                    TimedGet::Ok(bytes) => {
+                        return Ok(DownloadedBytes {
+                            bytes,
+                            from_full: false,
+                        });
+                    }
                     TimedGet::TimedOut => return Err("took too long to load".to_owned()),
                     TimedGet::Busy => return Err(BUSY_DOWNLOAD.to_owned()),
                     TimedGet::Refused(_) => {}
@@ -2881,7 +3065,10 @@ async fn download_for_budgeted(
     )
     .await
     {
-        TimedGet::Ok(bytes) => Ok(bytes),
+        TimedGet::Ok(bytes) => Ok(DownloadedBytes {
+            bytes,
+            from_full: true,
+        }),
         TimedGet::Refused(refused) => {
             Err(classify_refused(refused, size, effective_limit, MAX_DOWNLOAD).reason())
         }
@@ -3913,6 +4100,7 @@ mod tests {
             size: Some(png.len() as u64),
             mime: Some("image/png".to_owned()),
             audio: None,
+            gif_loop: false,
         };
 
         // 1. Launch fetch (picture), save (browser download), fetch_audio (in-memory),
@@ -4030,6 +4218,7 @@ mod tests {
             size: Some(15_000),
             mime: Some("audio/ogg".to_owned()),
             audio: None,
+            gif_loop: false,
         };
 
         // 1. fetch_audio (would need 96 MiB if reserving audio::MAX_FILE).
@@ -4124,7 +4313,8 @@ mod tests {
         .await
         .expect("browser picture full fetch blocked")
         .unwrap();
-        assert_eq!(got, png);
+        assert_eq!(got.bytes, png);
+        assert!(!got.from_full);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -4150,6 +4340,7 @@ mod tests {
             size: Some(300_000_000),
             mime: None,
             audio: None,
+            gif_loop: false,
         };
         media.save(
             huge("s-big"),
@@ -4219,6 +4410,7 @@ mod tests {
             size: Some(15_000),
             mime: Some("audio/ogg".to_owned()),
             audio: None,
+            gif_loop: false,
         };
         media.save(
             liar("s-liar"),
@@ -4614,7 +4806,8 @@ mod tests {
         )
         .await
         .expect("3 MiB declared sender thumbnail must succeed in browser mode");
-        assert_eq!(got.len(), thumb_bytes.len());
+        assert!(!got.from_full);
+        assert_eq!(got.bytes.len(), thumb_bytes.len());
         assert!(
             !full_hit.load(Ordering::Relaxed),
             "must not fall back to 15 MiB full file when 3 MiB sender thumb is declared"
@@ -4868,6 +5061,7 @@ mod tests {
                     ..Default::default()
                 })),
                 mime: None,
+                gif_loop: false,
             }
         };
         let root = std::env::temp_dir().join(format!("matrix-rat-sound-{}", std::process::id()));

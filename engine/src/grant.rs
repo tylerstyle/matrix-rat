@@ -170,6 +170,11 @@ pub fn end_words(end: GrantEnd) -> &'static str {
              on how. An update of that app may help."
         }
         GrantEnd::Unreachable => "The server could not be reached, or did not answer in time.",
+        GrantEnd::TooManyRequests => {
+            "The server takes only so many requests a minute, and waiting for the other \
+             device used them up. Wait a minute, have that device ready to scan, then make \
+             a new code."
+        }
         GrantEnd::Failed => "That did not work.",
     }
 }
@@ -191,6 +196,7 @@ pub fn end_outcome(end: GrantEnd, approvable: bool) -> Option<&'static str> {
         | GrantEnd::CancelledThere
         | GrantEnd::NoCommonWay
         | GrantEnd::Unreachable
+        | GrantEnd::TooManyRequests
         | GrantEnd::Failed => Some(if approvable {
             MAY_STILL_COME
         } else {
