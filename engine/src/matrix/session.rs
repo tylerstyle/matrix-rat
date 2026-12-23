@@ -1198,13 +1198,15 @@ fn client_auth(client: &Client) -> Result<(SavedAuth, AuthSession, ReauthTarget)
 }
 
 /// Saves refreshed access/refresh tokens during a running session without contacting
-/// D-Bus. The session file is written whole, on the blocking threads.
+/// D-Bus. The session file is written whole, on the blocking threads. That goes on when
+/// this is dropped: `turn` is held until the file is written, for those who wait for it.
 pub async fn save_tokens(
     paths: &Paths,
     client: &Client,
     passphrase: &str,
     in_keyring: bool,
     keyring_profile: Option<&str>,
+    turn: impl Send + 'static,
 ) -> Result<()> {
     let (auth, _, _) = client_auth(client)?;
     let saved = Saved {
@@ -1215,7 +1217,69 @@ pub async fn save_tokens(
         keyring_profile: keyring_profile.filter(|_| in_keyring).map(str::to_owned),
     };
     let path = paths.session_file();
-    on_disk(move |disk| write_saved(disk, &path, &saved)).await
+    on_disk(move |disk| {
+        let _turn = turn;
+        #[cfg(test)]
+        let _slow = slow_disk::wait(&path);
+        write_saved(disk, &path, &saved)
+    })
+    .await
+}
+
+/// For tests: a disk that takes the tokens of one session file only when it is told to.
+#[cfg(test)]
+pub(super) mod slow_disk {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    use tokio::sync::oneshot;
+
+    struct Held {
+        path: PathBuf,
+        begun: oneshot::Sender<()>,
+        release: oneshot::Receiver<()>,
+        done: oneshot::Sender<()>,
+    }
+
+    static HELD: Mutex<Vec<Held>> = Mutex::new(Vec::new());
+
+    /// The next write of a file, as the test sees it.
+    pub(in super::super) struct Slow {
+        pub begun: oneshot::Receiver<()>,
+        pub release: oneshot::Sender<()>,
+        /// Ends when the file is written.
+        pub done: oneshot::Receiver<()>,
+    }
+
+    /// Holds the next write of tokens into `path`.
+    pub(in super::super) fn hold(path: &Path) -> Slow {
+        let (begun_tx, begun) = oneshot::channel();
+        let (release, release_rx) = oneshot::channel();
+        let (done_tx, done) = oneshot::channel();
+        HELD.lock().unwrap().push(Held {
+            path: path.to_owned(),
+            begun: begun_tx,
+            release: release_rx,
+            done: done_tx,
+        });
+        Slow {
+            begun,
+            release,
+            done,
+        }
+    }
+
+    /// Waits if this write is held. What it gives is to be kept until the file is written.
+    pub(super) fn wait(path: &Path) -> Option<oneshot::Sender<()>> {
+        let held = {
+            let mut all = HELD.lock().unwrap();
+            let at = all.iter().position(|held| held.path == path)?;
+            all.swap_remove(at)
+        };
+        let _ = held.begun.send(());
+        let _ = held.release.blocking_recv();
+        Some(held.done)
+    }
 }
 
 /// Records a soft logout on disk: drops expired tokens while preserving the target device,
@@ -2846,6 +2910,7 @@ mod tests {
             &active.passphrase,
             active.in_keyring,
             active.keyring_profile.as_deref(),
+            (),
         )
         .await
         .unwrap();
@@ -3097,6 +3162,7 @@ mod tests {
                 &active.passphrase,
                 active.in_keyring,
                 active.keyring_profile.as_deref(),
+                (),
             )
             .await
             .unwrap();
