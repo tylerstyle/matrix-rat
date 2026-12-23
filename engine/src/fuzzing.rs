@@ -192,7 +192,8 @@ fn check_tables(rich: &Rich) {
 }
 
 /// A row takes no more cells than asked for (or two, the width of one wide character),
-/// unless it is a single grapheme, which cannot be split.
+/// unless it is a single grapheme, which cannot be split (some take four cells). Those
+/// that take no cell do not count: they stand beside it without making the row wider.
 fn check_row(row: &WrappedRow, max: usize) {
     assert_shown(&row.prefix, "a row's prefix");
     let mut cells = 0;
@@ -200,7 +201,11 @@ fn check_row(row: &WrappedRow, max: usize) {
     for segment in &row.segments {
         assert_shown(&segment.text, "a row");
         cells += width(&segment.text);
-        graphemes += segment.text.graphemes(true).count();
+        graphemes += segment
+            .text
+            .graphemes(true)
+            .filter(|g| width(g) > 0)
+            .count();
     }
     assert!(
         cells <= max.max(2) || graphemes <= 1,

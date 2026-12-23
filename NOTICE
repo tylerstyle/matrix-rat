@@ -12,3 +12,9 @@ web/vendor/ratzilla/, dual-licensed under the MIT License
 (web/vendor/ratzilla/LICENSE-MIT) or the Apache License, Version 2.0
 (web/vendor/ratzilla/LICENSE-APACHE), with local changes documented in
 web/vendor/ratzilla/PATCHES.md.
+
+The app and the browser's page contain a locally patched copy of syntect 5.3.0
+(commit e467084, Copyright (c) 2017 Tristan Hume, Keith Hall, Google Inc and other
+contributors) in engine/vendor/syntect/, licensed under the MIT License
+(engine/vendor/syntect/LICENSE.txt), with local changes documented in
+engine/vendor/syntect/PATCHES.md.
