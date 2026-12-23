@@ -3984,8 +3984,8 @@ mod tests {
     }
 
     /// A login that is being saved when the app closes is finished by the worker
-    /// (`matrix::saving`): it is waited for longer than a worker with nothing to do.
-    /// Before, the end of the runtime cut it short after three seconds.
+    /// (`matrix::saving`), within a limit of its own that is longer than the three seconds
+    /// a worker with nothing to do gets here.
     #[tokio::test(start_paused = true)]
     async fn quitting_waits_longer_for_the_worker_while_the_login_screen_is_up() {
         use std::time::Duration;
