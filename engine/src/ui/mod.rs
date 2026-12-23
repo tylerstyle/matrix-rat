@@ -235,6 +235,14 @@ impl BackdropRect {
             && row >= self.y
             && row < self.y.saturating_add(self.height)
     }
+
+    /// Whether any cell of the `width` by `height` cells at `(x, y)` is in it.
+    pub(crate) const fn overlaps(self, x: u16, y: u16, width: u16, height: u16) -> bool {
+        x < self.x.saturating_add(self.width)
+            && self.x < x.saturating_add(width)
+            && y < self.y.saturating_add(self.height)
+            && self.y < y.saturating_add(height)
+    }
 }
 
 /// Subtracts `cutout` from every rectangle in `rects`, splitting any overlapping

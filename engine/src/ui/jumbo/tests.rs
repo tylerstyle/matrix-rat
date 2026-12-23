@@ -1186,6 +1186,137 @@ fn the_browser_shows_the_visible_part_of_one_cut_by_the_edge() {
     assert_eq!(buffer[(2, 1)].symbol(), "🎉");
 }
 
+/// The page cuts its layer around a menu or a pill, as it does for photos: no reason to
+/// make the emoji beside it small (the OnePlus round of 1.9).
+#[test]
+fn in_the_browser_emoji_stay_big_beside_a_menu_that_covers_a_part_of_them() {
+    use crate::images::AvatarKind;
+    use crate::ui::BackdropRect;
+
+    let mut app = App::demo();
+    app.set_platform(Platform::Browser);
+    let menu = Rect::new(10, 0, 10, 6);
+    let under = |buffer: &mut Buffer| {
+        for at in menu.positions() {
+            buffer[at].set_symbol("m");
+        }
+    };
+    let whole = |buffer: &Buffer| menu.positions().all(|at| buffer[at].symbol() == "m");
+    app.overlay_cutouts = vec![BackdropRect::from_rect(menu)];
+    // The second one reaches four columns under the menu.
+    let buffer = settled(&mut app, AT, 0, under);
+    let places: Vec<_> = app
+        .jumbo_placements()
+        .iter()
+        .map(|p| (p.emoji, p.x, p.width, p.height))
+        .collect();
+    assert_eq!(places, [("🎉", 2, 6, 3), ("🦄", 8, 6, 3)]);
+    assert!(whole(&buffer));
+    assert_eq!(buffer[(9, 1)].symbol(), " ");
+    // One that is under it completely is not on the page's list.
+    settled(&mut app, Rect::new(4, 1, 12, 3), 0, under);
+    assert_eq!(app.jumbo_placements().len(), 1);
+    // Anything else over them: small, as before.
+    let buffer = settled(&mut app, AT, 0, |buffer| {
+        under(buffer);
+        buffer[(5, 3)].set_symbol("#");
+    });
+    assert!(app.jumbo_placements().is_empty());
+    assert_eq!(buffer[(2, 1)].symbol(), "🎉");
+
+    // A custom one is a picture whose cells are cleared: not those of the menu, and with
+    // the colour of its own row, also where the menu is to the left of it.
+    app.images.request_emotes([BLOB]);
+    let _ = app.images.take_emote_requests();
+    let png = b"\x89PNG\r\n\x1a\njumbo".to_vec();
+    app.images.on_emote_bytes(BLOB, png, "image/png", (64, 64));
+    let block = Arc::new(Block {
+        emoji: vec![Emoji::Custom(BLOB.into())],
+        scale: 3,
+    });
+    let row = Color::Rgb(1, 2, 3);
+    for (menu, free) in [
+        (Rect::new(5, 0, 10, 6), Rect::new(2, 1, 3, 3)),
+        (Rect::new(0, 0, 5, 6), Rect::new(5, 1, 3, 3)),
+    ] {
+        app.overlay_cutouts = vec![BackdropRect::from_rect(menu)];
+        app.images.begin_frame();
+        let mut terminal = Terminal::new(TestBackend::new(20, 6)).unwrap();
+        terminal
+            .draw(|frame| {
+                let all = frame.area();
+                let own = Style::new().bg(row);
+                frame.buffer_mut().set_style(all, own);
+                app.jumbo
+                    .put(frame.buffer_mut(), Rect::new(2, 1, 6, 3), 0, &block);
+                for at in menu.positions() {
+                    let cell = &mut frame.buffer_mut()[at];
+                    cell.set_symbol("m").set_bg(Color::Red);
+                }
+                settle(frame, &mut app);
+                crate::ui::image::verify(frame, &mut app);
+                for at in menu.positions() {
+                    let cell = &frame.buffer_mut()[at];
+                    assert_eq!((cell.symbol(), cell.bg), ("m", Color::Red), "{at}");
+                }
+                for at in free.positions() {
+                    let cell = &frame.buffer_mut()[at];
+                    assert_eq!((cell.symbol(), cell.bg), (" ", row), "{at}");
+                }
+            })
+            .unwrap();
+        let [place] = app.avatar_placements() else {
+            panic!("expected the custom emoji, big");
+        };
+        assert_eq!(
+            (place.x, place.y, place.width, place.height),
+            (2, 1, 6, 3),
+            "{menu}"
+        );
+        assert_eq!(place.kind, AvatarKind::Emote);
+    }
+}
+
+/// The same with the real menu, on a screen as narrow as a phone's.
+#[test]
+fn a_menu_on_a_phone_leaves_the_big_emoji_beside_it_big() {
+    let mut watched = Watched::new(41, 40, vec![said("bob", "🦄👍🏽❤"), said("bob", "hello")]);
+    watched.app.found.text_sizing = None;
+    watched.app.set_platform(Platform::Browser);
+    watched.before = watched.frame();
+    let places = watched.app.jumbo_placements().to_vec();
+    assert_eq!(places.len(), 3);
+    let (x, y) = watched
+        .find(|hit| matches!(hit, HitId::Message(1)))
+        .expect("the second message");
+    for kind in [
+        MouseEventKind::Down(MouseButton::Right),
+        MouseEventKind::Up(MouseButton::Right),
+    ] {
+        watched.app.on_event(InputEvent::Mouse(MouseEvent {
+            kind,
+            column: x + 12,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        }));
+    }
+    watched.frame();
+    assert!(!watched.app.overlay_cutouts().is_empty());
+    let covered = |place: &crate::ui::JumboPlacement| {
+        (place.x..place.x + place.width).any(|x| {
+            watched
+                .app
+                .overlay_cutouts()
+                .iter()
+                .any(|cut| cut.contains(x, place.y))
+        })
+    };
+    assert!(places.iter().any(covered), "the menu covers a part of them");
+    let still = watched.app.jumbo_placements();
+    assert!(!still.is_empty());
+    assert!(still.iter().all(|place| places.contains(place)));
+}
+
 #[test]
 fn the_browser_places_jumbo_custom_emoji_clipped_and_falls_back_when_covered() {
     use crate::images::AvatarKind;

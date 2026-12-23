@@ -1421,9 +1421,8 @@ impl Shell {
             return false;
         };
         let theme_rev = app.theme_rev();
-        let animate_allowed = !self.document_hidden.get()
-            && self.window_focused.get()
-            && app.backdrop_dim().is_empty();
+        let animate_allowed =
+            !self.document_hidden.get() && self.window_focused.get() && app.pictures_may_move();
         pictures.sync(
             &mut app,
             &mut bitmaps,
@@ -2725,9 +2724,8 @@ impl Shell {
             let mut bitmaps = self.bitmaps.borrow_mut();
             let theme_rev = app.theme_rev();
             let viewer_transform = self.viewer_zoom.borrow().transform();
-            let animate_allowed = !self.document_hidden.get()
-                && self.window_focused.get()
-                && app.backdrop_dim().is_empty();
+            let animate_allowed =
+                !self.document_hidden.get() && self.window_focused.get() && app.pictures_may_move();
             self.pictures.borrow_mut().sync(
                 &mut app,
                 &mut bitmaps,

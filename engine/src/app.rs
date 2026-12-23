@@ -2450,6 +2450,20 @@ impl App {
         &self.backdrop_dim
     }
 
+    /// Whether animated pictures may move in the browser, as of the last frame: not while
+    /// the screen behind a popup is dimmed. The viewer's own picture stays bright while the
+    /// viewer dims what is below it (on a phone the message field under the key bar), and
+    /// nothing else is shown beside it then.
+    pub fn pictures_may_move(&self) -> bool {
+        self.backdrop_dim.is_empty()
+            || self.picture_placements().iter().any(|picture| {
+                matches!(picture.kind, crate::images::PictureKind::Viewer)
+                    && !self.backdrop_dim.iter().any(|dim| {
+                        dim.overlaps(picture.x, picture.y, picture.width, picture.height)
+                    })
+            })
+    }
+
     /// The big emoji the browser's page draws over the grid, as of the last frame (empty
     /// in the terminal).
     pub fn jumbo_placements(&self) -> &[crate::ui::JumboPlacement] {

@@ -3188,6 +3188,28 @@ if (part("demo")) {
       settingsOpen && good(covered) && covered.length < 4 && good(back) && back.length === 4,
       `covered=${covered?.length}, back=${back?.length}`);
 
+    // A menu is cut out of the layer they are in: they stay big beside it and under its edge.
+    const spot = back?.[1];
+    if (spot) {
+      const at = await jumboPage.eval(`(() => {
+        const r = [...document.querySelectorAll('#avatars .mr-jumbo')].filter((el) => !el.hidden)[1].getBoundingClientRect();
+        return [r.left + r.width / 2, r.top + r.height / 2];
+      })()`);
+      await jumboPage.cmd("Input.dispatchMouseEvent", { type: "mousePressed", x: at[0], y: at[1], button: "right", clickCount: 1 });
+      await jumboPage.cmd("Input.dispatchMouseEvent", { type: "mouseReleased", x: at[0], y: at[1], button: "right", clickCount: 1 });
+    }
+    const menuOpen = await jumboPage.waitText("Copy text", 5000);
+    await sleep(100);
+    const beside = await jumbo();
+    const clip = await jumboPage.eval(`getComputedStyle(document.getElementById('avatars')).clipPath`);
+    await jumboPage.screenshot("3-jumbo-menu.png");
+    await jumboPage.key("Escape", "Escape", 27);
+    await jumboPage.waitGone("Copy text", 5000);
+    ok("big emoji: those beside a menu, and one that it covers in part, stay big, and the menu is cut out of their layer",
+      menuOpen && Array.isArray(beside) && beside.length >= 2 && beside.every((e) => e.off < 1.5 && e.fits)
+      && beside.some((e) => !e.blank) && String(clip).startsWith("path("),
+      `before=${back?.length}, beside=${JSON.stringify(beside)}, clip=${String(clip).slice(0, 60)}`);
+
     // Scrolled in steps of three rows: cut at the timeline's edges, never over anything else.
     for (let i = 0; i < 8; i++) await say(i % 2 ? "🎉" : "🦄🦄🦄");
     let cut = 0;
@@ -3461,6 +3483,36 @@ if (part("gif-browser")) {
       }));
   } finally {
     await gifPage.close();
+  }
+
+  // 5b. On a phone the viewer dims the message field below the key bar: that must not stop
+  // the GIF in it (the desktop has no key bar and dims nothing there).
+  const gifPhone = await Page.open("gif-phone", null, 390, 844);
+  try {
+    await gifPhone.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, configuration: "mobile", maxTouchPoints: 2 });
+    await gifPhone.size(390, 844, true);
+    await gifPhone.navigate(demoUrl);
+    await gifPhone.waitText("Rooms");
+    await gifPhone.waitGeometry((x) => x.rows > 25 && fits(x));
+    const toRooms = await gifPhone.find("Rooms");
+    if (toRooms) await gifPhone.tap(toRooms[0], toRooms[1], 90);
+    await gifPhone.waitText("1 Rooms", 5000);
+    const offTopic = await gifPhone.find("off-topic");
+    if (offTopic) await gifPhone.tap(offTopic[0], offTopic[1], 91);
+    await gifPhone.waitText("This one plays.", 8000);
+    const plays = (a) => a.src.startsWith("blob:") && a.complete && a.naturalWidth > 0;
+    const inChat = await waitAnim(gifPhone, (s) => s.anims.some((a) => !a.viewer && plays(a)), "plays in the chat");
+    const box = inChat.anims.find((a) => !a.viewer)?.rect;
+    if (box) await gifPhone.tap(box.x + box.w * 0.5, box.y + box.h * 0.5, 92);
+    const inViewer = await waitAnim(gifPhone, (s) => s.anims.some((a) => a.viewer && plays(a)), "plays in the viewer");
+    const dimmed = await gifPhone.eval(
+      `[...document.querySelectorAll("#backdrop .mr-backdrop-rect")].filter((el) => !el.hidden).length`);
+    ok("gif-browser: on a phone a tap opens the viewer and the GIF plays there, with the message field dimmed",
+      !!box && inViewer.anims.some((a) => a.viewer && plays(a)) && dimmed > 0,
+      JSON.stringify({ box, dimmed, inViewer }));
+    await gifPhone.screenshot("gif-phone-viewer.png");
+  } finally {
+    await gifPhone.close();
   }
 
   // 6. prefers-reduced-motion: reduce pauses Auto to still canvas and resumes live when cleared.
