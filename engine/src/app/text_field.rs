@@ -345,7 +345,7 @@ impl App {
                             | InputTarget::InfoEdit(_)
                             | InputTarget::DownloadDir
                     )
-                ),
+                ) || (target == LineTarget::RoomFilter && self.sidebar.filter_active),
             },
         })
     }
@@ -354,6 +354,19 @@ impl App {
     /// (including secrets).
     pub(super) fn has_text_focus(&self) -> bool {
         self.focused_text().is_some()
+    }
+
+    /// Whether the room filter was explicitly activated for typing (as opposed to
+    /// passively browsing the room list).
+    pub fn room_filter_active(&self) -> bool {
+        self.sidebar.filter_active
+    }
+
+    /// Clears active room-filter focus when the shell's native text control loses DOM
+    /// focus (e.g. the user hides the soft keyboard or opens a non-text overlay),
+    /// returning `true` if the flag changed.
+    pub fn clear_room_filter_active(&mut self) -> bool {
+        std::mem::replace(&mut self.sidebar.filter_active, false)
     }
 
     /// Whether the text target in focus holds exactly `text`, without copying any field's
@@ -1275,6 +1288,7 @@ impl App {
             LineTarget::RoomFilter => {
                 let outcome = set(&mut self.sidebar.filter);
                 if outcome != Ignored {
+                    self.sidebar.filter_active = true;
                     self.cancel_pending_jump();
                 }
                 if outcome.changed() {
@@ -1646,11 +1660,15 @@ impl App {
                     }
                 }
             }
-            ShellCommand::FocusText => {
-                if self.text_target() == Some(Target::Composer { focused: false }) {
+            ShellCommand::FocusText => match self.text_target() {
+                Some(Target::Composer { focused: false }) => {
                     self.perform(Action::Focus(Pane::Composer));
                 }
-            }
+                Some(Target::Line(LineTarget::RoomFilter)) => {
+                    self.sidebar.filter_active = true;
+                }
+                _ => {}
+            },
             ShellCommand::Palette => self.perform(Action::OpenPalette),
             ShellCommand::RecordVoice => self.perform(Action::RecordVoice),
             ShellCommand::Paste => {
@@ -4375,5 +4393,156 @@ mod tests {
         assert!(app.active_text_and_cursor_matches("rust", 2));
         assert!(!app.active_text_and_cursor_matches("rust", 4));
         assert!(!app.active_text_and_cursor_matches("other", 2));
+    }
+
+    #[test]
+    fn room_filter_auto_focus_tracks_explicit_activation() {
+        use crate::input::{MouseButton, MouseEvent, MouseEventKind};
+        use crate::ui::hit::HitId;
+
+        let click = |app: &mut App, x: u16, y: u16| {
+            app.on_event(InputEvent::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: x,
+                row: y,
+                modifiers: KeyModifiers::NONE,
+            }));
+        };
+        let room_filter_focus = |app: &App| {
+            let focus = app.text_focus().expect("RoomFilter focus");
+            assert_eq!(focus.label(), "Filter rooms");
+            focus
+        };
+
+        // Action::FocusRoomFilter ("Find a room") activates auto_focus both with an open
+        // chat and when chat_closed == true.
+        let (mut app, _commands) = demo();
+        app.screen = ratatui::layout::Rect::new(0, 0, 100, 30);
+        app.perform(Action::FocusRoomFilter);
+        assert!(app.room_filter_active());
+        assert!(room_filter_focus(&app).auto_focus());
+
+        app.perform(Action::CloseChat);
+        assert!(app.chat_closed);
+        assert!(!app.room_filter_active());
+        assert!(!room_filter_focus(&app).auto_focus());
+
+        app.perform(Action::FocusRoomFilter);
+        assert!(app.chat_closed);
+        assert!(app.room_filter_active());
+        assert!(room_filter_focus(&app).auto_focus());
+
+        // Passive entry via Action::Focus(Pane::Sidebar) clears auto_focus.
+        app.perform(Action::Focus(Pane::Sidebar));
+        assert!(!app.room_filter_active());
+        assert!(!room_filter_focus(&app).auto_focus());
+
+        // Opening a room and switching to Composer clears it; passive Focus(Sidebar)
+        // on an open chat stays false.
+        app.open_room(0);
+        assert!(!app.chat_closed);
+        assert!(!app.room_filter_active());
+        app.perform(Action::FocusRoomFilter);
+        assert!(app.room_filter_active());
+        app.open_room(0);
+        assert!(!app.room_filter_active());
+        app.perform(Action::FocusRoomFilter);
+        assert!(app.room_filter_active());
+        app.set_focus(Pane::Composer);
+        assert!(!app.room_filter_active());
+        app.perform(Action::Focus(Pane::Sidebar));
+        assert!(!app.room_filter_active());
+        assert!(!room_filter_focus(&app).auto_focus());
+
+        // Clicking HitId::RoomFilter activates it; clicking empty HitId::Pane(Sidebar)
+        // clears it.
+        let backend = ratatui::backend::TestBackend::new(100, 30);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let filter_rect = app.hits.rect_of(HitId::RoomFilter).expect("RoomFilter hit");
+        let empty_sidebar = (0..30u16)
+            .flat_map(|row| (0..100u16).map(move |col| (col, row)))
+            .find(|&(col, row)| app.hits.at(col, row) == Some(HitId::Pane(Pane::Sidebar)))
+            .expect("empty sidebar pane hit");
+        click(&mut app, filter_rect.x, filter_rect.y);
+        assert!(app.room_filter_active());
+        assert!(room_filter_focus(&app).auto_focus());
+        click(&mut app, empty_sidebar.0, empty_sidebar.1);
+        assert!(!app.room_filter_active());
+        assert!(!room_filter_focus(&app).auto_focus());
+
+        // ShellCommand::FocusText, InputEvent::Edit, key typing, and paste on RoomFilter
+        // activate auto_focus.
+        app.on_event(InputEvent::Shell(ShellCommand::FocusText));
+        assert!(app.room_filter_active());
+        assert!(room_filter_focus(&app).auto_focus());
+        assert!(app.clear_room_filter_active());
+        assert!(!app.clear_room_filter_active());
+        assert!(!room_filter_focus(&app).auto_focus());
+
+        app.on_event(InputEvent::Edit {
+            text: "de".to_owned(),
+            cursor: 2,
+        });
+        assert!(app.room_filter_active());
+        assert!(room_filter_focus(&app).auto_focus());
+
+        assert!(app.clear_room_filter_active());
+        app.on_event(InputEvent::Key(KeyEvent::new(
+            KeyCode::Char('s'),
+            KeyModifiers::NONE,
+        )));
+        assert!(app.room_filter_active());
+        assert!(room_filter_focus(&app).auto_focus());
+
+        assert!(app.clear_room_filter_active());
+        app.on_event(InputEvent::Paste("ig".to_owned()));
+        assert!(app.room_filter_active());
+        assert!(room_filter_focus(&app).auto_focus());
+
+        // Opening Palette over an active RoomFilter and closing with Esc preserves
+        // auto_focus == true; over a passive RoomFilter it stays false.
+        app.perform(Action::OpenPalette);
+        assert!(matches!(app.modal, Some(Modal::Palette(_))));
+        app.on_event(InputEvent::Key(KeyEvent::new(
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+        )));
+        assert!(app.modal.is_none());
+        assert!(app.room_filter_active());
+        assert!(room_filter_focus(&app).auto_focus());
+
+        // Opening Search ("Find in room") over an active RoomFilter and closing with Esc
+        // preserves auto_focus == true.
+        app.perform(Action::Search);
+        assert!(matches!(app.modal, Some(Modal::Search(_))));
+        app.on_event(InputEvent::Key(KeyEvent::new(
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+        )));
+        assert!(app.modal.is_none());
+        assert!(app.room_filter_active());
+        assert!(room_filter_focus(&app).auto_focus());
+
+        // Passive RoomFilter (CloseChat) through Palette -> Esc stays auto_focus == false.
+        app.perform(Action::CloseChat);
+        assert!(!app.room_filter_active());
+        app.perform(Action::OpenPalette);
+        assert!(matches!(app.modal, Some(Modal::Palette(_))));
+        app.on_event(InputEvent::Key(KeyEvent::new(
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+        )));
+        assert!(app.modal.is_none());
+        assert!(!app.room_filter_active());
+        assert!(!room_filter_focus(&app).auto_focus());
+
+        // reset_session clears filter_active.
+        app.perform(Action::FocusRoomFilter);
+        assert!(app.room_filter_active());
+        app.reset_session();
+        assert!(!app.room_filter_active());
     }
 }

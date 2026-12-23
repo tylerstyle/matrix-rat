@@ -587,6 +587,13 @@ pub struct SidebarState {
     /// Position of the keyboard cursor among the visible rooms.
     pub cursor: usize,
     pub filter: LineEdit,
+    /// Whether the room filter was explicitly activated for typing (via
+    /// `Action::FocusRoomFilter` / `"Find a room"`, tapping `HitId::RoomFilter`,
+    /// typing/pasting/editing into the filter, or DOM focus arriving on `RoomFilter`).
+    /// Stays `false` when passively landing on the room list to browse (`< Rooms`,
+    /// `CloseChat`, `set_focus`, empty sidebar tap, session reset, or when the shell's
+    /// native field loses DOM focus).
+    pub filter_active: bool,
     /// Session-only quick filter: only show unread rooms (plus the open room).
     pub unread_only: bool,
     /// Session-only quick filter: only show direct chats (plus the open room).
@@ -4282,6 +4289,7 @@ impl App {
         self.space = None;
         self.space_at = None;
         self.space_rooms.clear();
+        self.sidebar.filter_active = false;
         self.sidebar.unread_only = false;
         self.sidebar.people_only = false;
         self.session_started = None;
@@ -4390,6 +4398,7 @@ impl App {
     }
 
     fn set_focus(&mut self, pane: Pane) {
+        self.sidebar.filter_active = false;
         if self.chat_closed {
             // No chat is open: there are no messages and no composer to go to, and
             // the list's cursor stays where the user has it.
@@ -5970,6 +5979,7 @@ impl App {
             },
             Action::FocusRoomFilter => {
                 self.set_focus(Pane::Sidebar);
+                self.sidebar.filter_active = true;
                 self.sidebar.filter.clear();
                 self.sidebar.cursor = 0;
             }
@@ -8497,6 +8507,7 @@ impl App {
                     self.cancel_pending_jump();
                 }
                 if outcome.changed() {
+                    self.sidebar.filter_active = true;
                     self.sidebar.cursor = 0;
                     self.sidebar.reveal_cursor = true;
                 }
@@ -8783,6 +8794,7 @@ impl App {
         match self.focus {
             Pane::Sidebar => {
                 if self.sidebar.filter.paste(first_line).changed() {
+                    self.sidebar.filter_active = true;
                     self.sidebar.cursor = 0;
                     self.sidebar.reveal_cursor = true;
                 }
@@ -8926,6 +8938,7 @@ impl App {
                     Some(HitId::RoomFilter) => {
                         self.cancel_pending_jump();
                         self.set_focus(Pane::Sidebar);
+                        self.sidebar.filter_active = true;
                         if let Some((rect, _)) = hit_rect {
                             let rel_col =
                                 mouse.column.saturating_sub(rect.x.saturating_add(3)) as usize;

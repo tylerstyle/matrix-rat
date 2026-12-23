@@ -845,6 +845,7 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
                     shell.cancel_composition_state();
                     shell.field().set_overlay_focused(false);
                     shell.set_composer_selection(None);
+                    shell.clear_room_filter_active();
                     // The keyboard goes away now, perhaps without a last viewport event.
                     shell.recheck_viewport_after_blur();
                 }

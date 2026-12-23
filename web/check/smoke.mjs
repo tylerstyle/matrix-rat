@@ -5906,6 +5906,93 @@ if (part("kb")) {
     findState.enterHint === "search" && !findState.hasSecret && findState.passwordCount === 0,
     `state=${JSON.stringify(findState)}`);
 
+  // Phone Round 1 F2: "Find a room" from focused composer keeps #field-line focused
+  // (Gboard Go / beforeinput insertLineBreak, key bar ↵, and tapping the palette row),
+  // typing filters rooms without an extra tap, Palette -> Esc and Palette -> Find in room
+  // -> Esc preserve #field-line focus, and blurring #field-line keeps Palette -> Esc blurred.
+  const isFilterRooms = (s) => s.active === "field-line" && s.placeholder === "Filter rooms" &&
+    s.type === "search" && s.inputMode === "search" && !s.hasSecret && s.passwordCount === 0;
+  const openFindARoomPalette = async (id) => {
+    await kb.pressBar("palette", id);
+    await kb.waitText("Command palette", 5000);
+    await kb.cmd("Input.insertText", { text: "find a room" });
+    await kb.waitText("Find a room", 5000);
+    await sleep(100);
+  };
+  await tapComposer(125);
+  await openFindARoomPalette(126);
+  await kb.eval(`(() => {
+    const el = document.getElementById('field-line');
+    el.dispatchEvent(new InputEvent('beforeinput', { inputType: 'insertLineBreak', cancelable: true, bubbles: true }));
+    return true;
+  })()`);
+  await kb.waitGone("Command palette", 5000);
+  await sleep(150);
+  const f2GoState = await fieldNow();
+  await kb.cmd("Input.insertText", { text: "design" });
+  await kb.waitGone("off-topic", 5000);
+  const f2FilteredVal = (await fieldNow()).value;
+  await kb.key("Escape", "Escape", 27); // clear filter
+  await sleep(100);
+  await kb.key("Escape", "Escape", 27); // back to open room composer
+  await kb.waitText("3 Message", 5000);
+  await tapComposer(127);
+
+  await openFindARoomPalette(128);
+  await kb.pressBar("enter", 129);
+  await kb.waitGone("Command palette", 5000);
+  await sleep(150);
+  const f2BarState = await fieldNow();
+  await kb.key("Escape", "Escape", 27);
+  await kb.waitText("3 Message", 5000);
+  await tapComposer(130);
+
+  await openFindARoomPalette(131);
+  const f2RowPt = await kb.find("Find a room");
+  if (f2RowPt) await kb.tap(f2RowPt[0], f2RowPt[1], 132);
+  await kb.waitGone("Command palette", 5000);
+  await sleep(150);
+  const f2TapState = await fieldNow();
+
+  // From focused rooms filter -> Palette -> Esc preserves #field-line focus.
+  await kb.pressBar("palette", 133);
+  await kb.waitText("Command palette", 5000);
+  await kb.key("Escape", "Escape", 27);
+  await kb.waitGone("Command palette", 5000);
+  await sleep(150);
+  const f2PalEscState = await fieldNow();
+
+  // From focused rooms filter -> Palette -> "Find in this room" -> Esc preserves #field-line focus.
+  const f2FindOpen = await openFromPalette("find in this room", " Find ", 134);
+  await sleep(100);
+  const f2FindState = await fieldNow();
+  await kb.key("Escape", "Escape", 27);
+  await kb.waitGone(" Find ", 5000);
+  await sleep(150);
+  const f2FindEscState = await fieldNow();
+
+  // After explicit blur on #field-line (hiding Gboard), Palette -> Esc stays blurred.
+  await kb.eval("document.getElementById('field-line').blur(); true");
+  await sleep(150);
+  await kb.pressBar("palette", 135);
+  await kb.waitText("Command palette", 5000);
+  await kb.key("Escape", "Escape", 27);
+  await kb.waitGone("Command palette", 5000);
+  await sleep(150);
+  const f2BlurEscState = await fieldNow();
+  // Return to the open room with composer focused for subsequent checks.
+  await kb.key("Escape", "Escape", 27);
+  await kb.waitText("3 Message", 5000);
+  await tapComposer(136);
+  ok("Phone Round 1 F2: Find a room keeps #field-line focused (Go, key bar ↵, tap), Palette/Search Esc preserve focus, and blur stays closed",
+    isFilterRooms(f2GoState) && f2FilteredVal === "design" &&
+    isFilterRooms(f2BarState) && !!f2RowPt && isFilterRooms(f2TapState) &&
+    isFilterRooms(f2PalEscState) &&
+    f2FindOpen && f2FindState.active === "field-line" && f2FindState.placeholder === "Find in room" &&
+    isFilterRooms(f2FindEscState) &&
+    notFieldId(f2BlurEscState.active),
+    `go=${JSON.stringify(f2GoState)}, val=${JSON.stringify(f2FilteredVal)}, bar=${f2BarState.active}/${f2BarState.placeholder}, tap=${f2TapState.active}/${f2TapState.placeholder}, palEsc=${f2PalEscState.active}/${f2PalEscState.placeholder}, find=${f2FindState.active}/${f2FindState.placeholder}, findEsc=${f2FindEscState.active}/${f2FindEscState.placeholder}, blurEsc=${f2BlurEscState.active || "-"}`);
+
   await kb.size(390, 844, true);
   await sleep(250);
   await tapComposer(88);
