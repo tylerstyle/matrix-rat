@@ -1280,6 +1280,7 @@ impl ImageStore {
                             (240, 160),
                             (240, 160),
                             true,
+                            true,
                         );
                         return;
                     }
@@ -2832,6 +2833,7 @@ impl ImageStore {
         original: (u32, u32),
         target: (u32, u32),
         moves: bool,
+        from_full: bool,
     ) {
         let waiting = if full {
             self.viewer
@@ -2858,6 +2860,9 @@ impl ImageStore {
                 false
             }
         } else {
+            if from_full {
+                self.note_still(key);
+            }
             false
         };
         let id = self.next_bitmap_id;
@@ -3433,6 +3438,7 @@ impl ImageStore {
                             "image/gif",
                             (240, 160),
                             (240, 160),
+                            true,
                             true,
                         );
                         return;
@@ -5404,6 +5410,7 @@ mod tests {
             (400, 200),
             (160, 80),
             false,
+            false,
         );
         let reqs = store.take_os_requests();
         assert_eq!(reqs.len(), 1);
@@ -5467,6 +5474,7 @@ mod tests {
                 (160, 120),
                 (160, 120),
                 false,
+                false,
             );
             let mut decode_id = None;
             for req in store.take_os_requests() {
@@ -5505,6 +5513,7 @@ mod tests {
             (4032, 3024),
             (480, 360),
             false,
+            false,
         );
         let reqs = store.take_os_requests();
         let [OsRequest::DecodeImage { id: viewer_id, .. }] = reqs.as_slice() else {
@@ -5542,6 +5551,7 @@ mod tests {
             "image/png",
             (100, 100),
             (100, 100),
+            false,
             false,
         );
         let mut stale_id = None;
@@ -5631,6 +5641,7 @@ mod tests {
             "image/jpeg",
             (1280, 720),
             (1080, 607),
+            false,
             false,
         );
         let os_reqs = store.take_os_requests();
@@ -5745,6 +5756,7 @@ mod tests {
                 (1024, 1024),
                 (1024, 1024),
                 false,
+                false,
             );
             let mut id = None;
             for req in store.take_os_requests() {
@@ -5782,6 +5794,7 @@ mod tests {
             (2000, 1500),
             (1170, 877),
             false,
+            false,
         );
         let os_reqs = store.take_os_requests();
         let [OsRequest::DecodeImage { id: vid, .. }] = os_reqs.as_slice() else {
@@ -5811,6 +5824,7 @@ mod tests {
             original: (4032, 3024),
             target: (480, 360),
             moves: false,
+            from_full: false,
         };
         let ev_dbg = format!("{ev:?}");
         assert!(ev_dbg.contains("ImageBytes"), "{ev_dbg}");
@@ -5884,6 +5898,7 @@ mod tests {
             (800, 600),
             (400, 300),
             false,
+            false,
         );
         let reqs = store.take_os_requests();
         let [OsRequest::DecodeImage { id: inline_id, .. }] = reqs.as_slice() else {
@@ -5908,6 +5923,7 @@ mod tests {
             "image/png",
             (800, 600),
             (800, 600),
+            false,
             false,
         );
         let reqs = store.take_os_requests();
@@ -5940,6 +5956,7 @@ mod tests {
             (640, 480),
             (320, 240),
             false,
+            false,
         );
         let reqs = store.take_os_requests();
         let [OsRequest::DecodeImage { id: ready_id, .. }] = reqs.as_slice() else {
@@ -5961,6 +5978,7 @@ mod tests {
             "image/png",
             (200, 200),
             (200, 200),
+            false,
             false,
         );
         let reqs = store.take_os_requests();
@@ -5986,6 +6004,7 @@ mod tests {
             "image/jpeg",
             (1200, 900),
             (800, 600),
+            false,
             false,
         );
         let reqs = store.take_os_requests();
@@ -6080,6 +6099,7 @@ mod tests {
             (400, 300),
             (320, 240),
             false,
+            false,
         );
         assert!(store.take_os_requests().is_empty());
         assert!(store.pending_decodes.is_empty());
@@ -6093,6 +6113,7 @@ mod tests {
             "image/png",
             (800, 600),
             (800, 600),
+            false,
             false,
         );
         assert!(matches!(
@@ -6157,6 +6178,7 @@ mod tests {
             (160, 120),
             (160, 120),
             false,
+            false,
         );
         let reqs = store.take_os_requests();
         let [OsRequest::DecodeImage { id: inline_id, .. }] = reqs.as_slice() else {
@@ -6197,6 +6219,7 @@ mod tests {
             "image/png",
             (480, 360),
             (480, 360),
+            false,
             false,
         );
         let reqs = store.take_os_requests();

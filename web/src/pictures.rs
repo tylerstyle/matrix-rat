@@ -814,7 +814,7 @@ impl<S> PictureSlots<S> {
                 ops.destroy(slot);
             }
         }
-        self.last_anim_rev = self.last_anim_rev.wrapping_add(1);
+        self.last_placements.clear();
     }
 
     /// Destroys all currently mounted animated `<img>` slots immediately (e.g. on
@@ -831,6 +831,7 @@ impl<S> PictureSlots<S> {
             }
         }
         self.last_animate_allowed = false;
+        self.last_placements.clear();
     }
 
     /// Whether `dpr` differs from the backing scale last synced while at least one picture
@@ -1631,6 +1632,145 @@ mod tests {
         assert!(slots.slots.keys().all(|k| k.playing));
         slots.release_all_anims(&mut ops);
         assert_eq!(slots.len(), 0);
+    }
+
+    #[test]
+    fn release_anim_ids_remounts_still_canvas_when_anim_rev_already_bumped() {
+        let mut slots = PictureSlots::default();
+        let mut ops = FakeOps::default();
+        let mut host = FakeHost {
+            placements: vec![PicturePlacement {
+                id: 88,
+                x: 1,
+                y: 1,
+                width: 20,
+                height: 10,
+                skip: 0,
+                total_rows: 10,
+                kind: PictureKind::Inline { play_mark: false },
+                plays: true,
+                gif_badge: false,
+            }],
+            sizes: HashMap::from([(88, (240, 160))]),
+            failed: Vec::new(),
+            succeeded: Vec::new(),
+        };
+        let ident = ViewerTransform::default();
+        let has_88 = |id: u64| id == 88;
+        slots.sync_with_host(
+            &mut host,
+            (9.0, 18.0),
+            1.0,
+            1,
+            ident,
+            AnimContext {
+                allowed: true,
+                rev: 5,
+                has_anim: &has_88,
+            },
+            &mut ops,
+        );
+        assert_eq!((ops.creates, ops.destroys), (1, 0));
+        assert!(slots.slots.keys().all(|k| k.id == 88 && k.playing));
+
+        // Mimic `BitmapStore::insert_anim_blob` bumping `anim_rev` 5 -> 6 and evicting 88.
+        slots.release_anim_ids(&[88], &mut ops);
+        assert_eq!(slots.len(), 0);
+        assert_eq!(ops.destroys, 1);
+
+        let no_88 = |_id: u64| false;
+        slots.sync_with_host(
+            &mut host,
+            (9.0, 18.0),
+            1.0,
+            1,
+            ident,
+            AnimContext {
+                allowed: true,
+                rev: 6,
+                has_anim: &no_88,
+            },
+            &mut ops,
+        );
+        assert_eq!(slots.len(), 1);
+        assert_eq!(ops.creates, 2);
+        assert!(slots.slots.keys().any(|k| k.id == 88 && !k.playing));
+    }
+
+    #[test]
+    fn release_all_anims_remounts_all_placements_as_still_when_disallowed() {
+        let mut slots = PictureSlots::default();
+        let mut ops = FakeOps::default();
+        let mut host = FakeHost {
+            placements: vec![
+                PicturePlacement {
+                    id: 1,
+                    x: 1,
+                    y: 1,
+                    width: 20,
+                    height: 8,
+                    skip: 0,
+                    total_rows: 8,
+                    kind: PictureKind::Inline { play_mark: false },
+                    plays: true,
+                    gif_badge: false,
+                },
+                PicturePlacement {
+                    id: 2,
+                    x: 1,
+                    y: 10,
+                    width: 20,
+                    height: 8,
+                    skip: 0,
+                    total_rows: 8,
+                    kind: PictureKind::Inline { play_mark: false },
+                    plays: true,
+                    gif_badge: false,
+                },
+            ],
+            sizes: HashMap::from([(1, (240, 160)), (2, (240, 160))]),
+            failed: Vec::new(),
+            succeeded: Vec::new(),
+        };
+        let ident = ViewerTransform::default();
+        let has_both = |id: u64| id == 1 || id == 2;
+        slots.sync_with_host(
+            &mut host,
+            (9.0, 18.0),
+            1.0,
+            1,
+            ident,
+            AnimContext {
+                allowed: true,
+                rev: 3,
+                has_anim: &has_both,
+            },
+            &mut ops,
+        );
+        assert_eq!(slots.len(), 2);
+        assert!(slots.slots.keys().all(|k| k.playing));
+
+        slots.release_all_anims(&mut ops);
+        assert_eq!(slots.len(), 0);
+        assert_eq!(ops.destroys, 2);
+
+        slots.sync_with_host(
+            &mut host,
+            (9.0, 18.0),
+            1.0,
+            1,
+            ident,
+            AnimContext {
+                allowed: false,
+                rev: 3,
+                has_anim: &has_both,
+            },
+            &mut ops,
+        );
+        assert_eq!(slots.len(), 2);
+        assert_eq!(ops.creates, 4);
+        assert!(slots.slots.keys().any(|k| k.id == 1 && !k.playing));
+        assert!(slots.slots.keys().any(|k| k.id == 2 && !k.playing));
     }
 
     #[test]

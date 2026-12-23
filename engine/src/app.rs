@@ -7276,9 +7276,10 @@ impl App {
                 original,
                 target,
                 moves,
+                from_full,
             } => {
                 self.images
-                    .on_image_bytes(&key, full, bytes, mime, original, target, moves);
+                    .on_image_bytes(&key, full, bytes, mime, original, target, moves, from_full);
             }
             MatrixEvent::BrowserAnim { key, result } => {
                 self.images.on_browser_anim(&key, result);

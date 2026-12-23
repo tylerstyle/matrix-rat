@@ -1309,6 +1309,7 @@ pub enum MatrixEvent {
         original: (u32, u32),
         target: (u32, u32),
         moves: bool,
+        from_full: bool,
     },
     /// Outcome of [`MatrixCmd::FetchBrowserAnim`].
     BrowserAnim {
@@ -1785,6 +1786,7 @@ impl MatrixEvent {
                 original,
                 target,
                 moves,
+                from_full,
                 ..
             } => (
                 "ImageBytes",
@@ -1794,6 +1796,7 @@ impl MatrixEvent {
                     Some(format!("original: {}x{}", original.0, original.1)),
                     Some(format!("target: {}x{}", target.0, target.1)),
                     Some(format!("moves: {moves}")),
+                    Some(format!("from_full: {from_full}")),
                 ],
             ),
             Self::BrowserAnim { result, .. } => ("BrowserAnim", vec![Some(format!("{result:?}"))]),

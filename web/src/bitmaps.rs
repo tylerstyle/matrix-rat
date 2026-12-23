@@ -105,7 +105,7 @@ pub const fn anim_cache_limits(coarse: bool) -> (usize, usize) {
 struct AnimBlobEntry<P> {
     payload: P,
     byte_len: usize,
-    last_used: u64,
+    last_used: Cell<u64>,
 }
 
 /// Bounded LRU store for compressed animated image payloads (`web_sys::Blob` on wasm32,
@@ -118,7 +118,7 @@ pub(crate) struct AnimBlobCache<P> {
     total_bytes: usize,
     max_blobs: usize,
     max_bytes: usize,
-    clock: u64,
+    clock: Cell<u64>,
     rev: u64,
 }
 
@@ -137,14 +137,15 @@ impl<P> AnimBlobCache<P> {
             total_bytes: 0,
             max_blobs: max_blobs.max(1),
             max_bytes: max_bytes.max(1),
-            clock: 0,
+            clock: Cell::new(0),
             rev: 0,
         }
     }
 
-    fn bump_clock(&mut self) -> u64 {
-        self.clock = self.clock.wrapping_add(1);
-        self.clock
+    fn bump_clock(&self) -> u64 {
+        let next = self.clock.get().wrapping_add(1);
+        self.clock.set(next);
+        next
     }
 
     fn bump_rev(&mut self) {
@@ -163,10 +164,9 @@ impl<P> AnimBlobCache<P> {
         self.entries.contains_key(&id)
     }
 
-    pub(crate) fn touch(&mut self, id: u64) {
-        let now = self.bump_clock();
-        if let Some(entry) = self.entries.get_mut(&id) {
-            entry.last_used = now;
+    pub(crate) fn touch(&self, id: u64) {
+        if let Some(entry) = self.entries.get(&id) {
+            entry.last_used.set(self.bump_clock());
         }
     }
 
@@ -197,7 +197,7 @@ impl<P> AnimBlobCache<P> {
             AnimBlobEntry {
                 payload,
                 byte_len,
-                last_used: now,
+                last_used: Cell::new(now),
             },
         );
         self.total_bytes = self.total_bytes.saturating_add(byte_len);
@@ -213,7 +213,7 @@ impl<P> AnimBlobCache<P> {
             let Some((&oldest_id, _)) = self
                 .entries
                 .iter()
-                .min_by_key(|&(&id, entry)| (entry.last_used, id))
+                .min_by_key(|&(&id, entry)| (entry.last_used.get(), id))
             else {
                 break;
             };
@@ -233,7 +233,7 @@ impl<P> AnimBlobCache<P> {
             let Some((&oldest_id, _)) = self
                 .entries
                 .iter()
-                .min_by_key(|&(&id, entry)| (entry.last_used, id))
+                .min_by_key(|&(&id, entry)| (entry.last_used.get(), id))
             else {
                 break;
             };
@@ -943,7 +943,7 @@ mod dom_impl {
             self.anim_blobs.rev()
         }
 
-        pub(crate) fn touch_anim_blob(&mut self, id: u64) {
+        pub(crate) fn touch_anim_blob(&self, id: u64) {
             self.anim_blobs.touch(id);
         }
 

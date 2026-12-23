@@ -1371,6 +1371,7 @@ mod tests {
             original: (320, 240),
             target: (320, 240),
             moves: false,
+            from_full: false,
         });
         let requests = app.take_os_requests();
         let [crate::app::OsRequest::DecodeImage { id, .. }] = requests.as_slice() else {
@@ -1845,6 +1846,7 @@ mod tests {
                 original: size,
                 target: size,
                 moves: false,
+                from_full: false,
             });
             let requests = app.take_os_requests();
             let [OsRequest::DecodeImage { id, .. }] = requests.as_slice() else {
@@ -2554,6 +2556,7 @@ mod tests {
             original: (360, 180),
             target: (360, 180),
             moves: false,
+            from_full: false,
         });
         let os_reqs = app.take_os_requests();
         let [crate::app::OsRequest::DecodeImage { id, .. }] = os_reqs.as_slice() else {
@@ -2735,6 +2738,7 @@ mod tests {
             original: (800, 600),
             target: (800, 600),
             moves: false,
+            from_full: false,
         });
         let os_reqs = app.take_os_requests();
         let [crate::app::OsRequest::DecodeImage { id, .. }] = os_reqs.as_slice() else {
@@ -2806,6 +2810,7 @@ mod tests {
             original: (450, 200),
             target: (450, 200),
             moves: false,
+            from_full: false,
         });
         let os_reqs = app.take_os_requests();
         let [crate::app::OsRequest::DecodeImage { id, .. }] = os_reqs.as_slice() else {
@@ -2938,6 +2943,7 @@ mod tests {
             original: (360, 120),
             target: (360, 120),
             moves: false,
+            from_full: false,
         });
         let [crate::app::OsRequest::DecodeImage { id, .. }] = app.take_os_requests()[..] else {
             panic!("expected DecodeImage");

@@ -1375,21 +1375,20 @@ impl Shell {
         }
     }
 
-    fn repaint_viewer_only(&self) {
+    fn sync_pictures_only(&self) -> bool {
         if self.stopped() {
-            return;
+            return true;
         }
         let Some(cell_size) = self.cell_metrics.get() else {
-            return;
+            return true;
         };
-        let (Ok(mut app), Ok(mut bitmaps), Ok(mut pictures), Ok(vz)) = (
+        let (Ok(mut app), Ok(bitmaps), Ok(mut pictures), Ok(vz)) = (
             self.app.try_borrow_mut(),
-            self.bitmaps.try_borrow_mut(),
+            self.bitmaps.try_borrow(),
             self.pictures.try_borrow_mut(),
             self.viewer_zoom.try_borrow(),
         ) else {
-            self.ask_viewer_repaint();
-            return;
+            return false;
         };
         let theme_rev = app.theme_rev();
         let animate_allowed = !self.document_hidden.get()
@@ -1397,13 +1396,20 @@ impl Shell {
             && app.backdrop_dim().is_empty();
         pictures.sync(
             &mut app,
-            &mut bitmaps,
+            &bitmaps,
             cell_size,
             dom::device_pixel_ratio(),
             theme_rev,
             vz.transform(),
             animate_allowed,
         );
+        true
+    }
+
+    fn repaint_viewer_only(&self) {
+        if !self.sync_pictures_only() {
+            self.ask_viewer_repaint();
+        }
     }
 
     /// Nudges the Matrix worker's sync after returning from background or regaining
@@ -1457,15 +1463,33 @@ impl Shell {
 
     pub(crate) fn set_window_focused(&self, focused: bool) {
         if self.window_focused.replace(focused) != focused {
-            self.grid_draw_needed.set(true);
-            self.ask_frame();
+            if focused {
+                self.grid_draw_needed.set(true);
+                self.ask_frame();
+            } else if !self.sync_pictures_only() {
+                if let Ok(mut pictures) = self.pictures.try_borrow_mut() {
+                    pictures.release_all_anims();
+                }
+                self.grid_draw_needed.set(true);
+                self.ask_frame();
+            }
         }
     }
 
     pub(crate) fn set_document_hidden(&self, hidden: bool) {
         if self.document_hidden.replace(hidden) != hidden {
-            self.grid_draw_needed.set(true);
-            self.ask_frame();
+            if hidden {
+                if !self.sync_pictures_only() {
+                    if let Ok(mut pictures) = self.pictures.try_borrow_mut() {
+                        pictures.release_all_anims();
+                    }
+                    self.grid_draw_needed.set(true);
+                    self.ask_frame();
+                }
+            } else {
+                self.grid_draw_needed.set(true);
+                self.ask_frame();
+            }
         }
     }
 
@@ -2632,7 +2656,7 @@ impl Shell {
             vz.reset();
         }
         {
-            let mut bitmaps = self.bitmaps.borrow_mut();
+            let bitmaps = self.bitmaps.borrow();
             let theme_rev = app.theme_rev();
             let viewer_transform = self.viewer_zoom.borrow().transform();
             let animate_allowed = !self.document_hidden.get()
@@ -2640,7 +2664,7 @@ impl Shell {
                 && app.backdrop_dim().is_empty();
             self.pictures.borrow_mut().sync(
                 &mut app,
-                &mut bitmaps,
+                &bitmaps,
                 cell_size,
                 dpr,
                 theme_rev,

@@ -973,6 +973,7 @@ fn the_browser_is_told_which_pictures_play() {
             original: (120, 60),
             target: (120, 60),
             moves: false,
+            from_full: false,
         });
         let requests = app.take_os_requests();
         let [OsRequest::DecodeImage { id, .. }] = requests.as_slice() else {
@@ -1054,6 +1055,7 @@ fn browser_reduced_motion_byte_cap_badge_and_full_anim_fetch() {
         original: (120, 60),
         target: (120, 60),
         moves: true,
+        from_full: false,
     });
     let [OsRequest::DecodeImage { id, keep_anim, .. }] = app.take_os_requests()[..] else {
         panic!("expected DecodeImage");
@@ -1095,6 +1097,7 @@ fn browser_reduced_motion_byte_cap_badge_and_full_anim_fetch() {
         original: (120, 60),
         target: (120, 60),
         moves: true,
+        from_full: false,
     });
     let [OsRequest::DecodeImage { id, keep_anim, .. }] = capped.take_os_requests()[..] else {
         panic!("expected DecodeImage");
@@ -1122,6 +1125,7 @@ fn browser_reduced_motion_byte_cap_badge_and_full_anim_fetch() {
         original: (120, 60),
         target: (120, 60),
         moves: false,
+        from_full: false,
     });
     let [OsRequest::DecodeImage { id, .. }] = video_app.take_os_requests()[..] else {
         panic!("expected DecodeImage");
@@ -1149,6 +1153,7 @@ fn browser_reduced_motion_byte_cap_badge_and_full_anim_fetch() {
         original: (120, 60),
         target: (120, 60),
         moves: false,
+        from_full: false,
     });
     let [OsRequest::DecodeImage { id, keep_anim, .. }] = thumb_app.take_os_requests()[..] else {
         panic!("expected DecodeImage");
@@ -1191,6 +1196,7 @@ fn browser_reduced_motion_byte_cap_badge_and_full_anim_fetch() {
         original: (120, 60),
         target: (120, 60),
         moves: false,
+        from_full: false,
     });
     let [OsRequest::DecodeImage { id: wid, .. }] = thumb_app.take_os_requests()[..] else {
         panic!("expected DecodeImage");
@@ -1227,6 +1233,7 @@ fn browser_reduced_motion_byte_cap_badge_and_full_anim_fetch() {
         original: (120, 60),
         target: (120, 60),
         moves: false,
+        from_full: false,
     });
     let [OsRequest::DecodeImage { id: eid, .. }] = thumb_app.take_os_requests()[..] else {
         panic!("expected DecodeImage");
@@ -1240,4 +1247,152 @@ fn browser_reduced_motion_byte_cap_badge_and_full_anim_fetch() {
     });
     draw_once(&mut thumb_app, &err_gif, false);
     assert!(thumb_app.images.take_browser_anim_requests().is_empty());
+}
+
+#[test]
+fn browser_static_full_file_never_refetches_but_thumbnail_does() {
+    use crate::app::{App, OsRequest};
+    use crate::matrix::MatrixEvent;
+    use crate::platform::Platform;
+
+    let draw_once = |app: &mut App, info: &ImageInfo| {
+        app.images.begin_frame();
+        let mut window = Terminal::new(TestBackend::new(40, 24)).unwrap();
+        window
+            .draw(|frame| {
+                let inline = Inline {
+                    info,
+                    area: Rect::new(0, 0, SIZE.0, SIZE.1),
+                    skip: 0,
+                    size: SIZE,
+                    play_mark: false,
+                    gif_loop: false,
+                    covered: false,
+                };
+                draw_inline(frame, &mut app.images, &app.theme, inline);
+            })
+            .unwrap();
+    };
+
+    let mut app = App::demo();
+    app.set_platform(Platform::Browser);
+    app.set_browser_metrics(9.0, 18.0, 2.0, (900.0, 600.0));
+    app.set_picture_animations(true);
+    app.set_browser_animation_limit(10 * 1024 * 1024);
+    app.images.playing.rest = Duration::ZERO;
+
+    // 1. Static full WebP (`from_full: true, moves: false`) emits zero BrowserAnimRequests.
+    let mut full_webp = remote_image("mxc://example.org/full-static-webp", Some((120, 60)));
+    full_webp.mime = Some("image/webp".to_owned());
+    app.images.request(&full_webp);
+    app.on_matrix(MatrixEvent::ImageBytes {
+        key: full_webp.key.clone(),
+        full: false,
+        bytes: vec![1, 2, 3],
+        mime: "image/webp",
+        original: (120, 60),
+        target: (120, 60),
+        moves: false,
+        from_full: true,
+    });
+    let [OsRequest::DecodeImage { id: wid, .. }] = app.take_os_requests()[..] else {
+        panic!("expected DecodeImage for full WebP");
+    };
+    app.on_browser_image_decoded(wid, Ok((120, 60)));
+    draw_once(&mut app, &full_webp);
+    assert!(app.images.take_browser_anim_requests().is_empty());
+    assert!(
+        !app.picture_placements()
+            .iter()
+            .any(|p| p.id == wid && (p.plays || p.gif_badge))
+    );
+
+    // 2. Single-frame full GIF (`from_full: true, moves: false`) emits zero BrowserAnimRequests.
+    let full_gif = moving("full-single-gif");
+    app.images.request(&full_gif);
+    app.on_matrix(MatrixEvent::ImageBytes {
+        key: full_gif.key.clone(),
+        full: false,
+        bytes: vec![1, 2, 3],
+        mime: "image/gif",
+        original: (120, 60),
+        target: (120, 60),
+        moves: false,
+        from_full: true,
+    });
+    let [OsRequest::DecodeImage { id: gid, .. }] = app.take_os_requests()[..] else {
+        panic!("expected DecodeImage for full GIF");
+    };
+    app.on_browser_image_decoded(gid, Ok((120, 60)));
+    draw_once(&mut app, &full_gif);
+    assert!(app.images.take_browser_anim_requests().is_empty());
+    assert!(
+        !app.picture_placements()
+            .iter()
+            .any(|p| p.id == gid && (p.plays || p.gif_badge))
+    );
+
+    // 3. Thumbnail (`from_full: false, moves: false`) still schedules one debounced fetch.
+    let mut thumb_webp = remote_image("mxc://example.org/thumb-webp", Some((120, 60)));
+    thumb_webp.mime = Some("image/webp".to_owned());
+    app.images.request(&thumb_webp);
+    app.on_matrix(MatrixEvent::ImageBytes {
+        key: thumb_webp.key.clone(),
+        full: false,
+        bytes: vec![1, 2, 3],
+        mime: "image/jpeg",
+        original: (120, 60),
+        target: (120, 60),
+        moves: false,
+        from_full: false,
+    });
+    let [OsRequest::DecodeImage { id: tid, .. }] = app.take_os_requests()[..] else {
+        panic!("expected DecodeImage for thumb WebP");
+    };
+    app.on_browser_image_decoded(tid, Ok((120, 60)));
+    draw_once(&mut app, &thumb_webp);
+    let reqs = app.images.take_browser_anim_requests();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].key, thumb_webp.key);
+
+    // 4. Viewer thumbnail (`full: true, from_full: false, moves: false`) does NOT mark a
+    //    large animated GIF permanently still before inline fetches the full file.
+    let viewer_gif = moving("viewer-thumb-gif");
+    app.images.open_viewer(&viewer_gif);
+    let _ = app.images.take_requests();
+    app.on_matrix(MatrixEvent::ImageBytes {
+        key: viewer_gif.key.clone(),
+        full: true,
+        bytes: vec![1, 2, 3],
+        mime: "image/jpeg",
+        original: (120, 60),
+        target: (120, 60),
+        moves: false,
+        from_full: false,
+    });
+    let [OsRequest::DecodeImage { id: vid, .. }] = app.take_os_requests()[..] else {
+        panic!("expected DecodeImage for viewer thumb GIF");
+    };
+    app.on_browser_image_decoded(vid, Ok((120, 60)));
+    app.images.close_viewer();
+    let _ = app.take_os_requests();
+    app.images.request(&viewer_gif);
+    app.on_matrix(MatrixEvent::ImageBytes {
+        key: viewer_gif.key.clone(),
+        full: false,
+        bytes: vec![1, 2, 3],
+        mime: "image/jpeg",
+        original: (120, 60),
+        target: (120, 60),
+        moves: false,
+        from_full: false,
+    });
+    let [OsRequest::DecodeImage { id: ivid, .. }] = app.take_os_requests()[..] else {
+        panic!("expected DecodeImage for inline thumb GIF");
+    };
+    app.on_browser_image_decoded(ivid, Ok((120, 60)));
+    draw_once(&mut app, &viewer_gif);
+    let reqs = app.images.take_browser_anim_requests();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].key, viewer_gif.key);
 }

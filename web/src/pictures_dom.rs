@@ -105,7 +105,7 @@ fn apply_geom_props(
 
 struct DomOps<'a> {
     container: &'a Element,
-    bitmaps: Option<&'a mut BitmapStore>,
+    bitmaps: Option<&'a BitmapStore>,
 }
 
 impl PictureSlotOps<PictureSlot> for DomOps<'_> {
@@ -138,7 +138,7 @@ impl PictureSlotOps<PictureSlot> for DomOps<'_> {
         scale: BackingScale,
         viewer_transform: ViewerTransform,
     ) -> Option<PictureSlot> {
-        let bitmaps = self.bitmaps.as_deref_mut()?;
+        let bitmaps = self.bitmaps?;
         let document = dom::document()?;
         if key.playing
             && let Some(slot) = create_anim_slot(self.container, &document, bitmaps, key, geom)
@@ -193,7 +193,7 @@ impl PictureSlotOps<PictureSlot> for DomOps<'_> {
         let PictureSlot::Still(canvas_slot) = slot else {
             return true;
         };
-        let Some(bitmaps) = self.bitmaps.as_deref() else {
+        let Some(bitmaps) = self.bitmaps else {
             return false;
         };
         match paint_canvas(
@@ -303,7 +303,7 @@ impl PictureLayer {
     pub(crate) fn sync(
         &mut self,
         app: &mut App,
-        bitmaps: &mut BitmapStore,
+        bitmaps: &BitmapStore,
         cell_size: (f32, f32),
         dpr: f64,
         theme_rev: u64,
@@ -311,17 +311,7 @@ impl PictureLayer {
         animate_allowed: bool,
     ) {
         let anim_rev = bitmaps.anim_rev();
-        // Snapshot eligible animation IDs before passing `&mut bitmaps` into `DomOps`.
-        let anim_ids: Vec<u64> = if animate_allowed {
-            app.picture_placements()
-                .iter()
-                .filter(|p| p.plays && bitmaps.has_anim_blob(p.id))
-                .map(|p| p.id)
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let has_anim_cached = |id: u64| anim_ids.contains(&id);
+        let has_anim = |id: u64| bitmaps.has_anim_blob(id);
         let mut ops = DomOps {
             container: &self.container,
             bitmaps: Some(bitmaps),
@@ -335,7 +325,7 @@ impl PictureLayer {
             AnimContext {
                 allowed: animate_allowed,
                 rev: anim_rev,
-                has_anim: &has_anim_cached,
+                has_anim: &has_anim,
             },
             &mut ops,
         );

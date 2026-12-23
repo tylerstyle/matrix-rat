@@ -3230,6 +3230,25 @@ if (part("gif-browser")) {
       (s) => s.anims.some((a) => !a.viewer && a.src.startsWith("blob:")),
       "closing help remounts anim",
     );
+    // Window blur swaps animated <img> back to still <canvas> synchronously (without waiting for rAF).
+    const blurredSync = await gifPage.eval(`(() => {
+      window.dispatchEvent(new Event("blur"));
+      return {
+        anims: document.querySelectorAll("#avatars .mr-picture-anim").length,
+        stills: [...document.querySelectorAll("#avatars canvas.mr-picture")]
+          .filter((c) => !c.classList.contains("mr-picture-viewer") && c.width > 0 && c.height > 0).length,
+      };
+    })()`);
+    await gifPage.eval(`window.dispatchEvent(new Event("focus"))`);
+    const refocusedState = await waitAnim(
+      gifPage,
+      (s) => s.anims.some((a) => !a.viewer && a.src.startsWith("blob:")),
+      "window focus remounts anim",
+    );
+    ok("gif-browser: window blur swaps .mr-picture-anim to still canvas synchronously and focus restores it",
+      blurredSync.anims === 0 && blurredSync.stills > 0 &&
+      refocusedState.anims.some((a) => !a.viewer && a.src.startsWith("blob:")),
+      JSON.stringify({ blurredSync, refocused: refocusedState.anims.length }));
     await gifPage.key("k", "KeyK", 75, 2);
     await sleep(80);
     for (const [ch, code, keyCode] of [["r", "KeyR", 82], ["u", "KeyU", 85], ["s", "KeyS", 83], ["t", "KeyT", 84]]) {
