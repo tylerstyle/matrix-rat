@@ -380,7 +380,7 @@ mod tests {
         let (mut app, mut terminal, mut commands) = connected();
         app.on_event(key(KeyCode::F(2)));
         // Scroll down to bring Notification keywords into view at 80x24.
-        for _ in 0..18 {
+        for _ in 0..19 {
             app.on_event(key(KeyCode::Down));
         }
         let text = screen(&mut app, &mut terminal);

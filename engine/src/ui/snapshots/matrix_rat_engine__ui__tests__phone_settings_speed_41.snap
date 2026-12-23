@@ -3,9 +3,7 @@ source: engine/src/ui/mod.rs
 expression: speed_v
 ---
 " ╭ Settings ───────────────────────────╮ "
-"╭│   Link previews         ◂ off ▸   ▲ │╮"
-"││   Date style            ◂ 16 Dec ▸  ││"
-"││   Skin tone                         ││"
+"╭│   Skin tone                       ▲ │╮"
 "││     ◂ 👋 Default ▸                  ││" Hidden by multi-width symbols: [(10, " ")]
 "││   Big emoji             ● on        ││"
 "││ Behaviour                           ││"
@@ -15,6 +13,8 @@ expression: speed_v
 "││   Typing notices        ● on        ││"
 "││   Read receipts         ● on        ││"
 "││   Read markers          ● on        ││"
+"││   Remove picture metadata           ││"
+"││     ○ off                           ││"
 "││   Notifications         ○ off Allow ││"
 "││   Notifications when closed         ││"
 "││     ○ not available                 ││"

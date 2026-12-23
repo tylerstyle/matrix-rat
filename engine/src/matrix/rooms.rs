@@ -2798,6 +2798,7 @@ impl Timelines {
                 files,
                 caption,
                 reply_to,
+                metadata,
                 noted,
             } => {
                 // Files that waited their turn: their notes go as they go on, or are
@@ -2810,7 +2811,7 @@ impl Timelines {
                 match self.timeline(&room_id).await {
                     Ok(timeline) => {
                         self.uploads
-                            .send(send, timeline, files, caption, reply_to, noted);
+                            .send(send, timeline, files, metadata, caption, reply_to, noted);
                     }
                     Err(err) => self.files_not_sent(send, &format!("{err:#}"), noted).await,
                 }
@@ -2822,6 +2823,7 @@ impl Timelines {
                 file,
                 caption,
                 reply_to,
+                metadata,
             }) => match self.timeline(&room_id).await {
                 Ok(timeline) => {
                     let start = super::big_upload::Started {
@@ -2830,6 +2832,7 @@ impl Timelines {
                         file,
                         caption,
                         reply_to,
+                        metadata,
                     };
                     self.big_uploads.start(start, timeline).await;
                 }
@@ -12033,6 +12036,7 @@ mod tests {
         let path = scratch.file("notes.txt", b"notes");
         timelines
             .handle(MatrixCmd::SendFiles {
+                metadata: crate::picture_metadata::Metadata::Keep,
                 send: 4,
                 room_id: ROOM.to_owned(),
                 files: vec![path.into()],
@@ -12090,11 +12094,11 @@ mod tests {
         let made = Arc::new(AtomicUsize::new(0));
         timelines.uploads.prepare_with(Arc::new({
             let made = Arc::clone(&made);
-            move |file, limit, progress| {
+            move |file, metadata, limit, progress| {
                 if made.fetch_add(1, Ordering::SeqCst) == 1 {
                     let _ = held.lock().unwrap().recv();
                 }
-                super::super::upload::prepare(file, limit, progress)
+                super::super::upload::prepare(file, metadata, limit, progress)
             }
         }));
         timelines
@@ -12111,6 +12115,7 @@ mod tests {
             .collect();
         timelines
             .handle(MatrixCmd::SendFiles {
+                metadata: crate::picture_metadata::Metadata::Keep,
                 send: 5,
                 room_id: ROOM.to_owned(),
                 files,
@@ -12152,6 +12157,145 @@ mod tests {
         );
     }
 
+    /// With the setting on none of several files goes if one is a picture whose metadata
+    /// cannot be removed, wherever it stands among them: all of them and the caption come
+    /// back. Pictures that can be cleaned go clean, from the disk as from memory; with the
+    /// setting off all go as they are.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_file_of_a_send_goes_if_a_picture_among_them_cannot_be_cleaned() {
+        use std::sync::{Arc, Mutex};
+
+        use matrix_sdk_ui::timeline::AttachmentSource;
+
+        use crate::files::Source;
+        use crate::matrix::left::LeftRooms;
+        use crate::matrix::spaces::fake;
+        use crate::matrix::{MatrixCmd, MatrixEvent, OutgoingFile};
+        use crate::picture_metadata::Metadata;
+        use crate::picture_metadata::tests::{full, heic, tells};
+
+        const ROOM: &str = "!clean:localhost";
+        let server = fake::Server::start(
+            serde_json::json!({ "join": { ROOM: fake::joined(false, vec![]) } }),
+        )
+        .await;
+        let client = fake_client_with_cache(&server.url).await;
+        let (mut timelines, mut events, _watches) =
+            live_timelines_of(client.clone(), &LeftRooms::default());
+        // What is made ready goes into the send queue as it is.
+        let ready = Arc::new(Mutex::new(Vec::new()));
+        timelines.uploads.prepare_with(Arc::new({
+            let ready = Arc::clone(&ready);
+            move |file, metadata, limit, progress| {
+                let made = super::super::upload::prepare(file, metadata, limit, progress);
+                if let Ok((_, AttachmentSource::Data { bytes, .. }, ..)) = &made {
+                    ready.lock().unwrap().push(bytes.clone());
+                }
+                made
+            }
+        }));
+        timelines
+            .handle(MatrixCmd::OpenRoom {
+                room_id: ROOM.to_owned(),
+                generation: 1,
+            })
+            .await;
+        timeline_where(&mut events, ROOM, 1, |_| true).await;
+
+        let scratch = crate::upload::tests::Scratch::new("metadata-send");
+        let on_disk = |name: &str, bytes: &[u8]| OutgoingFile::from(scratch.file(name, bytes));
+        let in_memory = |name: &str, bytes: &[u8]| {
+            OutgoingFile::from(Source::Bytes {
+                name: name.to_owned(),
+                mime: String::new(),
+                data: bytes.into(),
+                video: None,
+                small: None,
+            })
+        };
+        let photo = full(image::ImageFormat::Jpeg, 6);
+        let refused = [
+            vec![on_disk("IMG_1.heic", &heic())],
+            vec![in_memory("IMG_1.heic", &heic())],
+            vec![
+                on_disk("photo.jpg", &photo),
+                on_disk("notes.txt", b"notes"),
+                on_disk("IMG_1.heic", &heic()),
+            ],
+            vec![
+                in_memory("photo.jpg", &photo),
+                in_memory("IMG_1.heic", &heic()),
+                in_memory("notes.txt", b"notes"),
+            ],
+        ];
+        let sends = refused.len() as u64;
+        for (send, files) in (1..).zip(refused) {
+            timelines
+                .handle(MatrixCmd::SendFiles {
+                    send,
+                    room_id: ROOM.to_owned(),
+                    files,
+                    caption: Some(crate::format::parse("the caption")),
+                    reply_to: None,
+                    metadata: Metadata::Remove,
+                    noted: Vec::new(),
+                })
+                .await;
+            let answer = tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    match events.recv().await.expect("an answer") {
+                        MatrixEvent::FilesNotSent { send, reason } => return (send, reason),
+                        MatrixEvent::FilesSent(_) => panic!("something was sent"),
+                        MatrixEvent::ActionFailed(why) => panic!("only a part was sent: {why}"),
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("an answer in time");
+            let why = "IMG_1.heic was not sent: its metadata could not be removed. Turn off \
+                       Remove picture metadata to send it as it is";
+            assert_eq!(answer, (send, why.to_owned()));
+        }
+        assert!(ready.lock().unwrap().is_empty());
+
+        let clean = crate::picture_metadata::clean("photo.jpg", None, photo.clone()).unwrap();
+        assert!(tells(&photo) && !tells(&clean));
+        for (n, metadata, expected) in [(1, Metadata::Remove, &clean), (2, Metadata::Keep, &photo)]
+        {
+            timelines
+                .handle(MatrixCmd::SendFiles {
+                    send: sends + n,
+                    room_id: ROOM.to_owned(),
+                    files: vec![
+                        on_disk("photo.jpg", &photo),
+                        in_memory("photo.jpg", &photo),
+                        on_disk("notes.txt", b"notes"),
+                    ],
+                    caption: None,
+                    reply_to: None,
+                    metadata,
+                    noted: Vec::new(),
+                })
+                .await;
+            tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    match events.recv().await.expect("an answer") {
+                        MatrixEvent::FilesSent(send) => return assert_eq!(send, sends + n),
+                        MatrixEvent::FilesNotSent { reason, .. }
+                        | MatrixEvent::ActionFailed(reason) => panic!("{reason}"),
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("an answer in time");
+            let ready = std::mem::take(&mut *ready.lock().unwrap());
+            assert!(ready == [&expected[..], &expected[..], b"notes"]);
+        }
+        timelines.stop().await;
+    }
+
     /// Files that waited their turn behind a big upload, and now go on as a send, stay
     /// noted as waiting until each reaches the send queue: the worker forgets each note
     /// as its file gets there, and those left when the session ends meanwhile (the app
@@ -12185,11 +12329,11 @@ mod tests {
         let made = Arc::new(AtomicUsize::new(0));
         timelines.uploads.prepare_with(Arc::new({
             let made = Arc::clone(&made);
-            move |file, limit, progress| {
+            move |file, metadata, limit, progress| {
                 if made.fetch_add(1, Ordering::SeqCst) == 1 {
                     let _ = held.lock().unwrap().recv();
                 }
-                super::super::upload::prepare(file, limit, progress)
+                super::super::upload::prepare(file, metadata, limit, progress)
             }
         }));
         timelines
@@ -12226,6 +12370,7 @@ mod tests {
             .collect();
         timelines
             .handle(MatrixCmd::SendFiles {
+                metadata: crate::picture_metadata::Metadata::Keep,
                 send: 6,
                 room_id: ROOM.to_owned(),
                 files,
@@ -12336,6 +12481,7 @@ mod tests {
         timeline_where(&mut events, ROOM, 1, |_| true).await;
         let start = |upload: u64, name: &str| {
             MatrixCmd::BigUpload(BigUploadCmd::Start {
+                metadata: crate::picture_metadata::Metadata::Keep,
                 upload,
                 attempt: 1,
                 room_id: ROOM.to_owned(),
@@ -12473,6 +12619,7 @@ mod tests {
         timeline_where(&mut events, ROOM, 1, |_| true).await;
         timelines
             .handle(MatrixCmd::BigUpload(BigUploadCmd::Start {
+                metadata: crate::picture_metadata::Metadata::Keep,
                 upload: 1,
                 attempt: 1,
                 room_id: ROOM.to_owned(),
@@ -12548,6 +12695,7 @@ mod tests {
         let path = scratch.file("notes.txt", &[b'n'; 20_000]);
         timelines
             .handle(MatrixCmd::SendFiles {
+                metadata: crate::picture_metadata::Metadata::Keep,
                 send: 7,
                 room_id: ROOM.to_owned(),
                 files: vec![path.into()],

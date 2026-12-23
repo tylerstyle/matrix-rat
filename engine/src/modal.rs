@@ -1635,6 +1635,8 @@ pub enum Setting {
     Logout,
     /// Whether the messages say who has read them (shown next to `ReadReceipts`).
     ReadMarkers,
+    /// Whether the pictures that are sent lose their metadata (`crate::picture_metadata`).
+    RemovePictureMetadata,
     /// Whether three months of every room's history are fetched for search.
     SearchHistory,
     /// Theme used when the terminal is dark.
@@ -1661,7 +1663,7 @@ pub enum Setting {
 }
 
 impl Setting {
-    pub const ALL: [Setting; 44] = [
+    pub const ALL: [Setting; 45] = [
         Setting::Theme,
         Setting::ThemePairing,
         Setting::ThemeDark,
@@ -1680,6 +1682,7 @@ impl Setting {
         Setting::TypingNotices,
         Setting::ReadReceipts,
         Setting::ReadMarkers,
+        Setting::RemovePictureMetadata,
         Setting::SearchHistory,
         Setting::Notifications,
         Setting::PushWhenClosed,
@@ -1729,6 +1732,7 @@ impl Setting {
             | Setting::TypingNotices
             | Setting::ReadReceipts
             | Setting::ReadMarkers
+            | Setting::RemovePictureMetadata
             | Setting::SearchHistory
             | Setting::Notifications
             | Setting::PushWhenClosed
@@ -1777,6 +1781,7 @@ impl Setting {
             Setting::TypingNotices => "Typing notices",
             Setting::ReadReceipts => "Read receipts",
             Setting::ReadMarkers => "Read markers",
+            Setting::RemovePictureMetadata => "Remove picture metadata",
             Setting::SearchHistory => "Search history",
             Setting::Notifications => "Notifications",
             Setting::PushWhenClosed => "Notifications when closed",
@@ -1852,6 +1857,7 @@ impl Setting {
                 | Setting::TypingNotices
                 | Setting::ReadReceipts
                 | Setting::ReadMarkers
+                | Setting::RemovePictureMetadata
                 | Setting::SearchHistory
                 | Setting::DoNotDisturb
                 | Setting::Keywords
@@ -1914,6 +1920,9 @@ impl Setting {
             Setting::TypingNotices => "Show others when you are typing.",
             Setting::ReadReceipts => "Show others how far you have read.",
             Setting::ReadMarkers => "Show under messages who has read up to there.",
+            Setting::RemovePictureMetadata => {
+                "Pictures go without place, date and camera. HEIC, TIFF, SVG and raw ones are then not sent. Videos keep theirs."
+            }
             Setting::SearchHistory => {
                 "Fetch three months of every room's messages in the background, so Ctrl-G finds them. Costs data and disk."
             }

@@ -11,6 +11,10 @@ use crate::storage::FsStorage;
 use crate::storage::{Key, Storage};
 use crate::theme::DEFAULT_THEME;
 
+/// The setting that removes the metadata of pictures: the one whose value counts as on where
+/// it is not understood ([`Config::parse`]).
+pub const REMOVE_PICTURE_METADATA: &str = "remove_picture_metadata";
+
 /// Minimum browser font size in CSS pixels (`Setting::TextSize`).
 pub const TEXT_SIZE_MIN: u8 = 10;
 /// Maximum browser font size in CSS pixels (`Setting::TextSize`).
@@ -88,6 +92,10 @@ pub struct Config {
     pub window_title: bool,
     /// Show under messages who has read up to there.
     pub read_markers: bool,
+    /// Pictures are sent without their metadata (the place, the camera, ...), and one it
+    /// cannot be removed from is not sent ([`crate::picture_metadata`]). `serve` goes by it
+    /// too.
+    pub remove_picture_metadata: bool,
     /// Fetch about three months of every room's history in the background, so that
     /// search across all rooms finds it.
     pub search_history: bool,
@@ -176,8 +184,9 @@ pub struct Config {
     /// Order-preserving raw `[keys]` data parsed via `toml_edit` in `Config::parse`.
     #[serde(skip)]
     pub raw_keys: Option<RawKeyConfig>,
-    /// Settings of the file whose value was not understood. They keep their defaults;
-    /// the rest of the file counts. Names only: they are our own setting names.
+    /// Settings of the file whose value was not understood. They keep their defaults
+    /// (but [`REMOVE_PICTURE_METADATA`]); the rest of the file counts. Names only: they are
+    /// our own setting names.
     #[serde(skip)]
     pub ignored: Vec<String>,
 }
@@ -201,6 +210,7 @@ impl std::fmt::Debug for Config {
             .field("do_not_disturb", &self.do_not_disturb)
             .field("window_title", &self.window_title)
             .field("read_markers", &self.read_markers)
+            .field("remove_picture_metadata", &self.remove_picture_metadata)
             .field("search_history", &self.search_history)
             .field("notifications", &self.notifications)
             .field("notification_icon", &self.notification_icon)
@@ -395,6 +405,7 @@ impl Default for Config {
             do_not_disturb: false,
             window_title: true,
             read_markers: true,
+            remove_picture_metadata: false,
             search_history: true,
             notifications: crate::notify::NotifyMode::Auto,
             notification_icon: crate::notify::AppIcon::Color,
@@ -452,7 +463,9 @@ impl Config {
     ///
     /// A setting whose value is not understood (`mouse = "yes"`, `images = "sixel"`) does
     /// not take the rest of the file with it: it keeps its default and its name is
-    /// listed in `ignored`, for the app to say so.
+    /// listed in `ignored`, for the app to say so. Only [`REMOVE_PICTURE_METADATA`] counts
+    /// as on then: whoever wrote it wanted it, and a photo that goes out with its place for
+    /// a slip of the pen cannot be taken back.
     pub fn parse(source: &str) -> Result<Config> {
         let mut table: toml::Table = toml::from_str(source)?;
         let mut ignored = Vec::new();
@@ -477,24 +490,41 @@ impl Config {
         let mut config: Config = toml::Value::Table(table).try_into()?;
         let document: toml_edit::DocumentMut = source.parse()?;
         config.raw_keys = Some(extract_raw_keys(&document));
+        if ignored.iter().any(|name| name == REMOVE_PICTURE_METADATA) {
+            config.remove_picture_metadata = true;
+        }
         config.ignored = ignored;
         Ok(config)
     }
 
     /// What to tell the user about `ignored`, if anything.
     pub fn ignored_notice(&self) -> Option<String> {
+        let on = self
+            .ignored
+            .iter()
+            .any(|name| name == REMOVE_PICTURE_METADATA);
         match self.ignored.as_slice() {
             [] => None,
             [one] => Some(format!(
-                "Config: the value of `{one}` is not understood; its default is used"
+                "Config: the value of `{one}` is not understood; {}",
+                if on {
+                    "it counts as on"
+                } else {
+                    "its default is used"
+                }
             )),
-            many => Some(format!(
-                "Config: the values of {} are not understood; their defaults are used",
-                many.iter()
-                    .map(|name| format!("`{name}`"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )),
+            many => {
+                let names: Vec<String> = many.iter().map(|name| format!("`{name}`")).collect();
+                let but = if on {
+                    format!(", but `{REMOVE_PICTURE_METADATA}` counts as on")
+                } else {
+                    String::new()
+                };
+                Some(format!(
+                    "Config: the values of {} are not understood; their defaults are used{but}",
+                    names.join(", ")
+                ))
+            }
         }
     }
 
@@ -723,6 +753,12 @@ fn encode_key_list(keys: &[String]) -> toml_edit::Value {
 }
 
 impl Config {
+    /// What becomes of the metadata of pictures that are sent (`remove_picture_metadata`).
+    #[cfg(not(target_family = "wasm"))]
+    pub fn picture_metadata(&self) -> crate::picture_metadata::Metadata {
+        crate::picture_metadata::Metadata::from_setting(self.remove_picture_metadata)
+    }
+
     /// Effective theme name for `scheme`: prefers the mode-specific slot (`theme_dark` /
     /// `theme_light`) when set and non-empty, otherwise falls back to `theme`.
     #[cfg(test)]
@@ -881,6 +917,7 @@ pub fn save_key_changes(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::picture_metadata::Metadata;
 
     /// The configuration in the file at `path`, as the app keeps it.
     fn at(path: &Path) -> FsStorage {
@@ -1218,6 +1255,67 @@ mod tests {
             assert!(!config.mouse, "{bad}");
         }
         assert!(format!("{:?}", Config::default()).contains("date_style: DayMonth"));
+    }
+
+    #[test]
+    fn picture_metadata_stays_unless_its_removal_is_turned_on() {
+        assert!(!Config::default().remove_picture_metadata);
+        assert!(
+            !Config::parse("mouse = false")
+                .unwrap()
+                .remove_picture_metadata
+        );
+        let on = Config::parse("remove_picture_metadata = true").unwrap();
+        assert!(on.remove_picture_metadata);
+        assert!(on.ignored.is_empty());
+        assert!(format!("{on:?}").contains("remove_picture_metadata: true"));
+        let off = Config::parse("remove_picture_metadata = false\nmouse = \"yes\"").unwrap();
+        assert!(!off.remove_picture_metadata);
+        assert_eq!(
+            off.ignored_notice().as_deref(),
+            Some("Config: the value of `mouse` is not understood; its default is used")
+        );
+    }
+
+    /// Whoever wrote the key wanted it: no slip in its value sends a photo out with its
+    /// place. The notice says so, also beside other keys that keep their defaults.
+    #[test]
+    fn a_value_of_the_picture_metadata_setting_that_is_not_understood_counts_as_on() {
+        for value in [
+            "\"yes\"",
+            "\"false\"",
+            "1",
+            "0",
+            "\"\"",
+            "[true]",
+            "{ on = true }",
+        ] {
+            let source = format!("remove_picture_metadata = {value}\nmouse = false");
+            let config = Config::parse(&source).unwrap();
+            assert!(config.remove_picture_metadata, "{value}");
+            assert_eq!(config.picture_metadata(), Metadata::Remove);
+            assert_eq!(config.ignored, [REMOVE_PICTURE_METADATA]);
+            assert!(!config.mouse);
+            assert_eq!(
+                config.ignored_notice().as_deref(),
+                Some(
+                    "Config: the value of `remove_picture_metadata` is not understood; it \
+                     counts as on"
+                )
+            );
+        }
+        let source = "images = \"sixel\"\nremove_picture_metadata = \"yes\"\nmouse = 3";
+        let config = Config::parse(source).unwrap();
+        assert!(config.remove_picture_metadata);
+        assert_eq!(config.images, ImageMode::Auto);
+        assert_eq!(config.mouse, Config::default().mouse);
+        assert_eq!(
+            config.ignored_notice().as_deref(),
+            Some(
+                "Config: the values of `images`, `mouse`, `remove_picture_metadata` are not \
+                 understood; their defaults are used, but `remove_picture_metadata` counts as on"
+            )
+        );
     }
 
     #[test]

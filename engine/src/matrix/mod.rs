@@ -163,6 +163,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use crate::format::Outgoing;
 use crate::model::{ItemRef, Message, PinnedMessage, RoomPower};
 use crate::paths::Paths;
+use crate::picture_metadata::Metadata;
 use crate::rt;
 
 /// Rooms shown before the user scrolls for more. Paging arrives with the timeline work.
@@ -505,6 +506,9 @@ pub enum MatrixCmd {
         caption: Option<Outgoing>,
         /// Event id of the message being replied to (by the first file).
         reply_to: Option<String>,
+        /// Whether pictures among them go without their metadata, as the setting is when
+        /// they are handed over.
+        metadata: Metadata,
         /// The numbers the files are noted under as waiting their turn behind a big
         /// upload ([`BigUploadCmd::Waiting`]), in the order of `files`; empty for files
         /// that did not wait. The worker forgets each note as its file reaches the send
@@ -621,6 +625,8 @@ pub enum MatrixCmd {
     /// Uploads and sets a new account avatar picture, from disk or from memory.
     SetOwnAvatar {
         source: crate::files::Source,
+        /// Whether it goes without its metadata, as the setting is.
+        metadata: Metadata,
     },
     /// Clears the account's avatar picture.
     RemoveOwnAvatar,
@@ -901,7 +907,9 @@ impl MatrixCmd {
                 vec![Some(format!("clear: {}", name.is_none()))],
             ),
             // A path or bytes: which, and how many bytes.
-            Self::SetOwnAvatar { source } => ("SetOwnAvatar", vec![Some(format!("{source:?}"))]),
+            Self::SetOwnAvatar { source, .. } => {
+                ("SetOwnAvatar", vec![Some(format!("{source:?}"))])
+            }
             Self::RemoveOwnAvatar => ("RemoveOwnAvatar", vec![]),
             Self::SearchDirectory {
                 generation, server, ..
@@ -2196,6 +2204,10 @@ pub struct WorkerOptions {
     /// How long a running sync may go without an answer before it counts as stalled
     /// ([`SYNC_STALL`]; shorter in tests).
     pub sync_stall: Duration,
+    /// What becomes of the metadata of pictures a client of the agent channel sends: for
+    /// `serve`, whose clients have no say in it (the `remove_picture_metadata` setting).
+    /// The app says it with each of its files.
+    pub metadata: Metadata,
 }
 
 impl WorkerOptions {
@@ -2208,6 +2220,7 @@ impl WorkerOptions {
             search_history,
             recovery_hint: true,
             sync_stall: SYNC_STALL,
+            metadata: Metadata::Keep,
         }
     }
 
@@ -2221,6 +2234,16 @@ impl WorkerOptions {
             search_history: false,
             recovery_hint: false,
             sync_stall: SYNC_STALL,
+            metadata: Metadata::Keep,
+        }
+    }
+
+    /// [`Self::agent`] as `serve` runs it: `metadata` is what the configuration says.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn serve(secret_store: SecretStoreMode, metadata: Metadata) -> Self {
+        Self {
+            metadata,
+            ..Self::agent(secret_store)
         }
     }
 }
@@ -3644,6 +3667,7 @@ impl Worker {
             self.events.clone(),
             ignored.clone(),
             left.clone(),
+            self.options.metadata,
         );
         let mut collector = collect::Collector::new(
             client.clone(),
@@ -4478,8 +4502,8 @@ impl Worker {
                     Some(MatrixCmd::SetOwnDisplayName { name }) => {
                         people_mgr.set_display_name(name);
                     }
-                    Some(MatrixCmd::SetOwnAvatar { source }) => {
-                        people_mgr.set_avatar(source);
+                    Some(MatrixCmd::SetOwnAvatar { source, metadata }) => {
+                        people_mgr.set_avatar(source, metadata);
                     }
                     Some(MatrixCmd::RemoveOwnAvatar) => {
                         people_mgr.remove_avatar();
@@ -7372,6 +7396,7 @@ mod tests {
         })
         .unwrap();
         tx.send(MatrixCmd::SendFiles {
+            metadata: Metadata::Keep,
             send: 9,
             room_id: "!a:x".to_owned(),
             files: Vec::new(),
@@ -7898,6 +7923,7 @@ mod tests {
         // Files: how many, and how many of them are voice messages. No path, no
         // caption, and nothing of the sound.
         let mut command = MatrixCmd::SendFiles {
+            metadata: Metadata::Keep,
             send: 7,
             room_id: "!room:example.org".into(),
             files: vec![
@@ -7933,6 +7959,7 @@ mod tests {
             small: None,
         };
         let command = MatrixCmd::SendFiles {
+            metadata: Metadata::Keep,
             send: 8,
             room_id: "!room:example.org".into(),
             files: vec![secret.clone().into()],
@@ -7944,9 +7971,13 @@ mod tests {
         if let MatrixCmd::SendFiles { files, .. } = &command {
             assert_eq!(format!("{files:?}"), "[OutgoingFile(15 bytes)]");
         }
-        let command = MatrixCmd::SetOwnAvatar { source: secret };
+        let command = MatrixCmd::SetOwnAvatar {
+            metadata: Metadata::Keep,
+            source: secret,
+        };
         assert_eq!(format!("{command:?}"), "SetOwnAvatar(Bytes(15 bytes))");
         let command = MatrixCmd::SetOwnAvatar {
+            metadata: Metadata::Keep,
             source: std::path::PathBuf::from("/home/someone/secret-face.png").into(),
         };
         assert_eq!(format!("{command:?}"), "SetOwnAvatar(Path)");
@@ -7954,6 +7985,7 @@ mod tests {
         // caption, no message replied to, and no reason it failed for.
         let film = crate::files::PickedFile::from_bytes("secret-film.mp4", "video/mp4", vec![0; 9]);
         let command = MatrixCmd::BigUpload(BigUploadCmd::Start {
+            metadata: Metadata::Keep,
             upload: 4,
             attempt: 2,
             room_id: "!room:example.org".into(),
@@ -7991,6 +8023,7 @@ mod tests {
         });
         assert_eq!(format!("{command:?}"), "BigUpload(Keep(2 files))");
         let command = MatrixCmd::SetOwnAvatar {
+            metadata: Metadata::Keep,
             source: crate::files::Source::Picked(film),
         };
         assert_eq!(format!("{command:?}"), "SetOwnAvatar(Picked(9 bytes))");
@@ -10044,6 +10077,7 @@ mod tests {
         );
         refuse_command_during_restart(
             MatrixCmd::SendFiles {
+                metadata: Metadata::Keep,
                 send: 2,
                 room_id: "!room:localhost".into(),
                 files: vec![std::path::PathBuf::from("/nowhere/notes.txt").into()],
@@ -10112,6 +10146,7 @@ mod tests {
             reply_to: None,
         };
         let files = |send: u64| MatrixCmd::SendFiles {
+            metadata: Metadata::Keep,
             send,
             room_id: "!room:localhost".into(),
             files: vec![std::path::PathBuf::from("/nowhere/notes.txt").into()],
@@ -10158,6 +10193,7 @@ mod tests {
         handle.send(files(7));
         handle.send(in_thread(files(8)));
         handle.send(MatrixCmd::BigUpload(BigUploadCmd::Start {
+            metadata: Metadata::Keep,
             upload: 1,
             attempt: 2,
             room_id: "!room:localhost".into(),
@@ -11754,6 +11790,114 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// How `serve` runs on a configuration whose value for the metadata of pictures is not
+    /// understood, beside another such key: it removes it, and the log says so without the
+    /// values.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn serve_removes_picture_metadata_where_the_value_is_not_understood() {
+        use crate::agent::serve::worker_options;
+        use crate::config::Config;
+
+        let options = |source: &str| {
+            let config = Config::parse(source).unwrap();
+            let log = ThreadLog::start();
+            (worker_options(&config), log.text())
+        };
+        let (wrong, log) = options("remove_picture_metadata = \"yes\"\nmouse = \"maybe\"");
+        assert_eq!(
+            wrong,
+            WorkerOptions::serve(Config::default().secret_store, Metadata::Remove)
+        );
+        assert!(
+            log.contains("but `remove_picture_metadata` counts as on") && log.contains("`mouse`"),
+            "{log}"
+        );
+        assert!(!log.contains("yes") && !log.contains("maybe"), "{log}");
+        for (source, metadata) in [
+            ("remove_picture_metadata = true", Metadata::Remove),
+            ("remove_picture_metadata = false", Metadata::Keep),
+            ("", Metadata::Keep),
+        ] {
+            let (right, log) = options(source);
+            assert_eq!(right.metadata, metadata, "{source}");
+            assert!(log.is_empty(), "{log}");
+        }
+    }
+
+    /// `serve`'s worker holds the clients of the agent channel to the setting it was
+    /// started with: a picture that cannot be cleaned does not go, whatever it is called,
+    /// and the client hears why; no command of its says otherwise.
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn serve_holds_its_clients_to_the_picture_metadata_setting() {
+        use crate::picture_metadata::tests::heic;
+
+        let server = MockMatrixServer::start_with_room(false).await;
+        let root = std::env::temp_dir().join(format!("matrix-rat-metadata-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = Paths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            log_dir: root.join("log"),
+            runtime_dir: root.join("run"),
+            profile: "metadatatest".into(),
+        };
+        paths.create_dirs().unwrap();
+        let options = WorkerOptions::serve(SecretStoreMode::File, Metadata::Remove);
+        assert_eq!(
+            WorkerOptions::serve(SecretStoreMode::File, Metadata::Keep),
+            WorkerOptions::agent(SecretStoreMode::File)
+        );
+        let (handle, mut events) = spawn_with(paths.clone(), options);
+        assert!(matches!(
+            events.recv().await.unwrap(),
+            MatrixEvent::NeedLogin { .. }
+        ));
+        handle.send(MatrixCmd::LoginPassword {
+            homeserver: server.base_url.clone(),
+            username: "alice".into(),
+            password: String::from("pw").into(),
+        });
+        let refused = tokio::time::timeout(Duration::from_secs(30), async {
+            let (mut synced, mut saw_room, mut asked) = (false, false, false);
+            loop {
+                match events.recv().await.expect("worker stopped") {
+                    MatrixEvent::LoginFailed(e) | MatrixEvent::Error(e) => panic!("{e}"),
+                    MatrixEvent::Sync(SyncStatus::Synced) => synced = true,
+                    MatrixEvent::Rooms(rooms) => {
+                        saw_room |= rooms.iter().any(|room| room.id == "!room:localhost");
+                    }
+                    MatrixEvent::Agent(AgentEvent::Sent { result, .. }) => return result,
+                    _ => {}
+                }
+                if synced && saw_room && !asked {
+                    asked = true;
+                    let places = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+                    handle.send(MatrixCmd::Agent(AgentCmd::Upload {
+                        request: 1,
+                        room_id: "!room:localhost".into(),
+                        file: Box::new(agent::FileToSend {
+                            name: "notes.txt".into(),
+                            bytes: heic(),
+                            signature: None,
+                            caption: None,
+                            reply_to: None,
+                            place: places.try_acquire_owned().unwrap(),
+                        }),
+                    }));
+                }
+            }
+        })
+        .await
+        .expect("an answer");
+        handle.send(MatrixCmd::Shutdown);
+        while events.recv().await.is_some() {}
+        let _ = std::fs::remove_dir_all(&root);
+        let why = refused.unwrap_err();
+        assert!(why.contains("only without their metadata"), "{why}");
+    }
+
     /// H1: once write-fenced and paused, neither `expire_hard`, `expire_soft`, queued
     /// `SaveDraft`, nor `Abandon` may overwrite or delete the shared session file.
     #[tokio::test(flavor = "multi_thread")]
@@ -12065,6 +12209,7 @@ mod tests {
             reply_to: None,
         });
         handle.send(MatrixCmd::SendFiles {
+            metadata: Metadata::Keep,
             send: 8,
             room_id: "!none:localhost".to_owned(),
             files: vec![std::path::PathBuf::from("/nowhere/notes.txt").into()],
@@ -12410,7 +12555,13 @@ mod tests {
             let _state_guard = watch_room_state::<
                 matrix_sdk::ruma::events::room::name::SyncRoomNameEvent,
             >(&client, &manage_refresh);
-            let _agent = agent::Agent::new(client.clone(), events_tx.clone(), ignored, left);
+            let _agent = agent::Agent::new(
+                client.clone(),
+                events_tx.clone(),
+                ignored,
+                left,
+                Metadata::Keep,
+            );
 
             // Simulate an unexpected panic in the session loop — `.stop()` is never called.
             panic!("simulated mid-session unwind");

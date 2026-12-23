@@ -21,7 +21,7 @@ expression: top
 "│        │   Typing notices        ● on                               │       ┃│"
 "│        │   Read receipts         ● on                               │       ┃│"
 "│        │   Read markers          ● on                               │ 🐀    ┃│" Hidden by multi-width symbols: [(73, " ")]
-"│        │   Search history        ● 3 months                       ▼ │────────╯"
+"│        │   Remove picture metadata                                ▼ │────────╯"
 "│        │ F3 cycles this, or the active dark/light slot when paired; │────────╮"
 "│        │ themes/ files reload live.                                 │  📎 🙂 │" Hidden by multi-width symbols: [(74, " "), (77, " ")]
 "╰────────╰───────────────── ↑↓ select · ←→ change · Enter · Esc close ╯────────╯"
