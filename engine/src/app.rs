@@ -367,6 +367,9 @@ const LOGOUT_NO_BACKUP: &str = "Key backup is not on: encrypted messages read he
      open again after logging out.";
 const LOGOUT_EARLIER_STORE: &str = "Logging out also deletes the store kept here from an \
      earlier login of this account, with its keys.";
+/// The logout's question says this too where the worker found it so.
+pub(crate) const LOGOUT_CAUGHT: &str = "Messages sent while you are logged out are caught: \
+     your recovery key fetches them.";
 const LOGOUT_UNSENT_NO_BACKUP: &str = "Some messages are not sent yet, and key backup is not \
      on: logging out drops them, and encrypted messages read here may not open again.";
 
@@ -3253,6 +3256,7 @@ impl App {
                     self.show_toast("Not connected; restart the connection before logging out");
                     return;
                 }
+                let request = self.devices.next_request + 1;
                 let Some(Modal::Settings(menu)) = &mut self.modal else {
                     return;
                 };
@@ -3266,6 +3270,12 @@ impl App {
                     self.show_toast("Logging out…");
                 } else {
                     menu.confirm_logout = true;
+                    // The question does not wait for the answer.
+                    menu.logout_asked = Some(request);
+                    self.devices.next_request = request;
+                    self.send_matrix(MatrixCmd::Devices(
+                        crate::matrix::DevicesCmd::CatchesAfterLogout { request },
+                    ));
                 }
             }
         }
@@ -8626,7 +8636,7 @@ impl App {
                         {
                             if menu.selected != index {
                                 menu.selected = index;
-                                menu.confirm_logout = false;
+                                menu.stay_logged_in();
                                 menu.editing = None;
                             }
                             if menu.editing.is_none() {
@@ -9560,6 +9570,7 @@ mod tests {
         let _ = commands_sent(&mut commands);
         app.on_event(key(KeyCode::F(2)));
         app.change_setting(Setting::Logout, 0);
+        let _ = commands_sent(&mut commands);
         app.change_setting(Setting::Logout, 0);
         assert_eq!(commands_sent(&mut commands), ["Logout"]);
         assert_eq!(storage.names(), ["config"]);
@@ -14281,12 +14292,16 @@ mod tests {
         app.on_event(key(KeyCode::F(2)));
         app.on_event(key(KeyCode::Up));
         app.on_event(key(KeyCode::Enter));
-        assert!(drain(&mut commands).is_empty());
+        let asked = |commands: &mut _| {
+            let sent = drain(commands);
+            matches!(sent.as_slice(), [one] if one.contains("CatchesAfterLogout"))
+        };
+        assert!(asked(&mut commands));
         // Moving away withdraws the question.
         app.on_event(key(KeyCode::Up));
         app.on_event(key(KeyCode::Down));
         app.on_event(key(KeyCode::Enter));
-        assert!(drain(&mut commands).is_empty());
+        assert!(asked(&mut commands));
         app.on_event(key(KeyCode::Enter));
         assert_eq!(drain(&mut commands), ["Logout"]);
         assert!(app.modal.is_none());

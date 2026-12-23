@@ -8,13 +8,17 @@
 //! it.
 //!
 //! The rule everything here follows: **a stored device is only replaced after it was
-//! emptied to the end, or when none is there.** That holds for the weekly renewal too,
-//! although the device that renews is logged in and gets most keys itself. Keys can wait
-//! in the stored device that no running device has: from people who write to verified
-//! devices only, while this one was not verified yet; from before this device logged in,
-//! when the first emptying did not get to its end; from apps whose list of our devices was
-//! old when they wrote. So `create` never comes after an error, a time limit or a list
-//! without an end; the device then stays, goes on catching, and is tried again.
+//! emptied to the end, or when none is there.** Replaced is the word: the upload of a new
+//! one takes the place of the one that is there (MSC3814), which is not deleted first. An
+//! upload that fails leaves the old one, empty, to go on catching.
+//!
+//! The rule holds for the weekly renewal too, although the device that renews is logged in
+//! and gets most keys itself. Keys can wait in the stored device that no running device
+//! has: from people who write to verified devices only, while this one was not verified
+//! yet; from before this device logged in, when the first emptying did not get to its end;
+//! from apps whose list of our devices was old when they wrote. So `create` never comes
+//! after an error, a time limit or a list without an end; the device then stays, goes on
+//! catching, and is tried again.
 //! (matrix-sdk 0.21's `start` replaces it each week without looking, which is why it is
 //! not used.)
 //!
@@ -27,7 +31,9 @@ mod drain;
 mod tests;
 
 use std::collections::BTreeMap;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use matrix_sdk::Client;
@@ -48,7 +54,7 @@ use matrix_sdk_base::crypto::store::types::{
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::UnboundedSender;
-use tokio::sync::{Mutex, MutexGuard, Notify};
+use tokio::sync::{Mutex, Notify, OwnedMutexGuard};
 use zeroize::Zeroizing;
 
 use self::drain::{Drain, Limits, Stored};
@@ -320,6 +326,11 @@ struct Book {
     /// changed since. With neither, this device makes none and asks for the recovery key.
     #[serde(default)]
     secret: Option<String>,
+    /// Our copy of the key opens the stored device, but is known not to be the account's:
+    /// the recovery key showed that the secret holds another one. Kept to empty that
+    /// device with, never to make a new one.
+    #[serde(default)]
+    apart: bool,
 }
 
 impl Book {
@@ -332,9 +343,16 @@ impl Book {
         }
     }
 
+    /// The stored device was emptied and is to be replaced now. Until another one is seen
+    /// it is due at every look.
+    fn emptied(&mut self) {
+        self.unfinished = false;
+        self.since = 0;
+    }
+
     /// Whether our copy of the key is known to be the one in `secret`.
     fn sure_of(&self, secret: &Secret) -> bool {
-        self.secret.is_some() && self.secret == secret.mark()
+        !self.apart && self.secret.is_some() && self.secret == secret.mark()
     }
 }
 
@@ -400,6 +418,35 @@ enum Tell {
     Nobody,
 }
 
+/// Held by whatever changes the stored device ([`Catcher::lane`]).
+type Lane = OwnedMutexGuard<()>;
+
+/// What is left to do once the user has the recovery key that was just made. It stands in
+/// line for the lane already: what the user asks for next comes after it.
+pub(super) struct Rest {
+    turn: Pin<Box<dyn Future<Output = Lane> + Send>>,
+    what: Left,
+}
+
+enum Left {
+    /// Recovery was set up anew: what an earlier one left of the feature goes.
+    Clear,
+    /// Our copy of the key is the one under the new recovery key.
+    Hold(DehydratedDeviceKey),
+    /// The same with a key made anew, and a stored device that opens with it, in place of
+    /// one that nobody here can open.
+    StartOver(DehydratedDeviceKey),
+}
+
+/// What became of a stored device that was emptied to be replaced.
+struct Refilled {
+    /// The message keys it brought.
+    keys: usize,
+    /// Another one is in its place, or was seen to by another device of ours. Otherwise the
+    /// server did not take the new one: the old one goes on catching.
+    renewed: bool,
+}
+
 /// What the stored device was before a new recovery key is made.
 pub(super) enum BeforeNewKey {
     /// The feature is off: nothing to do.
@@ -448,6 +495,21 @@ impl Catcher {
             limits: Limits::default(),
             times: Times::default(),
         }
+    }
+
+    async fn lane(&self) -> Lane {
+        self.lane.clone().lock_owned().await
+    }
+
+    /// Stands in line for the lane, without waiting for it: who comes first has it first.
+    async fn rest(&self, what: Left) -> Rest {
+        let mut turn: Pin<Box<dyn Future<Output = Lane> + Send>> =
+            Box::pin(self.lane.clone().lock_owned());
+        // (Asked once, it has its place in the line.)
+        if let Poll::Ready(lane) = futures::poll!(turn.as_mut()) {
+            turn = Box::pin(std::future::ready(lane));
+        }
+        Rest { turn, what }
     }
 
     // ----- small steps ----------------------------------------------------------------
@@ -548,6 +610,22 @@ impl Catcher {
         }
     }
 
+    /// Whether the account's identity is known not to have signed this device: it was made
+    /// anew elsewhere. (A device that only lacks the signing keys is still the account's.)
+    async fn disowned(&self) -> bool {
+        let encryption = self.client.encryption();
+        let Some(user) = self.client.user_id() else {
+            return false;
+        };
+        matches!(encryption.get_user_identity(user).await, Ok(Some(_)))
+            && matches!(
+                encryption.get_own_device().await,
+                Ok(Some(device)) if !device.is_cross_signed_by_owner()
+            )
+    }
+
+    /// Only for a stored device that is given up: turned off, or with nothing here that
+    /// opens it. One that goes on is replaced ([`Self::create`]).
     async fn delete(&self) -> Result<(), Stopped> {
         let request = delete_dehydrated_device::msc3814::Request::new();
         match rt::timeout(self.limits.request, self.client.send(request)).await {
@@ -560,8 +638,8 @@ impl Catcher {
         }
     }
 
-    /// Puts a new stored device up. Only to be called where none is, or after the one that
-    /// is there was emptied to the end.
+    /// Puts a new stored device up, in place of the one that is there. Only to be called
+    /// where none is, or after that one was emptied to the end.
     async fn create(&self, key: &DehydratedDeviceKey) -> Result<(), Stopped> {
         self.may_create().await?;
         let devices = self.client.encryption().dehydrated_devices();
@@ -645,20 +723,19 @@ impl Catcher {
         let _ = rt::timeout(Duration::from_secs(1), backups.wait_for_steady_state()).await;
     }
 
-    /// The stored device is emptied with `key`, deleted, and a new one that opens with
-    /// `new` is put in its place; without one there, only that. Returns how many message
-    /// keys it brought.
+    /// The stored device is emptied with `key`, and a new one that opens with `new` takes
+    /// its place; without one there, only that.
     ///
     /// `new` is either known to be the key in the account's secret, which the book then
     /// says ([`Book::secret`]), or it is `key`, and shows that by opening the device that
-    /// is there. The lane must be held.
+    /// is there (unless it is known not to be: [`Book::apart`]). The lane must be held.
     async fn refill(
         &self,
-        _lane: &MutexGuard<'_, ()>,
+        _lane: &Lane,
         key: &DehydratedDeviceKey,
         new: &DehydratedDeviceKey,
         tell: Tell,
-    ) -> Result<usize, Stopped> {
+    ) -> Result<Refilled, Stopped> {
         let Some(stored) = self.stored().await? else {
             let secret = Secret::fetch(&self.client, self.limits.request).await?;
             if !secret.on() {
@@ -668,7 +745,10 @@ impl Catcher {
                 return Err(Stopped::Locked);
             }
             self.create(new).await?;
-            return Ok(0);
+            return Ok(Refilled {
+                keys: 0,
+                renewed: true,
+            });
         };
         let mut drain = self.open(&stored, key).await?;
         // Until it is through: a device that is closed meanwhile knows at its next start
@@ -678,8 +758,7 @@ impl Catcher {
         book.unfinished = true;
         self.note(&book).await;
         self.empty(&mut drain, tell).await?;
-        // Whether a new one is wanted, and whether this device may make it, is asked
-        // before the old one goes.
+        // Whether a new one is wanted, and whether this device may make it.
         self.may_create().await?;
         let secret = Secret::fetch(&self.client, self.limits.request).await?;
         if !secret.on() {
@@ -694,33 +773,53 @@ impl Catcher {
                 book.sees(there.id.as_str());
             }
             self.note(&book).await;
-            return Ok(drain.count().keys);
+            return Ok(Refilled {
+                keys: drain.count().keys,
+                renewed: true,
+            });
         }
-        // A last look right before it goes: what came in while we asked.
+        if same(key, new) && book.apart {
+            // The recovery key would not open a new one: this one stays until it was
+            // entered here.
+            book.unfinished = false;
+            self.note(&book).await;
+            return Err(Stopped::Locked);
+        }
+        // A last look right before it is replaced: what came in while we asked.
         self.empty(&mut drain, Tell::Nobody).await?;
-        let found = drain.count().keys;
+        let keys = drain.count().keys;
         // What was opened of the old one is gone from memory before the new one is made.
         drop(drain);
-        self.delete().await?;
         if same(key, new) {
             book.secret = secret.mark();
-            self.note(&book).await;
         }
-        self.create(new).await?;
-        Ok(found)
+        book.emptied();
+        self.note(&book).await;
+        // Not deleted first: if the server does not take the new one, this one goes on
+        // catching, and is emptied and replaced at the next look.
+        let made = self.create(new).await;
+        if let Err(stopped) = made {
+            tracing::warn!(why = ?stopped, "a stored device was emptied but not replaced");
+        }
+        Ok(Refilled {
+            keys,
+            renewed: made.is_ok(),
+        })
     }
 
     /// [`Self::refill`] with its news for the user.
     async fn refill_and_tell(
         &self,
-        lane: &MutexGuard<'_, ()>,
+        lane: &Lane,
         key: &DehydratedDeviceKey,
         new: &DehydratedDeviceKey,
         tell: Tell,
-    ) -> Result<usize, Stopped> {
+    ) -> Result<Refilled, Stopped> {
         let result = self.refill(lane, key, new, tell).await;
         match result {
-            Ok(keys) if tell != Tell::Nobody => self.tell(Fetching::Done { keys }),
+            Ok(Refilled { keys, .. }) if tell != Tell::Nobody => {
+                self.tell(Fetching::Done { keys });
+            }
             Err(stopped) if tell != Tell::Nobody => {
                 self.tell(Fetching::Failed(
                     (tell == Tell::User).then(|| stopped.reason()),
@@ -739,8 +838,29 @@ impl Catcher {
         self.keep_key(key).await?;
         let mut book = self.book().await;
         book.secret = secret.mark();
+        book.apart = false;
         self.note(&book).await;
         Ok(())
+    }
+
+    /// The account's key takes over from `old`, our copy of before, which alone opens the
+    /// stored device: that one is emptied and replaced, and `old` let go once the new one
+    /// is there.
+    async fn take_over(
+        &self,
+        lane: &Lane,
+        old: &DehydratedDeviceKey,
+        key: &DehydratedDeviceKey,
+        tell: Tell,
+    ) -> Result<Refilled, Stopped> {
+        let mut book = self.book().await;
+        book.apart = true;
+        self.note(&book).await;
+        let refilled = self.refill_and_tell(lane, old, key, tell).await?;
+        if refilled.renewed {
+            self.hold(key).await?;
+        }
+        Ok(refilled)
     }
 
     // ----- what the user asks for -----------------------------------------------------
@@ -760,7 +880,7 @@ impl Catcher {
         }
         let book = self.book().await;
         let key = match (self.own_key().await, &stored) {
-            (Ok(Some(key)), Some(stored)) => self.open(stored, &key).await.is_ok(),
+            (Ok(Some(key)), Some(stored)) => !book.apart && self.open(stored, &key).await.is_ok(),
             (Ok(Some(_)), None) => book.sure_of(&secret),
             (Ok(None) | Err(_), _) => false,
         };
@@ -772,6 +892,31 @@ impl Catcher {
             stored: stored.is_some(),
             key,
             current: secret.current(),
+        }
+    }
+
+    /// Whether what is sent after a logout is caught, and opens with the recovery key of
+    /// now, as far as that shows without it: for the question before a logout, which says
+    /// nothing where there is a doubt.
+    pub(super) async fn catches(&self) -> bool {
+        let Ok(secret) = Secret::fetch(&self.client, self.limits.request).await else {
+            return false;
+        };
+        let book = self.book().await;
+        if !secret.on() || !secret.current() || book.apart {
+            return false;
+        }
+        let Ok(Some(stored)) = self.stored().await else {
+            return false;
+        };
+        if self.unsigned(&stored).await {
+            return false;
+        }
+        match self.own_key().await {
+            // Ours is the account's as a rule: what it does not open is in doubt.
+            Ok(Some(key)) => self.open(&stored, &key).await.is_ok(),
+            Ok(None) => true,
+            Err(_) => false,
         }
     }
 
@@ -790,7 +935,7 @@ impl Catcher {
     async fn turn_on(&self, recovery_key: RecoveryKey, may_lose: bool) -> CatchOutcome {
         const FAILED: &str = "Could not turn it on: the homeserver or this device's store \
                               reported an error. Try again.";
-        let lane = self.lane.lock().await;
+        let lane = self.lane().await;
         // Everything that can say no comes before anything is written.
         let stored = match self.stored().await {
             Ok(stored) => stored,
@@ -876,16 +1021,20 @@ impl Catcher {
         } else {
             Tell::Nobody
         };
-        let opening = old_key.as_ref().unwrap_or(&key);
-        if let Err(stopped) = self.refill_and_tell(&lane, opening, &key, tell).await {
-            return half_way(stopped);
+        let result = match &old_key {
+            Some(old) => self.take_over(&lane, old, &key, tell).await,
+            None => self.refill_and_tell(&lane, &key, &key, tell).await,
+        };
+        match result {
+            // What waited was fetched, but what is there still opens with this device's key
+            // alone.
+            Ok(refilled) if old_key.is_some() && !refilled.renewed => CatchOutcome::failed(
+                "It is on for your account, but the homeserver did not take the new place for \
+                 messages. Try again.",
+            ),
+            Ok(_) => CatchOutcome::On,
+            Err(stopped) => half_way(stopped),
         }
-        if old_key.is_some()
-            && let Err(stopped) = self.hold(&key).await
-        {
-            return half_way(stopped);
-        }
-        CatchOutcome::On
     }
 
     async fn secret_store(&self, recovery_key: &RecoveryKey) -> Result<SecretStore, CatchOutcome> {
@@ -1002,7 +1151,7 @@ impl Catcher {
         {
             return CatchOutcome::failed("Could not turn it off. Nothing was changed.");
         }
-        let _lane = self.lane.lock().await;
+        let _lane = self.lane().await;
         match self.clear_away(true).await {
             Ok(()) => CatchOutcome::Off,
             Err(_) => CatchOutcome::failed(
@@ -1044,7 +1193,7 @@ impl Catcher {
 
     /// Tries again by hand, with the key kept here.
     async fn again(&self) -> CatchOutcome {
-        let lane = self.lane.lock().await;
+        let lane = self.lane().await;
         let key = match self.own_key().await {
             Ok(Some(key)) => key,
             Ok(None) => {
@@ -1067,7 +1216,7 @@ impl Catcher {
     /// was caught is fetched, and a new stored device is made. Nothing happens on an
     /// account without.
     pub(super) async fn after_recovery(&self, recovery_key: &RecoveryKey) {
-        let lane = self.lane.lock().await;
+        let lane = self.lane().await;
         let Ok(secret) = Secret::fetch(&self.client, self.limits.request).await else {
             return;
         };
@@ -1084,6 +1233,10 @@ impl Catcher {
             return;
         };
         drop(storage);
+        if let Some(old) = self.alone_opens(&key).await {
+            let _ = self.take_over(&lane, &old, &key, Tell::User).await;
+            return;
+        }
         // Kept before it is used: with it, a fetch that fails is tried again by itself.
         if self.hold(&key).await.is_err() {
             tracing::warn!("a stored device can only be emptied now");
@@ -1091,20 +1244,47 @@ impl Catcher {
         let _ = self.refill_and_tell(&lane, &key, &key, Tell::User).await;
     }
 
+    /// Our copy of the key, where it opens the stored device and `key`, the account's,
+    /// does not.
+    async fn alone_opens(&self, key: &DehydratedDeviceKey) -> Option<DehydratedDeviceKey> {
+        let own_key = self.own_key().await.ok().flatten()?;
+        let stored = self.stored().await.ok().flatten()?;
+        let alone =
+            self.open(&stored, key).await.is_err() && self.open(&stored, &own_key).await.is_ok();
+        alone.then_some(own_key)
+    }
+
     /// Recovery was set up anew. What an earlier recovery left of the feature goes: it was
-    /// off with that recovery, and is not on again by itself.
-    pub(super) async fn after_set_up(&self) {
-        let _lane = self.lane.lock().await;
-        let left = Secret::fetch(&self.client, self.limits.request).await;
-        if !left.is_ok_and(|secret| !secret.copies.is_empty()) {
-            return;
+    /// off with that recovery, and is not on again by itself. To be asked before the user
+    /// has the key, and finished ([`Self::finish`]) after.
+    pub(super) async fn after_set_up(&self) -> Rest {
+        self.rest(Left::Clear).await
+    }
+
+    /// What [`Self::after_set_up`] and [`Self::after_new_key`] left to do. It can take long
+    /// (what waits is fetched first, each request has its own time limit), so nobody waits
+    /// for it.
+    pub(super) async fn finish(&self, rest: Rest) {
+        let lane = rest.turn.await;
+        let done = match rest.what {
+            Left::Clear => self.clear_leftovers().await,
+            Left::Hold(key) => self.hold(&key).await,
+            Left::StartOver(key) => self.start_over(&lane, &key).await,
+        };
+        if let Err(stopped) = done {
+            tracing::warn!(why = ?stopped, "what follows a new recovery key was not done");
         }
-        let emptied = self
-            .write_secret(SecretEventContent::new(BTreeMap::new()))
-            .await;
-        if emptied.is_err() || self.clear_away(false).await.is_err() {
-            tracing::warn!("what an earlier recovery left could not be cleared away");
+        self.refresh.notify_one();
+    }
+
+    async fn clear_leftovers(&self) -> Result<(), Stopped> {
+        let left = Secret::fetch(&self.client, self.limits.request).await?;
+        if left.copies.is_empty() {
+            return Ok(());
         }
+        self.write_secret(SecretEventContent::new(BTreeMap::new()))
+            .await?;
+        self.clear_away(false).await
     }
 
     /// What a new recovery key means for the stored device, asked before one is made.
@@ -1136,48 +1316,52 @@ impl Catcher {
     }
 
     /// A new recovery key was made: from now on it, and only it, opens the feature's
-    /// secret. True if nothing is left that the old one opens.
+    /// secret. True if nothing is left that the old one opens. The user does not have the
+    /// key yet, so only the secret is seen to here, a few requests with the time limit of
+    /// one. (No need for the lane: the key in the secret, which a renewal under way uses,
+    /// stays the same, or opened nothing.) The rest is to be finished ([`Self::finish`])
+    /// after.
     pub(super) async fn after_new_key(
         &self,
         recovery_key: &RecoveryKey,
         before: BeforeNewKey,
-    ) -> bool {
-        let lane = self.lane.lock().await;
-        let Some((id, storage)) = super::recovery::open_new_key(&self.client, recovery_key).await
-        else {
-            return matches!(before, BeforeNewKey::Off);
-        };
-        let done = match before {
-            BeforeNewKey::Off => true,
-            BeforeNewKey::Keep(key) => {
-                self.lock_with(&id, &storage, &key).await && self.hold(&key).await.is_ok()
-            }
-            BeforeNewKey::Lose { .. } => self.start_over(&lane, recovery_key, &id, &storage).await,
-        };
-        self.refresh.notify_one();
-        done
+    ) -> (bool, Option<Rest>) {
+        if matches!(before, BeforeNewKey::Off) {
+            return (true, None);
+        }
+        // Not in time, the popup says that the recovery key does not open it, and entering
+        // that one puts it right.
+        let locked = self.lock_anew(recovery_key, before);
+        match rt::timeout(self.limits.request, locked).await {
+            Ok(Some(left)) => (true, Some(self.rest(left).await)),
+            Ok(None) | Err(_) => (false, None),
+        }
     }
 
-    /// A new key and a new stored device in place of ones nobody here can open.
-    async fn start_over(
-        &self,
-        lane: &MutexGuard<'_, ()>,
-        recovery_key: &RecoveryKey,
-        id: &str,
-        storage: &SecretStorageKey,
-    ) -> bool {
-        let Ok(store) = self.secret_store(recovery_key).await else {
-            return false;
-        };
-        let Some(key) = self.new_key(&store, id, storage).await else {
-            return false;
-        };
-        // The user agreed to losing it. If this fails the popup says that the stored device
-        // does not open, or is missing.
-        if self.hold(&key).await.is_ok() && self.delete().await.is_ok() {
-            let _ = self.refill(lane, &key, &key, Tell::Nobody).await;
+    /// Puts the feature's secret under the new recovery key alone.
+    async fn lock_anew(&self, recovery_key: &RecoveryKey, before: BeforeNewKey) -> Option<Left> {
+        let (id, storage) = super::recovery::open_new_key(&self.client, recovery_key).await?;
+        match before {
+            BeforeNewKey::Off => None,
+            BeforeNewKey::Keep(key) => self
+                .lock_with(&id, &storage, &key)
+                .await
+                .then_some(Left::Hold(key)),
+            BeforeNewKey::Lose { .. } => {
+                let store = self.secret_store(recovery_key).await.ok()?;
+                let key = self.new_key(&store, &id, &storage).await?;
+                Some(Left::StartOver(key))
+            }
         }
-        true
+    }
+
+    /// `key`, made anew, and a new stored device in place of one nobody here can open. The
+    /// user agreed to losing that. If this fails the popup says that the stored device does
+    /// not open, or is missing.
+    async fn start_over(&self, lane: &Lane, key: &DehydratedDeviceKey) -> Result<(), Stopped> {
+        self.hold(key).await?;
+        self.delete().await?;
+        self.refill(lane, key, key, Tell::Nobody).await.map(|_| ())
     }
 
     // ----- by itself --------------------------------------------------------------------
@@ -1224,15 +1408,17 @@ impl Catcher {
 
     /// One look: turned off elsewhere, gone, too old, or not emptied yet?
     async fn look(&self) -> Result<(), Stopped> {
-        let lane = self.lane.lock().await;
+        let lane = self.lane().await;
         let Some(key) = self.own_key().await? else {
             return Ok(());
         };
         let secret = Secret::fetch(&self.client, self.limits.request).await?;
         // Another app turned it or recovery off; or it made the account's identity anew,
-        // which leaves this device unverified and the secret under a recovery key of
-        // before: nobody can fetch what is caught any more.
-        if !secret.on() || (!secret.current() && self.may_create().await.is_err()) {
+        // which leaves this device unsigned and the secret under a recovery key of before:
+        // nobody can fetch what is caught any more. The second only counts with the first:
+        // for a moment every new recovery key leaves the secret behind, until the app that
+        // made it has written the secrets again.
+        if !secret.on() || (!secret.current() && self.disowned().await) {
             if !secret.copies.is_empty() {
                 self.write_secret(SecretEventContent::new(BTreeMap::new()))
                     .await?;

@@ -42,8 +42,14 @@ pub struct Trouble {
     pub round_and_round: bool,
     /// It answers that question with nothing at all.
     pub silent: bool,
-    /// It takes no new stored device.
+    /// It takes no new stored device: the one that is there stays.
     pub no_create: bool,
+    /// Asked to delete the stored device, it answers nothing at all.
+    pub silent_delete: bool,
+    /// Asked for the feature's secret, it answers nothing at all.
+    pub silent_secret: bool,
+    /// The same when the secret is to be written.
+    pub silent_secret_writes: bool,
     /// It takes no secrets.
     pub no_secrets: bool,
     /// While it is asked what the stored device holds, another app turns the feature off.
@@ -110,6 +116,11 @@ impl State {
             return self.stored_device(method, rest, &body);
         }
         if let Some((_, kind)) = path.rsplit_once("/account_data/") {
+            let silent = self.trouble.silent_secret
+                || (method == "PUT" && self.trouble.silent_secret_writes);
+            if kind == SECRET && silent {
+                return Some(Reply::Never);
+            }
             if method == "GET" {
                 return match self.account.get(kind) {
                     Some(content) => json(content.clone()),
@@ -228,6 +239,7 @@ impl State {
                     None => Some(not_found()),
                 }
             }
+            // As the servers do it: a new one takes the place of the one that is there.
             "PUT" => {
                 if self.trouble.no_create {
                     return Some(refused());
@@ -237,6 +249,7 @@ impl State {
                 self.stored = Some(body.clone());
                 json(json!({ "device_id": body["device_id"] }))
             }
+            "DELETE" if self.trouble.silent_delete => Some(Reply::Never),
             "DELETE" => match self.stored.take() {
                 Some(stored) => {
                     self.log.push("delete");

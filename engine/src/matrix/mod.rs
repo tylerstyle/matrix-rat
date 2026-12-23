@@ -8667,6 +8667,7 @@ mod tests {
                     may_lose: true,
                 },
             }),
+            MatrixCmd::Devices(DevicesCmd::CatchesAfterLogout { request: 6 }),
         ];
         let outcomes = [
             RecoveryOutcome::Done {
@@ -8708,6 +8709,10 @@ mod tests {
                 MatrixEvent::Devices(DevicesEvent::Catch {
                     request: 5,
                     outcome: CatchOutcome::Failed("raw error detail".into()),
+                }),
+                MatrixEvent::Devices(DevicesEvent::CatchesAfterLogout {
+                    request: 6,
+                    caught: true,
                 }),
             ]);
         let mut text = String::new();

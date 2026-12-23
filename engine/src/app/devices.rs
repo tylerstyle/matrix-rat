@@ -1128,6 +1128,15 @@ impl App {
             }
             DevicesEvent::Catching { state, .. } => self.on_catching(state),
             DevicesEvent::Catch { request, outcome } => self.on_catch(request, outcome),
+            DevicesEvent::CatchesAfterLogout { request, caught } => {
+                // For a question that is no longer asked: nothing.
+                if let Some(Modal::Settings(menu)) = &mut self.modal
+                    && menu.logout_asked == Some(request)
+                {
+                    menu.logout_asked = None;
+                    menu.logout_caught = caught;
+                }
+            }
             DevicesEvent::Fetching(news) => self.on_fetching(news),
             DevicesEvent::Renamed { request, result } => {
                 let shown = match &mut self.modal {

@@ -8,8 +8,8 @@
 use std::path::Path;
 
 use matrix_sdk::Room;
-use matrix_sdk::ruma::UserId;
 use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
+use matrix_sdk::ruma::{OwnedDeviceId, UserId};
 use tokio::task::JoinHandle;
 
 use super::on;
@@ -193,8 +193,9 @@ impl Two {
         assert_eq!(state, on(true, true, true, false));
     }
 
-    /// Waits until Bob's app knows of so many logins and stored devices of Alice.
-    async fn bob_sees(&self, logins: usize, stored: usize) {
+    /// Waits until Bob's app knows of so many logins and stored devices of Alice. Returns
+    /// the ids of the stored ones.
+    async fn bob_sees(&self, logins: usize, stored: usize) -> Vec<OwnedDeviceId> {
         let server = self.bob.user_id().unwrap().server_name();
         let alice = UserId::parse(format!("@{}:{server}", self.name)).unwrap();
         let encryption = self.bob.encryption();
@@ -202,11 +203,15 @@ impl Two {
         for _ in 0..60 {
             let _ = encryption.request_user_identity(&alice).await;
             if let Ok(all) = encryption.get_user_devices(&alice).await {
-                let dehydrated = all.devices().filter(|d| d.is_dehydrated()).count();
-                seen = (all.devices().count() - dehydrated, dehydrated);
-            }
-            if seen == (logins, stored) {
-                return;
+                let dehydrated: Vec<_> = all
+                    .devices()
+                    .filter(|d| d.is_dehydrated())
+                    .map(|d| d.device_id().to_owned())
+                    .collect();
+                seen = (all.devices().count() - dehydrated.len(), dehydrated.len());
+                if seen == (logins, stored) {
+                    return dehydrated;
+                }
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
@@ -294,7 +299,7 @@ async fn a_message_sent_while_alice_was_logged_out_everywhere_turns_readable_in_
         return;
     };
     two.turn_on(&alice, &mut events).await;
-    two.bob_sees(1, 1).await;
+    let first = two.bob_sees(1, 1).await;
     let (read, alice, mut events) = two.away_and_back(alice, events, 1, "second").await;
     assert!(read, "the message stayed locked");
     // The new device goes on with it, without having been asked to: once more.
@@ -302,6 +307,9 @@ async fn a_message_sent_while_alice_was_logged_out_everywhere_turns_readable_in_
         state == on(true, true, true, false)
     });
     state.await;
+    // Another one took the place of the first, which nobody deleted.
+    let second = two.bob_sees(1, 1).await;
+    assert_ne!(second, first, "it was not replaced");
     let (read, alice, events) = two.away_and_back(alice, events, 1, "third").await;
     assert!(read, "the second message stayed locked");
     two.end(alice, events).await;

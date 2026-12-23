@@ -959,6 +959,13 @@ mod tests {
             &app.modal,
             Some(Modal::Settings(menu)) if menu.confirm_logout
         ));
+        // (Only the question whether messages are caught meanwhile.)
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(crate::matrix::MatrixCmd::Devices(
+                crate::matrix::DevicesCmd::CatchesAfterLogout { .. }
+            ))
+        ));
         assert!(rx.try_recv().is_err());
 
         // Second Enter confirms and sends MatrixCmd::Logout.
