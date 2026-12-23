@@ -7825,6 +7825,11 @@ impl App {
                 if self.composer.set_selection(None) {
                     self.dirty = true;
                 }
+                // Nobody watches what plays either: it is told to stop with the next draw.
+                #[cfg(any(not(target_family = "wasm"), test))]
+                if self.images.in_motion() {
+                    self.dirty = true;
+                }
             }
             // A key coming up: only presses (and their repeats) count.
             InputEvent::Key(_) => {}

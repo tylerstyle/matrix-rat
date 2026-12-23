@@ -19,6 +19,7 @@ pub(crate) mod backend;
 pub mod external_editor;
 pub(crate) mod fs_runner;
 pub mod icon_cache;
+mod motion;
 pub mod termquery;
 
 use std::collections::VecDeque;
@@ -463,8 +464,15 @@ impl Drop for TerminalGuard {
 }
 
 /// Emits mode-teardown escape sequences when leaving an active alternate screen.
-/// When `kitty_graphics` is true, deletes Kitty graphics right before `LeaveAlternateScreen`.
-fn restore_modes_to<W: Write>(out: &mut W, keyboard_pushed: bool, kitty_graphics: bool) {
+/// When `kitty_graphics` is true, deletes Kitty graphics right before `LeaveAlternateScreen`:
+/// first the pictures that play (`playing`, see [`motion::take_down`]), which "delete all"
+/// leaves alone as they are placed by text.
+fn restore_modes_to<W: Write>(
+    out: &mut W,
+    keyboard_pushed: bool,
+    kitty_graphics: bool,
+    playing: &str,
+) {
     // Only what was pushed is popped: one pop more would take an entry of the
     // shell's (or of whatever runs us).
     if keyboard_pushed {
@@ -478,6 +486,7 @@ fn restore_modes_to<W: Write>(out: &mut W, keyboard_pushed: bool, kitty_graphics
         DisableMouseCapture
     );
     if kitty_graphics {
+        let _ = out.write_all(playing.as_bytes());
         let _ = out.write_all(KITTY_DELETE_ALL.as_bytes());
     }
     let _ = execute!(out, LeaveAlternateScreen, crossterm::cursor::Show);
@@ -489,7 +498,8 @@ pub fn restore() {
     if ACTIVE.swap(false, Ordering::SeqCst) {
         let keyboard_pushed = KEYBOARD_PUSHED.swap(false, Ordering::SeqCst);
         let kitty_graphics = KITTY_GRAPHICS.load(Ordering::SeqCst);
-        restore_modes_to(&mut out, keyboard_pushed, kitty_graphics);
+        let playing = motion::take_down();
+        restore_modes_to(&mut out, keyboard_pushed, kitty_graphics, &playing);
     }
     if TITLE_PUSHED.swap(false, Ordering::SeqCst) {
         let _ = write!(out, "{POP_TITLE}");
@@ -600,16 +610,15 @@ fn name_socket(request: &mut crate::audio::Request, dir: &std::path::Path) {
     }
 }
 
-/// Tells the terminal to free the pictures that are no longer shown (`all`: every
-/// picture, before quitting). Written between frames, never during a draw.
-fn flush_images(app: &mut App, all: bool) {
-    use std::io::Write;
-    let sequence = app.image_cleanup(all);
-    if !sequence.is_empty() {
-        let mut out = std::io::stdout();
-        let _ = out.write_all(sequence.as_bytes());
-        let _ = out.flush();
-    }
+/// Tells the terminal to free every picture, before it is handed to somebody else: nothing
+/// plays on there. Written between frames, never during a draw.
+fn flush_images<W: Write>(app: &mut App, backend: &mut TermBackend<W>) {
+    let sequence = app.image_cleanup(true);
+    let _ = backend
+        .finish_frame()
+        .and_then(|()| backend.send_graphics(&sequence))
+        .and_then(|()| Write::flush(backend));
+    motion::remember([]);
 }
 
 /// Waits up to `grace` for `tasks` to end on their own. Returns `false` if any task
@@ -629,24 +638,41 @@ async fn drain_or_abort(tasks: &mut rt::JoinSet<()>, grace: Duration) -> bool {
     false
 }
 
+/// Draws the app, and writes what goes with the frame.
+fn draw_frame<W: Write>(terminal: &mut Terminal<TermBackend<W>>, app: &mut App) -> io::Result<()> {
+    queue!(terminal.backend_mut(), BeginSynchronizedUpdate)?;
+    terminal.draw(|frame| ui::draw(frame, app))?;
+    app.after_draw();
+    let cleanup = app.image_cleanup(false);
+    // Only when the count changed, and never with the setting off.
+    let title = app.take_window_title();
+    let title_active = TITLE.load(Ordering::SeqCst) && TITLE_PUSHED.load(Ordering::SeqCst);
+    write_frame_tail(
+        terminal.backend_mut(),
+        &cleanup,
+        title.as_deref(),
+        title_active,
+    )?;
+    motion::remember(app.images.ids_in_motion());
+    Ok(())
+}
+
 /// Appends Kitty image cleanup, optional window title update, and DEC Mode 2026
 /// `EndSynchronizedUpdate` to the frame's buffered output and flushes. Ratatui's
 /// `Terminal::draw` flushes the cell diff itself; visual atomicity across cells,
 /// cleanup, and title comes from bracketing the whole frame with Mode 2026.
 fn write_frame_tail<W: Write>(
-    out: &mut W,
+    out: &mut TermBackend<W>,
     cleanup: &str,
     title: Option<&str>,
     title_active: bool,
 ) -> io::Result<()> {
-    if !cleanup.is_empty() {
-        out.write_all(cleanup.as_bytes())?;
-    }
+    out.send_graphics(cleanup)?;
     if title_active && let Some(title) = title {
         queue!(out, SetTitle(title))?;
     }
     queue!(out, EndSynchronizedUpdate)?;
-    out.flush()
+    Write::flush(out)
 }
 
 /// Collapses consecutive `Resize` events and consecutive same-button `Drag` events while
@@ -1577,6 +1603,8 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
         dying_client: None,
         fence_deadline: None,
     };
+    // The frames of pictures that play go out between the draws.
+    let mut pace = motion::Pace::new(crate::portal::in_ssh_session());
     // Coalesced input events paused mid-batch while a single-slot shell hand-off runs.
     let mut pending_input: VecDeque<CrosstermEvent> = VecDeque::new();
 
@@ -1613,7 +1641,7 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
                 }
                 // The terminal frees its copies of the pictures now, in case we are
                 // never resumed; they are sent again when drawn.
-                flush_images(&mut app, true);
+                flush_images(&mut app, terminal.backend_mut());
                 // A video being converted is not given up: its ffmpeg (a process group
                 // of its own, too) stops with us and goes on when we are back. So do
                 // the programs run for a message (transcribing, translating) and the
@@ -1635,7 +1663,7 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
                     app.cancel_recording();
                 }
                 // As for Ctrl-Z: the terminal frees its copies of the pictures now.
-                flush_images(&mut app, true);
+                flush_images(&mut app, terminal.backend_mut());
                 // Its reader thread would take the keys meant for the editor: the stream
                 // is dropped, and a new one is read from once we are back.
                 pending_input.clear();
@@ -1842,20 +1870,7 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
                 );
             }
             if app.take_dirty() {
-                queue!(terminal.backend_mut(), BeginSynchronizedUpdate)?;
-                terminal.draw(|frame| ui::draw(frame, &mut app))?;
-                app.after_draw();
-                let cleanup = app.image_cleanup(false);
-                // Only when the count changed, and never with the setting off.
-                let title = app.take_window_title();
-                let title_active =
-                    TITLE.load(Ordering::SeqCst) && TITLE_PUSHED.load(Ordering::SeqCst);
-                write_frame_tail(
-                    terminal.backend_mut(),
-                    &cleanup,
-                    title.as_deref(),
-                    title_active,
-                )?;
+                draw_frame(&mut terminal, &mut app)?;
             }
             if !pending_input.is_empty() {
                 apply_input_queue(&mut pending_input, &mut app);
@@ -1914,6 +1929,9 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
                 _ = theme_watch.changed() => app.reload_theme(),
                 scheme = scheme_watch.changed() => app.on_color_scheme(scheme),
                 Some(done) = encoded_images.recv() => app.on_image_encoded(done),
+                () = wait_deadline(pace.due(terminal.backend(), &app.images)) => {
+                    pace.turn(terminal.backend_mut(), &mut app.images, motion::writable)?;
+                }
                 // Progressive image-encode budget (or overwritten emoji) requested another
                 // frame: yield briefly to input events, then paint without waiting 250 ms.
                 () = rt::sleep(PROGRESSIVE_DRAW_WAIT), if app.dirty => {}
@@ -1943,7 +1961,7 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
             std::panic::resume_unwind(panic);
         }
     };
-    flush_images(&mut app, true);
+    flush_images(&mut app, terminal.backend_mut());
     // What plays stops with the app, and its file goes; a player that does not end in
     // time is killed as its task is dropped.
     app.stop_audio();
@@ -2286,7 +2304,7 @@ mod tests {
                 // Panic hook runs *before* stack unwinding drops `terminal`.
                 restore_active.store(false, Ordering::SeqCst);
                 let mut hook_out = restore_sink.clone();
-                restore_modes_to(&mut hook_out, false, false);
+                restore_modes_to(&mut hook_out, false, false, "");
                 record_restore_end.store(restore_sink.0.lock().unwrap().len(), Ordering::SeqCst);
                 panic!("simulated ui::draw panic");
             });
@@ -2343,7 +2361,8 @@ mod tests {
     #[test]
     fn restore_emits_kitty_delete_all_before_leave_alt_screen_only_when_active() {
         let mut with_kitty = Vec::new();
-        restore_modes_to(&mut with_kitty, true, true);
+        let playing = "\x1b_Ga=d,d=I,q=2,i=7\x1b\\";
+        restore_modes_to(&mut with_kitty, true, true, playing);
         let with_kitty = String::from_utf8(with_kitty).unwrap();
         let end_sync = with_kitty
             .find("\x1b[?2026l")
@@ -2358,9 +2377,12 @@ mod tests {
             end_sync < kitty_del && kitty_del < leave_alt,
             "expected EndSync < KittyDeleteAll < LeaveAlt: {with_kitty:?}"
         );
+        // On the screen they are on, too: the main screen has pictures of its own.
+        let animation = with_kitty.find(playing).expect("the picture that plays");
+        assert!(end_sync < animation && animation < kitty_del);
 
         let mut without_kitty = Vec::new();
-        restore_modes_to(&mut without_kitty, false, false);
+        restore_modes_to(&mut without_kitty, false, false, "");
         let without_kitty = String::from_utf8(without_kitty).unwrap();
         assert!(
             !without_kitty.contains(KITTY_DELETE_ALL),
@@ -2504,7 +2526,7 @@ mod tests {
         crossterm::queue!(&mut buf, crossterm::terminal::BeginSynchronizedUpdate).unwrap();
         buf.extend_from_slice(b"FRAME");
         super::write_frame_tail(
-            &mut buf,
+            &mut super::TermBackend::new(&mut buf),
             "\x1b_Ga=d,d=I,i=7\x1b\\",
             Some("matrix-rat (2)"),
             true,
@@ -2520,7 +2542,13 @@ mod tests {
 
         // With title inactive, title is omitted while EndSynchronizedUpdate still lands.
         let mut no_title: Vec<u8> = Vec::new();
-        super::write_frame_tail(&mut no_title, "", Some("matrix-rat (2)"), false).unwrap();
+        super::write_frame_tail(
+            &mut super::TermBackend::new(&mut no_title),
+            "",
+            Some("matrix-rat (2)"),
+            false,
+        )
+        .unwrap();
         let no_title = String::from_utf8(no_title).unwrap();
         assert!(!no_title.contains("matrix-rat (2)"));
         assert!(no_title.contains("\x1b[?2026l"));

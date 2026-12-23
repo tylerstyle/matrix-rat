@@ -13,6 +13,9 @@
 //! columns (Ghostty, kitty) removes the whole emoji when one of its columns is written to.
 //! So the blank goes first here and the emoji over it, which leaves the emoji on every
 //! terminal and nothing beside it. This stays needed when that fix is released.
+//!
+//! It also holds what is left to send of a frame of a picture that plays (see
+//! [`super::motion`]), as nothing else about pictures may be written in the middle of one.
 
 use std::io::{self, Write};
 use std::iter::Fuse;
@@ -22,22 +25,98 @@ use ratatui::buffer::{Cell, CellWidth};
 use ratatui::layout::{Position, Size};
 
 /// The backend of the app's terminal: see the module's text.
-pub struct TermBackend<W: Write>(CrosstermBackend<W>);
+pub struct TermBackend<W: Write> {
+    inner: CrosstermBackend<W>,
+    /// The escape sequences of a picture's frame that were not written yet, from `written`
+    /// on. While there are any, the terminal waits for the rest of that frame and takes no
+    /// other graphics command (text it does): whatever else is about pictures waits, or has
+    /// the frame finished first.
+    frame: Vec<u8>,
+    written: usize,
+}
 
 impl<W: Write> TermBackend<W> {
     pub fn new(out: W) -> Self {
-        Self(CrosstermBackend::new(out))
+        Self {
+            inner: CrosstermBackend::new(out),
+            frame: Vec::new(),
+            written: 0,
+        }
+    }
+
+    /// Whether a picture's frame is under way.
+    pub fn frame_open(&self) -> bool {
+        self.written < self.frame.len()
+    }
+
+    /// Takes the escape sequences of a picture's frame, to go out piece by piece.
+    pub fn open_frame(&mut self, sequences: Vec<u8>) {
+        if self.frame_open() {
+            self.frame.extend(sequences);
+        } else {
+            self.frame = sequences;
+            self.written = 0;
+        }
+    }
+
+    /// Writes the next escape sequence of the frame that is under way. Returns its length.
+    pub fn send_piece(&mut self) -> io::Result<usize> {
+        let rest = self.frame.get(self.written..).unwrap_or_default();
+        let end = rest
+            .windows(2)
+            .position(|two| two == b"\x1b\\")
+            .map_or(rest.len(), |at| at + 2);
+        let piece = rest.get(..end).unwrap_or(rest);
+        self.inner.write_all(piece)?;
+        self.written += end;
+        if !self.frame_open() {
+            self.frame = Vec::new();
+            self.written = 0;
+        }
+        Write::flush(&mut self.inner)?;
+        Ok(end)
+    }
+
+    /// Writes all that is left of the frame that is under way.
+    pub fn finish_frame(&mut self) -> io::Result<()> {
+        let frame = std::mem::take(&mut self.frame);
+        let written = std::mem::take(&mut self.written);
+        self.inner
+            .write_all(frame.get(written..).unwrap_or_default())
+    }
+
+    /// Writes commands about pictures: at once, or after the frame that is under way.
+    pub fn send_graphics(&mut self, commands: &str) -> io::Result<()> {
+        if self.frame_open() {
+            self.frame.extend_from_slice(commands.as_bytes());
+            Ok(())
+        } else {
+            self.inner.write_all(commands.as_bytes())
+        }
+    }
+
+    fn draw_cells<'a>(
+        &mut self,
+        content: impl Iterator<Item = (u16, u16, &'a Cell)>,
+    ) -> io::Result<()> {
+        let mut cells = EmojiLast::new(content);
+        loop {
+            self.inner.draw(&mut cells)?;
+            if !cells.next_run() {
+                return Ok(());
+            }
+        }
     }
 }
 
 /// What is written between frames (titles, pictures) goes to the same place.
 impl<W: Write> Write for TermBackend<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.write(buf)
+        self.inner.write(buf)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        Write::flush(&mut self.0)
+        Write::flush(&mut self.inner)
     }
 }
 
@@ -48,53 +127,58 @@ impl<W: Write> Backend for TermBackend<W> {
     where
         I: Iterator<Item = (u16, u16, &'a Cell)>,
     {
-        let mut cells = EmojiLast::new(content);
-        loop {
-            self.0.draw(&mut cells)?;
-            if !cells.next_run() {
-                return Ok(());
-            }
+        if !self.frame_open() {
+            return self.draw_cells(content);
         }
+        // A new picture travels in a cell.
+        let cells: Vec<_> = content.collect();
+        if cells
+            .iter()
+            .any(|(_, _, cell)| cell.symbol().contains("\x1b_G"))
+        {
+            self.finish_frame()?;
+        }
+        self.draw_cells(cells.into_iter())
     }
 
     fn append_lines(&mut self, n: u16) -> io::Result<()> {
-        self.0.append_lines(n)
+        self.inner.append_lines(n)
     }
 
     fn hide_cursor(&mut self) -> io::Result<()> {
-        self.0.hide_cursor()
+        self.inner.hide_cursor()
     }
 
     fn show_cursor(&mut self) -> io::Result<()> {
-        self.0.show_cursor()
+        self.inner.show_cursor()
     }
 
     fn get_cursor_position(&mut self) -> io::Result<Position> {
-        self.0.get_cursor_position()
+        self.inner.get_cursor_position()
     }
 
     fn set_cursor_position<P: Into<Position>>(&mut self, position: P) -> io::Result<()> {
-        self.0.set_cursor_position(position)
+        self.inner.set_cursor_position(position)
     }
 
     fn clear(&mut self) -> io::Result<()> {
-        self.0.clear()
+        self.inner.clear()
     }
 
     fn clear_region(&mut self, clear_type: ClearType) -> io::Result<()> {
-        self.0.clear_region(clear_type)
+        self.inner.clear_region(clear_type)
     }
 
     fn size(&self) -> io::Result<Size> {
-        self.0.size()
+        self.inner.size()
     }
 
     fn window_size(&mut self) -> io::Result<WindowSize> {
-        self.0.window_size()
+        self.inner.window_size()
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        Backend::flush(&mut self.0)
+        Backend::flush(&mut self.inner)
     }
 }
 
@@ -394,5 +478,84 @@ mod tests {
             .map(|g| usize::from(g.cell_width()))
             .sum();
         format!("{row}{}", " ".repeat(width - columns))
+    }
+
+    /// Three escape sequences of one frame.
+    const FRAME: [&str; 3] = [
+        "\x1b_Ga=f,q=2,i=7,z=80,m=1;AAAA\x1b\\",
+        "\x1b_Ga=f,q=2,m=1;BBBB\x1b\\",
+        "\x1b_Ga=f,q=2,m=0;CCCC\x1b\\",
+    ];
+
+    /// What is written by `then` after the first piece of a frame.
+    fn in_the_middle_of_a_frame(
+        then: impl FnOnce(&mut TermBackend<&mut Vec<u8>>),
+    ) -> (String, bool) {
+        let mut bytes = Vec::new();
+        let mut backend = TermBackend::new(&mut bytes);
+        assert!(!backend.frame_open());
+        backend.open_frame(FRAME.concat().into_bytes());
+        assert_eq!(backend.send_piece().unwrap(), FRAME[0].len());
+        assert!(backend.frame_open());
+        then(&mut backend);
+        let open = backend.frame_open();
+        let text = String::from_utf8(bytes).unwrap();
+        let after = text.strip_prefix(FRAME[0]).unwrap().to_owned();
+        (after, open)
+    }
+
+    #[test]
+    fn a_pictures_frame_goes_out_one_sequence_at_a_time() {
+        let (after, open) = in_the_middle_of_a_frame(|backend| {
+            assert_eq!(backend.send_piece().unwrap(), FRAME[1].len());
+            assert!(backend.frame_open());
+            assert_eq!(backend.send_piece().unwrap(), FRAME[2].len());
+        });
+        assert_eq!(after, FRAME[1..].concat());
+        assert!(!open);
+    }
+
+    /// Typing goes on while a frame is sent: only what is about pictures has to wait.
+    #[test]
+    fn text_is_drawn_in_the_middle_of_a_pictures_frame() {
+        let (after, open) = in_the_middle_of_a_frame(|backend| {
+            let new = frame(&["typed"], 24);
+            let before = Buffer::empty(new.area);
+            backend.draw(before.diff(&new).into_iter()).unwrap();
+        });
+        assert!(after.contains("typed"), "{after:?}");
+        assert!(!after.contains("\x1b_G"), "{after:?}");
+        assert!(open);
+    }
+
+    #[test]
+    fn a_new_picture_waits_for_the_end_of_another_ones_frame() {
+        let (after, open) = in_the_middle_of_a_frame(|backend| {
+            let mut new = frame(&["text"], 24);
+            new[(6, 0)].set_symbol("\x1b_Gi=9,a=T;DDDD\x1b\\x");
+            let before = Buffer::empty(new.area);
+            backend.draw(before.diff(&new).into_iter()).unwrap();
+        });
+        let rest = after.strip_prefix(&FRAME[1..].concat()).unwrap();
+        assert!(rest.contains("text") && rest.contains("i=9"), "{rest:?}");
+        assert!(!open);
+    }
+
+    #[test]
+    fn a_command_about_pictures_waits_for_the_end_of_a_frame() {
+        let stop = "\x1b_Ga=a,q=2,i=3,s=1\x1b\\";
+        let (after, open) = in_the_middle_of_a_frame(|backend| {
+            backend.send_graphics(stop).unwrap();
+        });
+        assert_eq!(after, "");
+        assert!(open);
+        let (after, open) = in_the_middle_of_a_frame(|backend| {
+            backend.send_graphics(stop).unwrap();
+            backend.finish_frame().unwrap();
+            // At once, when nothing is under way.
+            backend.send_graphics("now").unwrap();
+        });
+        assert_eq!(after, FRAME[1..].concat() + stop + "now");
+        assert!(!open);
     }
 }
