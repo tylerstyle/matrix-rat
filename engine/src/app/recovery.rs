@@ -178,7 +178,10 @@ impl App {
                 | Click::ResetRecoveryKey
                 | Click::CopyKey
                 | Click::SaveKey
-                | Click::KeySaved => {}
+                | Click::KeySaved
+                | Click::AddDevice
+                | Click::NewCode
+                | Click::CopyAddress => {}
             },
             KeysStage::Key(shown) => match click {
                 Click::CopyKey if shown.save.is_none() => {
@@ -206,7 +209,10 @@ impl App {
                 | Click::ResetRecoveryKey
                 | Click::CopyKey
                 | Click::SaveKey
-                | Click::KeySaved => {}
+                | Click::KeySaved
+                | Click::AddDevice
+                | Click::NewCode
+                | Click::CopyAddress => {}
             },
             KeysStage::Status | KeysStage::Export(_) | KeysStage::Import(_) => {}
         }

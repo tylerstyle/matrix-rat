@@ -22,6 +22,7 @@ mod drafts;
 mod emotes;
 #[cfg(any(test, feature = "fuzzing"))]
 pub(crate) mod fuzzing;
+mod grant;
 mod identity;
 mod invite;
 #[cfg(not(target_family = "wasm"))]
@@ -103,6 +104,9 @@ pub use directory::{DirectoryPage, PreviewMembership, PublicRoom, RoomPreview};
 pub use emotes::EmotePack;
 pub(crate) use emotes::clean_shortcode;
 pub use emotes::{CustomEmoji, EmoteCatalog, MAX_SHORTCODE_LEN, StickerItem, is_valid_mxc};
+#[cfg(test)]
+pub use grant::CodeData;
+pub use grant::{GrantEnd, GrantStep, GrantSupport};
 pub use identity::{IdentityCmd, IdentityEvent, Watch as IdentityWatch};
 pub use invite::{InviteFailed, LOOK as PAST_LOOK, PastMessages, PastShared};
 pub use recovery::{RecoveryKey, RecoveryOutcome};
@@ -8678,6 +8682,49 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("RecoveryKeySaved(3, ok: false)"), "{text}");
+
+        // Adding a device: neither the code, nor the digits, nor the address (which has
+        // the code to approve in it); not even in `describe`.
+        let commands = [
+            MatrixCmd::Devices(DevicesCmd::GrantSupport { request: 1 }),
+            MatrixCmd::Devices(DevicesCmd::Grant { request: 2 }),
+            MatrixCmd::Devices(DevicesCmd::GrantDigits {
+                request: 3,
+                digits: 97,
+            }),
+            MatrixCmd::Devices(DevicesCmd::GrantCancel { request: 4 }),
+        ];
+        let steps = [
+            GrantStep::Code(CodeData(b"aaaa".to_vec())),
+            GrantStep::Scanned,
+            GrantStep::Approve {
+                address: "https://account.example.org/link?code=ABCD-EFGH".into(),
+                at_login_server: false,
+            },
+            GrantStep::Keys,
+            GrantStep::Done,
+            GrantStep::Ended(GrantEnd::Expired),
+        ];
+        let mut text = String::new();
+        for command in &commands {
+            text.push_str(&format!("{command:?} {}\n", command.describe()));
+        }
+        for step in steps {
+            let event = MatrixEvent::Devices(DevicesEvent::Grant { request: 5, step });
+            text.push_str(&format!("{event:?} {}\n", event.describe()));
+        }
+        let event = MatrixEvent::Devices(DevicesEvent::GrantSupport {
+            request: 6,
+            support: GrantSupport::NotOffered,
+        });
+        text.push_str(&format!("{event:?} {}\n", event.describe()));
+        for secret in ["97", "aaaa", "[", "account", "example", "ABCD"] {
+            assert!(!text.contains(secret), "{secret} in {text}");
+        }
+        // But what happened is there to be read.
+        for said in ["GrantDigits(3)", "Expired", "NotOffered"] {
+            assert!(text.contains(said), "{said} not in {text}");
+        }
 
         // Changed identities: neither the room watched, nor the people and their names,
         // nor what went wrong; not even in `describe`.

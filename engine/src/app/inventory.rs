@@ -23,6 +23,7 @@ use crate::details::DetailsPopup;
 use crate::devices::{
     ExportForm, ImportForm, KeysPopup, KeysStage, Rename, SessionStage, SessionsPopup, SignOut,
 };
+use crate::grant::{Grant, Modules, Refusal, Step};
 use crate::input::{
     InputEvent, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -34,8 +35,8 @@ use crate::manage::{
     Stage as NewStage,
 };
 use crate::matrix::{
-    EmoteCatalog, EmotePack, MatrixHandle, RoomMember, SpaceSummary, StickerItem, SyncStatus,
-    VerifyStage, VerifyUpdate,
+    EmoteCatalog, EmotePack, GrantEnd, MatrixHandle, RoomMember, SpaceSummary, StickerItem,
+    SyncStatus, VerifyStage, VerifyUpdate,
 };
 use crate::menu::{self, Run};
 use crate::modal::{
@@ -515,6 +516,7 @@ fn popup_state(app: &App) -> String {
                         SessionStage::List => "List",
                         SessionStage::Rename(_) => "Rename",
                         SessionStage::SignOut(_) => "SignOut",
+                        SessionStage::Grant(_) => "Grant",
                     }
                 ),
                 Modal::Keys(k) => format!(
@@ -606,6 +608,14 @@ fn user_info_base() -> UserInfoPopup {
 
 fn room_info_base() -> InfoPopup {
     InfoPopup::new("!room:example.org", "Room", RoomKind::Room)
+}
+
+/// The sessions popup while a device is added with a QR code, at `step`.
+fn add_device(app: &mut App, step: Step) {
+    app.modal = Some(Modal::Sessions(Box::new(SessionsPopup {
+        stage: SessionStage::Grant(Box::new(Grant::new(Some(1), step))),
+        ..SessionsPopup::default()
+    })));
 }
 
 fn fixtures() -> Vec<Fixture> {
@@ -1134,6 +1144,62 @@ fn fixtures() -> Vec<Fixture> {
                     ..SessionsPopup::default()
                 })));
             },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "sessions grant asking",
+            setup: |app| add_device(app, Step::Asking),
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "sessions grant refused",
+            setup: |app| add_device(app, Step::Refused(Refusal::KeysMissing)),
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "sessions grant code",
+            setup: |app| add_device(app, Step::Code(Modules::new(&[7; 118]).unwrap())),
+            has_esc_footer: true,
+            backdrop_ignored: true,
+        },
+        Fixture {
+            name: "sessions grant digits",
+            setup: |app| {
+                let mut grant = Grant::new(Some(1), Step::Making);
+                grant.ask_digits();
+                add_device(app, grant.step);
+            },
+            has_esc_footer: true,
+            backdrop_ignored: true,
+        },
+        Fixture {
+            name: "sessions grant approve",
+            setup: |app| {
+                add_device(
+                    app,
+                    Step::Approve {
+                        address: "https://account.example.org/link?code=ABCD-EFGH".into(),
+                        at_login_server: false,
+                        focus: 0,
+                        opened: false,
+                    },
+                );
+            },
+            has_esc_footer: true,
+            backdrop_ignored: true,
+        },
+        Fixture {
+            name: "sessions grant done",
+            setup: |app| add_device(app, Step::Done),
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "sessions grant ended",
+            setup: |app| add_device(app, Step::Ended(GrantEnd::WrongDigits)),
             has_esc_footer: true,
             backdrop_ignored: false,
         },

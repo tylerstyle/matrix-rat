@@ -1,0 +1,28 @@
+---
+source: engine/src/ui/grant.rs
+expression: "text.lines().map(|line|\nline.chars().skip(45).collect::<String>().trim_end().to_owned() +\n\"\\n\").collect::<String>()"
+---
+ Add a device with a QR code
+
+ On the new device, choose to log
+ in with a QR code and scan this
+ one.
+
+ Only with a device of your own:
+ whoever scans it and gets your
+ approval is in your account.
+
+ It works for about ten minutes.
+
+  Cancel
+
+
+
+
+
+
+
+
+
+
+ Esc cancel
