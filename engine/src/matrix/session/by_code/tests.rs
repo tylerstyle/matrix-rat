@@ -807,6 +807,59 @@ async fn a_login_the_keyring_does_not_take_is_logged_out_and_changes_nothing() {
     remove(&paths);
 }
 
+/// A keyring that keeps what it is given and then never answers, like one whose question
+/// nobody sees.
+#[derive(Default)]
+struct Stuck {
+    keyring: TestKeyring,
+    written: tokio::sync::Notify,
+}
+
+impl KeyringBackend for Stuck {
+    fn is_auto_allowed(&self) -> bool {
+        self.keyring.is_auto_allowed()
+    }
+
+    async fn read(&self, key: &KeyringKey) -> std::result::Result<Option<String>, KeyringError> {
+        self.keyring.read(key).await
+    }
+
+    async fn write(&self, key: &KeyringKey, secret: &str) -> std::result::Result<(), KeyringError> {
+        self.keyring.write(key, secret).await?;
+        self.written.notify_one();
+        std::future::pending().await
+    }
+
+    async fn delete(&self, key: &KeyringKey) -> std::result::Result<(), KeyringError> {
+        self.keyring.delete(key).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_stopped_while_the_keyring_does_not_answer_leaves_nothing_in_it() {
+    let (server, state) = server().await;
+    let keyring = Arc::new(Stuck::default());
+    let mode = SecretStoreMode::Keyring;
+    let (paths, _) = profile_with_a_session("code-stuck", mode, &keyring.keyring).await;
+    let entries = keyring.keyring.entries.lock().unwrap().clone();
+    let before = everything_in(&paths.data_dir);
+    let phone = phone(&server).await;
+    let mut run = Run::start(&paths, &server, mode, &keyring, Times::default());
+    run.scanned(&phone).await;
+    Run::approve(&server, &state, &[]).await;
+    assert_eq!(run.step().await, QrLoginStep::Keys);
+    tokio::time::timeout(LONG, keyring.written.notified())
+        .await
+        .expect("nothing was written");
+    assert!(*keyring.keyring.entries.lock().unwrap() != entries);
+    run.stop.send_replace(Stop::Cancel);
+    assert_eq!(run.failed().await, QrLoginEnd::Cancelled.into());
+    assert_eq!(asked(&server, REVOKED), 1);
+    assert!(*keyring.keyring.entries.lock().unwrap() == entries);
+    assert!(everything_in(&paths.data_dir) == before);
+    remove(&paths);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_login_whose_store_cannot_take_its_place_is_logged_out_and_the_old_one_stays() {
     let (server, state) = server().await;

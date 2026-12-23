@@ -452,6 +452,34 @@ fn a_worker_that_is_gone_in_the_middle_leaves_the_word_that_a_device_may_be_left
     }
 }
 
+/// The step was on its way when the user stopped it, and then the worker is gone.
+#[test]
+fn a_step_that_comes_while_it_is_being_stopped_counts_for_what_may_be_left() {
+    for (news, words) in [
+        (
+            approve as fn(u64) -> MatrixEvent,
+            "If you approved the login",
+        ),
+        (
+            |request| step(request, QrLoginStep::Keys),
+            "could not be logged out again",
+        ),
+    ] {
+        let (mut app, mut terminal, mut commands, request) = making();
+        app.on_matrix(step(request, QrLoginStep::Scanned));
+        app.on_event(key(KeyCode::Esc));
+        assert!(cancelled(&mut commands));
+        app.on_matrix(news(request));
+        assert!(said(&mut app, &mut terminal).contains("Stopping"));
+        app.on_worker_crashed(true);
+        let (handle, _new_commands) = MatrixHandle::for_test();
+        app.attach_worker(handle);
+        app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+        let text = said(&mut app, &mut terminal);
+        assert!(text.contains(words), "{text}");
+    }
+}
+
 /// Only the user stops it, not a stray click or a notification.
 #[test]
 fn a_click_beside_it_does_not_stop_it() {
