@@ -6096,6 +6096,266 @@ pub(super) mod tests {
         }
     }
 
+    /// What the server says of the room's access, asked with `request`.
+    async fn access(
+        worker: &mut ServerWorker,
+        request: u64,
+        room_id: &str,
+    ) -> (bool, RoomGuestAccess) {
+        worker.manage(ManageCmd::Access {
+            request,
+            room_id: room_id.to_owned(),
+        });
+        loop {
+            if let ManageEvent::Access {
+                request: about,
+                room_id: room,
+                listed,
+                guests,
+            } = next_manage(&mut worker.events).await
+                && about == request
+            {
+                assert_eq!(room, room_id);
+                return (listed.unwrap(), guests.unwrap());
+            }
+        }
+    }
+
+    /// End-to-end check against a local homeserver (`MATRIX_RAT_TEST_USER` +
+    /// `MATRIX_RAT_TEST_PASSWORD`): guest access is changed, and read back from the
+    /// server, which the sync does not tell of.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver"]
+    async fn guest_access_is_changed_and_read_back() {
+        use std::panic::AssertUnwindSafe;
+
+        use futures::FutureExt;
+
+        let (hs, alice_user, alice_pass, ..) = test_server_and_accounts();
+        let mut alice = ServerWorker::login("guests", &hs, &alice_user, &alice_pass).await;
+        let mut cleanup_rooms = Vec::new();
+        let outcome = AssertUnwindSafe(async {
+            alice.manage(ManageCmd::Create {
+                request: 1,
+                name: format!("matrix-rat guests {}", std::process::id()),
+                topic: None,
+                alias: None,
+                encrypted: false,
+            });
+            let room_id = opened(&mut alice.events).await.unwrap();
+            cleanup_rooms.push(room_id.clone());
+            // A new room says something of its own: only the changes are looked at.
+            for (request, guests) in [
+                (2, RoomGuestAccess::Forbidden),
+                (3, RoomGuestAccess::CanJoin),
+                (4, RoomGuestAccess::Forbidden),
+            ] {
+                alice.manage(ManageCmd::SetGuestAccess {
+                    room_id: room_id.clone(),
+                    access: guests,
+                });
+                done(&mut alice.events, Change::GuestAccess(guests)).await;
+                assert_eq!(access(&mut alice, request, &room_id).await.1, guests);
+            }
+        })
+        .catch_unwind()
+        .await;
+        alice.cleanup(&cleanup_rooms).await;
+        if let Err(payload) = outcome {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    /// End-to-end check against a local homeserver (`MATRIX_RAT_TEST_USER` +
+    /// `MATRIX_RAT_TEST_PASSWORD`): a room is put into the server's public directory,
+    /// where another account finds it, and taken out again.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver"]
+    async fn a_room_is_listed_in_the_public_directory_and_taken_off() {
+        use std::panic::AssertUnwindSafe;
+
+        use futures::FutureExt;
+
+        let (hs, alice_user, alice_pass, bob_user, bob_pass) = test_server_and_accounts();
+        let mut alice = ServerWorker::login("listed-alice", &hs, &alice_user, &alice_pass).await;
+        let mut bob = ServerWorker::login("listed-bob", &hs, &bob_user, &bob_pass).await;
+        let mut cleanup_rooms = Vec::new();
+        let outcome = AssertUnwindSafe(async {
+            let name = format!("matrix-rat listing {}", std::process::id());
+            alice.manage(ManageCmd::Create {
+                request: 1,
+                name: name.clone(),
+                topic: None,
+                alias: None,
+                encrypted: false,
+            });
+            let room_id = opened(&mut alice.events).await.unwrap();
+            cleanup_rooms.push(room_id.clone());
+            assert!(!access(&mut alice, 2, &room_id).await.0);
+            for (request, listed) in [(3, true), (4, false)] {
+                alice.manage(ManageCmd::SetListed {
+                    room_id: room_id.clone(),
+                    listed,
+                });
+                done(&mut alice.events, Change::Listed(listed)).await;
+                assert_eq!(access(&mut alice, request, &room_id).await.0, listed);
+                // As someone else on the server finds it, or does not: the server's search
+                // may take a moment to follow.
+                let mut generation = request * 1000;
+                tokio::time::timeout(Duration::from_secs(60), async {
+                    loop {
+                        generation += 1;
+                        bob.handle.send(MatrixCmd::SearchDirectory {
+                            generation,
+                            query: name.clone(),
+                            server: None,
+                        });
+                        let found = loop {
+                            match bob.events.recv().await.expect("worker stopped") {
+                                MatrixEvent::DirectoryResults(page)
+                                    if page.generation == generation =>
+                                {
+                                    break page.rooms.iter().any(|room| room.room_id == room_id);
+                                }
+                                MatrixEvent::DirectoryError {
+                                    generation: about,
+                                    message,
+                                } if about == generation => panic!("{message}"),
+                                _ => {}
+                            }
+                        };
+                        if found == listed {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                    }
+                })
+                .await
+                .expect("the directory did not follow");
+            }
+        })
+        .catch_unwind()
+        .await;
+        bob.cleanup(&[]).await;
+        alice.cleanup(&cleanup_rooms).await;
+        if let Err(payload) = outcome {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    /// End-to-end check against a local homeserver (`MATRIX_RAT_TEST_USER` +
+    /// `MATRIX_RAT_TEST_PASSWORD`): a room that lets the members of a space in is
+    /// joined by one of them without an invitation, which was refused before; and the
+    /// space is taken out of the rule again.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver"]
+    async fn a_member_of_a_space_joins_a_room_that_lets_them_in() {
+        use std::panic::AssertUnwindSafe;
+
+        use futures::FutureExt;
+
+        let (hs, alice_user, alice_pass, bob_user, bob_pass) = test_server_and_accounts();
+        let mut alice = ServerWorker::login("spaces-alice", &hs, &alice_user, &alice_pass).await;
+        let mut bob = ServerWorker::login("spaces-bob", &hs, &bob_user, &bob_pass).await;
+        let mut cleanup_rooms = Vec::new();
+        let bob_id = bob.user_id.clone();
+        let outcome = AssertUnwindSafe(async {
+            let tag = std::process::id();
+            alice.manage(ManageCmd::CreateSpace {
+                request: 1,
+                name: format!("matrix-rat members {tag}"),
+                topic: None,
+                alias: None,
+            });
+            let space_id = loop {
+                if let ManageEvent::SpaceCreated { result, .. } =
+                    next_manage(&mut alice.events).await
+                {
+                    break result.unwrap();
+                }
+            };
+            cleanup_rooms.push(space_id.clone());
+            alice.manage(ManageCmd::Create {
+                request: 2,
+                name: format!("matrix-rat for members {tag}"),
+                topic: None,
+                alias: None,
+                encrypted: false,
+            });
+            let room_id = opened(&mut alice.events).await.unwrap();
+            cleanup_rooms.push(room_id.clone());
+
+            alice.manage(ManageCmd::Invite {
+                room_id: space_id.clone(),
+                user_id: bob_id,
+            });
+            done(&mut alice.events, Change::Invite).await;
+            let join = |request, target: &str| ManageCmd::Join {
+                request,
+                target: target.to_owned(),
+                via: Vec::new(),
+            };
+            bob.manage(join(3, &space_id));
+            assert_eq!(opened(&mut bob.events).await.as_ref(), Ok(&space_id));
+            // In the space, and still not let into the room.
+            bob.manage(join(4, &room_id));
+            assert!(opened(&mut bob.events).await.is_err());
+
+            alice.manage(ManageCmd::Info {
+                room_id: room_id.clone(),
+            });
+            let before = info(&mut alice.events, &room_id, |d| {
+                d.join_rule == Some(RoomJoinRule::Invite)
+            })
+            .await;
+            assert_eq!(before.allow, RoomAllow::default());
+            assert!(before.space_rules.is_some_and(|rules| rules.restricted));
+            alice.manage(ManageCmd::SetJoinRule {
+                room_id: room_id.clone(),
+                rule: RoomJoinRule::Restricted,
+                add: vec![space_id.clone()],
+                remove: Vec::new(),
+            });
+            done(&mut alice.events, Change::JoinRule).await;
+            let after = info(&mut alice.events, &room_id, |d| {
+                d.join_rule == Some(RoomJoinRule::Restricted)
+            })
+            .await;
+            assert_eq!(after.allow.spaces.len(), 1);
+            assert_eq!(after.allow.spaces[0].id, space_id);
+            assert!(after.allow.spaces[0].name.is_some());
+
+            bob.manage(join(5, &room_id));
+            assert_eq!(opened(&mut bob.events).await.as_ref(), Ok(&room_id));
+
+            // Without the space the rule would name nobody.
+            alice.manage(ManageCmd::SetJoinRule {
+                room_id: room_id.clone(),
+                rule: RoomJoinRule::Restricted,
+                add: Vec::new(),
+                remove: vec![space_id.clone()],
+            });
+            loop {
+                if let ManageEvent::Done {
+                    change: Change::JoinRule,
+                    result,
+                    ..
+                } = next_manage(&mut alice.events).await
+                {
+                    assert_eq!(result, Err(crate::manage::NO_SPACE_CHOSEN.to_owned()));
+                    break;
+                }
+            }
+        })
+        .catch_unwind()
+        .await;
+        bob.cleanup(&cleanup_rooms).await;
+        alice.cleanup(&cleanup_rooms).await;
+        if let Err(payload) = outcome {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
     /// End-to-end check against a local homeserver (`MATRIX_RAT_TEST_USER` +
     /// `MATRIX_RAT_TEST_PASSWORD`): enabling encryption on a fresh unencrypted
     /// room succeeds and updates `RoomDetails.encrypted` to `Some(true)`.
