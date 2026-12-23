@@ -69,6 +69,25 @@ const SIZING_QUERY: &[u8] = b"\x1b[H\x1b[6n\x1b]66;w=2; \x07\x1b[6n\x1b]66;s=2; 
 /// The device attributes request every question ends with.
 const LAST: &[u8] = b"\x1b[c";
 
+/// Which answer is the last one to come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Order {
+    /// The answers come in the order of the questions, so the one to [`LAST`] ends them.
+    AsAsked,
+    /// The background colour may come after all others. GNU screen answers [`LAST`]
+    /// itself, at once, and hands `OSC 11` on to the terminal it runs in. Its answer
+    /// would be taken for typing: it would stand in the message field, and go out with
+    /// the next message.
+    ColourMayBeLast,
+}
+
+impl Order {
+    /// Whether nothing more is to come after `reply`.
+    fn is_over(self, reply: &Reply) -> bool {
+        reply.complete && (self == Self::AsAsked || reply.background_scheme.is_some())
+    }
+}
+
 /// More than any terminal sends in reply; reading stops there.
 const MAX_REPLY: usize = 4096;
 
@@ -341,23 +360,23 @@ fn sizes_text(cursor: &[(u16, u16)]) -> bool {
 /// and below: also whether it draws text larger ([`Reply::text_sizing`]), in the same
 /// round trip.
 pub fn ask(sizing: bool, timeout: Duration) -> Option<Reply> {
-    ask_bytes(QUERY, sizing, timeout)
+    ask_bytes(QUERY, sizing, Order::AsAsked, timeout)
 }
 
 /// Asks only about kitty graphics and cell size (used when the portal already
 /// supplied the initial dark/light scheme). `None` if not a terminal.
 pub fn ask_graphics(sizing: bool, timeout: Duration) -> Option<Reply> {
-    ask_bytes(GRAPHICS_QUERY, sizing, timeout)
+    ask_bytes(GRAPHICS_QUERY, sizing, Order::AsAsked, timeout)
 }
 
 /// Asks only for keyboard + colour scheme / background (`CSI ? u` + `OSC 11`). `None` if not a tty.
-pub fn ask_appearance(sizing: bool, timeout: Duration) -> Option<Reply> {
-    ask_bytes(APPEARANCE_QUERY, sizing, timeout)
+pub fn ask_appearance(sizing: bool, order: Order, timeout: Duration) -> Option<Reply> {
+    ask_bytes(APPEARANCE_QUERY, sizing, order, timeout)
 }
 
 /// Asks only for the kitty keyboard protocol (`CSI ? u`). `None` if not a tty.
 pub fn ask_keyboard(sizing: bool, timeout: Duration) -> Option<Reply> {
-    ask_bytes(KEYBOARD_QUERY, sizing, timeout)
+    ask_bytes(KEYBOARD_QUERY, sizing, Order::AsAsked, timeout)
 }
 
 /// `request` with [`SIZING_QUERY`] before its last question, whose answer says that the
@@ -367,7 +386,7 @@ fn with_sizing(request: &[u8]) -> Vec<u8> {
     [first, SIZING_QUERY, LAST].concat()
 }
 
-fn ask_bytes(request: &[u8], sizing: bool, timeout: Duration) -> Option<Reply> {
+fn ask_bytes(request: &[u8], sizing: bool, order: Order, timeout: Duration) -> Option<Reply> {
     // SAFETY: isatty only inspects the descriptor.
     let terminal =
         unsafe { libc::isatty(libc::STDIN_FILENO) == 1 && libc::isatty(libc::STDOUT_FILENO) == 1 };
@@ -376,23 +395,37 @@ fn ask_bytes(request: &[u8], sizing: bool, timeout: Duration) -> Option<Reply> {
     } else {
         request.to_vec()
     };
-    terminal.then(|| query_bytes(libc::STDIN_FILENO, libc::STDOUT_FILENO, &request, timeout))
+    terminal.then(|| {
+        query_bytes(
+            libc::STDIN_FILENO,
+            libc::STDOUT_FILENO,
+            &request,
+            order,
+            timeout,
+        )
+    })
 }
 
 /// Writes the full question to `output` and reads the answer from `input` until it is
 /// complete or `timeout` has passed. Blocks for at most that long.
 #[cfg(test)]
 pub fn query(input: RawFd, output: RawFd, timeout: Duration) -> Reply {
-    query_bytes(input, output, QUERY, timeout)
+    query_bytes(input, output, QUERY, Order::AsAsked, timeout)
 }
 
 /// Writes only the appearance question (`OSC 11` + `CSI c`) and reads the answer.
 #[cfg(test)]
-pub fn query_appearance(input: RawFd, output: RawFd, timeout: Duration) -> Reply {
-    query_bytes(input, output, APPEARANCE_QUERY, timeout)
+pub fn query_appearance(input: RawFd, output: RawFd, order: Order, timeout: Duration) -> Reply {
+    query_bytes(input, output, APPEARANCE_QUERY, order, timeout)
 }
 
-fn query_bytes(input: RawFd, output: RawFd, request: &[u8], timeout: Duration) -> Reply {
+fn query_bytes(
+    input: RawFd,
+    output: RawFd,
+    request: &[u8],
+    order: Order,
+    timeout: Duration,
+) -> Reply {
     let mut written = 0;
     while written < request.len() {
         let Some(rest) = request.get(written..) else {
@@ -413,7 +446,7 @@ fn query_bytes(input: RawFd, output: RawFd, request: &[u8], timeout: Duration) -
     let deadline = Instant::now() + timeout;
     let mut bytes = Vec::new();
     let mut reply = Reply::default();
-    while !reply.complete && bytes.len() < MAX_REPLY {
+    while !order.is_over(&reply) && bytes.len() < MAX_REPLY {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             break;
@@ -742,6 +775,7 @@ mod tests {
             ours,
             ours,
             &with_sizing(KEYBOARD_QUERY),
+            Order::AsAsked,
             Duration::from_secs(5),
         );
         assert!(reply.complete && reply.keyboard_enhanced && reply.text_sizing);
@@ -767,6 +801,7 @@ mod tests {
             ours,
             ours,
             &with_sizing(KEYBOARD_QUERY),
+            Order::AsAsked,
             Duration::from_millis(200),
         );
         assert_eq!(reply, Reply::default());
@@ -917,12 +952,73 @@ mod tests {
             );
             theirs
         });
-        let reply = query_appearance(ours, ours, Duration::from_secs(5));
+        let reply = query_appearance(ours, ours, Order::AsAsked, Duration::from_secs(5));
         assert!(reply.complete);
         assert_eq!(reply.reported_scheme, Some(ColorScheme::Light));
         assert_eq!(reply.background_scheme, Some(ColorScheme::Dark));
         assert_eq!(reply.scheme(), Some(ColorScheme::Light));
         let theirs = terminal.join().unwrap();
+        // SAFETY: both were opened by `pty`.
+        unsafe {
+            libc::close(ours);
+            libc::close(theirs);
+        }
+    }
+
+    /// GNU screen answers the last question itself and hands the one for the colour on:
+    /// its answer came when nobody read it any more, and stood in the message field.
+    #[test]
+    fn in_screen_the_colour_that_comes_after_the_last_answer_is_read_too() {
+        for (order, scheme, pause) in [
+            // Long enough for the colour to be read on its own.
+            (
+                Order::ColourMayBeLast,
+                Some(ColorScheme::Light),
+                Duration::from_millis(100),
+            ),
+            // Anywhere else nothing is waited for: the question is over before the pause is.
+            (Order::AsAsked, None, Duration::from_secs(5)),
+        ] {
+            let (ours, theirs) = pty();
+            let (over, is_over) = std::sync::mpsc::channel::<()>();
+            let terminal = std::thread::spawn(move || {
+                let mut asked = Vec::new();
+                while !asked.ends_with(LAST) {
+                    let more = read_some(theirs, Duration::from_secs(5));
+                    assert!(!more.is_empty(), "no question arrived");
+                    asked.extend(more);
+                }
+                write_all(theirs, b"\x1b[?1;2c");
+                let _ = is_over.recv_timeout(pause);
+                write_all(theirs, b"\x1b]11;rgb:fbfb/f1f1/c7c7\x1b\\");
+            });
+            let reply = query_appearance(ours, ours, order, Duration::from_secs(5));
+            let _ = over.send(());
+            terminal.join().unwrap();
+            assert!(reply.complete);
+            assert_eq!(reply.scheme(), scheme);
+            // What is left there is taken for typing.
+            write_all(theirs, b"x");
+            let left = read_some(ours, Duration::from_secs(5));
+            assert_eq!(left == b"x", order == Order::ColourMayBeLast);
+            // SAFETY: both were opened by `pty`.
+            unsafe {
+                libc::close(ours);
+                libc::close(theirs);
+            }
+        }
+    }
+
+    #[test]
+    fn in_screen_a_terminal_without_a_colour_ends_the_wait_at_the_deadline() {
+        let (ours, theirs) = pty();
+        write_all(theirs, b"\x1b[?1;2c");
+        let asked = Instant::now();
+        let limit = Duration::from_millis(60);
+        let reply = query_appearance(ours, ours, Order::ColourMayBeLast, limit);
+        assert!(asked.elapsed() >= limit);
+        assert!(reply.complete);
+        assert_eq!(reply.scheme(), None);
         // SAFETY: both were opened by `pty`.
         unsafe {
             libc::close(ours);

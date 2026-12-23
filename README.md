@@ -1423,7 +1423,9 @@ There is no command that lists or removes profiles; a profile is its two folders
   matrix-rat instead. If you quit while disconnected, drafts are saved in
   `pending-drafts.json` (see **Drafts kept while disconnected** above).
 - **Something stuck?** `Ctrl-Q` quits and `Ctrl-Z` suspends to the shell, also from
-  behind a popup (unless you have bound those keys to something else).
+  behind a popup (unless you have bound those keys to something else). GNU screen keeps
+  `Ctrl-Q` and `Ctrl-S` for itself: `defflow off` in your `~/.screenrc` lets them through.
+  Without it, **Quit** in the command palette (`Ctrl-P`) does the same.
 
 ## For agents and scripts
 
