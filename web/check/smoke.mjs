@@ -10226,7 +10226,7 @@ if (sessionUrl && part("avatars")) {
         const boxRect = box.getBoundingClientRect();
         const clipPath = getComputedStyle(box).clipPath || '';
         const clipVar = box.style.getPropertyValue('--mr-avatars-clip').trim();
-        const holes = [...clipPath.matchAll(/M\s*([\d.-]+)[,\s]+([\d.-]+)\s*H\s*([\d.-]+)\s*V\s*([\d.-]+)\s*H\s*[\d.-]+\s*Z/gi)]
+        const holes = [...clipPath.matchAll(/M\\s*([\\d.-]+)[,\\s]+([\\d.-]+)\\s*H\\s*([\\d.-]+)\\s*V\\s*([\\d.-]+)\\s*H\\s*[\\d.-]+\\s*Z/gi)]
           .slice(1)
           .map((m) => ({
             left: boxRect.left + Number(m[1]),
@@ -11325,7 +11325,7 @@ if (sessionUrl && part("decode")) {
         const br = box.getBoundingClientRect();
         const clipPath = getComputedStyle(box).clipPath || '';
         const clipVar = box.style.getPropertyValue('--mr-avatars-clip').trim();
-        const holes = [...clipPath.matchAll(/M\s*([\d.-]+)[,\s]+([\d.-]+)\s*H\s*([\d.-]+)\s*V\s*([\d.-]+)\s*H\s*[\d.-]+\s*Z/gi)]
+        const holes = [...clipPath.matchAll(/M\\s*([\\d.-]+)[,\\s]+([\\d.-]+)\\s*H\\s*([\\d.-]+)\\s*V\\s*([\\d.-]+)\\s*H\\s*[\\d.-]+\\s*Z/gi)]
           .slice(1)
           .map((m) => ({
             left: br.left + Number(m[1]),
