@@ -295,7 +295,7 @@ before anything changes:
 |---|---|
 | `/join <room>` | opens a room you are in, or shows the preview of one you are not in, to join from; `<room>` is `#name:server`, a room ID or a link |
 | `/leave` | asks, then leaves the open room |
-| `/invite <user>` | invites someone to the open room |
+| `/invite <user>` | opens the invitation to the open room with that person filled in: `Enter` sends it, once it says what of the past goes along |
 | `/kick <user> [reason]` | asks (with the reason filled in), then removes someone from the open room |
 | `/ban <user> [reason]` | asks, then bans someone from the open room |
 | `/unban <user> [reason]` | asks, then lets a banned person back in |
@@ -425,6 +425,16 @@ itself), and once you are in the new room the old one leaves the room list (a li
 `"↖ Go to the old room"`; both ways are in the command palette too. Rooms with an active call show `● call` in the list and a `"call in progress"`
 banner with `" Open call "` (`V` opens the room's verified `matrix.to` link in the browser);
 incoming calls show a ringing banner/notice with `" Decline "`.
+
+**Inviting someone** (`/invite`, "Invite someone…" in Room info, or the command palette) says
+what they will be able to read of the past. In an encrypted room whose history is open to new
+members there is a switch, **Share past messages**, on by default: with it on, the keys to what
+was written before go out with the invitation, and the person reads it as soon as they join; with
+it off (`Tab`, then `Space`, or a click) they read only what is written from then on. Keys once
+sent cannot be taken back. Where there is nothing to choose, a line says what holds in that room:
+its **Who can read history** setting shows newcomers only what comes after them, the room is not
+encrypted and they can read it all, or this device or account cannot share yet (verify it, or set
+up recovery). Accepting a join request shares in the same way, and says so.
 
 **When someone's encryption identity changes** (they reset it, or someone may be listening
 in), the room says so above its messages: `"⚠ Bob's identity changed"` with
@@ -1177,6 +1187,13 @@ There is no command that lists or removes profiles; a profile is its two folders
   verified itself; until then the list repeats what the server says ("says verified"),
   and nothing is shown as good news. A session's name is whatever that session (or
   anyone logged in to the account) set.
+- **What "Share past messages" sends:** the keys this device has, or finds in the key backup,
+  for messages that were written while the room's history was open to new members, in an
+  encrypted file that only the person's own verified devices can open (someone without
+  one is invited and gets nothing, which is said). It can take a while in a big room; the popup
+  can be closed meanwhile. The invitation goes out last: if sharing fails, the person is not
+  invited, and the popup stays open to try again or to invite without past messages.
+  History others share with you is read as soon as you accept their invitation.
 - **"⚠ Bob's identity changed"** does not stop you from writing to Bob: the Matrix library
   matrix-rat builds on shares a room's keys with all of a person's devices. Accepting a new
   identity only stops the warning, in every room; it does not verify the person. The
