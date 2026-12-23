@@ -29,6 +29,10 @@ use crate::rt;
 /// store, except in a room whose encryption is not known yet: there the server is asked.
 pub const LOOK: Duration = Duration::from_secs(10);
 
+/// Said with an invitation that the server refused after the past was shared. (They cannot
+/// get the messages themselves without being in the room.)
+const KEYS_OUT: &str = "Their devices may already have the keys to past messages.";
+
 /// What someone invited to a room can read of what was written before.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PastMessages {
@@ -155,7 +159,16 @@ pub(super) async fn invite(
     if share && past_messages(&room).await == PastMessages::Shareable {
         return match room.invite_user_by_id(&user).await {
             Ok(()) => Ok(given(client, &user).await),
-            Err(err) => Err(not_shared(what, &err)),
+            Err(err) => {
+                let mut failed = not_shared(what, &err);
+                // The keys go out before the invitation, so a refused one comes too late.
+                if stopped_at(&err) == Stopped::Invitation
+                    && given(client, &user).await != PastShared::NoVerifiedDevice
+                {
+                    failed.text = format!("{}. {KEYS_OUT}", failed.text.trim_end_matches('.'));
+                }
+                Err(failed)
+            }
         };
     }
     match rt::timeout(budget, invite_alone(&room, &user)).await {
@@ -623,21 +636,29 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn an_invitation_that_is_refused_is_not_blamed_on_past_messages() {
-        for share in [true, false] {
-            let bob = keys_of(BOB, "BOBDEVICE").await;
-            let (_server, client, _room) = alice_with_a_past(Some(bob), |request| {
+        let refused = "Could not invite: not allowed (words of the server)";
+        // Refused after the keys were sent, which is said; not where none were.
+        let with_keys = format!("{refused}. {KEYS_OUT}");
+        for (share, device, text) in [
+            (true, true, with_keys.as_str()),
+            (true, false, refused),
+            (false, true, refused),
+        ] {
+            let bob = if device {
+                Some(keys_of(BOB, "BOBDEVICE").await)
+            } else {
+                None
+            };
+            let (server, client, _room) = alice_with_a_past(bob, |request| {
                 is_invitation(request).then(|| error(403, "M_FORBIDDEN"))
             })
             .await;
             let failed = invite(&client, ROOM, BOB, "invite", share, BUDGET)
                 .await
                 .unwrap_err();
-            assert_eq!(
-                failed,
-                InviteFailed::itself(
-                    "Could not invite: not allowed (words of the server)".to_owned()
-                )
-            );
+            assert_eq!(failed.text, text);
+            assert!(!failed.sharing);
+            assert_eq!(count(&server, is_to_device) > 0, share && device);
         }
     }
 
