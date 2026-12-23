@@ -5566,9 +5566,11 @@ mod tests {
             insta::assert_snapshot!(format!("phone_settings_speed_{width}"), speed_v);
 
             // Top view: Theme and Notifications wrap cleanly and keep interactive hit targets.
+            // Height 44 keeps both visible at 36 cols now that Animated pictures is exposed.
+            let top_h = 44;
             let top_menu = SettingsMenu::select_on(Setting::Notifications, false, app.platform);
             app.modal = Some(Modal::Settings(top_menu));
-            let top_v = render(&mut app, width, 41);
+            let top_v = render(&mut app, width, top_h);
             assert!(
                 top_v.contains("◂ rat-dark ▸"),
                 "Theme cycle must not truncate at {width} cols:\n{top_v}"
@@ -5592,10 +5594,12 @@ mod tests {
                 .iter()
                 .position(|&s| s == Setting::Notifications)
                 .unwrap();
-            let has_theme_arrow = (0..width)
-                .any(|x| (0..41).any(|y| app.hits.at(x, y) == Some(HitId::Setting(theme_idx, 1))));
-            let has_allow_hit = (0..width)
-                .any(|x| (0..41).any(|y| app.hits.at(x, y) == Some(HitId::Setting(notif_idx, 1))));
+            let has_theme_arrow = (0..width).any(|x| {
+                (0..top_h).any(|y| app.hits.at(x, y) == Some(HitId::Setting(theme_idx, 1)))
+            });
+            let has_allow_hit = (0..width).any(|x| {
+                (0..top_h).any(|y| app.hits.at(x, y) == Some(HitId::Setting(notif_idx, 1)))
+            });
             assert!(
                 has_theme_arrow && has_allow_hit,
                 "wrapped Settings rows must keep interactive hit targets at {width} cols"
@@ -8413,6 +8417,7 @@ mod tests {
                     source: Box::new(MediaSource::Plain(url.into())),
                     audio: None,
                     mime: Some("video/mp4".to_owned()),
+                    gif_loop: false,
                 }),
                 ..Message::default()
             };

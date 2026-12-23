@@ -539,8 +539,13 @@ impl App {
                     None => "",
                 };
                 current.stage = Stage::Decoding;
-                self.os_requests
-                    .push(OsRequest::PlayVideo { id, bytes, mime });
+                let gif_loop = current.file.gif_loop;
+                self.os_requests.push(OsRequest::PlayVideo {
+                    id,
+                    bytes,
+                    mime,
+                    gif_loop,
+                });
             }
         }
     }
@@ -765,6 +770,7 @@ mod tests {
                 source: Box::new(MediaSource::Plain(key.into())),
                 audio: None,
                 mime: mime.map(str::to_owned),
+                gif_loop: false,
             }),
             ..Message::default()
         }
@@ -830,6 +836,7 @@ mod tests {
                 id: 1,
                 bytes: mp4,
                 mime: "video/mp4",
+                gif_loop: false,
             }]
         );
 
@@ -1010,6 +1017,7 @@ mod tests {
                 id: 1,
                 bytes: mov.clone(),
                 mime: "video/mp4",
+                gif_loop: false,
             }]
         );
 
@@ -1027,6 +1035,7 @@ mod tests {
                 id: 2,
                 bytes: mkv,
                 mime: "video/webm",
+                gif_loop: false,
             }]
         );
 
@@ -1043,6 +1052,7 @@ mod tests {
                 id: 3,
                 bytes: mov,
                 mime: "video/mp4",
+                gif_loop: false,
             }]
         );
 
@@ -1366,11 +1376,12 @@ mod tests {
             id: 5,
             bytes: b"secret-video-bytes".to_vec(),
             mime: "video/webm",
+            gif_loop: false,
         };
         let dbg = format!("{req:?}");
         assert_eq!(
             dbg,
-            "PlayVideo { id: 5, bytes_len: 18, mime: \"video/webm\" }"
+            "PlayVideo { id: 5, bytes_len: 18, mime: \"video/webm\", gif_loop: false }"
         );
         assert_eq!(format!("{:?}", OsRequest::UnlockVideo), "UnlockVideo");
         assert_eq!(format!("{:?}", OsRequest::ReleaseVideo), "ReleaseVideo");

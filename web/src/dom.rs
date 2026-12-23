@@ -643,6 +643,31 @@ pub(crate) fn coarse_pointer() -> bool {
     coarse_query().is_some_and(|query| query.matches())
 }
 
+/// The media query for `prefers-reduced-motion: reduce`.
+pub(crate) fn reduced_motion_query() -> Option<web_sys::MediaQueryList> {
+    window()?
+        .match_media("(prefers-reduced-motion: reduce)")
+        .ok()
+        .flatten()
+}
+
+/// Whether the user prefers reduced motion in system/browser settings.
+pub(crate) fn prefers_reduced_motion() -> bool {
+    reduced_motion_query().is_some_and(|query| query.matches())
+}
+
+/// Whether the document is currently hidden (`document.hidden`).
+pub(crate) fn document_hidden() -> bool {
+    document().is_some_and(|doc| doc.hidden())
+}
+
+/// Whether the document currently has focus (`document.hasFocus()`).
+pub(crate) fn has_document_focus() -> bool {
+    document()
+        .and_then(|doc| doc.has_focus().ok())
+        .unwrap_or(true)
+}
+
 /// Whether this browser is desktop Safari (`safari && !ios`), used to scope Safari's
 /// 50 ms post-`compositionend` Enter guard away from Chromium / Android Gboard.
 pub(crate) fn is_desktop_safari() -> bool {

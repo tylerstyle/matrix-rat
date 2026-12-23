@@ -670,6 +670,7 @@ impl App {
                 | MatrixCmd::FetchAvatar { .. }
                 | MatrixCmd::FetchEmotePicture { .. }
                 | MatrixCmd::FetchAnimation { .. }
+                | MatrixCmd::FetchBrowserAnim { .. }
                 | MatrixCmd::OpenThread { .. }
                 | MatrixCmd::InThread { .. }
                 | MatrixCmd::SendFiles { .. }

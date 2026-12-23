@@ -417,6 +417,7 @@ struct PendingBrowserDecode {
     key: String,
     full: bool,
     original: (u32, u32),
+    anim_id: Option<u64>,
 }
 
 /// The full-window view of one picture.
@@ -559,6 +560,9 @@ pub enum PictureKind {
 pub struct PicturePlacement {
     /// Opaque monotonic bitmap id stored in the shell's `BitmapStore` (never an mxc:// or event id).
     pub id: u64,
+    /// Stable per-key animation id stored in the shell's `AnimBlobCache` (independent of
+    /// the still bitmap `id` so bitmap eviction/re-decode and viewer reuse share one blob).
+    pub anim_id: Option<u64>,
     pub x: u16,
     pub y: u16,
     pub width: u16,
@@ -569,6 +573,9 @@ pub struct PicturePlacement {
     /// The picture moves, and is to play here: off, it is shown still. Set only once the
     /// shell says that it can play pictures ([`ImageStore::set_browser_animations`]).
     pub plays: bool,
+    /// Show the `" GIF "` badge on the still `<canvas>` (unclicked / reduced motion /
+    /// over byte cap / bridged `fi.mau.gif` video thumbnail).
+    pub gif_badge: bool,
 }
 
 #[cfg(test)]
@@ -1264,6 +1271,29 @@ impl ImageStore {
         }
         match &info.source {
             ImageSource::Demo => {
+                #[cfg(target_family = "wasm")]
+                if self.browser_pictures() && info.key == crate::model::DEMO_ANIMATION {
+                    let bytes = super::demo::demo_animation(&info.key);
+                    if !bytes.is_empty() {
+                        self.insert(
+                            &info.key,
+                            State::Loading {
+                                since: Instant::now(),
+                            },
+                        );
+                        self.on_image_bytes(
+                            &info.key,
+                            false,
+                            bytes,
+                            "image/gif",
+                            (240, 160),
+                            (240, 160),
+                            true,
+                            true,
+                        );
+                        return;
+                    }
+                }
                 let size = info.dimensions.unwrap_or(THUMBNAIL_PIXELS);
                 let pixels = Arc::new(demo_still(&info.key, size));
                 self.insert(
@@ -1429,6 +1459,9 @@ impl ImageStore {
                 dropped_ids.insert(id);
                 self.released_bitmaps.push(id);
                 self.picture_retries.remove(&id);
+                if let Some(aid) = pending.anim_id {
+                    self.playing.end_browser_anim_decode(aid);
+                }
                 false
             } else {
                 true
@@ -1881,6 +1914,7 @@ impl ImageStore {
         }
         self.picture_placements.push(PicturePlacement {
             id,
+            anim_id: None,
             x: area.x,
             y: area.y,
             width: area.width,
@@ -1889,6 +1923,7 @@ impl ImageStore {
             total_rows: total_rows.max(area.height),
             kind: PictureKind::Inline { play_mark },
             plays: false,
+            gif_badge: false,
         });
         self.picture_guards.push(BrowserAvatarGuard::default());
         true
@@ -1915,6 +1950,7 @@ impl ImageStore {
         }
         self.picture_placements.push(PicturePlacement {
             id,
+            anim_id: None,
             x: area.x,
             y: area.y,
             width: area.width,
@@ -1923,6 +1959,7 @@ impl ImageStore {
             total_rows: area.height,
             kind: PictureKind::Viewer,
             plays: false,
+            gif_badge: false,
         });
         self.picture_guards.push(BrowserAvatarGuard::default());
         true
@@ -2798,6 +2835,10 @@ impl ImageStore {
 
     /// Receives verified compressed image bytes from the browser worker and emits
     /// `OsRequest::DecodeImage` if the inline or viewer slot is still waiting for `(key, full)`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors MatrixEvent::ImageBytes fields"
+    )]
     pub fn on_image_bytes(
         &mut self,
         key: &str,
@@ -2806,6 +2847,8 @@ impl ImageStore {
         mime: &'static str,
         original: (u32, u32),
         target: (u32, u32),
+        moves: bool,
+        from_full: bool,
     ) {
         let waiting = if full {
             self.viewer
@@ -2823,6 +2866,28 @@ impl ImageStore {
         if !waiting {
             return;
         }
+        let anim_id = if moves {
+            self.note_moves(key, true);
+            if !self.within_browser_anim_limit(bytes.len()) {
+                self.note_browser_too_large(key);
+                None
+            } else if self.is_browser_anim_unplayable(key) {
+                None
+            } else {
+                let aid = self.anim_id_for(key);
+                if self.has_browser_anim_blob(aid) || self.is_browser_anim_no_room(aid) {
+                    None
+                } else {
+                    self.begin_browser_anim_decode(aid);
+                    Some(aid)
+                }
+            }
+        } else {
+            if from_full {
+                self.note_still(key);
+            }
+            None
+        };
         let id = self.next_bitmap_id;
         self.next_bitmap_id = self.next_bitmap_id.wrapping_add(1).max(1);
         self.pending_decodes.insert(
@@ -2831,6 +2896,7 @@ impl ImageStore {
                 key: key.to_owned(),
                 full,
                 original,
+                anim_id,
             },
         );
         self.bitmap_requests.push(OsRequest::DecodeImage {
@@ -2839,6 +2905,7 @@ impl ImageStore {
             mime,
             original,
             target,
+            anim_id,
         });
     }
 
@@ -2855,6 +2922,9 @@ impl ImageStore {
             }
             return false;
         };
+        if let Some(aid) = pending.anim_id {
+            self.end_browser_anim_decode(aid);
+        }
         if pending.full {
             let waiting = self.viewer.as_ref().is_some_and(|v| {
                 v.info.key == pending.key && matches!(v.state, ViewerState::Loading)
@@ -3383,6 +3453,7 @@ impl ImageStore {
     pub fn open_viewer(&mut self, info: &ImageInfo) {
         self.close_viewer();
         self.viewer_seq = self.viewer_seq.wrapping_add(1).max(1);
+        self.playing.clear_browser_anim_for_viewer(&info.key);
         let mut viewer = Viewer {
             info: info.clone(),
             state: ViewerState::Loading,
@@ -3398,6 +3469,25 @@ impl ImageStore {
         }
         match &info.source {
             ImageSource::Demo => {
+                #[cfg(target_family = "wasm")]
+                if self.browser_pictures() && info.key == crate::model::DEMO_ANIMATION {
+                    let bytes = super::demo::demo_animation(&info.key);
+                    if !bytes.is_empty() {
+                        viewer.original = Some((240, 160));
+                        self.viewer = Some(viewer);
+                        self.on_image_bytes(
+                            &info.key,
+                            true,
+                            bytes,
+                            "image/gif",
+                            (240, 160),
+                            (240, 160),
+                            true,
+                            true,
+                        );
+                        return;
+                    }
+                }
                 // The demo picture is drawn at any size; natively make it worth a large
                 // window, while in the browser half-blocks need far fewer pixels.
                 #[cfg(not(target_family = "wasm"))]
@@ -5363,6 +5453,8 @@ mod tests {
             "image/webp",
             (400, 200),
             (160, 80),
+            false,
+            false,
         );
         let reqs = store.take_os_requests();
         assert_eq!(reqs.len(), 1);
@@ -5418,7 +5510,16 @@ mod tests {
             let k = format!("mxc://example.org/ev-{n}");
             let img = remote_image(&k, Some((160, 120)));
             store.request(&img);
-            store.on_image_bytes(&k, false, vec![9], "image/png", (160, 120), (160, 120));
+            store.on_image_bytes(
+                &k,
+                false,
+                vec![9],
+                "image/png",
+                (160, 120),
+                (160, 120),
+                false,
+                false,
+            );
             let mut decode_id = None;
             for req in store.take_os_requests() {
                 match req {
@@ -5455,6 +5556,8 @@ mod tests {
             "image/heif",
             (4032, 3024),
             (480, 360),
+            false,
+            false,
         );
         let reqs = store.take_os_requests();
         let [OsRequest::DecodeImage { id: viewer_id, .. }] = reqs.as_slice() else {
@@ -5492,6 +5595,8 @@ mod tests {
             "image/png",
             (100, 100),
             (100, 100),
+            false,
+            false,
         );
         let mut stale_id = None;
         for req in store.take_os_requests() {
@@ -5580,6 +5685,8 @@ mod tests {
             "image/jpeg",
             (1280, 720),
             (1080, 607),
+            false,
+            false,
         );
         let os_reqs = store.take_os_requests();
         let [OsRequest::DecodeImage { id: pic_id, .. }] = os_reqs.as_slice() else {
@@ -5608,6 +5715,7 @@ mod tests {
             store.picture_placements(),
             &[PicturePlacement {
                 id: pic_id,
+                anim_id: None,
                 x: 26,
                 y: 2,
                 width: 40,
@@ -5616,6 +5724,7 @@ mod tests {
                 total_rows: 12,
                 kind: PictureKind::Inline { play_mark: true },
                 plays: false,
+                gif_badge: false,
             }]
         );
         assert!(store.take_os_requests().is_empty());
@@ -5684,7 +5793,16 @@ mod tests {
             let img = remote_image(&k, Some((1024, 1024)));
             store.request(&img);
             let _ = store.take_requests();
-            store.on_image_bytes(&k, false, vec![1], "image/png", (1024, 1024), (1024, 1024));
+            store.on_image_bytes(
+                &k,
+                false,
+                vec![1],
+                "image/png",
+                (1024, 1024),
+                (1024, 1024),
+                false,
+                false,
+            );
             let mut id = None;
             for req in store.take_os_requests() {
                 match req {
@@ -5720,6 +5838,8 @@ mod tests {
             "image/jpeg",
             (2000, 1500),
             (1170, 877),
+            false,
+            false,
         );
         let os_reqs = store.take_os_requests();
         let [OsRequest::DecodeImage { id: vid, .. }] = os_reqs.as_slice() else {
@@ -5748,6 +5868,8 @@ mod tests {
             mime: "image/png",
             original: (4032, 3024),
             target: (480, 360),
+            moves: false,
+            from_full: false,
         };
         let ev_dbg = format!("{ev:?}");
         assert!(ev_dbg.contains("ImageBytes"), "{ev_dbg}");
@@ -5764,12 +5886,24 @@ mod tests {
             mime: "image/jpeg",
             original: (640, 480),
             target: (160, 120),
+            anim_id: None,
         };
         let dec_dbg = format!("{req_decode:?}");
         assert!(dec_dbg.contains("DecodeImage"), "{dec_dbg}");
         assert!(dec_dbg.contains("bytes_len: 99"), "{dec_dbg}");
         assert!(dec_dbg.contains("image/jpeg"), "{dec_dbg}");
         assert!(!dec_dbg.contains("187"), "{dec_dbg}"); // 0xBB
+
+        let req_blob = OsRequest::StoreAnimBlob {
+            anim_id: 44,
+            bytes: vec![0xCC; 55],
+            mime: "image/gif",
+        };
+        let blob_dbg = format!("{req_blob:?}");
+        assert!(blob_dbg.contains("StoreAnimBlob"), "{blob_dbg}");
+        assert!(blob_dbg.contains("bytes_len: 55"), "{blob_dbg}");
+        assert!(blob_dbg.contains("image/gif"), "{blob_dbg}");
+        assert!(!blob_dbg.contains("204"), "{blob_dbg}"); // 0xCC
 
         let req_scale = OsRequest::DownscaleAvatar {
             id: 43,
@@ -5808,6 +5942,8 @@ mod tests {
             "image/png",
             (800, 600),
             (400, 300),
+            false,
+            false,
         );
         let reqs = store.take_os_requests();
         let [OsRequest::DecodeImage { id: inline_id, .. }] = reqs.as_slice() else {
@@ -5832,6 +5968,8 @@ mod tests {
             "image/png",
             (800, 600),
             (800, 600),
+            false,
+            false,
         );
         let reqs = store.take_os_requests();
         let [OsRequest::DecodeImage { id: viewer_id, .. }] = reqs.as_slice() else {
@@ -5862,6 +6000,8 @@ mod tests {
             "image/png",
             (640, 480),
             (320, 240),
+            false,
+            false,
         );
         let reqs = store.take_os_requests();
         let [OsRequest::DecodeImage { id: ready_id, .. }] = reqs.as_slice() else {
@@ -5883,6 +6023,8 @@ mod tests {
             "image/png",
             (200, 200),
             (200, 200),
+            false,
+            false,
         );
         let reqs = store.take_os_requests();
         let [
@@ -5907,6 +6049,8 @@ mod tests {
             "image/jpeg",
             (1200, 900),
             (800, 600),
+            false,
+            false,
         );
         let reqs = store.take_os_requests();
         let [OsRequest::DecodeImage { id: viewer_id, .. }] = reqs.as_slice() else {
@@ -5999,6 +6143,8 @@ mod tests {
             "image/png",
             (400, 300),
             (320, 240),
+            false,
+            false,
         );
         assert!(store.take_os_requests().is_empty());
         assert!(store.pending_decodes.is_empty());
@@ -6012,6 +6158,8 @@ mod tests {
             "image/png",
             (800, 600),
             (800, 600),
+            false,
+            false,
         );
         assert!(matches!(
             store.take_os_requests().as_slice(),
@@ -6074,6 +6222,8 @@ mod tests {
             "image/png",
             (160, 120),
             (160, 120),
+            false,
+            false,
         );
         let reqs = store.take_os_requests();
         let [OsRequest::DecodeImage { id: inline_id, .. }] = reqs.as_slice() else {
@@ -6114,6 +6264,8 @@ mod tests {
             "image/png",
             (480, 360),
             (480, 360),
+            false,
+            false,
         );
         let reqs = store.take_os_requests();
         let [OsRequest::DecodeImage { id: viewer_id, .. }] = reqs.as_slice() else {

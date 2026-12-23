@@ -132,6 +132,12 @@ pub fn route_key(
     KeyRoute::Engine
 }
 
+/// Returns `(loop_playback, muted)` for the `<video>` element: bridged `fi.mau.gif` clips
+/// loop silently with controls still visible so the user can pause or unmute.
+pub const fn loop_and_mute(gif_loop: bool) -> (bool, bool) {
+    (gif_loop, gif_loop)
+}
+
 /// Picks the overlay control index to focus when `focusin` lands outside the modal dialog
 /// (`0` for forward traversal / default, `len - 1` after `Shift+Tab`).
 pub fn reclaim_focus_index(len: usize, shift_tab: bool) -> Option<usize> {
@@ -585,5 +591,11 @@ mod tests {
             }),
             None
         );
+    }
+
+    #[test]
+    fn mau_gif_loop_and_mute_flags() {
+        assert_eq!(loop_and_mute(true), (true, true));
+        assert_eq!(loop_and_mute(false), (false, false));
     }
 }

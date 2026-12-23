@@ -213,7 +213,8 @@ body.mr-kbd-open {
   clip-path: var(--mr-avatars-clip, none);
 }
 #avatars .mr-avatar,
-#avatars canvas.mr-picture {
+#avatars canvas.mr-picture,
+#avatars .mr-picture-anim {
   position: absolute;
   left: 0;
   top: 0;
@@ -229,8 +230,27 @@ body.mr-kbd-open {
   user-select: none;
   -webkit-touch-callout: none;
 }
-#avatars .mr-avatar {
+#avatars .mr-avatar,
+#avatars .mr-picture-anim {
   overflow: hidden;
+}
+#avatars .mr-picture-anim.mr-picture-anim-loading {
+  opacity: 0;
+}
+#avatars .mr-picture-anim-img {
+  display: block;
+  width: 100%;
+  height: calc(var(--mr-cell-h, 1.2em) * var(--mr-av-total-h, var(--mr-av-h, 1)));
+  margin: 0;
+  margin-top: calc(var(--mr-cell-h, 1.2em) * var(--mr-av-skip, 0) * -1);
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  object-fit: contain;
+  pointer-events: none;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
 }
 #avatars .mr-avatar-img {
   display: block;

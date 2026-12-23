@@ -560,6 +560,8 @@ impl VideoOut {
             dom::log_kind("the video could not be readied");
             return;
         };
+        self.player.set_loop(false);
+        self.player.set_muted(false);
         set_metadata_title(Some(video::TITLE));
         self.set_source(&silent, None, None);
         match self.player.play() {
@@ -578,6 +580,7 @@ impl VideoOut {
         id: u64,
         bytes: Vec<u8>,
         mime: &str,
+        gif_loop: bool,
     ) -> Option<VideoUpdate> {
         let blob = blob_from_bytes(&bytes, mime);
         drop(bytes);
@@ -596,6 +599,9 @@ impl VideoOut {
                 event: VideoEvent::Unsupported,
             });
         };
+        let (loop_on, muted) = video::loop_and_mute(gif_loop);
+        self.player.set_loop(loop_on);
+        self.player.set_muted(muted);
         set_metadata_title(Some(video::TITLE));
         self.set_source(&url, Some(url.clone()), Some(blob));
         self.start(shell, generation)
@@ -844,6 +850,8 @@ impl VideoOut {
 
     fn unload(&self, audio_active: bool) {
         let _ = self.player.pause();
+        self.player.set_loop(false);
+        self.player.set_muted(false);
         let _ = self.player.class_list().add_1("mr-video-hidden");
         if self.player.has_attribute("src") {
             let _ = self.player.remove_attribute("src");

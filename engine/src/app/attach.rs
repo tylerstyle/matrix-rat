@@ -2124,6 +2124,7 @@ mod tests {
             )),
             audio: None,
             mime: None,
+            gif_loop: false,
         });
         app.rooms[0].messages.push(file);
         app.timeline.selected = Some(3);

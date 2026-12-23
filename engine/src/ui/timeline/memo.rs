@@ -844,12 +844,14 @@ fn hash_file(file: &Attachment, h: &mut impl Hasher) {
         source,
         audio,
         mime: _,
+        gif_loop,
     } = file;
     key.hash(h);
     name.hash(h);
     size.hash(h);
     discriminant(kind).hash(h);
     hash_source(source, h);
+    gif_loop.hash(h);
     match audio.as_deref() {
         None => 0u8.hash(h),
         Some(AudioMeta {
@@ -1230,6 +1232,7 @@ mod tests {
                 mime: None,
             })),
             mime: None,
+            gif_loop: false,
         });
         let mut poll = message("d1", "dave", "📊 Lunch?");
         poll.poll = Some(PollInfo {

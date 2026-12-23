@@ -30,6 +30,9 @@ pub struct Inline<'a> {
     pub size: (u16, u16),
     /// Whether this thumbnail represents a playable video (draws a play badge).
     pub play_mark: bool,
+    /// Whether this thumbnail represents a bridged looping GIF video (`fi.mau.gif == true`;
+    /// draws `" GIF "` instead of `" ▶ "`).
+    pub gif_loop: bool,
     /// A popup is open on top of the timeline.
     pub covered: bool,
 }
@@ -51,25 +54,34 @@ pub fn draw_inline(frame: &mut Frame, images: &mut ImageStore, theme: &Theme, in
         skip,
         size,
         play_mark,
+        gif_loop,
         covered,
     } = inline;
     images.request(info);
     if images.place_inline_picture(&info.key, area, skip, size.1, play_mark, covered) {
-        // Render fallback placeholder first (a video's with its play mark) so occlusion/verify
-        // restoration brings back the framed label (or the blurred preview) instead of blank
-        // cells, then clear to the row background sentinel.
+        // Render fallback placeholder first (a video's with its play or GIF mark) so
+        // occlusion/verify restoration brings back the framed label (or the blurred
+        // preview) instead of blank cells, then clear to the row background sentinel.
         placeholder(frame, images, theme, &inline, None);
-        if play_mark {
+        if gif_loop {
+            draw_gif_loop_mark(frame, theme, area, area.bottom().saturating_sub(1));
+        } else if play_mark {
             draw_play_mark(frame, theme, area, area.bottom().saturating_sub(1));
         }
         let guard = clear_browser_cells(frame, theme, area, true, None);
         images.set_last_picture_guard(guard);
-        images.set_last_picture_plays(info, false);
+        if gif_loop {
+            images.set_last_picture_gif_badge();
+        } else {
+            images.set_last_picture_plays(info, false);
+        }
         return;
     }
     if covered && images.is_inline_picture_bitmap_ready(&info.key) {
         placeholder(frame, images, theme, &inline, None);
-        if play_mark {
+        if gif_loop {
+            draw_gif_loop_mark(frame, theme, area, area.bottom().saturating_sub(1));
+        } else if play_mark {
             draw_play_mark(frame, theme, area, area.bottom().saturating_sub(1));
         }
         return;
@@ -92,7 +104,7 @@ pub fn draw_inline(frame: &mut Frame, images: &mut ImageStore, theme: &Theme, in
                 images.sent_inline(&info.key, area.x, area.y);
             }
             // A video's preview picture is no picture that plays by itself.
-            if !play_mark {
+            if !play_mark && !gif_loop {
                 badge = images.motion_drawn(info, false, size, covered);
             }
         }
@@ -103,7 +115,9 @@ pub fn draw_inline(frame: &mut Frame, images: &mut ImageStore, theme: &Theme, in
     }
     let covered = images.rows_covered(&info.key, size).unwrap_or(size.1);
     let row = badge_row(area, skip, covered);
-    if play_mark {
+    if gif_loop {
+        draw_gif_loop_mark(frame, theme, area, row);
+    } else if play_mark {
         draw_play_mark(frame, theme, area, row);
     }
     let text = match badge {
@@ -147,6 +161,16 @@ fn draw_play_mark(frame: &mut Frame, theme: &Theme, area: Rect, row: u16) {
         frame
             .buffer_mut()
             .set_stringn(area.x + 1, row, " ▶ ", 3, theme.style(Role::UnreadBadge));
+    }
+}
+
+/// The " GIF " badge of a bridged silent looping video (`fi.mau.gif == true`) thumbnail
+/// in `area`, in place of " ▶ " where it is at least 6 by 2 cells.
+fn draw_gif_loop_mark(frame: &mut Frame, theme: &Theme, area: Rect, row: u16) {
+    if area.height >= 2 && area.width >= 6 {
+        frame
+            .buffer_mut()
+            .set_stringn(area.x + 1, row, " GIF ", 5, theme.style(Role::UnreadBadge));
     }
 }
 
@@ -1033,6 +1057,7 @@ mod tests {
                         skip,
                         size: (16, 5),
                         play_mark: true,
+                        gif_loop: false,
                         covered: false,
                     };
                     draw_inline(frame, &mut app.images, &theme, inline);
@@ -1079,6 +1104,7 @@ mod tests {
                         size: (area.width, area.height),
                         play_mark: false,
                         covered: false,
+                        gif_loop: false,
                     };
                     draw_inline(frame, images, &theme, inline);
                 }
@@ -1187,6 +1213,7 @@ mod tests {
             size: (20, 7),
             play_mark,
             covered: false,
+            gif_loop: false,
         };
         for graphics in [kitty(), crate::images::Graphics::halfblocks()] {
             let mut images = ImageStore::new(graphics);
@@ -1232,6 +1259,7 @@ mod tests {
                 size: (20, 7),
                 play_mark: false,
                 covered: false,
+                gif_loop: false,
             };
             let buffer = frame_with(&mut images, &theme, inline);
             let whole = usize::from(20 * height);
@@ -1256,6 +1284,7 @@ mod tests {
                 size,
                 play_mark: false,
                 covered: false,
+                gif_loop: false,
             };
             let buffer = frame_with(&mut images, &theme, inline);
             assert_eq!(row_of(&buffer, area, 0), first);
@@ -1283,6 +1312,7 @@ mod tests {
                 size: (20, 7),
                 play_mark: false,
                 covered: false,
+                gif_loop: false,
             };
             let buffer = frame_with(images, &theme, inline);
             (
@@ -1323,6 +1353,7 @@ mod tests {
             size: (20, 7),
             play_mark: false,
             covered: false,
+            gif_loop: false,
         };
         let mut images = ImageStore::new(crate::images::Graphics::halfblocks());
         let mut theme = Theme::builtin(DEFAULT_THEME).unwrap();
@@ -1365,6 +1396,7 @@ mod tests {
                         size: (20, 6),
                         play_mark: false,
                         covered,
+                        gif_loop: false,
                     };
                     draw_inline(frame, &mut app.images, &app.theme, inline);
                     if let Some(over) = over {
@@ -1389,6 +1421,8 @@ mod tests {
             mime: "image/png",
             original: (320, 240),
             target: (320, 240),
+            moves: false,
+            from_full: false,
         });
         let requests = app.take_os_requests();
         let [crate::app::OsRequest::DecodeImage { id, .. }] = requests.as_slice() else {
@@ -1474,6 +1508,7 @@ mod tests {
                     )),
                     audio: None,
                     mime: None,
+                    gif_loop: false,
                 });
             }
             let mut app = app_with(kitty(), message);
@@ -1514,6 +1549,7 @@ mod tests {
             )),
             audio: None,
             mime: None,
+            gif_loop: false,
         });
         video.body = "🎞  clip.mp4 · 4 kB".into();
         let mut app = app_with(kitty(), video);
@@ -1839,6 +1875,7 @@ mod tests {
             )),
             audio: None,
             mime: None,
+            gif_loop: false,
         });
         app.rooms = vec![room];
         app.active = 0;
@@ -1859,6 +1896,8 @@ mod tests {
                 mime: "image/png",
                 original: size,
                 target: size,
+                moves: false,
+                from_full: false,
             });
             let requests = app.take_os_requests();
             let [OsRequest::DecodeImage { id, .. }] = requests.as_slice() else {
@@ -2551,6 +2590,7 @@ mod tests {
                     size: (20, 6),
                     play_mark: true,
                     covered: false,
+                    gif_loop: false,
                 };
                 draw_inline(frame, &mut app.images, &app.theme, inline);
             })
@@ -2566,6 +2606,8 @@ mod tests {
             mime: "image/png",
             original: (360, 180),
             target: (360, 180),
+            moves: false,
+            from_full: false,
         });
         let os_reqs = app.take_os_requests();
         let [crate::app::OsRequest::DecodeImage { id, .. }] = os_reqs.as_slice() else {
@@ -2602,6 +2644,7 @@ mod tests {
                     size: (20, 6),
                     play_mark: true,
                     covered: false,
+                    gif_loop: false,
                 };
                 draw_inline(frame, &mut app.images, &app.theme, inline);
                 verify(frame, &mut app);
@@ -2633,6 +2676,7 @@ mod tests {
                     size: (20, 6),
                     play_mark: true,
                     covered: false,
+                    gif_loop: false,
                 };
                 draw_inline(frame, &mut app.images, &app.theme, inline);
                 frame.buffer_mut()[(20, 7)].set_symbol("↓");
@@ -2656,6 +2700,7 @@ mod tests {
                     size: (20, 6),
                     play_mark: false,
                     covered: false,
+                    gif_loop: false,
                 };
                 draw_inline(frame, &mut app.images, &app.theme, inline);
                 crate::ui::add_overlay_cutout(frame, &mut app, Rect::new(10, 4, 15, 5));
@@ -2674,6 +2719,7 @@ mod tests {
                     size: (20, 6),
                     play_mark: false,
                     covered: false,
+                    gif_loop: false,
                 };
                 draw_inline(frame, &mut app.images, &app.theme, inline);
                 crate::ui::add_overlay_cutout(frame, &mut app, Rect::new(4, 2, 20, 6));
@@ -2694,6 +2740,7 @@ mod tests {
                     size: (20, 6),
                     play_mark: true,
                     covered: false,
+                    gif_loop: false,
                 };
                 draw_inline(frame, &mut app.images, &app.theme, inline);
             })
@@ -2710,6 +2757,7 @@ mod tests {
                     size: (20, 6),
                     play_mark: true,
                     covered: false,
+                    gif_loop: false,
                 };
                 draw_inline(frame, &mut app.images, &app.theme, inline);
             })
@@ -2740,6 +2788,8 @@ mod tests {
             mime: "image/jpeg",
             original: (800, 600),
             target: (800, 600),
+            moves: false,
+            from_full: false,
         });
         let os_reqs = app.take_os_requests();
         let [crate::app::OsRequest::DecodeImage { id, .. }] = os_reqs.as_slice() else {
@@ -2810,6 +2860,8 @@ mod tests {
             mime: "image/png",
             original: (450, 200),
             target: (450, 200),
+            moves: false,
+            from_full: false,
         });
         let os_reqs = app.take_os_requests();
         let [crate::app::OsRequest::DecodeImage { id, .. }] = os_reqs.as_slice() else {
@@ -2941,6 +2993,8 @@ mod tests {
             mime: "image/png",
             original: (360, 120),
             target: (360, 120),
+            moves: false,
+            from_full: false,
         });
         let [crate::app::OsRequest::DecodeImage { id, .. }] = app.take_os_requests()[..] else {
             panic!("expected DecodeImage");
@@ -2958,6 +3012,7 @@ mod tests {
                     size: (12, 4),
                     play_mark: false,
                     covered: false,
+                    gif_loop: false,
                 };
                 draw_inline(frame, &mut app.images, &theme, inline);
                 // Cut out right half legitimately; overwrite cell (2, 2) outside cutout.
@@ -3251,6 +3306,7 @@ mod tests {
                         size: full_size,
                         play_mark: false,
                         covered: false,
+                        gif_loop: false,
                     },
                 );
             })
@@ -3292,6 +3348,7 @@ mod tests {
                         size: full_size,
                         play_mark: false,
                         covered: false,
+                        gif_loop: false,
                     },
                 );
             })

@@ -89,37 +89,60 @@ impl DprWatchState {
     }
 }
 
-/// Stable key for reusing a `<canvas class="mr-picture">` across frames (such as scrolling
-/// a room timeline). Moving a whole picture across grid cells updates only CSS custom
-/// properties without redrawing, while changing the visible clip slice, play-mark state,
-/// viewer kind, or reloading an evicted bitmap repaints cleanly.
+/// Stable key for reusing a `<canvas class="mr-picture">` or animated
+/// `<div class="mr-picture mr-picture-anim"><img>` across frames (such as scrolling a room
+/// timeline). For still `<canvas>` slots, moving across grid cells updates only CSS custom
+/// properties while changing the visible clip slice recreates the band. For playing
+/// animated slots, the clip slice and still bitmap ID are normalized out of the key so
+/// scrolling past an edge or evicting/reloading the still bitmap keeps the playing `<img>`
+/// mounted and updates only CSS custom properties.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PictureCanvasKey {
     pub id: u64,
+    pub anim_id: Option<u64>,
     pub skip: u16,
     pub area_rows: u16,
     pub total_rows: u16,
     pub play_mark: bool,
+    pub gif_badge: bool,
+    pub playing: bool,
     pub is_viewer: bool,
     pub occurrence: u16,
 }
 
-/// Grid-cell geometry of one placed picture `<canvas>`.
+/// Animation eligibility context supplied by the browser shell on each frame.
+#[derive(Clone, Copy)]
+pub struct AnimContext<'a> {
+    pub allowed: bool,
+    pub rev: u64,
+    pub has_anim: &'a dyn Fn(u64) -> bool,
+}
+
+/// Grid-cell geometry and vertical clip slice of one placed picture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PictureGeometry {
     pub x: u16,
     pub y: u16,
     pub w: u16,
     pub h: u16,
+    pub skip: u16,
+    pub total_rows: u16,
 }
 
 impl PictureGeometry {
     pub const fn from_placement(p: PicturePlacement) -> Self {
+        let total_rows = if p.total_rows < p.height {
+            p.height
+        } else {
+            p.total_rows
+        };
         Self {
             x: p.x,
             y: p.y,
             w: p.width,
             h: p.height,
+            skip: p.skip,
+            total_rows,
         }
     }
 }
@@ -203,6 +226,66 @@ pub fn play_badge(
         w,
         h,
         radius: (h * 0.3).min(w * 0.25),
+    })
+}
+
+/// Whether a `" GIF "` badge should be painted into the bottom-right corner of the
+/// visible picture canvas: true when the bottom row is visible and the box is at least
+/// `7×2` cells (enough room beside the corner margin without crowding small stickers).
+pub const fn gif_badge_visible(skip: u16, width: u16, height: u16, total_rows: u16) -> bool {
+    let total = if total_rows < height {
+        height
+    } else {
+        total_rows
+    };
+    height >= 2 && width >= 7 && skip.saturating_add(height) >= total
+}
+
+/// A picture's `" GIF "` badge on its backing canvas, in canvas pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GifBadge {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    pub radius: f64,
+    pub font_px: f64,
+}
+
+/// Minimum `" GIF "` badge size in canvas pixels.
+const GIF_BADGE_MIN: (f64, f64) = (24.0, 10.0);
+
+/// Bottom-right `" GIF "` badge geometry matching [`play_badge`]'s safety bounds so a
+/// tiny thumbnail whose event declares a large box never panics.
+pub fn gif_badge_rect(
+    geom: PictureGeometry,
+    scale: BackingScale,
+    rects: PictureBandRects,
+) -> Option<GifBadge> {
+    let canvas_w = f64::from(rects.canvas_w);
+    let canvas_h = f64::from(rects.canvas_h);
+    let (max_w, max_h) = (canvas_w * 0.65, canvas_h * 0.5);
+    if geom.w == 0 || geom.h == 0 || max_w < GIF_BADGE_MIN.0 || max_h < GIF_BADGE_MIN.1 {
+        return None;
+    }
+    let cw = f64::from(scale.cell_w()).max(1.0);
+    let ch = f64::from(scale.cell_h()).max(1.0);
+    let dpr = scale.dpr();
+    let sx = canvas_w / (f64::from(geom.w) * cw * dpr);
+    let sy = canvas_h / (f64::from(geom.h) * ch * dpr);
+
+    let w = (cw * 4.5 * dpr * sx).clamp(GIF_BADGE_MIN.0, max_w);
+    let h = (ch * dpr * sy).clamp(GIF_BADGE_MIN.1, max_h);
+    let margin_x = (cw * 0.6 * dpr * sx).min(canvas_w - w);
+    let margin_y = (ch * 0.25 * dpr * sy).min(canvas_h - h);
+    let right_edge = (rects.dx + rects.dw).min(canvas_w);
+    Some(GifBadge {
+        x: (right_edge - w - margin_x).clamp(0.0, canvas_w - w),
+        y: (canvas_h - h - margin_y).max(0.0),
+        w,
+        h,
+        radius: (h * 0.3).min(w * 0.25),
+        font_px: (h * 0.62).clamp(7.0, 24.0),
     })
 }
 
@@ -463,15 +546,25 @@ pub fn placed_without_failed(
     }
 }
 
-/// Maps a frame's picture placements to unique [`PictureCanvasKey`]s and [`PictureGeometry`]s.
-pub fn keyed_slots(placements: &[PicturePlacement]) -> Vec<(PictureCanvasKey, PictureGeometry)> {
+/// Maps a frame's picture placements to unique [`PictureCanvasKey`]s, [`PictureGeometry`]s,
+/// and the underlying still `bitmap_id` (kept separate because playing slots normalize `id`
+/// out of [`PictureCanvasKey`]).
+pub fn keyed_slots(
+    placements: &[PicturePlacement],
+    animate_allowed: bool,
+    viewer_zoomed: bool,
+    has_anim: &dyn Fn(u64) -> bool,
+) -> Vec<(PictureCanvasKey, PictureGeometry, u64)> {
     #[derive(Hash, PartialEq, Eq)]
     struct Base {
         id: u64,
+        anim_id: Option<u64>,
         skip: u16,
         area_rows: u16,
         total_rows: u16,
         play_mark: bool,
+        gif_badge: bool,
+        playing: bool,
         is_viewer: bool,
     }
     let mut seen: HashMap<Base, u16> = HashMap::with_capacity(placements.len());
@@ -481,13 +574,26 @@ pub fn keyed_slots(placements: &[PicturePlacement]) -> Vec<(PictureCanvasKey, Pi
             PictureKind::Inline { play_mark } => (play_mark, false),
             PictureKind::Viewer => (false, true),
         };
+        let playing = animate_allowed
+            && p.plays
+            && (!is_viewer || !viewer_zoomed)
+            && p.anim_id.is_some_and(has_anim);
+        let gif_badge = !playing && p.gif_badge;
         let total_rows = p.total_rows.max(p.height);
+        let (key_id, key_anim_id, key_skip, key_area_rows, key_total_rows) = if playing {
+            (0, p.anim_id, 0, 0, 0)
+        } else {
+            (p.id, None, p.skip, p.height, total_rows)
+        };
         let base = Base {
-            id: p.id,
-            skip: p.skip,
-            area_rows: p.height,
-            total_rows,
+            id: key_id,
+            anim_id: key_anim_id,
+            skip: key_skip,
+            area_rows: key_area_rows,
+            total_rows: key_total_rows,
             play_mark,
+            gif_badge,
+            playing,
             is_viewer,
         };
         let count = seen.entry(base).or_insert(0);
@@ -495,15 +601,19 @@ pub fn keyed_slots(placements: &[PicturePlacement]) -> Vec<(PictureCanvasKey, Pi
         *count = count.saturating_add(1);
         out.push((
             PictureCanvasKey {
-                id: p.id,
-                skip: p.skip,
-                area_rows: p.height,
-                total_rows,
+                id: key_id,
+                anim_id: key_anim_id,
+                skip: key_skip,
+                area_rows: key_area_rows,
+                total_rows: key_total_rows,
                 play_mark,
+                gif_badge,
+                playing,
                 is_viewer,
                 occurrence,
             },
             PictureGeometry::from_placement(p),
+            p.id,
         ));
     }
     out
@@ -514,29 +624,23 @@ pub fn keyed_slots(placements: &[PicturePlacement]) -> Vec<(PictureCanvasKey, Pi
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct PictureDiff {
     pub remove: Vec<PictureCanvasKey>,
-    pub create: Vec<(PictureCanvasKey, PictureGeometry)>,
-    pub update: Vec<(PictureCanvasKey, PictureGeometry)>,
+    pub create: Vec<(PictureCanvasKey, PictureGeometry, u64)>,
+    pub update: Vec<(PictureCanvasKey, PictureGeometry, u64)>,
 }
 
-/// Computes minimal DOM changes between `last_placements` and `next_placements`.
-/// Returns `None` when placements are identical so steady frames do zero DOM work.
-pub fn diff_placements(
-    last_placements: &[PicturePlacement],
+/// Computes minimal DOM changes between `active_keys` and `next_slots`.
+pub fn diff_slots(
     active_keys: &HashSet<PictureCanvasKey>,
-    next_placements: &[PicturePlacement],
-) -> Option<PictureDiff> {
-    if last_placements == next_placements {
-        return None;
-    }
-    let next_slots = keyed_slots(next_placements);
+    next_slots: Vec<(PictureCanvasKey, PictureGeometry, u64)>,
+) -> PictureDiff {
     let mut keep = HashSet::with_capacity(next_slots.len());
     let mut diff = PictureDiff::default();
-    for (key, geom) in next_slots {
+    for (key, geom, still_id) in next_slots {
         keep.insert(key);
         if active_keys.contains(&key) {
-            diff.update.push((key, geom));
+            diff.update.push((key, geom, still_id));
         } else {
-            diff.create.push((key, geom));
+            diff.create.push((key, geom, still_id));
         }
     }
     for &key in active_keys {
@@ -544,7 +648,7 @@ pub fn diff_placements(
             diff.remove.push(key);
         }
     }
-    Some(diff)
+    diff
 }
 
 /// Minimal view of [`App`] needed by [`PictureSlots`] (implemented by [`App`] in
@@ -579,11 +683,13 @@ impl PictureHost for App {
 pub trait PictureSlotOps<S> {
     fn geometry(slot: &S) -> PictureGeometry;
     fn backing(slot: &S) -> (u32, u32);
+    fn still_id(slot: &S) -> u64;
     fn apply_geometry(&mut self, slot: &mut S, geom: PictureGeometry);
     fn create<H: PictureHost>(
         &mut self,
         host: &H,
         key: PictureCanvasKey,
+        still_id: u64,
         geom: PictureGeometry,
         scale: BackingScale,
         viewer_transform: ViewerTransform,
@@ -597,6 +703,8 @@ pub trait PictureSlotOps<S> {
         scale: BackingScale,
         viewer_transform: ViewerTransform,
     ) -> bool;
+    fn release_backing_ids(&mut self, _slot: &mut S, _ids: &[u64]) {}
+    fn set_pinned_anims(&mut self, _anim_ids: &[u64]) {}
     fn destroy(&mut self, slot: S);
 }
 
@@ -618,6 +726,9 @@ pub fn needs_repaint<H: PictureHost>(
     current: (u32, u32),
     ctx: RepaintContext,
 ) -> bool {
+    if key.playing {
+        return false;
+    }
     if key.is_viewer && ctx.transform_changed {
         return true;
     }
@@ -625,7 +736,14 @@ pub fn needs_repaint<H: PictureHost>(
         key.play_mark && play_mark_visible(key.skip, geom.w, geom.h, key.total_rows);
     let had_play_mark =
         key.play_mark && play_mark_visible(key.skip, prev_geom.w, prev_geom.h, key.total_rows);
-    if has_play_mark != had_play_mark || (ctx.theme_changed && has_play_mark) {
+    let has_gif_badge =
+        key.gif_badge && gif_badge_visible(key.skip, geom.w, geom.h, key.total_rows);
+    let had_gif_badge =
+        key.gif_badge && gif_badge_visible(key.skip, prev_geom.w, prev_geom.h, key.total_rows);
+    if has_play_mark != had_play_mark
+        || has_gif_badge != had_gif_badge
+        || (ctx.theme_changed && (has_play_mark || has_gif_badge))
+    {
         return true;
     }
     let Some((src_w, src_h)) = host.bitmap_size(key.id) else {
@@ -663,6 +781,11 @@ pub struct PictureSlots<S> {
     last_scale: Option<BackingScale>,
     last_theme_rev: Option<u64>,
     last_viewer_transform: ViewerTransform,
+    last_animate_allowed: bool,
+    last_anim_rev: u64,
+    last_viewer_zoomed: bool,
+    force_reconcile: bool,
+    last_pinned: Vec<u64>,
     slots: HashMap<PictureCanvasKey, S>,
 }
 
@@ -673,6 +796,11 @@ impl<S> Default for PictureSlots<S> {
             last_scale: None,
             last_theme_rev: None,
             last_viewer_transform: ViewerTransform::default(),
+            last_animate_allowed: false,
+            last_anim_rev: 0,
+            last_viewer_zoomed: false,
+            force_reconcile: false,
+            last_pinned: Vec::new(),
             slots: HashMap::new(),
         }
     }
@@ -687,16 +815,111 @@ impl<S> PictureSlots<S> {
         self.last_scale = None;
         self.last_theme_rev = None;
         self.last_viewer_transform = ViewerTransform::default();
+        self.last_animate_allowed = false;
+        self.last_anim_rev = 0;
+        self.last_viewer_zoomed = false;
+        self.force_reconcile = false;
+        self.last_pinned.clear();
     }
 
-    /// Immediately destroys every active picture `<canvas>` whose bitmap `id` is being
-    /// released (e.g. fast room leave) before closing its backing `ImageBitmap`.
+    fn update_pinned_anims<O: PictureSlotOps<S>>(
+        &mut self,
+        has_anim: &dyn Fn(u64) -> bool,
+        ops: &mut O,
+    ) {
+        // Pin every anim_id placed in this frame that has a blob, even when
+        // `animate_allowed == false` (M3: paused windows/dimmed popups must not evict
+        // visible GIFs in an endless refetch loop).
+        let mut next: Vec<u64> = self
+            .last_placements
+            .iter()
+            .filter_map(|p| p.anim_id.filter(|&aid| has_anim(aid)))
+            .collect();
+        next.sort_unstable();
+        next.dedup();
+        if next != self.last_pinned {
+            self.last_pinned = next;
+            ops.set_pinned_anims(&self.last_pinned);
+        }
+    }
+
+    /// Immediately destroys still `<canvas>` slots whose bitmap `id` is being released
+    /// (e.g. fast room leave) and clears matching backing canvases inside still-loading
+    /// animated slots, without tearing down playing `<img>` overlays backed by stable
+    /// `anim_id`s.
     pub fn release_ids<O: PictureSlotOps<S>>(&mut self, ids: &[u64], ops: &mut O) {
         if ids.is_empty() {
             return;
         }
-        self.destroy_slots_for_ids(ids, ops);
+        let doomed: Vec<PictureCanvasKey> = self
+            .slots
+            .keys()
+            .copied()
+            .filter(|k| !k.playing && ids.contains(&k.id))
+            .collect();
+        for key in doomed {
+            if let Some(slot) = self.slots.remove(&key) {
+                ops.destroy(slot);
+            }
+        }
+        for (key, slot) in &mut self.slots {
+            if key.playing {
+                ops.release_backing_ids(slot, ids);
+            }
+        }
         self.last_placements.retain(|p| !ids.contains(&p.id));
+        if !self.slots.is_empty() {
+            // A retained playing slot may have been dropped from `last_placements` when
+            // its still bitmap was released (e.g. room switch); force the next sync to
+            // reconcile even if `placements` is empty.
+            self.force_reconcile = true;
+        }
+    }
+
+    /// Destroys only animated `<img>` slots whose `anim_id` is in `anim_ids` (e.g. after
+    /// `AnimBlobCache` LRU eviction or `error`), forcing the next sync to fall back to
+    /// the still `<canvas>`.
+    pub fn release_anim_ids<O: PictureSlotOps<S>>(&mut self, anim_ids: &[u64], ops: &mut O) {
+        if anim_ids.is_empty() {
+            return;
+        }
+        let doomed: Vec<PictureCanvasKey> = self
+            .slots
+            .keys()
+            .copied()
+            .filter(|k| k.playing && k.anim_id.is_some_and(|aid| anim_ids.contains(&aid)))
+            .collect();
+        for key in doomed {
+            if let Some(slot) = self.slots.remove(&key) {
+                ops.destroy(slot);
+            }
+        }
+        let before = self.last_pinned.len();
+        self.last_pinned.retain(|aid| !anim_ids.contains(aid));
+        if self.last_pinned.len() != before {
+            ops.set_pinned_anims(&self.last_pinned);
+        }
+        self.last_placements.clear();
+        self.force_reconcile = true;
+    }
+
+    /// Destroys all currently mounted animated `<img>` slots immediately (e.g. on
+    /// `pagehide`), revoking every active `blob:` URL without dropping still canvases or
+    /// clearing pinned IDs (M3: paused visible placements remain pinned).
+    pub fn release_all_anims<O: PictureSlotOps<S>>(&mut self, ops: &mut O) {
+        let doomed: Vec<PictureCanvasKey> =
+            self.slots.keys().copied().filter(|k| k.playing).collect();
+        if doomed.is_empty() {
+            return;
+        }
+        for key in doomed {
+            if let Some(slot) = self.slots.remove(&key) {
+                ops.destroy(slot);
+            }
+        }
+        self.last_animate_allowed = false;
+        self.last_placements.clear();
+        self.force_reconcile = true;
     }
 
     /// Whether `dpr` differs from the backing scale last synced while at least one picture
@@ -725,9 +948,9 @@ impl<S> PictureSlots<S> {
         }
         let doomed: Vec<PictureCanvasKey> = self
             .slots
-            .keys()
-            .copied()
-            .filter(|k| ids.contains(&k.id))
+            .iter()
+            .filter(|(k, slot)| ids.contains(&k.id) || ids.contains(&O::still_id(slot)))
+            .map(|(&k, _)| k)
             .collect();
         for key in doomed {
             if let Some(slot) = self.slots.remove(&key) {
@@ -738,6 +961,7 @@ impl<S> PictureSlots<S> {
 
     /// Reconciles `host.picture_placements()` into `self.slots` and reports any failed or
     /// succeeded picture ids back to `host`.
+    #[expect(clippy::too_many_arguments, reason = "per-frame browser sync snapshot")]
     pub fn sync_with_host<H: PictureHost, O: PictureSlotOps<S>>(
         &mut self,
         host: &mut H,
@@ -745,9 +969,11 @@ impl<S> PictureSlots<S> {
         dpr: f64,
         theme_rev: u64,
         viewer_transform: ViewerTransform,
+        anim: AnimContext<'_>,
         ops: &mut O,
     ) -> Vec<u64> {
-        let (changed, failed) = self.sync(host, cell_size, dpr, theme_rev, viewer_transform, ops);
+        let (changed, failed) =
+            self.sync(host, cell_size, dpr, theme_rev, viewer_transform, anim, ops);
         if changed {
             for &id in &failed {
                 host.report_picture_canvas_failed(id);
@@ -759,6 +985,7 @@ impl<S> PictureSlots<S> {
         failed
     }
 
+    #[expect(clippy::too_many_arguments, reason = "per-frame browser sync snapshot")]
     fn sync<H: PictureHost, O: PictureSlotOps<S>>(
         &mut self,
         host: &H,
@@ -766,6 +993,7 @@ impl<S> PictureSlots<S> {
         dpr: f64,
         theme_rev: u64,
         viewer_transform: ViewerTransform,
+        anim: AnimContext<'_>,
         ops: &mut O,
     ) -> (bool, Vec<u64>) {
         let placements = host.picture_placements();
@@ -773,10 +1001,15 @@ impl<S> PictureSlots<S> {
         let scale_changed = self.last_scale != Some(scale);
         let theme_changed = self.last_theme_rev != Some(theme_rev);
         let transform_changed = self.last_viewer_transform != viewer_transform;
+        let viewer_zoomed = !viewer_transform.is_identity();
+        let anim_mode_changed = self.last_animate_allowed != anim.allowed
+            || self.last_anim_rev != anim.rev
+            || self.last_viewer_zoomed != viewer_zoomed;
         let has_viewer = self.slots.keys().any(|k| k.is_viewer);
-        let placements_same = self.last_placements == placements;
+        let placements_same = !self.force_reconcile && self.last_placements == placements;
         if placements_same
             && !scale_changed
+            && !anim_mode_changed
             && (!theme_changed || self.slots.is_empty())
             && (!transform_changed || !has_viewer)
         {
@@ -792,7 +1025,7 @@ impl<S> PictureSlots<S> {
             }
         };
 
-        if placements_same {
+        if placements_same && !anim_mode_changed {
             let keys: Vec<PictureCanvasKey> = self.slots.keys().copied().collect();
             for key in keys {
                 if failed.contains(&key.id) {
@@ -824,6 +1057,9 @@ impl<S> PictureSlots<S> {
             self.last_scale = Some(scale);
             self.last_theme_rev = Some(theme_rev);
             self.last_viewer_transform = viewer_transform;
+            self.last_animate_allowed = anim.allowed;
+            self.last_anim_rev = anim.rev;
+            self.last_viewer_zoomed = viewer_zoomed;
             if !failed.is_empty() {
                 self.last_placements = placed_without_failed(placements, &failed);
             }
@@ -831,20 +1067,16 @@ impl<S> PictureSlots<S> {
         }
 
         let active: HashSet<PictureCanvasKey> = self.slots.keys().copied().collect();
-        let Some(diff) = diff_placements(&self.last_placements, &active, placements) else {
-            self.last_scale = Some(scale);
-            self.last_theme_rev = Some(theme_rev);
-            self.last_viewer_transform = viewer_transform;
-            return (true, Vec::new());
-        };
+        let next_slots = keyed_slots(placements, anim.allowed, viewer_zoomed, anim.has_anim);
+        let diff = diff_slots(&active, next_slots);
 
         for key in diff.remove {
             if let Some(slot) = self.slots.remove(&key) {
                 ops.destroy(slot);
             }
         }
-        for (key, geom) in diff.update {
-            if failed.contains(&key.id) {
+        for (key, geom, still_id) in diff.update {
+            if failed.contains(&still_id) {
                 continue;
             }
             let prev = self.slots.get(&key).map(O::geometry);
@@ -873,18 +1105,18 @@ impl<S> PictureSlots<S> {
                     ops.repaint(slot, host, key, geom, scale, viewer_transform)
                 });
                 if !repainted {
-                    record_failed(&mut failed, key.id);
+                    record_failed(&mut failed, still_id);
                 }
             }
         }
-        for (key, geom) in diff.create {
-            if failed.contains(&key.id) {
+        for (key, geom, still_id) in diff.create {
+            if failed.contains(&still_id) {
                 continue;
             }
-            if let Some(slot) = ops.create(host, key, geom, scale, viewer_transform) {
+            if let Some(slot) = ops.create(host, key, still_id, geom, scale, viewer_transform) {
                 self.slots.insert(key, slot);
             } else {
-                record_failed(&mut failed, key.id);
+                record_failed(&mut failed, still_id);
             }
         }
 
@@ -892,7 +1124,12 @@ impl<S> PictureSlots<S> {
         self.last_scale = Some(scale);
         self.last_theme_rev = Some(theme_rev);
         self.last_viewer_transform = viewer_transform;
+        self.last_animate_allowed = anim.allowed;
+        self.last_anim_rev = anim.rev;
+        self.last_viewer_zoomed = viewer_zoomed;
         self.last_placements = placed_without_failed(placements, &failed);
+        self.force_reconcile = false;
+        self.update_pinned_anims(anim.has_anim, ops);
         (true, failed)
     }
 }
@@ -904,6 +1141,7 @@ mod tests {
     fn inline(id: u64, x: u16, y: u16, w: u16, h: u16, skip: u16, total: u16) -> PicturePlacement {
         PicturePlacement {
             id,
+            anim_id: None,
             x,
             y,
             width: w,
@@ -912,6 +1150,16 @@ mod tests {
             total_rows: total,
             kind: PictureKind::Inline { play_mark: false },
             plays: false,
+            gif_badge: false,
+        }
+    }
+
+    fn no_anim<'a>() -> AnimContext<'a> {
+        static NO: fn(u64) -> bool = |_| false;
+        AnimContext {
+            allowed: false,
+            rev: 0,
+            has_anim: &NO,
         }
     }
 
@@ -971,7 +1219,14 @@ mod tests {
     }
 
     fn geometry(w: u16, h: u16) -> PictureGeometry {
-        PictureGeometry { x: 0, y: 0, w, h }
+        PictureGeometry {
+            x: 0,
+            y: 0,
+            w,
+            h,
+            skip: 0,
+            total_rows: h,
+        }
     }
 
     #[test]
@@ -1070,6 +1325,7 @@ mod tests {
     struct FakeSlot {
         geom: PictureGeometry,
         backing: (u32, u32),
+        still_id: u64,
     }
 
     #[derive(Default)]
@@ -1079,6 +1335,7 @@ mod tests {
         geom_updates: usize,
         destroys: usize,
         fail_id: Option<u64>,
+        pinned_calls: Vec<Vec<u64>>,
     }
 
     impl PictureSlotOps<FakeSlot> for FakeOps {
@@ -1087,6 +1344,9 @@ mod tests {
         }
         fn backing(slot: &FakeSlot) -> (u32, u32) {
             slot.backing
+        }
+        fn still_id(slot: &FakeSlot) -> u64 {
+            slot.still_id
         }
         fn apply_geometry(&mut self, slot: &mut FakeSlot, geom: PictureGeometry) {
             if slot.geom != geom {
@@ -1098,23 +1358,25 @@ mod tests {
             &mut self,
             host: &H,
             key: PictureCanvasKey,
+            still_id: u64,
             geom: PictureGeometry,
             scale: BackingScale,
             viewer_transform: ViewerTransform,
         ) -> Option<FakeSlot> {
-            if self.fail_id == Some(key.id) {
+            if self.fail_id == Some(still_id) {
                 return None;
             }
-            let (sw, sh) = host.bitmap_size(key.id)?;
+            let (sw, sh) = host.bitmap_size(still_id)?;
             let r = if key.is_viewer {
                 viewer_zoomed_rects(sw, sh, geom.w, geom.h, scale, viewer_transform)?
             } else {
-                picture_band_rects(sw, sh, geom.w, geom.h, key.skip, key.total_rows, scale)?
+                picture_band_rects(sw, sh, geom.w, geom.h, geom.skip, geom.total_rows, scale)?
             };
             self.creates += 1;
             Some(FakeSlot {
                 geom,
                 backing: (r.canvas_w, r.canvas_h),
+                still_id,
             })
         }
         fn repaint<H: PictureHost>(
@@ -1126,22 +1388,25 @@ mod tests {
             scale: BackingScale,
             viewer_transform: ViewerTransform,
         ) -> bool {
-            if self.fail_id == Some(key.id) {
+            if self.fail_id == Some(slot.still_id) {
                 return false;
             }
-            let Some((sw, sh)) = host.bitmap_size(key.id) else {
+            let Some((sw, sh)) = host.bitmap_size(slot.still_id) else {
                 return false;
             };
             let Some(r) = (if key.is_viewer {
                 viewer_zoomed_rects(sw, sh, geom.w, geom.h, scale, viewer_transform)
             } else {
-                picture_band_rects(sw, sh, geom.w, geom.h, key.skip, key.total_rows, scale)
+                picture_band_rects(sw, sh, geom.w, geom.h, geom.skip, geom.total_rows, scale)
             }) else {
                 return false;
             };
             slot.backing = (r.canvas_w, r.canvas_h);
             self.repaints += 1;
             true
+        }
+        fn set_pinned_anims(&mut self, anim_ids: &[u64]) {
+            self.pinned_calls.push(anim_ids.to_vec());
         }
         fn destroy(&mut self, _slot: FakeSlot) {
             self.destroys += 1;
@@ -1161,13 +1426,13 @@ mod tests {
         let id = ViewerTransform::default();
 
         // Frame 1: create 1 slot.
-        slots.sync_with_host(&mut host, (9.0, 18.0), 1.0, 1, id, &mut ops);
+        slots.sync_with_host(&mut host, (9.0, 18.0), 1.0, 1, id, no_anim(), &mut ops);
         assert_eq!(slots.len(), 1);
         assert_eq!(ops.creates, 1);
         assert_eq!(host.succeeded, vec![10]);
 
         // Frame 2: steady frame -> 0 DOM operations.
-        slots.sync_with_host(&mut host, (9.0, 18.0), 1.0, 1, id, &mut ops);
+        slots.sync_with_host(&mut host, (9.0, 18.0), 1.0, 1, id, no_anim(), &mut ops);
         assert_eq!(
             (ops.creates, ops.repaints, ops.geom_updates, ops.destroys),
             (1, 0, 0, 0)
@@ -1175,7 +1440,7 @@ mod tests {
 
         // Frame 3: whole picture scrolled up 3 rows -> updates CSS vars only, 0 repaints.
         host.placements = vec![inline(10, 26, 7, 20, 8, 0, 8)];
-        slots.sync_with_host(&mut host, (9.0, 18.0), 1.0, 1, id, &mut ops);
+        slots.sync_with_host(&mut host, (9.0, 18.0), 1.0, 1, id, no_anim(), &mut ops);
         assert_eq!(
             (ops.creates, ops.repaints, ops.geom_updates, ops.destroys),
             (1, 0, 1, 0)
@@ -1183,7 +1448,7 @@ mod tests {
 
         // Frame 4: clipped at top (skip = 2, h = 6) -> key changes, recreates band.
         host.placements = vec![inline(10, 26, 1, 20, 6, 2, 8)];
-        slots.sync_with_host(&mut host, (9.0, 18.0), 1.0, 1, id, &mut ops);
+        slots.sync_with_host(&mut host, (9.0, 18.0), 1.0, 1, id, no_anim(), &mut ops);
         assert_eq!((ops.creates, ops.repaints, ops.destroys), (2, 0, 1));
 
         // Frame 5: duplicate picture 20 fails -> destroys ALL slots of id 20 and reports failure.
@@ -1192,7 +1457,7 @@ mod tests {
             inline(20, 26, 2, 20, 4, 0, 4),
             inline(20, 26, 10, 20, 4, 0, 4),
         ];
-        let failed = slots.sync_with_host(&mut host, (9.0, 18.0), 1.0, 1, id, &mut ops);
+        let failed = slots.sync_with_host(&mut host, (9.0, 18.0), 1.0, 1, id, no_anim(), &mut ops);
         assert_eq!(failed, vec![20]);
         assert_eq!(host.failed, vec![20]);
         assert_eq!(slots.len(), 0);
@@ -1315,6 +1580,7 @@ mod tests {
                 inline(10, 0, 0, 10, 5, 0, 5),
                 PicturePlacement {
                     id: 99,
+                    anim_id: None,
                     x: 1,
                     y: 1,
                     width: 20,
@@ -1323,6 +1589,7 @@ mod tests {
                     total_rows: 10,
                     kind: PictureKind::Viewer,
                     plays: false,
+                    gif_badge: false,
                 },
             ],
             sizes: HashMap::from([(10, (400, 300)), (99, (4000, 2000))]),
@@ -1335,6 +1602,7 @@ mod tests {
             2.0,
             1,
             ViewerTransform::default(),
+            no_anim(),
             &mut ops,
         );
         assert_eq!((ops.creates, ops.repaints), (2, 0));
@@ -1348,6 +1616,7 @@ mod tests {
                 pan_x_css: 0.0,
                 pan_y_css: 0.0,
             },
+            no_anim(),
             &mut ops,
         );
         assert_eq!((ops.creates, ops.repaints), (2, 1));
@@ -1367,7 +1636,7 @@ mod tests {
             succeeded: Vec::new(),
         };
         let ident = ViewerTransform::default();
-        slots.sync_with_host(&mut host, (9.0, 18.0), 2.0, 1, ident, &mut ops);
+        slots.sync_with_host(&mut host, (9.0, 18.0), 2.0, 1, ident, no_anim(), &mut ops);
         assert_eq!(slots.len(), 2);
         assert_eq!(ops.destroys, 0);
 
@@ -1380,7 +1649,7 @@ mod tests {
 
         // Next frame only carries remaining picture 20: steady, zero extra DOM churn.
         host.placements = vec![inline(20, 26, 10, 20, 6, 0, 6)];
-        slots.sync_with_host(&mut host, (9.0, 18.0), 2.0, 1, ident, &mut ops);
+        slots.sync_with_host(&mut host, (9.0, 18.0), 2.0, 1, ident, no_anim(), &mut ops);
         assert_eq!((ops.creates, ops.destroys), (2, 1));
 
         // Re-entering a room that places 10 again creates it cleanly.
@@ -1388,9 +1657,561 @@ mod tests {
             inline(10, 26, 2, 20, 6, 0, 6),
             inline(20, 26, 10, 20, 6, 0, 6),
         ];
-        slots.sync_with_host(&mut host, (9.0, 18.0), 2.0, 1, ident, &mut ops);
+        slots.sync_with_host(&mut host, (9.0, 18.0), 2.0, 1, ident, no_anim(), &mut ops);
         assert_eq!(slots.len(), 2);
         assert_eq!(ops.creates, 3);
+    }
+
+    #[test]
+    fn gif_badge_geometry_fits_or_is_left_out_and_playing_swaps_cleanly() {
+        let scale = BackingScale::new(9.0, 18.0, 2.0);
+        // Tiny thumbnail declared large never panics.
+        let tiny = picture_band_rects(8, 8, 40, 12, 0, 12, scale).unwrap();
+        assert_eq!(gif_badge_rect(geometry(40, 12), scale, tiny), None);
+        // Ordinary animated thumbnail gets a bottom-right GIF badge.
+        let normal = picture_band_rects(320, 180, 40, 12, 0, 12, scale).unwrap();
+        assert!(gif_badge_visible(0, 40, 12, 12));
+        let badge = gif_badge_rect(geometry(40, 12), scale, normal).expect("gif badge");
+        assert!(badge.w >= 24.0 && badge.h >= 10.0);
+        assert!(badge.x + badge.w <= f64::from(normal.canvas_w) + 1e-9);
+        assert!(badge.y + badge.h <= f64::from(normal.canvas_h) + 1e-9);
+
+        // Playing flips cleanly on focus/hidden, anim_rev, and viewer zoom without churn on steady frames.
+        let mut slots = PictureSlots::default();
+        let mut ops = FakeOps::default();
+        let mut host = FakeHost {
+            placements: vec![PicturePlacement {
+                id: 77,
+                anim_id: Some(770),
+                x: 1,
+                y: 1,
+                width: 20,
+                height: 10,
+                skip: 0,
+                total_rows: 10,
+                kind: PictureKind::Viewer,
+                plays: true,
+                gif_badge: false,
+            }],
+            sizes: HashMap::from([(77, (240, 160))]),
+            failed: Vec::new(),
+            succeeded: Vec::new(),
+        };
+        let has_blob = |aid: u64| aid == 770;
+        let ident = ViewerTransform::default();
+        let anim_on = AnimContext {
+            allowed: true,
+            rev: 1,
+            has_anim: &has_blob,
+        };
+        slots.sync_with_host(&mut host, (9.0, 18.0), 1.0, 1, ident, anim_on, &mut ops);
+        assert_eq!((ops.creates, ops.destroys), (1, 0));
+        assert!(slots.slots.keys().all(|k| k.playing));
+
+        // Steady frame -> zero DOM operations.
+        slots.sync_with_host(&mut host, (9.0, 18.0), 1.0, 1, ident, anim_on, &mut ops);
+        assert_eq!((ops.creates, ops.destroys, ops.repaints), (1, 0, 0));
+
+        // Zoom in viewer -> swaps animated slot back to still canvas.
+        let zoomed = ViewerTransform {
+            scale: 2.0,
+            pan_x_css: 0.0,
+            pan_y_css: 0.0,
+        };
+        slots.sync_with_host(&mut host, (9.0, 18.0), 1.0, 1, zoomed, anim_on, &mut ops);
+        assert_eq!((ops.creates, ops.destroys), (2, 1));
+        assert!(slots.slots.keys().all(|k| !k.playing));
+
+        // Return to 1x -> swaps back to animated slot.
+        slots.sync_with_host(&mut host, (9.0, 18.0), 1.0, 1, ident, anim_on, &mut ops);
+        assert_eq!((ops.creates, ops.destroys), (3, 2));
+        assert!(slots.slots.keys().all(|k| k.playing));
+
+        // Background/hidden -> destroys animated slot, mounts still canvas.
+        let anim_off = AnimContext {
+            allowed: false,
+            rev: 1,
+            has_anim: &has_blob,
+        };
+        slots.sync_with_host(&mut host, (9.0, 18.0), 1.0, 1, ident, anim_off, &mut ops);
+        assert_eq!((ops.creates, ops.destroys), (4, 3));
+        assert!(slots.slots.keys().all(|k| !k.playing));
+
+        // Re-allow -> animates again; release_all_anims tears down cleanly.
+        slots.sync_with_host(&mut host, (9.0, 18.0), 1.0, 1, ident, anim_on, &mut ops);
+        assert!(slots.slots.keys().all(|k| k.playing));
+        slots.release_all_anims(&mut ops);
+        assert_eq!(slots.len(), 0);
+    }
+
+    #[test]
+    fn release_anim_ids_remounts_still_canvas_when_anim_rev_already_bumped() {
+        let mut slots = PictureSlots::default();
+        let mut ops = FakeOps::default();
+        let mut host = FakeHost {
+            placements: vec![PicturePlacement {
+                id: 88,
+                anim_id: Some(880),
+                x: 1,
+                y: 1,
+                width: 20,
+                height: 10,
+                skip: 0,
+                total_rows: 10,
+                kind: PictureKind::Inline { play_mark: false },
+                plays: true,
+                gif_badge: false,
+            }],
+            sizes: HashMap::from([(88, (240, 160))]),
+            failed: Vec::new(),
+            succeeded: Vec::new(),
+        };
+        let ident = ViewerTransform::default();
+        let has_88 = |aid: u64| aid == 880;
+        slots.sync_with_host(
+            &mut host,
+            (9.0, 18.0),
+            1.0,
+            1,
+            ident,
+            AnimContext {
+                allowed: true,
+                rev: 5,
+                has_anim: &has_88,
+            },
+            &mut ops,
+        );
+        assert_eq!((ops.creates, ops.destroys), (1, 0));
+        assert!(
+            slots
+                .slots
+                .keys()
+                .all(|k| k.anim_id == Some(880) && k.playing)
+        );
+
+        // Mimic `BitmapStore::insert_anim_blob` bumping `anim_rev` 5 -> 6 and evicting 880.
+        slots.release_anim_ids(&[880], &mut ops);
+        assert_eq!(slots.len(), 0);
+        assert_eq!(ops.destroys, 1);
+
+        let no_88 = |_aid: u64| false;
+        slots.sync_with_host(
+            &mut host,
+            (9.0, 18.0),
+            1.0,
+            1,
+            ident,
+            AnimContext {
+                allowed: true,
+                rev: 6,
+                has_anim: &no_88,
+            },
+            &mut ops,
+        );
+        assert_eq!(slots.len(), 1);
+        assert_eq!(ops.creates, 2);
+        assert!(slots.slots.keys().any(|k| k.id == 88 && !k.playing));
+    }
+
+    #[test]
+    fn release_all_anims_remounts_all_placements_as_still_when_disallowed() {
+        let mut slots = PictureSlots::default();
+        let mut ops = FakeOps::default();
+        let mut host = FakeHost {
+            placements: vec![
+                PicturePlacement {
+                    id: 1,
+                    anim_id: Some(101),
+                    x: 1,
+                    y: 1,
+                    width: 20,
+                    height: 8,
+                    skip: 0,
+                    total_rows: 8,
+                    kind: PictureKind::Inline { play_mark: false },
+                    plays: true,
+                    gif_badge: false,
+                },
+                PicturePlacement {
+                    id: 2,
+                    anim_id: Some(102),
+                    x: 1,
+                    y: 10,
+                    width: 20,
+                    height: 8,
+                    skip: 0,
+                    total_rows: 8,
+                    kind: PictureKind::Inline { play_mark: false },
+                    plays: true,
+                    gif_badge: false,
+                },
+            ],
+            sizes: HashMap::from([(1, (240, 160)), (2, (240, 160))]),
+            failed: Vec::new(),
+            succeeded: Vec::new(),
+        };
+        let ident = ViewerTransform::default();
+        let has_both = |aid: u64| aid == 101 || aid == 102;
+        slots.sync_with_host(
+            &mut host,
+            (9.0, 18.0),
+            1.0,
+            1,
+            ident,
+            AnimContext {
+                allowed: true,
+                rev: 3,
+                has_anim: &has_both,
+            },
+            &mut ops,
+        );
+        assert_eq!(slots.len(), 2);
+        assert!(slots.slots.keys().all(|k| k.playing));
+
+        slots.release_all_anims(&mut ops);
+        assert_eq!(slots.len(), 0);
+        assert_eq!(ops.destroys, 2);
+
+        slots.sync_with_host(
+            &mut host,
+            (9.0, 18.0),
+            1.0,
+            1,
+            ident,
+            AnimContext {
+                allowed: false,
+                rev: 3,
+                has_anim: &has_both,
+            },
+            &mut ops,
+        );
+        assert_eq!(slots.len(), 2);
+        assert_eq!(ops.creates, 4);
+        assert!(slots.slots.keys().any(|k| k.id == 1 && !k.playing));
+        assert!(slots.slots.keys().any(|k| k.id == 2 && !k.playing));
+    }
+
+    #[test]
+    fn playing_slot_reuses_across_clipped_scroll_rows_and_bitmap_reload() {
+        let mut slots = PictureSlots::default();
+        let mut ops = FakeOps::default();
+        let mut host = FakeHost {
+            placements: vec![PicturePlacement {
+                id: 10,
+                anim_id: Some(500),
+                x: 4,
+                y: 0,
+                width: 20,
+                height: 8,
+                skip: 0,
+                total_rows: 8,
+                kind: PictureKind::Inline { play_mark: false },
+                plays: true,
+                gif_badge: false,
+            }],
+            sizes: HashMap::from([(10, (240, 160)), (11, (240, 160))]),
+            failed: Vec::new(),
+            succeeded: Vec::new(),
+        };
+        let ident = ViewerTransform::default();
+        let has_500 = |aid: u64| aid == 500;
+        let anim = AnimContext {
+            allowed: true,
+            rev: 1,
+            has_anim: &has_500,
+        };
+
+        // Initial mount creates 1 slot and pins anim_id 500.
+        slots.sync_with_host(&mut host, (9.0, 18.0), 1.0, 1, ident, anim, &mut ops);
+        assert_eq!((ops.creates, ops.destroys, ops.geom_updates), (1, 0, 0));
+        assert_eq!(ops.pinned_calls, vec![vec![500]]);
+
+        // Steady frame: zero extra pin updates or DOM work.
+        slots.sync_with_host(&mut host, (9.0, 18.0), 1.0, 1, ident, anim, &mut ops);
+        assert_eq!(ops.pinned_calls.len(), 1);
+
+        // Scroll row-by-row across the top edge (skip 1..6, height 7..2) and bottom edge.
+        for skip in 1..=6u16 {
+            let h = 8 - skip;
+            host.placements[0].skip = skip;
+            host.placements[0].height = h;
+            slots.sync_with_host(&mut host, (9.0, 18.0), 1.0, 1, ident, anim, &mut ops);
+        }
+        assert_eq!((ops.creates, ops.destroys), (1, 0));
+        assert_eq!(ops.geom_updates, 6);
+        assert_eq!(ops.pinned_calls.len(), 1);
+
+        // Bottom clip edge (skip = 0, height = 7..2, y moving down).
+        for h in (2..=7u16).rev() {
+            host.placements[0].skip = 0;
+            host.placements[0].y = 20 - h;
+            host.placements[0].height = h;
+            slots.sync_with_host(&mut host, (9.0, 18.0), 1.0, 1, ident, anim, &mut ops);
+        }
+        assert_eq!((ops.creates, ops.destroys), (1, 0));
+        assert_eq!(ops.geom_updates, 12);
+
+        // Releasing still bitmap 10 and reloading as bitmap 11 keeps the playing slot alive.
+        slots.release_ids(&[10], &mut ops);
+        assert_eq!(slots.len(), 1);
+        assert_eq!((ops.creates, ops.destroys), (1, 0));
+        host.placements[0].id = 11;
+        slots.sync_with_host(&mut host, (9.0, 18.0), 1.0, 1, ident, anim, &mut ops);
+        assert_eq!((ops.creates, ops.destroys), (1, 0));
+
+        // Room switch releases bitmap 11 and next frame has empty placements: must destroy
+        // the retained playing slot and unpin anim_id 500 even though `last_placements` was
+        // emptied by `release_ids`.
+        slots.release_ids(&[11], &mut ops);
+        host.placements.clear();
+        slots.sync_with_host(&mut host, (9.0, 18.0), 1.0, 1, ident, anim, &mut ops);
+        assert_eq!(slots.len(), 0);
+        assert_eq!((ops.creates, ops.destroys), (1, 1));
+        assert_eq!(ops.pinned_calls.last(), Some(&vec![]));
+    }
+
+    #[test]
+    fn paused_placements_stay_pinned_and_avoid_evict_refetch_loop() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        use crate::bitmaps::AnimBlobCache;
+
+        // 1. With `allowed: false`, placed anim_ids with blobs stay pinned, and
+        //    `release_all_anims` leaves pins intact.
+        let mut slots = PictureSlots::default();
+        let mut ops = FakeOps::default();
+        let mut host = FakeHost {
+            placements: vec![
+                PicturePlacement {
+                    id: 1,
+                    anim_id: Some(101),
+                    x: 1,
+                    y: 1,
+                    width: 20,
+                    height: 8,
+                    skip: 0,
+                    total_rows: 8,
+                    kind: PictureKind::Inline { play_mark: false },
+                    plays: true,
+                    gif_badge: false,
+                },
+                PicturePlacement {
+                    id: 2,
+                    anim_id: Some(102),
+                    x: 1,
+                    y: 10,
+                    width: 20,
+                    height: 8,
+                    skip: 0,
+                    total_rows: 8,
+                    kind: PictureKind::Inline { play_mark: false },
+                    plays: true,
+                    gif_badge: false,
+                },
+                PicturePlacement {
+                    id: 3,
+                    anim_id: Some(103),
+                    x: 1,
+                    y: 19,
+                    width: 20,
+                    height: 8,
+                    skip: 0,
+                    total_rows: 8,
+                    kind: PictureKind::Inline { play_mark: false },
+                    plays: false,
+                    gif_badge: true,
+                },
+            ],
+            sizes: HashMap::from([(1, (240, 160)), (2, (240, 160)), (3, (240, 160))]),
+            failed: Vec::new(),
+            succeeded: Vec::new(),
+        };
+        let has_101_102 = |aid: u64| aid == 101 || aid == 102;
+        let ident = ViewerTransform::default();
+        slots.sync_with_host(
+            &mut host,
+            (9.0, 18.0),
+            1.0,
+            1,
+            ident,
+            AnimContext {
+                allowed: true,
+                rev: 1,
+                has_anim: &has_101_102,
+            },
+            &mut ops,
+        );
+        assert_eq!(ops.pinned_calls, vec![vec![101, 102]]);
+        slots.release_all_anims(&mut ops);
+        assert_eq!(
+            ops.pinned_calls,
+            vec![vec![101, 102]],
+            "release_all_anims must leave pins intact"
+        );
+        slots.sync_with_host(
+            &mut host,
+            (9.0, 18.0),
+            1.0,
+            1,
+            ident,
+            AnimContext {
+                allowed: false,
+                rev: 1,
+                has_anim: &has_101_102,
+            },
+            &mut ops,
+        );
+        assert_eq!(
+            ops.pinned_calls,
+            vec![vec![101, 102]],
+            "allowed: false must keep placed anim_ids with blobs pinned"
+        );
+
+        // 2. 50-frame paused loop with real AnimBlobCache(3, 1000) and 4 placed GIFs:
+        //    pinned placed IDs refuse eviction so requests stay bounded at 4 (zero loop).
+        struct PinnedOps {
+            cache: Rc<RefCell<AnimBlobCache<()>>>,
+            inner: FakeOps,
+        }
+        impl PictureSlotOps<FakeSlot> for PinnedOps {
+            fn geometry(slot: &FakeSlot) -> PictureGeometry {
+                slot.geom
+            }
+            fn backing(slot: &FakeSlot) -> (u32, u32) {
+                slot.backing
+            }
+            fn still_id(slot: &FakeSlot) -> u64 {
+                slot.still_id
+            }
+            fn apply_geometry(&mut self, slot: &mut FakeSlot, geom: PictureGeometry) {
+                self.inner.apply_geometry(slot, geom);
+            }
+            fn create<H: PictureHost>(
+                &mut self,
+                host: &H,
+                key: PictureCanvasKey,
+                still_id: u64,
+                geom: PictureGeometry,
+                scale: BackingScale,
+                viewer_transform: ViewerTransform,
+            ) -> Option<FakeSlot> {
+                self.inner
+                    .create(host, key, still_id, geom, scale, viewer_transform)
+            }
+            fn repaint<H: PictureHost>(
+                &mut self,
+                slot: &mut FakeSlot,
+                host: &H,
+                key: PictureCanvasKey,
+                geom: PictureGeometry,
+                scale: BackingScale,
+                viewer_transform: ViewerTransform,
+            ) -> bool {
+                self.inner
+                    .repaint(slot, host, key, geom, scale, viewer_transform)
+            }
+            fn set_pinned_anims(&mut self, anim_ids: &[u64]) {
+                self.cache.borrow_mut().set_pinned(anim_ids);
+            }
+            fn destroy(&mut self, slot: FakeSlot) {
+                self.inner.destroy(slot);
+            }
+        }
+
+        let cache = Rc::new(RefCell::new(AnimBlobCache::with_limits(3, 1000)));
+        let mut paused_slots = PictureSlots::default();
+        let mut paused_ops = PinnedOps {
+            cache: Rc::clone(&cache),
+            inner: FakeOps::default(),
+        };
+        let mut paused_host = FakeHost {
+            placements: (1..=4u64)
+                .map(|i| PicturePlacement {
+                    id: i,
+                    anim_id: Some(i * 100),
+                    x: 1,
+                    y: (i as u16) * 5,
+                    width: 20,
+                    height: 4,
+                    skip: 0,
+                    total_rows: 4,
+                    kind: PictureKind::Inline { play_mark: false },
+                    plays: false,
+                    gif_badge: true,
+                })
+                .collect(),
+            sizes: HashMap::from([
+                (1, (240, 160)),
+                (2, (240, 160)),
+                (3, (240, 160)),
+                (4, (240, 160)),
+            ]),
+            failed: Vec::new(),
+            succeeded: Vec::new(),
+        };
+        let mut no_room = HashSet::new();
+        let mut total_requests = 0usize;
+        for _ in 0..50 {
+            let rev = cache.borrow().rev();
+            let present: Vec<u64> = paused_host
+                .placements
+                .iter()
+                .filter_map(|p| p.anim_id.filter(|&aid| cache.borrow().contains(aid)))
+                .collect();
+            for p in &mut paused_host.placements {
+                let has = p.anim_id.is_some_and(|aid| present.contains(&aid));
+                p.plays = has;
+                p.gif_badge = !has;
+            }
+            let has_in_cache = |aid: u64| present.contains(&aid);
+            paused_slots.sync_with_host(
+                &mut paused_host,
+                (9.0, 18.0),
+                1.0,
+                1,
+                ident,
+                AnimContext {
+                    allowed: false,
+                    rev,
+                    has_anim: &has_in_cache,
+                },
+                &mut paused_ops,
+            );
+            let mut to_fetch = Vec::new();
+            for p in &paused_host.placements {
+                let aid = p.anim_id.unwrap();
+                if !cache.borrow().contains(aid) && !no_room.contains(&aid) {
+                    to_fetch.push(aid);
+                }
+            }
+            if let Some(&aid) = to_fetch.first() {
+                total_requests += 1;
+                let outcome = cache.borrow_mut().insert(aid, (), 100);
+                if !outcome.evicted.is_empty() {
+                    paused_slots.release_anim_ids(&outcome.evicted, &mut paused_ops);
+                    no_room.clear();
+                }
+                if !outcome.stored {
+                    no_room.insert(aid);
+                }
+            }
+        }
+        assert_eq!(cache.borrow().len(), 3);
+        assert_eq!(total_requests, 4);
+        assert!(cache.borrow().contains(100));
+        assert!(cache.borrow().contains(200));
+        assert!(cache.borrow().contains(300));
+        assert!(!cache.borrow().contains(400));
+        assert!(no_room.contains(&400));
+        assert_eq!(
+            paused_host
+                .placements
+                .iter()
+                .filter(|p| !p.plays && p.gif_badge)
+                .count(),
+            1
+        );
     }
 
     #[test]

@@ -124,6 +124,7 @@ fn markup_app() -> App {
                 )),
                 audio: None,
                 mime: None,
+                gif_loop: false,
             }),
             ..message(3, "<img src=x onerror=alert(1)>.txt")
         },

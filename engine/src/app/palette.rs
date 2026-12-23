@@ -1036,6 +1036,7 @@ mod tests {
             )),
             audio: None,
             mime: None,
+            gif_loop: false,
         });
         assert!(app.can_save());
         app.on_event(ctrl_p());

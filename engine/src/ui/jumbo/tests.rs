@@ -140,6 +140,7 @@ fn only_plain_text_messages_are_drawn_big() {
             )),
             audio: None,
             mime: None,
+            gif_loop: false,
         }),
         ..party()
     };

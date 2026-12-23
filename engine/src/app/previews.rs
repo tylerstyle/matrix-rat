@@ -225,6 +225,7 @@ mod tests {
             )),
             audio: None,
             mime: None,
+            gif_loop: false,
         });
         let (mut app, mut terminal, mut commands) = app_with(
             vec![

@@ -3,9 +3,9 @@ source: engine/src/ui/mod.rs
 expression: speed_v
 ---
 " ╭ Settings ───────────────────────────╮ "
-"╭│   Skin tone                       ▲ │╮"
-"││     ◂ 👋 Default ▸                  ││" Hidden by multi-width symbols: [(10, " ")]
+"╭│     ◂ 👋 Default ▸                ▲ │╮" Hidden by multi-width symbols: [(10, " ")]
 "││   Big emoji             ● on        ││"
+"││   Animated pictures     ◂ auto ▸    ││"
 "││ Behaviour                           ││"
 "││   Esc closes the chat   ● on        ││"
 "││   Enter on phones                   ││"

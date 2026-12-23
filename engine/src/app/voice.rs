@@ -3282,6 +3282,7 @@ mod tests {
             )),
             audio: None,
             mime: Some("video/mp4".to_owned()),
+            gif_loop: false,
         };
         let (handle, _cmds) = crate::matrix::MatrixHandle::for_test();
         app.matrix = Some(handle);
