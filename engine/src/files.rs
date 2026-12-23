@@ -68,6 +68,8 @@ pub use write::NewFile;
 pub use write::remove_active_partials_bounded;
 #[cfg(not(target_family = "wasm"))]
 pub use write::remove_leftovers;
+#[cfg(not(target_family = "wasm"))]
+pub(crate) use write::{partial_name, register_partial, unregister_partial};
 // The browser saves through its downloads only (`SaveTo::Download`).
 #[cfg(not(target_family = "wasm"))]
 pub use write::write_new;
