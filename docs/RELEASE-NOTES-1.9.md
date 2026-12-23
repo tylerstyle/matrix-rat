@@ -111,6 +111,10 @@ used it.
   agent refused their messages. That is now completed, or it says that nothing was verified.
   "Verified" also appears only once your server has stored it. **If somebody you verified is not
   shown as verified, please verify once more.**
+- **Your recovery key and the browser's password manager** (browser app). If you logged in with a
+  password and typed the recovery key next, Chrome could offer to save the key as a password.
+  The key has a field of its own now. **If you ever tapped "Save" there, delete that entry in
+  your password manager.**
 - **Log in with the browser:**
   - servers with Tuwunel's own login service refused matrix-rat;
   - on servers like matrix.org the session could end after a restart, because it was saved as
