@@ -39,6 +39,7 @@
 pub mod audio;
 pub mod avatars;
 pub mod bitmaps;
+pub mod emoji;
 pub mod field;
 pub mod files;
 pub mod keybar;
@@ -68,6 +69,8 @@ mod backdrop_dom;
 mod bench;
 #[cfg(target_family = "wasm")]
 mod dom;
+#[cfg(target_family = "wasm")]
+mod emoji_dom;
 #[cfg(target_family = "wasm")]
 mod field_dom;
 #[cfg(target_family = "wasm")]

@@ -237,6 +237,12 @@ body {
 #avatars .mr-avatar-room {
   border-radius: 22%;
 }
+#avatars .mr-avatar-emote {
+  border-radius: 0;
+}
+#avatars .mr-avatar-emote .mr-avatar-img {
+  object-fit: contain;
+}
 /* Vertically clipped 2-line room preview avatars: keep the visible outer corners rounded
    and cut the scrolled-out edge flat. */
 #avatars .mr-avatar-user.mr-avatar-clip-bottom {
@@ -586,6 +592,412 @@ body {
 #file-picker {
   display: none;
 }
+/* Native HTML Quick-React Pill and Emoji Picker Overlay (z-index: 5, above #backdrop
+   and #field, below #video-overlay at 6 and #overlay at 10). Dynamic coordinates come
+   strictly from CSSOM custom properties (--mr-qr-*, --mr-ep-*); zero inline style=. */
+#quick-react-pill {
+  position: absolute;
+  left: var(--mr-qr-left, 8px);
+  top: var(--mr-qr-top, 8px);
+  z-index: 5;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px 6px;
+  max-width: calc(100% - 12px);
+  box-sizing: border-box;
+  background: var(--mr-surface);
+  color: var(--mr-fg);
+  border: 1.5px solid var(--mr-primary);
+  border-radius: 999px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+  touch-action: manipulation;
+  -webkit-user-select: none;
+  user-select: none;
+}
+#quick-react-pill[hidden] {
+  display: none;
+}
+.mr-qr-slot,
+.mr-qr-more {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--mr-fg);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  font-family: "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla", sans-serif;
+  touch-action: manipulation;
+}
+.mr-qr-slot {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  font-size: 19px;
+}
+.mr-qr-slot:hover,
+.mr-qr-slot.selected {
+  background: var(--mr-surface-high);
+  border-color: var(--mr-primary);
+}
+.mr-qr-div {
+  width: 1px;
+  height: 20px;
+  background: var(--mr-outline);
+  margin: 0 2px;
+}
+.mr-qr-more {
+  height: 30px;
+  min-width: 32px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border-color: var(--mr-outline);
+  background: var(--mr-surface-high);
+  color: var(--mr-primary);
+  font-family: inherit;
+  font-size: 15px;
+  font-weight: bold;
+}
+.mr-qr-more:hover,
+.mr-qr-more.selected {
+  background: var(--mr-primary);
+  color: var(--mr-on-primary);
+  border-color: var(--mr-primary);
+}
+@media (pointer: coarse) {
+  .mr-qr-slot {
+    width: 44px;
+    height: 44px;
+    font-size: 22px;
+  }
+  .mr-qr-more {
+    min-width: 44px;
+    height: 40px;
+    font-size: 18px;
+  }
+}
+
+#emoji-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  box-sizing: border-box;
+  background: transparent;
+  outline: none;
+  touch-action: manipulation;
+  overscroll-behavior: contain;
+}
+#emoji-overlay[hidden] {
+  display: none;
+}
+#emoji-panel {
+  position: absolute;
+  left: var(--mr-ep-left, 8px);
+  top: var(--mr-ep-top, 8px);
+  width: min(396px, calc(100% - 16px));
+  height: min(430px, calc(100% - 16px));
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  box-sizing: border-box;
+  background: var(--mr-surface);
+  color: var(--mr-fg);
+  border: 1px solid var(--mr-outline);
+  border-radius: 14px;
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.52);
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, Ubuntu, sans-serif;
+}
+.mr-ep-handle {
+  display: none;
+  justify-content: center;
+  padding: 8px 0 2px;
+  flex: none;
+}
+.mr-ep-handle-bar {
+  width: 38px;
+  height: 4px;
+  border-radius: 99px;
+  background: var(--mr-outline);
+}
+#emoji-head {
+  order: 1;
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--mr-outline);
+}
+#emoji-search {
+  flex: 1 1 auto;
+  min-width: 0;
+  box-sizing: border-box;
+  height: 34px;
+  padding: 0 12px;
+  border: 1px solid var(--mr-outline);
+  border-radius: 999px;
+  background: var(--mr-bg);
+  color: var(--mr-fg);
+  font: inherit;
+  font-size: 16px;
+  outline: none;
+  -webkit-appearance: none;
+  appearance: none;
+}
+#emoji-search:focus {
+  border-color: var(--mr-primary);
+}
+#emoji-search::placeholder {
+  color: var(--mr-muted);
+}
+#emoji-close {
+  flex: none;
+  border: 0;
+  border-radius: 999px;
+  padding: 6px 12px;
+  background: var(--mr-primary);
+  color: var(--mr-on-primary);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+#emoji-tabs {
+  order: 2;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-around;
+  gap: 2px;
+  padding: 3px 6px 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+  background: var(--mr-surface);
+  border-bottom: 1px solid var(--mr-outline);
+}
+#emoji-tabs::-webkit-scrollbar {
+  display: none;
+}
+.mr-ep-tab {
+  position: relative;
+  flex: 1 0 auto;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--mr-muted);
+  padding: 5px 5px 6px;
+  font-size: 16px;
+  font-family: "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla", sans-serif;
+  line-height: 1;
+  cursor: pointer;
+  border-radius: 6px 6px 0 0;
+  touch-action: manipulation;
+}
+.mr-ep-tab:hover {
+  background: var(--mr-surface-high);
+  color: var(--mr-fg);
+}
+.mr-ep-tab.active {
+  color: var(--mr-primary);
+  border-bottom-color: var(--mr-primary);
+  background: color-mix(in srgb, var(--mr-primary) 12%, transparent);
+}
+#emoji-scroll {
+  position: relative;
+  order: 3;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 0 10px 10px;
+  background: var(--mr-bg);
+  scrollbar-color: var(--mr-outline) transparent;
+  scrollbar-width: thin;
+}
+.mr-ep-section {
+  display: block;
+}
+.mr-ep-sec-head {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 2px 5px;
+  margin-bottom: 4px;
+  background: var(--mr-bg);
+  border-bottom: 1px solid var(--mr-surface-high);
+  color: var(--mr-muted);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+.mr-ep-pack-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border: 1px solid var(--mr-outline);
+  border-radius: 999px;
+  background: var(--mr-surface);
+  color: var(--mr-muted);
+  font: inherit;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0;
+  text-transform: none;
+  cursor: pointer;
+}
+.mr-ep-pack-toggle.on {
+  border-color: var(--mr-primary);
+  background: color-mix(in srgb, var(--mr-primary) 16%, transparent);
+  color: var(--mr-fg);
+}
+.mr-ep-pack-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--mr-muted);
+}
+.mr-ep-pack-toggle.on .mr-ep-pack-dot {
+  background: #98bb6c;
+}
+.mr-ep-grid {
+  display: grid;
+  grid-template-columns: repeat(8, 1fr);
+  gap: 4px;
+  margin-bottom: 8px;
+}
+.mr-ep-cell {
+  border: 0;
+  background: transparent;
+  color: var(--mr-fg);
+  border-radius: 8px;
+  aspect-ratio: 1 / 1;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 22px;
+  font-family: "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla", sans-serif;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.mr-ep-cell:hover {
+  background: var(--mr-surface-high);
+}
+.mr-ep-cell.selected {
+  background: color-mix(in srgb, var(--mr-primary) 18%, transparent);
+  box-shadow: inset 0 0 0 1.5px var(--mr-primary);
+}
+.mr-ep-emote-img {
+  width: 78%;
+  height: 78%;
+  display: block;
+  object-fit: contain;
+  pointer-events: none;
+}
+.mr-ep-custom-fb {
+  font-family: "MatrixRatMono", monospace;
+  font-size: 11px;
+  font-weight: bold;
+  color: var(--mr-muted);
+  text-transform: uppercase;
+}
+.mr-ep-empty {
+  margin: 24px 0;
+  text-align: center;
+  color: var(--mr-muted);
+  font-size: 13px;
+}
+#emoji-footer {
+  order: 4;
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 30px;
+  padding: 4px 10px;
+  background: var(--mr-surface);
+  border-top: 1px solid var(--mr-outline);
+  font-size: 12px;
+  color: var(--mr-muted);
+}
+.mr-ep-foot-glyph {
+  font-size: 16px;
+  font-family: "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla", sans-serif;
+  flex: none;
+}
+.mr-ep-foot-name {
+  color: var(--mr-fg);
+  font-weight: 600;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mr-ep-foot-code {
+  margin-left: auto;
+  font-family: "MatrixRatMono", monospace;
+  font-size: 11px;
+  color: var(--mr-muted);
+  flex: none;
+}
+
+/* Phone bottom sheet mode (coarse pointer or viewport width < 600px). */
+#emoji-overlay.mr-ep-sheet #emoji-panel {
+  left: 0;
+  right: 0;
+  top: auto;
+  bottom: var(--mr-ep-bottom, 0px);
+  width: 100%;
+  height: min(74%, 560px);
+  border-left: 0;
+  border-right: 0;
+  border-bottom: 0;
+  border-radius: 18px 18px 0 0;
+}
+#emoji-overlay.mr-ep-sheet .mr-ep-handle {
+  display: flex;
+}
+#emoji-overlay.mr-ep-sheet #emoji-tabs {
+  order: 4;
+  border-bottom: 0;
+  border-top: 1px solid var(--mr-outline);
+  padding: 5px 6px calc(6px + env(safe-area-inset-bottom, 0px));
+}
+#emoji-overlay.mr-ep-sheet .mr-ep-tab {
+  min-height: 40px;
+  font-size: 19px;
+  border-bottom: 0;
+  border-top: 2px solid transparent;
+  border-radius: 0 0 6px 6px;
+}
+#emoji-overlay.mr-ep-sheet .mr-ep-tab.active {
+  border-top-color: var(--mr-primary);
+}
+#emoji-overlay.mr-ep-sheet #emoji-footer {
+  display: none;
+}
+#emoji-overlay.mr-ep-sheet .mr-ep-grid {
+  grid-template-columns: repeat(7, 1fr);
+  gap: 5px;
+}
+#emoji-overlay.mr-ep-sheet .mr-ep-cell {
+  font-size: 26px;
+  min-height: 42px;
+}
+#emoji-overlay.mr-ep-sheet #emoji-close {
+  min-height: 38px;
+  padding: 0 14px;
+}
+
 /* Browser video overlay over #term/#avatars (z-index: 6, below #overlay at 10). Bottom
    inset follows --mr-video-bottom (set via CSSOM style.setProperty from the engine's
    reserved phone key-bar rows) so the key bar stays visible and tappable underneath. */

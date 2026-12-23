@@ -161,6 +161,7 @@ pub(crate) struct AvatarDownscaleJob<P> {
     pub payload: P,
     pub byte_len: usize,
     pub original: (u32, u32),
+    pub crop: bool,
 }
 
 /// Strict concurrency-1, count- and byte-bounded queue for `OsRequest::DownscaleAvatar`
@@ -477,6 +478,7 @@ pub(crate) fn enqueue_avatar_job<P>(
     id: u64,
     byte_len: usize,
     original: (u32, u32),
+    crop: bool,
     is_pending: impl FnMut(u64) -> bool,
     make_payload: impl FnOnce() -> Option<P>,
 ) -> Result<(), matrix_rat_engine::engine::AvatarScaleError> {
@@ -492,6 +494,7 @@ pub(crate) fn enqueue_avatar_job<P>(
             payload,
             byte_len,
             original,
+            crop,
         })
         .map_err(|_| AvatarScaleError::RetryLater)
 }
@@ -597,6 +600,19 @@ pub fn needs_rescale(actual: (u32, u32), target: (u32, u32)) -> bool {
 /// Computes the exact aspect-preserving dimensions fitting `actual` inside `target`.
 pub fn rescale_size(actual: (u32, u32), target: (u32, u32)) -> (u32, u32) {
     fit_within(actual, target)
+}
+
+/// Scales `(src_w, src_h)` to fit within `max_side × max_side` while preserving aspect
+/// ratio and never upscaling smaller images.
+pub fn fit_dimensions(src_w: u32, src_h: u32, max_side: u32) -> (u32, u32) {
+    let cap = max_side.max(1);
+    if src_w == 0 || src_h == 0 {
+        return (1, 1);
+    }
+    if src_w <= cap && src_h <= cap {
+        return (src_w, src_h);
+    }
+    fit_within((src_w, src_h), (cap, cap))
 }
 
 #[cfg(target_family = "wasm")]
@@ -918,18 +934,25 @@ mod dom_impl {
         }
     }
 
-    /// Decodes an oversized (`> 512×512`), padded (`> 64 KiB`), or animated avatar `Blob`
-    /// via [`decode_blob_bitmap`] (zero wasm bytes held while queued; `images N1`),
-    /// center-crops it to a square `96×96` offscreen `<canvas>`, and encodes compact static
-    /// PNG bytes so the `<img>` layer never binds a multi-megapixel or animated texture to
-    /// a tiny sidebar slot.
+    /// Decodes an oversized (`> 512×512`), padded (`> 64 KiB`), or animated avatar/emote
+    /// `Blob` via [`decode_blob_bitmap`] (zero wasm bytes held while queued; `images N1`),
+    /// either center-cropping square to `96×96` (`crop = true`, avatars) or scaling to fit
+    /// within `128×128` preserving aspect ratio (`crop = false`, custom emoji), and
+    /// encodes compact static PNG bytes.
     pub(crate) async fn downscale_avatar_blob(
         blob: Blob,
         original: (u32, u32),
+        crop: bool,
     ) -> Result<(Vec<u8>, &'static str), matrix_rat_engine::engine::AvatarScaleError> {
         use matrix_rat_engine::engine::AvatarScaleError;
         const AVATAR_SIDE: u32 = 96;
-        let bitmap = decode_blob_bitmap(&blob, original, (AVATAR_SIDE * 2, AVATAR_SIDE * 2))
+        const EMOTE_SIDE: u32 = 128;
+        let decode_max = if crop {
+            AVATAR_SIDE * 2
+        } else {
+            EMOTE_SIDE * 2
+        };
+        let bitmap = decode_blob_bitmap(&blob, original, (decode_max, decode_max))
             .await
             .map_err(DecodeBlobError::into_avatar_scale_error)?;
         drop(blob);
@@ -941,17 +964,21 @@ mod dom_impl {
         if bw == 0 || bh == 0 {
             return Err(AvatarScaleError::Failed);
         }
-        let side = bw.min(bh);
-        let sx = (bw - side) / 2;
-        let sy = (bh - side) / 2;
-        let out = side.clamp(1, AVATAR_SIDE);
+        let (sx, sy, sw, sh, dw, dh) = if crop {
+            let side = bw.min(bh);
+            let out = side.clamp(1, AVATAR_SIDE);
+            ((bw - side) / 2, (bh - side) / 2, side, side, out, out)
+        } else {
+            let (out_w, out_h) = super::fit_dimensions(bw, bh, EMOTE_SIDE);
+            (0, 0, bw, bh, out_w, out_h)
+        };
         let canvas = dom::document()
             .and_then(|doc| doc.create_element("canvas").ok())
             .and_then(|el| el.dyn_into::<HtmlCanvasElement>().ok())
             .ok_or(AvatarScaleError::RetryLater)?;
         scratch.canvas = Some(canvas.clone());
-        canvas.set_width(out);
-        canvas.set_height(out);
+        canvas.set_width(dw);
+        canvas.set_height(dh);
         let drew = (|| -> Option<()> {
             let ctx: CanvasRenderingContext2d = canvas.get_context("2d").ok()??.dyn_into().ok()?;
             ctx.set_image_smoothing_enabled(true);
@@ -964,12 +991,12 @@ mod dom_impl {
                 &scratch.source,
                 f64::from(sx),
                 f64::from(sy),
-                f64::from(side),
-                f64::from(side),
+                f64::from(sw),
+                f64::from(sh),
                 0.0,
                 0.0,
-                f64::from(out),
-                f64::from(out),
+                f64::from(dw),
+                f64::from(dh),
             )
             .ok()
         })();
@@ -1071,6 +1098,15 @@ mod tests {
     }
 
     #[test]
+    fn fit_dimensions_preserves_aspect_ratio_without_upscaling() {
+        assert_eq!(fit_dimensions(200, 100, 128), (128, 64));
+        assert_eq!(fit_dimensions(100, 200, 128), (64, 128));
+        assert_eq!(fit_dimensions(64, 32, 128), (64, 32));
+        assert_eq!(fit_dimensions(128, 128, 128), (128, 128));
+        assert_eq!(fit_dimensions(0, 100, 128), (1, 1));
+    }
+
+    #[test]
     fn decode_queue_cancel_prunes_pending_and_marks_active() {
         let mut queue = DecodeQueue::default();
         for id in [1, 2, 3, 4] {
@@ -1159,6 +1195,7 @@ mod tests {
                     payload: vec![id as u8; 1024],
                     byte_len: 1024,
                     original: (1024, 1024),
+                    crop: true,
                 })
                 .expect("under cap");
         }
@@ -1186,6 +1223,7 @@ mod tests {
                 payload: vec![4; 64],
                 byte_len: 64,
                 original: (96, 96),
+                crop: false,
             })
             .unwrap();
         assert!(queue.pop_ready().is_none());
@@ -1194,8 +1232,13 @@ mod tests {
         assert_eq!(gen1, queue.generation());
         assert_eq!(fourth.id, 4);
         assert_eq!(
-            (fourth.payload.len(), fourth.byte_len, fourth.original),
-            (64, 64, (96, 96))
+            (
+                fourth.payload.len(),
+                fourth.byte_len,
+                fourth.original,
+                fourth.crop
+            ),
+            (64, 64, (96, 96), false)
         );
         queue.finish_one(4);
 
@@ -1209,6 +1252,7 @@ mod tests {
                 payload: (),
                 byte_len: one_mib,
                 original: (1024, 1024),
+                crop: true,
             }) {
                 rejected.push(rej);
             }
@@ -1226,6 +1270,7 @@ mod tests {
                 payload: (),
                 byte_len: 1024,
                 original: (96, 96),
+                crop: true,
             }) {
                 rejected_count.push(rej);
             }
@@ -1484,6 +1529,7 @@ mod tests {
                 1,
                 120,
                 (600, 600),
+                true,
                 |_| true,
                 || {
                     built += 1;
@@ -1501,6 +1547,7 @@ mod tests {
                 2,
                 120,
                 (600, 600),
+                true,
                 |_| true,
                 || {
                     built += 1;
@@ -1521,6 +1568,7 @@ mod tests {
                 3,
                 120,
                 (600, 600),
+                false,
                 |id| id != 1,
                 || {
                     built += 1;
@@ -1535,7 +1583,7 @@ mod tests {
 
         // Payload creation failure also maps to RetryLater without leaking queue capacity.
         assert_eq!(
-            enqueue_avatar_job(&mut queue, 4, 40, (600, 600), |_| true, || None),
+            enqueue_avatar_job(&mut queue, 4, 40, (600, 600), true, |_| true, || None),
             Err(AvatarScaleError::RetryLater)
         );
         assert_eq!(queue.pending_len(), 1);

@@ -1343,6 +1343,15 @@ pub enum MatrixEvent {
         url: String,
         result: Result<crate::images::Decoded, String>,
     },
+    /// Outcome of [`MatrixCmd::FetchEmotePicture`] on the browser: header-verified
+    /// compressed bytes handed straight to the browser's native `<img>` decoder so no
+    /// Rust image pixel decoder ever runs on untrusted custom emoji in wasm.
+    EmoteBytes {
+        url: String,
+        bytes: Vec<u8>,
+        mime: &'static str,
+        original: (u32, u32),
+    },
     /// The largest file the server accepts, in bytes.
     UploadLimit(u64),
     /// The first file of a [`MatrixCmd::SendFiles`] could not be sent, so none was:
@@ -1748,6 +1757,19 @@ impl MatrixEvent {
                 ],
             ),
             Self::EmotePicture { result, .. } => ("EmotePicture", vec![ok(result.is_ok())]),
+            Self::EmoteBytes {
+                bytes,
+                mime,
+                original,
+                ..
+            } => (
+                "EmoteBytes",
+                vec![
+                    Some(format!("bytes_len: {}", bytes.len())),
+                    Some(format!("mime: {mime}")),
+                    Some(format!("original: {}x{}", original.0, original.1)),
+                ],
+            ),
             Self::LinkPreview { result, .. } => (
                 "LinkPreview",
                 vec![Some(format!("found: {}", result.is_some()))],
@@ -8009,6 +8031,21 @@ mod tests {
         assert!(!shown.contains("private"), "{shown}");
         assert!(!shown.contains("secret-avatar"), "{shown}");
         assert!(!shown.contains("SECRET_AVATAR"), "{shown}");
+        // Browser emote bytes: length, mime, and dimensions only — never URL or raw bytes.
+        let event = MatrixEvent::EmoteBytes {
+            url: "mxc://private.example.org/secret-emote".into(),
+            bytes: b"SECRET_EMOTE_PAYLOAD".to_vec(),
+            mime: "image/png",
+            original: (64, 64),
+        };
+        let shown = format!("{event:?} {}", event.describe());
+        assert!(shown.contains("EmoteBytes"), "{shown}");
+        assert!(shown.contains("bytes_len: 20"), "{shown}");
+        assert!(shown.contains("image/png"), "{shown}");
+        assert!(shown.contains("64x64"), "{shown}");
+        assert!(!shown.contains("private"), "{shown}");
+        assert!(!shown.contains("secret-emote"), "{shown}");
+        assert!(!shown.contains("SECRET_EMOTE"), "{shown}");
         // A sound to transcribe: its number, and no reason as anything worded it.
         let event = MatrixEvent::SpeechFetched {
             id: 3,
