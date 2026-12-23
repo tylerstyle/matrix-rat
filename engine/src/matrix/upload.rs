@@ -1936,6 +1936,166 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// With the metadata of pictures removed, what another user gets in an encrypted room
+    /// is the cleaned file to the byte, and the message tells of that file: its type, its
+    /// size, its pixels as they are seen. Of a text file and a picture that cannot be
+    /// cleaned (an iPhone's HEIC) neither arrives: a file sent after them is the next thing
+    /// in the room. On two accounts of its own (so the server has to let them register):
+    /// `cargo test another_user_gets_a_picture -- --ignored` against
+    /// `scripts/dev-homeserver.sh`.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver"]
+    async fn another_user_gets_a_picture_without_its_metadata_and_nothing_of_a_refused_send() {
+        use matrix_sdk::media::{MediaFormat, MediaRequestParameters};
+        use matrix_sdk::room::MessagesOptions;
+        use matrix_sdk::ruma::UserId;
+        use matrix_sdk::ruma::api::client::room::create_room::v3::Request as CreateRoom;
+        use matrix_sdk::ruma::events::InitialStateEvent;
+        use matrix_sdk::ruma::events::room::MediaSource;
+        use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
+        use serde_json::{Value, json};
+
+        use crate::matrix::verify::tests::{
+            accept_invitations, first_device, new_account, plain_login, wait_for,
+        };
+        use crate::picture_metadata::tests::{full, heic, tells};
+
+        let (name, password) = new_account("ratcleaner").await;
+        let root = std::env::temp_dir().join(format!("matrix-rat-{name}"));
+        let (account, mut events) = first_device(&root, &name, &password).await;
+        let (reader_name, reader_password) = new_account("ratcleanreader").await;
+        let (reader, reader_sync) = plain_login(&reader_name, &reader_password).await;
+        let server_name = reader.user_id().unwrap().server_name();
+        let account_id = UserId::parse(format!("@{name}:{server_name}")).unwrap();
+
+        let mut create = CreateRoom::new();
+        create.name = Some("picture metadata test".to_owned());
+        create.invite = vec![account_id];
+        create.initial_state = vec![
+            InitialStateEvent::with_empty_state_key(
+                RoomEncryptionEventContent::with_recommended_defaults(),
+            )
+            .to_raw_any(),
+        ];
+        let room = reader.create_room(create).await.expect("room");
+        let room_id = room.room_id().to_string();
+        accept_invitations(&account, &mut events, &[room_id.clone()].into()).await;
+        account.send(MatrixCmd::OpenRoom {
+            room_id: room_id.clone(),
+            generation: 1,
+        });
+
+        // A photo taken with the camera on its side, with the place and all else in it.
+        let photo = full(image::ImageFormat::Jpeg, 6);
+        let clean = crate::picture_metadata::clean("photo.jpg", None, photo.clone()).unwrap();
+        assert!(tells(&photo) && !tells(&clean) && clean.len() < photo.len());
+        let on_disk = |name: &str, bytes: &[u8]| -> OutgoingFile {
+            let path = root.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path.into()
+        };
+        let send = |send, files| {
+            account.send(MatrixCmd::SendFiles {
+                metadata: Metadata::Remove,
+                send,
+                room_id: room_id.clone(),
+                files,
+                caption: None,
+                reply_to: None,
+                noted: Vec::new(),
+            });
+        };
+        send(1, vec![on_disk("photo.jpg", &photo)]);
+        wait_for(&mut events, "the photo taken for sending", |event| {
+            if let MatrixEvent::FilesNotSent { reason, .. } = event {
+                panic!("{reason}");
+            }
+            matches!(event, MatrixEvent::FilesSent(1))
+        })
+        .await;
+        send(
+            2,
+            vec![
+                on_disk("before.txt", b"goes with the picture or not at all"),
+                on_disk("IMG_1.heic", &heic()),
+            ],
+        );
+        let mut refused = None;
+        wait_for(&mut events, "the refusal", |event| {
+            assert!(!matches!(event, MatrixEvent::FilesSent(_)), "it was sent");
+            if let MatrixEvent::FilesNotSent { send: 2, reason } = event {
+                refused = Some(reason.clone());
+            }
+            refused.is_some()
+        })
+        .await;
+        assert_eq!(
+            refused.unwrap(),
+            format!("IMG_1.heic was not sent: {}", upload::METADATA_STAYS)
+        );
+        send(3, vec![on_disk("after.txt", b"the next one")]);
+
+        // The messages of the room as the reader has them, the oldest first, once the last
+        // one is there and all of them can be read.
+        let reading = async {
+            loop {
+                let mut options = MessagesOptions::backward();
+                options.limit = UInt::from(100u32);
+                let found = room.messages(options).await.unwrap().chunk;
+                let messages: Vec<Value> = found
+                    .iter()
+                    .rev()
+                    .map(|event| serde_json::from_str(event.raw().json().get()).unwrap())
+                    .filter(|event: &Value| {
+                        let kind = event["type"].as_str().unwrap_or_default();
+                        ["m.room.message", "m.room.encrypted"].contains(&kind)
+                    })
+                    .collect();
+                let readable = messages.iter().all(|m| m["type"] == "m.room.message");
+                let last = messages.last().map(|m| &m["content"]["body"]);
+                if readable && last == Some(&json!("after.txt")) {
+                    return messages;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        };
+        let messages = tokio::time::timeout(Duration::from_secs(60), reading)
+            .await
+            .expect("the reader has the last file");
+        let names: Vec<&Value> = messages.iter().map(|m| &m["content"]["body"]).collect();
+        assert_eq!(names, ["photo.jpg", "after.txt"]);
+
+        let content = &messages[0]["content"];
+        assert_eq!(content["msgtype"], "m.image");
+        assert!(content.get("url").is_none(), "not encrypted: {content}");
+        let info = &content["info"];
+        assert_eq!(info["mimetype"], "image/jpeg");
+        assert_eq!(info["size"], clean.len());
+        // 40 x 24 as it is stored.
+        assert_eq!((&info["w"], &info["h"]), (&json!(24), &json!(40)));
+        let downloaded = async |file: &Value| -> Vec<u8> {
+            let file = serde_json::from_value(file.clone()).expect("an encrypted file");
+            let request = MediaRequestParameters {
+                source: MediaSource::Encrypted(Box::new(file)),
+                format: MediaFormat::File,
+            };
+            let media = reader.media();
+            media.get_media_content(&request, false).await.unwrap()
+        };
+        let arrived = downloaded(&content["file"]).await;
+        assert!(arrived == clean, "another file than the cleaned one");
+        if info["thumbnail_file"].is_object() {
+            assert!(!tells(&downloaded(&info["thumbnail_file"]).await));
+        }
+
+        account.send(MatrixCmd::Shutdown);
+        while events.recv().await.is_some() {}
+        reader_sync.abort();
+        let _ = room.leave().await;
+        let _ = reader.matrix_auth().logout().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// A panic in a `SendFiles` batch before the first file is in the send
     /// queue answers `FilesNotSent`, so the files go back to the composer; after it, the
     /// answer owed from there on (the files after the last one queued), so that what was
