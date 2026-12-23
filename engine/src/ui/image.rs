@@ -1775,10 +1775,7 @@ mod tests {
         assert_eq!(qr.rect, (pill.x, pill.y, pill.width, pill.height));
         assert!(menu.quick_react_shown);
         let cutouts = app.overlay_cutouts();
-        assert!(
-            !cutouts.is_empty(),
-            "expected menu cutout: {cutouts:?}"
-        );
+        assert!(!cutouts.is_empty(), "expected menu cutout: {cutouts:?}");
         for i in 0..cutouts.len() {
             let ri = Rect::new(
                 cutouts[i].x,
