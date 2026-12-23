@@ -753,6 +753,7 @@ impl Hub {
             | MatrixEvent::AvatarBytes { .. }
             | MatrixEvent::EmotePicture { .. }
             | MatrixEvent::Animation { .. }
+            | MatrixEvent::EmoteBytes { .. }
             | MatrixEvent::UploadLimit(_)
             | MatrixEvent::FilesNotSent { .. }
             | MatrixEvent::FilesSent(_)

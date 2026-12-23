@@ -46,6 +46,15 @@ pub(super) fn draw_quick_react_pill(
     let Some(rect) = Menu::place_quick_react(area, slots.len(), anchor, menu_rect) else {
         return false;
     };
+    if app.platform.is_browser() {
+        app.browser_quick_react = Some(crate::app::BrowserQuickReact {
+            rect: (rect.x, rect.y, rect.width, rect.height),
+            slots: slots.iter().map(|e| e.as_str()).collect(),
+            selected,
+            standalone: menu_rect.is_none(),
+        });
+        return true;
+    }
     super::add_overlay_cutout(frame, app, rect);
     super::undim_backdrop(app, rect);
     clear_left_wide_glyph(frame, area, rect);

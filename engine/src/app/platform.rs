@@ -829,7 +829,8 @@ fn browser_platform_enables_halfblock_pictures_and_disables_kitty() {
     assert_eq!(app.images.graphics, crate::images::Graphics::halfblocks());
     assert!(app.images.enabled());
     assert!(app.images.browser_pictures());
-    assert!(!app.images.emote_pictures());
+    assert!(app.images.browser_emotes());
+    assert!(app.images.emote_pictures());
 }
 
 #[test]

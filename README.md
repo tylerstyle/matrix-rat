@@ -1186,7 +1186,8 @@ There is no command that lists or removes profiles; a profile is its two folders
   columns and rows on desktop (about 17 × 10 emoji; larger cells and category tabs on touch
   screens) as one continuous sectioned
   list: **Recent**, **Custom** grouped by image pack (each stable `m.room.image_pack` pack
-  header has a `[● all rooms]` toggle, also switched with `Tab`), and the 9 Unicode groups
+  header has a `[● all rooms]` toggle, also switched with `Tab` in the terminal; in the
+  browser, click or activate it directly), and the 9 Unicode groups
   (`Smileys & Emotion` … `Flags`). Clicking a category tab or pressing `Alt-←` / `Alt-→`
   (`Shift-←` / `Shift-→`) jumps to that section, and scrolling updates the active tab.
   Typing searches across all custom and Unicode emoji in a flat ranked list. Choosing an

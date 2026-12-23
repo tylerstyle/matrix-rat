@@ -697,15 +697,20 @@ impl App {
                     Done,
                 )
             }
-            Modal::Emoji(picker) => line_when(
-                T::EmojiQuery,
-                K::Search,
-                &picker.query,
-                "Find emoji",
-                "Pick",
-                picker.selected().is_some(),
-                Done,
-            ),
+            Modal::Emoji(picker) => {
+                if self.platform.is_browser() {
+                    return None;
+                }
+                line_when(
+                    T::EmojiQuery,
+                    K::Search,
+                    &picker.query,
+                    "Find emoji",
+                    "Pick",
+                    picker.selected().is_some(),
+                    Done,
+                )
+            }
             Modal::Palette(palette) => {
                 let query = &palette.query;
                 let enabled = !palette.filtered.is_empty();

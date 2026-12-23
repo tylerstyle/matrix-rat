@@ -11,6 +11,7 @@ mod details;
 mod devices;
 mod doctor;
 mod drafts;
+mod emoji_browser;
 mod emotes;
 mod external_editor;
 mod files;
@@ -62,6 +63,9 @@ pub(crate) use attach::Scope;
 pub use drafts::{
     PendingDraftsLoad, empty_pending_drafts_in_place, load_pending_drafts_for_user,
     write_pending_drafts,
+};
+pub use emoji_browser::{
+    BrowserEmojiEntry, BrowserEmojiSection, BrowserEmojiState, BrowserQuickReact,
 };
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use fs_query::AVATAR_PREPARE_TIMEOUT;
@@ -241,6 +245,9 @@ pub enum OsRequest {
         bytes: Vec<u8>,
         mime: &'static str,
         original: (u32, u32),
+        /// `true` crops square for avatars (`96×96`); `false` preserves aspect ratio for
+        /// custom emoji (`<= 128×128`).
+        crop: bool,
     },
     /// The browser's: sample a small RGBA buffer (`max` ceiling) from a decoded
     /// `ImageBitmap` for half-block rendering; answered with [`App::on_browser_image_rgba`].
@@ -432,6 +439,7 @@ impl std::fmt::Debug for OsRequest {
                 bytes,
                 mime,
                 original,
+                crop,
             } => {
                 return f
                     .debug_struct("DownscaleAvatar")
@@ -439,6 +447,7 @@ impl std::fmt::Debug for OsRequest {
                     .field("bytes_len", &bytes.len())
                     .field("mime", mime)
                     .field("original", original)
+                    .field("crop", crop)
                     .finish();
             }
             Self::SampleBitmapRgba { id, max } => {
@@ -1041,6 +1050,8 @@ pub struct App {
     /// Quick-React Pill, completion popup, timeline corner pills) on `Platform::Browser`
     /// (always empty on the terminal or when `background_covered` is true).
     pub(crate) overlay_cutouts: Vec<crate::ui::BackdropRect>,
+    /// Floating Quick-React Pill placement recorded during browser draw.
+    pub(crate) browser_quick_react: Option<BrowserQuickReact>,
     /// Transcripts and translations under messages, and the programs that make them.
     notes: notes::NotesState,
     /// Archiving a room and catching up on it: the requests, and the summary command.
@@ -1548,6 +1559,7 @@ impl App {
             backdrop_dim: Vec::new(),
             jumbo: Default::default(),
             overlay_cutouts: Vec::new(),
+            browser_quick_react: None,
             notes: Default::default(),
             collect: Default::default(),
             gallery_behind: None,
@@ -7223,6 +7235,14 @@ impl App {
                 job,
                 result,
             } => self.on_animation(&key, viewer, job, result),
+            MatrixEvent::EmoteBytes {
+                url,
+                bytes,
+                mime,
+                original,
+            } => {
+                self.images.on_emote_bytes(&url, bytes, mime, original);
+            }
             MatrixEvent::LinkPreview { url, result } => self.on_link_preview(&url, result),
             MatrixEvent::Spaces(_) if self.logged_out => {}
             MatrixEvent::Spaces(spaces) => self.apply_spaces(spaces),

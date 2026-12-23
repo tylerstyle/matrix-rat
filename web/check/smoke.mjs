@@ -278,7 +278,7 @@ const versionStates = new Map();
 const workerLog = [];
 // SMOKE_ONLY=<part>: only that part (plain, leftovers, demo, touch, keybar, viewport,
 // field, kb, doctor, framed, scheme, session, leftovers-live, avatars, decode, playback,
-// video-poster, send-memory, big-upload, video, voice, links, files, push, worker,
+// video-poster, send-memory, big-upload, video, emoji-web, voice, links, files, push, worker,
 // olm-unwedge, crash-note; opt-in crash-note-panic with --features test-crash-hook).
 const only = process.env.SMOKE_ONLY || null;
 const part = (name) => {
@@ -2530,16 +2530,105 @@ if (part("demo")) {
       return true;
     })()`);
 
+    // 1. Standalone `r` opens native #quick-react-pill (7 slots + +, chat NOT dimmed);
+    //    clicking `+` morphs straight into native #emoji-overlay. Measure first-open time
+    //    at 4× CPU throttling (cold TofuProbe strip-batching).
+    await s3Page.key("2", "Digit2", 50, 1); // Alt-2 focus timeline
+    await s3Page.key("r", "KeyR", 82, 0, "r");
+    const qrOpen = await s3Page.eval(`(() => {
+      const p = document.getElementById('quick-react-pill');
+      return !!p && !p.hidden && p.querySelectorAll('[data-qr-slot]').length === 7
+        && !!p.querySelector('[data-qr-more]');
+    })()`);
+    const qrBd = await backdropState();
+    const pollTrue = async (fn, ms) => {
+      const end = Date.now() + ms;
+      while (Date.now() < end) {
+        if (await fn()) return true;
+        await sleep(15);
+      }
+      return false;
+    };
+    const beforeCancelText = await s3Page.text();
+    let firstOpenMs = -1;
+    let morphedToPicker = false;
+    await s3Page.cmd("Emulation.setCPUThrottlingRate", { rate: 4 });
+    try {
+      const t0 = Date.now();
+      await s3Page.eval(`document.querySelector('#quick-react-pill [data-qr-more]')?.click()`);
+      morphedToPicker = await pollTrue(() => s3Page.eval(`(() => {
+        const ov = document.getElementById('emoji-overlay');
+        const qr = document.getElementById('quick-react-pill');
+        return !!ov && !ov.hidden && (!qr || qr.hidden) && ov.querySelectorAll('.mr-ep-cell').length > 0;
+      })()`), 10000);
+      firstOpenMs = Date.now() - t0;
+    } finally {
+      await s3Page.cmd("Emulation.setCPUThrottlingRate", { rate: 1 }).catch(() => {});
+    }
+    ok("S3 emoji-overlay: first open completes promptly at 4x CPU throttle",
+      morphedToPicker && firstOpenMs < 1500,
+      `firstOpenMs=${firstOpenMs}`);
+
+    // Focus Cancel (#emoji-close) in React mode and press Enter (with text "\\r" so CDP
+    // fires Blink's native <button> activation just like a real keyboard) -> must close
+    // WITHOUT sending any reaction.
+    await s3Page.eval(`document.getElementById('emoji-close')?.focus()`);
+    const cancelInfo = await s3Page.eval(`({
+      label: document.getElementById('emoji-close')?.textContent ?? '',
+      activeId: document.activeElement?.id ?? '',
+    })`);
+    await s3Page.key("Enter", "Enter", 13, 0, "\r");
+    await sleep(120);
+    const closedByCancel = await s3Page.eval(`document.getElementById('emoji-overlay')?.hidden === true`);
+    const afterCancelText = await s3Page.text();
+    ok("S3 emoji-overlay: Enter on Cancel in React mode closes without sending a reaction",
+      cancelInfo.label === "Cancel" && cancelInfo.activeId === "emoji-close" && closedByCancel && afterCancelText === beforeCancelText,
+      `cancelLabel=${cancelInfo.label}, activeId=${cancelInfo.activeId}, closed=${closedByCancel}, textUnchanged=${afterCancelText === beforeCancelText}`);
+    ok("quick-react pill: standalone r floats 7 slots + '+' without dimming and '+' morphs into #emoji-overlay",
+      qrOpen && qrBd?.hidden === true && morphedToPicker,
+      `qrOpen=${qrOpen}, qrHiddenBd=${qrBd?.hidden}, morphed=${morphedToPicker}`);
+
+    // 2. Context menu (`m`) floats #quick-react-pill above menu; clicking a slot reacts and closes.
+    await s3Page.key("2", "Digit2", 50, 1); // Alt-2 focus timeline
+    await s3Page.key("m", "KeyM", 77, 0, "m");
+    await sleep(120);
+    const menuQrOk = await s3Page.eval(`(() => {
+      const p = document.getElementById('quick-react-pill');
+      return !!p && !p.hidden && p.querySelectorAll('[data-qr-slot]').length === 7;
+    })()`);
+    await s3Page.eval(`document.querySelector('#quick-react-pill [data-qr-slot="0"]')?.click()`);
+    await sleep(120);
+    const menuQrClosed = await s3Page.eval(`(() => {
+      const p = document.getElementById('quick-react-pill');
+      return !p || p.hidden;
+    })()`);
+    const reactedText = await s3Page.text();
+    ok("quick-react pill: context menu floats pill above menu and clicking slot reacts and closes",
+      menuQrOk && menuQrClosed && reactedText.includes("👍"),
+      `menuQrOk=${menuQrOk}, closed=${menuQrClosed}`);
+
+    // 3. Desktop native #emoji-overlay: auto-focus search, flat search filter, restore
+    //    sectioned grid, category tab jump, Alt-Arrow step, full-viewport #backdrop without
+    //    span churn, Esc close. Clear mutations accumulated by Steps 1 & 2 first.
+    await s3Page.eval(`window.__s3GridMut.clear()`);
     await s3Page.key("e", "KeyE", 69, 1); // Alt-E
-    const emojiOpen = await s3Page.waitText("type to search", 5000);
-    await sleep(100);
+    await sleep(120);
     const openMutated = await s3Page.eval(`(() => { const n = window.__s3GridMut.size; window.__s3GridMut.clear(); return n; })()`);
     const openBd = await backdropState();
-    const emojiBox = await findPopupBox("Emoji");
-    const emojiWideCount = await s3Page.eval(`document.querySelectorAll('#term_ratzilla_grid .mr-wide').length`);
-    const emojiGridText = await s3Page.text();
-    const catsFit = emojiGridText.includes("All") && emojiGridText.includes("🏁")
-      && !emojiGridText.includes("‹") && !emojiGridText.includes("›");
+    const pickerOpenInfo = await s3Page.eval(`(() => {
+      const ov = document.getElementById('emoji-overlay');
+      const s = document.getElementById('emoji-search');
+      const secs = ov ? ov.querySelectorAll('.mr-ep-section').length : 0;
+      const tabs = ov ? [...ov.querySelectorAll('.mr-ep-tab')].map((el) => el.textContent) : [];
+      return {
+        open: !!ov && !ov.hidden,
+        sheet: !!ov && ov.classList.contains('mr-ep-sheet'),
+        focusedSearch: document.activeElement === s,
+        secs,
+        hasAllTab: tabs.includes('All'),
+        hasFlagsTab: tabs.includes('🏁'),
+      };
+    })()`);
 
     const gridMetrics = await s3Page.eval(`(() => {
       const g = ${GRID}; if (!g || !g.children.length) return null;
@@ -2559,7 +2648,6 @@ if (part("demo")) {
     );
     const stripsCoverOutsideExact = (rects, box) => {
       if (!box || !gridMetrics) return false;
-      // 1. Pairwise disjoint strips.
       for (let i = 0; i < rects.length; i++) {
         for (let j = i + 1; j < rects.length; j++) {
           const a = rects[i], b = rects[j];
@@ -2568,13 +2656,11 @@ if (part("demo")) {
           }
         }
       }
-      // 2. Sum of strip areas matches (grid area - popup area) within ~1 px per edge.
       const stripArea = rects.reduce((s, r) => s + r.width * r.height, 0);
       const boxArea = (box.right - box.left) * (box.bottom - box.top);
       const expected = gridMetrics.width * gridMetrics.height - boxArea;
       const tol = 2 * (gridMetrics.width + gridMetrics.height);
       if (Math.abs(stripArea - expected) > tol) return false;
-      // 3. Cells just outside each popup edge (within grid) are covered; corners inside are not.
       const cx = (box.left + box.right) / 2;
       const cy = (box.top + box.bottom) / 2;
       const { cellW, cellH } = gridMetrics;
@@ -2593,38 +2679,209 @@ if (part("demo")) {
       ];
       return inside.every(([x, y]) => !rectCoversPoint(rects, x, y));
     };
-    const emojiCutoutClean = !!emojiBox && openBd && !openBd.hidden
-      && openBd.rects.length >= 2 && openBd.rects.length <= 4
-      && Math.abs(openBd.opacity - 0.5) < 0.02
-      && openBd.pointerEvents === "none"
-      && !rectOverlapsBox(openBd.rects, emojiBox)
-      && stripsCoverOutsideExact(openBd.rects, emojiBox);
 
-    // Steady open frame (typing a search letter): zero DOM mutations in #backdrop.
+    // Observe #emoji-overlay mutations over 600 ms while open and idle (must be 0).
+    await sleep(80);
+    const steadyEpMut = await s3Page.eval(`new Promise((resolve) => {
+      const ov = document.getElementById('emoji-overlay');
+      let count = 0;
+      const obs = new MutationObserver((list) => { count += list.length; });
+      obs.observe(ov, { childList: true, attributes: true, characterData: true, subtree: true });
+      setTimeout(() => { obs.disconnect(); resolve(count); }, 600);
+    })`);
+    ok("S3 emoji-overlay: steady-state idle picker performs zero DOM mutations",
+      steadyEpMut === 0,
+      `mutations=${steadyEpMut}`);
+
+    // Observe #backdrop while searching inside #emoji-search.
     await s3Page.eval(`(() => {
       window.__s3BdMut = 0;
       window.__s3BdObs = new MutationObserver((list) => { window.__s3BdMut += list.length; });
       window.__s3BdObs.observe(document.getElementById('backdrop'), { childList: true, attributes: true, subtree: true });
       return true;
     })()`);
-    await s3Page.type("s");
-    await sleep(150);
+    // Type 'r', 'a' into the auto-focused #emoji-search, Shift+click a visible tile
+    // (real mousePressed/mouseReleased with Shift modifier so mousedown focus guard runs),
+    // then type 't' and verify #emoji-search retained focus and updated query to 'rat'.
+    await s3Page.key("r", "KeyR", 82, 0, "r");
+    await s3Page.key("a", "KeyA", 65, 0, "a");
+    await sleep(120);
+    const shiftTarget = await s3Page.eval(`(() => {
+      const cells = [...document.querySelectorAll('#emoji-overlay .mr-ep-cell')];
+      const cell = cells.find((el) => el.textContent === '🐀') ?? cells[0];
+      if (!cell) return null;
+      const r = cell.getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2, picked: cell.textContent || '' };
+    })()`);
+    if (shiftTarget) {
+      await s3Page.cmd("Input.dispatchMouseEvent", {
+        type: "mousePressed",
+        x: shiftTarget.x,
+        y: shiftTarget.y,
+        button: "left",
+        buttons: 1,
+        clickCount: 1,
+        modifiers: 8,
+      });
+      await s3Page.cmd("Input.dispatchMouseEvent", {
+        type: "mouseReleased",
+        x: shiftTarget.x,
+        y: shiftTarget.y,
+        button: "left",
+        buttons: 0,
+        clickCount: 1,
+        modifiers: 8,
+      });
+    }
+    await sleep(100);
+    await s3Page.key("t", "KeyT", 84, 0, "t");
+    await sleep(120);
+    const shiftPick = shiftTarget ? { clicked: true, picked: shiftTarget.picked } : { clicked: false, picked: "" };
+    const afterShiftFocus = await s3Page.eval(`({
+      activeId: document.activeElement?.id ?? '',
+      searchVal: document.getElementById('emoji-search')?.value ?? '',
+    })`);
+    const searchInfo = await s3Page.eval(`(() => {
+      const ov = document.getElementById('emoji-overlay');
+      const secs = ov ? ov.querySelectorAll('.mr-ep-section').length : -1;
+      const glyphs = ov ? [...ov.querySelectorAll('.mr-ep-cell')].map((el) => el.textContent || '') : [];
+      return { secs, hasRat: glyphs.includes('🐀'), count: glyphs.length, firstGlyph: glyphs[0] ?? '' };
+    })()`);
+    const stillOpenAfterShift = await s3Page.eval(`!document.getElementById('emoji-overlay').hidden`);
+    ok("S3 emoji-overlay: Shift+click keeps #emoji-search focused so typing continues filtering",
+      afterShiftFocus.activeId === "emoji-search" && afterShiftFocus.searchVal === "rat"
+      && stillOpenAfterShift && searchInfo.secs === 0 && searchInfo.count > 0,
+      JSON.stringify({ afterShiftFocus, stillOpenAfterShift, searchInfo }));
+    // Click Flags tab while searching -> clears query, restores sectioned grid, and performs
+    // the deferred scroll jump straight to Flags.
+    await s3Page.eval(`(() => {
+      const ov = document.getElementById('emoji-overlay');
+      const flagsTab = [...ov.querySelectorAll('.mr-ep-tab')].find((el) => el.textContent === '🏁');
+      if (flagsTab) flagsTab.click();
+      return !!flagsTab;
+    })()`);
+    await sleep(120);
+    const clearedInfo = await s3Page.eval(`(() => {
+      const ov = document.getElementById('emoji-overlay');
+      const flagsTab = [...ov.querySelectorAll('.mr-ep-tab')].find((el) => el.textContent === '🏁');
+      return {
+        secs: ov.querySelectorAll('.mr-ep-section').length,
+        flagsActive: !!flagsTab && flagsTab.classList.contains('active'),
+        scrollTop: document.getElementById('emoji-scroll')?.scrollTop ?? 0,
+        searchVal: document.getElementById('emoji-search')?.value ?? null,
+      };
+    })()`);
+    // Alt-ArrowLeft steps back one category tab from Flags.
+    await s3Page.key("ArrowLeft", "ArrowLeft", 37, 1);
+    await sleep(80);
+    const altLeftTab = await s3Page.eval(`document.querySelector('#emoji-overlay .mr-ep-tab.active')?.textContent ?? ''`);
     const steadyBdMut = await s3Page.eval(`(() => { window.__s3BdObs.disconnect(); return window.__s3BdMut; })()`);
-
-    // Close picker: #backdrop hides again with minimal grid span style churn (not all ~12k spans).
     await s3Page.eval(`window.__s3GridMut.clear()`);
     await s3Page.key("Escape", "Escape", 27);
-    const emojiClosed = await s3Page.waitGone("type to search", 5000);
-    await sleep(100);
+    await sleep(120);
     const closeMutated = await s3Page.eval(`(() => { window.__s3GridObs.disconnect(); return window.__s3GridMut.size; })()`);
     const closedBd = await backdropState();
+    const afterCloseHidden = await s3Page.eval(`document.getElementById('emoji-overlay').hidden === true`);
+    // Verify the picked glyph landed inside the "3 Message" composer box itself (not merely
+    // matching pre-existing timeline text).
+    const draftHasPicked = shiftPick.picked ? await s3Page.eval(`(() => {
+      const g = ${GRID}; if (!g) return false;
+      const rows = [...g.children].map((r) => [...r.children].map((c) => c.textContent || '').join(''));
+      const start = rows.findIndex((r) => r.includes('3 Message'));
+      if (start < 0) return false;
+      const end = rows.findIndex((r, i) => i > start && r.includes('╰'));
+      const body = rows.slice(start + 1, end > start ? end : rows.length).join('');
+      return body.includes(${JSON.stringify(shiftPick.picked)});
+    })()`) : false;
 
-    ok("S3 emoji-speed: 1920x1080 picker caps colour glyphs (<=220 .mr-wide) with all category tabs, #backdrop covers everything outside popup without restyling background grid cells or mutating on search",
-      idleBd?.hidden === true && idleBd?.display === "none" && emojiOpen && emojiClosed
-      && emojiWideCount > 100 && emojiWideCount <= 220 && catsFit && emojiCutoutClean
+    ok("S3 emoji-overlay: desktop popover auto-focuses search, filters flat results, Shift+click stays open, tab jump clears search & scrolls, Alt-Arrow steps tab, and #backdrop stays quiet",
+      idleBd?.hidden === true && idleBd?.display === "none"
+      && pickerOpenInfo.open && !pickerOpenInfo.sheet && pickerOpenInfo.focusedSearch
+      && pickerOpenInfo.secs >= 9 && !pickerOpenInfo.hasAllTab && pickerOpenInfo.hasFlagsTab
+      && openBd && !openBd.hidden && openBd.rects.length >= 1 && Math.abs(openBd.opacity - 0.5) < 0.02
+      && searchInfo.secs === 0 && searchInfo.count > 0
+      && shiftPick.clicked && shiftPick.picked.length > 0 && stillOpenAfterShift && draftHasPicked
+      && clearedInfo.secs >= 9 && clearedInfo.flagsActive && clearedInfo.scrollTop > 0
+      && altLeftTab.length > 0 && altLeftTab !== "🏁"
       && totalSpans > 8000 && openMutated < 2000 && closeMutated < 2000
-      && steadyBdMut === 0 && closedBd?.hidden === true && closedBd?.display === "none",
-      `wide=${emojiWideCount}, cats=${catsFit}, cutout=${emojiCutoutClean}, rects=${openBd?.rects?.length}, spans=${totalSpans}, openMut=${openMutated}, closeMut=${closeMutated}, steadyBdMut=${steadyBdMut}`);
+      && steadyBdMut === 0 && afterCloseHidden && closedBd?.hidden === true && closedBd?.display === "none",
+      JSON.stringify({ pickerOpenInfo, searchInfo, shiftPick, stillOpenAfterShift, draftHasPicked, clearedInfo, altLeftTab, openMutated, closeMutated, steadyBdMut }));
+
+    // Focused tile arrow navigation: tiles carry tabindex="-1" (not Tab stops), and when
+    // a tile is focused (e.g. by a screen reader), ArrowRight steps from THAT tile and
+    // carries focus + .selected along so Enter picks the highlighted tile, not the old one.
+    const draftBodyNow = () => s3Page.eval(`(() => {
+      const g = ${GRID}; if (!g) return '';
+      const rows = [...g.children].map((r) => [...r.children].map((c) => c.textContent || '').join(''));
+      const start = rows.findIndex((r) => r.includes('3 Message'));
+      if (start < 0) return '';
+      const end = rows.findIndex((r, i) => i > start && r.includes('╰'));
+      return rows.slice(start + 1, end > start ? end : rows.length).join('');
+    })()`);
+    const beforeTileDraft = await draftBodyNow();
+    await s3Page.key("e", "KeyE", 69, 1); // Alt-E
+    await sleep(120);
+    const tileSetup = await s3Page.eval(`((existing) => {
+      const cells = [...document.querySelectorAll('#emoji-overlay .mr-ep-cell')];
+      const allTabNeg = cells.length > 0 && cells.every((el) => el.getAttribute('tabindex') === '-1');
+      const grids = [...document.querySelectorAll('#emoji-overlay .mr-ep-grid')];
+      let orig = null;
+      let next = null;
+      let origIdx = -1;
+      for (const grid of grids) {
+        const gridCells = [...grid.querySelectorAll('.mr-ep-cell')];
+        for (let i = 2; i + 1 < gridCells.length; i++) {
+          const a = gridCells[i].textContent || '';
+          const b = gridCells[i + 1].textContent || '';
+          if (a && b && a !== b && !existing.includes(a) && !existing.includes(b)) {
+            orig = gridCells[i];
+            next = gridCells[i + 1];
+            origIdx = i;
+            break;
+          }
+        }
+        if (orig) break;
+      }
+      if (!orig || !next) return { allTabNeg, ok: false, count: cells.length };
+      orig.focus();
+      return {
+        allTabNeg,
+        ok: document.activeElement === orig,
+        origIdx,
+        origGlyph: orig.textContent || '',
+        nextGlyph: next.textContent || '',
+        origDataIdx: orig.getAttribute('data-emoji-idx'),
+        nextDataIdx: next.getAttribute('data-emoji-idx'),
+      };
+    })(${JSON.stringify(beforeTileDraft)})`);
+    if (tileSetup.ok) {
+      await s3Page.key("ArrowRight", "ArrowRight", 39);
+      await sleep(80);
+    }
+    const afterArrow = tileSetup.ok ? await s3Page.eval(`(() => {
+      const active = document.activeElement;
+      const orig = document.querySelector('#emoji-overlay [data-emoji-idx="${tileSetup.origDataIdx}"]');
+      const next = document.querySelector('#emoji-overlay [data-emoji-idx="${tileSetup.nextDataIdx}"]');
+      return {
+        activeDataIdx: active?.getAttribute?.('data-emoji-idx') ?? null,
+        nextSelected: !!next && next.classList.contains('selected'),
+        origSelected: !!orig && orig.classList.contains('selected'),
+      };
+    })()`) : { activeDataIdx: null, nextSelected: false, origSelected: false };
+    if (tileSetup.ok) {
+      await s3Page.key("Enter", "Enter", 13, 0, "\r");
+      await sleep(120);
+    }
+    const tileClosed = await s3Page.eval(`document.getElementById('emoji-overlay')?.hidden === true`);
+    const afterTileDraft = await draftBodyNow();
+    ok("S3 emoji-overlay: tiles use tabindex=-1 and ArrowRight moves focus + selection so Enter picks the highlighted tile",
+      tileSetup.allTabNeg && tileSetup.ok
+      && afterArrow.activeDataIdx === tileSetup.nextDataIdx
+      && afterArrow.nextSelected && !afterArrow.origSelected
+      && tileClosed
+      && afterTileDraft.includes(tileSetup.nextGlyph)
+      && !afterTileDraft.includes(tileSetup.origGlyph),
+      JSON.stringify({ tileSetup, afterArrow, tileClosed, afterTileDraft }));
 
     // Centered Command Palette shows 4 #backdrop strips covering everything outside it;
     // pointer events pass through #backdrop to #term spans and clicking a dimmed cell closes it;
@@ -2655,12 +2912,11 @@ if (part("demo")) {
     await s3Page.key("F3", "F3", 114);
     const lightOn = await s3Page.waitText("rat-light", 5000);
     await s3Page.key("e", "KeyE", 69, 1);
-    await s3Page.waitText("type to search", 5000);
-    await sleep(100);
+    await sleep(120);
     const lightBd = await backdropState();
     await s3Page.key("Escape", "Escape", 27);
-    await s3Page.waitGone("type to search", 5000);
-    const lightTintOk = lightOn && lightBd && !lightBd.hidden && lightBd.rects.length >= 2
+    await sleep(100);
+    const lightTintOk = lightOn && lightBd && !lightBd.hidden && lightBd.rects.length >= 1
       && lightBd.rects.every((r) => r.bg === "rgb(244, 241, 234)");
 
     ok("S3 backdrop overlay: centered palette uses 4 exact cutout strips, clicks pass through #backdrop to close palette, and rat-light theme tints #backdrop with light --mr-bg",
@@ -2756,6 +3012,48 @@ if (part("demo")) {
       aligned && cut > 0, `aligned=${aligned}, cut=${cut}`);
   } finally {
     await jumboPage.close();
+  }
+
+  // Phone bottom-sheet #emoji-overlay: opens with #emoji-search UNFOCUSED (soft keyboard
+  // closed!), tapping an emoji in Compose mode inserts AND keeps sheet open for multi-insert,
+  // Done button closes cleanly.
+  const phoneEmoji = await Page.open("phone-emoji-sheet", null, 390, 844);
+  try {
+    await phoneEmoji.cmd("Emulation.setDeviceMetricsOverride", {
+      width: 390, height: 844, deviceScaleFactor: 2, mobile: true,
+    });
+    await phoneEmoji.cmd("Emulation.setTouchEmulationEnabled", {
+      enabled: true, configuration: "mobile", maxTouchPoints: 2,
+    });
+    await phoneEmoji.navigate(demoUrl);
+    await phoneEmoji.waitText("Rooms");
+    await sleep(150);
+    await phoneEmoji.key("e", "KeyE", 69, 1);
+    await sleep(150);
+    const openState = await phoneEmoji.eval(`(() => {
+      const ov = document.getElementById('emoji-overlay');
+      const s = document.getElementById('emoji-search');
+      return {
+        open: !!ov && !ov.hidden,
+        sheet: !!ov && ov.classList.contains('mr-ep-sheet'),
+        searchFocused: document.activeElement === s,
+      };
+    })()`);
+    await phoneEmoji.eval(`(() => {
+      const btn = document.querySelector('#emoji-overlay .mr-ep-cell');
+      if (btn) btn.click();
+      return !!btn;
+    })()`);
+    await sleep(120);
+    const stayedOpen = await phoneEmoji.eval(`!document.getElementById('emoji-overlay').hidden`);
+    await phoneEmoji.eval(`document.getElementById('emoji-close')?.click()`);
+    await sleep(120);
+    const closedByDone = await phoneEmoji.eval(`document.getElementById('emoji-overlay').hidden === true`);
+    ok("phone emoji sheet: opens unfocused (.mr-ep-sheet), compose tap stays open for multi-insert, Done closes",
+      openState.open && openState.sheet && !openState.searchFocused && stayedOpen && closedByDone,
+      JSON.stringify({ openState, stayedOpen, closedByDone }));
+  } finally {
+    await phoneEmoji.close();
   }
 }
 
@@ -14625,6 +14923,304 @@ if (sessionUrl && part("video")) {
   }
 } else if (part("video")) {
   info("the browser video check (part 5a-6) needs a session page URL: skipped");
+}
+
+// --- 5a-6b. Browser custom emoji pictures (m.room.image_pack + inline <img>) ----------
+
+if (sessionUrl && part("emoji-web")) {
+  const homeserver = new URL(sessionUrl).origin;
+  const cs = async (method, path, token, body, contentType = "application/json") => {
+    const headers = {};
+    if (token) headers.Authorization = `Bearer ${token}`;
+    if (body !== undefined && body !== null) headers["Content-Type"] = contentType;
+    const res = await fetch(`${homeserver}${path}`, {
+      method,
+      headers,
+      body: body === undefined || body === null
+        ? undefined
+        : (Buffer.isBuffer(body) ? body : JSON.stringify(body)),
+      signal: AbortSignal.timeout(15000),
+    });
+    const text = await res.text();
+    let json = null;
+    try { json = text ? JSON.parse(text) : null; } catch {}
+    return { ok: res.ok, status: res.status, json, text };
+  };
+  let bobToken = null;
+  let roomId = null;
+  const emotePage = await Page.open("emoji-web-custom", null, 1280, 800);
+  try {
+    const login = await cs("POST", "/_matrix/client/v3/login", null, {
+      type: "m.login.password",
+      identifier: { type: "m.id.user", user: "bob" },
+      password: "bobpass",
+      initial_device_display_name: "smoke emoji-web",
+    });
+    bobToken = login.json?.access_token ?? null;
+    if (bobToken) secret(bobToken);
+    if (login.json?.user_id) secrets.push(login.json.user_id);
+
+    const created = bobToken ? await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
+      name: "Emoji Web Room",
+      preset: "private_chat",
+    }) : { ok: false };
+    roomId = created.json?.room_id ?? null;
+    if (roomId) secrets.push(roomId);
+
+    // 1x1 solid orange PNG custom emoji (valid magic bytes, tiny static payload).
+    const tinyPng = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+      "base64",
+    );
+    const up = roomId ? await cs(
+      "POST", "/_matrix/media/v3/upload?filename=ratblob.png", bobToken, tinyPng, "image/png",
+    ) : { ok: false };
+    const mxc = up.json?.content_uri ?? null;
+    if (mxc) secrets.push(mxc.replace(/^mxc:\/\/[^/]+\//, ""));
+
+    const packRes = mxc ? await cs(
+      "PUT",
+      `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/state/m.room.image_pack/`,
+      bobToken,
+      {
+        pack: { display_name: "Smoke Pack" },
+        images: { ratblob: { url: mxc, body: "smoke blob" } },
+      },
+    ) : { ok: false };
+    // Second large pack (260 distinct tiny PNGs) to verify viewport-bounded DOM <img> mounting.
+    // Includes two disjoint 8-item prefixes ("zxqalpha0..7" and "zxqbeta0..7") matching zero
+    // Unicode emoji so equal-index search replacement can be verified without scrolling.
+    const bigImages = {};
+    let bigUploaded = 0;
+    if (roomId) {
+      const totalBig = 260;
+      const batch = 16;
+      for (let start = 0; start < totalBig; start += batch) {
+        const end = Math.min(totalBig, start + batch);
+        const jobs = [];
+        for (let i = start; i < end; i++) {
+          const shortcode = i < 8
+            ? `zxqalpha${i}`
+            : (i < 16 ? `zxqbeta${i - 8}` : `e${String(i).padStart(3, "0")}`);
+          const body = i < 8
+            ? `alpha ${i}`
+            : (i < 16 ? `beta ${i - 8}` : `big ${i}`);
+          const tagged = Buffer.concat([tinyPng, Buffer.from(shortcode)]);
+          jobs.push(
+            cs("POST", `/_matrix/media/v3/upload?filename=${shortcode}.png`, bobToken, tagged, "image/png")
+              .then((res) => {
+                const uri = res.json?.content_uri;
+                if (uri) {
+                  secrets.push(uri.replace(/^mxc:\/\/[^/]+\//, ""));
+                  bigImages[shortcode] = { url: uri, body };
+                  bigUploaded++;
+                }
+              }),
+          );
+        }
+        await Promise.all(jobs);
+      }
+    }
+    const bigPackRes = bigUploaded >= 250 ? await cs(
+      "PUT",
+      `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/state/m.room.image_pack/big`,
+      bobToken,
+      {
+        pack: { display_name: "Big Smoke Pack" },
+        images: bigImages,
+      },
+    ) : { ok: false, status: 0 };
+    const msgRes = mxc ? await cs(
+      "PUT",
+      `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/send/m.room.message/ew-1`,
+      bobToken,
+      {
+        msgtype: "m.text",
+        body: "hi :ratblob:",
+        format: "org.matrix.custom.html",
+        formatted_body: `hi <img data-mx-emoticon src="${mxc}" alt=":ratblob:" title=":ratblob:" height="32" />`,
+      },
+    ) : { ok: false };
+    ok("emoji-web: custom emote pack and inline emoticon message posted",
+      !!(packRes.ok && bigPackRes.ok && msgRes.ok),
+      `pack=${packRes.status}, bigPack=${bigPackRes.status} (${bigUploaded}), msg=${msgRes.status}`);
+
+    await emotePage.navigate(sessionUrl);
+    await emotePage.waitText("Log in to Matrix", 60000);
+    await emotePage.clearField();
+    await emotePage.type(homeserver);
+    await emotePage.key("Tab", "Tab", 9);
+    await emotePage.type("bob");
+    await emotePage.key("Tab", "Tab", 9);
+    await emotePage.type("bobpass");
+    await emotePage.key("Enter", "Enter", 13);
+    await emotePage.waitFor((t) => isSyncedScreen(t), "synced session for emoji-web", 60000);
+    await afterLogin(emotePage, "bob");
+    await emotePage.key("k", "KeyK", 75, 2); // Ctrl-K room filter
+    await sleep(100);
+    await emotePage.type("Emoji Web Room");
+    await emotePage.waitFor(
+      (t) => t.split("\n").slice(2).some((l) => l.slice(0, 26).includes("Emoji Web")),
+      "Emoji Web Room in the list",
+      8000,
+    );
+    await emotePage.key("Enter", "Enter", 13);
+    await emotePage.waitFor(
+      (t) => t.includes("#Emoji Web Room") && t.includes("hi "),
+      "Emoji Web Room message",
+      20000,
+    );
+
+    const pollEval = async (fn, ms) => {
+      const end = Date.now() + ms;
+      while (Date.now() < end) {
+        if (await fn()) return true;
+        await sleep(50);
+      }
+      return false;
+    };
+
+    // Inline timeline custom emoji renders as square blob: <img> inside #avatars.
+    const timelineEmote = await pollEval(() => emotePage.eval(`(() => {
+      const wrap = document.querySelector('#avatars .mr-avatar-emote');
+      const img = wrap ? wrap.querySelector('img') : null;
+      if (!img || !img.complete || img.naturalWidth <= 0) return false;
+      const cs = getComputedStyle(wrap);
+      const ics = getComputedStyle(img);
+      return img.src.startsWith('blob:') && cs.borderRadius === '0px' && ics.objectFit === 'contain';
+    })()`), 20000);
+
+    // Open #emoji-overlay, scroll to Custom packs, verify toggle + square blob: <img> tile
+    // and that mounted <img> count stays bounded (<= 128) while off-screen tiles keep fallback.
+    await emotePage.key("e", "KeyE", 69, 1);
+    const packsReady = await pollEval(() => emotePage.eval(`(() => {
+      const ov = document.getElementById('emoji-overlay');
+      return !!ov && !ov.hidden && ov.querySelectorAll('.mr-ep-pack-toggle').length >= 2;
+    })()`), 20000);
+    // Scroll to the first custom pack header ("Smoke Pack").
+    await emotePage.eval(`(() => {
+      const sc = document.getElementById('emoji-scroll');
+      const sec = [...document.querySelectorAll('#emoji-overlay .mr-ep-section')]
+        .find((el) => el.textContent?.includes('Smoke Pack') && !el.textContent?.includes('Big Smoke Pack'));
+      if (sc && sec) { sc.scrollTop = sec.offsetTop; sc.dispatchEvent(new Event('scroll')); }
+    })()`);
+    const pickerEmote = await pollEval(() => emotePage.eval(`(() => {
+      const ov = document.getElementById('emoji-overlay');
+      if (!ov || ov.hidden) return false;
+      const toggle = ov.querySelector('.mr-ep-pack-toggle');
+      const img = ov.querySelector('.mr-ep-emote-img');
+      if (!toggle || !img || !img.complete || img.naturalWidth <= 0) return false;
+      return img.src.startsWith('blob:') && getComputedStyle(img).objectFit === 'contain';
+    })()`), 20000);
+    // Scroll into "Big Smoke Pack" (first to the section header, then mid-pack after a
+    // frame) and check DOM <img> bound + fallbacks.
+    await emotePage.eval(`new Promise((resolve) => {
+      const sc = document.getElementById('emoji-scroll');
+      const sec = [...document.querySelectorAll('#emoji-overlay .mr-ep-section')]
+        .find((el) => el.textContent?.includes('Big Smoke Pack'));
+      if (!sc || !sec) return resolve(false);
+      sc.scrollTop = sec.offsetTop;
+      sc.dispatchEvent(new Event('scroll'));
+      requestAnimationFrame(() => {
+        sc.scrollTop = sec.offsetTop + Math.floor(sec.offsetHeight / 2);
+        sc.dispatchEvent(new Event('scroll'));
+        resolve(true);
+      });
+    })`);
+    const midPackBound = await pollEval(() => emotePage.eval(`(() => {
+      const ov = document.getElementById('emoji-overlay');
+      if (!ov || ov.hidden) return false;
+      const imgs = ov.querySelectorAll('img.mr-ep-emote-img');
+      const fbs = ov.querySelectorAll('.mr-ep-custom-fb');
+      return imgs.length >= 40 && imgs.length <= 128 && fbs.length > 0;
+    })()`), 30000);
+    const boundCounts = await emotePage.eval(`({
+      packsReady: ${packsReady},
+      imgs: document.querySelectorAll('#emoji-overlay img.mr-ep-emote-img').length,
+      fbs: document.querySelectorAll('#emoji-overlay .mr-ep-custom-fb').length,
+      totalCustom: document.querySelectorAll('#emoji-overlay .mr-ep-cell-custom').length,
+    })`);
+
+    // Equal-index search replacement without scrolling: switch #emoji-search in one step
+    // to "zxqalpha" (8 custom hits, indices 0..8), wait for all 8 blob: <img> tiles, then
+    // switch in one step to "zxqbeta" (8 different custom hits, same indices 0..8) and
+    // verify all 8 load new blob: URLs with zero scroll events.
+    const setSearchOnce = (val) => emotePage.eval(`(() => {
+      const s = document.getElementById('emoji-search');
+      if (!s) return false;
+      s.value = ${JSON.stringify(val)};
+      s.dispatchEvent(new Event('input', { bubbles: true }));
+      return true;
+    })()`);
+    const readCustomSearch = () => emotePage.eval(`(() => {
+      const ov = document.getElementById('emoji-overlay');
+      if (!ov || ov.hidden) return { total: 0, custom: 0, loaded: 0, srcs: [], labels: [] };
+      const cells = [...ov.querySelectorAll('.mr-ep-cell')];
+      const customCells = [...ov.querySelectorAll('.mr-ep-cell-custom')];
+      const imgs = customCells.map((el) => el.querySelector('img.mr-ep-emote-img'));
+      const loaded = imgs.filter((img) => img && img.complete && img.naturalWidth > 0 && img.src.startsWith('blob:')).length;
+      return {
+        total: cells.length,
+        custom: customCells.length,
+        loaded,
+        srcs: imgs.map((img) => img ? img.src : '').sort(),
+        labels: customCells.map((el) => el.getAttribute('aria-label') || '').sort(),
+      };
+    })()`);
+    await setSearchOnce("zxqalpha");
+    const alphaLoaded = await pollEval(async () => {
+      const st = await readCustomSearch();
+      return st.total === 8 && st.custom === 8 && st.loaded === 8
+        && st.labels.every((l) => l.startsWith("zxqalpha"));
+    }, 20000);
+    const alphaState = await readCustomSearch();
+    await emotePage.eval(`new Promise((resolve) => {
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        window.__ewScrollCount = 0;
+        const sc = document.getElementById('emoji-scroll');
+        if (sc) {
+          window.__ewOnScroll = () => { window.__ewScrollCount++; };
+          sc.addEventListener('scroll', window.__ewOnScroll);
+        }
+        resolve(sc ? sc.scrollTop : -1);
+      }));
+    })`);
+    await setSearchOnce("zxqbeta");
+    const betaLoaded = await pollEval(async () => {
+      const st = await readCustomSearch();
+      return st.total === 8 && st.custom === 8 && st.loaded === 8
+        && st.labels.every((l) => l.startsWith("zxqbeta"));
+    }, 20000);
+    const betaState = await readCustomSearch();
+    const betaScrollCount = await emotePage.eval(`(() => {
+      const sc = document.getElementById('emoji-scroll');
+      if (sc && window.__ewOnScroll) sc.removeEventListener('scroll', window.__ewOnScroll);
+      return window.__ewScrollCount ?? -1;
+    })()`);
+    const distinctSrcs = betaState.srcs.every((src) => src.startsWith("blob:") && !alphaState.srcs.includes(src));
+    await emotePage.key("Escape", "Escape", 27);
+
+    ok("emoji-web: custom emoji renders as square blob: <img> in timeline and #emoji-overlay",
+      !!timelineEmote && !!pickerEmote,
+      `timeline=${!!timelineEmote}, picker=${!!pickerEmote}`);
+    ok("emoji-web: large 260-emoji pack bounds mounted <img> tiles to <= 128 with fallbacks",
+      !!midPackBound && boundCounts.imgs > 0 && boundCounts.imgs <= 128 && boundCounts.fbs > 0,
+      JSON.stringify(boundCounts));
+    ok("emoji-web: equal-index search switch loads new custom emoji pictures without scrolling",
+      !!alphaLoaded && !!betaLoaded && distinctSrcs && betaScrollCount === 0,
+      JSON.stringify({ alphaLoaded, betaLoaded, distinctSrcs, betaScrollCount, alphaLabels: alphaState.labels, betaLabels: betaState.labels }));
+  } finally {
+    await emotePage.close().catch(() => {});
+    if (bobToken) {
+      if (roomId) {
+        await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/leave`, bobToken, {}).catch(() => {});
+        await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/forget`, bobToken, {}).catch(() => {});
+      }
+      await cs("POST", "/_matrix/client/v3/logout", bobToken, {}).catch(() => {});
+    }
+  }
+} else if (part("emoji-web")) {
+  info("the custom emoji web check (part 5a-6b) needs a session page URL: skipped");
 }
 
 // --- 5a-7. Browser voice message recording (Task 236) --------------------------------

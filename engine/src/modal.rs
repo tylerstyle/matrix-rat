@@ -548,6 +548,10 @@ impl QuickReactPopup {
     }
 }
 
+/// Maximum number of visible custom emoji result indices the browser picker may report
+/// and request per frame (bounds downloads and memory even for huge packs).
+pub const MAX_BROWSER_PICKER_EMOTE_REQUESTS: usize = 96;
+
 #[derive(Clone)]
 pub struct EmojiPicker {
     /// Index and id of the message to react to; `None` inserts into the draft.
@@ -601,6 +605,13 @@ pub struct EmojiPicker {
     /// shorter rows and rows of wider cells as a text editor keeps the cursor's column
     /// across shorter lines. Forgotten when the selection moves any other way.
     pub goal: Option<u16>,
+    /// Monotonic revision bumped whenever visible picker contents, sections, query,
+    /// skin tone, or pack global toggles change (used by the browser HTML overlay to skip
+    /// DOM work on steady frames).
+    rev: u64,
+    /// Result indices of custom emoji currently in or near the browser picker viewport
+    /// (`None` until the browser DOM reports its first layout, requesting 0 emotes).
+    pub(crate) browser_visible_emotes: Option<Vec<usize>>,
     /// Counts `refilter()` calls so tests can verify `open()` filters once.
     #[cfg(test)]
     refilter_count: usize,
@@ -679,6 +690,8 @@ impl EmojiPicker {
             reveal: true,
             reveal_header: None,
             goal: None,
+            rev: 0,
+            browser_visible_emotes: None,
             #[cfg(test)]
             refilter_count: 0,
         };
@@ -717,13 +730,34 @@ impl EmojiPicker {
         self.refilter_count
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "read-only accessor for browser emoji picker (Part 2)"
-        )
-    )]
+    /// Monotonic content revision for browser overlay diffing.
+    pub fn browse_rev(&self) -> u64 {
+        self.rev
+    }
+
+    /// Updates the search query and refilters results immediately (browser HTML overlay).
+    pub fn set_query_text(&mut self, query: String) {
+        if self.query.as_str() != query {
+            self.query.set(query);
+            self.refilter();
+        }
+    }
+
+    /// Moves selection to `index` (clamped) without touching scroll position.
+    pub fn set_selected_index(&mut self, index: usize) {
+        if !self.results.is_empty() {
+            self.selected = index.min(self.results.len() - 1);
+            self.goal = None;
+        }
+    }
+
+    /// Updates the highlighted category tab from browser scroll-spy without scrolling.
+    pub fn set_category_from_scroll(&mut self, category: emoji::EmojiCategory) {
+        if !self.is_searching() && self.available_categories.contains(&category) {
+            self.category = category;
+        }
+    }
+
     pub fn skin_tone(&self) -> emoji::SkinTone {
         self.skin_tone
     }
@@ -857,6 +891,7 @@ impl EmojiPicker {
                         pack_target.is_enabled_globally = *enabled;
                     }
                 }
+                self.rev = self.rev.wrapping_add(1);
                 return;
             }
         }
@@ -877,6 +912,7 @@ impl EmojiPicker {
         let old_selected = self.selected;
         let old_scroll = self.scroll;
         let old_goal = self.goal;
+        let old_reveal = self.reveal;
         let chosen_category = self.section_of_result(old_selected).map(|s| s.category);
         let chosen_item = self.selected().and_then(|pick| self.chosen(pick));
         let viewport_h = self.grid_height.max(1);
@@ -1051,14 +1087,15 @@ impl EmojiPicker {
         });
         self.scroll = restored_scroll.unwrap_or(old_scroll).min(max_scroll);
         self.goal = old_goal;
-        self.reveal = was_in_view;
+        let keep_reveal = was_in_view || old_reveal;
+        self.reveal = keep_reveal;
         self.reveal_header = reveal_header_anchor.and_then(|(cat, title)| {
             self.sections
                 .iter()
                 .position(|sec| sec.category == cat && sec.title == title)
                 .or_else(|| self.sections.iter().position(|sec| sec.category == cat))
         });
-        if was_in_view {
+        if keep_reveal {
             self.sync_category_from_selected();
         } else {
             self.sync_category_from_scroll(&new_layout);
@@ -1105,6 +1142,7 @@ impl EmojiPicker {
                 target.is_enabled_globally = enabled;
             }
         }
+        self.rev = self.rev.wrapping_add(1);
     }
 
     /// A result as what it is rather than where: for finding it again among new
@@ -1294,6 +1332,8 @@ impl EmojiPicker {
         self.scroll = 0;
         self.goal = None;
         self.reveal_header = None;
+        self.browser_visible_emotes = None;
+        self.rev = self.rev.wrapping_add(1);
     }
 
     pub fn selected(&self) -> Option<Pick> {
@@ -4059,6 +4099,9 @@ pub(crate) mod tests {
         assert_eq!(top_after, top_before);
 
         // A custom emoji stays selected as another pack comes in before it.
+        // Simulate a frame having drawn (clearing the pending `reveal` from `step_rows(5)`),
+        // then move selection off-screen while scrolled at row 7.
+        picker.reveal = false;
         picker.selected = 1;
         let blobcat = picker.custom_at(1).unwrap().clone();
         picker.set_custom(&EmoteCatalog {
@@ -4171,6 +4214,25 @@ pub(crate) mod tests {
             GridRowKind::Header(_) => panic!("expected item row"),
         };
         assert_eq!(top_after, top_before);
+
+        // 2b. Arrow key (setting `reveal = true` while selection is off-screen) + arriving
+        //     pack in the same frame preserves `reveal == true` and syncs category from
+        //     selection instead of scroll.
+        let mut picker = EmojiPicker::default();
+        let initial_cat = picker.category;
+        picker.scroll_by(40);
+        assert_ne!(picker.category, initial_cat);
+        // Simulate arrow key marking reveal pending while selection stays at index 0.
+        picker.reveal = true;
+        picker.set_custom(&catalog);
+        assert!(
+            picker.reveal,
+            "pending reveal from arrow key must survive arriving packs"
+        );
+        assert_eq!(
+            picker.category, initial_cat,
+            "category must sync from selection when reveal is pending"
+        );
 
         // 3. When CUSTOM rows are inserted above SMILEYS, scroll advances by the exact
         //    height of the inserted rows so the same top emoji stays at row 0 of viewport.

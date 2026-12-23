@@ -1186,6 +1186,103 @@ fn the_browser_shows_the_visible_part_of_one_cut_by_the_edge() {
 }
 
 #[test]
+fn the_browser_places_jumbo_custom_emoji_clipped_and_falls_back_when_covered() {
+    use crate::images::AvatarKind;
+
+    let blob = custom(BLOB);
+    let mut watched = Watched::new(80, 24, vec![formatted(":e:", &blob)]);
+    watched.app.set_platform(Platform::Browser);
+    watched.app.found.text_sizing = None;
+
+    // First draw requests the custom emoji URL through timeline's emote_wants.
+    watched.frame();
+    assert_eq!(watched.app.images.take_emote_requests(), [BLOB]);
+
+    // Deliver compact PNG bytes -> uncovered jumbo renders as 6×3 AvatarKind::Emote.
+    let png = b"\x89PNG\r\n\x1a\njumbo".to_vec();
+    watched
+        .app
+        .images
+        .on_emote_bytes(BLOB, png.clone(), "image/png", (64, 64));
+    let buffer = watched.frame();
+    assert!(watched.app.jumbo_placements().is_empty());
+    let [place] = watched.app.avatar_placements() else {
+        panic!(
+            "expected 1 jumbo custom emote placement, got {:?}",
+            watched.app.avatar_placements()
+        );
+    };
+    assert_eq!(place.kind, AvatarKind::Emote);
+    assert_eq!((place.width, place.height), (6, 3));
+    assert_eq!((place.skip, place.total_rows), (0, 3));
+    for y in place.y..place.y + place.height {
+        for x in place.x..place.x + place.width {
+            assert_eq!(buffer[(x, y)].symbol(), " ");
+        }
+    }
+
+    // Partially scrolled (top row cut off: skip = 1, height = 2, total_rows = 3;
+    // bottom clipped: skip = 0, height = 1, total_rows = 3).
+    let settle_custom = |app: &mut App, area: Rect, skip: u16, over: &dyn Fn(&mut Buffer)| {
+        let block = Arc::new(Block {
+            emoji: vec![Emoji::Custom(BLOB.into())],
+            scale: 3,
+        });
+        app.images.begin_frame();
+        let mut terminal = Terminal::new(TestBackend::new(20, 6)).unwrap();
+        let mut drawn = Buffer::empty(Rect::new(0, 0, 20, 6));
+        terminal
+            .draw(|frame| {
+                app.jumbo.put(frame.buffer_mut(), area, skip, &block);
+                over(frame.buffer_mut());
+                settle(frame, app);
+                drawn = frame.buffer_mut().clone();
+            })
+            .unwrap();
+        drawn
+    };
+
+    let mut app = App::demo();
+    app.set_platform(Platform::Browser);
+    app.images.request_emotes([BLOB]);
+    let _ = app.images.take_emote_requests();
+    app.images.on_emote_bytes(BLOB, png, "image/png", (64, 64));
+
+    settle_custom(&mut app, Rect::new(2, 0, 6, 2), 1, &|_| {});
+    let [top_cut] = app.avatar_placements() else {
+        panic!("expected top-clipped jumbo emote");
+    };
+    assert_eq!(
+        (top_cut.x, top_cut.y, top_cut.width, top_cut.height),
+        (2, 0, 6, 2)
+    );
+    assert_eq!((top_cut.skip, top_cut.total_rows), (1, 3));
+    assert_eq!(top_cut.kind, AvatarKind::Emote);
+
+    settle_custom(&mut app, Rect::new(2, 5, 6, 1), 0, &|_| {});
+    let [bot_cut] = app.avatar_placements() else {
+        panic!("expected bottom-clipped jumbo emote");
+    };
+    assert_eq!(
+        (bot_cut.x, bot_cut.y, bot_cut.width, bot_cut.height),
+        (2, 5, 6, 1)
+    );
+    assert_eq!((bot_cut.skip, bot_cut.total_rows), (0, 3));
+    assert_eq!(bot_cut.kind, AvatarKind::Emote);
+
+    // Popup covering part of the block falls back to draw_small (2×1 AvatarKind::Emote).
+    settle_custom(&mut app, Rect::new(2, 1, 6, 3), 0, &|buf| {
+        buf[(7, 3)].set_symbol("#");
+    });
+    let [small] = app.avatar_placements() else {
+        panic!("expected draw_small fallback placement");
+    };
+    assert_eq!((small.x, small.y, small.width, small.height), (2, 1, 2, 1));
+    assert_eq!((small.skip, small.total_rows), (0, 1));
+    assert_eq!(small.kind, AvatarKind::Emote);
+}
+
+#[test]
 fn the_debug_output_of_big_emoji_does_not_say_which() {
     let block = block(&said("alice", "🎉🦄"), true, Support::all()).unwrap();
     let mut app = App::demo();

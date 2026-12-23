@@ -24,12 +24,12 @@ use url::Url;
 use super::MatrixEvent;
 use crate::audio::{self, Fetched, TempAudio};
 use crate::files::{self, SaveTo, Saved};
-use crate::images::{
-    self, AVATAR_PIXELS, BROWSER_FULL_PIXELS, BROWSER_THUMBNAIL_PIXELS, FULL_PIXELS, MAX_DOWNLOAD,
-    THUMBNAIL_PIXELS, human_size_down, human_size_up,
-};
 #[cfg(not(target_family = "wasm"))]
-use crate::images::{Decoded, EMOTE_PIXELS};
+use crate::images::Decoded;
+use crate::images::{
+    self, AVATAR_PIXELS, BROWSER_FULL_PIXELS, BROWSER_THUMBNAIL_PIXELS, EMOTE_PIXELS, FULL_PIXELS,
+    MAX_DOWNLOAD, THUMBNAIL_PIXELS, human_size_down, human_size_up,
+};
 use crate::locks::lock_or_recover;
 use crate::model::{Attachment, MediaRef};
 use crate::rt::{self, JoinSet};
@@ -81,7 +81,6 @@ const AVATAR_DOWNLOAD: u64 = if cfg!(target_family = "wasm") {
     2 * 1024 * 1024
 };
 /// Nor is a custom emoji; its thumbnail is a few kB.
-#[cfg(not(target_family = "wasm"))]
 const EMOTE_DOWNLOAD: u64 = 1024 * 1024;
 /// Why a picture is not shown when the details are of no use to the user.
 const FAILED: &str = "could not be loaded";
@@ -256,7 +255,6 @@ pub struct Media {
     busy: Arc<Mutex<HashSet<(String, bool)>>>,
     slots: Arc<Semaphore>,
     avatar_slots: Arc<Semaphore>,
-    #[cfg(not(target_family = "wasm"))]
     emote_slots: Arc<Semaphore>,
     /// The pictures that move have their own: a still picture never waits for frames.
     #[cfg(not(target_family = "wasm"))]
@@ -302,7 +300,6 @@ impl Media {
             busy: Arc::default(),
             slots: Arc::new(Semaphore::new(PARALLEL)),
             avatar_slots: Arc::new(Semaphore::new(2)),
-            #[cfg(not(target_family = "wasm"))]
             emote_slots: Arc::new(Semaphore::new(2)),
             #[cfg(not(target_family = "wasm"))]
             animation_slots: Arc::new(Semaphore::new(images::ANIMATIONS_AT_ONCE)),
@@ -565,52 +562,45 @@ impl Media {
     }
 
     /// Fetches the picture of a custom emoji as a small thumbnail; the outcome arrives as
-    /// [`MatrixEvent::EmotePicture`]. `url` is its `mxc://` address, from a message or a
-    /// reaction: anything else is refused without a request. On the browser, custom emoji
-    /// are never decoded in Rust wasm (they render by shortcode; `ImageStore::emote_pictures`
-    /// is false), so any stray request fails cleanly without invoking `image::decode`.
+    /// [`MatrixEvent::EmotePicture`] on native terminals, or [`MatrixEvent::EmoteBytes`]
+    /// on the browser (header-checked compressed bytes decoded natively by the browser's
+    /// `<img>`, never by Rust pixel decoders in wasm). `url` is its `mxc://` address, from
+    /// a message, reaction, or pack: anything else is refused without a request.
     pub fn fetch_emote(&self, url: String) {
-        #[cfg(target_family = "wasm")]
-        {
+        if !super::is_valid_mxc(&url) {
             let _ = self.events.send(MatrixEvent::EmotePicture {
                 url,
                 result: Err(FAILED.to_owned()),
             });
+            return;
         }
-        #[cfg(not(target_family = "wasm"))]
-        {
-            if !super::is_valid_mxc(&url) {
-                let _ = self.events.send(MatrixEvent::EmotePicture {
-                    url,
-                    result: Err(FAILED.to_owned()),
-                });
-                return;
-            }
-            let id = (format!("emote {url}"), false);
-            if !lock_or_recover(&self.busy).insert(id.clone()) {
-                return;
-            }
-            let client = self.client.clone();
-            let events = self.events.clone();
-            let busy = self.busy.clone();
-            // Their own budget, like room pictures: a screen of new emoji must not hold up
-            // the pictures in the chat or the room list.
-            let slots = self.emote_slots.clone();
-            let mut fetches = lock_or_recover(&self.fetches);
-            while fetches.try_join_next().is_some() {}
-            let url_fail = url.clone();
-            let events_fail = events.clone();
-            fetches.spawn(async move {
-                crate::reply_guard::run_or_reply_on_panic(
-                    "media::emote",
-                    async move {
-                        let busy_guard = crate::reply_guard::ReplyOnDrop::new({
-                            let busy = busy.clone();
-                            let id = id.clone();
-                            move || {
-                                lock_or_recover(&busy).remove(&id);
-                            }
-                        });
+        let id = (format!("emote {url}"), false);
+        if !lock_or_recover(&self.busy).insert(id.clone()) {
+            return;
+        }
+        let client = self.client.clone();
+        let events = self.events.clone();
+        let busy = self.busy.clone();
+        // Their own budget, like room pictures: a screen of new emoji must not hold up
+        // the pictures in the chat or the room list.
+        let slots = self.emote_slots.clone();
+        let mut fetches = lock_or_recover(&self.fetches);
+        while fetches.try_join_next().is_some() {}
+        let url_fail = url.clone();
+        let events_fail = events.clone();
+        fetches.spawn(async move {
+            crate::reply_guard::run_or_reply_on_panic(
+                "media::emote",
+                async move {
+                    let busy_guard = crate::reply_guard::ReplyOnDrop::new({
+                        let busy = busy.clone();
+                        let id = id.clone();
+                        move || {
+                            lock_or_recover(&busy).remove(&id);
+                        }
+                    });
+                    #[cfg(not(target_family = "wasm"))]
+                    let event = {
                         let result = async {
                             let _slot = slots.acquire().await.map_err(|_| FAILED.to_owned())?;
                             match rt::timeout(AVATAR_TIMEOUT, load_emote(&client, &url)).await {
@@ -619,19 +609,45 @@ impl Media {
                             }
                         }
                         .await;
-                        drop(busy_guard);
-                        let _ = events.send(MatrixEvent::EmotePicture { url, result });
-                    },
-                    move || {
-                        let _ = events_fail.send(MatrixEvent::EmotePicture {
-                            url: url_fail,
-                            result: Err(FAILED.to_owned()),
-                        });
-                    },
-                )
-                .await;
-            });
-        }
+                        MatrixEvent::EmotePicture { url, result }
+                    };
+                    #[cfg(target_family = "wasm")]
+                    let event = {
+                        let loaded = async {
+                            let _slot = slots.acquire().await.map_err(|_| FAILED.to_owned())?;
+                            match rt::timeout(AVATAR_TIMEOUT, load_emote_browser(&client, &url))
+                                .await
+                            {
+                                Ok(result) => result,
+                                Err(_) => Err(FAILED.to_owned()),
+                            }
+                        }
+                        .await;
+                        match loaded {
+                            Ok(payload) => MatrixEvent::EmoteBytes {
+                                url,
+                                bytes: payload.bytes,
+                                mime: payload.mime,
+                                original: payload.original,
+                            },
+                            Err(reason) => MatrixEvent::EmotePicture {
+                                url,
+                                result: Err(reason),
+                            },
+                        }
+                    };
+                    drop(busy_guard);
+                    let _ = events.send(event);
+                },
+                move || {
+                    let _ = events_fail.send(MatrixEvent::EmotePicture {
+                        url: url_fail,
+                        result: Err(FAILED.to_owned()),
+                    });
+                },
+            )
+            .await;
+        });
     }
 
     /// Downloads a file (decrypting it if needed) and either writes it into a folder
@@ -1706,24 +1722,39 @@ async fn load_avatar_browser(client: &Client, url: &str) -> Result<BrowserAvatar
     validate_browser_avatar(bytes)
 }
 
+/// Downloads a custom emoji thumbnail (scaled rather than cropped so a wide one stays
+/// whole), falling back to the file itself under [`EMOTE_DOWNLOAD`] where the server has
+/// none.
+async fn download_emote_bytes(client: &Client, url: &str) -> Result<Vec<u8>, String> {
+    let source = MediaSource::Plain(<&MxcUri>::from(url).to_owned());
+    let thumb = Some(Thumb::scale(EMOTE_PIXELS));
+    match get(client, &source, thumb, EMOTE_DOWNLOAD).await {
+        Ok(bytes) => Ok(bytes),
+        Err(refused @ (Refused::TooLarge(_) | Refused::LargerThanDeclared { .. })) => {
+            Err(refused.reason())
+        }
+        Err(Refused::Failed | Refused::Busy) => get(client, &source, None, EMOTE_DOWNLOAD)
+            .await
+            .map_err(|refused| refused.reason()),
+    }
+}
+
 /// A custom emoji: a thumbnail from the server, scaled rather than cut so a wide one
 /// stays whole; the file itself (under the same limit) where the server has none.
 #[cfg(not(target_family = "wasm"))]
 async fn load_emote(client: &Client, url: &str) -> Result<Decoded, String> {
-    let source = MediaSource::Plain(<&MxcUri>::from(url).to_owned());
-    let thumb = Some(Thumb::scale(EMOTE_PIXELS));
-    let bytes = match get(client, &source, thumb, EMOTE_DOWNLOAD).await {
-        Ok(bytes) => bytes,
-        Err(refused @ (Refused::TooLarge(_) | Refused::LargerThanDeclared { .. })) => {
-            return Err(refused.reason());
-        }
-        Err(Refused::Failed | Refused::Busy) => get(client, &source, None, EMOTE_DOWNLOAD)
-            .await
-            .map_err(|refused| refused.reason())?,
-    };
+    let bytes = download_emote_bytes(client, url).await?;
     tokio::task::spawn_blocking(move || images::decode(&bytes, EMOTE_PIXELS))
         .await
         .map_err(|_| FAILED.to_owned())?
+}
+
+/// Browser custom emoji fetch: verifies only the image header (`imagesize`, no Rust pixel
+/// decode) so the browser decodes compressed bytes natively off wasm linear memory.
+#[cfg(target_family = "wasm")]
+async fn load_emote_browser(client: &Client, url: &str) -> Result<BrowserAvatarPayload, String> {
+    let bytes = download_emote_bytes(client, url).await?;
+    validate_browser_avatar(bytes)
 }
 
 /// Why a download was given up.
