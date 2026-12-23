@@ -278,7 +278,7 @@ const versionStates = new Map();
 const workerLog = [];
 // SMOKE_ONLY=<part>: only that part (plain, leftovers, demo, touch, keybar, viewport,
 // field, kb, doctor, framed, scheme, session, leftovers-live, avatars, decode, playback,
-// video-poster, send-memory, big-upload, video, emoji-web, voice, links, files, push, worker,
+// video-poster, send-memory, big-upload, picture-metadata, video, emoji-web, voice, links, files, push, worker,
 // olm-unwedge, crash-note; opt-in crash-note-panic with --features test-crash-hook).
 const only = process.env.SMOKE_ONLY || null;
 const part = (name) => {
