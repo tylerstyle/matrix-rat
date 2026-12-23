@@ -460,6 +460,20 @@ The palette (`Ctrl-P`) offers the same while a room warns.
   it out (the server asks for your account password; on servers with single sign-on or an
   account service, matrix-rat shows that service's page for it instead), `a` shows the
   addresses the sessions were last seen at.
+- **Add a device with a QR code** (`n` in Sessions, or "Add a device with a QR code…" in
+  the palette): a new phone or computer logs in without your password or recovery key.
+  matrix-rat shows a QR code; scan it with the new device (in Element X: "Sign in with QR
+  code" on its login screen). The new device shows two digits: type them here. Then
+  approve the login on your server's page, which `o` opens and `c` copies the address of
+  (on any device; nothing opens by itself). The new device is then logged in, verified
+  and has your keys, and older messages come from your key backup. `Esc` ends it at any
+  step, and a code nobody used ends by itself after about ten minutes; a login you had
+  approved already may then still go through, without the keys, and can be signed out in
+  the list. This needs a server with a login service (OAuth) that offers it, a
+  matrix-rat that logged in **by the browser** (not with a password), and this device
+  verified, with your signing keys; else the entry is greyed and says which is missing.
+  The code needs a window of 80×24 on current servers (it then takes the whole window);
+  where it is larger, matrix-rat says which size it needs.
 - **Key backup** says in plain words what the server has (asked when you open it; if it
   cannot be asked, that is what it says), whether this device saves its keys to a backup
   and how far its uploads are, and whether recovery is set up; if this device still
@@ -1258,6 +1272,13 @@ There is no command that lists or removes profiles; a profile is its two folders
   verified itself; until then the list repeats what the server says ("says verified"),
   and nothing is shown as good news. A session's name is whatever that session (or
   anyone logged in to the account) set.
+- **The QR code for a new device lets somebody in** once you type the two digits and
+  approve: scan it only with a device of your own, and never show it to someone who asks
+  you to. If the digits do not fit, it ends and says that somebody else may have scanned
+  it. The address of the approval page comes from the new device; matrix-rat takes only
+  `https` ones and warns if it is not at the server you log in at. The code is black on white
+  whatever the theme (without colours: the terminal's own two, reversed as needed).
+  Neither code, digits nor address go into the log.
 - **What "Share past messages" sends:** the keys this device has, or finds in the key backup,
   for messages that were written while the room's history was open to new members, in an
   encrypted file that only the person's own verified devices can open (someone without

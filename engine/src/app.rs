@@ -18,6 +18,7 @@ mod files;
 mod fs_query;
 mod gallery;
 pub mod global_search;
+pub(crate) mod grant;
 mod identity;
 #[cfg(test)]
 mod inventory;
@@ -3456,6 +3457,7 @@ impl App {
     fn on_notice_click(&mut self, room_id: &str, event: Option<(String, Option<String>)>) {
         if self.logged_out
             || self.recovery_key_shown()
+            || self.grant_running()
             || matches!(
                 self.modal,
                 Some(Modal::Login(_) | Modal::Recovery(_) | Modal::Verify(_))
@@ -3854,6 +3856,7 @@ impl App {
         self.devices.watch = None;
         self.push.reset_session();
         self.bookmarks.waiting.clear();
+        self.grant_restarted();
 
         if let Some(modal) = &mut self.modal {
             match modal {
@@ -3878,7 +3881,9 @@ impl App {
                     popup.pending = None;
                 }
                 Modal::Sessions(popup) => match &mut popup.stage {
-                    crate::devices::SessionStage::List => {}
+                    // (Adding a device: `grant_restarted`, above.)
+                    crate::devices::SessionStage::List | crate::devices::SessionStage::Grant(_) => {
+                    }
                     crate::devices::SessionStage::Rename(rename) => {
                         rename.request = None;
                     }
@@ -6224,6 +6229,7 @@ impl App {
                 (Some(Modal::Sessions(_) | Modal::Keys(_)), _) => self.devices_click(click),
                 (_, crate::devices::Click::Export) => self.open_key_export(),
                 (_, crate::devices::Click::Import) => self.open_key_import(),
+                (_, crate::devices::Click::AddDevice) => self.open_add_device(),
                 (
                     _,
                     crate::devices::Click::SetUpRecovery | crate::devices::Click::ResetRecoveryKey,
@@ -8582,10 +8588,11 @@ impl App {
                         // the viewer intact underneath.
                         if self.modal.is_some() {
                             // A stray tap beside Login, Recovery or Verify must not cancel
-                            // a login, dismiss the recovery key or decline a running
-                            // verification; UserInfo and OwnProfile ignore a stray tap while
-                            // waiting for the server. Every other popup steps back or closes
-                            // through the same `close_modal()` path as Esc.
+                            // a login, dismiss the recovery key, decline a running
+                            // verification or stop a device that is being added; UserInfo and
+                            // OwnProfile ignore a stray tap while waiting for the server.
+                            // Every other popup steps back or closes through the same
+                            // `close_modal()` path as Esc.
                             let stray_ignored = matches!(
                                 &self.modal,
                                 Some(Modal::Login(_) | Modal::Recovery(_) | Modal::Verify(_))
@@ -8595,7 +8602,7 @@ impl App {
                             ) || matches!(
                                 &self.modal,
                                 Some(Modal::OwnProfile(p)) if p.busy.is_some()
-                            );
+                            ) || self.grant_running();
                             if !stray_ignored {
                                 self.close_modal();
                             }

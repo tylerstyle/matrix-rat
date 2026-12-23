@@ -28,6 +28,8 @@ use sha2::{Digest, Sha256};
 use url::Url;
 use zeroize::{Zeroize, Zeroizing};
 
+pub(crate) use super::https_or_loopback;
+use super::is_loopback;
 use super::kv::{Kv, Refused};
 
 /// The login under way, in `sessionStorage`.
@@ -108,18 +110,9 @@ pub(crate) fn registration_kind(protocol: &str, hostname: &str) -> Option<Regist
     }
 }
 
-fn is_loopback(host: &str) -> bool {
-    matches!(host, "localhost" | "127.0.0.1" | "[::1]")
-}
-
 /// The account service's endpoints must be https: the code and the tokens go there.
 pub(crate) fn require_https(url: &Url) -> bool {
     url.scheme() == "https"
-}
-
-/// The homeserver gets the access token: https, or http only on this machine.
-pub(crate) fn https_or_loopback(url: &Url) -> bool {
-    require_https(url) || (url.scheme() == "http" && url.host_str().is_some_and(is_loopback))
 }
 
 /// A PKCE verifier from random bytes (base64url, RFC 7636 §4.1).
