@@ -10,8 +10,8 @@ use matrix_sdk::ruma::{EventId, MatrixToUri, MatrixUri, RoomAliasId, RoomId, Ser
 
 use crate::lineedit::{EditOutcome, LineEdit};
 use crate::matrix::{
-    MemberRole, NotifyLevel, RoomDetails, RoomImagePackInfo, RoomKnockRequest, RoomMember,
-    RoomPermissions, SpaceChild,
+    AllowLock, MemberRole, NotifyLevel, RoomAllow, RoomDetails, RoomGuestAccess, RoomImagePackInfo,
+    RoomJoinRule, RoomKnockRequest, RoomMember, RoomPermissions, SpaceChild,
 };
 use crate::model::RoomKind;
 
@@ -917,6 +917,9 @@ impl NewPopup {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RoomSetting {
     JoinRule,
+    GuestAccess,
+    /// Listed in the public directory of the user's homeserver.
+    Directory,
     History,
     Encryption,
     Picture,
@@ -928,8 +931,10 @@ pub enum RoomSetting {
 }
 
 impl RoomSetting {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 10] = [
         Self::JoinRule,
+        Self::GuestAccess,
+        Self::Directory,
         Self::History,
         Self::Encryption,
         Self::Picture,
@@ -951,6 +956,141 @@ pub const UPGRADED_ALREADY: &str = "This room has been replaced already.";
 /// names its creators) have not arrived, as just after joining it.
 pub const PERMISSIONS_NOT_YET: &str =
     "This room's permissions have not arrived yet. Try again in a moment.";
+
+/// Said when a join rule that lets the members of a space in would name none.
+pub const NO_SPACE_CHOSEN: &str = "Choose at least one space.";
+/// What stands for a space the user is not in: its id says nothing to a person, and its
+/// name is not known here.
+pub const UNKNOWN_SPACE: &str = "a space you are not in";
+
+/// A space in the list of those whose members may join.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SpaceChoice {
+    pub id: String,
+    /// Safe to show; `None` for a space the user is not in.
+    pub name: Option<String>,
+    /// Ticked.
+    pub on: bool,
+    /// In the room's own list, as far as it is known here.
+    pub was: bool,
+}
+
+/// Which spaces it is about stays out of logs.
+impl std::fmt::Debug for SpaceChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SpaceChoice(on: {}, was: {})", self.on, self.was)
+    }
+}
+
+/// The spaces to choose from: those the room lets in already, then the others the user is
+/// in (`joined`, id and name, in the order of the room list).
+pub fn space_choices(
+    allow: &RoomAllow,
+    joined: impl IntoIterator<Item = (String, String)>,
+) -> Vec<SpaceChoice> {
+    let mut rows: Vec<SpaceChoice> = allow
+        .spaces
+        .iter()
+        .map(|space| SpaceChoice {
+            id: space.id.clone(),
+            name: space.name.clone(),
+            on: true,
+            was: true,
+        })
+        .collect();
+    for (id, name) in joined {
+        match rows.iter_mut().find(|row| row.id == id) {
+            // As the room list calls it.
+            Some(row) => row.name = Some(name),
+            None => rows.push(SpaceChoice {
+                id,
+                name: Some(name),
+                on: false,
+                was: false,
+            }),
+        }
+    }
+    rows
+}
+
+/// Brings the choices up to date with the room's list, changed by someone else while the
+/// user chooses. What the user ticked or unticked stays so.
+fn follow_allow(rows: &mut Vec<SpaceChoice>, allow: &RoomAllow) {
+    for row in rows.iter_mut() {
+        let is = allow.spaces.iter().any(|space| space.id == row.id);
+        if row.on == row.was {
+            row.on = is;
+        }
+        row.was = is;
+    }
+    for space in &allow.spaces {
+        if !rows.iter().any(|row| row.id == space.id) {
+            rows.push(SpaceChoice {
+                id: space.id.clone(),
+                name: space.name.clone(),
+                on: true,
+                was: true,
+            });
+        }
+    }
+}
+
+/// Something only the server knows, asked for when the room settings are opened.
+#[derive(Clone)]
+pub struct Asked<T> {
+    /// The request whose answer is waited for: any other is about another room, or older.
+    request: Option<u64>,
+    value: Option<Result<T, String>>,
+}
+
+impl<T> Default for Asked<T> {
+    fn default() -> Self {
+        Self {
+            request: None,
+            value: None,
+        }
+    }
+}
+
+impl<T> Asked<T> {
+    /// What is known: `None` while nothing is, or why it could not be read.
+    pub fn value(&self) -> Option<&Result<T, String>> {
+        self.value.as_ref()
+    }
+
+    pub fn known(&self) -> Option<&T> {
+        self.value.as_ref()?.as_ref().ok()
+    }
+
+    /// Asked for (again). What was known stays until the answer; a failure does not.
+    fn ask(&mut self, request: u64) {
+        self.request = Some(request);
+        if matches!(self.value, Some(Err(_))) {
+            self.value = None;
+        }
+    }
+
+    fn answer(&mut self, request: u64, value: Result<T, String>) {
+        if self.request == Some(request) {
+            self.request = None;
+            self.value = Some(value);
+        }
+    }
+
+    /// Known without asking: a change of ours went through, or nothing can be asked. An
+    /// answer still on its way may be from before.
+    pub fn set(&mut self, value: Result<T, String>) {
+        self.request = None;
+        self.value = Some(value);
+    }
+
+    /// The answer will not come any more.
+    fn give_up(&mut self) {
+        if self.request.take().is_some() && self.value.is_none() {
+            self.value = Some(Err("The connection was interrupted.".to_owned()));
+        }
+    }
+}
 
 /// A selectable row of the room info view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1192,6 +1332,24 @@ pub enum SettingSubview {
     JoinRule {
         selected: usize,
     },
+    /// The spaces whose members may join, for a join `rule` that names some. `focus`: 0
+    /// the list, 1 save, 2 back.
+    JoinSpaces {
+        rule: RoomJoinRule,
+        rows: Vec<SpaceChoice>,
+        selected: usize,
+        focus: usize,
+        error: Option<String>,
+    },
+    GuestAccess {
+        selected: usize,
+    },
+    /// What being in the public directory means, before the room is listed there: `focus`
+    /// 1 lists it, 2 cancels. The text scrolls as the upgrade's does.
+    ListConfirm {
+        focus: usize,
+        scroll: usize,
+    },
     History {
         selected: usize,
     },
@@ -1237,6 +1395,9 @@ impl std::fmt::Debug for SettingSubview {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::JoinRule { .. } => "SettingSubview::JoinRule",
+            Self::JoinSpaces { .. } => "SettingSubview::JoinSpaces",
+            Self::GuestAccess { .. } => "SettingSubview::GuestAccess",
+            Self::ListConfirm { .. } => "SettingSubview::ListConfirm",
             Self::History { .. } => "SettingSubview::History",
             Self::EncryptConfirm { .. } => "SettingSubview::EncryptConfirm",
             Self::Picture { .. } => "SettingSubview::Picture",
@@ -1643,6 +1804,10 @@ pub struct InfoPopup {
     pub settings_open: bool,
     /// Active Room Settings sub-dialog (JoinRule / History / EncryptConfirm / Picture / Addresses / Permissions).
     pub setting_view: Option<SettingSubview>,
+    /// Whether the room is in the homeserver's public directory, as the server says.
+    pub listed: Asked<bool>,
+    /// Whether guests may join, as the server says: the sync does not bring it.
+    pub guests: Asked<RoomGuestAccess>,
     /// The name or topic while it is being typed.
     pub editing: Option<(InfoRow, LineEdit)>,
     /// Inline reason prompt for banning a member.
@@ -1692,6 +1857,8 @@ impl InfoPopup {
             reveal: true,
             settings_open: false,
             setting_view: None,
+            listed: Asked::default(),
+            guests: Asked::default(),
             editing: None,
             ban_prompt: None,
             role_chooser: None,
@@ -1824,6 +1991,92 @@ impl InfoPopup {
         } else {
             None
         }
+    }
+
+    /// What the settings show of the server's is asked for with `request`.
+    pub fn ask_access(&mut self, request: u64) {
+        self.listed.ask(request);
+        self.guests.ask(request);
+    }
+
+    /// The server's answer; one that is not waited for (any more) changes nothing.
+    pub fn answer_access(
+        &mut self,
+        request: u64,
+        listed: Result<bool, String>,
+        guests: Result<RoomGuestAccess, String>,
+    ) {
+        self.listed.answer(request, listed);
+        self.guests.answer(request, guests);
+        // Listed meanwhile, from elsewhere: nothing is left to confirm. (Our own request
+        // under way has an answer of its own.)
+        if self.busy.is_none()
+            && self.listed.known() == Some(&true)
+            && matches!(self.setting_view, Some(SettingSubview::ListConfirm { .. }))
+        {
+            self.setting_view = None;
+            self.notice = Some("Listed in the public directory already.".to_owned());
+        }
+    }
+
+    /// What the demo says: there is no server to ask.
+    pub fn demo_access(&mut self) {
+        self.listed.set(Ok(false));
+        self.guests.set(Ok(RoomGuestAccess::Forbidden));
+    }
+
+    /// The worker that was asked is gone, and its answer with it.
+    pub fn give_up_access(&mut self) {
+        self.listed.give_up();
+        self.guests.give_up();
+    }
+
+    /// Whether the server may well refuse to list the room: it is not known which power
+    /// level it asks for, only that the common servers look at these two.
+    pub fn listing_doubtful(&self) -> bool {
+        self.details.as_ref().is_some_and(|details| {
+            !details.settings_power.can_aliases || !details.settings_power.can_history
+        })
+    }
+
+    /// Why this join rule cannot be chosen in this room, in a few words, if it cannot. The
+    /// rule the room has already was possible, whatever is known of its version here.
+    pub fn join_rule_refused(&self, rule: RoomJoinRule) -> Option<&'static str> {
+        let details = self.details.as_ref()?;
+        if !rule.through_spaces() {
+            return None;
+        }
+        if details.join_rule != Some(rule) {
+            let Some(rules) = details.space_rules else {
+                return Some("unknown room version");
+            };
+            if rule == RoomJoinRule::Restricted && !rules.restricted {
+                return Some("needs room version 8 or newer");
+            }
+            if rule == RoomJoinRule::KnockRestricted && !rules.knock_restricted {
+                return Some("needs room version 10 or newer");
+            }
+        }
+        details.allow.locked.map(|lock| match lock {
+            AllowLock::TooLong => "its list of spaces is too long",
+            AllowLock::Unreadable => "its list of spaces can't be read",
+        })
+    }
+
+    /// Why who can join is not changed here though the user may do so, if it is not.
+    pub fn join_rule_locked(&self) -> Option<&'static str> {
+        let details = self.details.as_ref()?;
+        let rule = details.join_rule?;
+        if !RoomJoinRule::EDITABLE.contains(&rule) {
+            return Some(
+                "This room uses a private or custom join rule that cannot be edited here.",
+            );
+        }
+        details
+            .allow
+            .locked
+            .filter(|_| rule.through_spaces())
+            .map(AllowLock::reason)
     }
 
     /// The rooms of the space, if this is one and they are known.
@@ -2175,9 +2428,24 @@ impl InfoPopup {
         // The upgrade under way closes the room itself: its answer is waited for.
         let upgrading = matches!(self.pending, Some(Pending::Upgrade(_)));
         match &mut self.setting_view {
-            Some(SettingSubview::JoinRule { .. }) if !details.settings_power.can_join_rule => {
+            Some(SettingSubview::JoinRule { .. } | SettingSubview::JoinSpaces { .. })
+                if !details.settings_power.can_join_rule =>
+            {
                 self.setting_view = None;
                 self.error = Some("You are no longer allowed to change who can join.".to_owned());
+            }
+            Some(SettingSubview::JoinSpaces { rows, selected, .. }) => {
+                if let Some(lock) = details.allow.locked {
+                    self.setting_view = None;
+                    self.error = Some(lock.reason().to_owned());
+                } else {
+                    follow_allow(rows, &details.allow);
+                    *selected = (*selected).min(rows.len().saturating_sub(1));
+                }
+            }
+            Some(SettingSubview::GuestAccess { .. }) if !details.settings_power.can_guests => {
+                self.setting_view = None;
+                self.error = Some("You are no longer allowed to change guest access.".to_owned());
             }
             Some(SettingSubview::History { .. }) if !details.settings_power.can_history => {
                 self.setting_view = None;
@@ -2254,10 +2522,23 @@ impl InfoPopup {
     }
 
     pub fn scroll_by(&mut self, lines: isize) {
-        // The upgrade's text scrolls on its own (kept in bounds when drawn).
-        if let Some(SettingSubview::UpgradeConfirm { scroll, .. }) = &mut self.setting_view {
-            *scroll = scroll.saturating_add_signed(lines);
-            return;
+        match &mut self.setting_view {
+            // These texts scroll on their own (kept in bounds when drawn).
+            Some(
+                SettingSubview::UpgradeConfirm { scroll, .. }
+                | SettingSubview::ListConfirm { scroll, .. },
+            ) => {
+                *scroll = scroll.saturating_add_signed(lines);
+                return;
+            }
+            // The list follows its selection.
+            Some(SettingSubview::JoinSpaces { rows, selected, .. }) => {
+                *selected = selected
+                    .saturating_add_signed(lines)
+                    .min(rows.len().saturating_sub(1));
+                return;
+            }
+            _ => {}
         }
         self.scroll = (self.scroll as isize + lines).max(0) as usize;
         self.reveal = false;
@@ -2304,6 +2585,8 @@ impl InfoPopup {
             self.role_chooser = None;
             self.setting_view = None;
             self.settings_open = false;
+            self.listed = Asked::default();
+            self.guests = Asked::default();
             self.notice = None;
             self.selected = 0;
             self.reveal = true;
@@ -2319,11 +2602,13 @@ impl InfoPopup {
         };
         match setting {
             RoomSetting::JoinRule => {
-                details.settings_power.can_join_rule
-                    && details
-                        .join_rule
-                        .is_none_or(|rule| rule.to_ruma().is_some())
+                details.settings_power.can_join_rule && self.join_rule_locked().is_none()
             }
+            RoomSetting::GuestAccess => details.settings_power.can_guests,
+            // Who may list a room is each server's own rule (some ask for a power level,
+            // each for another, and let their admins do it without): it is asked, and
+            // may say no. Only what is not known cannot be changed.
+            RoomSetting::Directory => self.listed.known().is_some(),
             RoomSetting::History => details.settings_power.can_history,
             RoomSetting::Encryption => {
                 details.encrypted == Some(false) && details.settings_power.can_encrypt
@@ -3492,6 +3777,7 @@ mod tests {
         d.settings_power = RoomSettingsPower {
             can_join_rule: true,
             can_history: true,
+            can_guests: true,
             can_encrypt: true,
             can_avatar: true,
             can_aliases: true,
@@ -3531,18 +3817,44 @@ mod tests {
         assert!(popup.setting_editable(RoomSetting::Encryption));
         assert!(popup.setting_editable(RoomSetting::Direct));
 
-        // Restricted join rule is clearly marked non-editable even if power permits state events.
-        let mut restricted = d.clone();
-        restricted.join_rule = Some(RoomJoinRule::Restricted);
-        restricted.encrypted = Some(true);
-        popup.set_details(restricted);
-        assert!(!popup.setting_editable(RoomSetting::JoinRule));
-        assert!(!popup.setting_editable(RoomSetting::Encryption));
-        assert!(popup.setting_editable(RoomSetting::Direct));
+        // A rule that lets the members of a space in can be changed, as the plain ones.
+        for rule in RoomJoinRule::EDITABLE {
+            let mut other = d.clone();
+            other.join_rule = Some(rule);
+            popup.set_details(other);
+            assert!(popup.setting_editable(RoomSetting::JoinRule), "{rule:?}");
+        }
+        // A private or custom one is not, even if the power permits state events.
+        for rule in [RoomJoinRule::Private, RoomJoinRule::Custom] {
+            let mut other = d.clone();
+            other.join_rule = Some(rule);
+            other.encrypted = Some(true);
+            popup.set_details(other);
+            assert!(!popup.setting_editable(RoomSetting::JoinRule), "{rule:?}");
+            assert!(!popup.setting_editable(RoomSetting::Encryption));
+            assert!(popup.setting_editable(RoomSetting::Direct));
+        }
 
         // Debug redaction across all SettingSubview variants.
         let views = [
             SettingSubview::JoinRule { selected: 0 },
+            SettingSubview::JoinSpaces {
+                rule: RoomJoinRule::Restricted,
+                rows: vec![SpaceChoice {
+                    id: "!secret-space:example.org".into(),
+                    name: Some("SECRET_SPACE".into()),
+                    on: true,
+                    was: false,
+                }],
+                selected: 0,
+                focus: 0,
+                error: Some("SECRET_ERR".into()),
+            },
+            SettingSubview::GuestAccess { selected: 0 },
+            SettingSubview::ListConfirm {
+                focus: 1,
+                scroll: 0,
+            },
             SettingSubview::History { selected: 1 },
             SettingSubview::EncryptConfirm {
                 confirm: LineEdit::with_text("SECRET_CONFIRM"),
@@ -3590,6 +3902,8 @@ mod tests {
             "SECRET_BYTES",
             "secret-typed",
             "secret-del",
+            "secret-space",
+            "SECRET_SPACE",
         ] {
             assert!(!dbg.contains(secret), "{secret} leaked in {dbg}");
         }
@@ -3693,5 +4007,168 @@ mod tests {
             ]
         );
         assert_eq!(popup.rows_build_count(), before_details + 2);
+    }
+
+    fn allowed(id: &str, name: Option<&str>) -> crate::matrix::AllowedSpace {
+        crate::matrix::AllowedSpace {
+            id: id.to_owned(),
+            name: name.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn an_answer_counts_only_for_the_request_waited_for() {
+        let mut asked = Asked::<bool>::default();
+        assert!(asked.value().is_none());
+        // Never asked.
+        asked.answer(1, Ok(true));
+        assert!(asked.value().is_none());
+        asked.ask(2);
+        asked.ask(3);
+        asked.answer(2, Ok(true));
+        assert!(asked.value().is_none());
+        asked.answer(3, Ok(false));
+        assert_eq!(asked.known(), Some(&false));
+        // Asked again, what is known stays until the answer; a failure does not.
+        asked.ask(4);
+        assert_eq!(asked.known(), Some(&false));
+        asked.answer(4, Err("no".into()));
+        assert_eq!(asked.known(), None);
+        assert!(asked.value().is_some());
+        asked.ask(5);
+        assert!(asked.value().is_none());
+        // A change of ours is newer than an answer still on its way.
+        asked.set(Ok(true));
+        asked.answer(5, Ok(false));
+        assert_eq!(asked.known(), Some(&true));
+        // The connection goes: what is known stays, what is waited for does not come.
+        asked.ask(6);
+        asked.give_up();
+        assert_eq!(asked.known(), Some(&true));
+        let mut asked = Asked::<bool>::default();
+        asked.give_up();
+        assert!(asked.value().is_none());
+        asked.ask(7);
+        asked.give_up();
+        assert!(matches!(asked.value(), Some(Err(_))));
+    }
+
+    #[test]
+    fn the_spaces_to_choose_from_are_the_rooms_own_first_and_follow_it() {
+        let mut allow = RoomAllow {
+            spaces: vec![allowed("!a", None), allowed("!b", Some("Old name"))],
+            ..RoomAllow::default()
+        };
+        let mut rows = space_choices(
+            &allow,
+            [
+                ("!c".to_owned(), "C".to_owned()),
+                ("!b".to_owned(), "B".to_owned()),
+                ("!d".to_owned(), "D".to_owned()),
+            ],
+        );
+        let shown = |rows: &[SpaceChoice]| -> Vec<(String, Option<String>, bool, bool)> {
+            rows.iter()
+                .map(|row| (row.id.clone(), row.name.clone(), row.on, row.was))
+                .collect()
+        };
+        let row = |id: &str, name: Option<&str>, on, was| {
+            (id.to_owned(), name.map(str::to_owned), on, was)
+        };
+        assert_eq!(
+            shown(&rows),
+            [
+                row("!a", None, true, true),
+                row("!b", Some("B"), true, true),
+                row("!c", Some("C"), false, false),
+                row("!d", Some("D"), false, false),
+            ]
+        );
+        // The user takes out B and lets C in; someone else takes out A and B, and lets
+        // D and one more in. No row moves, and what the user did stays.
+        rows[1].on = false;
+        rows[2].on = true;
+        allow.spaces = vec![allowed("!d", None), allowed("!e", None)];
+        follow_allow(&mut rows, &allow);
+        assert_eq!(
+            shown(&rows),
+            [
+                row("!a", None, false, false),
+                row("!b", Some("B"), false, false),
+                row("!c", Some("C"), true, false),
+                row("!d", Some("D"), true, true),
+                row("!e", None, true, true),
+            ]
+        );
+    }
+
+    /// The versions the reasons name are the ones ruma's own rules for them begin with.
+    #[test]
+    fn the_versions_named_for_the_rules_of_spaces_are_the_ones_that_have_them() {
+        use matrix_sdk::ruma::RoomVersionId as Version;
+
+        let mut popup = InfoPopup::new("!r:example.org", "Rats", RoomKind::Room);
+        assert_eq!(popup.join_rule_refused(RoomJoinRule::Restricted), None);
+        for (version, restricted, knock_restricted) in [
+            (Version::V1, false, false),
+            (Version::V7, false, false),
+            (Version::V8, true, false),
+            (Version::V9, true, false),
+            (Version::V10, true, true),
+            (Version::V11, true, true),
+            (Version::V12, true, true),
+        ] {
+            let mut d = details(&[]);
+            d.join_rule = Some(RoomJoinRule::Invite);
+            d.space_rules = crate::matrix::SpaceRules::of(&version);
+            assert!(d.space_rules.is_some(), "{version}");
+            popup.set_details(d);
+            let refused = |rule| popup.join_rule_refused(rule);
+            assert_eq!(
+                refused(RoomJoinRule::Restricted),
+                (!restricted).then_some("needs room version 8 or newer"),
+                "{version}"
+            );
+            assert_eq!(
+                refused(RoomJoinRule::KnockRestricted),
+                (!knock_restricted).then_some("needs room version 10 or newer"),
+                "{version}"
+            );
+            for rule in [
+                RoomJoinRule::Invite,
+                RoomJoinRule::Knock,
+                RoomJoinRule::Public,
+            ] {
+                assert_eq!(refused(rule), None, "{version}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_locked_list_of_spaces_locks_the_rule_that_uses_it_and_no_other() {
+        let mut popup = InfoPopup::new("!r:example.org", "Rats", RoomKind::Room);
+        for lock in [AllowLock::TooLong, AllowLock::Unreadable] {
+            for rule in RoomJoinRule::EDITABLE {
+                let mut d = details(&[]);
+                d.settings_power.can_join_rule = true;
+                d.join_rule = Some(rule);
+                d.allow.locked = Some(lock);
+                popup.set_details(d.clone());
+                assert_eq!(
+                    popup.setting_editable(RoomSetting::JoinRule),
+                    !rule.through_spaces(),
+                    "{lock:?} {rule:?}"
+                );
+                assert_eq!(
+                    popup.join_rule_locked(),
+                    rule.through_spaces().then(|| lock.reason())
+                );
+                assert!(popup.join_rule_refused(RoomJoinRule::Restricted).is_some());
+                assert_eq!(popup.join_rule_refused(RoomJoinRule::Public), None);
+                d.allow.locked = None;
+                popup.set_details(d);
+                assert!(popup.setting_editable(RoomSetting::JoinRule));
+            }
+        }
     }
 }

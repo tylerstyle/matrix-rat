@@ -3690,6 +3690,7 @@ impl App {
                 Modal::RoomInfo(popup) => {
                     popup.busy = None;
                     popup.pending = None;
+                    popup.give_up_access();
                 }
                 Modal::UserInfo(popup) => {
                     popup.loading = false;
@@ -3843,6 +3844,7 @@ impl App {
             Some(Modal::RoomInfo(popup)) => {
                 let room_id = popup.room_id.clone();
                 self.manage(crate::matrix::ManageCmd::Info { room_id });
+                self.ask_access();
             }
             Some(Modal::Keywords(_)) => {
                 self.reissue_keywords_watch();
@@ -16223,6 +16225,58 @@ mod tests {
         app.set_startup_room(Box::new(|room| room == "!hidden-room:private.example"));
         shown.push(format!("{app:?} {:?}", app.take_os_requests()));
         app.startup_room = None;
+
+        // The settings of who gets into a room: the spaces of its join rule, one of them
+        // unknown here, and what the server said when it was asked about the directory.
+        let mut info = crate::manage::InfoPopup::new(
+            "!hidden-room:private.example",
+            "Secret Garden",
+            RoomKind::Room,
+        );
+        info.settings_open = true;
+        let allow = crate::matrix::RoomAllow {
+            spaces: vec![
+                crate::matrix::AllowedSpace {
+                    id: "!space-secret:private.example".into(),
+                    name: Some("Space Secret".into()),
+                },
+                crate::matrix::AllowedSpace {
+                    id: "!space-secret-too:private.example".into(),
+                    name: None,
+                },
+            ],
+            others: 1,
+            locked: None,
+        };
+        info.set_details(crate::matrix::RoomDetails {
+            join_rule: Some(crate::matrix::RoomJoinRule::Restricted),
+            settings_power: crate::matrix::RoomSettingsPower {
+                can_join_rule: true,
+                ..Default::default()
+            },
+            allow: allow.clone(),
+            ..Default::default()
+        });
+        info.listed.set(Err("refused by private.example".into()));
+        info.guests
+            .set(Err("refused by private.example, too".into()));
+        info.setting_view = Some(crate::manage::SettingSubview::JoinSpaces {
+            rule: crate::matrix::RoomJoinRule::Restricted,
+            rows: crate::manage::space_choices(&allow, []),
+            selected: 0,
+            focus: 0,
+            error: Some("private.example said no".into()),
+        });
+        app.modal = Some(Modal::RoomInfo(Box::new(info)));
+        redraw(&mut app, &mut terminal);
+        let Some(Modal::RoomInfo(info)) = &app.modal else {
+            panic!("the info is gone")
+        };
+        let view = format!("{:?} {:?}", info.setting_view, info.details);
+        assert!(view.contains("JoinSpaces"), "{view}");
+        assert!(view.contains("2 spaces, 1 others"), "{view}");
+        shown.push(view);
+        shown.push(format!("{app:?} {:?}", app.text_focus()));
 
         // A waiting voice note, a draft playback, and a running recording with private
         // folders/commands: none of them leak into Debug.

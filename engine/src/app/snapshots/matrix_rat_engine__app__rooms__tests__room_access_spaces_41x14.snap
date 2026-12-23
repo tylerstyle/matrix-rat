@@ -1,0 +1,18 @@
+---
+source: engine/src/app/rooms.rs
+expression: "screen(&mut app, &mut terminal)"
+---
+" ╭ Spaces whose members may join ──────╮ "
+"╭│ ▸ ● a space you are not in          │╮"
+"││   ○ Space number 1 with quite a l…  ││"
+"││   ○ Space number 2 with quite a l…  ││"
+"││   ○ Space number 3 with quite a l…  ││"
+"││   ○ Space number 4 with quite a l…  ││"
+"││   ○ Space number 5 with quite a l…▼ ││"
+"││ 2 other conditions stay as is.      ││"
+"││                                     ││"
+"╰│ [Save]  [Back]                      │╯"
+"╭│                                     │╮"
+"││ At least one space is needed.       ││"
+"╰╰─────────────────────────── Esc back ╯╯"
+" ◌ connecting…  ☰ rooms     F3 rat-dark " Hidden by multi-width symbols: [(17, " ")]
