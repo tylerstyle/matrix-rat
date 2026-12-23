@@ -1015,6 +1015,7 @@ fn whole(message: &Message) -> String {
              mime,
              sticker,
              blurhash,
+             animated,
          }| {
             let source = match source {
                 ImageSource::Demo => "demo".to_owned(),
@@ -1026,7 +1027,7 @@ fn whole(message: &Message) -> String {
             let blurhash = blurhash.as_ref().map(|hash| hash.as_str());
             format!(
                 "{key} {source} {name} {caption:?} {dimensions:?} {size:?} {mime:?} {sticker} \
-                 {blurhash:?}"
+                 {blurhash:?} {animated:?}"
             )
         },
     );

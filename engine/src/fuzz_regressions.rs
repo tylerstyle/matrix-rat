@@ -129,6 +129,33 @@ fn every_case_the_fuzzers_found_stays_fixed() {
     );
 }
 
+/// A fuzzer that starts from files the decoder refuses would hardly find its way to a
+/// frame: its seeds are pictures that play, one for each format at least, and one that is
+/// made smaller to fit. (`fuzz/animation_seeds.py` writes them.)
+#[test]
+fn the_seeds_of_the_moving_pictures_play() {
+    let mut formats = Vec::new();
+    let mut smaller = 0;
+    for path in cases("corpus", "animation") {
+        let name = path.file_name().and_then(|name| name.to_str()).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let (made, (width, height)) = crate::fuzzing::frames_of(&bytes).unwrap();
+        let (format, about) = name.split_once('-').unwrap();
+        if about == "endless" {
+            assert_eq!(made.err(), Some(crate::images::Refused::TooMuch), "{name}");
+            continue;
+        }
+        let animation = made.unwrap_or_else(|why| panic!("{name}: {why:?}"));
+        formats.push(format.to_owned());
+        let full = (width * height * 4) as usize * animation.frame_count();
+        assert_eq!(animation.bytes() < full, about == "smaller", "{name}");
+        smaller += usize::from(animation.bytes() < full);
+    }
+    formats.dedup();
+    assert_eq!(formats, ["apng", "gif", "webp"]);
+    assert!(smaller >= 2, "{smaller}");
+}
+
 /// The folders, the fuzz targets and [`TARGETS`] name the same targets, every target has
 /// seeds, and every open case is there: a target added on one side only would never run.
 #[test]

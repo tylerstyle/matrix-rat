@@ -792,6 +792,8 @@ pub(super) fn event_message(
                                     sticker: false,
                                     // A video's is of its preview picture.
                                     blurhash: blurhash(info.and_then(|i| i.blurhash.as_deref())),
+                                    // It plays as a video, or not at all.
+                                    animated: Some(false),
                                 });
                             }
                             summary
@@ -1218,6 +1220,7 @@ pub(super) fn image_info(
         mime: info.and_then(|info| info.mimetype.clone()),
         sticker: false,
         blurhash: blurhash(info.and_then(|info| info.blurhash.as_deref())),
+        animated: info.and_then(|info| info.is_animated),
     }
 }
 
@@ -1490,6 +1493,7 @@ mod tests {
         info.height = UInt::new(480);
         info.size = UInt::new(12_345);
         info.blurhash = Some("LlMF%n00%#MwS|WCWEM{R*bbWBbH".to_owned());
+        info.is_animated = Some(true);
         let mut thumbnail = ThumbnailInfo::new();
         thumbnail.size = UInt::new(900);
         info.thumbnail_info = Some(Box::new(thumbnail));
@@ -1508,6 +1512,7 @@ mod tests {
         assert_eq!(image.caption.as_deref(), Some("look at it"));
         assert_eq!(image.dimensions, Some((640, 480)));
         assert_eq!(image.size, Some(12_345));
+        assert_eq!(image.animated, Some(true));
         let ImageSource::Matrix(media) = &image.source else {
             panic!("not a Matrix source");
         };
@@ -1531,6 +1536,7 @@ mod tests {
         assert_eq!(bare.dimensions, None);
         assert!(bare.caption.is_none());
         assert!(bare.blurhash.is_none());
+        assert!(bare.animated.is_none());
         assert_eq!(image_fallback(&bare), "🖼  image");
 
         // Nonsense dimensions are ignored instead of trusted.

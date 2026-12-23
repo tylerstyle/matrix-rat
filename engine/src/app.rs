@@ -859,6 +859,8 @@ pub struct App {
     pub(crate) skin_tone: crate::emoji::SkinTone,
     /// The setting "Big emoji": see `ui::jumbo`.
     pub(crate) big_emoji: bool,
+    /// The setting "Animated pictures": see `images::animation`.
+    pub(crate) animated_images: crate::config::AnimatedImages,
     /// Optional validated `quick_reactions` override from `config.toml` (`None` = default 7).
     pub(crate) quick_reactions_config: Option<Vec<String>>,
     /// Today, as the dates and the day lines were last laid out with; looked at again
@@ -1130,6 +1132,7 @@ impl std::fmt::Debug for App {
                 &(self.skin_tone != crate::emoji::SkinTone::Default),
             )
             .field("big_emoji", &self.big_emoji)
+            .field("animated_images", &self.animated_images)
             .field(
                 "quick_reactions_custom",
                 &self.quick_reactions_config.is_some(),
@@ -1298,6 +1301,8 @@ impl App {
         app.date_style = config.date_style;
         app.skin_tone = config.skin_tone;
         app.big_emoji = config.big_emoji;
+        app.animated_images = config.animated_images;
+        app.images.set_animated_images(config.animated_images);
         app.quick_reactions_config = config.quick_reactions.clone();
         app.phone_enter = config.phone_enter;
         app.text_size = config
@@ -1463,6 +1468,7 @@ impl App {
             date_style: crate::dates::DateStyle::DayMonth,
             skin_tone: crate::emoji::SkinTone::Default,
             big_emoji: true,
+            animated_images: crate::config::AnimatedImages::Auto,
             quick_reactions_config: None,
             today: crate::dates::Clock::System.today(),
             date_clock: crate::dates::Clock::System,
@@ -1857,6 +1863,12 @@ impl App {
         self.found.text_sizing = Some(sizing);
     }
 
+    /// Whether the terminal named itself, at start, as one that does not draw kitty
+    /// pictures right, for the doctor's report.
+    pub fn set_placeholders_broken(&mut self, broken: bool) {
+        self.found.placeholders_broken = broken;
+    }
+
     /// Sets the sanitized optional preview commit hash (trimmed, ASCII
     /// alphanumeric/`-`/`_`/`.` only, capped at 32 chars) shown in Help and Doctor.
     pub fn set_preview_commit(&mut self, commit: Option<&str>) {
@@ -2209,6 +2221,14 @@ impl App {
         if self.images.layout_rev != rev_before {
             self.dirty = true;
         }
+    }
+
+    /// Tells the app that its shell plays the pictures it is told to
+    /// ([`plays`](crate::images::PicturePlacement::plays) of a placement). Until then they
+    /// stand still in the browser, and nothing says that they could move.
+    pub fn set_picture_animations(&mut self, on: bool) {
+        self.images.set_browser_animations(on);
+        self.dirty = true;
     }
 
     /// Real `<canvas>` message and viewer pictures placed over cells during the last
@@ -2875,6 +2895,7 @@ impl App {
             Setting::DateStyle => self.date_style.label().to_owned(),
             Setting::SkinTone => self.skin_tone.label().to_owned(),
             Setting::BigEmoji => switch(self.big_emoji),
+            Setting::AnimatedImages => self.animated_images.label().to_owned(),
             Setting::PhoneEnter => self.phone_enter.label().to_owned(),
             Setting::Mouse => switch(self.mouse),
             Setting::EscClosesChat => switch(self.esc_closes_chat),
@@ -3072,6 +3093,11 @@ impl App {
                 // The rows are laid out with it (see `Lay::big`), so they follow by
                 // themselves.
                 self.save_setting("big_emoji", self.big_emoji);
+            }
+            Setting::AnimatedImages => {
+                self.animated_images = self.animated_images.step(if delta < 0 { -1 } else { 1 });
+                self.images.set_animated_images(self.animated_images);
+                self.save_setting("animated_images", self.animated_images.name());
             }
             Setting::RoomPreviews => {
                 self.room_previews = !self.room_previews;
@@ -5993,7 +6019,7 @@ impl App {
                         } else if has_file {
                             self.save_attachment(true)
                         } else {
-                            self.open_image(i) || self.open_link(i, 0)
+                            self.play_image(i) || self.open_image(i) || self.open_link(i, 0)
                         }
                     }
                     None => false,
@@ -6674,6 +6700,7 @@ impl App {
                             | Setting::DateStyle
                             | Setting::SkinTone
                             | Setting::BigEmoji
+                            | Setting::AnimatedImages
                             | Setting::PhoneEnter
                             | Setting::Mouse
                             | Setting::EscClosesChat
@@ -7214,6 +7241,12 @@ impl App {
                 self.images.on_avatar_bytes(&url, bytes, mime, original);
             }
             MatrixEvent::EmotePicture { url, result } => self.images.on_emote(&url, result),
+            MatrixEvent::Animation {
+                key,
+                viewer,
+                job,
+                result,
+            } => self.on_animation(&key, viewer, job, result),
             MatrixEvent::EmoteBytes {
                 url,
                 bytes,
@@ -7835,6 +7868,11 @@ impl App {
                 self.focus_lost_at.get_or_insert_with(Instant::now);
                 self.found.focus_reports = true;
                 if self.composer.set_selection(None) {
+                    self.dirty = true;
+                }
+                // Nobody watches what plays either: it is told to stop with the next draw.
+                #[cfg(any(not(target_family = "wasm"), test))]
+                if self.images.in_motion() {
                     self.dirty = true;
                 }
             }
@@ -12502,6 +12540,7 @@ mod tests {
             mime: None,
             sticker,
             blurhash: None,
+            animated: None,
         };
         let mut notice = unsent("1", "Heads up");
         notice.kind = MsgKind::Notice;
@@ -13758,6 +13797,29 @@ mod tests {
         app.on_event(key(KeyCode::Char(' ')));
         assert!(app.big_emoji);
         assert!(Config::load(&file).unwrap().big_emoji);
+        // Animated pictures: auto, on click, off, round.
+        {
+            use crate::config::AnimatedImages;
+            app.on_event(key(KeyCode::Down));
+            assert_eq!(app.setting_value(Setting::AnimatedImages), "auto");
+            app.on_event(key(KeyCode::Enter));
+            assert_eq!(app.animated_images, AnimatedImages::Click);
+            assert_eq!(app.setting_value(Setting::AnimatedImages), "on click");
+            assert_eq!(
+                Config::load(&file).unwrap().animated_images,
+                AnimatedImages::Click
+            );
+            app.on_event(key(KeyCode::Right));
+            assert_eq!(app.animated_images, AnimatedImages::Off);
+            app.on_event(key(KeyCode::Right));
+            assert_eq!(app.animated_images, AnimatedImages::Auto);
+            app.on_event(key(KeyCode::Left));
+            app.on_event(key(KeyCode::Right));
+            assert_eq!(
+                Config::load(&file).unwrap().animated_images,
+                AnimatedImages::Auto
+            );
+        }
         app.on_event(key(KeyCode::Down));
         app.on_event(key(KeyCode::Enter));
         assert!(!app.mouse);
@@ -14325,6 +14387,7 @@ mod tests {
             result: Ok(Decoded {
                 pixels: std::sync::Arc::new(image::DynamicImage::new_rgba8(96, 96)),
                 original: (96, 96),
+                moves: false,
             }),
         });
         app.shown_notices.clear();
@@ -17198,6 +17261,7 @@ mod tests {
             mime: None,
             sticker: false,
             blurhash: None,
+            animated: None,
         });
         assert!(!app.call_banner_visible());
         app.on_matrix(MatrixEvent::CallRinging(mk_ring("$r2")));

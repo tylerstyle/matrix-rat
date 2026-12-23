@@ -1592,6 +1592,8 @@ pub enum Setting {
     SkinTone,
     /// Messages of one to five emoji and nothing else are drawn big (`ui::jumbo`).
     BigEmoji,
+    /// Which pictures that move play (`images::animation`).
+    AnimatedImages,
     Mouse,
     /// Whether `Esc` in the composer, with nothing left to cancel, closes the chat.
     EscClosesChat,
@@ -1663,7 +1665,7 @@ pub enum Setting {
 }
 
 impl Setting {
-    pub const ALL: [Setting; 45] = [
+    pub const ALL: [Setting; 46] = [
         Setting::Theme,
         Setting::ThemePairing,
         Setting::ThemeDark,
@@ -1676,6 +1678,7 @@ impl Setting {
         Setting::DateStyle,
         Setting::SkinTone,
         Setting::BigEmoji,
+        Setting::AnimatedImages,
         Setting::Mouse,
         Setting::EscClosesChat,
         Setting::PhoneEnter,
@@ -1725,7 +1728,8 @@ impl Setting {
             | Setting::LinkPreviews
             | Setting::DateStyle
             | Setting::SkinTone
-            | Setting::BigEmoji => "Appearance",
+            | Setting::BigEmoji
+            | Setting::AnimatedImages => "Appearance",
             Setting::Mouse
             | Setting::EscClosesChat
             | Setting::PhoneEnter
@@ -1774,6 +1778,7 @@ impl Setting {
             Setting::DateStyle => "Date style",
             Setting::SkinTone => "Skin tone",
             Setting::BigEmoji => "Big emoji",
+            Setting::AnimatedImages => "Animated pictures",
             Setting::Mouse => "Mouse",
             Setting::EscClosesChat => "Esc closes the chat",
             Setting::PhoneEnter => "Enter on phones",
@@ -1850,6 +1855,7 @@ impl Setting {
                 | Setting::LinkPreviews
                 | Setting::DateStyle
                 | Setting::SkinTone
+                | Setting::AnimatedImages
                 | Setting::Mouse
                 | Setting::EscClosesChat
                 | Setting::PhoneEnter
@@ -1906,6 +1912,9 @@ impl Setting {
             }
             Setting::BigEmoji => {
                 "A message of one to five emoji and nothing else is shown bigger, in terminals that can (kitty)."
+            }
+            Setting::AnimatedImages => {
+                "GIFs and animated stickers: play while they are on screen, or once clicked, in terminals that can (kitty, Ghostty 1.4)."
             }
             Setting::Mouse => "Off: the terminal's own text selection works instead of clicking.",
             Setting::EscClosesChat => {

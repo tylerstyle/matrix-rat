@@ -379,11 +379,15 @@ mod tests {
     fn keywords_open_from_the_settings_load_and_stop_watching_when_closed() {
         let (mut app, mut terminal, mut commands) = connected();
         app.on_event(key(KeyCode::F(2)));
-        // Scroll down to bring Notification keywords into view at 80x24.
-        for _ in 0..19 {
+        // Scroll down until Notification keywords comes into view at 80x24.
+        let mut text = screen(&mut app, &mut terminal);
+        for _ in Setting::ALL {
+            if text.contains("Notification keywords") {
+                break;
+            }
             app.on_event(key(KeyCode::Down));
+            text = screen(&mut app, &mut terminal);
         }
-        let text = screen(&mut app, &mut terminal);
         let (col, row) = find(&text, "Notification keywords");
         app.on_event(click(col, row));
         let [KeywordsCmd::Watch(Some(watch))] = sent(&mut commands)[..] else {

@@ -123,6 +123,9 @@ pub struct Config {
     /// Draw a message of one to five emoji and nothing else bigger than text, where the
     /// terminal can (kitty's text sizing), and in the browser.
     pub big_emoji: bool,
+    /// Which pictures that move (GIFs, animated stickers) play in the chat, where the
+    /// terminal can: "auto" (those on screen), "click" (those clicked) or "off".
+    pub animated_images: AnimatedImages,
     /// Optional custom quick-reaction list (1..=7 valid Unicode emoji or `:shortcode:`
     /// entries). `None` uses [`crate::emoji::DEFAULT_QUICK_REACTIONS`].
     #[serde(default, deserialize_with = "deserialize_quick_reactions")]
@@ -227,6 +230,7 @@ impl std::fmt::Debug for Config {
                 &(self.skin_tone != crate::emoji::SkinTone::Default),
             )
             .field("big_emoji", &self.big_emoji)
+            .field("animated_images", &self.animated_images)
             .field("quick_reactions_custom", &self.quick_reactions.is_some())
             .field("phone_enter", &self.phone_enter)
             .field("text_size", &self.text_size)
@@ -296,6 +300,47 @@ pub enum ImageMode {
     Halfblocks,
     /// Only the file name.
     Off,
+}
+
+/// Which pictures that move play (the setting "Animated pictures").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AnimatedImages {
+    /// Those on screen.
+    #[default]
+    Auto,
+    /// Those that were clicked.
+    Click,
+    /// None: they stand still.
+    Off,
+}
+
+impl AnimatedImages {
+    pub const ALL: [AnimatedImages; 3] = [Self::Auto, Self::Click, Self::Off];
+
+    /// The value in the configuration file.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Click => "click",
+            Self::Off => "off",
+        }
+    }
+
+    /// What the settings menu shows.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Click => "on click",
+            Self::Off => "off",
+        }
+    }
+
+    /// The next (or previous, going back) of the three, round.
+    pub fn step(self, delta: isize) -> Self {
+        let at = Self::ALL.iter().position(|mode| *mode == self).unwrap_or(0) as isize;
+        Self::ALL[(at + delta).rem_euclid(Self::ALL.len() as isize) as usize]
+    }
 }
 
 /// In which rooms the homeserver is asked to preview links.
@@ -416,6 +461,7 @@ impl Default for Config {
             date_style: crate::dates::DateStyle::DayMonth,
             skin_tone: crate::emoji::SkinTone::Default,
             big_emoji: true,
+            animated_images: AnimatedImages::Auto,
             quick_reactions: None,
             phone_enter: PhoneEnter::Newline,
             text_size: TEXT_SIZE_DEFAULT,
@@ -1327,6 +1373,20 @@ mod tests {
         assert!(config.big_emoji);
         assert_eq!(config.ignored, vec!["big_emoji".to_owned()]);
         assert!(format!("{:?}", Config::default()).contains("big_emoji: true"));
+    }
+
+    #[test]
+    fn animated_pictures_play_by_themselves_unless_said_otherwise() {
+        assert_eq!(Config::default().animated_images, AnimatedImages::Auto);
+        for mode in AnimatedImages::ALL {
+            let file = format!("animated_images = \"{}\"", mode.name());
+            assert_eq!(Config::parse(&file).unwrap().animated_images, mode);
+            assert_eq!(mode.step(1).step(-1), mode);
+        }
+        let config = Config::parse("animated_images = \"always\"").unwrap();
+        assert_eq!(config.animated_images, AnimatedImages::Auto);
+        assert_eq!(config.ignored, vec!["animated_images".to_owned()]);
+        assert!(format!("{:?}", Config::default()).contains("animated_images: Auto"));
     }
 
     #[test]

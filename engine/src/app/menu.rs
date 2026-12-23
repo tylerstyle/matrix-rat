@@ -185,6 +185,10 @@ impl App {
             audio: self.audio_caps(),
             notes: self.note_caps(),
             can_keep: self.saved_key(index).is_some(),
+            picture_plays: message
+                .image
+                .as_ref()
+                .is_some_and(|image| self.images.plays_on_click(image)),
             browser: self.platform.is_browser(),
         };
         let items = menu::message_items(message, facts, &self.keymap);

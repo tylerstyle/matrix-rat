@@ -19,7 +19,7 @@ pub mod hit;
 #[cfg(test)]
 mod html_cells;
 mod identity;
-mod image;
+pub(crate) mod image;
 pub(crate) mod jumbo;
 mod keybar;
 mod keybinds;
@@ -1280,6 +1280,29 @@ mod tests {
             "{bottom}"
         );
         insta::assert_snapshot!("settings_small_bottom", bottom);
+    }
+
+    #[test]
+    fn the_setting_for_animated_pictures_and_its_hint_fit_a_low_and_a_narrow_window() {
+        use crate::modal::{Modal, Setting};
+        for width in [80, 41] {
+            let mut app = App::demo();
+            render(&mut app, width, 24);
+            app.perform(Action::OpenSettings);
+            let Some(Modal::Settings(menu)) = &mut app.modal else {
+                panic!("no settings");
+            };
+            let steps = Setting::ALL.len();
+            let reached = (0..steps).any(|_| {
+                menu.step(1);
+                menu.current() == Setting::AnimatedImages
+            });
+            assert!(reached);
+            insta::assert_snapshot!(
+                format!("settings_animated_pictures_{width}x24"),
+                render(&mut app, width, 24)
+            );
+        }
     }
 
     /// The text of cells `xs` of row `y`, as it reads on the screen: the cell a wide symbol
@@ -5615,11 +5638,11 @@ mod tests {
                 app.modal = Some(Modal::Settings(m));
                 app.on_event(key(KeyCode::Enter));
 
-                // Height 50 leaves headroom so any row wrapping would visibly grow and
+                // Height 60 leaves headroom so any row wrapping would visibly grow and
                 // re-centre the Settings popup.
                 let menu = SettingsMenu::select_on(setting, false, app.platform);
                 app.modal = Some(Modal::Settings(menu));
-                let before = render(&mut app, width, 50);
+                let before = render(&mut app, width, 60);
                 let bounds_before = popup_bounds(&before);
                 let setting_lines: Vec<&str> = before
                     .lines()
@@ -5652,7 +5675,7 @@ mod tests {
                     matches!(&app.modal, Some(Modal::Settings(m)) if m.editing.is_some()),
                     "Enter must start editing {label}"
                 );
-                let during = render(&mut app, width, 50);
+                let during = render(&mut app, width, 60);
                 let bounds_during = popup_bounds(&during);
                 assert_eq!(
                     bounds_during, bounds_before,

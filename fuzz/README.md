@@ -55,6 +55,7 @@ and `-rss_limit_mb=2048` bounds the rest.
 | `format` | what is typed, made into a message (Markdown, commands, marks), the HTML read back | text, marks after NUL bytes |
 | `images` | a picture's header for the browser (pictures & avatars, APNG/AVIF sequences), then decoded for a message, an emoji, the viewer or an avatar | selector byte, file |
 | `picture_metadata` | a picture's metadata taken out before it is sent: cleaned twice the same, no longer than it was, no Exif but the orientation, no XMP or IPTC, nothing behind its end | file |
+| `animation` | a GIF, WebP or APNG that moves, made into the frames a terminal with kitty's graphics protocol is sent, within small limits (12 frames, 1 MiB) | selector byte, file |
 | `blurhash` | the blurred preview sent with a picture, decoded; one made of a picture | text, a NUL byte, width byte, RGBA pixels |
 | `highlight` | a code block in one of 64 languages: its text unchanged | language byte, code |
 | `syntax_pack` | the browser's syntax pack | bytes |
@@ -66,7 +67,7 @@ and `-rss_limit_mb=2048` bounds the rest.
 | `osc11` | the terminal's replies at start | bytes |
 | `webm_opus` | differential check of streaming `WebmOpusStream` vs whole-slice `remux_bounded` / salvage across arbitrary chunk splits | split header, WebM bytes |
 
-`corpus/<target>/` holds the seeds (taken from the unit tests); `regressions/<target>/`
-what was found. A new target needs its function in `engine/src/fuzzing.rs` (and its line
+`corpus/<target>/` holds the seeds (taken from the unit tests; those of `animation` are
+written by `animation_seeds.py`); `regressions/<target>/` what was found. A new target needs its function in `engine/src/fuzzing.rs` (and its line
 in `TARGETS`), `fuzz_targets/<target>.rs`, a `[[bin]]` in `Cargo.toml` and seeds; a test
 checks that they agree.
