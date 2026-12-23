@@ -199,13 +199,14 @@ async fn at_login_server(client: &Client, url: &Url, budget: Duration) -> bool {
     else {
         return false;
     };
-    let host = url.host_str();
-    host.is_some()
-        && (metadata.issuer.host_str() == host
-            || metadata
-                .device_authorization_endpoint
-                .as_ref()
-                .is_some_and(|endpoint| endpoint.host_str() == host))
+    let endpoint = metadata.device_authorization_endpoint.as_ref();
+    same_server(url, &metadata.issuer)
+        || endpoint.is_some_and(|endpoint| same_server(url, endpoint))
+}
+
+/// The same scheme, host and port. Another port of the same host can be somebody else's.
+fn same_server(url: &Url, server: &Url) -> bool {
+    url.origin().is_tuple() && url.origin() == server.origin()
 }
 
 /// Makes a code and sees the exchange through, telling `tell` each step. `digits` brings
@@ -710,6 +711,40 @@ mod tests {
             GrantStep::Ended(GrantEnd::BadAddress)
         );
         login.abort();
+    }
+
+    #[test]
+    fn only_the_same_scheme_host_and_port_are_the_login_server() {
+        let same = |url: &str, server: &str| {
+            same_server(&Url::parse(url).unwrap(), &Url::parse(server).unwrap())
+        };
+        assert!(same(
+            "https://login.example.org/link?code=AB",
+            "https://login.example.org/"
+        ));
+        assert!(same(
+            "https://login.example.org:443/link",
+            "https://login.example.org/"
+        ));
+        assert!(same(
+            "http://127.0.0.1:6169/device",
+            "http://127.0.0.1:6169/oauth"
+        ));
+        for (url, server) in [
+            (
+                "https://login.example.org:8443/link",
+                "https://login.example.org/",
+            ),
+            (
+                "http://login.example.org/link",
+                "https://login.example.org/",
+            ),
+            ("https://example.org/link", "https://login.example.org/"),
+            ("http://127.0.0.1:9999/device", "http://127.0.0.1:6169/"),
+            ("data:text/html,a", "data:text/html,a"),
+        ] {
+            assert!(!same(url, server), "{url} taken for {server}");
+        }
     }
 
     #[test]
