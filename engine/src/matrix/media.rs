@@ -259,6 +259,10 @@ pub struct Media {
     /// The pictures that move have their own: a still picture never waits for frames.
     #[cfg(not(target_family = "wasm"))]
     animation_slots: Arc<Semaphore>,
+    /// Browser animated full-file fetches have their own slots so large GIFs never
+    /// starve still pictures.
+    #[cfg(target_family = "wasm")]
+    anim_slots: Arc<Semaphore>,
     /// Shared inflight-byte budget across browser in-memory downloads (pictures, saves,
     /// audio, video, and cross-boundary forwards) so concurrent transfers cannot stack
     /// past the phone memory envelope. `None` on native terminals outside tests.
@@ -303,6 +307,8 @@ impl Media {
             emote_slots: Arc::new(Semaphore::new(2)),
             #[cfg(not(target_family = "wasm"))]
             animation_slots: Arc::new(Semaphore::new(images::ANIMATIONS_AT_ONCE)),
+            #[cfg(target_family = "wasm")]
+            anim_slots: Arc::new(Semaphore::new(2)),
             inflight_budget,
             save_slot: Arc::new(Semaphore::new(1)),
             fetches: Mutex::default(),
@@ -579,7 +585,7 @@ impl Media {
         #[cfg(not(target_family = "wasm"))]
         {
             let _ = (media, size, max_bytes);
-            answer(&self.events, key, Err(images::BrowserAnimError::Failed));
+            answer(&self.events, key, Err(images::BrowserAnimError::Invalid));
         }
         #[cfg(target_family = "wasm")]
         {
@@ -594,7 +600,7 @@ impl Media {
             let client = self.client.clone();
             let events = self.events.clone();
             let busy = self.busy.clone();
-            let slots = self.slots.clone();
+            let anim_slots = self.anim_slots.clone();
             let inflight_budget = self.inflight_budget.clone();
             let mut fetches = lock_or_recover(&self.fetches);
             while fetches.try_join_next().is_some() {}
@@ -612,10 +618,10 @@ impl Media {
                             }
                         });
                         let result = async {
-                            let _slot = slots
+                            let _slot = anim_slots
                                 .acquire()
                                 .await
-                                .map_err(|_| images::BrowserAnimError::Failed)?;
+                                .map_err(|_| images::BrowserAnimError::Transient)?;
                             load_browser_anim(
                                 &client,
                                 &media,
@@ -633,7 +639,7 @@ impl Media {
                         answer(
                             &events_fail,
                             key_fail,
-                            Err(images::BrowserAnimError::Failed),
+                            Err(images::BrowserAnimError::Transient),
                         )
                     },
                 )
@@ -1792,18 +1798,20 @@ async fn load_browser_anim(
     .await
     {
         TimedGet::Ok(bytes) => bytes,
-        TimedGet::Refused(Refused::TooLarge(_)) => {
+        TimedGet::Refused(Refused::TooLarge(_) | Refused::LargerThanDeclared { .. }) => {
             return Err(images::BrowserAnimError::TooLarge);
         }
-        TimedGet::Refused(_) | TimedGet::TimedOut | TimedGet::Busy => {
-            return Err(images::BrowserAnimError::Failed);
+        TimedGet::Refused(Refused::Busy | Refused::Failed)
+        | TimedGet::TimedOut
+        | TimedGet::Busy => {
+            return Err(images::BrowserAnimError::Transient);
         }
     };
     if bytes.len() as u64 > max_bytes {
         return Err(images::BrowserAnimError::TooLarge);
     }
     let header = images::check_browser_bitmap_header(&bytes)
-        .map_err(|_| images::BrowserAnimError::Failed)?;
+        .map_err(|_| images::BrowserAnimError::Invalid)?;
     let moves = images::animation::may_move(&bytes);
     if !moves {
         return Ok(images::BrowserAnim {

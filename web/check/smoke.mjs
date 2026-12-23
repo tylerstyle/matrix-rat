@@ -11451,6 +11451,71 @@ if (sessionUrl && part("decode")) {
     }
     return Buffer.concat([hdr, imgDesc, ...subBlocks, Buffer.from([0x00, 0x3b])]);
   };
+  const makeAnimatedGif = (w, h, colors) => {
+    const hdr = Buffer.alloc(25);
+    hdr.write("GIF89a", 0, "ascii");
+    hdr.writeUInt16LE(w, 6);
+    hdr.writeUInt16LE(h, 8);
+    hdr[10] = 0x81; // global color table, 4 entries
+    for (let i = 0; i < 4; i++) {
+      const [r, g, b] = colors[i] ?? [0, 0, 0];
+      hdr[13 + i * 3] = r;
+      hdr[14 + i * 3] = g;
+      hdr[15 + i * 3] = b;
+    }
+    const parts = [hdr];
+    for (let f = 0; f < 2; f++) {
+      const gce = Buffer.from([0x21, 0xf9, 0x04, 0x00, 0x0a, 0x00, 0x00, 0x00]);
+      const imgDesc = Buffer.alloc(11);
+      imgDesc[0] = 0x2c;
+      imgDesc.writeUInt16LE(w, 5);
+      imgDesc.writeUInt16LE(h, 7);
+      imgDesc[10] = 0x02;
+      let bitBuf = 0;
+      let bitCnt = 0;
+      const stream = [];
+      const emit = (code) => {
+        bitBuf |= (code & 0x7) << bitCnt;
+        bitCnt += 3;
+        while (bitCnt >= 8) {
+          stream.push(bitBuf & 0xff);
+          bitBuf >>= 8;
+          bitCnt -= 8;
+        }
+      };
+      const pix = f === 0 ? 1 : 2;
+      emit(4);
+      for (let i = 0; i < w * h; i++) {
+        emit(pix);
+        if ((i + 1) % 2 === 0) emit(4);
+      }
+      emit(5);
+      if (bitCnt > 0) stream.push(bitBuf & 0xff);
+      parts.push(gce, imgDesc);
+      for (let off = 0; off < stream.length; off += 255) {
+        const slice = stream.slice(off, off + 255);
+        parts.push(Buffer.from([slice.length]), Buffer.from(slice));
+      }
+      parts.push(Buffer.from([0x00]));
+    }
+    parts.push(Buffer.from([0x3b]));
+    return Buffer.concat(parts);
+  };
+  const makeCorruptGif = (w, h) => {
+    const hdr = Buffer.alloc(19);
+    hdr.write("GIF89a", 0, "ascii");
+    hdr.writeUInt16LE(w, 6);
+    hdr.writeUInt16LE(h, 8);
+    hdr[10] = 0x80; // global color table, 2 entries
+    hdr[16] = 200; hdr[17] = 60; hdr[18] = 60;
+    const imgDesc = Buffer.alloc(11);
+    imgDesc[0] = 0x2c;
+    imgDesc.writeUInt16LE(w, 5);
+    imgDesc.writeUInt16LE(h, 7);
+    imgDesc[10] = 0x02;
+    const garbage = Buffer.from([0x08, 0xff, 0xff, 0xff, 0xfe, 0xfd, 0xfc, 0xfb, 0xfa, 0x00, 0x3b]);
+    return Buffer.concat([hdr, imgDesc, garbage]);
+  };
   const b64url = (buf) => buf.toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
   const b64std = (buf) => buf.toString("base64").replace(/=+$/, "");
   const cs = async (method, path, token, body, contentType = "application/json") => {
@@ -11557,6 +11622,13 @@ if (sessionUrl && part("decode")) {
     const webpBuf = Buffer.from(encodedFixtures.webpB64, "base64");
     const pngBuf = makePng(120, 80, [224, 132, 48, 255], [48, 64, 128, 255]);
     const gifBuf = makeGif(120, 80, [180, 90, 220]);
+    const plainAnimGifBuf = makeAnimatedGif(640, 480, [
+      [0, 0, 0],
+      [40, 180, 220],
+      [230, 160, 40],
+      [255, 255, 255],
+    ]);
+    const corruptGifBuf = makeCorruptGif(120, 80);
     const bombPng = makeBombPng(30000, 30000);
     const bombJpg = makeBombJpeg(30000, 30000);
     const corruptBuf = Buffer.from("not a real image at all -- corrupt payload");
@@ -11585,6 +11657,23 @@ if (sessionUrl && part("decode")) {
       });
       await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(validRoomId)}/send/m.room.message/dec-gif`, bobToken, {
         msgtype: "m.image", body: "sample.gif", file: gifFile, info: { mimetype: "image/gif", w: 120, h: 80, size: gifBuf.length },
+      });
+    }
+
+    // Room 1b: Unencrypted thumbnailed animated GIF (640x480 > viewer target 480x360).
+    const rPlainGif = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
+      name: "Plain GIF Room",
+      preset: "private_chat",
+    });
+    const plainGifRoomId = rPlainGif.json?.room_id;
+    if (plainGifRoomId) {
+      createdRooms.push(plainGifRoomId);
+      const plainGifMxc = await csUploadPlain(bobToken, "plain-anim.gif", plainAnimGifBuf, "image/gif");
+      await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(plainGifRoomId)}/send/m.room.message/dec-plain-gif`, bobToken, {
+        msgtype: "m.image",
+        body: "plain-anim.gif",
+        url: plainGifMxc,
+        info: { mimetype: "image/gif", w: 640, h: 480, size: plainAnimGifBuf.length },
       });
     }
 
@@ -11686,12 +11775,16 @@ if (sessionUrl && part("decode")) {
       createdRooms.push(refuseRoomId);
       const bombPngFile = await csUploadEncrypted(bobToken, "bomb.png", bombPng);
       const bombJpgFile = await csUploadEncrypted(bobToken, "bomb.jpg", bombJpg);
+      const corruptGifFile = await csUploadEncrypted(bobToken, "corrupt-gif.gif", corruptGifBuf);
       const corruptFile = await csUploadEncrypted(bobToken, "corrupt.png", corruptBuf);
       await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(refuseRoomId)}/send/m.room.message/dec-bomb-png`, bobToken, {
         msgtype: "m.image", body: "bomb.png", file: bombPngFile, info: { mimetype: "image/png", size: bombPng.length },
       });
       await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(refuseRoomId)}/send/m.room.message/dec-bomb-jpg`, bobToken, {
         msgtype: "m.image", body: "bomb.jpg", file: bombJpgFile, info: { mimetype: "image/jpeg", size: bombJpg.length },
+      });
+      await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(refuseRoomId)}/send/m.room.message/dec-corrupt-gif`, bobToken, {
+        msgtype: "m.image", body: "corrupt-gif.gif", file: corruptGifFile, info: { mimetype: "image/gif", w: 120, h: 80, size: corruptGifBuf.length },
       });
       await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(refuseRoomId)}/send/m.room.message/dec-corrupt`, bobToken, {
         msgtype: "m.image", body: "corrupt.png", file: corruptFile, info: { mimetype: "image/png", size: corruptBuf.length },
@@ -11895,6 +11988,64 @@ if (sessionUrl && part("decode")) {
     ok("decode: PNG and WebP render real <canvas class=\"mr-picture\"> and GIF plays as .mr-picture-anim (zero half-blocks)",
       syncedDec && openedFormats && formatsReady,
       `canvases=${formatsSnap?.inlineCount ?? 0}, anims=${formatsAnims.length}, halfblocks=${formatsSnap?.halfblocks ?? -1}${formatsReady ? "" : " text=" + JSON.stringify(lastFormatsTxt)}`);
+
+    // 1b. Plain GIF Room (M2): unencrypted 640x480 GIF (server-thumbnailed) plays inline via
+    //     live StoreAnimBlob AND plays in the viewer (.mr-picture-anim.mr-picture-viewer).
+    const openedPlainGif = await openRoomByQuickJump("Plain GIF Room", "plain-gif");
+    let plainInlineOk = false;
+    let plainInlineAnims = [];
+    for (let i = 0; i < 150; i++) {
+      plainInlineAnims = await decPage.eval(`[...document.querySelectorAll("#avatars .mr-picture-anim:not(.mr-picture-viewer) img.mr-picture-anim-img")].map((img) => ({
+        src: img.getAttribute("src") ?? "",
+        complete: !!img.complete,
+        nw: img.naturalWidth,
+        nh: img.naturalHeight,
+        loading: img.closest(".mr-picture-anim")?.classList.contains("mr-picture-anim-loading") ?? false,
+      }))`);
+      if (
+        plainInlineAnims.length === 1 &&
+        plainInlineAnims[0].src.startsWith("blob:") &&
+        plainInlineAnims[0].complete &&
+        plainInlineAnims[0].nw > 0 &&
+        !plainInlineAnims[0].loading
+      ) {
+        plainInlineOk = true;
+        break;
+      }
+      await sleep(100);
+    }
+    await decPage.key("2", "Digit2", 50, 1);
+    await sleep(100);
+    await decPage.key("ArrowUp", "ArrowUp", 38);
+    await sleep(100);
+    await decPage.key("o", "KeyO", 79);
+    let plainViewerOk = false;
+    let plainViewerAnims = [];
+    for (let i = 0; i < 120; i++) {
+      plainViewerAnims = await decPage.eval(`[...document.querySelectorAll("#avatars .mr-picture-anim.mr-picture-viewer img.mr-picture-anim-img")].map((img) => ({
+        src: img.getAttribute("src") ?? "",
+        complete: !!img.complete,
+        nw: img.naturalWidth,
+        nh: img.naturalHeight,
+        loading: img.closest(".mr-picture-anim")?.classList.contains("mr-picture-anim-loading") ?? false,
+      }))`);
+      if (
+        plainViewerAnims.length === 1 &&
+        plainViewerAnims[0].src.startsWith("blob:") &&
+        plainViewerAnims[0].complete &&
+        plainViewerAnims[0].nw > 0 &&
+        !plainViewerAnims[0].loading
+      ) {
+        plainViewerOk = true;
+        break;
+      }
+      await sleep(100);
+    }
+    await decPage.key("Escape", "Escape", 27);
+    await sleep(120);
+    ok("decode: unencrypted thumbnailed GIF plays inline (live StoreAnimBlob) and in the viewer",
+      openedPlainGif && plainInlineOk && plainViewerOk,
+      `opened=${openedPlainGif} inline=${JSON.stringify(plainInlineAnims)} viewer=${JSON.stringify(plainViewerAnims)}`);
 
     // 2. Decode EXIF Room: 240x80 JPEG + Rotate90 renders as 80x240 portrait <canvas> (top red, bottom blue) + viewer canvas + Download original + tap-to-close.
     if (downloadsDir) {
@@ -12319,7 +12470,26 @@ if (sessionUrl && part("decode")) {
       "corrupt.png refused",
       15000,
     );
-    const refuseText = (bombPngRefused && bombJpgRefused && corruptRefused) ? "" : await decPage.text();
+    let corruptGifState = { anims: 0, canvases: 0 };
+    let corruptGifOk = false;
+    for (let i = 0; i < 100; i++) {
+      corruptGifState = await decPage.eval(`(() => {
+        const anims = document.querySelectorAll("#avatars .mr-picture-anim").length;
+        const canvases = [...document.querySelectorAll("#avatars canvas.mr-picture")]
+          .filter((c) => c.width > 0 && c.height > 0).length;
+        return { anims, canvases };
+      })()`);
+      const corruptGifText = await decPage.text();
+      if (
+        corruptGifState.anims === 0 &&
+        (corruptGifState.canvases > 0 || /corrupt-gif\.gif\s+—/.test(corruptGifText))
+      ) {
+        corruptGifOk = true;
+        break;
+      }
+      await sleep(100);
+    }
+    const refuseText = (bombPngRefused && bombJpgRefused && corruptRefused && corruptGifOk) ? "" : await decPage.text();
     await decPage.key("2", "Digit2", 50, 1);
     await sleep(100);
     await decPage.key("ArrowUp", "ArrowUp", 38);
@@ -12328,8 +12498,8 @@ if (sessionUrl && part("decode")) {
     await decPage.key("s", "KeyS", 83);
     const saveDownload = await saveDownloadP;
     ok("decode: 30000x30000 PNG/JPEG and corrupt bytes are refused cleanly and Save stays usable",
-      openedRefuse && bombPngRefused && bombJpgRefused && corruptRefused && !!saveDownload,
-      `opened=${openedRefuse} bombPng=${bombPngRefused} bombJpg=${bombJpgRefused} corrupt=${corruptRefused} download=${saveDownload?.suggestedFilename ?? "none"}${refuseText ? " text=" + JSON.stringify(refuseText) : ""}`);
+      openedRefuse && bombPngRefused && bombJpgRefused && corruptRefused && corruptGifOk && !!saveDownload,
+      `opened=${openedRefuse} bombPng=${bombPngRefused} bombJpg=${bombJpgRefused} corrupt=${corruptRefused} corruptGif=${JSON.stringify(corruptGifState)}/${corruptGifOk} download=${saveDownload?.suggestedFilename ?? "none"}${refuseText ? " text=" + JSON.stringify(refuseText) : ""}`);
 
     // 4. 50 distinct image decodes: verify bounded wasm linear memory growth.
     const readWasmMem = async () => {

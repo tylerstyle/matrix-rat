@@ -416,6 +416,7 @@ struct PendingBrowserDecode {
     key: String,
     full: bool,
     original: (u32, u32),
+    anim_id: Option<u64>,
 }
 
 /// The full-window view of one picture.
@@ -558,6 +559,9 @@ pub enum PictureKind {
 pub struct PicturePlacement {
     /// Opaque monotonic bitmap id stored in the shell's `BitmapStore` (never an mxc:// or event id).
     pub id: u64,
+    /// Stable per-key animation id stored in the shell's `AnimBlobCache` (independent of
+    /// the still bitmap `id` so bitmap eviction/re-decode and viewer reuse share one blob).
+    pub anim_id: Option<u64>,
     pub x: u16,
     pub y: u16,
     pub width: u16,
@@ -1449,6 +1453,9 @@ impl ImageStore {
                 dropped_ids.insert(id);
                 self.released_bitmaps.push(id);
                 self.picture_retries.remove(&id);
+                if let Some(aid) = pending.anim_id {
+                    self.playing.end_browser_anim_decode(aid);
+                }
                 false
             } else {
                 true
@@ -1901,6 +1908,7 @@ impl ImageStore {
         }
         self.picture_placements.push(PicturePlacement {
             id,
+            anim_id: None,
             x: area.x,
             y: area.y,
             width: area.width,
@@ -1936,6 +1944,7 @@ impl ImageStore {
         }
         self.picture_placements.push(PicturePlacement {
             id,
+            anim_id: None,
             x: area.x,
             y: area.y,
             width: area.width,
@@ -2851,19 +2860,27 @@ impl ImageStore {
         if !waiting {
             return;
         }
-        let keep_anim = if moves {
+        let anim_id = if moves {
             self.note_moves(key, true);
-            if self.within_browser_anim_limit(key, bytes.len()) {
-                true
-            } else {
+            if !self.within_browser_anim_limit(bytes.len()) {
                 self.note_browser_too_large(key);
-                false
+                None
+            } else if self.is_browser_anim_unplayable(key) {
+                None
+            } else {
+                let aid = self.anim_id_for(key);
+                if self.has_browser_anim_blob(aid) || self.is_browser_anim_no_room(aid) {
+                    None
+                } else {
+                    self.begin_browser_anim_decode(aid);
+                    Some(aid)
+                }
             }
         } else {
             if from_full {
                 self.note_still(key);
             }
-            false
+            None
         };
         let id = self.next_bitmap_id;
         self.next_bitmap_id = self.next_bitmap_id.wrapping_add(1).max(1);
@@ -2873,6 +2890,7 @@ impl ImageStore {
                 key: key.to_owned(),
                 full,
                 original,
+                anim_id,
             },
         );
         self.bitmap_requests.push(OsRequest::DecodeImage {
@@ -2881,7 +2899,7 @@ impl ImageStore {
             mime,
             original,
             target,
-            keep_anim,
+            anim_id,
         });
     }
 
@@ -2898,6 +2916,9 @@ impl ImageStore {
             }
             return false;
         };
+        if let Some(aid) = pending.anim_id {
+            self.end_browser_anim_decode(aid);
+        }
         if pending.full {
             let waiting = self.viewer.as_ref().is_some_and(|v| {
                 v.info.key == pending.key && matches!(v.state, ViewerState::Loading)
@@ -3410,6 +3431,7 @@ impl ImageStore {
     pub fn open_viewer(&mut self, info: &ImageInfo) {
         self.close_viewer();
         self.viewer_seq = self.viewer_seq.wrapping_add(1).max(1);
+        self.playing.browser_anim_retry.remove(&info.key);
         let mut viewer = Viewer {
             info: info.clone(),
             state: ViewerState::Loading,
@@ -5671,6 +5693,7 @@ mod tests {
             store.picture_placements(),
             &[PicturePlacement {
                 id: pic_id,
+                anim_id: None,
                 x: 26,
                 y: 2,
                 width: 40,
@@ -5841,7 +5864,7 @@ mod tests {
             mime: "image/jpeg",
             original: (640, 480),
             target: (160, 120),
-            keep_anim: false,
+            anim_id: None,
         };
         let dec_dbg = format!("{req_decode:?}");
         assert!(dec_dbg.contains("DecodeImage"), "{dec_dbg}");
@@ -5850,7 +5873,7 @@ mod tests {
         assert!(!dec_dbg.contains("187"), "{dec_dbg}"); // 0xBB
 
         let req_blob = OsRequest::StoreAnimBlob {
-            id: 44,
+            anim_id: 44,
             bytes: vec![0xCC; 55],
             mime: "image/gif",
         };

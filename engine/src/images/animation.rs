@@ -138,7 +138,11 @@ impl std::fmt::Debug for BrowserAnim {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BrowserAnimError {
     TooLarge,
-    Failed,
+    /// Invalid or unreadable image header: final for the session.
+    Invalid,
+    /// Timeout, busy budget, or network failure: retried after `RETRY` (or immediately on
+    /// explicit click in `Click` mode).
+    Transient,
 }
 
 /// What a message says about its picture.

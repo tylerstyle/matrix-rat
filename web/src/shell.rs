@@ -384,6 +384,14 @@ pub(crate) enum Work {
     AvatarImageLoaded(u64),
     /// An active avatar `<img>` fired an `error` event: invalidate its slots/URL and back off.
     AvatarImageFailed(u64),
+    /// A compressed animation `Blob` was stored under `anim_id` in `AnimBlobCache`.
+    BrowserAnimStored(u64),
+    /// Compressed animation `Blob`s for these `anim_id`s were evicted from `AnimBlobCache`.
+    BrowserAnimEvicted(Vec<u64>),
+    /// Storing `anim_id` was refused because pinned visible GIFs fill `AnimBlobCache`.
+    BrowserAnimNoRoom(u64),
+    /// An animated picture `<img>` fired `error`: drop its `Blob` and mark unplayable.
+    AnimLoadFailed(u64),
     /// Flush the active room or thread draft immediately (`visibilitychange(hidden)`,
     /// `pagehide`). The browser relies on IndexedDB via the live worker and keeps no
     /// separate `pending-drafts.json` / `localStorage` offline-drafts file on worker stop.
@@ -846,6 +854,15 @@ impl Shell {
             avatars.set_on_error(Rc::new(move |id| {
                 run_from(&weak_err, Work::AvatarImageFailed(id));
             }));
+        }
+        {
+            let weak_anim_err = Rc::downgrade(&shell);
+            shell
+                .pictures
+                .borrow_mut()
+                .set_on_anim_error(Rc::new(move |anim_id| {
+                    run_from(&weak_anim_err, Work::AnimLoadFailed(anim_id));
+                }));
         }
         let weak = Rc::downgrade(&shell);
         let _ = shell.on_frame.set(Closure::new(move |now_ms: f64| {
@@ -1382,9 +1399,9 @@ impl Shell {
         let Some(cell_size) = self.cell_metrics.get() else {
             return true;
         };
-        let (Ok(mut app), Ok(bitmaps), Ok(mut pictures), Ok(vz)) = (
+        let (Ok(mut app), Ok(mut bitmaps), Ok(mut pictures), Ok(vz)) = (
             self.app.try_borrow_mut(),
-            self.bitmaps.try_borrow(),
+            self.bitmaps.try_borrow_mut(),
             self.pictures.try_borrow_mut(),
             self.viewer_zoom.try_borrow(),
         ) else {
@@ -1396,7 +1413,7 @@ impl Shell {
             && app.backdrop_dim().is_empty();
         pictures.sync(
             &mut app,
-            &bitmaps,
+            &mut bitmaps,
             cell_size,
             dom::device_pixel_ratio(),
             theme_rev,
@@ -1467,8 +1484,9 @@ impl Shell {
                 self.grid_draw_needed.set(true);
                 self.ask_frame();
             } else if !self.sync_pictures_only() {
+                let mut bitmaps = self.bitmaps.try_borrow_mut().ok();
                 if let Ok(mut pictures) = self.pictures.try_borrow_mut() {
-                    pictures.release_all_anims();
+                    pictures.release_all_anims(bitmaps.as_deref_mut());
                 }
                 self.grid_draw_needed.set(true);
                 self.ask_frame();
@@ -1480,8 +1498,9 @@ impl Shell {
         if self.document_hidden.replace(hidden) != hidden {
             if hidden {
                 if !self.sync_pictures_only() {
+                    let mut bitmaps = self.bitmaps.try_borrow_mut().ok();
                     if let Ok(mut pictures) = self.pictures.try_borrow_mut() {
-                        pictures.release_all_anims();
+                        pictures.release_all_anims(bitmaps.as_deref_mut());
                     }
                     self.grid_draw_needed.set(true);
                     self.ask_frame();
@@ -1495,17 +1514,18 @@ impl Shell {
 
     pub(crate) fn pause_animations_for_pagehide(&self) {
         self.document_hidden.set(true);
+        let mut bitmaps = self.bitmaps.try_borrow_mut().ok();
         if let Ok(mut pictures) = self.pictures.try_borrow_mut() {
-            pictures.release_all_anims();
+            pictures.release_all_anims(bitmaps.as_deref_mut());
         }
     }
 
     pub(crate) fn resume_after_pageshow(&self) {
         let hidden = dom::document_hidden();
         let focused = dom::has_document_focus();
-        let changed = self.document_hidden.replace(hidden) != hidden
-            || self.window_focused.replace(focused) != focused;
-        if changed {
+        let hidden_changed = self.document_hidden.replace(hidden) != hidden;
+        let focus_changed = self.window_focused.replace(focused) != focused;
+        if hidden_changed || focus_changed {
             self.grid_draw_needed.set(true);
             self.ask_frame();
         }
@@ -1513,7 +1533,7 @@ impl Shell {
 
     /// Updates engine key-bar visibility and `#field` presentation when the primary
     /// pointer coarseness changes (e.g. tablet docking/undocking a mouse).
-    pub(crate) fn update_coarse_pointer(&self, coarse: bool) {
+    pub(crate) fn update_coarse_pointer(self: &Rc<Self>, coarse: bool) {
         if self.stopped() {
             return;
         }
@@ -1528,16 +1548,19 @@ impl Shell {
             app.set_browser_animation_limit(bitmaps::browser_anim_file_limit(coarse));
             before != bar_visible
         });
-        let evicted = self
-            .bitmaps
-            .try_borrow_mut()
-            .ok()
-            .map(|mut store| store.set_anim_limits(coarse))
-            .unwrap_or_default();
-        if !evicted.is_empty()
-            && let Ok(mut pictures) = self.pictures.try_borrow_mut()
-        {
-            pictures.release_anim_ids(&evicted);
+        let evicted = if let Ok(mut store) = self.bitmaps.try_borrow_mut() {
+            let evicted = store.set_anim_limits(coarse);
+            if !evicted.is_empty()
+                && let Ok(mut pictures) = self.pictures.try_borrow_mut()
+            {
+                pictures.release_anim_ids(&evicted, &mut store);
+            }
+            evicted
+        } else {
+            Vec::new()
+        };
+        if !evicted.is_empty() {
+            self.run(Work::BrowserAnimEvicted(evicted));
         }
         let was_overlay = self.field.is_overlay();
         let field_layout_changed = self
@@ -2130,6 +2153,10 @@ impl Shell {
                 | Work::BrowserAvatarScaled { .. }
                 | Work::AvatarImageLoaded(_)
                 | Work::AvatarImageFailed(_)
+                | Work::BrowserAnimStored(_)
+                | Work::BrowserAnimEvicted(_)
+                | Work::BrowserAnimNoRoom(_)
+                | Work::AnimLoadFailed(_)
                 | Work::FlushDraft
                 | Work::NudgeSync
                 | Work::PauseSync
@@ -2164,6 +2191,14 @@ impl Shell {
         } else {
             false
         };
+        if let Work::AnimLoadFailed(anim_id) = work
+            && let Ok(mut store) = self.bitmaps.try_borrow_mut()
+        {
+            store.remove_anim_blob(anim_id);
+            if let Ok(mut pictures) = self.pictures.try_borrow_mut() {
+                pictures.release_anim_ids(&[anim_id], &mut store);
+            }
+        }
         let (effects, room_changed) = {
             let mut app = self.app.borrow_mut();
             match work {
@@ -2248,6 +2283,10 @@ impl Shell {
                         app.on_browser_avatar_failed(id);
                     }
                 }
+                Work::BrowserAnimStored(anim_id) => app.on_browser_anim_stored(anim_id),
+                Work::BrowserAnimEvicted(anim_ids) => app.on_browser_anim_evicted(&anim_ids),
+                Work::BrowserAnimNoRoom(anim_id) => app.on_browser_anim_no_room(anim_id),
+                Work::AnimLoadFailed(anim_id) => app.on_browser_anim_failed(anim_id),
                 Work::FlushDraft => app.flush_draft(),
                 Work::NudgeSync => app.nudge_sync(),
                 Work::PauseSync => app.pause_sync(),
@@ -2656,7 +2695,7 @@ impl Shell {
             vz.reset();
         }
         {
-            let bitmaps = self.bitmaps.borrow();
+            let mut bitmaps = self.bitmaps.borrow_mut();
             let theme_rev = app.theme_rev();
             let viewer_transform = self.viewer_zoom.borrow().transform();
             let animate_allowed = !self.document_hidden.get()
@@ -2664,7 +2703,7 @@ impl Shell {
                 && app.backdrop_dim().is_empty();
             self.pictures.borrow_mut().sync(
                 &mut app,
-                &bitmaps,
+                &mut bitmaps,
                 cell_size,
                 dpr,
                 theme_rev,
@@ -2849,7 +2888,7 @@ impl Shell {
                     mime,
                     original,
                     target,
-                    keep_anim,
+                    anim_id,
                 } => {
                     if let Ok(mut queue) = self.decode_queue.try_borrow_mut() {
                         queue.enqueue(bitmaps::DecodeJob {
@@ -2858,30 +2897,47 @@ impl Shell {
                             mime,
                             original,
                             target,
-                            keep_anim,
+                            anim_id,
                         });
                     }
                     self.pump_decode_queue();
                 }
-                OsRequest::StoreAnimBlob { id, bytes, mime } => {
+                OsRequest::StoreAnimBlob {
+                    anim_id,
+                    bytes,
+                    mime,
+                } => {
                     let byte_len = bytes.len();
                     let blob = bitmaps::make_blob(&bytes, mime);
                     drop(bytes);
-                    if let Ok(blob) = blob {
-                        let evicted = self
-                            .bitmaps
-                            .try_borrow_mut()
-                            .ok()
-                            .map(|mut store| store.insert_anim_blob(id, blob, byte_len))
-                            .unwrap_or_default();
-                        if !evicted.is_empty()
-                            && let Ok(mut pictures) = self.pictures.try_borrow_mut()
-                        {
-                            pictures.release_anim_ids(&evicted);
+                    match blob {
+                        Ok(blob) => {
+                            let outcome = if let Ok(mut store) = self.bitmaps.try_borrow_mut() {
+                                let outcome = store.insert_anim_blob(anim_id, blob, byte_len);
+                                if !outcome.evicted.is_empty()
+                                    && let Ok(mut pictures) = self.pictures.try_borrow_mut()
+                                {
+                                    pictures.release_anim_ids(&outcome.evicted, &mut store);
+                                }
+                                outcome
+                            } else {
+                                bitmaps::AnimInsertOutcome::default()
+                            };
+                            if !outcome.evicted.is_empty() {
+                                self.run(Work::BrowserAnimEvicted(outcome.evicted));
+                            }
+                            if outcome.stored {
+                                self.run(Work::BrowserAnimStored(anim_id));
+                            } else {
+                                self.run(Work::BrowserAnimNoRoom(anim_id));
+                            }
                         }
-                        self.grid_draw_needed.set(true);
-                        self.ask_frame();
+                        Err(_) => {
+                            self.run(Work::BrowserAnimNoRoom(anim_id));
+                        }
                     }
+                    self.grid_draw_needed.set(true);
+                    self.ask_frame();
                 }
                 OsRequest::DownscaleAvatar {
                     id,
@@ -3198,12 +3254,13 @@ impl Shell {
                     shell.pump_decode_queue();
                     return;
                 }
+                let anim_id = job.anim_id;
                 let decoded = bitmaps::decode_bitmap_keeping_blob(
                     job.bytes,
                     job.mime,
                     job.original,
                     job.target,
-                    job.keep_anim,
+                    anim_id.is_some(),
                 )
                 .await;
                 if let Some(supported) = bitmaps::resize_supported()
@@ -3215,6 +3272,7 @@ impl Shell {
                     .decode_queue
                     .try_borrow_mut()
                     .is_ok_and(|mut q| q.finish_one(id));
+                let mut anim_outcome: Option<(u64, bitmaps::AnimInsertOutcome)> = None;
                 let result = if let Some(shell) = weak.upgrade() {
                     let stale = cancelled
                         || shell.stopped()
@@ -3230,20 +3288,20 @@ impl Shell {
                         }
                         Ok((bitmap, kept)) => {
                             let size = (bitmap.width(), bitmap.height());
-                            let mut evicted = Vec::new();
                             if let Ok(mut store) = shell.bitmaps.try_borrow_mut() {
                                 store.insert(id, bitmap);
-                                if let Some((blob, byte_len)) = kept {
-                                    evicted = store.insert_anim_blob(id, blob, byte_len);
+                                if let (Some(aid), Some((blob, byte_len))) = (anim_id, kept) {
+                                    let outcome = store.insert_anim_blob(aid, blob, byte_len);
+                                    if !outcome.evicted.is_empty()
+                                        && let Ok(mut pictures) = shell.pictures.try_borrow_mut()
+                                    {
+                                        pictures.release_anim_ids(&outcome.evicted, &mut store);
+                                    }
+                                    anim_outcome = Some((aid, outcome));
                                 }
                             } else {
                                 drop(kept);
                                 bitmap.close();
-                            }
-                            if !evicted.is_empty()
-                                && let Ok(mut pictures) = shell.pictures.try_borrow_mut()
-                            {
-                                pictures.release_anim_ids(&evicted);
                             }
                             Some(Ok(size))
                         }
@@ -3258,6 +3316,16 @@ impl Shell {
                     None
                 };
                 if let Some(shell) = weak.upgrade() {
+                    if let Some((aid, outcome)) = anim_outcome {
+                        if !outcome.evicted.is_empty() {
+                            shell.run(Work::BrowserAnimEvicted(outcome.evicted));
+                        }
+                        if outcome.stored {
+                            shell.run(Work::BrowserAnimStored(aid));
+                        } else {
+                            shell.run(Work::BrowserAnimNoRoom(aid));
+                        }
+                    }
                     if let Some(result) = result {
                         shell.run(Work::BrowserImageDecoded { id, result });
                     }

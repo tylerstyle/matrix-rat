@@ -3,14 +3,20 @@
 //!
 //! Still frames draw directly from `BitmapStore::get(id)` via `drawImage` (zero RGBA
 //! copy into wasm). Animated pictures mount a `blob:` URL backed by a JS `Blob` from
-//! `BitmapStore::anim_blob(id)` only when eligible, visible, focused, uncovered, and
-//! unzoomed; every destroy, replace, eviction, `release_ids`, `clear`, `pagehide`, and
-//! `Shell::stop` clears `src` and revokes the `blob:` URL synchronously.
+//! `BitmapStore::anim_blob(anim_id)` (keyed by stable per-key `anim_id`, independent of
+//! the still bitmap `id`) while keeping a backing still `<canvas>` visible underneath
+//! until `load` fires. Every destroy, replace, eviction, `error`, `release_anim_ids`,
+//! `release_all_anims`, `clear`, `pagehide`, and `Shell::stop` removes listeners, clears
+//! `src`, revokes the `blob:` URL, and zeros/removes any backing `<canvas>` synchronously.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 use matrix_rat_engine::engine::App;
+use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{
-    CanvasRenderingContext2d, Element, HtmlCanvasElement, HtmlElement, HtmlImageElement, Url,
+    CanvasRenderingContext2d, Element, Event, HtmlCanvasElement, HtmlElement, HtmlImageElement, Url,
 };
 
 use crate::bitmaps::BitmapStore;
@@ -22,6 +28,7 @@ use crate::pictures::{
 
 struct CanvasSlot {
     canvas: HtmlCanvasElement,
+    still_id: u64,
     geom: PictureGeometry,
     backing: (u32, u32),
 }
@@ -36,18 +43,26 @@ impl CanvasSlot {
     }
 
     fn destroy(self) {
-        // Zero dimensions before detaching so the browser releases the 2D backing store
-        // immediately rather than waiting for garbage collection.
-        self.canvas.set_width(0);
-        self.canvas.set_height(0);
-        self.canvas.remove();
+        destroy_canvas(self.canvas);
     }
+}
+
+fn destroy_canvas(canvas: HtmlCanvasElement) {
+    // Zero dimensions before detaching so the browser releases the 2D backing store
+    // immediately rather than waiting for garbage collection.
+    canvas.set_width(0);
+    canvas.set_height(0);
+    canvas.remove();
 }
 
 struct AnimSlot {
     root: HtmlElement,
     img: HtmlImageElement,
-    blob_url: Option<String>,
+    blob_url: Rc<RefCell<Option<String>>>,
+    backing: Rc<RefCell<Option<HtmlCanvasElement>>>,
+    backing_still_id: Cell<u64>,
+    on_load: Option<Closure<dyn FnMut(Event)>>,
+    on_error: Option<Closure<dyn FnMut(Event)>>,
     geom: PictureGeometry,
 }
 
@@ -56,15 +71,48 @@ impl AnimSlot {
         if self.geom == next {
             return;
         }
-        apply_geom_props(&self.root.style(), self.geom, next);
+        let style = self.root.style();
+        apply_geom_props(&style, self.geom, next);
+        if self.geom.skip != next.skip {
+            let _ = style.set_property("--mr-av-skip", &next.skip.to_string());
+        }
+        if self.geom.total_rows != next.total_rows {
+            let _ = style.set_property("--mr-av-total-h", &next.total_rows.to_string());
+        }
+        if let Some(canvas) = self.backing.borrow().as_ref() {
+            apply_geom_props(&canvas.style(), self.geom, next);
+        }
         self.geom = next;
     }
 
+    fn release_backing_if_in(&mut self, ids: &[u64]) {
+        if ids.contains(&self.backing_still_id.get()) {
+            if let Some(canvas) = self.backing.borrow_mut().take() {
+                destroy_canvas(canvas);
+            }
+            self.backing_still_id.set(0);
+        }
+    }
+
     fn teardown(&mut self) {
-        if let Some(url) = self.blob_url.take() {
+        if let Some(cb) = self.on_load.take() {
+            let _ = self
+                .img
+                .remove_event_listener_with_callback("load", cb.as_ref().unchecked_ref());
+        }
+        if let Some(cb) = self.on_error.take() {
+            let _ = self
+                .img
+                .remove_event_listener_with_callback("error", cb.as_ref().unchecked_ref());
+        }
+        if let Some(url) = self.blob_url.borrow_mut().take() {
             let _ = self.img.remove_attribute("src");
             let _ = Url::revoke_object_url(&url);
         }
+        if let Some(canvas) = self.backing.borrow_mut().take() {
+            destroy_canvas(canvas);
+        }
+        self.backing_still_id.set(0);
         self.root.remove();
     }
 
@@ -105,7 +153,8 @@ fn apply_geom_props(
 
 struct DomOps<'a> {
     container: &'a Element,
-    bitmaps: Option<&'a BitmapStore>,
+    bitmaps: Option<&'a mut BitmapStore>,
+    on_anim_error: Option<&'a Rc<dyn Fn(u64)>>,
 }
 
 impl PictureSlotOps<PictureSlot> for DomOps<'_> {
@@ -123,6 +172,13 @@ impl PictureSlotOps<PictureSlot> for DomOps<'_> {
         }
     }
 
+    fn still_id(slot: &PictureSlot) -> u64 {
+        match slot {
+            PictureSlot::Still(s) => s.still_id,
+            PictureSlot::Anim(a) => a.backing_still_id.get(),
+        }
+    }
+
     fn apply_geometry(&mut self, slot: &mut PictureSlot, geom: PictureGeometry) {
         match slot {
             PictureSlot::Still(s) => s.apply_geometry(geom),
@@ -130,52 +186,63 @@ impl PictureSlotOps<PictureSlot> for DomOps<'_> {
         }
     }
 
+    fn release_backing_ids(&mut self, slot: &mut PictureSlot, ids: &[u64]) {
+        if let PictureSlot::Anim(a) = slot {
+            a.release_backing_if_in(ids);
+        }
+    }
+
+    fn set_pinned_anims(&mut self, anim_ids: &[u64]) {
+        if let Some(bitmaps) = self.bitmaps.as_deref_mut() {
+            bitmaps.set_pinned_anims(anim_ids);
+        }
+    }
+
     fn create<H: PictureHost>(
         &mut self,
         _host: &H,
         key: PictureCanvasKey,
+        still_id: u64,
         geom: PictureGeometry,
         scale: BackingScale,
         viewer_transform: ViewerTransform,
     ) -> Option<PictureSlot> {
-        let bitmaps = self.bitmaps?;
+        let bitmaps = self.bitmaps.as_deref()?;
         let document = dom::document()?;
-        if key.playing
-            && let Some(slot) = create_anim_slot(self.container, &document, bitmaps, key, geom)
-        {
-            bitmaps.touch_anim_blob(key.id);
-            return Some(PictureSlot::Anim(slot));
+        if key.playing {
+            // Never fall through to a still <canvas> under a `playing: true` key (N3).
+            return create_anim_slot(
+                self.container,
+                &document,
+                bitmaps,
+                key,
+                still_id,
+                geom,
+                scale,
+                viewer_transform,
+                self.on_anim_error,
+            )
+            .map(PictureSlot::Anim);
         }
 
-        let canvas: HtmlCanvasElement = document.create_element("canvas").ok()?.dyn_into().ok()?;
-        let Some(backing) = paint_canvas(&canvas, bitmaps, key, geom, scale, viewer_transform)
-        else {
-            canvas.set_width(0);
-            canvas.set_height(0);
-            return None;
-        };
-
-        let classes = canvas.class_list();
-        let kind_class = if key.is_viewer {
-            "mr-picture-viewer"
-        } else {
-            "mr-picture-inline"
-        };
-        let _ = classes.add_2("mr-picture", kind_class);
-
-        let style = canvas.style();
-        let _ = style.set_property("--mr-av-x", &geom.x.to_string());
-        let _ = style.set_property("--mr-av-y", &geom.y.to_string());
-        let _ = style.set_property("--mr-av-w", &geom.w.to_string());
-        let _ = style.set_property("--mr-av-h", &geom.h.to_string());
-
+        let (canvas, backing) = create_still_canvas(
+            &document,
+            bitmaps,
+            still_id,
+            key.is_viewer,
+            key.play_mark,
+            key.gif_badge,
+            geom,
+            scale,
+            viewer_transform,
+        )?;
         if self.container.append_child(&canvas).is_err() {
-            canvas.set_width(0);
-            canvas.set_height(0);
+            destroy_canvas(canvas);
             return None;
         }
         Some(PictureSlot::Still(CanvasSlot {
             canvas,
+            still_id,
             geom,
             backing,
         }))
@@ -193,13 +260,16 @@ impl PictureSlotOps<PictureSlot> for DomOps<'_> {
         let PictureSlot::Still(canvas_slot) = slot else {
             return true;
         };
-        let Some(bitmaps) = self.bitmaps else {
+        let Some(bitmaps) = self.bitmaps.as_deref() else {
             return false;
         };
         match paint_canvas(
             &canvas_slot.canvas,
             bitmaps,
-            key,
+            canvas_slot.still_id,
+            key.is_viewer,
+            key.play_mark,
+            key.gif_badge,
             geom,
             scale,
             viewer_transform,
@@ -220,64 +290,210 @@ impl PictureSlotOps<PictureSlot> for DomOps<'_> {
     }
 }
 
+#[expect(clippy::too_many_arguments, reason = "canvas creation inputs")]
+fn create_still_canvas(
+    document: &web_sys::Document,
+    bitmaps: &BitmapStore,
+    still_id: u64,
+    is_viewer: bool,
+    play_mark: bool,
+    gif_badge: bool,
+    geom: PictureGeometry,
+    scale: BackingScale,
+    viewer_transform: ViewerTransform,
+) -> Option<(HtmlCanvasElement, (u32, u32))> {
+    let canvas: HtmlCanvasElement = document.create_element("canvas").ok()?.dyn_into().ok()?;
+    let Some(backing) = paint_canvas(
+        &canvas,
+        bitmaps,
+        still_id,
+        is_viewer,
+        play_mark,
+        gif_badge,
+        geom,
+        scale,
+        viewer_transform,
+    ) else {
+        canvas.set_width(0);
+        canvas.set_height(0);
+        return None;
+    };
+    let kind_class = if is_viewer {
+        "mr-picture-viewer"
+    } else {
+        "mr-picture-inline"
+    };
+    let _ = canvas.class_list().add_2("mr-picture", kind_class);
+    let style = canvas.style();
+    let _ = style.set_property("--mr-av-x", &geom.x.to_string());
+    let _ = style.set_property("--mr-av-y", &geom.y.to_string());
+    let _ = style.set_property("--mr-av-w", &geom.w.to_string());
+    let _ = style.set_property("--mr-av-h", &geom.h.to_string());
+    Some((canvas, backing))
+}
+
+#[expect(clippy::too_many_arguments, reason = "animated slot creation inputs")]
 fn create_anim_slot(
     container: &Element,
     document: &web_sys::Document,
     bitmaps: &BitmapStore,
     key: PictureCanvasKey,
+    still_id: u64,
     geom: PictureGeometry,
+    scale: BackingScale,
+    viewer_transform: ViewerTransform,
+    on_anim_error: Option<&Rc<dyn Fn(u64)>>,
 ) -> Option<AnimSlot> {
-    let blob = bitmaps.anim_blob(key.id)?;
-    let url = Url::create_object_url_with_blob(blob).ok()?;
-    let root: HtmlElement = document
-        .create_element("div")
-        .ok()?
-        .dyn_into()
-        .ok()
-        .or_else(|| {
-            let _ = Url::revoke_object_url(&url);
-            None
-        })?;
-    let img: HtmlImageElement = document
-        .create_element("img")
-        .ok()?
-        .dyn_into()
-        .ok()
-        .or_else(|| {
-            let _ = Url::revoke_object_url(&url);
-            None
-        })?;
+    let anim_id = key.anim_id?;
+    let blob = bitmaps.anim_blob(anim_id)?;
+    // Create DOM elements BEFORE allocating the `blob:` URL so early `?` cannot leak it (N2).
+    let root: HtmlElement = document.create_element("div").ok()?.dyn_into().ok()?;
+    let img: HtmlImageElement = document.create_element("img").ok()?.dyn_into().ok()?;
+    let backing_canvas = (still_id != 0)
+        .then(|| {
+            create_still_canvas(
+                document,
+                bitmaps,
+                still_id,
+                key.is_viewer,
+                key.play_mark,
+                false,
+                geom,
+                scale,
+                viewer_transform,
+            )
+            .map(|(canvas, _)| canvas)
+        })
+        .flatten();
+    let url = match Url::create_object_url_with_blob(blob) {
+        Ok(url) => url,
+        Err(_) => {
+            if let Some(canvas) = backing_canvas {
+                destroy_canvas(canvas);
+            }
+            return None;
+        }
+    };
+    let blob_url = Rc::new(RefCell::new(Some(url.clone())));
+    let backing = Rc::new(RefCell::new(backing_canvas));
+    let backing_still_id = Cell::new(if backing.borrow().is_some() {
+        still_id
+    } else {
+        0
+    });
+
     let kind_class = if key.is_viewer {
         "mr-picture-viewer"
     } else {
         "mr-picture-inline"
     };
-    let _ = root
-        .class_list()
-        .add_3("mr-picture", "mr-picture-anim", kind_class);
+    let _ = root.class_list().add_4(
+        "mr-picture",
+        "mr-picture-anim",
+        "mr-picture-anim-loading",
+        kind_class,
+    );
     let _ = img.class_list().add_1("mr-picture-anim-img");
     let _ = img.set_attribute("alt", "");
     let _ = img.set_attribute("draggable", "false");
-    img.set_src(&url);
 
     let style = root.style();
     let _ = style.set_property("--mr-av-x", &geom.x.to_string());
     let _ = style.set_property("--mr-av-y", &geom.y.to_string());
     let _ = style.set_property("--mr-av-w", &geom.w.to_string());
     let _ = style.set_property("--mr-av-h", &geom.h.to_string());
-    let _ = style.set_property("--mr-av-skip", &key.skip.to_string());
-    let _ = style.set_property("--mr-av-total-h", &key.total_rows.to_string());
+    let _ = style.set_property("--mr-av-skip", &geom.skip.to_string());
+    let _ = style.set_property("--mr-av-total-h", &geom.total_rows.to_string());
 
-    if root.append_child(&img).is_err() || container.append_child(&root).is_err() {
-        let _ = img.remove_attribute("src");
-        let _ = Url::revoke_object_url(&url);
-        root.remove();
+    // Attach `load` and `error` listeners BEFORE setting `img.src` (L3).
+    let on_load = {
+        let root = root.clone();
+        let backing = Rc::clone(&backing);
+        let cb = Closure::<dyn FnMut(Event)>::new(move |_: Event| {
+            let _ = root.class_list().remove_1("mr-picture-anim-loading");
+            if let Some(canvas) = backing.borrow_mut().take() {
+                destroy_canvas(canvas);
+            }
+        });
+        img.add_event_listener_with_callback("load", cb.as_ref().unchecked_ref())
+            .ok()
+            .map(|()| cb)
+    };
+    let on_error = {
+        let root = root.clone();
+        let img_el = img.clone();
+        let blob_url = Rc::clone(&blob_url);
+        let handler = on_anim_error.cloned();
+        let cb = Closure::<dyn FnMut(Event)>::new(move |_: Event| {
+            let _ = img_el.remove_attribute("src");
+            if let Some(old_url) = blob_url.borrow_mut().take() {
+                let _ = Url::revoke_object_url(&old_url);
+            }
+            root.remove();
+            if let Some(handler) = &handler {
+                handler(anim_id);
+            }
+        });
+        img.add_event_listener_with_callback("error", cb.as_ref().unchecked_ref())
+            .ok()
+            .map(|()| cb)
+    };
+
+    if root.append_child(&img).is_err() {
+        if let Some(cb) = on_load {
+            let _ = img.remove_event_listener_with_callback("load", cb.as_ref().unchecked_ref());
+        }
+        if let Some(cb) = on_error {
+            let _ = img.remove_event_listener_with_callback("error", cb.as_ref().unchecked_ref());
+        }
+        if let Some(old_url) = blob_url.borrow_mut().take() {
+            let _ = Url::revoke_object_url(&old_url);
+        }
+        if let Some(canvas) = backing.borrow_mut().take() {
+            destroy_canvas(canvas);
+        }
         return None;
     }
+    if let Some(canvas) = backing.borrow().as_ref()
+        && container.append_child(canvas).is_err()
+        && let Some(canvas) = backing.borrow_mut().take()
+    {
+        destroy_canvas(canvas);
+        backing_still_id.set(0);
+    }
+    if container.append_child(&root).is_err() {
+        if let Some(cb) = on_load {
+            let _ = img.remove_event_listener_with_callback("load", cb.as_ref().unchecked_ref());
+        }
+        if let Some(cb) = on_error {
+            let _ = img.remove_event_listener_with_callback("error", cb.as_ref().unchecked_ref());
+        }
+        if let Some(old_url) = blob_url.borrow_mut().take() {
+            let _ = Url::revoke_object_url(&old_url);
+        }
+        if let Some(canvas) = backing.borrow_mut().take() {
+            destroy_canvas(canvas);
+        }
+        return None;
+    }
+
+    img.set_src(&url);
+    if img.complete() && img.natural_width() > 0 {
+        let _ = root.class_list().remove_1("mr-picture-anim-loading");
+        if let Some(canvas) = backing.borrow_mut().take() {
+            destroy_canvas(canvas);
+        }
+        backing_still_id.set(0);
+    }
+
     Some(AnimSlot {
         root,
         img,
-        blob_url: Some(url),
+        blob_url,
+        backing,
+        backing_still_id,
+        on_load,
+        on_error,
         geom,
     })
 }
@@ -285,6 +501,7 @@ fn create_anim_slot(
 pub(crate) struct PictureLayer {
     container: Element,
     state: PictureSlots<PictureSlot>,
+    on_anim_error: Option<Rc<dyn Fn(u64)>>,
 }
 
 impl PictureLayer {
@@ -293,17 +510,21 @@ impl PictureLayer {
         Ok(Self {
             container,
             state: PictureSlots::default(),
+            on_anim_error: None,
         })
     }
 
+    pub(crate) fn set_on_anim_error(&mut self, handler: Rc<dyn Fn(u64)>) {
+        self.on_anim_error = Some(handler);
+    }
+
     /// Mirrors `app.picture_placements()` into `#avatars` at the current `(cell_size, dpr)`,
-    /// skipping all DOM work when neither placements nor backing scale nor viewer transform
-    /// nor animation eligibility changed.
+    /// updating `bitmaps`'s pinned animation set only when active playing slots change.
     #[expect(clippy::too_many_arguments, reason = "per-frame browser sync snapshot")]
     pub(crate) fn sync(
         &mut self,
         app: &mut App,
-        bitmaps: &BitmapStore,
+        bitmaps: &mut BitmapStore,
         cell_size: (f32, f32),
         dpr: f64,
         theme_rev: u64,
@@ -311,10 +532,18 @@ impl PictureLayer {
         animate_allowed: bool,
     ) {
         let anim_rev = bitmaps.anim_rev();
-        let has_anim = |id: u64| bitmaps.has_anim_blob(id);
+        let has_anim = |anim_id: u64| bitmaps.has_anim_blob(anim_id);
+        // Check `has_anim` through a shared snapshot before taking `&mut` in `DomOps`.
+        let playing_anim_ids: Vec<u64> = app
+            .picture_placements()
+            .iter()
+            .filter_map(|p| p.anim_id.filter(|&aid| has_anim(aid)))
+            .collect();
+        let has_anim_cached = |anim_id: u64| playing_anim_ids.contains(&anim_id);
         let mut ops = DomOps {
             container: &self.container,
             bitmaps: Some(bitmaps),
+            on_anim_error: self.on_anim_error.as_ref(),
         };
         let _ = self.state.sync_with_host(
             app,
@@ -325,7 +554,7 @@ impl PictureLayer {
             AnimContext {
                 allowed: animate_allowed,
                 rev: anim_rev,
-                has_anim: &has_anim,
+                has_anim: &has_anim_cached,
             },
             &mut ops,
         );
@@ -337,30 +566,34 @@ impl PictureLayer {
         self.state.dpr_changed(dpr)
     }
 
-    /// Destroys every picture `<canvas>` / animated `<img>` whose bitmap `id` is in `ids`
-    /// immediately so backing buffers and `blob:` URLs release before closing `ImageBitmap`s.
+    /// Destroys still picture `<canvas>` slots whose bitmap `id` is in `ids` and drops
+    /// matching still backing canvases inside still-loading animated slots.
     pub(crate) fn release_ids(&mut self, ids: &[u64]) {
         let mut ops = DomOps {
             container: &self.container,
             bitmaps: None,
+            on_anim_error: None,
         };
         self.state.release_ids(ids, &mut ops);
     }
 
-    /// Destroys only animated `<img>` overlays for `ids` (after `AnimBlobCache` eviction).
-    pub(crate) fn release_anim_ids(&mut self, ids: &[u64]) {
+    /// Destroys only animated `<img>` overlays for `anim_ids` (after `AnimBlobCache`
+    /// eviction or `error`).
+    pub(crate) fn release_anim_ids(&mut self, anim_ids: &[u64], bitmaps: &mut BitmapStore) {
         let mut ops = DomOps {
             container: &self.container,
-            bitmaps: None,
+            bitmaps: Some(bitmaps),
+            on_anim_error: None,
         };
-        self.state.release_anim_ids(ids, &mut ops);
+        self.state.release_anim_ids(anim_ids, &mut ops);
     }
 
     /// Destroys all active animated `<img>` overlays immediately (e.g. on `pagehide`).
-    pub(crate) fn release_all_anims(&mut self) {
+    pub(crate) fn release_all_anims(&mut self, bitmaps: Option<&mut BitmapStore>) {
         let mut ops = DomOps {
             container: &self.container,
-            bitmaps: None,
+            bitmaps,
+            on_anim_error: None,
         };
         self.state.release_all_anims(&mut ops);
     }
@@ -370,29 +603,34 @@ impl PictureLayer {
         let mut ops = DomOps {
             container: &self.container,
             bitmaps: None,
+            on_anim_error: None,
         };
         self.state.clear(&mut ops);
     }
 }
 
+#[expect(clippy::too_many_arguments, reason = "canvas painting inputs")]
 fn paint_canvas(
     canvas: &HtmlCanvasElement,
     bitmaps: &BitmapStore,
-    key: PictureCanvasKey,
+    still_id: u64,
+    is_viewer: bool,
+    play_mark: bool,
+    gif_badge: bool,
     geom: PictureGeometry,
     scale: BackingScale,
     viewer_transform: ViewerTransform,
 ) -> Option<(u32, u32)> {
-    let bitmap = bitmaps.get(key.id)?;
+    let bitmap = bitmaps.get(still_id)?;
     let (bw, bh) = (bitmap.width(), bitmap.height());
-    let rects = if key.is_viewer {
+    let rects = if is_viewer {
         let zoom_str = format!("{:.2}", viewer_transform.scale.clamp(1.0, 5.0));
         if canvas.get_attribute("data-zoom").as_deref() != Some(&zoom_str) {
             let _ = canvas.set_attribute("data-zoom", &zoom_str);
         }
         pictures::viewer_zoomed_rects(bw, bh, geom.w, geom.h, scale, viewer_transform)?
     } else {
-        pictures::picture_band_rects(bw, bh, geom.w, geom.h, key.skip, key.total_rows, scale)?
+        pictures::picture_band_rects(bw, bh, geom.w, geom.h, geom.skip, geom.total_rows, scale)?
     };
 
     if canvas.width() != rects.canvas_w {
@@ -422,10 +660,10 @@ fn paint_canvas(
         .ok()?;
     }
 
-    if key.play_mark && pictures::play_mark_visible(key.skip, geom.w, geom.h, key.total_rows) {
+    if play_mark && pictures::play_mark_visible(geom.skip, geom.w, geom.h, geom.total_rows) {
         paint_play_mark(&ctx, geom, scale, rects);
     }
-    if key.gif_badge && pictures::gif_badge_visible(key.skip, geom.w, geom.h, key.total_rows) {
+    if gif_badge && pictures::gif_badge_visible(geom.skip, geom.w, geom.h, geom.total_rows) {
         paint_gif_badge(&ctx, geom, scale, rects);
     }
 

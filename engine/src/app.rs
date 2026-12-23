@@ -230,8 +230,9 @@ pub enum OsRequest {
     /// `createImageBitmap`, scaled to fit `target`; answered with
     /// [`App::on_browser_image_decoded`]. `original` carries the header-parsed dimensions
     /// so browsers lacking `ImageBitmapOptions` resize support (Safari < 17) can enforce a
-    /// safe unresized pixel cap before decoding. When `keep_anim` is true, the compressed
-    /// `Blob` is also kept in the JS animation store (outside wasm memory) under `id`.
+    /// safe unresized pixel cap before decoding. When `anim_id` is `Some(aid)`, the
+    /// compressed `Blob` is also kept in the JS animation store (outside wasm memory)
+    /// under the stable per-key `aid` (independent of the still bitmap `id`).
     /// The terminal never gets it.
     DecodeImage {
         id: u64,
@@ -239,12 +240,13 @@ pub enum OsRequest {
         mime: &'static str,
         original: (u32, u32),
         target: (u32, u32),
-        keep_anim: bool,
+        anim_id: Option<u64>,
     },
-    /// The browser's: attach already-fetched animated compressed bytes to an existing
-    /// decoded bitmap `id` in the JS animation store (no re-decode of the still frame).
+    /// The browser's: store already-fetched animated compressed bytes under the stable
+    /// per-key `anim_id` in the JS animation store (independent of the still bitmap `id`,
+    /// no re-decode of the still frame).
     StoreAnimBlob {
-        id: u64,
+        anim_id: u64,
         bytes: Vec<u8>,
         mime: &'static str,
     },
@@ -436,7 +438,7 @@ impl std::fmt::Debug for OsRequest {
                 mime,
                 original,
                 target,
-                keep_anim,
+                anim_id,
             } => {
                 return f
                     .debug_struct("DecodeImage")
@@ -445,13 +447,17 @@ impl std::fmt::Debug for OsRequest {
                     .field("mime", mime)
                     .field("original", original)
                     .field("target", target)
-                    .field("keep_anim", keep_anim)
+                    .field("anim_id", anim_id)
                     .finish();
             }
-            Self::StoreAnimBlob { id, bytes, mime } => {
+            Self::StoreAnimBlob {
+                anim_id,
+                bytes,
+                mime,
+            } => {
                 return f
                     .debug_struct("StoreAnimBlob")
-                    .field("id", id)
+                    .field("anim_id", anim_id)
                     .field("bytes_len", &bytes.len())
                     .field("mime", mime)
                     .finish();
@@ -2271,6 +2277,34 @@ impl App {
     pub fn set_browser_animation_limit(&mut self, max_bytes: u64) {
         self.images.set_browser_animation_limit(max_bytes);
         self.dirty = true;
+    }
+
+    /// The browser shell stored the compressed animation `Blob` for `anim_id`.
+    pub fn on_browser_anim_stored(&mut self, anim_id: u64) {
+        if self.images.on_browser_anim_stored(anim_id) {
+            self.dirty = true;
+        }
+    }
+
+    /// The browser shell evicted compressed animation `Blob`s for `anim_ids`.
+    pub fn on_browser_anim_evicted(&mut self, anim_ids: &[u64]) {
+        if self.images.on_browser_anim_evicted(anim_ids) {
+            self.dirty = true;
+        }
+    }
+
+    /// The browser shell refused storing `anim_id` because pinned visible GIFs fill the cache.
+    pub fn on_browser_anim_no_room(&mut self, anim_id: u64) {
+        if self.images.on_browser_anim_no_room(anim_id) {
+            self.dirty = true;
+        }
+    }
+
+    /// The browser shell's animated `<img>` fired `error` for `anim_id`: mark unplayable.
+    pub fn on_browser_anim_failed(&mut self, anim_id: u64) {
+        if self.images.on_browser_anim_failed(anim_id) {
+            self.dirty = true;
+        }
     }
 
     /// Real `<canvas>` message and viewer pictures placed over cells during the last

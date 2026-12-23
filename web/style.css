@@ -219,6 +219,9 @@ body {
 #avatars .mr-picture-anim {
   overflow: hidden;
 }
+#avatars .mr-picture-anim.mr-picture-anim-loading {
+  opacity: 0;
+}
 #avatars .mr-picture-anim-img {
   display: block;
   width: 100%;
