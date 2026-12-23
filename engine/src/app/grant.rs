@@ -754,6 +754,7 @@ mod tests {
             app.on_matrix(step(request, GrantStep::Ended(end)));
             let text = screen(&mut app, &mut terminal);
             assert!(said(&text).contains(words), "{words} not in\n{text}");
+            assert!(text.contains("No device was added"), "{text}");
             assert!(!text.contains("may still get in"), "{text}");
             arm(&mut app);
             let (col, row) = find(&text, "New code");
@@ -764,12 +765,19 @@ mod tests {
             app.on_matrix(step(request, GrantStep::Scanned));
             assert!(matches!(shown_step(&app), Step::Making));
         }
-        // It ended while the login could be approved.
-        let (mut app, mut terminal, _commands, request) = making();
-        app.on_matrix(approve(request));
-        app.on_matrix(step(request, GrantStep::Ended(GrantEnd::Unreachable)));
-        let text = screen(&mut app, &mut terminal);
-        assert!(text.contains("may still get in"), "{text}");
+        // It ended while the login could be approved: what the app says is not both.
+        for (end, open) in [
+            (GrantEnd::Unreachable, true),
+            (GrantEnd::Failed, true),
+            (GrantEnd::NotApproved, false),
+        ] {
+            let (mut app, mut terminal, _commands, request) = making();
+            app.on_matrix(approve(request));
+            app.on_matrix(step(request, GrantStep::Ended(end)));
+            let text = screen(&mut app, &mut terminal);
+            assert_eq!(text.contains("may still get in"), open, "{text}");
+            assert_eq!(text.contains("No device was added"), !open, "{text}");
+        }
         // No new code where that would end the same way.
         let (mut app, mut terminal, mut commands, request) = making();
         app.on_matrix(step(request, GrantStep::Ended(GrantEnd::NoKeys)));

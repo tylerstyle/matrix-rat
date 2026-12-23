@@ -15,7 +15,8 @@ use crate::app::App;
 use crate::app::grant::APPROVE_BUTTONS;
 use crate::devices::Click;
 use crate::grant::{
-    Grant, MAY_STILL_COME, Modules, QUIET, QUIET_MIN, Refusal, Step, end_words, may_try_again,
+    Grant, MAY_STILL_COME, Modules, QUIET, QUIET_MIN, Refusal, Step, end_outcome, end_words,
+    may_try_again,
 };
 use crate::matrix::ServerBackup;
 use crate::text::{sanitize_line, truncate, width, wrap};
@@ -382,9 +383,9 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, grant: &mut Gra
         }
         Step::Ended(end) => {
             body.push((end_words(*end).to_owned(), Role::Error));
-            if approvable {
+            if let Some(outcome) = end_outcome(*end, approvable) {
                 body.push(gap());
-                body.push(muted(MAY_STILL_COME));
+                body.push(muted(outcome));
             }
             if may_try_again(*end) {
                 footer = "Enter new code · Esc back";

@@ -140,15 +140,13 @@ impl Refusal {
     }
 }
 
-/// What the popup says when it ended without a new device.
+/// Why it ended without a new device. What became of the device: [`end_outcome`].
 pub fn end_words(end: GrantEnd) -> &'static str {
     match end {
-        GrantEnd::Expired => {
-            "The code has expired: it works for about ten minutes. No device was added."
-        }
+        GrantEnd::Expired => "The code has expired: it works for about ten minutes.",
         GrantEnd::WrongDigits => {
             "Those were not the digits of the device that scanned the code, so this was \
-             stopped and no device was added. Somebody else may have scanned your code. If \
+             stopped. Somebody else may have scanned your code. If \
              you only mistyped, start again with a new code."
         }
         GrantEnd::NoKeys => Refusal::KeysMissing.words(),
@@ -156,12 +154,12 @@ pub fn end_words(end: GrantEnd) -> &'static str {
         GrantEnd::NeedsBrowserLogin => Refusal::NeedsBrowserLogin.words(),
         GrantEnd::BadAddress => {
             "The address for approving the login is not a safe one (https), so it was not \
-             opened. No device was added. If this happens again, tell who runs the server."
+             opened. If this happens again, tell who runs the server."
         }
-        GrantEnd::CancelledThere => "The other device stopped the login. No device was added.",
+        GrantEnd::CancelledThere => "The other device stopped the login.",
         GrantEnd::NotApproved => {
             "The login was not approved: it was refused on the approval page, or approved \
-             too late. No device was added."
+             too late."
         }
         GrantEnd::NotListed => {
             "The other device said it was logged in, but the server does not list it, so it \
@@ -169,16 +167,41 @@ pub fn end_words(end: GrantEnd) -> &'static str {
         }
         GrantEnd::NoCommonWay => {
             "The other device cannot log in this way: its app and matrix-rat do not agree \
-             on how. An update of that app may help. No device was added."
+             on how. An update of that app may help."
         }
-        GrantEnd::Unreachable => {
-            "The server could not be reached, or did not answer in time. No device was added."
-        }
-        GrantEnd::Failed => "That did not work, and no device was added.",
+        GrantEnd::Unreachable => "The server could not be reached, or did not answer in time.",
+        GrantEnd::Failed => "That did not work.",
     }
 }
 
-/// Added where the login may have been approved before it ended.
+/// What the popup adds to [`end_words`]: whether a device was added, as far as this one
+/// knows. With `approvable`, the login could be approved before it ended.
+pub fn end_outcome(end: GrantEnd, approvable: bool) -> Option<&'static str> {
+    match end {
+        // Said by the words themselves, or nothing was begun.
+        GrantEnd::NotListed
+        | GrantEnd::NoKeys
+        | GrantEnd::NotOffered
+        | GrantEnd::NeedsBrowserLogin => None,
+        // The new device itself was told so.
+        GrantEnd::NotApproved => Some(NO_DEVICE),
+        GrantEnd::Expired
+        | GrantEnd::WrongDigits
+        | GrantEnd::BadAddress
+        | GrantEnd::CancelledThere
+        | GrantEnd::NoCommonWay
+        | GrantEnd::Unreachable
+        | GrantEnd::Failed => Some(if approvable {
+            MAY_STILL_COME
+        } else {
+            NO_DEVICE
+        }),
+    }
+}
+
+const NO_DEVICE: &str = "No device was added.";
+
+/// Said where the login may have been approved before it ended.
 pub const MAY_STILL_COME: &str = "If you approved the login in the browser already, the new \
      device may still get in, without your keys. It then stands in the list of sessions, where \
      you can sign it out.";
