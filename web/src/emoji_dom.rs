@@ -1153,6 +1153,7 @@ impl EmojiOverlay {
             EmojiFocusAct::None
         };
         let mut sync_visible = false;
+        let mut jumped_to_category = false;
 
         if let (Some(secs), Some(flat)) = (built_sections, built_flat) {
             if !newly_opened {
@@ -1169,6 +1170,7 @@ impl EmojiOverlay {
                 && let Some(cat) = self.pending_jump_category.take()
             {
                 self.jump_to_category(cat);
+                jumped_to_category = true;
             }
             sync_visible = true;
         } else if let Some(updates) = patched_ids {
@@ -1209,6 +1211,9 @@ impl EmojiOverlay {
 
         if newly_opened || self.overlay.hidden() {
             self.overlay.set_hidden(false);
+        }
+        if newly_opened && !jumped_to_category {
+            self.scroll.set_scroll_top(0);
         }
 
         if sync_visible && let Some(indices) = self.sync_visible_emotes(app, true) {
@@ -1932,6 +1937,7 @@ impl EmojiOverlay {
 
     fn close_dom(&self, clear_prev_focus: bool) {
         self.backdrop_down.set(false);
+        self.scroll.set_scroll_top(0);
         self.overlay.set_hidden(true);
         let _ = self
             .overlay

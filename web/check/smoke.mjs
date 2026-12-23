@@ -3255,10 +3255,60 @@ if (part("demo")) {
     })()`);
     await sleep(120);
     const stayedOpen = await phoneEmoji.eval(`!document.getElementById('emoji-overlay').hidden`);
+    // Scroll down via a later category tab, close, reopen, and verify scrollTop resets to 0
+    // with the first tab active (F12a), and verify hover rules are gated by (hover: hover) (F12b).
+    const scrolledTab = await phoneEmoji.eval(`(() => {
+      const tabs = [...document.querySelectorAll('#emoji-tabs .mr-ep-tab')];
+      const target = tabs.find((b) => (b.getAttribute('aria-label') || '').includes('Animals')) || tabs[3];
+      if (!target) return { clicked: false, scrollTop: 0 };
+      target.click();
+      return { clicked: true, label: target.getAttribute('aria-label') || '', scrollTop: 0 };
+    })()`);
+    await sleep(150);
+    scrolledTab.scrollTop = await phoneEmoji.eval(`document.getElementById('emoji-scroll')?.scrollTop ?? -1`);
     await phoneEmoji.eval(`document.getElementById('emoji-close')?.click()`);
     await sleep(120);
     const closedByDone = await phoneEmoji.eval(`document.getElementById('emoji-overlay').hidden === true`);
-    ok("phone emoji sheet: opens unfocused (.mr-ep-sheet), portrait tabs fit, disables grid selection, scales in landscape, compose tap stays open, Done closes",
+    await phoneEmoji.key("e", "KeyE", 69, 1);
+    await sleep(150);
+    const reopenState = await phoneEmoji.eval(`(() => {
+      const ov = document.getElementById('emoji-overlay');
+      const sc = document.getElementById('emoji-scroll');
+      const tabs = [...document.querySelectorAll('#emoji-tabs .mr-ep-tab')];
+      const first = tabs[0];
+      const hoverAudit = { tabInHover: 0, tabOutside: 0, cellInHover: 0, cellOutside: 0 };
+      const walk = (rules, inHover) => {
+        for (const r of rules) {
+          if (r.type === CSSRule.MEDIA_RULE) {
+            const cond = r.conditionText || r.media?.mediaText || '';
+            walk(r.cssRules, inHover || /\\(\\s*hover\\s*:\\s*hover\\s*\\)/.test(cond));
+          } else if (r.type === CSSRule.STYLE_RULE) {
+            const sel = r.selectorText || '';
+            if (sel.includes('.mr-ep-tab:hover')) {
+              if (inHover) hoverAudit.tabInHover++;
+              else hoverAudit.tabOutside++;
+            }
+            if (sel.includes('.mr-ep-cell:hover')) {
+              if (inHover) hoverAudit.cellInHover++;
+              else hoverAudit.cellOutside++;
+            }
+          }
+        }
+      };
+      for (const sheet of document.styleSheets) {
+        try { walk(sheet.cssRules, false); } catch {}
+      }
+      return {
+        open: !!ov && !ov.hidden,
+        scrollTop: sc ? sc.scrollTop : -1,
+        firstActive: !!first && first.classList.contains('active') && first.getAttribute('aria-selected') === 'true',
+        hoverAudit,
+      };
+    })()`);
+    await phoneEmoji.eval(`document.getElementById('emoji-close')?.click()`);
+    await sleep(120);
+    const closedAgain = await phoneEmoji.eval(`document.getElementById('emoji-overlay').hidden === true`);
+    ok("phone emoji sheet: opens unfocused (.mr-ep-sheet), portrait tabs fit, disables grid selection, scales in landscape, compose tap stays open, Done closes, reopen resets scrollTop, touch hover gated",
       openState.open && openState.sheet && !openState.searchFocused
         && openState.cellUserSelect === "none"
         && openState.secHeadUserSelect === "none"
@@ -3270,8 +3320,13 @@ if (part("demo")) {
         && landscapeState.cellW > 0 && landscapeState.cellW <= 64
         && landscapeState.cellH > 0 && landscapeState.cellH <= 64
         && landscapeState.scrollH >= landscapeState.cellH * 1.9
-        && stayedOpen && closedByDone,
-      JSON.stringify({ openState, landscapeState, stayedOpen, closedByDone }));
+        && stayedOpen && closedByDone
+        && scrolledTab.clicked && scrolledTab.scrollTop > 0
+        && reopenState.open && reopenState.scrollTop === 0 && reopenState.firstActive
+        && reopenState.hoverAudit.tabInHover > 0 && reopenState.hoverAudit.tabOutside === 0
+        && reopenState.hoverAudit.cellInHover > 0 && reopenState.hoverAudit.cellOutside === 0
+        && closedAgain,
+      JSON.stringify({ openState, landscapeState, stayedOpen, scrolledTab, closedByDone, reopenState, closedAgain }));
   } finally {
     await phoneEmoji.close();
   }

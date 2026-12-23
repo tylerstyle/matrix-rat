@@ -150,11 +150,17 @@ body.mr-kbd-open {
   background: transparent;
   cursor: pointer;
 }
-#bar-reload:hover,
 #bar-reload:focus-visible {
   color: var(--mr-on-primary);
   background: var(--mr-primary);
   outline: none;
+}
+@media (hover: hover) {
+  #bar-reload:hover {
+    color: var(--mr-on-primary);
+    background: var(--mr-primary);
+    outline: none;
+  }
 }
 /* A finger: 16 px is hard to hit at the top edge of a phone, under its status bar. */
 @media (pointer: coarse) {
@@ -673,10 +679,15 @@ body.mr-kbd-open {
   border-radius: 50%;
   font-size: 19px;
 }
-.mr-qr-slot:hover,
 .mr-qr-slot.selected {
   background: var(--mr-surface-high);
   border-color: var(--mr-primary);
+}
+@media (hover: hover) {
+  .mr-qr-slot:hover {
+    background: var(--mr-surface-high);
+    border-color: var(--mr-primary);
+  }
 }
 .mr-qr-div {
   width: 1px;
@@ -696,11 +707,17 @@ body.mr-kbd-open {
   font-size: 15px;
   font-weight: bold;
 }
-.mr-qr-more:hover,
 .mr-qr-more.selected {
   background: var(--mr-primary);
   color: var(--mr-on-primary);
   border-color: var(--mr-primary);
+}
+@media (hover: hover) {
+  .mr-qr-more:hover {
+    background: var(--mr-primary);
+    color: var(--mr-on-primary);
+    border-color: var(--mr-primary);
+  }
 }
 @media (pointer: coarse) {
   .mr-qr-slot {
@@ -844,9 +861,11 @@ body.mr-kbd-open {
   user-select: none;
   -webkit-touch-callout: none;
 }
-.mr-ep-tab:hover {
-  background: var(--mr-surface-high);
-  color: var(--mr-fg);
+@media (hover: hover) {
+  .mr-ep-tab:hover {
+    background: var(--mr-surface-high);
+    color: var(--mr-fg);
+  }
 }
 .mr-ep-tab.active {
   color: var(--mr-primary);
@@ -944,8 +963,10 @@ body.mr-kbd-open {
   user-select: none;
   -webkit-touch-callout: none;
 }
-.mr-ep-cell:hover {
-  background: var(--mr-surface-high);
+@media (hover: hover) {
+  .mr-ep-cell:hover {
+    background: var(--mr-surface-high);
+  }
 }
 .mr-ep-cell.selected {
   background: color-mix(in srgb, var(--mr-primary) 18%, transparent);
@@ -1232,9 +1253,11 @@ body.mr-kbd-open {
   -webkit-user-select: none;
   user-select: none;
 }
-#video-close:hover,
-#video-download:hover {
-  border-color: var(--mr-primary);
+@media (hover: hover) {
+  #video-close:hover,
+  #video-download:hover {
+    border-color: var(--mr-primary);
+  }
 }
 #video-close:focus-visible,
 #video-download:focus-visible {
