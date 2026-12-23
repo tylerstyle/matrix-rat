@@ -3,9 +3,9 @@ source: engine/src/app/keywords.rs
 expression: text
 ---
 "╭ 1 Rooms ────────── + ╮╭ 2 No room ───────────────────────────────────────────╮"
-"│ Filter rooms…        ││ No rooms yet.                                        │"
+"│ Filter rooms…        ││ Connecting…                                          │"
 "│ ○ Unread  ○ People   ││                                                      │"
-"│ no rooms yet         ││                                                      │"
+"│ connecting…          ││                                                      │"
 "│                      ││                                                      │"
 "│                      ││                                                      │"
 "│   ╭ Notification keywords ───────────────────────────────────────────────╮   │"

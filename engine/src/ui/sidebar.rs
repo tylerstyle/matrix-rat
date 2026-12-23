@@ -179,10 +179,13 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     if rows.is_empty() {
         let filtered =
             !app.sidebar.filter.is_empty() || app.sidebar.unread_only || app.sidebar.people_only;
+        let connecting = app.initial_sync_pending();
         let text = if filtered {
             " no rooms match"
         } else if app.space.is_some() {
             " no rooms here"
+        } else if connecting {
+            " connecting…"
         } else {
             " no rooms yet"
         };

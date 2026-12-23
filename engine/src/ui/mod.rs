@@ -8585,4 +8585,175 @@ mod tests {
             app.overlay_cutouts()
         );
     }
+
+    #[test]
+    fn empty_account_shows_connecting_until_synced_and_keeps_login_text() {
+        use crate::config::Config;
+        use crate::matrix::{MatrixEvent, MatrixHandle, SyncStatus};
+
+        // App::new() before LoggedIn keeps "no rooms yet" / "No rooms yet.".
+        let (handle, _rx) = MatrixHandle::for_test();
+        let mut app = App::new(&Config::default(), std::path::PathBuf::new(), Some(handle));
+        let before_login = render(&mut app, 100, 30);
+        assert!(before_login.contains("│ no rooms yet"), "{before_login}");
+        assert!(before_login.contains("│ No rooms yet."), "{before_login}");
+        assert!(!before_login.contains("│ connecting…"), "{before_login}");
+        assert!(!before_login.contains("│ Connecting…"), "{before_login}");
+
+        // Real worker order: LoggedIn -> Sync(Connecting) -> Sync(Synced) stays connecting
+        // until MatrixEvent::CaughtUp arrives.
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:example.org".into(),
+        });
+        app.on_matrix(MatrixEvent::Sync(SyncStatus::Connecting));
+        let connecting = render(&mut app, 100, 30);
+        assert!(connecting.contains("│ connecting…"), "{connecting}");
+        assert!(connecting.contains("│ Connecting…"), "{connecting}");
+        assert!(!connecting.contains("│ no rooms yet"), "{connecting}");
+        assert!(!connecting.contains("│ No rooms yet."), "{connecting}");
+
+        app.on_matrix(MatrixEvent::Sync(SyncStatus::Synced));
+        let synced_not_caught_up = render(&mut app, 100, 30);
+        assert!(
+            synced_not_caught_up.contains("│ connecting…"),
+            "{synced_not_caught_up}"
+        );
+        assert!(
+            synced_not_caught_up.contains("│ Connecting…"),
+            "{synced_not_caught_up}"
+        );
+
+        app.on_matrix(MatrixEvent::CaughtUp);
+        let caught_up = render(&mut app, 100, 30);
+        assert!(caught_up.contains("│ no rooms yet"), "{caught_up}");
+        assert!(caught_up.contains("│ No rooms yet."), "{caught_up}");
+        assert!(!caught_up.contains("│ connecting…"), "{caught_up}");
+        assert!(!caught_up.contains("│ Connecting…"), "{caught_up}");
+
+        // Re-login clears caught_up so connecting text returns until the new CaughtUp.
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:example.org".into(),
+        });
+        app.on_matrix(MatrixEvent::Sync(SyncStatus::Connecting));
+        let relogin = render(&mut app, 100, 30);
+        assert!(relogin.contains("│ connecting…"), "{relogin}");
+        assert!(relogin.contains("│ Connecting…"), "{relogin}");
+
+        // Offline, Error, and Stopped suppress connecting text even before CaughtUp.
+        for status in [
+            SyncStatus::Offline,
+            SyncStatus::Error("network: failed".into()),
+            SyncStatus::Stopped,
+        ] {
+            app.on_matrix(MatrixEvent::Sync(status));
+            let text = render(&mut app, 100, 30);
+            assert!(text.contains("│ no rooms yet"), "{text}");
+            assert!(text.contains("│ No rooms yet."), "{text}");
+            assert!(!text.contains("│ connecting…"), "{text}");
+            assert!(!text.contains("│ Connecting…"), "{text}");
+        }
+
+        // NeedLogin / logged-out states keep existing text.
+        app.on_matrix(MatrixEvent::Sync(SyncStatus::Connecting));
+        app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+        let login = render(&mut app, 100, 30);
+        assert!(login.contains("│ no rooms yet"), "{login}");
+        assert!(login.contains("│ No rooms yet."), "{login}");
+
+        // Filtered or space-scoped views keep their specific empty-state labels.
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:example.org".into(),
+        });
+        app.on_matrix(MatrixEvent::Sync(SyncStatus::Connecting));
+        app.sidebar.filter.set("zzz");
+        let filtered = render(&mut app, 100, 30);
+        assert!(filtered.contains("│ no rooms match"), "{filtered}");
+        app.sidebar.filter.clear();
+        app.space = Some("!space:example.org".to_owned());
+        let scoped = render(&mut app, 100, 30);
+        assert!(scoped.contains("│ no rooms here"), "{scoped}");
+    }
+
+    #[test]
+    fn cursor_kind_at_reports_default_pointer_text_and_col_resize() {
+        use super::hit::{self, HitId};
+        use crate::app::CursorHint;
+        use ratatui::layout::Rect;
+
+        let mut app = App::demo();
+        let _ = render(&mut app, 120, 36);
+
+        let room = app.hits.rect_of(HitId::Room(0)).unwrap();
+        assert_eq!(app.cursor_kind_at(room.x, room.y), CursorHint::Pointer);
+
+        let split = app.hits.rect_of(HitId::Splitter).unwrap();
+        assert_eq!(
+            app.cursor_kind_at(split.x, split.y + 1),
+            CursorHint::ColResize
+        );
+
+        let composer = app.hits.rect_of(HitId::ComposerText).unwrap();
+        assert_eq!(app.cursor_kind_at(composer.x, composer.y), CursorHint::Text);
+        let composer_box = app.hits.rect_of(HitId::Pane(Pane::Composer)).unwrap();
+        assert_eq!(
+            app.cursor_kind_at(composer_box.x, composer_box.y),
+            CursorHint::Text
+        );
+
+        let filter = app.hits.rect_of(HitId::RoomFilter).unwrap();
+        assert_eq!(app.cursor_kind_at(filter.x, filter.y), CursorHint::Text);
+
+        let timeline = app.hits.rect_of(HitId::Pane(Pane::Timeline)).unwrap();
+        let mut found_default = false;
+        'scan: for y in timeline.y..timeline.bottom() {
+            for x in timeline.x..timeline.right() {
+                if matches!(
+                    app.hits.at(x, y),
+                    Some(HitId::Pane(Pane::Timeline) | HitId::Message(_))
+                ) {
+                    assert_eq!(app.cursor_kind_at(x, y), CursorHint::Default);
+                    found_default = true;
+                    break 'scan;
+                }
+            }
+        }
+        assert!(found_default, "expected a bare timeline cell");
+
+        // Out-of-bounds cell defaults cleanly.
+        assert_eq!(app.cursor_kind_at(999, 999), CursorHint::Default);
+
+        // Backdrop and Overlay remain Default while Link / Button / InputLabel are Pointer.
+        app.hits.clear();
+        app.hits.add(Rect::new(0, 0, 10, 10), HitId::Backdrop);
+        assert_eq!(app.cursor_kind_at(1, 1), CursorHint::Default);
+        app.hits.add(Rect::new(2, 2, 4, 1), HitId::Overlay);
+        assert_eq!(app.cursor_kind_at(2, 2), CursorHint::Default);
+        app.hits.add(Rect::new(3, 3, 2, 1), HitId::SavedGap);
+        assert_eq!(app.cursor_kind_at(3, 3), CursorHint::Default);
+        app.hits.add(Rect::new(4, 4, 3, 1), HitId::Link(0, 0));
+        assert_eq!(app.cursor_kind_at(4, 4), CursorHint::Pointer);
+        app.hits.add(Rect::new(5, 5, 3, 1), HitId::Reaction(0, 0));
+        assert_eq!(app.cursor_kind_at(5, 5), CursorHint::Pointer);
+        app.hits.add(
+            Rect::new(6, 6, 3, 1),
+            HitId::Input(hit::InputTarget::SearchQuery),
+        );
+        assert_eq!(app.cursor_kind_at(6, 6), CursorHint::Text);
+        app.hits.add(
+            Rect::new(7, 7, 3, 1),
+            HitId::InputLabel(hit::InputTarget::SearchQuery),
+        );
+        assert_eq!(app.cursor_kind_at(7, 7), CursorHint::Pointer);
+
+        // Login field labels stay Pointer when idle and switch to Default while submitting.
+        app.hits.add(Rect::new(8, 8, 5, 1), HitId::Field(2));
+        app.modal = Some(crate::modal::Modal::Login(crate::modal::LoginForm::new(
+            None,
+        )));
+        assert_eq!(app.cursor_kind_at(8, 8), CursorHint::Pointer);
+        if let Some(crate::modal::Modal::Login(form)) = &mut app.modal {
+            form.busy = Some("Logging in…".to_owned());
+        }
+        assert_eq!(app.cursor_kind_at(8, 8), CursorHint::Default);
+    }
 }

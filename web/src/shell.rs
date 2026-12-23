@@ -23,14 +23,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use matrix_rat_engine::engine::{
-    App, AudioEnd, BROWSER_SEND_LIMIT, ColorScheme, EmojiCategory, HeldEvents, InputEvent, Instant,
-    KeyCode, KeyEvent, KeyModifiers, LineKind, MAX_SYNTAX_PACK_BYTES, MatrixEvent, MatrixHandle,
-    MissedTickBehavior, NothingHere, NotificationFailure, NotificationPermission, OsRequest,
-    PageColors, Paths, Picked, PictureKind, Platform, PlayerEvent, PlayerUpdate,
-    PushSubscribeFailure, PushSubscription, ReadyNotices, RecordUpdate, SecretStoreMode, Storage,
-    StorageEstimate, SyncStatus, TextKind, UpdateBanner, VideoEvent, VideoUpdate, WorkerOptions,
-    Zeroizing, browser_login_offered, draw, install_syntaxes, interval, set_browser_write_fenced,
-    sleep_until, spawn_with, yield_turn,
+    App, AudioEnd, BROWSER_SEND_LIMIT, ColorScheme, CursorHint, EmojiCategory, HeldEvents,
+    InputEvent, Instant, KeyCode, KeyEvent, KeyModifiers, LineKind, MAX_SYNTAX_PACK_BYTES,
+    MatrixEvent, MatrixHandle, MissedTickBehavior, NothingHere, NotificationFailure,
+    NotificationPermission, OsRequest, PageColors, Paths, Picked, PictureKind, Platform,
+    PlayerEvent, PlayerUpdate, PushSubscribeFailure, PushSubscription, ReadyNotices, RecordUpdate,
+    SecretStoreMode, Storage, StorageEstimate, SyncStatus, TextKind, UpdateBanner, VideoEvent,
+    VideoUpdate, WorkerOptions, Zeroizing, browser_login_offered, draw, install_syntaxes, interval,
+    set_browser_write_fenced, sleep_until, spawn_with, yield_turn,
 };
 use ratzilla::CellSized;
 use ratzilla::DomBackend;
@@ -469,6 +469,15 @@ pub(crate) struct Shell {
     /// Last measured `(cell_w, cell_h)` published to `:root` (`--mr-cell-w`, `--mr-cell-h`,
     /// `--mr-wide-scale`).
     cell_metrics: Cell<Option<(f32, f32)>>,
+    /// Cached grid geometry for zero-reflow mouse hover cursor mapping on `pointermove`.
+    cached_grid: Cell<Option<pointer::Grid>>,
+    /// Last hover cursor hint applied to `#term` (`mr-cursor-*`).
+    last_cursor: Cell<CursorHint>,
+    /// Last hovered grid cell under a non-touch pointer, re-evaluated on `draw()`.
+    last_hover_cell: Cell<Option<(u16, u16)>>,
+    /// Whether a non-touch mouse/pen press is currently held on `#term` (keeps the
+    /// drag-start hover cursor across redraws until release).
+    pointer_held: Cell<bool>,
     /// Work that came while other work was under way.
     queue: RefCell<VecDeque<(Work, GestureFocus)>>,
     /// Work is under way (a listener's, or a frame's): new work waits in the queue.
@@ -761,6 +770,10 @@ impl Shell {
             terminal: RefCell::new(terminal),
             cursor_el: RefCell::new(None),
             cell_metrics: Cell::new(Some(initial_cell)),
+            cached_grid: Cell::new(None),
+            last_cursor: Cell::new(CursorHint::Default),
+            last_hover_cell: Cell::new(None),
+            pointer_held: Cell::new(false),
             queue: RefCell::new(VecDeque::new()),
             busy: Cell::new(false),
             frame_asked: Cell::new(false),
@@ -2492,7 +2505,10 @@ impl Shell {
             app.on_event(InputEvent::Resize(size.width, size.height));
         }
         let dpr = dom::device_pixel_ratio();
-        let viewport_px = dom::viewport_css_px();
+        let term_rect = dom::term_rect();
+        let viewport_px = term_rect
+            .map(|(_, _, w, h)| (w, h))
+            .unwrap_or_else(dom::viewport_css_px);
         let cell_size = terminal.backend().cell_size_css_px();
         app.set_browser_metrics(cell_size.0, cell_size.1, dpr, viewport_px);
         // This frame draws whatever changed so far.
@@ -2510,10 +2526,21 @@ impl Shell {
         if terminal.draw(|frame| draw(frame, &mut app)).is_err() {
             dom::log_kind("a frame could not be drawn");
         }
+        dom::hide_splash();
         let cell_size = terminal.backend().cell_size_css_px();
         if self.cell_metrics.get() != Some(cell_size) {
             self.cell_metrics.set(Some(cell_size));
             dom::sync_grid_metrics(cell_size.0, cell_size.1);
+        }
+        if let (Some((left, top, _, _)), Ok(size)) = (term_rect, terminal.size()) {
+            self.cached_grid.set(Some(pointer::Grid {
+                left,
+                top,
+                cell_width: f64::from(cell_size.0),
+                cell_height: f64::from(cell_size.1),
+                columns: size.width,
+                rows: size.height,
+            }));
         }
         dom::sync_grid_cursor(
             &mut self.cursor_el.borrow_mut(),
@@ -2587,6 +2614,13 @@ impl Shell {
                 self.pointer_modality.get().effective_touch(),
             )
         });
+        if video_interactive || self.emoji_interactive() {
+            self.reset_hover_cursor();
+        } else if !self.pointer_held.get()
+            && let Some((col, row)) = self.last_hover_cell.get()
+        {
+            self.set_term_cursor(app.cursor_kind_at(col, row));
+        }
         self.sync_overlay_rect_for(
             app.text_focus_rect(),
             cell_size,
@@ -3221,6 +3255,9 @@ impl Shell {
         files_dom::revoke_pending_downloads();
         service_worker::set_listener(None);
         dom::show_bar(true);
+        self.pointer_held.set(false);
+        self.reset_hover_cursor();
+        self.cached_grid.set(None);
         dom::sync_grid_cursor(&mut self.cursor_el.borrow_mut(), None);
         self.dpr_watch.clear();
         self.lifecycle_watch.clear();
@@ -3307,14 +3344,79 @@ impl Shell {
         let size = terminal.size().ok()?;
         let (cell_width, cell_height) = terminal.backend().cell_size_css_px();
         let rect = term.get_bounding_client_rect();
-        Some(pointer::Grid {
+        let grid = pointer::Grid {
             left: rect.left(),
             top: rect.top(),
             cell_width: f64::from(cell_width),
             cell_height: f64::from(cell_height),
             columns: size.width,
             rows: size.height,
-        })
+        };
+        self.cached_grid.set(Some(grid));
+        Some(grid)
+    }
+
+    /// Cached grid geometry from the last draw/resize/scroll (zero reflow on `pointermove`).
+    pub(crate) fn cached_grid(&self) -> Option<pointer::Grid> {
+        self.cached_grid.get()
+    }
+
+    /// Refreshes [`Self::cached_grid`] on resize or visual-viewport scroll events.
+    pub(crate) fn refresh_cached_grid(&self) {
+        if self.stopped() {
+            return;
+        }
+        let (Some((left, top, _, _)), Some((cell_w, cell_h)), Some(size)) =
+            (dom::term_rect(), self.cell_metrics.get(), self.told.get())
+        else {
+            return;
+        };
+        self.cached_grid.set(Some(pointer::Grid {
+            left,
+            top,
+            cell_width: f64::from(cell_w),
+            cell_height: f64::from(cell_h),
+            columns: size.width,
+            rows: size.height,
+        }));
+    }
+
+    /// Updates `#term`'s hover cursor class for grid cell `(col, row)` only when the hint
+    /// changes (zero DOM writes on steady hover; skips while busy to avoid borrow panics).
+    pub(crate) fn update_hover_cursor(&self, col: u16, row: u16) {
+        if self.stopped() {
+            return;
+        }
+        self.last_hover_cell.set(Some((col, row)));
+        if self.busy.get() {
+            return;
+        }
+        let Ok(app) = self.app.try_borrow() else {
+            return;
+        };
+        let hint = app.cursor_kind_at(col, row);
+        drop(app);
+        self.set_term_cursor(hint);
+    }
+
+    /// Tracks whether a non-touch mouse/pen press is currently held on `#term` so
+    /// redraws during a drag preserve the drag-start hover cursor.
+    pub(crate) fn set_pointer_held(&self, held: bool) {
+        self.pointer_held.set(held);
+    }
+
+    /// Resets `#term`'s hover cursor class to the default arrow and clears the resting cell.
+    pub(crate) fn reset_hover_cursor(&self) {
+        self.last_hover_cell.set(None);
+        self.set_term_cursor(CursorHint::Default);
+    }
+
+    /// Applies `hint` to `#term` only when it differs from `last_cursor`.
+    pub(crate) fn set_term_cursor(&self, hint: CursorHint) {
+        if self.last_cursor.replace(hint) == hint {
+            return;
+        }
+        dom::set_term_cursor(hint);
     }
 
     /// The 250 ms beat (`App::on_tick`), missed beats dropped, as the terminal's. Each

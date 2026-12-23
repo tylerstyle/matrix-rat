@@ -281,7 +281,6 @@ impl HitMap {
         }
     }
 
-    #[cfg(test)]
     pub fn at(&self, column: u16, row: u16) -> Option<HitId> {
         self.at_rect(column, row).map(|(_, id)| id)
     }
