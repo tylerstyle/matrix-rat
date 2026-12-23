@@ -3699,7 +3699,13 @@ if (part("viewport")) {
       await safePage.size(390, 844, true);
       await safePage.navigate(demoUrl);
       await safePage.waitFor((t) => t.includes("3 Message") || t.includes("📎"), "demo drawn with safe-area insets");
-      const sg = await safePage.waitGeometry((x) => x.rows > 20 && fits(x));
+      const fitsInset = (g) =>
+        g.rows > 0 && g.columns > 0 && g.barHidden === true &&
+        Math.abs(g.barHeight) < 0.5 &&
+        Math.abs(g.term.top - (g.bodyTop + 24)) < 0.5 &&
+        g.lastBottom <= g.term.bottom + 0.5 && g.term.bottom - g.lastBottom < g.cellH &&
+        g.rowRight <= g.term.right + 0.5 && g.term.right - g.rowRight < g.cellW;
+      const sg = await safePage.waitGeometry((x) => x.rows > 20 && fitsInset(x));
       await sleep(80);
       const safeLayout = await safePage.eval(`(() => {
         const iw = window.innerWidth;
@@ -3737,7 +3743,7 @@ if (part("viewport")) {
       const safeErr = rectErr(safeFld, safeCells);
 
       await safePage.size(900, 600, true);
-      const wideG = await safePage.waitGeometry((x) => x.columns >= 60 && fits(x));
+      const wideG = await safePage.waitGeometry((x) => x.columns >= 60 && fitsInset(x));
       await safePage.waitFor((t) => t.includes(" design") && t.includes(" rust"), "sidebar rooms visible under safe-area insets");
       await sleep(80);
       const topBefore = (await safePage.text()).split("\n")[0] || "";
@@ -3763,7 +3769,7 @@ if (part("viewport")) {
         safeLayout.pad.right >= 27.5 &&
         safeLayout.pad.bottom >= 35.5;
       ok("safe-area insets: #term, #bar, #overlay, overlay #field, and room taps respect insets",
-        fits(sg) && termInside && overlayClear && safeErr <= 2.0 && fits(wideTerm) && tappedRight,
+        fitsInset(sg) && termInside && overlayClear && safeErr <= 2.0 && fitsInset(wideTerm) && tappedRight,
         JSON.stringify({ safeLayout, safeErr: Number(safeErr.toFixed(2)), targetName, tappedRight }));
     }
   } finally {
