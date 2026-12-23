@@ -236,9 +236,14 @@ impl BackdropRect {
             && row < self.y.saturating_add(self.height)
     }
 
-    /// Whether any cell of the `width` by `height` cells at `(x, y)` is in it.
+    /// Whether any cell of the `width` by `height` cells at `(x, y)` is in it: none is
+    /// where either of the two has no cells.
     pub(crate) const fn overlaps(self, x: u16, y: u16, width: u16, height: u16) -> bool {
-        x < self.x.saturating_add(self.width)
+        self.width > 0
+            && self.height > 0
+            && width > 0
+            && height > 0
+            && x < self.x.saturating_add(self.width)
             && self.x < x.saturating_add(width)
             && y < self.y.saturating_add(self.height)
             && self.y < y.saturating_add(height)
@@ -5207,6 +5212,24 @@ mod tests {
                     "{at}:\n{view}"
                 );
                 assert!(app.hits.rect_of(flip).is_some(), "{at}:\n{view}");
+            }
+            // Whatever height is left: the explanation is never cut in the middle.
+            for height in 10..=30 {
+                let mut app = phone();
+                app.modal = popup(PastMessages::Shareable, None);
+                if let Some(Modal::New(popup)) = &mut app.modal {
+                    popup.room = Some((
+                        "!rats:example.org".into(),
+                        "The rats of the harbour and their friends".into(),
+                    ));
+                }
+                let view = render(&mut app, width, height);
+                let explained = view.contains("Who to invite") || view.contains("Search by name");
+                assert_eq!(
+                    explained,
+                    view.contains("@name:server."),
+                    "{width}x{height}:\n{view}"
+                );
             }
             // The longest line, where there is no switch.
             let mut app = phone();

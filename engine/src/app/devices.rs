@@ -1775,6 +1775,24 @@ pub(super) mod tests {
         }
     }
 
+    /// Where the button needs no reason and has the row to itself, nothing is kept free
+    /// below it for one.
+    #[test]
+    fn on_the_narrowest_screen_no_row_is_kept_for_a_reason_there_is_not() {
+        for columns in [30, 80] {
+            let (mut app, _, _commands) = with_sessions();
+            app.verify.security = None;
+            app.devices.grant_asked = None;
+            app.devices.grant_support = Some(crate::matrix::GrantSupport::Offered);
+            assert!(app.grant_refusal().is_none());
+            let mut narrow = Terminal::new(TestBackend::new(columns, 45)).unwrap();
+            let text = screen(&mut app, &mut narrow);
+            let (_, row) = find(&text, " Add a device with a QR code");
+            let next = text.lines().nth(row as usize + 1).unwrap_or_default();
+            assert!(next.contains('─'), "{columns} columns:\n{text}");
+        }
+    }
+
     #[test]
     fn a_session_is_renamed_and_failures_and_late_answers_are_handled() {
         let (mut app, mut terminal, mut commands) = with_sessions();

@@ -46,7 +46,8 @@ const roomOf = (pathname) => {
 const plainFetch = globalThis.fetch;
 globalThis.fetch = (input, init) => {
   const pathname = new URL(typeof input === "string" || input instanceof URL ? input : input.url).pathname;
-  if (/\/(?:leave|kick|ban)$/.test(pathname)) leftRooms.add(roomOf(pathname));
+  const room = /\/(?:leave|kick|ban)$/.test(pathname) ? roomOf(pathname) : null;
+  if (room !== null) leftRooms.add(room);
   return plainFetch(input, init);
 };
 // What must never appear on the console (`secrets`), nor in an address asked for
@@ -216,7 +217,8 @@ ws.onmessage = (message) => {
       const shown = sanitizeNetworkPath(pathname);
       const media = sessionOrigin && pathname && new URL(url).origin === sessionOrigin ? mediaOf(pathname) : null;
       // Rooms are only compared here, at once, and never kept or printed.
-      const left = leftRooms.has(roomOf(pathname));
+      const room = roomOf(pathname);
+      const left = room !== null && leftRooms.has(room);
       const after = results.at(-1)?.step ?? "the start";
       networkLines.push({ level: entry.level, text: entry.text, path: shown, offline: cut, media, left, after });
       consoleLines.push(`${mark}[network ${entry.level}] ${entry.text} (${shown})`);

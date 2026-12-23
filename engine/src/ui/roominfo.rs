@@ -359,7 +359,7 @@ fn one_field(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) 
     };
     let box_w = 66u16.min(area.width.saturating_sub(2));
     let inner_w = box_w.saturating_sub(4).max(1) as usize;
-    let hint_lines = crate::text::wrap_at_spaces(&hint, inner_w);
+    let mut hint_lines = crate::text::wrap_at_spaces(&hint, inner_w);
     let full_hint = u16::try_from(hint_lines.len()).unwrap_or(u16::MAX);
     // Keep desktop identical when the hint fits in 1–2 rows (`hint_slot = 3`,
     // `height = 11 + list_rows + show_search`), and grow when narrow widths wrap further.
@@ -426,10 +426,15 @@ fn one_field(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) 
         let spare = spare - msg_lines.saturating_sub(msg_min).min(spare);
         let note_h = if note_rows <= spare { note_rows } else { 0 };
         let spare = spare - note_h;
-        let (hh, hgap) = if spare >= 2 {
-            (full_hint.min(spare - 1), 1)
-        } else {
-            (0, 0)
+        // All of the explanation, or what it says about the field alone, or none of it:
+        // cut in the middle it would leave out what an address looks like.
+        if full_hint >= spare {
+            hint_lines =
+                crate::text::wrap_at_spaces("Search by name or enter @name:server.", inner_w);
+        }
+        let (hh, hgap) = match u16::try_from(hint_lines.len()) {
+            Ok(lines) if lines < spare => (lines, 1),
+            _ => (0, 0),
         };
         let iy = hh + hgap;
         let py = iy + 1 + shown_list_rows;

@@ -391,7 +391,7 @@ fn sessions_list(frame: &mut Frame, app: &mut App, area: Rect, state: &mut Sessi
     let button_count = placed.last().map_or(0, |(row, _)| *row + 1);
     const ADD: &str = " Add a device with a QR code ";
     let (offered, why) = super::grant::entry(app);
-    let why_below = if width(ADD) + 1 + width(why) > inner_width {
+    let why_below = if !why.is_empty() && width(ADD) + 1 + width(why) > inner_width {
         wrap(why, inner_width.saturating_sub(1).max(1))
     } else {
         Vec::new()
