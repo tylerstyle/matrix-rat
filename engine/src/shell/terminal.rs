@@ -15,6 +15,7 @@
 //! whenever it hands it back (on exit, around Ctrl-Z and the editor, and from the
 //! panic hook). With the setting off the title is never touched, not even saved.
 
+mod backend;
 pub mod external_editor;
 pub(crate) mod fs_runner;
 pub mod icon_cache;
@@ -41,10 +42,11 @@ use crossterm::terminal::{
 use crossterm::{execute, queue};
 use futures::{FutureExt, StreamExt};
 use ratatui::Terminal;
-use ratatui::backend::{Backend, CrosstermBackend};
+use ratatui::backend::Backend;
 use ratatui::layout::Rect;
 use tokio::signal::unix::{SignalKind, signal};
 
+use self::backend::TermBackend;
 use crate::app::{App, OsRequest};
 use crate::config::Config;
 use crate::matrix::{self, MatrixEvent};
@@ -53,7 +55,7 @@ use crate::rt::{self, MissedTickBehavior};
 use crate::time::Instant;
 use crate::ui;
 
-pub type Tui = Terminal<CrosstermBackend<FrameWriter<Stdout>>>;
+pub type Tui = Terminal<TermBackend<FrameWriter<Stdout>>>;
 
 enum ActiveGate {
     Static(&'static AtomicBool),
@@ -261,7 +263,7 @@ impl TerminalGuard {
     pub fn activate(&self) -> Result<Tui> {
         write_activation()?;
         let out = FrameWriter::with_static_gate(STDOUT_BUF_BYTES, io::stdout(), &ACTIVE);
-        let mut terminal = Terminal::new(CrosstermBackend::new(out))?;
+        let mut terminal = Terminal::new(TermBackend::new(out))?;
         clear(&mut terminal)?;
         Ok(terminal)
     }
@@ -2213,7 +2215,6 @@ mod tests {
 
         use ratatui::TerminalOptions;
         use ratatui::Viewport;
-        use ratatui::backend::CrosstermBackend;
 
         #[derive(Clone, Default)]
         struct SharedSink(Arc<Mutex<Vec<u8>>>);
@@ -2227,7 +2228,7 @@ mod tests {
             }
         }
 
-        // Exercise a real `Terminal<CrosstermBackend<FrameWriter<_>>>`:
+        // Exercise a real `Terminal<TermBackend<FrameWriter<_>>>`:
         // 1. Render one frame without setting a cursor (so ratatui marks `hidden_cursor = true`
         //    and its `Drop` will call `backend.show_cursor()` -> `execute!` -> `flush()`).
         // 2. Queue `BeginSynchronizedUpdate` + `SetTitle("stale")` for the next frame.
@@ -2241,7 +2242,7 @@ mod tests {
 
         let out = FrameWriter::with_active_flag(64 * 1024, sink, Arc::clone(&active));
         let mut terminal = Terminal::with_options(
-            CrosstermBackend::new(out),
+            super::TermBackend::new(out),
             TerminalOptions {
                 viewport: Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 20, 4)),
             },
