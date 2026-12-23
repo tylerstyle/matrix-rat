@@ -5435,7 +5435,7 @@ mod tests {
             // Top view: Theme and Notifications wrap cleanly and keep interactive hit targets.
             let top_menu = SettingsMenu::select_on(Setting::Notifications, false, app.platform);
             app.modal = Some(Modal::Settings(top_menu));
-            let top_v = render(&mut app, width, 38);
+            let top_v = render(&mut app, width, 39);
             assert!(
                 top_v.contains("◂ rat-dark ▸"),
                 "Theme cycle must not truncate at {width} cols:\n{top_v}"
