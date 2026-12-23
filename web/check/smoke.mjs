@@ -10367,12 +10367,32 @@ if (sessionUrl && part("avatars")) {
         const barRow = rows.find((r) => r.text.includes('‹ Rooms') || r.text.includes('☰ Rooms'));
         const barBottom = barRow ? barRow.pre.getBoundingClientRect().bottom : 0;
         // Count avatar tiles only (.mr-avatar), not inline timeline pictures
-        // (canvas.mr-picture-inline also lives inside #avatars): on Tuwunel with a single
-        // #g room the 3-row completion popup occludes ownPill without reaching Avatar Room's
-        // photo.png above the composer.
+        // (canvas.mr-picture-inline also lives inside #avatars): the completion popup
+        // punches a CSS clip-path cutout out of #avatars so the partially covered own-profile
+        // avatar stays mounted and sharp on its uncovered half.
         const avatarEls = [...box.querySelectorAll('.mr-avatar')];
         const pictureCanvases = box.querySelectorAll('canvas.mr-picture').length;
-        const canvasesBelowRoomsBar = avatarEls.filter((el) => el.getBoundingClientRect().top >= barBottom - 1.5).length;
+        const belowBarAvatars = avatarEls.filter((el) => el.getBoundingClientRect().top >= barBottom - 1.5);
+        const canvasesBelowRoomsBar = belowBarAvatars.length;
+        const boxRect = box.getBoundingClientRect();
+        const clipPath = getComputedStyle(box).clipPath || '';
+        const clipVar = box.style.getPropertyValue('--mr-avatars-clip').trim();
+        const holes = [...clipPath.matchAll(/M\\s*([\\d.-]+)[,\\s]+([\\d.-]+)\\s*H\\s*([\\d.-]+)\\s*V\\s*([\\d.-]+)\\s*H\\s*[\\d.-]+\\s*Z/gi)]
+          .slice(1)
+          .map((m) => ({
+            left: boxRect.left + Number(m[1]),
+            top: boxRect.top + Number(m[2]),
+            right: boxRect.left + Number(m[3]),
+            bottom: boxRect.top + Number(m[4]),
+          }));
+        const clippedAvatar = belowBarAvatars.some((el) => {
+          const r = el.getBoundingClientRect();
+          return holes.some((h) => {
+            const inter = r.left < h.right - 0.5 && r.right > h.left + 0.5 && r.top < h.bottom - 0.5 && r.bottom > h.top + 0.5;
+            const fullyIn = r.left >= h.left - 0.5 && r.right <= h.right + 0.5 && r.top >= h.top - 0.5 && r.bottom <= h.bottom + 0.5;
+            return inter && !fullyIn;
+          });
+        });
         // Locate the composer top border via the LAST row naming bob's actual display name.
         const bobLabel = ${JSON.stringify(bobDisplayName)};
         const pillRow = rows.findLast((r) => r.text.includes(bobLabel) && r.text.includes('╮'));
@@ -10392,15 +10412,12 @@ if (sessionUrl && part("avatars")) {
             const bg0 = cs0.backgroundColor;
             const bg1 = cs1.backgroundColor;
             const bold = (cs) => cs.fontWeight === 'bold' || Number(cs.fontWeight) >= 700;
-            // Popup border/body covers one tile cell (e.g. '│' / '╯' or popup bg) while the
-            // uncovered half shows its restored coloured initial tile cell ("B " has bold
-            // user_color background on both cells, whereas a cleared cell has pageBg + normal).
-            const isTile = (cs, bg) => bold(cs) && bg !== pageBg && bg !== 'rgba(0, 0, 0, 0)';
-            const isPopupEdge = (t, cs, bg) => !isTile(cs, bg) && (t !== ' ' || bg === pageBg);
-            if (isPopupEdge(t0, cs0, bg0) && isTile(cs1, bg1)) {
+            const isPopupEdge = (t, cs, bg) => t !== ' ' || (bg !== pageBg && !bold(cs));
+            const isCleared = (t, cs, bg) => t === ' ' && !bold(cs) && bg === pageBg;
+            if (isPopupEdge(t0, cs0, bg0) && isCleared(t1, cs1, bg1)) {
               coveredByPopup = true;
               uncoveredCell = { col: nameCol - 2, text: t1, bg: bg1, weight: cs1.fontWeight, pageBg, coveredText: t0 };
-            } else if (isTile(cs0, bg0) && isPopupEdge(t1, cs1, bg1)) {
+            } else if (isCleared(t0, cs0, bg0) && isPopupEdge(t1, cs1, bg1)) {
               coveredByPopup = true;
               uncoveredCell = { col: nameCol - 3, text: t0, bg: bg0, weight: cs0.fontWeight, pageBg, coveredText: t1 };
             }
@@ -10414,12 +10431,16 @@ if (sessionUrl && part("avatars")) {
           totalAvatarCanvases: avatarEls.length,
           pictureCanvases,
           totalCanvases: box.children.length,
+          clipPath,
+          clipVarSet: clipVar.length > 0,
+          clippedAvatar,
+          holeCount: holes.length,
           coveredByPopup,
           uncoveredCell,
           pillRowText: pillRow?.text ?? '',
         };
       })()`);
-      if (l4Check?.hasPopup && l4Check.coveredByPopup && l4Check.uncoveredCell) break;
+      if (l4Check?.hasPopup && l4Check.clippedAvatar && l4Check.coveredByPopup && l4Check.uncoveredCell) break;
       // complete.rs sizes the #g completion popup dynamically up to 44 cols from matching room
       // names/aliases. If the real rendered popup is wider than our initial 24-col guess, re-aim
       // using its measured width (and widen the one-pane viewport up to 520 px / ~57 cols if
@@ -10455,10 +10476,14 @@ if (sessionUrl && part("avatars")) {
     await avPage.cmd("Emulation.setDeviceMetricsOverride", { width: 390, height: 700, deviceScaleFactor: 2, mobile: true });
     await sleep(250);
     const afterL4 = await readPhoneChat();
-    ok("avatars: 2-line completion popup occludes own-profile avatar and restores uncovered tile cell (L4)",
-      !!l4PhoneChat?.ownPill && !!l4Check?.hasPopup && l4Check.canvasesBelowRoomsBar === 0 &&
-        l4Check.coveredByPopup && !!l4Check.uncoveredCell && !!afterL4?.ownPill,
-      `before=${!!l4PhoneChat?.ownPill}, during=${JSON.stringify(l4Check)}, restored=${!!afterL4?.ownPill}`);
+    const afterL4Clip = await avPage.eval(`getComputedStyle(document.getElementById('avatars')).clipPath`);
+    ok("avatars: 2-line completion popup clips #avatars around cutout keeping own-profile avatar mounted (L4)",
+      !!l4PhoneChat?.ownPill && !!l4Check?.hasPopup && l4Check.canvasesBelowRoomsBar === 1 &&
+        l4Check.clipPath.startsWith("path(") && l4Check.clipPath.includes("evenodd") &&
+        l4Check.clipVarSet && l4Check.clippedAvatar &&
+        l4Check.coveredByPopup && !!l4Check.uncoveredCell &&
+        afterL4Clip === "none" && !!afterL4?.ownPill,
+      `before=${!!l4PhoneChat?.ownPill}, during=${JSON.stringify(l4Check)}, afterClip=${afterL4Clip}, restored=${!!afterL4?.ownPill}`);
 
     // Switch to phone one-pane Rooms list and verify avatars align within 1 px and reuse
     // cached blob: URLs across fast room enter/leave cycles.
@@ -11427,6 +11452,73 @@ if (sessionUrl && part("decode")) {
       openedReal && realReady && !!stickerCanvas && !!videoCanvas &&
       clippedOk && occludedSnap.count === 0 && restoredSnap.inlineCount === 3,
       `ready=${realReady} sticker=${!!stickerCanvas} video=${!!videoCanvas} clipped=${clippedOk} occluded=${occludedSnap.count} restored=${restoredSnap.inlineCount}`);
+
+    // Popup clipping check: right-click an inline picture to open the context menu + Quick-React
+    // Pill overlapping part of the picture, confirm the `<canvas class="mr-picture-inline">` stays
+    // mounted in `#avatars` behind a CSP-clean `clip-path: path(evenodd, ...)`, and confirm closing
+    // the menu clears `--mr-avatars-clip` back to `none`.
+    const menuTarget = await decPage.eval(`(() => {
+      const els = [...document.querySelectorAll('#avatars canvas.mr-picture-inline')];
+      els.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
+      const pick = els[Math.min(1, els.length - 1)] || els[0];
+      if (!pick) return null;
+      const r = pick.getBoundingClientRect();
+      return { x: r.left + Math.min(r.width * 0.65, r.width - 6), y: r.top + Math.min(12, r.height * 0.5) };
+    })()`);
+    let menuClipCheck = null;
+    if (menuTarget) {
+      await decPage.cmd("Input.dispatchMouseEvent", { type: "mousePressed", x: menuTarget.x, y: menuTarget.y, button: "right", clickCount: 1 });
+      await decPage.cmd("Input.dispatchMouseEvent", { type: "mouseReleased", x: menuTarget.x, y: menuTarget.y, button: "right", clickCount: 1 });
+      await decPage.waitFor((t) => t.includes("Reply") && t.includes("Copy"), "context menu over inline picture", 5000);
+      await sleep(100);
+      menuClipCheck = await decPage.eval(`(() => {
+        const box = document.getElementById('avatars');
+        const br = box.getBoundingClientRect();
+        const clipPath = getComputedStyle(box).clipPath || '';
+        const clipVar = box.style.getPropertyValue('--mr-avatars-clip').trim();
+        const holes = [...clipPath.matchAll(/M\\s*([\\d.-]+)[,\\s]+([\\d.-]+)\\s*H\\s*([\\d.-]+)\\s*V\\s*([\\d.-]+)\\s*H\\s*[\\d.-]+\\s*Z/gi)]
+          .slice(1)
+          .map((m) => ({
+            left: br.left + Number(m[1]),
+            top: br.top + Number(m[2]),
+            right: br.left + Number(m[3]),
+            bottom: br.top + Number(m[4]),
+          }));
+        const pics = [...box.querySelectorAll('canvas.mr-picture-inline')];
+        const partiallyClipped = pics.some((el) => {
+          const r = el.getBoundingClientRect();
+          return holes.some((h) => {
+            const inter = r.left < h.right - 0.5 && r.right > h.left + 0.5 && r.top < h.bottom - 0.5 && r.bottom > h.top + 0.5;
+            const fullyIn = r.left >= h.left - 0.5 && r.right <= h.right + 0.5 && r.top >= h.top - 0.5 && r.bottom <= h.bottom + 0.5;
+            return inter && !fullyIn;
+          });
+        });
+        return {
+          inlineCount: pics.length,
+          clipPath,
+          clipVarSet: clipVar.length > 0,
+          holeCount: holes.length,
+          partiallyClipped,
+        };
+      })()`);
+      await decPage.key("Escape", "Escape", 27);
+      await decPage.waitGone("Reply", 5000);
+      await sleep(100);
+    }
+    const afterMenuClip = await decPage.eval(`(() => {
+      const box = document.getElementById('avatars');
+      return {
+        clipPath: getComputedStyle(box).clipPath || '',
+        clipVar: box.style.getPropertyValue('--mr-avatars-clip').trim(),
+        inlineCount: box.querySelectorAll('canvas.mr-picture-inline').length,
+      };
+    })()`);
+    ok("realpics: context menu clips #avatars with path(evenodd, ...) keeping inline picture mounted and clears on close",
+      !!menuClipCheck && menuClipCheck.inlineCount >= 1 &&
+      menuClipCheck.clipPath.startsWith("path(") && menuClipCheck.clipPath.includes("evenodd") &&
+      menuClipCheck.clipVarSet && menuClipCheck.holeCount >= 1 && menuClipCheck.partiallyClipped &&
+      afterMenuClip.clipPath === "none" && afterMenuClip.clipVar === "" && afterMenuClip.inlineCount === 3,
+      `open=${JSON.stringify(menuClipCheck)}, closed=${JSON.stringify(afterMenuClip)}`);
 
     // 2c. Timeline picture viewer (pictures only, Left=older, Right=newer,
     // ‹/› click, 1x touch swipe vs zoomed pan, Esc back to chat) + flipped gallery viewer.

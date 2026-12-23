@@ -2449,7 +2449,12 @@ impl Shell {
             &mut self.cursor_el.borrow_mut(),
             terminal.backend().visible_cursor_element(),
         );
-        self.avatars.borrow_mut().sync(&mut app);
+        {
+            let mut avatars = self.avatars.borrow_mut();
+            avatars.sync(&mut app);
+            let screen = self.told.get().map_or((0, 0), |s| (s.width, s.height));
+            avatars.sync_clip(app.overlay_cutouts(), screen, cell_size, viewport_px);
+        }
         self.backdrop.borrow_mut().sync(app.backdrop_dim());
         let viewer_open = app.viewer_open();
         let viewer_gen = app.viewer_generation();

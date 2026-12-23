@@ -205,8 +205,7 @@ fn effective_row_style(
 /// ratatui's `Clear` / `Cell::reset()` resets it to `Color::Reset`. Requiring this
 /// sentinel in [`is_cleared_avatar_cell`] distinguishes a cleared avatar cell on
 /// `terminal`/`NO_COLOR` (`" "`, `Reset`, `Reset`, empty modifiers) from a `Clear`ed
-/// popup interior so `verify` / `occlude_browser_overlays` never restore tile letters
-/// inside an overlapping popup.
+/// popup interior so `verify` never restores tile letters inside an overlapping popup.
 const BROWSER_AVATAR_SENTINEL: Color = Color::Rgb(1, 2, 3);
 
 fn is_cleared_avatar_cell(
@@ -299,11 +298,11 @@ fn restore_cleared_cells(buffer: &mut ratatui::buffer::Buffer, restored: Vec<Sav
     }
 }
 
-/// Whether the open popup hides every picture behind it. The message menu does not in
-/// the browser: it dims nothing and covers a small box, so only the pictures under it go
-/// (`occlude_browser_overlays` with its box, as for the completion popup). In the
-/// terminal a picture sent where something is drawn over it never arrives, so there the
-/// menu, like every popup, keeps them all back.
+/// Whether the open popup hides every picture behind it. The message menu and standalone
+/// Quick-React Pill do not in the browser: they dim nothing and punch CSS `clip-path`
+/// cutouts out of `#avatars` (`add_overlay_cutout`, as for the completion popup and
+/// timeline corner pills). In the terminal a picture sent where something is drawn over
+/// it never arrives, so there they, like every popup, keep untransmitted images back.
 fn modal_hides_pictures(app: &App) -> bool {
     match &app.modal {
         Some(crate::modal::Modal::Menu(_) | crate::modal::Modal::QuickReact(_)) => {
@@ -319,18 +318,6 @@ fn modal_hides_pictures(app: &App) -> bool {
 /// picture viewer or a video played over the chat (in the browser).
 pub fn background_covered(app: &App) -> bool {
     modal_hides_pictures(app) || app.help_open || app.images.viewer_open() || app.video_open()
-}
-
-/// Drops browser avatar and picture placements intersecting `rect` and restores any cells
-/// that still hold the cleared sentinel back to their original cells before `rect` is
-/// drawn over them (e.g. a completion popup). Already-overwritten cells are left
-/// untouched.
-pub fn occlude_browser_overlays(frame: &mut Frame, app: &mut App, rect: Rect) {
-    let restored = app.images.occlude_overlays_restoring(rect);
-    if restored.is_empty() {
-        return;
-    }
-    restore_cleared_cells(frame.buffer_mut(), restored);
 }
 
 /// Draws a room's or a person's picture over the cells of its coloured tile, once
@@ -887,21 +874,23 @@ fn viewer_sides(frame: &mut Frame, app: &mut App, area: Rect, nav: ViewerNav) ->
 /// Runs last in a frame: checks which picture transmissions and cleared browser avatar /
 /// picture cells survived whatever was drawn after them.
 pub fn verify(frame: &mut Frame, app: &mut App) {
+    let cutouts = &app.overlay_cutouts;
+    let is_cutout = |x: u16, y: u16| cutouts.iter().any(|c| c.contains(x, y));
     let buffer = frame.buffer_mut();
     app.images.verify(|x, y| {
         buffer
             .cell((x, y))
             .is_some_and(|cell| cell.symbol().starts_with('\x1b'))
     });
-    let restored_avatars = app.images.verify_browser_avatars(|x, y, fg, bg, modifier| {
-        is_cleared_avatar_cell(buffer, x, y, fg, bg, modifier)
-    });
+    let restored_avatars = app.images.verify_browser_avatars(
+        |x, y, fg, bg, modifier| is_cleared_avatar_cell(buffer, x, y, fg, bg, modifier),
+        is_cutout,
+    );
     restore_cleared_cells(buffer, restored_avatars);
-    let restored_pictures = app
-        .images
-        .verify_browser_pictures(|x, y, fg, bg, modifier| {
-            is_cleared_avatar_cell(buffer, x, y, fg, bg, modifier)
-        });
+    let restored_pictures = app.images.verify_browser_pictures(
+        |x, y, fg, bg, modifier| is_cleared_avatar_cell(buffer, x, y, fg, bg, modifier),
+        is_cutout,
+    );
     restore_cleared_cells(buffer, restored_pictures);
 }
 
@@ -1214,6 +1203,7 @@ mod tests {
             terminal
                 .draw(|frame| {
                     app.images.begin_frame();
+                    app.overlay_cutouts.clear();
                     let inline = Inline {
                         info: &info,
                         area,
@@ -1224,7 +1214,7 @@ mod tests {
                     };
                     draw_inline(frame, &mut app.images, &app.theme, inline);
                     if let Some(over) = over {
-                        occlude_browser_overlays(frame, app, over);
+                        crate::ui::add_overlay_cutout(frame, app, over);
                     }
                     verify(frame, app);
                 })
@@ -1252,10 +1242,13 @@ mod tests {
         };
         app.on_browser_image_decoded(*id, Ok((320, 240)));
         assert_eq!(shown(&mut app, false, None), (0, 1));
-        // Covered by a popup, by either way: no canvas, the preview with the name alone.
+        // Covered flag: no canvas, the preview with the name alone.
         assert_eq!(shown(&mut app, true, None), (120 - 9, 0));
-        let popup = Rect::new(10, 4, 15, 5);
-        assert_eq!(shown(&mut app, false, Some(popup)), (120 - 9, 0));
+        // Partially covered by a cutout: canvas stays mounted behind `#avatars` clip-path.
+        let partial = Rect::new(10, 4, 15, 5);
+        assert_eq!(shown(&mut app, false, Some(partial)), (0, 1));
+        // Wholly covered by a cutout: canvas drops and the preview with the name comes back.
+        assert_eq!(shown(&mut app, false, Some(area)), (120 - 9, 0));
     }
 
     /// An app with one message, `message`, open in a window of 80 by 24.
@@ -1589,20 +1582,40 @@ mod tests {
             before.iter().any(|p| cells(p).intersects(rect)),
             "the menu {rect:?} covers no picture: {before:?}"
         );
-        // None is left under the menu, whose border is drawn where they were ...
-        let after = app.avatar_placements().to_vec();
+        // Partially covered avatars stay mounted and rely on the menu cutout; any avatar
+        // 100% covered by the menu is dropped; untouched avatars stay as they were.
+        let cutouts = app.overlay_cutouts();
         assert!(
-            after.iter().all(|p| !cells(p).intersects(rect)),
-            "{rect:?} {after:?}"
+            cutouts.iter().any(|c| c.contains(rect.x, rect.y)),
+            "menu rect {rect:?} must be recorded in overlay_cutouts: {cutouts:?}"
+        );
+        let after = app.avatar_placements().to_vec();
+        let mut saw_clipped = false;
+        let mut saw_dropped = false;
+        for p in &before {
+            let fully_cut = cells(p)
+                .positions()
+                .all(|pos| cutouts.iter().any(|c| c.contains(pos.x, pos.y)));
+            let intersects = cells(p).intersects(rect);
+            let kept = after.iter().any(|q| cells(q) == cells(p) && q.id == p.id);
+            if fully_cut {
+                assert!(!kept, "100%-covered avatar {p:?} must be dropped");
+                saw_dropped = true;
+            } else {
+                assert!(
+                    kept,
+                    "uncovered or partially covered avatar {p:?} must stay placed: {after:?}"
+                );
+                if intersects {
+                    saw_clipped = true;
+                }
+            }
+        }
+        assert!(
+            saw_clipped || saw_dropped,
+            "expected menu {rect:?} to overlap at least one avatar: {before:?}"
         );
         assert_eq!(buffer[(rect.x, rect.y)].symbol(), "╭");
-        // ... and every picture beside it stays where it was.
-        for p in before.iter().filter(|p| !cells(p).intersects(rect)) {
-            assert!(
-                after.iter().any(|q| cells(q) == cells(p) && q.id == p.id),
-                "{p:?} went: {after:?}"
-            );
-        }
         assert!(!background_covered(&app));
         // In the terminal the menu keeps them all back, as every popup does: a picture
         // sent where something is drawn over it never arrives.
@@ -1610,16 +1623,18 @@ mod tests {
         assert!(background_covered(&app));
         app.set_platform(Platform::Browser);
 
-        // Closed, every picture is back.
+        // Closed, cutouts clear and every picture is back.
         app.modal = None;
         draw(&mut app);
+        assert!(app.overlay_cutouts().is_empty());
         assert_eq!(app.avatar_placements().len(), before.len());
 
-        // A popup that dims what lies behind it still hides them all.
+        // A popup that dims what lies behind it still hides them all and adds no cutouts.
         app.perform(Action::OpenSettings);
         assert!(background_covered(&app));
         draw(&mut app);
         assert!(app.avatar_placements().is_empty());
+        assert!(app.overlay_cutouts().is_empty());
     }
 
     #[test]
@@ -1733,25 +1748,60 @@ mod tests {
         assert!(video.rect().intersects(rect), "{rect:?} {video:?}");
         assert!(below.rect().intersects(rect), "{rect:?} {below:?}");
         assert!(above.rect().intersects(pill), "{pill:?} {above:?}");
-        // Every picture under the menu OR its floating Quick-React Pill is occluded.
+        // Both menu and floating Quick-React Pill are recorded as disjoint cutouts; any
+        // picture with >= 1 uncovered cell stays mounted (clipped by `#avatars`), while any
+        // 100%-covered picture is dropped.
+        let cutouts = app.overlay_cutouts();
+        assert!(
+            cutouts.len() >= 2,
+            "expected menu + Quick-React Pill cutouts: {cutouts:?}"
+        );
+        for i in 0..cutouts.len() {
+            let ri = Rect::new(
+                cutouts[i].x,
+                cutouts[i].y,
+                cutouts[i].width,
+                cutouts[i].height,
+            );
+            for c in &cutouts[i + 1..] {
+                let rj = Rect::new(c.x, c.y, c.width, c.height);
+                assert!(
+                    ri.intersection(rj).is_empty(),
+                    "cutouts must be disjoint: {ri:?} vs {rj:?}"
+                );
+            }
+        }
+        assert!(cutouts.iter().any(|c| c.contains(rect.x, rect.y)));
+        assert!(cutouts.iter().any(|c| c.contains(pill.x, pill.y)));
         let after = app.picture_placements().to_vec();
-        assert!(after.is_empty(), "{after:?} {rect:?} {pill:?}");
+        for p in &before {
+            let fully_cut = p
+                .rect()
+                .positions()
+                .all(|pos| cutouts.iter().any(|c| c.contains(pos.x, pos.y)));
+            let kept = after.iter().any(|q| q.id == p.id && q.rect() == p.rect());
+            assert_eq!(
+                kept, !fully_cut,
+                "picture {p:?} fully_cut={fully_cut} kept={kept} cutouts={cutouts:?}"
+            );
+        }
+        assert!(
+            rect.x > video.x + 3 && after.iter().any(|q| q.id == video.id),
+            "partially covered video must stay mounted: {after:?} {rect:?} {video:?}"
+        );
         assert_eq!(buffer[(rect.x, rect.y)].symbol(), "╭");
         assert_eq!(buffer[(pill.x, pill.y)].symbol(), "╭");
-        // The video's cells beside the menu are its framed placeholder again, the play
-        // mark on its bottom row included (left of the menu).
-        let mark_row = video.y + video.height - 1;
-        assert!(rect.x > video.x + 3, "{rect:?} {video:?}");
-        let mark: String = (video.x + 1..video.x + 4)
-            .map(|x| buffer[(x, mark_row)].symbol())
-            .collect();
-        assert_eq!(mark, " ▶ ");
-        assert_eq!(buffer[(video.x, video.y)].symbol(), "╭");
-        assert_eq!(buffer[(video.x, mark_row)].symbol(), "╰");
+        // Uncovered cells on the video's left stay cleared for the canvas overlay.
+        assert_eq!(buffer[(video.x, video.y)].symbol(), " ");
+        assert_eq!(
+            buffer[(video.x, video.y)].underline_color,
+            BROWSER_AVATAR_SENTINEL
+        );
 
-        // Closed, every picture is back.
+        // Closed, cutouts clear and every picture is back.
         app.modal = None;
         draw(&mut app);
+        assert!(app.overlay_cutouts().is_empty());
         assert_eq!(app.picture_placements(), before.as_slice());
     }
 
@@ -2037,21 +2087,23 @@ mod tests {
         });
         let composer_y = app.composer_view.area.y.saturating_sub(1);
         let expected_tile_x = pill_av.x;
-        let expected_tile_bg = app
-            .theme
-            .user_color(app.user_id.as_deref().unwrap_or("Alice"));
 
-        // The composer pill's avatar placement must be occluded so no canvas floats over the popup.
+        // The half-covered composer pill avatar stays mounted while the completion popup
+        // is recorded as a cutout so CSS `clip-path` covers only the overlapped cell.
+        let cutouts = app.overlay_cutouts();
+        assert!(
+            cutouts
+                .iter()
+                .any(|c| c.contains(popup_rect.x, popup_rect.y)),
+            "completion popup {popup_rect:?} must be recorded in overlay_cutouts: {cutouts:?}"
+        );
         assert!(
             app.avatar_placements()
                 .iter()
-                .all(|p| p.y != composer_y || p.x != expected_tile_x),
-            "composer pill avatar must be occluded by overlapping completion popup: {:?}",
+                .any(|p| p.y == composer_y && p.x == expected_tile_x),
+            "half-covered composer pill avatar must stay mounted with cutout: {:?}",
             app.avatar_placements()
         );
-
-        // The half of the 2-cell initial tile left OUTSIDE `popup_rect` must be restored to
-        // its coloured initial tile (never a blank cleared space!).
         let uncovered_x = if popup_rect.right() == expected_tile_x + 1 {
             expected_tile_x + 1
         } else {
@@ -2060,12 +2112,8 @@ mod tests {
         let buf = terminal.backend().buffer();
         let uncovered = &buf[(uncovered_x, composer_y)];
         assert_eq!(
-            uncovered.bg, expected_tile_bg,
-            "uncovered tile cell ({uncovered_x}, {composer_y}) must restore its initial tile bg, got {uncovered:?}"
-        );
-        assert!(
-            uncovered.modifier.contains(Modifier::BOLD),
-            "uncovered tile cell must restore its initial tile style, got {uncovered:?}"
+            uncovered.underline_color, BROWSER_AVATAR_SENTINEL,
+            "uncovered tile cell ({uncovered_x}, {composer_y}) must stay cleared for clipped avatar, got {uncovered:?}"
         );
     }
 
@@ -2160,7 +2208,7 @@ mod tests {
     }
 
     #[test]
-    fn browser_occlude_restores_only_still_cleared_cells() {
+    fn browser_verify_cutout_restores_only_still_cleared_cells() {
         use crate::matrix::MatrixEvent;
         use crate::platform::Platform;
 
@@ -2210,9 +2258,11 @@ mod tests {
                     Avatar::user(Rect::new(4, 2, 2, 1)),
                     false,
                 );
-                // Another widget already painted (5, 2) before occlusion runs.
+                // Another widget already painted (5, 2) before verify runs.
+                app.overlay_cutouts.clear();
                 frame.buffer_mut()[(5, 2)].set_symbol("X");
-                occlude_browser_overlays(frame, &mut app, Rect::new(4, 2, 1, 1));
+                crate::ui::add_overlay_cutout(frame, &mut app, Rect::new(4, 2, 2, 1));
+                verify(frame, &mut app);
             })
             .unwrap();
 
@@ -2436,10 +2486,11 @@ mod tests {
         assert_eq!(buf[(4, 2)].symbol(), "╭");
         assert_eq!(buf[(20, 7)].symbol(), "↓");
 
-        // 4. Occlusion drops intersecting placement and restores sentinel cells before popup draw.
+        // 4. Partial cutout keeps placement mounted; full cutout drops it and restores sentinel cells.
         terminal
             .draw(|frame| {
                 app.images.begin_frame();
+                app.overlay_cutouts.clear();
                 let inline = Inline {
                     info: &info,
                     area: Rect::new(4, 2, 40, 6),
@@ -2449,7 +2500,26 @@ mod tests {
                     covered: false,
                 };
                 draw_inline(frame, &mut app.images, &app.theme, inline);
-                occlude_browser_overlays(frame, &mut app, Rect::new(10, 4, 15, 5));
+                crate::ui::add_overlay_cutout(frame, &mut app, Rect::new(10, 4, 15, 5));
+                verify(frame, &mut app);
+            })
+            .unwrap();
+        assert_eq!(app.picture_placements().len(), 1);
+        terminal
+            .draw(|frame| {
+                app.images.begin_frame();
+                app.overlay_cutouts.clear();
+                let inline = Inline {
+                    info: &info,
+                    area: Rect::new(4, 2, 40, 6),
+                    skip: 0,
+                    size: (20, 6),
+                    play_mark: false,
+                    covered: false,
+                };
+                draw_inline(frame, &mut app.images, &app.theme, inline);
+                crate::ui::add_overlay_cutout(frame, &mut app, Rect::new(4, 2, 20, 6));
+                verify(frame, &mut app);
             })
             .unwrap();
         assert!(app.picture_placements().is_empty());
@@ -2548,7 +2618,7 @@ mod tests {
         let mut app = App::demo();
         app.set_platform(Platform::Browser);
         app.set_browser_metrics(9.0, 18.0, 1.0, (900.0, 500.0));
-        let info = remote_image("mxc://example.org/pill-cover", Some((360, 200)));
+        let info = remote_image("mxc://example.org/pill-cover", Some((450, 200)));
         let mut room = Room::new("!pill:example.org", "pill", RoomKind::Room);
         for i in 0..30 {
             let mut msg = Message {
@@ -2568,7 +2638,7 @@ mod tests {
         app.rooms = vec![room];
         app.active = 0;
 
-        let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(70, 20)).unwrap();
         // Scroll so picture message sits near bottom of timeline; corner_pills will show " ↓ newest ".
         app.timeline.scroll = 10;
         terminal
@@ -2580,22 +2650,23 @@ mod tests {
             full: false,
             bytes: vec![1, 2, 3],
             mime: "image/png",
-            original: (360, 200),
-            target: (360, 200),
+            original: (450, 200),
+            target: (450, 200),
         });
         let os_reqs = app.take_os_requests();
         let [crate::app::OsRequest::DecodeImage { id, .. }] = os_reqs.as_slice() else {
             panic!("expected DecodeImage");
         };
         let id = *id;
-        app.on_browser_image_decoded(id, Ok((360, 200)));
+        app.on_browser_image_decoded(id, Ok((450, 200)));
         assert!(app.take_os_requests().is_empty());
 
         // Adjust scroll: when the picture sits above the bottom row, it places cleanly; when
-        // its bottom-right corner intersects " ↓ newest " (while its top-left cell does NOT),
-        // `rect_under_overlay` suppresses the canvas without requesting RGBA.
+        // its bottom-right corner intersects " ↓ newest ", the corner pill is recorded as an
+        // overlay cutout and the picture stays mounted without requesting RGBA.
         let mut saw_placed = false;
-        let mut covered_by_pill = false;
+        let mut clipped_by_pill = false;
+        let mut seen = Vec::new();
         for s in 1..30 {
             app.timeline.scroll = s;
             terminal
@@ -2603,27 +2674,276 @@ mod tests {
                 .unwrap();
             let buf = terminal.backend().buffer();
             let text: String = (0..20)
-                .map(|y| (0..80).map(|x| buf[(x, y)].symbol()).collect::<String>())
+                .map(|y| (0..70).map(|x| buf[(x, y)].symbol()).collect::<String>())
                 .collect::<Vec<_>>()
                 .join("\n");
-            if !app.picture_placements().is_empty() {
+            let has_pill = text.contains("↓ newest");
+            let placements = app.picture_placements().to_vec();
+            let cutouts = app.overlay_cutouts().to_vec();
+            if !placements.is_empty() {
                 saw_placed = true;
             }
+            if has_pill && (!placements.is_empty() || text.contains("cat.png")) {
+                seen.push((s, placements.clone(), cutouts.clone()));
+            }
             if saw_placed
-                && text.contains("↓ newest")
-                && app.picture_placements().is_empty()
-                && (text.contains("cat.png") || text.contains("╭──") || text.contains("╰──"))
+                && has_pill
+                && let Some(pic) = placements.first()
+                && pic
+                    .rect()
+                    .positions()
+                    .any(|pos| cutouts.iter().any(|c| c.contains(pos.x, pos.y)))
             {
-                covered_by_pill = true;
+                assert!(
+                    pic.rect()
+                        .positions()
+                        .any(|pos| !cutouts.iter().any(|c| c.contains(pos.x, pos.y))),
+                    "picture must only be partially covered by corner pill"
+                );
+                clipped_by_pill = true;
                 break;
             }
         }
         assert!(saw_placed, "picture should place when clear of corner pill");
         assert!(
-            covered_by_pill,
-            "picture overlapping corner pill at bottom-right must be suppressed without RGBA"
+            clipped_by_pill,
+            "picture overlapping corner pill at bottom-right must stay mounted with cutout and without RGBA; seen={seen:?}"
         );
         assert!(app.take_os_requests().is_empty());
+    }
+
+    #[test]
+    fn browser_verify_drops_fully_cut_and_outside_overwritten_placements() {
+        use crate::matrix::MatrixEvent;
+        use crate::platform::Platform;
+
+        let mut app = App::demo();
+        app.set_platform(Platform::Browser);
+        let theme = Theme::builtin(DEFAULT_THEME).unwrap();
+        let url = "mxc://example.org/fully-cut-av";
+        let tile_bg = Color::Magenta;
+        let mut terminal = Terminal::new(TestBackend::new(30, 12)).unwrap();
+
+        terminal
+            .draw(|frame| {
+                app.images.begin_frame();
+                draw_avatar(
+                    frame,
+                    &mut app.images,
+                    &theme,
+                    url,
+                    Avatar::user(Rect::new(4, 2, 2, 1)),
+                    false,
+                );
+            })
+            .unwrap();
+        app.on_matrix(MatrixEvent::AvatarBytes {
+            url: url.into(),
+            bytes: vec![0x89, b'P', b'N', b'G'],
+            mime: "image/png",
+            original: (64, 64),
+        });
+
+        // 1. 100% covered by a cutout -> dropped, still-intact sentinel cells restored.
+        terminal
+            .draw(|frame| {
+                app.images.begin_frame();
+                app.overlay_cutouts.clear();
+                for &(x, sym) in &[(4u16, "A"), (5u16, "B")] {
+                    let c = &mut frame.buffer_mut()[(x, 2)];
+                    c.set_symbol(sym);
+                    c.bg = tile_bg;
+                    c.modifier = Modifier::BOLD;
+                }
+                draw_avatar(
+                    frame,
+                    &mut app.images,
+                    &theme,
+                    url,
+                    Avatar::user(Rect::new(4, 2, 2, 1)),
+                    false,
+                );
+                crate::ui::add_overlay_cutout(frame, &mut app, Rect::new(4, 2, 2, 1));
+                verify(frame, &mut app);
+            })
+            .unwrap();
+        assert!(app.avatar_placements().is_empty());
+        assert_eq!(terminal.backend().buffer()[(4, 2)].symbol(), "A");
+        assert_eq!(terminal.backend().buffer()[(5, 2)].symbol(), "B");
+
+        // 2. Partially covered by cutout, BUT an uncovered cell is overwritten -> dropped and
+        // still-intact uncovered cell restored without clobbering the overwrite.
+        let info = remote_image("mxc://example.org/outside-overwrite", Some((360, 120)));
+        app.images.request(&info);
+        let _ = app.images.take_requests();
+        app.on_matrix(MatrixEvent::ImageBytes {
+            key: info.key.clone(),
+            full: false,
+            bytes: vec![1, 2, 3],
+            mime: "image/png",
+            original: (360, 120),
+            target: (360, 120),
+        });
+        let [crate::app::OsRequest::DecodeImage { id, .. }] = app.take_os_requests()[..] else {
+            panic!("expected DecodeImage");
+        };
+        app.on_browser_image_decoded(id, Ok((360, 120)));
+
+        terminal
+            .draw(|frame| {
+                app.images.begin_frame();
+                app.overlay_cutouts.clear();
+                let inline = Inline {
+                    info: &info,
+                    area: Rect::new(2, 2, 12, 4),
+                    skip: 0,
+                    size: (12, 4),
+                    play_mark: false,
+                    covered: false,
+                };
+                draw_inline(frame, &mut app.images, &theme, inline);
+                // Cut out right half legitimately; overwrite cell (2, 2) outside cutout.
+                crate::ui::add_overlay_cutout(frame, &mut app, Rect::new(8, 2, 6, 4));
+                frame.buffer_mut()[(2, 2)].set_symbol("!");
+                verify(frame, &mut app);
+            })
+            .unwrap();
+        assert!(app.picture_placements().is_empty());
+        let buf = terminal.backend().buffer();
+        assert_eq!(buf[(2, 2)].symbol(), "!");
+        assert_eq!(buf[(3, 2)].symbol(), "─");
+    }
+
+    #[test]
+    fn kitty_dim_backdrop_preserves_placeholders_and_edge_overlays_hold_untransmitted() {
+        use crate::action::Action;
+        use crate::model::{Message, Room, RoomKind, SendState};
+        use crate::platform::Platform;
+
+        // 1. Already-transmitted Kitty image under a dimming popup keeps U+10EEEE and fg id.
+        let mut app = App::demo();
+        app.set_platform(Platform::Terminal);
+        app.images = ImageStore::new(kitty());
+        let info = remote_image("mxc://example.org/kitty-audit", Some((450, 160)));
+        let mut room = Room::new("!kitty:example.org", "kitty", RoomKind::Room);
+        for i in 0..50 {
+            room.messages.push(Message {
+                id: format!("k-{i}"),
+                state: SendState::Sent,
+                sender: "alice".into(),
+                time: "10:00".into(),
+                day: "Today".into(),
+                body: format!("line {i}"),
+                ..Message::default()
+            });
+        }
+        room.messages[20].image = Some(info.clone());
+        app.rooms = vec![room];
+        app.active = 0;
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let _ = app.images.take_requests();
+        app.images
+            .on_loaded(&info.key, false, Ok(decoded(450, 160)));
+        // Place the picture near the top rows (clear of centered Command Palette) and check it transmits.
+        let mut transmitted_at = None;
+        for s in 0..40 {
+            app.timeline.scroll = s;
+            app.images.forget_encoded();
+            terminal
+                .draw(|frame| crate::ui::draw(frame, &mut app))
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            if let Some(pos) = (0..10)
+                .flat_map(|y| (0..120).map(move |x| (x, y)))
+                .find(|&(x, y)| buf[(x, y)].symbol().starts_with('\x1b'))
+            {
+                transmitted_at = Some((s, pos));
+                break;
+            }
+        }
+        let (pic_scroll, _) = transmitted_at.expect("Kitty picture must transmit when uncovered");
+        app.timeline.scroll = pic_scroll;
+        // Now open Command Palette (dimming popup): U+10EEEE placeholders stay with intact fg RGB id
+        // even on dimmed backdrop cells.
+        app.perform(Action::OpenPalette);
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let dimmed_placeholders = (0..40)
+            .flat_map(|y| (0..120).map(move |x| &buf[(x, y)]))
+            .filter(|c| c.symbol().contains('\u{10eeee}') && c.modifier.contains(Modifier::DIM))
+            .collect::<Vec<_>>();
+        assert!(
+            !dimmed_placeholders.is_empty(),
+            "already-transmitted Kitty placeholders must remain visible behind dimming backdrop"
+        );
+        for cell in dimmed_placeholders {
+            assert!(
+                matches!(cell.fg, Color::Rgb(..)),
+                "Modifier::DIM must preserve Kitty RGB image-id fg color, got {:?}",
+                cell.fg
+            );
+        }
+
+        // 2. Untransmitted Kitty image touched only on its bottom-right edge by a corner pill
+        // holds back transmission completely (zero APC sequences). Use a 70-col terminal so the
+        // 40-col-capped image (x=27..67) overlaps " ↓ newest " (x=57..67) while its top-left stays clear.
+        app.modal = None;
+        let mut terminal_narrow = Terminal::new(TestBackend::new(70, 24)).unwrap();
+        app.images.forget_encoded();
+        let mut held_by_pill = false;
+        for s in 1..45 {
+            app.timeline.scroll = s;
+            app.images.forget_encoded();
+            terminal_narrow
+                .draw(|frame| crate::ui::draw(frame, &mut app))
+                .unwrap();
+            let buf = terminal_narrow.backend().buffer();
+            let has_pill = (0..24)
+                .map(|y| (0..70).map(|x| buf[(x, y)].symbol()).collect::<String>())
+                .any(|row| row.contains("↓ newest"));
+            let has_apc = buf.content().iter().any(|c| c.symbol().starts_with('\x1b'));
+            let has_placeholder_frame = (0..24)
+                .map(|y| (0..70).map(|x| buf[(x, y)].symbol()).collect::<String>())
+                .any(|row| row.contains("cat.png"));
+            if has_pill && has_placeholder_frame && !has_apc {
+                held_by_pill = true;
+                break;
+            }
+        }
+        assert!(
+            held_by_pill,
+            "untransmitted Kitty image must be held back when overlapped by corner pill"
+        );
+
+        // 3. Untransmitted Kitty image under Menu or QuickReact is held back on terminal.
+        app.timeline.scroll = pic_scroll;
+        app.images.forget_encoded();
+        app.rooms[0].messages[20].item = Some(crate::model::ItemRef::Event("$k20".into()));
+        app.timeline.selected = Some(20);
+        app.perform(Action::React);
+        assert!(matches!(
+            app.modal,
+            Some(crate::modal::Modal::QuickReact(_))
+        ));
+        assert!(background_covered(&app));
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        assert!(
+            terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .all(|c| !c.symbol().starts_with('\x1b')),
+            "untransmitted Kitty image must not transmit while QuickReact is open on terminal"
+        );
     }
 
     #[test]
