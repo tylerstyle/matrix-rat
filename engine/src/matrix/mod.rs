@@ -52,6 +52,7 @@ mod requests;
 mod rooms;
 mod safety;
 mod saved;
+mod saving;
 mod sdk_error;
 pub(crate) mod search;
 mod search_history;
@@ -1230,6 +1231,10 @@ pub enum MatrixEvent {
         reason: String,
     },
     LoginFailed(String),
+    /// The login the user stopped ([`MatrixCmd::CancelLogin`]) had begun to be saved, and
+    /// is finished: [`Self::LoggedIn`] or [`Self::LoginFailed`] follows. One that was
+    /// stopped in time ends without a word.
+    LoginTooLateToStop,
     /// Whether the session's refreshed tokens are saved: `false` when a save failed
     /// (the worker tries again every [`TOKENS_RETRY`] until one works), `true` once one
     /// worked after that. Without them, the next start would find a used-up token.
@@ -1730,6 +1735,7 @@ impl MatrixEvent {
                 ("Blocked", vec![Some(format!("{hold:?}")), text(reason)])
             }
             Self::LoginFailed(error) => ("LoginFailed", vec![text(error)]),
+            Self::LoginTooLateToStop => ("LoginTooLateToStop", vec![]),
             Self::SessionSaved(saved) => ("SessionSaved", vec![Some(saved.to_string())]),
             Self::BrowserLoginUrl(_) => ("BrowserLoginUrl", vec![]),
             // Not in `describe` either: a code is as good as a password.
@@ -3342,7 +3348,8 @@ impl Worker {
             // Thin adapter for `session::login_browser` / `reauth_browser` (keeps
             // `session.rs` and `auth/browser.rs` untouched while forwarding the single
             // `BrowserLoginUrl` event onto the coalescing `MatrixEventTx`).
-            let (oauth_tx, mut oauth_rx) = unbounded_channel::<MatrixEvent>();
+            let (oauth_tx, oauth_rx) = unbounded_channel::<MatrixEvent>();
+            let saving = saving::Saving::default();
             let login = async {
                 #[expect(
                     clippy::wildcard_enum_match_arm,
@@ -3362,6 +3369,7 @@ impl Worker {
                             password,
                             &login_options,
                             Some(client_slot),
+                            &saving,
                         )
                         .await?;
                         #[cfg(target_family = "wasm")]
@@ -3371,6 +3379,7 @@ impl Worker {
                             username,
                             password,
                             &login_options,
+                            &saving,
                         )
                         .await?;
                         Ok((s, None))
@@ -3383,6 +3392,7 @@ impl Worker {
                             &oauth_tx,
                             &login_options,
                             Some(client_slot),
+                            &saving,
                         )
                         .await?;
                         #[cfg(target_family = "wasm")]
@@ -3409,6 +3419,7 @@ impl Worker {
                             keyring_profile.as_deref(),
                             &login_options,
                             Some(client_slot),
+                            &saving,
                         )
                         .await?;
                         #[cfg(target_family = "wasm")]
@@ -3420,6 +3431,7 @@ impl Worker {
                             *in_keyring,
                             keyring_profile.as_deref(),
                             &login_options,
+                            &saving,
                         )
                         .await?;
                         let notice = (!outcome.kept_device).then(|| {
@@ -3445,6 +3457,7 @@ impl Worker {
                             keyring_profile.as_deref(),
                             &login_options,
                             Some(client_slot),
+                            &saving,
                         )
                         .await?;
                         #[cfg(target_family = "wasm")]
@@ -3466,48 +3479,34 @@ impl Worker {
                     _ => unreachable!("filtered above"),
                 }
             };
-            tokio::pin!(login);
-            // The login runs alongside the command channel, so Esc and quitting work
-            // at every stage. Dropping the future abandons the attempt.
-            let result = loop {
-                tokio::select! {
-                    biased;
-                    () = wait_panic_abandon() => return None,
-                    result = &mut login => {
-                        while let Ok(ev) = oauth_rx.try_recv() {
-                            let _ = events.send(ev);
-                        }
-                        break Some(result);
-                    }
-                    Some(ev) = oauth_rx.recv() => {
-                        let _ = events.send(ev);
-                    }
-                    command = commands.recv() => match command {
-                        Some(MatrixCmd::Shutdown | MatrixCmd::Abandon) | None => return None,
-                        Some(MatrixCmd::CancelLogin) => break None,
-                        Some(MatrixCmd::SearchHistory { enabled }) => {
-                            options.search_history = enabled;
-                        }
-                        // Nothing is sent while a login is under way: a message or
-                        // files go back to their conversation.
-                        Some(command) => {
-                            refuse_send(events, &command, NOT_CONNECTED);
-                        }
-                    },
-                }
-            };
-            match result {
-                Some(Ok((active, notice))) => {
+            let through = saving::see_through(
+                login,
+                &saving,
+                saving::CLOSING_MOST,
+                oauth_rx,
+                commands,
+                events,
+                options,
+            );
+            match through.await {
+                saving::Through::Ended(Ok((active, notice))) => {
                     #[cfg(not(target_family = "wasm"))]
                     client_slot.set(&active.client);
                     return Some(LoginNext::Session(Box::new(active), notice));
                 }
-                Some(Err(err)) => {
+                saving::Through::Ended(Err(err)) => {
                     tracing::warn!(why = %crate::logsafe::kind_any(&err), "login failed");
                     let _ = events.send(MatrixEvent::LoginFailed(format!("{err:#}")));
                 }
-                // Cancelled by the user: nothing to report.
-                None => {}
+                // By the user: nothing to report.
+                saving::Through::Stopped => {}
+                saving::Through::Closing(saved) => {
+                    // It is there at the next start.
+                    if let Some((active, _)) = saved {
+                        end_session(paths, active).await;
+                    }
+                    return None;
+                }
             }
         }
     }

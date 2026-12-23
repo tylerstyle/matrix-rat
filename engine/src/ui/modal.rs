@@ -1369,9 +1369,9 @@ fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
             .unwrap_or("Ctrl-Q")
     });
     let footer = match (form.busy.is_some(), quit) {
-        // Opening the saved session again cannot be stopped.
-        (true, Some(quit)) if form.retrying() => format!("{quit} quit"),
-        (true, None) if form.retrying() => "Wait a moment".to_owned(),
+        // Opening the saved session again cannot be stopped, nor a login being saved.
+        (true, Some(quit)) if form.cannot_stop() => format!("{quit} quit"),
+        (true, None) if form.cannot_stop() => "Wait a moment".to_owned(),
         (true, Some(quit)) => format!("Esc cancel · {quit} quit"),
         (true, None) => "Esc cancel".to_owned(),
         (false, quit) => {

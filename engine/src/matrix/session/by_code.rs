@@ -353,7 +353,9 @@ impl<'a> Stores<'a> {
         let taken = async {
             let (.., target) = client_auth(&self.client)?;
             let passphrase = Some(self.passphrase.clone());
-            Place::take(self.paths, &target, passphrase, options, keyring).await
+            // Stopped by its own rule: nothing listens to this.
+            let saving = Saving::default();
+            Place::take(self.paths, &target, passphrase, options, keyring, &saving).await
         };
         taken.await.map_err(|err| {
             tracing::warn!(why = %crate::logsafe::kind_any(&err), "a login by a code was not kept");

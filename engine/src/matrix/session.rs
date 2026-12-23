@@ -32,10 +32,13 @@ use super::keyring::{
     KeyringBackend, KeyringKey, PassphraseFileStore, ResolvePassphraseError, SecretServiceKeyring,
     SecretStoreMode, prepare_passphrase_for_save, resolve_passphrase, write_and_verify_keyring,
 };
+use super::saving::Saving;
 use super::{MatrixEvent, WorkerOptions};
 use crate::paths::Paths;
 
 pub(super) mod by_code;
+#[cfg(test)]
+mod stop_tests;
 
 const DEVICE_NAME: &str = "matrix-rat";
 /// Shown to the user by the homeserver during a browser login.
@@ -948,6 +951,7 @@ async fn keep_entry_of_set_asides<K: KeyringBackend>(
     key: &KeyringKey,
     to_files: bool,
     keyring: &K,
+    saving: &Saving,
 ) -> Result<()> {
     // The stores that name the entry, each with the name of an entry of its own where
     // the passphrases stay in the keyring.
@@ -979,6 +983,7 @@ async fn keep_entry_of_set_asides<K: KeyringBackend>(
     let Some(passphrase) = passphrase.map(zeroize::Zeroizing::new) else {
         return Ok(());
     };
+    saving.begins();
     for (dir, own) in named {
         let place = match own {
             None => Carried::File(passphrase.clone()),
@@ -1536,9 +1541,15 @@ async fn restore_with_slot<K: KeyringBackend>(
     // the passphrase stays where it is this time.
     let mut mode = options.secret_store;
     if moves_passphrase(mode, keyring, &saved)
-        && keep_entry_of_set_asides(paths, &key, mode == SecretStoreMode::File, keyring)
-            .await
-            .is_err()
+        && keep_entry_of_set_asides(
+            paths,
+            &key,
+            mode == SecretStoreMode::File,
+            keyring,
+            &Saving::default(),
+        )
+        .await
+        .is_err()
     {
         tracing::warn!("could not keep the passphrase of a store set aside: none moved now");
         mode = mode_in_place(&saved);
@@ -1662,21 +1673,23 @@ async fn commit_fresh_session<K: KeyringBackend>(
     options: &WorkerOptions,
     keyring: &K,
 ) -> Result<ActiveSession> {
-    commit_fresh_session_tracked(paths, mem_client, options, keyring, None).await
+    let saving = Saving::default();
+    commit_fresh_session_tracked(paths, mem_client, options, keyring, None, &saving).await
 }
 
 /// Keeps a login that was made in memory: it takes the profile over ([`Place`]) with
-/// stores that start empty.
+/// stores that start empty. Not to be dropped once `saving` has begun.
 async fn commit_fresh_session_tracked<K: KeyringBackend>(
     paths: &Paths,
     mem_client: Client,
     options: &WorkerOptions,
     keyring: &K,
     slot: Option<&super::ActiveClientSlot>,
+    saving: &Saving,
 ) -> Result<ActiveSession> {
     let login = Login::of(&mem_client)?;
     drop(mem_client);
-    let place = Place::take(paths, &login.target, None, options, keyring).await?;
+    let place = Place::take(paths, &login.target, None, options, keyring, saving).await?;
     place.move_in(None).await?;
     place.open(login, options, slot).await
 }
@@ -1728,13 +1741,15 @@ impl<'a, K: KeyringBackend> Place<'a, K> {
     /// Makes the place ready for a login of `target`: the passphrase of its stores is
     /// kept, and that of the store it sets aside. `passphrase`: of stores that were made
     /// for this login already ([`by_code`]); without, a new one. An error leaves
-    /// everything as it was.
+    /// everything as it was. `saving` begins with the first change; up to there this only
+    /// looks.
     async fn take(
         paths: &'a Paths,
         target: &ReauthTarget,
         passphrase: Option<zeroize::Zeroizing<String>>,
         options: &WorkerOptions,
         keyring: &'a K,
+        saving: &Saving,
     ) -> Result<Self> {
         // The store of the session before is closed before anything changes ([`open_in`]):
         // the end of that session closed it ([`close`]); whatever still holds it open would
@@ -1774,7 +1789,8 @@ impl<'a, K: KeyringBackend> Place<'a, K> {
         let mut mode = options.secret_store;
         let mut takes_entry = login_takes_entry(mode, keyring);
         if takes_entry
-            && let Err(err) = keep_entry_of_set_asides(paths, &new_key, false, keyring).await
+            && let Err(err) =
+                keep_entry_of_set_asides(paths, &new_key, false, keyring, saving).await
         {
             if mode != SecretStoreMode::Auto {
                 return Err(err);
@@ -1813,6 +1829,7 @@ impl<'a, K: KeyringBackend> Place<'a, K> {
         let mut carried = carried.zip(
             aside_profile.map(|name| KeyringKey::new(name, &new_key.user_id, &new_key.device_id)),
         );
+        saving.begins();
         if let Some((old_passphrase, key)) = &carried
             && let Err(err) = write_and_verify_keyring(keyring, key, old_passphrase).await
         {
@@ -2019,6 +2036,7 @@ async fn commit_preserved_reauth<K: KeyringBackend>(
     options: &WorkerOptions,
     keyring: &K,
     slot: Option<&super::ActiveClientSlot>,
+    saving: &Saving,
 ) -> Result<ActiveSession> {
     let homeserver = mem_client.homeserver().to_string();
     let (auth, auth_session, target) = client_auth(&mem_client)?;
@@ -2036,7 +2054,7 @@ async fn commit_preserved_reauth<K: KeyringBackend>(
         login_takes_entry(mode, keyring)
     };
     if moves
-        && keep_entry_of_set_asides(paths, &key, mode == SecretStoreMode::File, keyring)
+        && keep_entry_of_set_asides(paths, &key, mode == SecretStoreMode::File, keyring, saving)
             .await
             .is_err()
     {
@@ -2047,6 +2065,7 @@ async fn commit_preserved_reauth<K: KeyringBackend>(
             SecretStoreMode::File
         };
     }
+    saving.begins();
     let file_passphrase = prepare_passphrase_for_save(mode, keyring, &key, existing_passphrase)
         .await
         .map_err(|err| anyhow!("could not store passphrase in keyring: {err}"))?;
@@ -2124,6 +2143,7 @@ async fn finish_reauth<K: KeyringBackend>(
         options,
         keyring,
         None,
+        &Saving::default(),
     )
     .await
 }
@@ -2142,6 +2162,7 @@ async fn finish_reauth_tracked<K: KeyringBackend>(
     options: &WorkerOptions,
     keyring: &K,
     slot: Option<&super::ActiveClientSlot>,
+    saving: &Saving,
 ) -> Result<ReauthOutcome> {
     let actual_user = mem_client.user_id().map(|u| u.to_string());
     let actual_device = mem_client.device_id().map(|d| d.to_string());
@@ -2168,6 +2189,7 @@ async fn finish_reauth_tracked<K: KeyringBackend>(
                 options,
                 keyring,
                 slot,
+                saving,
             )
             .await?;
             Ok(ReauthOutcome {
@@ -2178,7 +2200,8 @@ async fn finish_reauth_tracked<K: KeyringBackend>(
         ReauthDecision::ReplaceStore { reason } => {
             tracing::warn!(%reason, "re-authentication cannot reuse the existing store; starting fresh");
             let session =
-                commit_fresh_session_tracked(paths, mem_client, options, keyring, slot).await?;
+                commit_fresh_session_tracked(paths, mem_client, options, keyring, slot, saving)
+                    .await?;
             Ok(ReauthOutcome {
                 session,
                 kept_device: false,
@@ -2195,7 +2218,11 @@ pub async fn login_password(
     password: &str,
     options: &WorkerOptions,
 ) -> Result<ActiveSession> {
-    login_password_tracked(paths, homeserver, username, password, options, None).await
+    let saving = Saving::default();
+    login_password_tracked(
+        paths, homeserver, username, password, options, None, &saving,
+    )
+    .await
 }
 
 pub(super) async fn login_password_tracked(
@@ -2205,6 +2232,7 @@ pub(super) async fn login_password_tracked(
     password: &str,
     options: &WorkerOptions,
     slot: Option<&super::ActiveClientSlot>,
+    saving: &Saving,
 ) -> Result<ActiveSession> {
     if homeserver.trim().is_empty() || username.trim().is_empty() || password.is_empty() {
         bail!("homeserver, username and password are all needed");
@@ -2218,7 +2246,15 @@ pub(super) async fn login_password_tracked(
         .send()
         .await
         .map_err(|err| anyhow!("login was refused: {err}"))?;
-    commit_fresh_session_tracked(paths, client, options, &SecretServiceKeyring::new(), slot).await
+    commit_fresh_session_tracked(
+        paths,
+        client,
+        options,
+        &SecretServiceKeyring::new(),
+        slot,
+        saving,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -2240,6 +2276,7 @@ pub async fn reauth_password(
         keyring_profile,
         options,
         None,
+        &Saving::default(),
     )
     .await
 }
@@ -2257,6 +2294,7 @@ pub(super) async fn reauth_password_tracked(
     keyring_profile: Option<&str>,
     options: &WorkerOptions,
     slot: Option<&super::ActiveClientSlot>,
+    saving: &Saving,
 ) -> Result<ReauthOutcome> {
     if password.is_empty() {
         bail!("a password is needed");
@@ -2281,6 +2319,7 @@ pub(super) async fn reauth_password_tracked(
         options,
         &SecretServiceKeyring::new(),
         slot,
+        saving,
     )
     .await
 }
@@ -2357,13 +2396,22 @@ pub(super) async fn login_browser_tracked(
     events: &UnboundedSender<MatrixEvent>,
     options: &WorkerOptions,
     slot: Option<&super::ActiveClientSlot>,
+    saving: &Saving,
 ) -> Result<ActiveSession> {
     if homeserver.trim().is_empty() {
         bail!("a homeserver is needed");
     }
     let client = discover_memory_client(homeserver.trim()).await?;
     run_oauth_login(&client, events, None).await?;
-    commit_fresh_session_tracked(paths, client, options, &SecretServiceKeyring::new(), slot).await
+    commit_fresh_session_tracked(
+        paths,
+        client,
+        options,
+        &SecretServiceKeyring::new(),
+        slot,
+        saving,
+    )
+    .await
 }
 
 #[expect(
@@ -2379,6 +2427,7 @@ pub(super) async fn reauth_browser_tracked(
     keyring_profile: Option<&str>,
     options: &WorkerOptions,
     slot: Option<&super::ActiveClientSlot>,
+    saving: &Saving,
 ) -> Result<ReauthOutcome> {
     let client = discover_memory_client(&target.homeserver).await?;
     run_oauth_login(&client, events, Some(target)).await?;
@@ -2392,6 +2441,7 @@ pub(super) async fn reauth_browser_tracked(
         options,
         &SecretServiceKeyring::new(),
         slot,
+        saving,
     )
     .await
 }
@@ -3153,6 +3203,7 @@ mod tests {
                     &in_keyring,
                     &keyring,
                     None,
+                    &Saving::default(),
                 )
                 .await
                 .unwrap();
@@ -4273,6 +4324,7 @@ mod tests {
             &options,
             &keyring,
             None,
+            &Saving::default(),
         )
         .await;
         mode(0o700).unwrap();

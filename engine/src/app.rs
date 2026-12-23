@@ -2500,7 +2500,7 @@ impl App {
         self.images.viewer_open() && self.modal.is_none() && !self.help_open
     }
 
-    /// Whether any overlay that `Esc` dismisses (modal other than an idle, retrying, or
+    /// Whether any overlay that `Esc` dismisses (modal other than an idle, unstoppable, or
     /// non-logout-offer login screen; Help; browser video overlay; picture viewer; or
     /// composer completion popup) is currently open. Used by the browser shell to keep at
     /// most one history sentinel for Android Back dismissal.
@@ -2509,7 +2509,7 @@ impl App {
             return !matches!(
                 modal,
                 Modal::Login(form)
-                    if form.retrying() || (form.busy.is_none() && !form.logout_offered)
+                    if form.cannot_stop() || (form.busy.is_none() && !form.logout_offered)
             );
         }
         self.help_open || self.video_open() || self.images.viewer_open() || self.completion_open()
@@ -6500,6 +6500,13 @@ impl App {
         }
     }
 
+    /// The login screen is up: a login may be under way, also one Esc was just pressed
+    /// for. At the end, the shell gives the worker longer: one that is being saved is
+    /// finished first (`matrix::saving`).
+    pub fn login_open(&self) -> bool {
+        matches!(self.modal, Some(Modal::Login(_)))
+    }
+
     fn submit_login(&mut self, browser: bool) {
         let connected = self.worker_live();
         let offline_reason = self.offline_or_demo_reason();
@@ -6634,8 +6641,9 @@ impl App {
         let had_modal = self.modal.is_some();
         match &mut self.modal {
             // Opening the saved session again cannot be stopped (the worker is not
-            // waiting for a login then): what comes of it replaces the form.
-            Some(Modal::Login(form)) if form.retrying() => {}
+            // waiting for a login then): what comes of it replaces the form. Nor can a
+            // login that is being saved.
+            Some(Modal::Login(form)) if form.cannot_stop() => {}
             Some(Modal::Login(form)) if form.code.is_some() => {
                 self.qr_login_click(crate::devices::Click::Cancel);
             }
@@ -7123,6 +7131,17 @@ impl App {
                     form.error = Some(error);
                 }
             }
+            MatrixEvent::LoginTooLateToStop => {
+                if let Some(Modal::Login(form)) = &mut self.modal {
+                    // A login by a code asked for in the moment since Esc was not taken;
+                    // should it have been after all, nobody would see its code.
+                    let by_code = form.code.is_some();
+                    form.stopped_too_late();
+                    if by_code {
+                        self.send_matrix(MatrixCmd::CancelLogin);
+                    }
+                }
+            }
             MatrixEvent::EarlierStores(count) => self.earlier_stores = count,
             MatrixEvent::SessionSaved(saved) => {
                 if !saved && !self.session_unsaved {
@@ -7220,7 +7239,7 @@ impl App {
                         (false, false) => {}
                     }
                 }
-                if self.qr_login_too_late_to_stop() {
+                if self.login_too_late_to_stop() {
                     self.show_toast("It was too late to stop: this device is logged in");
                 }
                 if matches!(self.modal, Some(Modal::Login(_))) {
@@ -11902,6 +11921,78 @@ mod tests {
         assert!(app.modal.is_none());
         pause_typing(&mut app);
         assert!(app.modal.is_none(), "{:?}", app.modal);
+    }
+
+    /// The names of the commands sent, without what they are about.
+    fn names_sent(commands: &mut tokio::sync::mpsc::UnboundedReceiver<MatrixCmd>) -> Vec<String> {
+        commands_sent(commands)
+            .iter()
+            .map(|said| said.split('(').next().unwrap_or_default().to_owned())
+            .collect()
+    }
+
+    /// A login under way, stopped with Esc after it had begun to be saved.
+    fn login_stopped_too_late() -> (App, tokio::sync::mpsc::UnboundedReceiver<MatrixCmd>) {
+        let (handle, mut commands) = MatrixHandle::for_test();
+        let mut app = App::new(&Config::default(), PathBuf::new(), Some(handle));
+        app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+        app.perform(Action::LoginBrowser);
+        app.on_event(key(KeyCode::Esc));
+        assert_eq!(names_sent(&mut commands), ["LoginBrowser", "CancelLogin"]);
+        (app, commands)
+    }
+
+    #[test]
+    fn a_login_stopped_too_late_goes_on_and_says_so() {
+        let (mut app, mut commands) = login_stopped_too_late();
+        // The form was free for a moment, and another login asked for: the worker did not
+        // take it.
+        app.perform(Action::LoginBrowser);
+        assert_eq!(names_sent(&mut commands), ["LoginBrowser"]);
+        app.on_matrix(MatrixEvent::LoginTooLateToStop);
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        redraw(&mut app, &mut terminal);
+        find(&terminal, "It is too late to stop");
+        assert!(!screen_text(&terminal).contains("Esc cancel"));
+        // No key and no button does anything until it is done.
+        assert!(!app.has_dismissible_overlay());
+        for code in [KeyCode::Esc, KeyCode::Enter, KeyCode::Char('x')] {
+            app.on_event(key(code));
+        }
+        app.perform(Action::LoginSubmit);
+        app.perform(Action::LoginBrowser);
+        app.perform(Action::LoginQr);
+        assert!(names_sent(&mut commands).is_empty());
+        redraw(&mut app, &mut terminal);
+        find(&terminal, "It is too late to stop");
+
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:example.org".into(),
+        });
+        assert!(app.modal.is_none());
+        let toast = app.toast.as_ref().map(|(text, _)| text.as_str());
+        assert_eq!(
+            toast,
+            Some("It was too late to stop: this device is logged in")
+        );
+    }
+
+    #[test]
+    fn a_login_stopped_too_late_that_fails_gives_the_form_back() {
+        let (mut app, mut commands) = login_stopped_too_late();
+        // A login by a code asked for meanwhile is not left running unseen either.
+        app.perform(Action::LoginQr);
+        app.on_matrix(MatrixEvent::LoginTooLateToStop);
+        assert_eq!(names_sent(&mut commands), ["LoginQr", "CancelLogin"]);
+        app.on_matrix(MatrixEvent::LoginFailed("the disk is full".into()));
+        let Some(Modal::Login(form)) = &app.modal else {
+            panic!("the login screen is gone");
+        };
+        assert!(form.busy.is_none() && form.code.is_none());
+        assert_eq!(form.error.as_deref(), Some("the disk is full"));
+        app.perform(Action::LoginBrowser);
+        assert_eq!(names_sent(&mut commands), ["LoginBrowser"]);
     }
 
     #[test]

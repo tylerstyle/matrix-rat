@@ -1348,12 +1348,12 @@ async fn finish_drafts_and_worker_at_quit(
     } else {
         drop(drafts_io);
     }
-    // Let the worker finish handing any queued files to the send queue and stop
-    // syncing cleanly, while `app` stays alive so temporary voice and picture files
-    // stay on disk until the worker has read them. Also wait (bounded) for any dying
-    // crashed `Client` slot so `runtime.shutdown_timeout` never cuts a SQLite store
-    // write mid-flight.
-    let wait = if app.sends_out() {
+    // Let the worker finish handing any queued files to the send queue, or saving a
+    // login (`matrix::saving`), and stop syncing cleanly, while `app` stays alive so
+    // temporary voice and picture files stay on disk until the worker has read them. Also
+    // wait (bounded) for any dying crashed `Client` slot so `runtime.shutdown_timeout`
+    // never cuts a SQLite store write mid-flight.
+    let wait = if app.sends_out() || app.login_open() {
         Duration::from_secs(7)
     } else {
         Duration::from_secs(3)
@@ -3981,6 +3981,52 @@ mod tests {
             .collect();
         assert_eq!(texts, vec![("!a:x", "half-written reply")]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A login that is being saved when the app closes is finished by the worker
+    /// (`matrix::saving`): it is waited for longer than a worker with nothing to do.
+    /// Before, the end of the runtime cut it short after three seconds.
+    #[tokio::test(start_paused = true)]
+    async fn quitting_waits_longer_for_the_worker_while_the_login_screen_is_up() {
+        use std::time::Duration;
+
+        use super::{App, Config};
+        use crate::matrix::{MatrixEvent, MatrixHandle};
+
+        for (login, waited) in [(true, 6), (false, 3)] {
+            let (handle, _commands) = MatrixHandle::for_test();
+            let mut app = App::new_in_scheme(
+                &Config::default(),
+                Box::new(crate::storage::MemStorage::default()),
+                Box::new(crate::probes::TestProbes::default()),
+                Some(handle.clone()),
+                crate::theme::ColorScheme::Dark,
+            );
+            if login {
+                app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+            }
+            let (events_tx, events) = crate::matrix::matrix_event_channel();
+            // The worker is done after six seconds.
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(6)).await;
+                drop(events_tx);
+            });
+            let worker = super::WorkerLoopState {
+                matrix: Some(handle),
+                events: Some(events),
+                alive: true,
+                held: super::external_editor::HeldEvents::default(),
+                budget: super::WorkerRestartBudget::default(),
+                restart_at: None,
+                dying_client: None,
+                fence_deadline: None,
+            };
+            let nowhere = std::path::PathBuf::new();
+            let io = super::PendingDraftsIo::new(nowhere.clone());
+            let started = tokio::time::Instant::now();
+            super::finish_drafts_and_worker_at_quit(&mut app, worker, io, &nowhere, true).await;
+            assert_eq!(started.elapsed().as_secs(), waited, "{login}");
+        }
     }
 
     #[tokio::test]
