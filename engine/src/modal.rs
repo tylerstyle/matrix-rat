@@ -742,13 +742,6 @@ impl EmojiPicker {
     }
 
     /// Whether the picker is currently showing flat fuzzy-ranked search results.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "read-only accessor for browser emoji picker (Part 2)"
-        )
-    )]
     pub fn is_searching(&self) -> bool {
         !self.query.is_empty()
     }

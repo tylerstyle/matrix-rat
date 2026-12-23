@@ -14,7 +14,7 @@ expression: "render(&mut app, 100, 30)"
 "│ Rooms                ││· Back-pagination also survives restarts, which is a big deal for large   │"
 "│ D  design         5  ││  rooms like this╭ Emoji ──────────────────────────────────────────────╮  │"
 "│ N  nixos             ││  the server ever│ ⌕ cat                                               │  │"
-"│ O  off-topic     12  ││─────────────────│ 😀 👋 🐾 🍎 🚗 ⚽ 💡 🔣 🏁        Smileys & Emotion │─ │" Hidden by multi-width symbols: [(45, " "), (48, " "), (51, " "), (54, " "), (57, " "), (60, " "), (63, " "), (66, " "), (69, " ")]
+"│ O  off-topic     12  ││─────────────────│ 😀 👋 🐾 🍎 🚗 ⚽ 💡 🔣 🏁                   Search │─ │" Hidden by multi-width symbols: [(45, " "), (48, " "), (51, " "), (54, " "), (57, " "), (60, " "), (63, " "), (66, " "), (69, " ")]
 "│                      ││● carol  09:12   │ ─────────────────────────────────────────────────── │  │"
 "│                      ││  Morning! Is the│ 🐱 🐈 😼 😹 😸 🙀 🐈‍⬛ 😺 😿 😽 😾 😻 🪪 ✖️ 🈸        │  │" Hidden by multi-width symbols: [(45, " "), (48, " "), (51, " "), (54, " "), (57, " "), (60, " "), (63, " "), (66, " "), (69, " "), (72, " "), (75, " "), (78, " "), (81, " "), (84, " "), (87, " ")]
 "│                      ││                 │                                                     │  │"

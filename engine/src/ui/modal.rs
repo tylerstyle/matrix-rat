@@ -2150,7 +2150,7 @@ fn emoji(frame: &mut Frame, app: &mut App, area: Rect, picker: &mut EmojiPicker)
         for (cat, rel_x, pill_w) in tabs {
             let tab_rect = Rect::new(cat_bar.x + rel_x, cat_bar.y, pill_w, cat_h);
             let draw_row = Rect::new(tab_rect.x, tab_rect.y, tab_rect.width, 1);
-            let active = cat == picker.category;
+            let active = !picker.is_searching() && cat == picker.category;
             let style = if active {
                 theme
                     .style(Role::TitleFocused)
@@ -2185,8 +2185,13 @@ fn emoji(frame: &mut Frame, app: &mut App, area: Rect, picker: &mut EmojiPicker)
                 Rect::new(cat_bar.right().saturating_sub(1), cat_bar.y, 1, 1),
             );
         } else {
-            // On wider viewports, show the active category name beside the tabs.
-            let active_label = picker.category.label();
+            // On wider viewports, show the active section name (or "Search" while
+            // searching across all categories) beside the tabs.
+            let active_label = if picker.is_searching() {
+                "Search"
+            } else {
+                picker.category.label()
+            };
             let label_w = crate::text::width(active_label) as u16;
             if tabs_right.saturating_add(2).saturating_add(label_w) <= cat_bar.right() {
                 let label_rect = Rect::new(
@@ -2252,7 +2257,15 @@ fn emoji(frame: &mut Frame, app: &mut App, area: Rect, picker: &mut EmojiPicker)
             GridRowKind::Header(_) => false,
         }) {
             if sel_row < picker.scroll {
-                picker.scroll = sel_row;
+                picker.scroll = if sel_row > 0
+                    && matches!(
+                        layout.get(sel_row - 1).map(|r| &r.kind),
+                        Some(GridRowKind::Header(_))
+                    ) {
+                    sel_row - 1
+                } else {
+                    sel_row
+                };
             } else {
                 while picker.scroll < sel_row {
                     let span_h: u16 = layout[picker.scroll..=sel_row]

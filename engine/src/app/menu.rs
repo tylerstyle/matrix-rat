@@ -396,7 +396,6 @@ impl App {
     }
 
     fn react_with_quick_emoji(&mut self, target: &MessageRef, emoji: &'static emojis::Emoji) {
-        self.record_recent_unicode(emoji.as_str());
         let Some(index) = self.find_message(target) else {
             self.show_toast("That message has changed or is gone");
             return;
@@ -404,6 +403,7 @@ impl App {
         if !self.select_for_menu(index) {
             return;
         }
+        self.record_recent_unicode(emoji.as_str());
         self.toggle_reaction_named(index, emoji.as_str(), None);
     }
 
