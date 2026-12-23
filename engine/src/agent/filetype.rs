@@ -18,11 +18,20 @@ const fn kind(mime: &'static str, ending: &'static str) -> FileType {
 
 const UNKNOWN: FileType = kind("application/octet-stream", "bin");
 const TEXT: FileType = kind("text/plain", "txt");
+const PDF: FileType = kind("application/pdf", "pdf");
 
 /// What `bytes` are. A text is read to its end (it takes one byte that is none to not
 /// be one), all else is known by its start.
+///
+/// Text is text however it begins: "GIF89a is a format" is no picture. Every other kind
+/// here has bytes in it that no text has, but for a PDF, which can do without.
 pub fn of(bytes: &[u8]) -> FileType {
-    by_start(bytes).unwrap_or_else(|| if is_text(bytes) { TEXT } else { UNKNOWN })
+    match by_start(bytes) {
+        Some(PDF) => PDF,
+        _ if is_text(bytes) => TEXT,
+        Some(found) => found,
+        None => UNKNOWN,
+    }
 }
 
 /// The size of a picture as it is shown, in pixels, if `bytes` are one that this
@@ -41,7 +50,7 @@ fn by_start(bytes: &[u8]) -> Option<FileType> {
         (b"\xff\xd8\xff", kind("image/jpeg", "jpg")),
         (b"GIF87a", kind("image/gif", "gif")),
         (b"GIF89a", kind("image/gif", "gif")),
-        (b"%PDF-", kind("application/pdf", "pdf")),
+        (b"%PDF-", PDF),
         (b"fLaC", kind("audio/flac", "flac")),
         (b"ID3", kind("audio/mpeg", "mp3")),
         (b"PK\x03\x04", kind("application/zip", "zip")),
@@ -65,7 +74,8 @@ fn by_start(bytes: &[u8]) -> Option<FileType> {
             _ => None,
         };
     }
-    if has(4, b"ftyp") {
+    // Its first four bytes are its length: a few dozen, so the first two are none.
+    if has(4, b"ftyp") && has(0, b"\0\0") {
         return Some(match bytes.get(8..12)? {
             b"avif" | b"avis" => kind("image/avif", "avif"),
             b"heic" | b"heix" | b"heim" | b"heis" | b"hevc" | b"hevx" | b"mif1" | b"msf1" => {
@@ -150,7 +160,7 @@ mod tests {
         for (bytes, expected) in [
             (&b"\x89PNG\r\n\x1a\n...."[..], "png"),
             (b"\xff\xd8\xff\xe0..JFIF", "jpg"),
-            (b"GIF89a....", "gif"),
+            (b"GIF89a\x01\0\x01\0", "gif"),
             (b"RIFF\x10\0\0\0WEBPVP8 ", "webp"),
             (b"RIFF\x10\0\0\0WAVEfmt ", "wav"),
             (b"RIFF\x10\0\0\0AVI LIST", "avi"),
@@ -186,6 +196,13 @@ mod tests {
             "#!/bin/sh\nrm -rf ~\n",
             "[Desktop Entry]\nExec=sh\n",
             "ordinary words, \u{fc} and \u{1f400}\r\n\ttoo",
+            // Words that begin as another kind of file does.
+            "the ftype is wrong",
+            "var ftyp = 1;",
+            "GIF89a is a format",
+            "ID3 tags, explained",
+            "OggS, fLaC and others",
+            "RIFF: WAVE and WEBP",
         ] {
             assert_eq!(of(text.as_bytes()), TEXT, "{text}");
         }
@@ -200,6 +217,8 @@ mod tests {
             b"\xff\xfeh\0i\0",
             b"\x1a\x45\xdf\xa3unheard of",
             b"RIFF\x10\0\0\0????",
+            // Text in an older encoding.
+            b"the ftype f\xfcr all",
         ] {
             assert_eq!(of(bytes), UNKNOWN, "{:?}", bytes.escape_ascii());
         }
