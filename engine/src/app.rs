@@ -2207,6 +2207,21 @@ impl App {
         self.images.viewer_open() && self.modal.is_none() && !self.help_open
     }
 
+    /// Whether any overlay that `Esc` dismisses (modal other than an idle, retrying, or
+    /// non-logout-offer login screen; Help; browser video overlay; picture viewer; or
+    /// composer completion popup) is currently open. Used by the browser shell to keep at
+    /// most one history sentinel for Android Back dismissal.
+    pub fn has_dismissible_overlay(&self) -> bool {
+        if let Some(modal) = &self.modal {
+            return !matches!(
+                modal,
+                Modal::Login(form)
+                    if form.retrying() || (form.busy.is_none() && !form.logout_offered)
+            );
+        }
+        self.help_open || self.video_open() || self.images.viewer_open() || self.completion_open()
+    }
+
     /// The shell could not open a link (the browser opens only web and mail links).
     pub fn on_open_refused(&mut self) {
         self.show_toast("This link cannot be opened here");
@@ -16379,6 +16394,52 @@ mod tests {
         assert!(app.is_logged_out());
         app.nudge_sync();
         assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn has_dismissible_overlay_tracks_overlays_and_excludes_idle_login() {
+        let mut app = App::demo();
+        assert!(!app.has_dismissible_overlay());
+
+        // Help counts as dismissible.
+        app.help_open = true;
+        assert!(app.has_dismissible_overlay());
+        app.help_open = false;
+        assert!(!app.has_dismissible_overlay());
+
+        // Toast modal counts as dismissible.
+        app.open_modal(Modal::Toast(crate::modal::ToastPopup {
+            text: "hello".to_owned(),
+        }));
+        assert!(app.has_dismissible_overlay());
+        app.close_modal();
+        assert!(!app.has_dismissible_overlay());
+
+        // Idle login screen is not dismissible (Android Back leaves the tab normally).
+        app.open_modal(Modal::Login(LoginForm::new(None)));
+        assert!(!app.has_dismissible_overlay());
+
+        // Reauth logout offer or in-flight login IS dismissible so Back cancels it.
+        let mut reauth = LoginForm::new(None);
+        reauth.logout_offered = true;
+        app.open_modal(Modal::Login(reauth));
+        assert!(app.has_dismissible_overlay());
+
+        let mut busy = LoginForm::new(None);
+        busy.busy = Some("Signing in…".to_owned());
+        app.open_modal(Modal::Login(busy));
+        assert!(app.has_dismissible_overlay());
+
+        // Composer completion popup counts as dismissible.
+        app.modal = None;
+        app.focus = Pane::Composer;
+        app.complete.active = Some(crate::complete::Completion {
+            kind: crate::complete::Kind::Command,
+            range: 0..1,
+            items: vec![],
+            selected: 0,
+        });
+        assert!(app.has_dismissible_overlay());
     }
 
     /// The terminal asks the worker to see to the sync when its window comes back after

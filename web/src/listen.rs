@@ -892,6 +892,15 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
         }
     })?;
 
+    // Android Back button: dismisses the topmost overlay when our single history
+    // sentinel is popped, or ignores synthetic `popstate` events from our own cleanup.
+    on(&window, "popstate", {
+        let shell = shell.clone();
+        move |event| {
+            shell.on_popstate(dom::is_overlay_history_event(&event));
+        }
+    })?;
+
     // Returning from background or regaining connectivity nudges sync (at most once per 2 s).
     on(&window, "online", {
         let shell = shell.clone();

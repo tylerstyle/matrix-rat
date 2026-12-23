@@ -417,6 +417,7 @@ const crashOverlay = (() => {{
   const byId = (id) => document.getElementById(id);
   let runNoteLocked = false;
   let stopped = false;
+  let cleanStopped = false;
   let teardownRan = false;
   let lockReleasePending = false;
   let stopHandler = null;
@@ -531,6 +532,24 @@ const crashOverlay = (() => {{
       isValidWhere(seen.where) &&
       isValidWhen(seen.when)
     );
+  }};
+
+  const markCleanStopped = () => {{
+    stopped = true;
+    cleanStopped = true;
+  }};
+
+  const isBenignResizeObserverError = (ev) => {{
+    try {{
+      return (
+        !!ev &&
+        ev.error == null &&
+        typeof ev.message === "string" &&
+        ev.message.startsWith("ResizeObserver loop")
+      );
+    }} catch (_) {{
+      return false;
+    }}
   }};
 
   const isCrashRecorded = () => {{
@@ -896,6 +915,7 @@ const crashOverlay = (() => {{
   }};
 
   const showStopped = (message, noteText, saved = true, offerReset = false) => {{
+    if (cleanStopped) return false;
     teardown();
     if (isCrashRecorded()) return false;
     const safeMsg =
@@ -935,6 +955,7 @@ const crashOverlay = (() => {{
   // (anything else collapses to "unknown"), runs teardown() unconditionally, builds the note
   // internally via trapNote(kind), and displays only a fixed static overlay message.
   const recordTrap = (kind) => {{
+    if (cleanStopped) return false;
     teardown();
     if (isCrashRecorded()) return false;
     const safeKind = typeof kind === "string" && CRASH_TRAP_KINDS.has(kind) ? kind : "unknown";
@@ -1058,6 +1079,7 @@ const crashOverlay = (() => {{
     );
     window.addEventListener("error", (ev) => {{
       if (ev && ev.target && ev.target !== window) return;
+      if (isBenignResizeObserverError(ev)) return;
       recordTrap(classifyTrap(ev && ev.error, "js-error"));
     }});
     window.addEventListener("unhandledrejection", (ev) => {{
@@ -1128,6 +1150,7 @@ const crashOverlay = (() => {{
     clearNote,
     recordTrap,
     recordCrashLoop,
+    markCleanStopped,
     teardown,
     deferLockRelease,
     notifyWorkerStopped,

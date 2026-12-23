@@ -1964,6 +1964,49 @@ if (part("demo")) {
     ok("Task 195: phone key bar ☰ and F1 open palette/help over the picture viewer and Esc returns to viewer",
       pViewerOpen && !!menuKeyPt && pPalOpen && pPalClosed && pStillViewer1 && pHelpOpen && pHelpClosed && pStillViewer2,
       `open=${pViewerOpen} menu=${!!menuKeyPt} pal=${pPalOpen}/${pPalClosed}/${pStillViewer1} help=${pHelpOpen}/${pHelpClosed}/${pStillViewer2}`);
+
+    // Benign Chromium ResizeObserver loop notifications must never stop the page.
+    await phoneViewer.eval(`window.dispatchEvent(new ErrorEvent("error", {
+      message: "ResizeObserver loop completed with undelivered notifications.",
+      error: null,
+    }))`);
+    await sleep(100);
+    const roOverlay = await phoneViewer.overlay();
+    const roNote = await phoneViewer.eval("localStorage.getItem('mr.crash_note')");
+    ok("benign ResizeObserver loop ErrorEvent does not stop the page or record a crash note",
+      !roOverlay.shown && roNote === null,
+      `shown=${roOverlay.shown}, note=${roNote}`);
+
+    // Android Back (history.back()) dismisses nested Command Palette first, then picture
+    // viewer, while keeping the page open on #design.
+    const urlBeforeBack = await phoneViewer.eval("location.href");
+    if (menuKeyPt) await phoneViewer.tap(menuKeyPt[0], menuKeyPt[1], 74);
+    const nestedPalOpen = await phoneViewer.waitText("Command palette", 5000);
+    const sentinelBefore1 = await phoneViewer.eval("history.state?.mrOverlay === 1");
+    await phoneViewer.eval("history.back()");
+    const nestedPalClosed = await phoneViewer.waitGone("Command palette", 5000);
+    const viewerStillOpen = (await phoneViewer.text()).includes("palette.png");
+    let sentinelBefore2 = false;
+    for (let i = 0; i < 20; i++) {
+      sentinelBefore2 = await phoneViewer.eval("history.state?.mrOverlay === 1");
+      if (sentinelBefore2) break;
+      await sleep(50);
+    }
+    await phoneViewer.eval("history.back()");
+    const viewerClosedByBack = await phoneViewer.waitGone("palette.png", 5000);
+    const designStillHere = await phoneViewer.waitFor(
+      (t) => t.split("\n").slice(0, 2).join("\n").includes("#design"),
+      "#design visible after history.back()",
+      5000,
+    );
+    const backOverlay = await phoneViewer.overlay();
+    const urlAfterBack = await phoneViewer.eval("location.href");
+    const sentinelAfter = await phoneViewer.eval("history.state?.mrOverlay === 1");
+    ok("Android Back (history.back()) closes nested palette and picture viewer while keeping the page open",
+      nestedPalOpen && sentinelBefore1 && nestedPalClosed && viewerStillOpen &&
+      sentinelBefore2 && viewerClosedByBack && designStillHere && !backOverlay.shown &&
+      urlAfterBack === urlBeforeBack && !sentinelAfter,
+      `pal=${nestedPalOpen}/${sentinelBefore1}/${nestedPalClosed} viewer=${viewerStillOpen}/${sentinelBefore2}/${viewerClosedByBack} design=${designStillHere} overlay=${backOverlay.shown} sameUrl=${urlAfterBack === urlBeforeBack} sentinelAfter=${sentinelAfter}`);
   } finally {
     await phoneViewer.close();
   }
@@ -16865,6 +16908,40 @@ if (part("crash-note")) {
         staleHidden.actionsHidden && staleHidden.resetHidden && staleHidden.noteText === "" &&
         staleHidden.recordedAttr === null,
         JSON.stringify(staleHidden));
+
+      // Opaque #overlay backdrop prevents frozen #term text from bleeding through, and any
+      // late window error/rejection after clean takeover never flips the screen into a crash note.
+      const overlayBg = await live.eval("getComputedStyle(document.getElementById('overlay')).backgroundColor");
+      const loopBeforeErr = await live.eval("sessionStorage.getItem('mr.crash_loop')");
+      await live.eval(`(() => {
+        window.dispatchEvent(new ErrorEvent("error", {
+          message: "ResizeObserver loop completed with undelivered notifications.",
+          error: null,
+        }));
+        window.dispatchEvent(new ErrorEvent("error", {
+          message: "late error after takeover",
+          error: new Error("late error after takeover"),
+        }));
+        const rej = new Event("unhandledrejection");
+        rej.reason = new RangeError("late rejection after takeover");
+        window.dispatchEvent(rej);
+      })()`);
+      await sleep(100);
+      const afterTakeoverErr = await live.eval(`(() => ({
+        text: document.getElementById('overlay-text')?.textContent ?? '',
+        noteHidden: !!document.getElementById('overlay-note')?.hidden,
+        recordedAttr: document.getElementById('overlay')?.getAttribute('data-crash-recorded'),
+        storedNote: localStorage.getItem('mr.crash_note'),
+        storedLoop: sessionStorage.getItem('mr.crash_loop'),
+      }))()`);
+      ok("takeover: #overlay is opaque and late window errors/rejections never overwrite the takeover notice or record a crash note",
+        /^rgb\(\s*\d+,\s*\d+,\s*\d+\s*\)$/.test(overlayBg) &&
+        afterTakeoverErr.text === tookOver.text &&
+        afterTakeoverErr.noteHidden &&
+        afterTakeoverErr.recordedAttr === null &&
+        afterTakeoverErr.storedNote === null &&
+        afterTakeoverErr.storedLoop === loopBeforeErr,
+        `bg=${overlayBg} ${JSON.stringify(afterTakeoverErr)}`);
     } finally {
       if (secondTab) await secondTab.close().catch(() => {});
       if (sessionToken) {

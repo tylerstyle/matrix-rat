@@ -158,9 +158,17 @@ pub(crate) fn show_overlay(text: &str, link: Option<(&str, &str)>) {
 
 /// The overlay's words and a link that loads the page again.
 pub(crate) fn show_stopped(text: &str) {
+    mark_clean_stopped();
     show_overlay(text, Some(("Reload", &address())));
     // What was being written, if the store may not have it: only behind a button.
     crate::unsent::offer();
+}
+
+/// Marks the pure-JS crash-overlay guard as cleanly stopped (takeover, logout, quit, or
+/// failed start) so late browser `error`/`unhandledrejection` events never overwrite the
+/// stopped screen with a crash note or bump `mr.crash_loop`.
+pub(crate) fn mark_clean_stopped() {
+    let _ = call_crash_overlay("markCleanStopped", None);
 }
 
 /// Focuses `el` with `{ preventScroll: true }` (falling back to plain `focus()`) so tall
@@ -1010,6 +1018,50 @@ pub(crate) fn clean_hash() {
     if cleaned.is_err() {
         log_kind("the address could not be cleaned");
     }
+}
+
+const OVERLAY_HISTORY_KEY: &str = "mrOverlay";
+
+/// Whether a `popstate` event's `state` carries the overlay history sentinel marker.
+pub(crate) fn is_overlay_history_event(event: &Event) -> bool {
+    let Ok(state) = Reflect::get(event, &JsValue::from_str("state")) else {
+        return false;
+    };
+    if !state.is_object() || state.is_null() {
+        return false;
+    }
+    Reflect::get(&state, &JsValue::from_str(OVERLAY_HISTORY_KEY))
+        .ok()
+        .and_then(|v| v.as_f64())
+        == Some(1.0)
+}
+
+/// Pushes the single overlay history sentinel (`{ mrOverlay: 1 }`) without changing the
+/// URL. Returns `false` if `window.history` is unavailable or `pushState` throws.
+pub(crate) fn push_overlay_history_sentinel() -> bool {
+    let Some(history) = window().and_then(|w| w.history().ok()) else {
+        return false;
+    };
+    let state = Object::new();
+    if Reflect::set(
+        &state,
+        &JsValue::from_str(OVERLAY_HISTORY_KEY),
+        &JsValue::from_f64(1.0),
+    )
+    .is_err()
+    {
+        return false;
+    }
+    history.push_state_with_url(&state, "", None).is_ok()
+}
+
+/// Pops the overlay history sentinel (`history.back()`). Returns `false` if
+/// `window.history` is unavailable or `back()` throws.
+pub(crate) fn pop_overlay_history_sentinel() -> bool {
+    let Some(history) = window().and_then(|w| w.history().ok()) else {
+        return false;
+    };
+    history.back().is_ok()
 }
 
 /// Asks the browser to keep the page's storage (the session, the stores) when it runs
