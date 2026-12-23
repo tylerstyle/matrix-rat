@@ -29,13 +29,13 @@ use tokio::sync::mpsc::UnboundedSender;
 
 #[cfg(test)]
 use super::BROWSER_FULL_PIXELS;
-#[cfg(target_family = "wasm")]
+use super::blurhash::Previews;
 use super::halfblocks::HalfblockGrid;
 use super::{
-    BROWSER_MAX_DECODE_SIDE, BROWSER_THUMBNAIL_PIXELS, DecodeLimits, Decoded, EMOTE_CELLS,
-    EMOTE_IN_FLIGHT, Graphics, MAX_COLS, MAX_ROWS, Pixels, Protocol, Request, STICKER_MAX_CELLS,
-    Slot, THUMBNAIL_PIXELS, UNKNOWN_CELLS, browser_bitmap_target, browser_skip_download_reason,
-    demo_picture, fit_cells, inline_limit,
+    BROWSER_MAX_DECODE_SIDE, BROWSER_THUMBNAIL_PIXELS, BlurHash, DecodeLimits, Decoded,
+    EMOTE_CELLS, EMOTE_IN_FLIGHT, Graphics, MAX_COLS, MAX_ROWS, Pixels, Protocol, Request,
+    STICKER_MAX_CELLS, Slot, THUMBNAIL_PIXELS, UNKNOWN_CELLS, browser_bitmap_target,
+    browser_skip_download_reason, demo_picture, fit_cells, inline_limit,
 };
 use crate::app::OsRequest;
 use crate::model::{DEMO_IMAGE, ImageInfo, ImageSource};
@@ -730,6 +730,8 @@ pub struct ImageStore {
     busy_picture_retries: HashMap<String, Option<Instant>>,
     /// Queued browser bitmap `DecodeImage` / `SampleBitmapRgba` requests.
     bitmap_requests: Vec<OsRequest>,
+    /// Blurred previews of pictures that are not there yet, those drawn last.
+    previews: Previews,
 }
 
 impl std::fmt::Debug for ImageStore {
@@ -804,6 +806,7 @@ impl ImageStore {
             released_bitmaps: Vec::new(),
             busy_picture_retries: HashMap::new(),
             bitmap_requests: Vec::new(),
+            previews: Previews::default(),
         }
     }
 
@@ -1104,6 +1107,13 @@ impl ImageStore {
         SPINNER.get(self.spinner).copied().unwrap_or_default()
     }
 
+    /// The blurred preview `hash` stands for, for a picture of `size` in cells that is
+    /// not there (yet, or any more). Asks nothing of anybody: the hash came with the
+    /// message.
+    pub fn preview(&mut self, hash: &BlurHash, size: (u16, u16)) -> Option<&HalfblockGrid> {
+        self.previews.get(hash, size)
+    }
+
     /// Makes sure the picture is in the cache or on its way. Called for every picture
     /// on screen or near it.
     pub fn request(&mut self, info: &ImageInfo) {
@@ -1288,6 +1298,7 @@ impl ImageStore {
         self.emotes.clear();
         self.emote_requests.clear();
         self.emotes_painted_over.clear();
+        self.previews.clear();
         self.layout_rev += 1;
         self.emote_rev += 1;
     }
