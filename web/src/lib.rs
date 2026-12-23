@@ -73,6 +73,8 @@ mod field_dom;
 #[cfg(target_family = "wasm")]
 mod files_dom;
 #[cfg(target_family = "wasm")]
+mod jumbo_dom;
+#[cfg(target_family = "wasm")]
 mod listen;
 #[cfg(target_family = "wasm")]
 mod lock;

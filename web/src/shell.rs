@@ -290,9 +290,9 @@ use crate::keys::KeyDown;
 use crate::notify::{DeliveryState, FallbackNote, NoticeClick};
 use crate::storage::{BrowserStorage, LocalStore, MemoryStore};
 use crate::{
-    audio_dom, avatars_dom, backdrop_dom, bitmaps, dom, field_dom, files_dom, listen, notify,
-    notify_dom, page, pictures_dom, pointer, push, push_dom, service_worker, video_dom, viewport,
-    voice_dom,
+    audio_dom, avatars_dom, backdrop_dom, bitmaps, dom, field_dom, files_dom, jumbo_dom, listen,
+    notify, notify_dom, page, pictures_dom, pointer, push, push_dom, service_worker, video_dom,
+    viewport, voice_dom,
 };
 
 /// The module stopped: a panic ran its hook (the module runs no more after it, but a
@@ -525,6 +525,8 @@ pub(crate) struct Shell {
     avatars: RefCell<avatars_dom::AvatarLayer>,
     /// Single-layer browser backdrop dim behind popups and Help (`#backdrop`).
     backdrop: RefCell<backdrop_dom::BackdropLayer>,
+    /// Big emoji over the grid's cells (`#avatars`).
+    jumbo: RefCell<jumbo_dom::JumboLayer>,
     /// Browser real message and viewer `<canvas>` picture overlay layer (`#avatars`).
     pictures: RefCell<pictures_dom::PictureLayer>,
     /// Whether `#term` currently carries the `.mr-viewer-open` class.
@@ -712,6 +714,7 @@ impl Shell {
             avatars_dom::AvatarLayer::new().map_err(|kind| failed(kind, worker.as_ref()))?;
         let backdrop =
             backdrop_dom::BackdropLayer::new().map_err(|kind| failed(kind, worker.as_ref()))?;
+        let jumbo = jumbo_dom::JumboLayer::new().map_err(|kind| failed(kind, worker.as_ref()))?;
         let pictures =
             pictures_dom::PictureLayer::new().map_err(|kind| failed(kind, worker.as_ref()))?;
         let mut initial_hw = field::HardwareKeyboard::default();
@@ -773,6 +776,7 @@ impl Shell {
             field,
             avatars: RefCell::new(avatars),
             backdrop: RefCell::new(backdrop),
+            jumbo: RefCell::new(jumbo),
             pictures: RefCell::new(pictures),
             viewer_open: Cell::new(false),
             last_viewer_id: Cell::new(None),
@@ -1814,6 +1818,9 @@ impl Shell {
         if let Ok(mut backdrop) = self.backdrop.try_borrow_mut() {
             backdrop.clear();
         }
+        if let Ok(mut jumbo) = self.jumbo.try_borrow_mut() {
+            jumbo.clear();
+        }
         if let Ok(mut pictures) = self.pictures.try_borrow_mut() {
             pictures.clear();
         }
@@ -2444,6 +2451,7 @@ impl Shell {
         );
         self.avatars.borrow_mut().sync(&mut app);
         self.backdrop.borrow_mut().sync(app.backdrop_dim());
+        self.jumbo.borrow_mut().sync(app.jumbo_placements());
         let viewer_open = app.viewer_open();
         let viewer_gen = app.viewer_generation();
         let viewer_interactive = app.viewer_interactive();
@@ -3137,6 +3145,9 @@ impl Shell {
         }
         if let Ok(mut backdrop) = self.backdrop.try_borrow_mut() {
             backdrop.clear();
+        }
+        if let Ok(mut jumbo) = self.jumbo.try_borrow_mut() {
+            jumbo.clear();
         }
         if let Ok(mut pictures) = self.pictures.try_borrow_mut() {
             pictures.clear();

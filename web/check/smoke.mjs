@@ -2648,6 +2648,93 @@ if (part("demo")) {
   } finally {
     await s3Page.close();
   }
+
+  // Big emoji: a message of one to five emoji and nothing else is drawn by the page over
+  // blank cells, one span each; under a popup it is gone, and back when that closes.
+  const jumboPage = await Page.open("demo-jumbo", demoUrl, 1100, 700);
+  try {
+    await jumboPage.waitText("Rooms");
+    const say = async (text) => {
+      await jumboPage.eval(`(() => {
+        const dt = new DataTransfer();
+        dt.setData("text/plain", ${JSON.stringify(text)});
+        document.dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
+        return true;
+      })()`);
+      await sleep(100);
+      await jumboPage.key("Enter", "Enter", 13);
+      await sleep(150);
+    };
+    // Each one on the page: its text, its cells, and how far it is from them (in pixels).
+    const jumbo = () => jumboPage.eval(`(() => {
+      const g = ${GRID}; if (!g) return null;
+      return [...document.querySelectorAll('#avatars .mr-jumbo')].filter((el) => !el.hidden).map((el) => {
+        const v = (name) => Number(el.style.getPropertyValue(name));
+        const [x, y, w, h, skip, total] = ['x', 'y', 'w', 'h', 'skip', 'total-h'].map((n) => v('--mr-av-' + n));
+        const first = g.children[y].children[x].getBoundingClientRect();
+        const last = g.children[y + h - 1].children[x + w - 1].getBoundingClientRect();
+        const box = el.getBoundingClientRect();
+        const row = box.height / total;
+        const under = [];
+        for (let r = y; r < y + h; r++) {
+          for (let c = x; c < x + w; c++) under.push(g.children[r].children[c].textContent);
+        }
+        const cs = getComputedStyle(el);
+        const hit = document.elementFromPoint((first.left + last.right) / 2, (first.top + last.bottom) / 2);
+        return {
+          text: el.textContent, w, h, skip, total,
+          off: Math.max(Math.abs(box.left - first.left), Math.abs(box.right - last.right),
+            Math.abs(box.top + skip * row - first.top), Math.abs(box.top + (skip + h) * row - last.bottom)),
+          blank: under.every((t) => t.trim() === ''),
+          fits: el.scrollWidth <= el.clientWidth + 1 && parseFloat(cs.fontSize) > 1.5 * row,
+          through: !!hit && document.getElementById('term').contains(hit),
+          clipped: cs.clipPath !== 'none',
+        };
+      });
+    })()`);
+    const good = (list) => Array.isArray(list)
+      && list.every((e) => e.off < 1.5 && e.blank && e.fits && e.through && e.clipped);
+
+    await say("🎉 is no big one");
+    const none = await jumbo();
+    await say("🎉");
+    await say("🦄👍🏽❤️");
+    const three = await jumbo();
+    ok("big emoji: a message of emoji only is drawn over its blank cells (three rows, or two), clicks go through",
+      none?.length === 0 && good(three) && three.length === 4
+      && three.map((e) => e.text).join(" ") === "🎉 🦄 👍🏽 ❤️"
+      && three.map((e) => e.total).join() === "3,2,2,2",
+      `none=${none?.length}, ${JSON.stringify(three)}`);
+    await jumboPage.screenshot("3-jumbo.png");
+
+    await jumboPage.key("F2", "F2", 113);
+    const settingsOpen = await jumboPage.waitText("Big emoji", 5000) || await jumboPage.waitText("Appearance", 5000);
+    await sleep(100);
+    const covered = await jumbo();
+    await jumboPage.key("Escape", "Escape", 27);
+    await jumboPage.waitGone("Appearance", 5000);
+    await sleep(100);
+    const back = await jumbo();
+    ok("big emoji: none lies over a popup, and all are back when it closes",
+      settingsOpen && good(covered) && covered.length < 4 && good(back) && back.length === 4,
+      `covered=${covered?.length}, back=${back?.length}`);
+
+    // Scrolled in steps of three rows: cut at the timeline's edges, never over anything else.
+    for (let i = 0; i < 8; i++) await say(i % 2 ? "🎉" : "🦄🦄🦄");
+    let cut = 0;
+    let aligned = true;
+    for (let i = 0; i < 12; i++) {
+      await jumboPage.cmd("Input.dispatchMouseEvent", { type: "mouseWheel", x: 700, y: 300, deltaX: 0, deltaY: -60 });
+      await sleep(80);
+      const now = await jumbo();
+      aligned = aligned && good(now);
+      cut += (now ?? []).filter((e) => e.h < e.total).length;
+    }
+    ok("big emoji: scrolled, each stays on its cells and is cut at the timeline's edges",
+      aligned && cut > 0, `aligned=${aligned}, cut=${cut}`);
+  } finally {
+    await jumboPage.close();
+  }
 }
 
 // --- 2b. Touch: tap selects, long press opens context menu, swipe scrolls, page fixed --
