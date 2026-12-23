@@ -110,22 +110,20 @@ pub fn demo_animation(key: &str) -> Vec<u8> {
     }
 }
 
-/// Pure-Rust zero-dependency 2-frame looping GIF89a (`NETSCAPE2.0`, 60×40 exact 3:2 ratio,
-/// 500 ms per frame) for the browser demo's `orbit.gif`. Uses 4-bit LZW codes with a Clear
-/// code every 5 pixels so the decoder never widens beyond 4 bits.
+/// Pure-Rust zero-dependency 2-frame looping GIF89a (`NETSCAPE2.0`, 240×160 matching
+/// [`demo_animation_pixels`], 500 ms per frame) for the browser demo's `orbit.gif`.
 #[cfg(any(target_family = "wasm", test))]
 pub(crate) fn encode_orbit_gif_2frame() -> Vec<u8> {
-    const W: usize = 60;
-    const H: usize = 40;
-    const SCALE: usize = 4;
+    const W: usize = 240;
+    const H: usize = 160;
     const DELAY_CS: u16 = 50; // 500 ms
     let scene = Scene {
-        pixels: ((W * SCALE) as u32, (H * SCALE) as u32),
+        pixels: (W as u32, H as u32),
         #[cfg(not(target_family = "wasm"))]
         frames: 2,
         ruler: false,
     };
-    let mut out = Vec::with_capacity(4096);
+    let mut out = Vec::with_capacity(8192);
     out.extend_from_slice(b"GIF89a");
     out.extend_from_slice(&(W as u16).to_le_bytes());
     out.extend_from_slice(&(H as u16).to_le_bytes());
@@ -142,50 +140,21 @@ pub(crate) fn encode_orbit_gif_2frame() -> Vec<u8> {
         0x01, 0x00, 0x00, 0x00,
     ]);
     for way in [0.0f32, 0.5f32] {
-        let full = ball(scene, way);
-        let mut pixels = Vec::with_capacity(W * H);
-        for y in 0..H {
-            for x in 0..W {
-                let idx = (y * SCALE) * (W * SCALE) + (x * SCALE);
-                pixels.push(full.get(idx).copied().unwrap_or(0).min(4));
-            }
-        }
+        let pixels = ball(scene, way);
         // Graphic Control Extension: disposal=1 (keep), delay=50 cs (500 ms).
         out.extend_from_slice(&[0x21, 0xF9, 0x04, 0x04]);
         out.extend_from_slice(&DELAY_CS.to_le_bytes());
         out.extend_from_slice(&[0x00, 0x00]);
-        // Image Descriptor: full 60×40 frame.
+        // Image Descriptor: full 240×160 frame.
         out.push(0x2C);
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&(W as u16).to_le_bytes());
         out.extend_from_slice(&(H as u16).to_le_bytes());
         out.push(0x00);
-        // LZW min code size = 3 (literals 0..7, clear=8, eoi=9, width=4 bits).
+        // LZW min code size = 3 (literals 0..7, clear=8, eoi=9, initial width=4 bits).
         out.push(0x03);
-        let mut packed = Vec::with_capacity(W * H * 3 / 4);
-        let mut acc: u32 = 0;
-        let mut bits: u32 = 0;
-        let mut push_code = |code: u8| {
-            acc |= u32::from(code) << bits;
-            bits += 4;
-            while bits >= 8 {
-                packed.push(acc as u8);
-                acc >>= 8;
-                bits -= 8;
-            }
-        };
-        push_code(8); // initial Clear
-        for (i, &px) in pixels.iter().enumerate() {
-            if i > 0 && i % 5 == 0 {
-                push_code(8); // Clear before code width can grow past 4 bits
-            }
-            push_code(px);
-        }
-        push_code(9); // EOI
-        if bits > 0 {
-            packed.push(acc as u8);
-        }
+        let packed = gif_lzw_compress(&pixels);
         for chunk in packed.chunks(255) {
             out.push(chunk.len() as u8);
             out.extend_from_slice(chunk);
@@ -193,6 +162,63 @@ pub(crate) fn encode_orbit_gif_2frame() -> Vec<u8> {
         out.push(0x00); // end of image data sub-blocks
     }
     out.push(0x3B); // GIF trailer
+    out
+}
+
+/// Minimal pure-Rust 12-bit GIF LZW encoder for `min_code_size = 3`.
+#[cfg(any(target_family = "wasm", test))]
+fn gif_lzw_compress(pixels: &[u8]) -> Vec<u8> {
+    const CLEAR: u16 = 8;
+    const EOI: u16 = 9;
+    const FIRST_CODE: u16 = 10;
+    const MAX_CODE: u16 = 4096;
+
+    let mut out = Vec::with_capacity(pixels.len() / 4);
+    let mut acc: u32 = 0;
+    let mut bits: u32 = 0;
+    let mut emit = |code: u16, width: u32| {
+        acc |= u32::from(code) << bits;
+        bits += width;
+        while bits >= 8 {
+            out.push(acc as u8);
+            acc >>= 8;
+            bits -= 8;
+        }
+    };
+
+    let mut code_size: u32 = 4;
+    let mut next_code: u16 = FIRST_CODE;
+    let mut dict: std::collections::HashMap<(u16, u8), u16> = std::collections::HashMap::new();
+    emit(CLEAR, code_size);
+    if let Some((&first, rest)) = pixels.split_first() {
+        let mut prefix = u16::from(first.min(7));
+        for &raw in rest {
+            let b = raw.min(7);
+            if let Some(&code) = dict.get(&(prefix, b)) {
+                prefix = code;
+            } else {
+                emit(prefix, code_size);
+                if next_code < MAX_CODE {
+                    dict.insert((prefix, b), next_code);
+                    if next_code == (1u16 << code_size) && code_size < 12 {
+                        code_size += 1;
+                    }
+                    next_code += 1;
+                } else {
+                    emit(CLEAR, code_size);
+                    dict.clear();
+                    code_size = 4;
+                    next_code = FIRST_CODE;
+                }
+                prefix = u16::from(b);
+            }
+        }
+        emit(prefix, code_size);
+    }
+    emit(EOI, code_size);
+    if bits > 0 {
+        out.push(acc as u8);
+    }
     out
 }
 
@@ -265,7 +291,7 @@ mod tests {
         );
         let hdr = crate::images::check_browser_bitmap_header(&bytes).expect("valid GIF header");
         assert_eq!(hdr.mime, "image/gif");
-        assert_eq!(hdr.dimensions, (60, 40));
+        assert_eq!(hdr.dimensions, (240, 160));
         let decoder = GifDecoder::new(Cursor::new(&bytes)).expect("GifDecoder parses");
         let frames: Vec<_> = decoder
             .into_frames()

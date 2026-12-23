@@ -1277,8 +1277,8 @@ impl ImageStore {
                             false,
                             bytes,
                             "image/gif",
-                            (60, 40),
-                            (60, 40),
+                            (240, 160),
+                            (240, 160),
                             true,
                         );
                         return;
@@ -3424,15 +3424,15 @@ impl ImageStore {
                 if self.browser_pictures() && info.key == crate::model::DEMO_ANIMATION {
                     let bytes = super::demo::demo_animation(&info.key);
                     if !bytes.is_empty() {
-                        viewer.original = Some((60, 40));
+                        viewer.original = Some((240, 160));
                         self.viewer = Some(viewer);
                         self.on_image_bytes(
                             &info.key,
                             true,
                             bytes,
                             "image/gif",
-                            (60, 40),
-                            (60, 40),
+                            (240, 160),
+                            (240, 160),
                             true,
                         );
                         return;

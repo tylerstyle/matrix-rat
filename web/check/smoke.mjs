@@ -3117,10 +3117,13 @@ if (part("gif-browser")) {
       await p.key("Escape", "Escape", 27);
       return false;
     }
+    // Clicking a cycle row advances it once immediately.
     await p.click(row[0] + 40, row[1]);
-    await sleep(100);
-    await p.key("ArrowRight", "ArrowRight", 39);
-    const hit = await p.waitText(expectLabel, 3000);
+    const hit = await p.waitFor(
+      (t) => new RegExp(`Animated pictures\\s+◂\\s+${expectLabel}\\s+▸`).test(t),
+      `Animated pictures set to ${expectLabel}`,
+      3000,
+    );
     await p.key("Escape", "Escape", 27);
     await p.waitGone("Animated pictures", 5000);
     return hit;
@@ -3191,7 +3194,7 @@ if (part("gif-browser")) {
       (s) => s.anims.length === 0 && s.canvases.some((c) => c.viewer && c.zoom > 1.5),
       "viewer zoom swaps back to still canvas",
     );
-    await gifPage.cmd("Emulation.setTouchEmulationEnabled", { enabled: false, maxTouchPoints: 0 });
+    await gifPage.cmd("Emulation.setTouchEmulationEnabled", { enabled: false });
     ok("gif-browser: zooming viewer swaps .mr-picture-anim back to zoomed still canvas",
       viewerZoomed.anims.length === 0 && viewerZoomed.canvases.some((c) => c.viewer && c.zoom > 1.5),
       JSON.stringify(viewerZoomed));
