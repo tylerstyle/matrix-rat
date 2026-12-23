@@ -869,6 +869,7 @@ async fn an_agent_answers_edits_reacts_reads_back_and_downloads_a_verified_users
         from: vec![person_id.to_string()],
         trust: Trust::Verified,
         media: Some(Arc::new(Folder::open(&folder).unwrap())),
+        send: None,
     }));
     let (mut input, server_input) = tokio::io::duplex(64 * 1024);
     let (server_output, output) = tokio::io::duplex(1024 * 1024);

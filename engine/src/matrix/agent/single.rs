@@ -497,6 +497,14 @@ pub(super) async fn find(room: &Room, id: &str, ignored: &IgnoredSet) -> Result<
     Ok(found(look_up(room, &parsed(id)?, ignored).await?))
 }
 
+/// The id `id`, once the server has told that there is such an event in `room`: nothing
+/// outside it can be answered.
+pub(super) async fn in_room(room: &Room, id: &str) -> Result<OwnedEventId> {
+    let id = parsed(id)?;
+    event_of(room, &id).await?;
+    Ok(id)
+}
+
 /// The bytes of a file that was [found](find).
 pub(super) async fn fetch(client: &Client, file: &HeldFile) -> Result<Vec<u8>> {
     match media::fetch_encrypted(client, &file.0, proto::MAX_FILE as u64).await {
@@ -520,9 +528,7 @@ async fn send(room: &Room, content: RoomMessageEventContent) -> Result<String> {
 /// also when that message stands in a thread: nobody asked for the thread, and there
 /// fewer people would see it.
 pub(super) async fn reply(room: &Room, id: &str, text: &str) -> Result<String> {
-    let id = parsed(id)?;
-    // The server is asked for it in this room: nothing outside it can be answered.
-    event_of(room, &id).await?;
+    let id = in_room(room, id).await?;
     let content = content_of(text)?;
     let reply = Reply {
         event_id: id,

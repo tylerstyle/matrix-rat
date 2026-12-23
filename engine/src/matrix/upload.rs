@@ -300,11 +300,7 @@ impl Uploads {
         self.sends.spawn(run_guarded_send(
             answer,
             move |mut answer| async move {
-                let limit = rt::timeout(LIMIT_WAIT, client.load_or_fetch_max_upload_size())
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .map(u64::from);
+                let limit = server_limit(&client).await;
                 let (mut caption, mut caption_mentions) =
                     caption.map(caption_content).unwrap_or((None, None));
                 let mut reply_to = reply_to;
@@ -410,6 +406,15 @@ where
     crate::reply_guard::run_or_reply_on_panic("upload::send_files", work(answer), || {}).await;
 }
 
+/// The largest file the server takes, if it says so in time.
+pub(super) async fn server_limit(client: &Client) -> Option<u64> {
+    rt::timeout(LIMIT_WAIT, client.load_or_fetch_max_upload_size())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .map(u64::from)
+}
+
 /// A caption as the SDK takes it with a file, and its mentions.
 pub(super) fn caption_content(
     caption: Outgoing,
@@ -479,6 +484,20 @@ pub(super) fn ready(file: OutgoingFile, limit: Option<u64>) -> Result<Ready, Str
         None => prepared.name.clone(),
     };
     let (source, mime, config) = attachment(prepared, file.voice)?;
+    Ok((told, source, mime, config))
+}
+
+/// [`ready`] for bytes whose type is known (`mime`), whatever their `name` says.
+#[cfg(not(target_family = "wasm"))]
+pub(super) fn ready_known(
+    name: String,
+    mime: &str,
+    bytes: Vec<u8>,
+    limit: Option<u64>,
+) -> Result<Ready, String> {
+    let prepared = upload::prepare_known(name, mime, bytes, limit)?;
+    let told = prepared.name.clone();
+    let (source, mime, config) = attachment(prepared, None)?;
     Ok((told, source, mime, config))
 }
 

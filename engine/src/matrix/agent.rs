@@ -1,7 +1,7 @@
 //! The worker's side of the agent channel (`matrix-rat serve`): sending a text,
 //! reading the latest messages of a room, and watching rooms for news. What is done
 //! with one message that the caller names (its file, an edit, a reaction, the messages
-//! before it) is in [`single`].
+//! before it) is in [`single`], and sending a file in [`upload`].
 //!
 //! It keeps apart from [`super::rooms::Timelines`], which serves the one room the app
 //! has open: every read and every watched room gets a timeline of its own from the
@@ -33,8 +33,10 @@ use matrix_sdk_ui::timeline::{
 use tokio::sync::watch;
 
 mod single;
+mod upload;
 
 pub use single::{Found, HeldFile};
+pub use upload::FileToSend;
 
 use super::MatrixEvent;
 use super::paging::{self, PageError};
@@ -160,8 +162,15 @@ pub enum AgentCmd {
         request: u64,
         file: HeldFile,
     },
-    /// Nobody waits for the answer to this [`AgentCmd::Find`] or [`AgentCmd::Fetch`]
-    /// any more: it is stopped, and not answered.
+    /// Send a file; answered with [`AgentEvent::Sent`].
+    Upload {
+        request: u64,
+        room_id: String,
+        file: Box<FileToSend>,
+    },
+    /// Nobody waits for the answer to this [`AgentCmd::Find`], [`AgentCmd::Fetch`] or
+    /// [`AgentCmd::Upload`] any more: it is stopped, and not answered. (A file whose
+    /// message is with the server by then may be in the room.)
     GiveUp {
         request: u64,
     },
@@ -233,6 +242,18 @@ impl AgentCmd {
                 event_id,
             } => ("Find", vec![request(r), id(room_id), id(event_id)]),
             Self::Fetch { request: r, .. } => ("Fetch", vec![request(r)]),
+            Self::Upload {
+                request: r,
+                room_id,
+                file,
+            } => (
+                "Upload",
+                vec![
+                    request(r),
+                    id(room_id),
+                    Some(format!("{} bytes", file.bytes.len())),
+                ],
+            ),
             Self::GiveUp { request: r } => ("GiveUp", vec![request(r)]),
         };
         logsafe::shape(name, parts)
@@ -240,7 +261,8 @@ impl AgentCmd {
 }
 
 pub enum AgentEvent {
-    /// Outcome of [`AgentCmd::Send`]: the id of the event, or a reason for the caller.
+    /// Outcome of [`AgentCmd::Send`] and all else that is sent: the id of the event, or
+    /// a reason for the caller.
     Sent {
         request: u64,
         result: Result<String, String>,
@@ -365,7 +387,7 @@ pub struct Agent {
     watchers: HashMap<String, JoinHandle<()>>,
     /// Sends, reads and all else that is running.
     tasks: JoinSet<()>,
-    /// By request: how to stop looking for a file, or fetching one.
+    /// By request: how to stop looking for a file, fetching one, or sending one.
     files: HashMap<u64, AbortHandle>,
 }
 
@@ -478,6 +500,17 @@ impl Agent {
                 self.files.extend(task.map(|task| (request, task)));
             }
             AgentCmd::Fetch { request, file } => self.fetch(request, file),
+            AgentCmd::Upload {
+                request,
+                room_id,
+                file,
+            } => {
+                let work = async move |room: Room, _| upload::send(&room, *file).await;
+                let task = self.run(request, &room_id, "upload", work, |request, result| {
+                    AgentEvent::Sent { request, result }
+                });
+                self.files.extend(task.map(|task| (request, task)));
+            }
             AgentCmd::GiveUp { request } => {
                 if let Some(task) = self.files.remove(&request) {
                     task.abort();
@@ -1201,6 +1234,16 @@ mod tests {
 
     #[test]
     fn commands_and_events_name_no_room_no_event_and_no_reason() {
+        let file = || FileToSend {
+            name: "launch codes.pdf".into(),
+            bytes: b"codes".to_vec(),
+            signature: Some("[launcher] ".into()),
+            caption: Some("[launcher] the launch codes".into()),
+            reply_to: Some("$one:example.org".into()),
+            place: std::sync::Arc::new(tokio::sync::Semaphore::new(1))
+                .try_acquire_owned()
+                .unwrap(),
+        };
         let commands = [
             AgentCmd::Send {
                 request: 1,
@@ -1253,6 +1296,11 @@ mod tests {
                 file: HeldFile::for_test("codes"),
             },
             AgentCmd::GiveUp { request: 8 },
+            AgentCmd::Upload {
+                request: 9,
+                room_id: "!room:example.org".into(),
+                file: Box::new(file()),
+            },
         ];
         let shown: Vec<String> = commands.iter().map(|c| format!("{c:?}")).collect();
         assert_eq!(
@@ -1269,6 +1317,7 @@ mod tests {
                 "Find(request 7)",
                 "Fetch(request 8)",
                 "GiveUp(request 8)",
+                "Upload(request 9, 5 bytes)",
             ]
         );
         assert_eq!(
@@ -1297,7 +1346,7 @@ mod tests {
             name: Some("launch codes.pdf".into()),
             file: Ok(HeldFile::for_test("codes")),
         };
-        let shown = format!("{found:?} {:?}", HeldFile::for_test("codes"));
+        let shown = format!("{found:?} {:?} {:?}", HeldFile::for_test("codes"), file());
         for private in ["launch", "codes", "example.org", "Ann", "aWF6"] {
             assert!(!shown.contains(private), "{shown}");
         }

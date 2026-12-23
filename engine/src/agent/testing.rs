@@ -12,8 +12,8 @@ use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use super::proto::{MediaHint, Msg, Reaction};
 use super::serve::{Limits, Served};
 use crate::matrix::{
-    AgentCmd, AgentEvent, Found, HeldFile, MatrixCmd, MatrixEvent, MatrixHandle, RoomCategory,
-    RoomSummary,
+    AgentCmd, AgentEvent, FileToSend, Found, HeldFile, MatrixCmd, MatrixEvent, MatrixHandle,
+    RoomCategory, RoomSummary,
 };
 
 /// A fresh folder for one test, removed at its end. Its path is short: a socket's
@@ -54,6 +54,7 @@ pub fn quick() -> Limits {
         ready: Duration::from_secs(10),
         sync: Duration::from_secs(10),
         transfer: Duration::from_secs(10),
+        upload: Duration::from_secs(10),
         stop: Duration::from_millis(50),
         grace: Duration::from_secs(2),
         backlog: 64,
@@ -251,6 +252,16 @@ impl Fake {
 pub const OTHER_ROOM: &str = "!other:example.org";
 pub const OTHER_ROOM_NAME: &str = "Other";
 
+/// A file that went into the room.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SentFile {
+    pub name: String,
+    pub bytes: Vec<u8>,
+    pub signature: Option<String>,
+    pub caption: Option<String>,
+    pub reply_to: Option<String>,
+}
+
 #[derive(Default)]
 struct State {
     /// The messages of [`ROOM`], oldest first.
@@ -271,6 +282,9 @@ struct State {
     /// A file that is asked for is not told until this is over; those that wait.
     slow: bool,
     fetching: Vec<(u64, String)>,
+    /// The files that were sent, and those that wait while files are slow.
+    sent_files: Vec<SentFile>,
+    sending: Vec<(u64, Box<FileToSend>)>,
     /// The requests that nobody waited for any more.
     given_up: Vec<u64>,
     /// The texts sent as answers, each with the message it answers.
@@ -376,12 +390,27 @@ impl World {
                 let event = fetched(&state, request, &event_id);
                 let _ = self.fake.events.send(MatrixEvent::Agent(event));
             }
+            for (request, file) in std::mem::take(&mut state.sending) {
+                let event = file_sent(&mut state, request, *file);
+                let _ = self.fake.events.send(MatrixEvent::Agent(event));
+            }
+            tell_watched(&state, &self.fake.events);
         }
     }
 
     /// The messages whose files the worker was asked to fetch.
     pub fn fetched(&self) -> Vec<String> {
         self.state.lock().unwrap().fetched.clone()
+    }
+
+    /// The files that were sent to the room.
+    pub fn sent_files(&self) -> Vec<SentFile> {
+        self.state.lock().unwrap().sent_files.clone()
+    }
+
+    /// How many files wait to be sent (see [`World::slow_files`]).
+    pub fn sending(&self) -> usize {
+        self.state.lock().unwrap().sending.len()
     }
 
     /// How many requests the worker was told to give up.
@@ -486,6 +515,39 @@ fn fetched(state: &State, request: u64, event_id: &str) -> AgentEvent {
     }
 }
 
+/// The file `file` is in the room now.
+fn file_sent(state: &mut State, request: u64, file: FileToSend) -> AgentEvent {
+    let FileToSend {
+        name,
+        bytes,
+        signature,
+        caption,
+        reply_to,
+        place: _,
+    } = file;
+    let said = caption.clone().unwrap_or_else(|| {
+        let signature = signature.as_deref().unwrap_or_default();
+        format!("{signature}{name}")
+    });
+    state.sent_files.push(SentFile {
+        name,
+        bytes,
+        signature,
+        caption,
+        reply_to: reply_to.clone(),
+    });
+    let id = format!("$file-{}", state.sent_files.len());
+    state.messages.push(Msg {
+        reply_to,
+        kind: "file".to_owned(),
+        ..own(&id, &said)
+    });
+    AgentEvent::Sent {
+        request,
+        result: Ok(id),
+    }
+}
+
 const NO_ROOM: &str = "the account is not in this room";
 const NO_MESSAGE: &str = "there is no such message in this room";
 
@@ -517,7 +579,8 @@ async fn play(
             | AgentCmd::Page { room_id, .. }
             | AgentCmd::Edit { room_id, .. }
             | AgentCmd::React { room_id, .. }
-            | AgentCmd::Find { room_id, .. } => Some(room_id),
+            | AgentCmd::Find { room_id, .. }
+            | AgentCmd::Upload { room_id, .. } => Some(room_id),
             AgentCmd::Fetch { .. } | AgentCmd::GiveUp { .. } => None,
         };
         let known = room_id.is_none_or(|room_id| room_id == ROOM);
@@ -683,9 +746,31 @@ async fn play(
                     tell(fetched(&state, request, &event_id));
                 }
             }
+            AgentCmd::Upload { request, file, .. } => {
+                let answers = file.reply_to.as_deref();
+                let refused = if !known {
+                    Some(NO_ROOM)
+                } else if answers.is_some_and(|id| place(&state, id).is_none()) {
+                    Some(NO_MESSAGE)
+                } else {
+                    None
+                };
+                if let Some(why) = refused {
+                    tell(AgentEvent::Sent {
+                        request,
+                        result: Err(why.to_owned()),
+                    });
+                } else if state.slow {
+                    state.sending.push((request, file));
+                } else {
+                    tell(file_sent(&mut state, request, *file));
+                    tell_watched(&state, &events);
+                }
+            }
             AgentCmd::GiveUp { request } => {
                 state.given_up.push(request);
                 state.fetching.retain(|(waiting, _)| *waiting != request);
+                state.sending.retain(|(waiting, _)| *waiting != request);
             }
         }
     }
