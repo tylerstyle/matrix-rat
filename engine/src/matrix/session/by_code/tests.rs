@@ -680,12 +680,68 @@ async fn a_login_that_the_other_device_leads_to_an_unsafe_address_ends_before_it
 async fn a_login_that_began_over_https_sends_nothing_over_plain_http() {
     let (server, _state) = server().await;
     let versions = format!("{}/_matrix/client/versions", server.url);
-    let elsewhere = http_client(&Url::parse("https://matrix.example.org").unwrap()).unwrap();
+    let made = |start: &str| http_client(&Url::parse(start).unwrap()).build().unwrap();
+    let elsewhere = made("https://matrix.example.org");
     assert!(elsewhere.get(&versions).send().await.is_err());
     assert!(server.requests().is_empty());
-    let here = http_client(&Url::parse(&server.url).unwrap()).unwrap();
+    let here = made(&server.url);
     assert!(here.get(&versions).send().await.is_ok());
     assert_eq!(server.requests().len(), 1);
+}
+
+/// A server elsewhere names this machine as the place to end its login at.
+#[tokio::test]
+async fn the_token_of_a_login_elsewhere_is_not_sent_to_this_machine() {
+    let here = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = format!("https://{}/oauth/revoke", here.local_addr().unwrap());
+    let times = Times {
+        log_out: Duration::from_secs(5),
+        ..Times::default()
+    };
+    for (start, sent) in [
+        ("https://matrix.example.org", false),
+        ("http://localhost:6167", true),
+    ] {
+        let start = Url::parse(start).unwrap();
+        let way_out = WayOut {
+            http: revoking_client(&start).unwrap(),
+            start,
+            at: Some(Url::parse(&at).unwrap()),
+            client_id: "client".into(),
+            kind: "refresh_token",
+            token: Zeroizing::new("token".into()),
+        };
+        let (_stop, mut stopping) = watch::channel(Stop::Cancel);
+        let came = tokio::select! {
+            biased;
+            _ = here.accept() => true,
+            gone = way_out.log_out(&mut stopping, &times) => {
+                assert!(!gone);
+                false
+            }
+        };
+        assert_eq!(came, sent);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_token_is_sent_only_to_the_address_the_server_named() {
+    let (server, state) = server().await;
+    let paths = temp_paths("code-moved");
+    let keyring = Arc::new(TestKeyring::default());
+    let phone = phone(&server).await;
+    let mode = SecretStoreMode::File;
+    let mut run = Run::start(&paths, &server, mode, &keyring, Times::default());
+    run.scanned(&phone).await;
+    Run::approve(&server, &state, &["/devices/"]).await;
+    assert_eq!(run.step().await, QrLoginStep::Keys);
+    state.lock().unwrap().moved = Some((REVOKED, "/elsewhere"));
+    run.stop.send_replace(Stop::Cancel);
+    let ended = run.failed().await;
+    assert_eq!(asked(&server, "/elsewhere"), 0);
+    assert_eq!(asked(&server, REVOKED), 1);
+    assert_eq!(ended.left, Left::Device);
+    remove(&paths);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -807,12 +863,13 @@ async fn a_login_the_keyring_does_not_take_is_logged_out_and_changes_nothing() {
     remove(&paths);
 }
 
-/// A keyring that keeps what it is given and then never answers, like one whose question
-/// nobody sees.
+/// A keyring that keeps what it is given and then never answers, and that takes its time
+/// to delete.
 #[derive(Default)]
 struct Stuck {
     keyring: TestKeyring,
     written: tokio::sync::Notify,
+    deletes_in: Duration,
 }
 
 impl KeyringBackend for Stuck {
@@ -831,32 +888,90 @@ impl KeyringBackend for Stuck {
     }
 
     async fn delete(&self, key: &KeyringKey) -> std::result::Result<(), KeyringError> {
+        tokio::time::sleep(self.deletes_in).await;
         self.keyring.delete(key).await
     }
+}
+
+/// A login by a code up to where `keyring` has its passphrase and does not answer.
+async fn stuck(
+    paths: &Paths,
+    server: &fake::Server,
+    state: &Mutex<State>,
+    keyring: &Arc<Stuck>,
+    times: Times,
+) -> Run {
+    let phone = phone(server).await;
+    let mut run = Run::start(paths, server, SecretStoreMode::Keyring, keyring, times);
+    run.scanned(&phone).await;
+    Run::approve(server, state, &[]).await;
+    assert_eq!(run.step().await, QrLoginStep::Keys);
+    tokio::time::timeout(LONG, keyring.written.notified())
+        .await
+        .expect("nothing was written");
+    run
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_login_stopped_while_the_keyring_does_not_answer_leaves_nothing_in_it() {
     let (server, state) = server().await;
-    let keyring = Arc::new(Stuck::default());
+    // Slower than an app that is closing would wait for.
+    let keyring = Arc::new(Stuck {
+        deletes_in: Duration::from_millis(500),
+        ..Stuck::default()
+    });
+    let times = Times {
+        log_out_closing: Duration::from_millis(50),
+        ..Times::default()
+    };
     let mode = SecretStoreMode::Keyring;
     let (paths, _) = profile_with_a_session("code-stuck", mode, &keyring.keyring).await;
     let entries = keyring.keyring.entries.lock().unwrap().clone();
     let before = everything_in(&paths.data_dir);
-    let phone = phone(&server).await;
-    let mut run = Run::start(&paths, &server, mode, &keyring, Times::default());
-    run.scanned(&phone).await;
-    Run::approve(&server, &state, &[]).await;
-    assert_eq!(run.step().await, QrLoginStep::Keys);
-    tokio::time::timeout(LONG, keyring.written.notified())
-        .await
-        .expect("nothing was written");
+    let run = stuck(&paths, &server, &state, &keyring, times).await;
     assert!(*keyring.keyring.entries.lock().unwrap() != entries);
     run.stop.send_replace(Stop::Cancel);
     assert_eq!(run.failed().await, QrLoginEnd::Cancelled.into());
     assert_eq!(asked(&server, REVOKED), 1);
     assert!(*keyring.keyring.entries.lock().unwrap() == entries);
     assert!(everything_in(&paths.data_dir) == before);
+    remove(&paths);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_keyring_that_hangs_holds_up_neither_the_log_out_nor_the_end_of_the_app() {
+    let (server, state) = server().await;
+    let keyring = Arc::new(Stuck {
+        deletes_in: Duration::MAX,
+        ..Stuck::default()
+    });
+    let times = Times {
+        log_out: 10 * LONG,
+        ..Times::default()
+    };
+    let paths = temp_paths("code-hangs");
+    let run = stuck(&paths, &server, &state, &keyring, times).await;
+    run.stop.send_replace(Stop::Cancel);
+    until_asked(&server, REVOKED).await;
+    run.stop.send_replace(Stop::Quit);
+    let ended = tokio::time::timeout(LONG, run.failed()).await;
+    assert_eq!(ended.expect("it waits on"), QrLoginEnd::Cancelled.into());
+    assert!(!paths.login_store_dir().exists());
+    remove(&paths);
+}
+
+/// The keyring says that it did not work, but the entry is there: the error came after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_the_keyring_takes_only_half_leaves_nothing_in_it() {
+    let (server, state) = server().await;
+    let keyring = TestKeyring::default();
+    let paths = temp_paths("code-half");
+    *keyring.garble_profile.lock().unwrap() = Some(paths.profile.clone());
+    let keyring = Arc::new(keyring);
+    let ended = complete(&paths, &server, &state, &keyring).await;
+    assert_eq!(ended.err(), Some(QrLoginEnd::NotSaved.into()));
+    assert_eq!(asked(&server, REVOKED), 1);
+    assert!(keyring.entries.lock().unwrap().is_empty());
     remove(&paths);
 }
 
@@ -922,6 +1037,42 @@ async fn a_login_whose_store_does_not_open_in_its_place_leaves_the_old_one_whole
     let options = WorkerOptions::agent(SecretStoreMode::File);
     let next = commit_fresh_session(&paths, logged_in("NEXT").await, &options, &keyring.keyring);
     end(&paths, next.await.unwrap()).await;
+    remove(&paths);
+}
+
+/// Its name is all that is missing when the app is closed: the login counts, and the app
+/// does not wait for the server.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_that_is_closing_does_not_wait_for_the_name_of_the_device() {
+    let (server, state) = server().await;
+    let paths = temp_paths("code-name");
+    let keyring = Arc::new(TestKeyring::default());
+    let times = Times {
+        rename: 10 * LONG,
+        ..Times::default()
+    };
+    let phone = phone(&server).await;
+    let mode = SecretStoreMode::File;
+    let mut run = Run::start(&paths, &server, mode, &keyring, times);
+    run.scanned(&phone).await;
+    Run::approve(&server, &state, &[]).await;
+    assert_eq!(run.step().await, QrLoginStep::Keys);
+    // The other device asks for this one there, too, before it sends the keys.
+    let name = "PUT /_matrix/client/v3/devices/";
+    state.lock().unwrap().silent.push(name);
+    let named = tokio::time::timeout(LONG, async {
+        while !server
+            .requests()
+            .iter()
+            .any(|request| format!("{} {}", request.method, request.path).starts_with(name))
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+    named.await.expect("it was not named");
+    run.stop.send_replace(Stop::Quit);
+    let active = tokio::time::timeout(LONG, run.ended()).await;
+    end(&paths, active.expect("it waits on").expect("no login")).await;
     remove(&paths);
 }
 

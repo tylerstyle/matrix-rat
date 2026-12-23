@@ -1365,6 +1365,8 @@ pub(super) mod fake {
         Json(String),
         /// An error: its status and the body (`errcode` and `error`).
         Status(u16, String),
+        /// To be asked for at this address, with the same request (307).
+        Moved(String),
         /// No answer, ever: a server that has gone quiet.
         Never,
         /// Worked out at once, but a moment on its way.
@@ -1409,8 +1411,13 @@ pub(super) mod fake {
                             return;
                         };
                         seen.lock().unwrap().push(request.clone());
+                        let mut location = String::new();
                         let (status, body) = match answer(&request) {
                             Some(Reply::Json(body)) => (200, body),
+                            Some(Reply::Moved(to)) => {
+                                location = format!("Location: {to}\r\n");
+                                (307, String::new())
+                            }
                             Some(Reply::Status(status, body)) => (status, body),
                             Some(Reply::Never) => return std::future::pending().await,
                             Some(Reply::Late(body)) => {
@@ -1420,7 +1427,7 @@ pub(super) mod fake {
                             None => (200, usual(&request, &sync)),
                         };
                         let response = format!(
-                            "HTTP/1.1 {status} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            "HTTP/1.1 {status} {}\r\nContent-Type: application/json\r\n{location}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                             if status == 200 { "OK" } else { "Error" },
                             body.len()
                         );

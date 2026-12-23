@@ -150,15 +150,23 @@ async fn login_with<K: KeyringBackend>(
     };
     let place = match taken {
         Ok(place) => place,
+        // Also where the keyring gave an error: it can have written the entry all the same
+        // (its answer came too late, or was not what it was given). Beside the log-out,
+        // which is not to wait for a keyring.
         Err(end) => {
-            stores.forget_entry(options, keyring, &times).await;
-            return Err(stores.abandon(end, false, &mut stop, &times).await);
+            let entry = stores.entry(options, keyring);
+            let mut stopping = stop.clone();
+            let ((), ended) = tokio::join!(
+                forget(entry, keyring, &mut stopping, &times),
+                stores.abandon(end, false, &mut stop, &times),
+            );
+            return Err(ended);
         }
     };
     // From here on it is finished, whoever wants to stop it.
     let active = stores.become_the_store(place, options, slot, &mut stop, &times);
     let active = active.await?;
-    name_device(&active.client, &stop, times.rename).await;
+    name_device(&active.client, &mut stop, times.rename).await;
     Ok(active)
 }
 
@@ -229,7 +237,7 @@ fn may_go_on(start: &Url, now: &Url) -> bool {
 /// device names before it asks anybody, so a login that did not begin on this machine
 /// sends nothing over plain http, whatever is named. Otherwise the settings are those the
 /// SDK gives its own (matrix-sdk 0.21, `HttpSettings::make_client`).
-fn http_client(start: &Url) -> reqwest::Result<reqwest::Client> {
+fn http_client(start: &Url) -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .user_agent("matrix-rust-sdk")
         .min_tls_version(reqwest::tls::Version::TLS_1_2)
@@ -238,6 +246,13 @@ fn http_client(start: &Url) -> reqwest::Result<reqwest::Client> {
         .http2_keep_alive_while_idle(true)
         .timeout(Duration::from_secs(30))
         .https_only(!names_this_machine(start))
+}
+
+/// What logs a login's device out: it sends a token, so only to the very address the
+/// server named, never on to one that address answers with.
+fn revoking_client(start: &Url) -> reqwest::Result<reqwest::Client> {
+    http_client(start)
+        .redirect(reqwest::redirect::Policy::none())
         .build()
 }
 
@@ -260,7 +275,8 @@ struct Stores<'a> {
     dir: PathBuf,
     passphrase: Zeroizing<String>,
     client: Client,
-    http: reqwest::Client,
+    /// For [`WayOut`].
+    revoking: reqwest::Client,
     start: Url,
 }
 
@@ -281,7 +297,9 @@ impl<'a> Stores<'a> {
             tracing::warn!("what an earlier login by a code left could not be deleted");
             return Err(QrLoginEnd::Leftover);
         }
-        let http = http_client(&start).map_err(|err| not_saved(crate::logsafe::kind(&err)))?;
+        let made = |err| not_saved(crate::logsafe::kind(&err));
+        let http = http_client(&start).build().map_err(made)?;
+        let revoking = revoking_client(&start).map_err(made)?;
         let folder = dir.clone();
         let passphrase = on_disk(move |disk| -> Result<_> {
             let passphrase = Zeroizing::new(generate_passphrase(disk)?);
@@ -297,7 +315,7 @@ impl<'a> Stores<'a> {
             homeserver: start.as_str(),
             passphrase: &passphrase,
             back_pagination: false,
-            http: Some(http.clone()),
+            http: Some(http),
             requests: crate::matrix::requests::patient(),
             slot,
         })
@@ -308,7 +326,7 @@ impl<'a> Stores<'a> {
                 dir,
                 passphrase,
                 client,
-                http,
+                revoking,
                 start,
             }),
             Err(err) => {
@@ -343,20 +361,44 @@ impl<'a> Stores<'a> {
         })
     }
 
-    /// The keyring entry of a login that is not kept, where one may have been written
-    /// before it was stopped.
-    async fn forget_entry<K: KeyringBackend>(
-        &self,
-        options: &WorkerOptions,
-        keyring: &K,
-        times: &Times,
-    ) {
-        if login_takes_entry(options.secret_store, keyring)
-            && let Ok((.., target)) = client_auth(&self.client)
-        {
-            let key = target.keyring_key(&self.paths.profile);
-            let _ = rt::timeout(times.log_out_closing, keyring.delete(&key)).await;
+    /// The keyring entry this login writes, if it writes one.
+    fn entry<K: KeyringBackend>(&self, options: &WorkerOptions, keyring: &K) -> Option<KeyringKey> {
+        if !login_takes_entry(options.secret_store, keyring) {
+            return None;
         }
+        let (.., target) = client_auth(&self.client).ok()?;
+        Some(target.keyring_key(&self.paths.profile))
+    }
+
+    /// `None` before the server gave the client its tokens: there is nothing to end.
+    async fn way_out(&self, times: &Times) -> Option<WayOut> {
+        let oauth = self.client.oauth();
+        let client_id = oauth.client_id()?.to_string();
+        let tokens = self.client.session_tokens()?;
+        // Either ends the login, but an access token may have run out by now (some last
+        // minutes only), and a server may answer for one it no longer knows as for one it
+        // has ended. A refresh token lasts as long as the login, and every server has to
+        // take it here. Never both: once the first has ended the login, a server may
+        // refuse the second.
+        let (kind, token) = match tokens.refresh_token {
+            Some(token) => ("refresh_token", token),
+            None => ("access_token", tokens.access_token),
+        };
+        // Asked for when the login registered, at the server it goes on at; so this is
+        // no request, but nothing depends on that.
+        let known = rt::timeout(times.log_out_closing, oauth.cached_server_metadata()).await;
+        let at = match known {
+            Ok(Ok(metadata)) => Some(metadata.revocation_endpoint),
+            Ok(Err(_)) | Err(_) => None,
+        };
+        Some(WayOut {
+            http: self.revoking.clone(),
+            start: self.start.clone(),
+            at,
+            client_id,
+            kind,
+            token: Zeroizing::new(token),
+        })
     }
 
     /// Ends a login that is not kept: its device is logged out if it has its tokens, its
@@ -370,7 +412,7 @@ impl<'a> Stores<'a> {
         times: &Times,
     ) -> NotLoggedIn {
         // Whatever step was shown last: the tokens can have come since.
-        let left = match WayOut::of(&self.client, &self.http, times).await {
+        let left = match self.way_out(times).await {
             Some(way_out) => way_out.left(stop, times).await,
             None if approving => Left::IfApproved,
             None => Left::Nothing,
@@ -410,14 +452,10 @@ impl<'a> Stores<'a> {
                 return Err(self.abandon(QrLoginEnd::NotSaved, false, stop, times).await);
             }
         };
+        let way_out = self.way_out(times).await;
         let Self {
-            paths,
-            dir,
-            client,
-            http,
-            ..
+            paths, dir, client, ..
         } = self;
-        let way_out = WayOut::of(&client, &http, times).await;
         drop(client);
         let kept = if until_closed(&dir).await {
             match place.move_in(Some(&dir)).await {
@@ -460,6 +498,39 @@ impl<'a> Stores<'a> {
     }
 }
 
+/// Deletes the keyring entry of a login that is not kept, where one may have been written.
+async fn forget<K: KeyringBackend>(
+    entry: Option<KeyringKey>,
+    keyring: &K,
+    stop: &mut watch::Receiver<Stop>,
+    times: &Times,
+) {
+    let Some(entry) = entry else {
+        return;
+    };
+    let why = tokio::select! {
+        deleted = keyring.delete(&entry) => match deleted {
+            Ok(()) => return,
+            Err(err) => crate::logsafe::kind(&err),
+        },
+        () = out_of_time(stop, times) => crate::logsafe::TIMED_OUT,
+    };
+    // It opens nothing any more.
+    tracing::info!(%why, "could not delete the keyring entry of a login by a code");
+}
+
+/// When undoing a login has had its time: sooner once the app is closing.
+async fn out_of_time(stop: &mut watch::Receiver<Stop>, times: &Times) {
+    let closing = async {
+        let _ = stop.wait_for(|stop| *stop == Stop::Quit).await;
+        rt::sleep(times.log_out_closing).await;
+    };
+    tokio::select! {
+        () = rt::sleep(times.log_out) => {}
+        () = closing => {}
+    }
+}
+
 /// Deletes the folder `dir`: whether nothing is left there.
 async fn delete(dir: &Path) -> bool {
     let dir = dir.to_owned();
@@ -484,6 +555,8 @@ const ASK_AGAIN: Duration = Duration::from_secs(1);
 /// once that is closed, too. It holds a token, so it has no `Debug`.
 struct WayOut {
     http: reqwest::Client,
+    /// Where the login began.
+    start: Url,
     /// Where the server ends a login; not known only if it no longer said so.
     at: Option<Url>,
     client_id: String,
@@ -493,36 +566,6 @@ struct WayOut {
 }
 
 impl WayOut {
-    /// `None` before the server gave the client its tokens: there is nothing to end.
-    async fn of(client: &Client, http: &reqwest::Client, times: &Times) -> Option<Self> {
-        let oauth = client.oauth();
-        let client_id = oauth.client_id()?.to_string();
-        let tokens = client.session_tokens()?;
-        // Either ends the login, but an access token may have run out by now (a keyring
-        // waited for its password, say), and a server may answer for one it no longer
-        // knows as for one it has ended. A refresh token lasts as long as the login, and
-        // every server has to take it here. Never both: once the first has ended the
-        // login, a server may refuse the second.
-        let (kind, token) = match tokens.refresh_token {
-            Some(token) => ("refresh_token", token),
-            None => ("access_token", tokens.access_token),
-        };
-        // Asked for when the login registered, at the server it goes on at; so this is
-        // no request, but nothing depends on that.
-        let known = rt::timeout(times.log_out_closing, oauth.cached_server_metadata()).await;
-        let at = match known {
-            Ok(Ok(metadata)) => Some(metadata.revocation_endpoint),
-            Ok(Err(_)) | Err(_) => None,
-        };
-        Some(Self {
-            http: http.clone(),
-            at,
-            client_id,
-            kind,
-            token: Zeroizing::new(token),
-        })
-    }
-
     /// Logs the device out: what may be left of it.
     async fn left(&self, stop: &mut watch::Receiver<Stop>, times: &Times) -> Left {
         if self.log_out(stop, times).await {
@@ -537,26 +580,18 @@ impl WayOut {
     /// a server on this machine is reached, and once: a login that waited for people has
     /// asked often, and "too many requests" is not the end here.
     async fn log_out(&self, stop: &mut watch::Receiver<Stop>, times: &Times) -> bool {
-        let Some(at) = self.at.as_ref().filter(|at| https_or_loopback(at)) else {
+        // By the same rule as for the login itself: a server elsewhere does not get a
+        // token sent to this machine.
+        let Some(at) = self.at.as_ref().filter(|at| may_go_on(&self.start, at)) else {
             tracing::warn!("no address to log out a device whose login was not completed");
             return false;
-        };
-        let out_of_time = async {
-            let closing = async {
-                let _ = stop.wait_for(|stop| *stop == Stop::Quit).await;
-                rt::sleep(times.log_out_closing).await;
-            };
-            tokio::select! {
-                () = rt::sleep(times.log_out) => {}
-                () = closing => {}
-            }
         };
         let why = tokio::select! {
             revoked = self.revoke(at) => match revoked {
                 Ok(()) => return true,
                 Err(why) => why,
             },
-            () = out_of_time => crate::logsafe::TIMED_OUT,
+            () = out_of_time(stop, times) => crate::logsafe::TIMED_OUT,
         };
         tracing::warn!(%why, "could not log out a device whose login was not completed");
         false
@@ -564,11 +599,13 @@ impl WayOut {
 
     /// Sends the request, again and again while the server cannot take it.
     async fn revoke(&self, at: &Url) -> std::result::Result<(), crate::logsafe::Why> {
-        let body = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("token", &self.token)
-            .append_pair("token_type_hint", self.kind)
-            .append_pair("client_id", &self.client_id)
-            .finish();
+        let body = Zeroizing::new(
+            url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("token", &self.token)
+                .append_pair("token_type_hint", self.kind)
+                .append_pair("client_id", &self.client_id)
+                .finish(),
+        );
         loop {
             let sent = self
                 .http
@@ -577,7 +614,7 @@ impl WayOut {
                     reqwest::header::CONTENT_TYPE,
                     "application/x-www-form-urlencoded",
                 )
-                .body(body.clone())
+                .body(body.as_str().to_owned())
                 .send()
                 .await;
             let (why, again) = match sent.map(|answer| answer.status()) {
@@ -601,15 +638,19 @@ impl WayOut {
 }
 
 /// The name of this device in the account's list, which this kind of login cannot give
-/// along: one try, and without it the login counts all the same.
-async fn name_device(client: &Client, stop: &watch::Receiver<Stop>, budget: Duration) {
-    if *stop.borrow() == Stop::Quit {
-        return;
-    }
+/// along: one try, and without it the login counts all the same. An app that is closing
+/// does not wait for it.
+async fn name_device(client: &Client, stop: &mut watch::Receiver<Stop>, budget: Duration) {
     let Some(device) = client.device_id() else {
         return;
     };
-    let why = match rt::timeout(budget, client.rename_device(device, DEVICE_NAME)).await {
+    let naming = rt::timeout(budget, client.rename_device(device, DEVICE_NAME));
+    let named = tokio::select! {
+        biased;
+        Ok(_) = stop.wait_for(|stop| *stop == Stop::Quit) => return,
+        named = naming => named,
+    };
+    let why = match named {
         Ok(Ok(_)) => return,
         Ok(Err(err)) => crate::logsafe::kind(&err),
         Err(_) => crate::logsafe::TIMED_OUT,

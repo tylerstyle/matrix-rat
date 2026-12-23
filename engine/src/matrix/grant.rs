@@ -400,10 +400,13 @@ pub(super) mod tests {
         pub no_device_grant: bool,
         /// Where the approval page is said to be; at the server unless set.
         pub page: Option<String>,
-        /// Requests whose path has one of these in it are never answered.
+        /// Requests with one of these in their method and path ("PUT /…") are never
+        /// answered.
         pub silent: Vec<&'static str>,
         /// Requests whose path has this in it are answered with an error.
         pub failing: Option<&'static str>,
+        /// Requests whose path has the first in it are sent on to the second.
+        pub moved: Option<(&'static str, &'static str)>,
         /// So many more questions about a session are answered with "too many requests".
         pub slow_down: usize,
     }
@@ -433,12 +436,16 @@ pub(super) mod tests {
         let path = request.path.as_str();
         let body = || serde_json::from_str::<serde_json::Value>(&request.body).unwrap();
         let reply = |value: serde_json::Value| Some(fake::Reply::Json(value.to_string()));
-        if state.silent.iter().any(|part| path.contains(part)) {
+        let whole = format!("{} {path}", request.method);
+        if state.silent.iter().any(|part| whole.contains(part)) {
             return Some(fake::Reply::Never);
         }
         if state.failing.is_some_and(|part| path.contains(part)) {
             let body = json!({ "errcode": "M_UNKNOWN", "error": "raw words of the server" });
             return Some(fake::Reply::Status(500, body.to_string()));
+        }
+        if let Some((_, to)) = state.moved.filter(|(part, _)| path.contains(part)) {
+            return Some(fake::Reply::Moved(to.to_owned()));
         }
         let polled = request.method == "GET" && path.contains("/rendezvous/");
         if polled && state.slow_down > 0 {

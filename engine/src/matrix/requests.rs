@@ -34,7 +34,9 @@ pub(super) fn config() -> RequestConfig {
 /// a second, and Continuwuity by default lets one address make thirty requests a minute
 /// without a login, then frees one every two seconds. One retry after half a second is too
 /// early for that, and the refused request ends the login; the growing pauses of up to
-/// five retries are longer than what the next free one takes.
+/// five retries are longer than what the next free one takes. That is for the way of
+/// MSC4388. In the older one (MSC4108) the SDK asks without any retry, whatever is set
+/// here, and "too many requests" ends the login, which says so.
 #[cfg(not(target_family = "wasm"))]
 pub(super) fn patient() -> RequestConfig {
     config().retry_limit(6)
