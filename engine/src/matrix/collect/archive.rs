@@ -3079,6 +3079,9 @@ fn convert_agg_item(
                                 size,
                                 mime: thumb_info.and_then(|ti| ti.mimetype.clone()),
                                 sticker: false,
+                                blurhash: convert::blurhash(
+                                    info.and_then(|i| i.blurhash.as_deref()),
+                                ),
                             });
                         }
                         summary

@@ -8,7 +8,8 @@
 //!
 //! The types, the sizes and decoding are here. Asking the terminal what it can draw is in
 //! [`detect`]; the cache, with what the terminal is sent (ratatui-image's encodings,
-//! made on a thread of their own for the viewer), is in [`store`].
+//! made on a thread of their own for the viewer), is in [`store`]; the blurred preview of
+//! a picture that is not there yet is in [`blurhash`].
 
 // The bytes come from a file of someone else's: they are read with `get` and the like,
 // and an index or slice that cannot fail says why.
@@ -16,9 +17,9 @@
 
 #[cfg(feature = "bench-pictures")]
 pub mod bench;
+mod blurhash;
 #[cfg(not(target_family = "wasm"))]
 mod detect;
-#[cfg(any(target_family = "wasm", test))]
 pub(crate) mod halfblocks;
 mod store;
 
@@ -36,6 +37,7 @@ use matrix_sdk::ruma::events::room::MediaSource;
 use crate::model::{ImageInfo, ImageSource, MediaRef};
 use crate::platform::Platform;
 
+pub use blurhash::BlurHash;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use detect::{in_multiplexer, placeholders_broken};
 #[cfg(target_family = "wasm")]
@@ -1064,6 +1066,7 @@ pub mod testing {
             size: Some(2048),
             mime: Some("image/png".to_owned()),
             sticker: false,
+            blurhash: None,
         }
     }
 
@@ -1727,6 +1730,7 @@ mod tests {
                 size: Some(2_200_000),
                 mime: mime.map(str::to_owned),
                 sticker: false,
+                blurhash: None,
             }
         };
 
@@ -1862,6 +1866,7 @@ mod tests {
             size: None,
             mime: Some("image/png".into()),
             sticker: false,
+            blurhash: None,
         };
         assert_eq!(browser_skip_download_reason(Platform::Browser, &demo), None);
     }

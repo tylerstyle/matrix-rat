@@ -7632,6 +7632,31 @@ mod tests {
             event.describe(),
             "DraftNotSaved(!room:example.org, $root:example.org)"
         );
+        // A timeline's messages: how many. A picture: nothing of what it is of, nor its
+        // blurred preview.
+        let picture = crate::model::ImageInfo {
+            blurhash: crate::images::BlurHash::parse("LEHV6nWB2yk8pyo0adR*.7kCMdnj"),
+            ..crate::images::testing::remote_image("mxc://example.org/cat", Some((4, 3)))
+        };
+        let debug = format!("{picture:?}");
+        assert!(debug.contains("blurhash: true"), "{debug}");
+        for private in ["LEHV", "example.org", "cat.png"] {
+            assert!(!debug.contains(private), "{debug}");
+        }
+        let event = MatrixEvent::Timeline {
+            room_id: "!room:example.org".into(),
+            generation: 2,
+            messages: vec![crate::model::Message {
+                image: Some(picture),
+                ..Default::default()
+            }],
+            reached_start: false,
+            detached: None,
+        };
+        for told in [format!("{event:?}"), event.describe()] {
+            assert!(told.contains("1 messages"), "{told}");
+            assert!(!told.contains("LEHV"), "{told}");
+        }
         // Files stopped part-way: how far, never the reason (it may name a file).
         let event = MatrixEvent::FilesPartlySent {
             send: 3,

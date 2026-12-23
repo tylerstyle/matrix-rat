@@ -1,4 +1,6 @@
-//! Pure half-block picture renderer for targets without `ratatui-image` (the browser).
+//! Pure half-block picture renderer: pictures for targets without `ratatui-image` (the
+//! browser), and everywhere the blurred preview of a picture that is not there yet
+//! ([`super::blurhash`]).
 //!
 //! Each cell holds two vertically stacked pixels using Unicode block elements:
 //! - both opaque: `▀` (upper pixel as foreground, lower pixel as background)
@@ -146,6 +148,7 @@ impl HalfblockGrid {
     }
 
     /// Approximate heap footprint in bytes, accounted for in `ImageStore`'s cache limit.
+    #[cfg(any(target_family = "wasm", test))]
     pub fn bytes(&self) -> usize {
         self.cells.len() * std::mem::size_of::<HalfblockCell>()
     }

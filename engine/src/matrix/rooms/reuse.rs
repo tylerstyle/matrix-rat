@@ -839,6 +839,83 @@ impl Stage {
     }
 }
 
+/// The blurred preview of a picture is the message's, as it came in the event: also a
+/// video's, whose preview picture it is of. It goes where the picture goes: a deleted
+/// message has neither, and of someone ignored there is no message at all.
+#[tokio::test]
+async fn a_blurred_preview_comes_and_goes_with_its_picture() {
+    const HASH: &str = "LlMF%n00%#MwS|WCWEM{R*bbWBbH";
+    let mut stage = Stage::new(false).await;
+    let someone = "@pictures:localhost";
+    let photo = json!({
+        "msgtype": "m.image", "body": "cat.png", "url": "mxc://localhost/cat",
+        "info": { "w": 320, "h": 240, "xyz.amorgan.blurhash": HASH },
+    });
+    let video = json!({
+        "msgtype": "m.video", "body": "clip.mp4", "url": "mxc://localhost/clip",
+        "info": {
+            "w": 640, "h": 360, "xyz.amorgan.blurhash": HASH,
+            "thumbnail_url": "mxc://localhost/poster",
+        },
+    });
+    // Without a preview picture there is nothing for it to stand for.
+    let bare = json!({
+        "msgtype": "m.video", "body": "bare.mp4", "url": "mxc://localhost/bare",
+        "info": { "xyz.amorgan.blurhash": HASH },
+    });
+    let sticker = json!({
+        "body": "crab", "url": "mxc://localhost/crab",
+        "info": { "w": 128, "h": 128, "xyz.amorgan.blurhash": HASH },
+    });
+    let events = [
+        stage.event("m.room.message", "$photo", someone, photo),
+        stage.event("m.room.message", "$video", someone, video),
+        stage.event("m.room.message", "$bare", someone, bare),
+        stage.event("m.sticker", "$sticker", someone, sticker),
+    ];
+    stage
+        .sync(json!({ "timeline": { "events": events } }))
+        .await;
+    stage
+        .until("pictures", |items| event(items, "$sticker").is_some())
+        .await;
+    let preview = |stage: &Stage, id: &str| {
+        let image = stage.message(id).and_then(|m| m.image.as_ref());
+        image.map(|image| image.blurhash.as_ref().map(|hash| hash.as_str().to_owned()))
+    };
+    for id in ["$photo", "$video", "$sticker"] {
+        assert_eq!(preview(&stage, id), Some(Some(HASH.to_owned())), "{id}");
+    }
+    assert_eq!(preview(&stage, "$bare"), None);
+
+    // Its sender is ignored.
+    stage.ignored.insert(someone.try_into().unwrap());
+    stage.all_again = true;
+    stage.check("ignored");
+    assert!(stage.message("$photo").is_none());
+    stage.ignored.clear();
+    stage.all_again = true;
+    stage.check("no longer ignored");
+    assert!(preview(&stage, "$photo").is_some());
+
+    // It is deleted.
+    let redaction = json!({
+        "type": "m.room.redaction", "event_id": "$unphoto", "sender": someone,
+        "origin_server_ts": stage.clock + 1000, "redacts": "$photo",
+        "content": { "redacts": "$photo" },
+    });
+    stage
+        .sync(json!({ "timeline": { "events": [redaction] } }))
+        .await;
+    stage
+        .until("deleted", |items| {
+            event(items, "$photo").is_some_and(|event| event.content().is_redacted())
+        })
+        .await;
+    assert!(stage.message("$photo").is_some());
+    assert_eq!(preview(&stage, "$photo"), None);
+}
+
 /// The event `id` among `items`.
 fn event<'a>(items: &'a Vector<Arc<TimelineItem>>, id: &str) -> Option<&'a EventTimelineItem> {
     items
@@ -937,6 +1014,7 @@ fn whole(message: &Message) -> String {
              size,
              mime,
              sticker,
+             blurhash,
          }| {
             let source = match source {
                 ImageSource::Demo => "demo".to_owned(),
@@ -945,7 +1023,11 @@ fn whole(message: &Message) -> String {
                     format!("{full:?} {thumbnail:?}")
                 }
             };
-            format!("{key} {source} {name} {caption:?} {dimensions:?} {size:?} {mime:?} {sticker}")
+            let blurhash = blurhash.as_ref().map(|hash| hash.as_str());
+            format!(
+                "{key} {source} {name} {caption:?} {dimensions:?} {size:?} {mime:?} {sticker} \
+                 {blurhash:?}"
+            )
         },
     );
     let file = file.as_ref().map(

@@ -2835,6 +2835,7 @@ mod tests {
             size: Some(10),
             mime: None,
             sticker: false,
+            blurhash: None,
         });
         nothing(&mut app, "viewer");
     }

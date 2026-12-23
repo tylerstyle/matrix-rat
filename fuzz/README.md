@@ -54,6 +54,7 @@ and `-rss_limit_mb=2048` bounds the rest.
 | `text` | `sanitize`, `wrap`, `truncate`, `split_at_width`, `first_line`; widths against ratatui's | text |
 | `format` | what is typed, made into a message (Markdown, commands, marks), the HTML read back | text, marks after NUL bytes |
 | `images` | a picture's header for the browser (pictures & avatars, APNG/AVIF sequences), then decoded for a message, an emoji, the viewer or an avatar | selector byte, file |
+| `blurhash` | the blurred preview sent with a picture, decoded; one made of a picture | text, a NUL byte, width byte, RGBA pixels |
 | `highlight` | a code block in one of 64 languages: its text unchanged | language byte, code |
 | `syntax_pack` | the browser's syntax pack | bytes |
 | `addresses` | room, user and event addresses, `geo:`, `mxc://`, preview addresses | text |

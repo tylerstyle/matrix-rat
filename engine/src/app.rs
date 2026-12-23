@@ -12293,6 +12293,7 @@ mod tests {
             size: None,
             mime: None,
             sticker,
+            blurhash: None,
         };
         let mut notice = unsent("1", "Heads up");
         notice.kind = MsgKind::Notice;
@@ -15896,6 +15897,7 @@ mod tests {
             "Hush",
             "secret_recent",
             "🐙",
+            "LEHV6nWB2yk8pyo0adR*.7kCMdnj",
         ];
         let mut app = App::demo();
         let (handle, _commands) = MatrixHandle::for_test();
@@ -16006,6 +16008,19 @@ mod tests {
                 "needle in the haystack",
             ),
         ];
+        // A picture on its way, with the blurred preview its sender gave.
+        room.messages[1].image = Some(crate::model::ImageInfo {
+            name: "needle.png".into(),
+            blurhash: crate::images::BlurHash::parse("LEHV6nWB2yk8pyo0adR*.7kCMdnj"),
+            ..crate::images::testing::remote_image("mxc://private.example/needle", None)
+        });
+        assert!(
+            room.messages[1]
+                .image
+                .as_ref()
+                .is_some_and(|image| image.blurhash.is_some())
+        );
+        app.images = crate::images::ImageStore::new(crate::images::testing::kitty());
         app.rooms = vec![room];
         app.active = 0;
         app.spaces = vec![crate::matrix::SpaceSummary {
@@ -16843,6 +16858,7 @@ mod tests {
             size: Some(10),
             mime: None,
             sticker: false,
+            blurhash: None,
         });
         assert!(!app.call_banner_visible());
         app.on_matrix(MatrixEvent::CallRinging(mk_ring("$r2")));

@@ -20,6 +20,7 @@ use super::MatrixEvent;
 use super::big_upload::SentNotes;
 use crate::files::Source;
 use crate::format::Outgoing;
+use crate::images::BlurHash;
 use crate::logsafe;
 use crate::rt::{self, JoinSet};
 use crate::text::{sanitize_line, truncate};
@@ -527,6 +528,12 @@ fn attachment(
             width: prepared.picture.as_ref().map(|p| p.width.into()),
             height: prepared.picture.as_ref().map(|p| p.height.into()),
             size,
+            // In the event, which an encrypted room encrypts, and nowhere else: the
+            // upload itself says a file's name and type only.
+            blurhash: prepared
+                .picture
+                .as_ref()
+                .and_then(|p| blurhash_text(&p.blurhash)),
             ..Default::default()
         }),
         mime::VIDEO => AttachmentInfo::Video(BaseVideoInfo {
@@ -534,7 +541,10 @@ fn attachment(
             height: prepared.video.as_ref().map(|v| v.height.into()),
             duration: prepared.video.as_ref().and_then(|v| v.duration),
             size,
-            ..Default::default()
+            blurhash: prepared
+                .video
+                .as_ref()
+                .and_then(|v| blurhash_text(&v.blurhash)),
         }),
         mime::AUDIO => AttachmentInfo::Audio(BaseAudioInfo {
             size,
@@ -566,6 +576,11 @@ fn attachment(
         filename: prepared.name,
     };
     Ok((source, mime, config))
+}
+
+/// A blurred preview as an event says it.
+pub(super) fn blurhash_text(blurhash: &Option<BlurHash>) -> Option<String> {
+    blurhash.as_ref().map(|hash| hash.as_str().to_owned())
 }
 
 fn cannot(name: &str) -> String {
@@ -708,6 +723,7 @@ mod tests {
                         width: 800,
                         height: 450,
                     }),
+                    blurhash: BlurHash::parse("LEHV6nWB2yk8pyo0adR*.7kCMdnj"),
                 }),
             ),
             None,
@@ -724,6 +740,10 @@ mod tests {
         assert_eq!(
             (info.width, info.height, info.size),
             (UInt::new(1600), UInt::new(900), UInt::new(3))
+        );
+        assert_eq!(
+            info.blurhash.as_deref(),
+            Some("LEHV6nWB2yk8pyo0adR*.7kCMdnj")
         );
         let thumbnail = config.thumbnail.unwrap();
         assert_eq!(thumbnail.content_type, mime::IMAGE_JPEG);
@@ -767,6 +787,136 @@ mod tests {
         }
     }
 
+    /// The blurred preview is content, as the picture is. In an encrypted room it goes out
+    /// inside the encrypted event: no request says it where the server could read it, not
+    /// the uploads and not the event. In a room without encryption the event says it, and
+    /// the uploads still do not.
+    #[tokio::test]
+    async fn a_blurred_preview_is_sent_in_the_event_and_nowhere_else() {
+        use matrix_sdk::ruma::RoomId;
+        use matrix_sdk::ruma::events::room::message::MessageType;
+        use matrix_sdk_ui::timeline::RoomExt as _;
+        use serde_json::{Value, json};
+
+        use crate::matrix::spaces::fake;
+
+        const ROOM: &str = "!pictures:localhost";
+        // Letters and digits alone, which are written the same in JSON and an address.
+        const HASH: &str = "LABCDEFGHIJKLMNOPQRSTUVWXYZ0";
+
+        for encrypted in [false, true] {
+            let encryption = json!({ "algorithm": "m.megolm.v1.aes-sha2" });
+            let state = encrypted
+                .then(|| fake::state("m.room.encryption", "", encryption.clone()))
+                .into_iter()
+                .collect();
+            let server = fake::Server::answering(
+                json!({ "join": { ROOM: fake::joined(false, state) } }),
+                Box::new(move |request| {
+                    let path = request.path.as_str();
+                    let answer = if request.method == "POST" && path.contains("/media/") {
+                        json!({ "content_uri": "mxc://localhost/uploaded" })
+                    } else if path.ends_with("/media/config") {
+                        json!({ "m.upload.size": 1_000_000 })
+                    } else if request.method == "PUT" && path.contains("/send/") {
+                        json!({ "event_id": "$sent" })
+                    } else if path.ends_with("/members") {
+                        json!({ "chunk": [] })
+                    } else if path.contains("/state/m.room.encryption") {
+                        if !encrypted {
+                            let none = json!({ "errcode": "M_NOT_FOUND", "error": "not found" });
+                            return Some(fake::Reply::Status(404, none.to_string()));
+                        }
+                        encryption.clone()
+                    } else {
+                        return None;
+                    };
+                    Some(fake::Reply::Json(answer.to_string()))
+                }),
+            )
+            .await;
+            let client = fake::client(&server).await;
+            let room = client.get_room(<&RoomId>::try_from(ROOM).unwrap()).unwrap();
+            let timeline = room.timeline().await.unwrap();
+            let photo = Prepared {
+                name: "photo.png".to_owned(),
+                bytes: vec![1, 2, 3],
+                mime: "image/png".to_owned(),
+                picture: Some(upload::Picture {
+                    width: 1600,
+                    height: 1200,
+                    thumbnail: Some(upload::Thumbnail {
+                        bytes: vec![9; 10],
+                        mime: "image/jpeg",
+                        width: 800,
+                        height: 600,
+                    }),
+                    blurhash: Some(BlurHash::parse(HASH).unwrap()),
+                }),
+                video: None,
+            };
+            let (source, mime, config) = attachment(photo, None).unwrap();
+            timeline
+                .send_attachment(source, mime, config)
+                .use_send_queue()
+                .await
+                .unwrap();
+            let is_event = |request: &fake::Request| {
+                request.method == "PUT" && request.path.contains("/send/")
+            };
+            let sent = tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    if let Some(sent) = server.requests().into_iter().find(is_event) {
+                        return sent;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the picture's event goes out within 30 s");
+
+            // The picture and its small version went up before.
+            let requests = server.requests();
+            let uploads = requests
+                .iter()
+                .filter(|request| request.method == "POST" && request.path.contains("/media/"))
+                .count();
+            assert_eq!(uploads, 2);
+            let says_it = |request: &fake::Request| {
+                [&request.path, &request.query, &request.body]
+                    .iter()
+                    .any(|part| part.contains(HASH))
+            };
+            let saying: Vec<&str> = requests
+                .iter()
+                .filter(|request| says_it(request))
+                .map(|request| request.path.as_str())
+                .collect();
+            let content: Value = serde_json::from_str(&sent.body).unwrap();
+            if encrypted {
+                assert!(sent.path.contains("/m.room.encrypted/"), "{}", sent.path);
+                assert!(content["ciphertext"].is_string());
+                assert_eq!(saying, Vec::<&str>::new());
+            } else {
+                assert!(sent.path.contains("/m.room.message/"), "{}", sent.path);
+                assert_eq!(content["info"]["xyz.amorgan.blurhash"], HASH);
+                assert_eq!(saying, [sent.path.as_str()]);
+            }
+            // It is in the event either way, as we see it ourselves.
+            let ours = timeline.items().await;
+            let ours = ours
+                .iter()
+                .rev()
+                .find_map(|item| item.as_event()?.content().as_message())
+                .expect("our message");
+            let MessageType::Image(ours) = ours.msgtype() else {
+                panic!("not a picture");
+            };
+            let info = ours.info.as_ref().unwrap();
+            assert_eq!(info.blurhash.as_deref(), Some(HASH));
+        }
+    }
+
     #[test]
     fn video_source_populates_base_video_info_and_thumbnail_and_fails_open() {
         use crate::files::{BrowserThumbnail, VideoMeta};
@@ -785,6 +935,7 @@ mod tests {
                     height: 450,
                     mime: "image/jpeg",
                     bytes: poster_bytes.clone(),
+                    blurhash: None,
                 }),
             }),
             small: None,
@@ -1292,6 +1443,7 @@ mod tests {
                             panic!("not a Matrix source");
                         };
                         assert!(media.thumbnail.is_some(), "no small version was sent");
+                        assert!(image.blurhash.is_some(), "no blurred preview was sent");
                         // In the order they were attached.
                         let position = |wanted: &crate::model::Message| {
                             messages.iter().position(|m| m.id == wanted.id).unwrap()
