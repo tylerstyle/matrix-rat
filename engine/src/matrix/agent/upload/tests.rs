@@ -1,5 +1,5 @@
 //! What goes to the server with a file, and what does not (the server is played by the
-//! test).
+//! test), and one test against a real homeserver.
 
 use std::sync::Arc;
 
@@ -254,4 +254,168 @@ async fn in_an_encrypted_room_the_server_sees_nothing_of_a_file() {
         assert!(!request.body.contains("needle"), "{}", request.path);
         assert!(!request.query.contains("needle"), "{}", request.path);
     }
+}
+
+// ----- against a real homeserver -----------------------------------------------------------
+
+/// An agent sends a picture and a text file to an encrypted room, and the person whom
+/// its account has verified reads and downloads them: the same bytes. A file outside
+/// the agent's folder is not sent.
+///
+/// `cargo test matrix::agent -- --ignored --test-threads=1`; makes its own accounts (see
+/// `verify::tests::new_account`).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a local homeserver"]
+async fn a_verified_user_reads_the_files_that_an_agent_sends() {
+    use matrix_sdk::media::{MediaFormat, MediaRequestParameters};
+    use matrix_sdk::ruma::UserId;
+    use matrix_sdk::ruma::api::client::room::create_room::v3::Request as CreateRoom;
+    use matrix_sdk::ruma::events::InitialStateEvent;
+    use matrix_sdk::ruma::events::room::MediaSource;
+    use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    use crate::agent::client::send_folders_arg;
+    use crate::agent::mcp::{Config, Server};
+    use crate::agent::proto::Trust;
+    use crate::agent::serve::{Limits, Served};
+    use crate::matrix::verify::tests::{
+        accept_invitations, first_device, new_account, plain_login, verify_each_other, worker_paths,
+    };
+    use crate::matrix::{MatrixCmd, SecretStoreMode};
+
+    // The account that `serve` runs as, and the person, who verify each other.
+    let (name, password) = new_account("ratsender").await;
+    let root = std::env::temp_dir().join(format!("matrix-rat-{name}"));
+    let (account, mut events) = first_device(&root, &name, &password).await;
+    let (person_name, person_password) = new_account("ratsenderuser").await;
+    let (person, person_sync) = plain_login(&person_name, &person_password).await;
+    let person_id = person.user_id().unwrap().to_owned();
+    let account_id = UserId::parse(format!("@{name}:{}", person_id.server_name())).unwrap();
+    verify_each_other(&account, &mut events, &account_id, &person).await;
+
+    let mut create = CreateRoom::new();
+    create.name = Some("agent files test".to_owned());
+    create.invite = vec![account_id.clone()];
+    create.initial_state = vec![
+        InitialStateEvent::with_empty_state_key(
+            RoomEncryptionEventContent::with_recommended_defaults(),
+        )
+        .to_raw_any(),
+    ];
+    let room = person.create_room(create).await.expect("room");
+    let room_id = room.room_id().to_string();
+    accept_invitations(&account, &mut events, &[room_id.clone()].into()).await;
+    account.send(MatrixCmd::Shutdown);
+    while events.recv().await.is_some() {}
+    drop(account);
+
+    let paths = worker_paths(&root, "a");
+    let served = match Served::start(&paths, SecretStoreMode::Auto, Limits::default()).await {
+        Ok(served) => served,
+        Err(err) => panic!("serve did not start on the saved session: {err:?}"),
+    };
+    let folder = root.join("out");
+    std::fs::create_dir(&folder).unwrap();
+    let picture = crate::upload::tests::png(1200, 700);
+    let text = "a list\nof things, ü\n".as_bytes().to_vec();
+    std::fs::write(folder.join("chart.png"), &picture).unwrap();
+    std::fs::write(folder.join("list.txt"), &text).unwrap();
+    std::fs::write(root.join("private.txt"), b"private").unwrap();
+    let server = Arc::new(Server::new(Config {
+        socket: paths.agent_socket(),
+        profile: "a".into(),
+        room: room_id.clone(),
+        name: "builder".into(),
+        from: vec![person_id.to_string()],
+        trust: Trust::Verified,
+        media: None,
+        send: send_folders_arg(std::slice::from_ref(&folder)).unwrap(),
+    }));
+    let (mut input, server_input) = tokio::io::duplex(64 * 1024);
+    let (server_output, output) = tokio::io::duplex(1024 * 1024);
+    let mut output = BufReader::new(output).lines();
+    let running = tokio::spawn(server.run(server_input, server_output));
+    let mut send = async |arguments: Value| -> std::result::Result<String, String> {
+        let request = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "send_media", "arguments": arguments },
+        });
+        let line = format!("{request}\n");
+        input.write_all(line.as_bytes()).await.unwrap();
+        let answer = tokio::time::timeout(Duration::from_secs(150), output.next_line())
+            .await
+            .expect("an answer in time")
+            .unwrap()
+            .expect("the server goes on");
+        let answer: Value = serde_json::from_str(&answer).unwrap();
+        let result = &answer["result"];
+        let text = result["content"][0]["text"].as_str().unwrap().to_owned();
+        if result["isError"] == json!(true) {
+            return Err(text);
+        }
+        let payload: Value = serde_json::from_str(&text).unwrap();
+        Ok(payload["event_id"].as_str().unwrap().to_owned())
+    };
+
+    // What the person sees of an event of the room, once it can be read.
+    let seen = async |id: &str| -> Value {
+        let id = matrix_sdk::ruma::EventId::parse(id).unwrap();
+        let readable = async {
+            loop {
+                if let Ok(event) = room.event(&id, None).await
+                    && event.encryption_info().is_some()
+                {
+                    let event: Value = serde_json::from_str(event.raw().json().get()).unwrap();
+                    return event["content"].clone();
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(60), readable)
+            .await
+            .expect("the person can read it")
+    };
+    let downloaded = async |content: &Value| -> Vec<u8> {
+        assert!(content.get("url").is_none(), "not encrypted: {content}");
+        let file = serde_json::from_value(content["file"].clone()).expect("an encrypted file");
+        let request = MediaRequestParameters {
+            source: MediaSource::Encrypted(Box::new(file)),
+            format: MediaFormat::File,
+        };
+        let media = person.media();
+        media.get_media_content(&request, false).await.unwrap()
+    };
+
+    let id = send(json!({ "path": "chart.png" })).await.unwrap();
+    let content = seen(&id).await;
+    assert_eq!(content["msgtype"], "m.image");
+    assert_eq!(content["body"], "[builder] chart.png");
+    assert_eq!(
+        (&content["info"]["w"], &content["info"]["h"]),
+        (&json!(1200), &json!(700))
+    );
+    assert!(content["info"]["thumbnail_file"].is_object(), "{content}");
+    assert_eq!(downloaded(&content).await, picture);
+
+    let arguments = json!({ "path": folder.canonicalize().unwrap().join("list.txt"),
+                            "caption": "the **list**", "reply_to": id });
+    let content = seen(&send(arguments).await.unwrap()).await;
+    assert_eq!(content["msgtype"], "m.file");
+    assert_eq!(content["filename"], "list.txt");
+    assert_eq!(content["body"], "[builder] the **list**");
+    assert_eq!(downloaded(&content).await, text);
+
+    for path in ["../private.txt", "none.txt"] {
+        let refused = send(json!({ "path": path })).await;
+        assert!(refused.is_err(), "{refused:?}");
+    }
+
+    drop(input);
+    let _ = tokio::time::timeout(Duration::from_secs(10), running).await;
+    served.stop().await;
+    person_sync.abort();
+    let _ = room.leave().await;
+    let _ = person.matrix_auth().logout().await;
+    let _ = std::fs::remove_dir_all(root);
 }

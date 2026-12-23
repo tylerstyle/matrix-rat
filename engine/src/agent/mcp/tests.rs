@@ -66,6 +66,18 @@ impl Session {
         relook: Option<Duration>,
         media: Option<&Dir>,
     ) -> Self {
+        Self::start_files(socket, users, trust, relook, media, &[])
+    }
+
+    /// One that has folders to send files from as well.
+    fn start_files(
+        socket: std::path::PathBuf,
+        users: &[&str],
+        trust: Trust,
+        relook: Option<Duration>,
+        media: Option<&Dir>,
+        send: &[std::path::PathBuf],
+    ) -> Self {
         let config = Config {
             socket,
             profile: "bot".into(),
@@ -74,6 +86,7 @@ impl Session {
             from: users.iter().map(|user| (*user).to_owned()).collect(),
             trust,
             media: media.map(|dir| Arc::new(Folder::open(dir.path()).unwrap())),
+            send: client::send_folders_arg(send).unwrap(),
         };
         let mut server =
             Server::new(config).with_waits(Duration::from_millis(1500), Duration::from_millis(50));
@@ -633,6 +646,224 @@ async fn a_download_that_is_cancelled_saves_nothing() {
     world.stop().await;
 }
 
+/// The tool that sends files is there when the user has named folders for them, with or
+/// without a user whose word counts, and says where they are and what sending means.
+#[tokio::test]
+async fn files_can_be_sent_only_with_a_folder_to_send_from() {
+    let world = World::start("mcp-senddir", Vec::new()).await;
+    let (one, two) = (Dir::new("mcp-out-one"), Dir::new("mcp-out-two"));
+    std::fs::write(one.path().join("a.txt"), b"a").unwrap();
+    let (one, two) = (one.path().to_owned(), two.path().to_owned());
+    let folders = [one.clone(), two.clone()];
+    let user = [ANN];
+    let cases: [(&[&str], &[std::path::PathBuf]); 4] =
+        [(&user, &folders), (&[], &folders), (&user, &[]), (&[], &[])];
+    for (users, send) in cases {
+        let mut session =
+            Session::start_files(world.socket(), users, Trust::Verified, None, None, send);
+        let answer = session.request("tools/list", json!({})).await;
+        let tools = answer["result"]["tools"].as_array().unwrap();
+        let named = |name: &str| tools.iter().find(|tool| tool["name"] == name);
+        assert_eq!(named("send_media").is_some(), !send.is_empty());
+        let waiting = named("wait_for_message").unwrap()["description"]
+            .as_str()
+            .unwrap();
+        assert_eq!(waiting.contains("send_media"), !send.is_empty());
+        if let Some(tool) = named("send_media") {
+            let schema = &tool["inputSchema"];
+            assert_eq!(schema["required"], json!(["path"]));
+            assert_eq!(schema["additionalProperties"], json!(false));
+            let known = schema["properties"].as_object().unwrap();
+            assert_eq!(
+                known.keys().collect::<Vec<_>>(),
+                ["caption", "path", "reply_to"]
+            );
+            let text = tool["description"].as_str().unwrap();
+            for folder in [&one, &two] {
+                let folder = folder.canonicalize().unwrap();
+                assert!(text.contains(folder.to_str().unwrap()), "{text}");
+            }
+            for said in [
+                "Everyone in the room can see it and keep it",
+                "cannot be taken back",
+                "never send secrets",
+                "look at what is in the file first",
+                "One file per call",
+                "25 MiB",
+                "begins with a dot",
+                "the place too",
+                "\"[builder] …\"",
+            ] {
+                assert!(text.contains(said), "{said} not in {text}");
+            }
+            if users.is_empty() {
+                assert!(!answer.to_string().contains("from_user"), "{answer}");
+            }
+        } else {
+            let told = session
+                .refused("send_media", json!({ "path": "a.txt" }))
+                .await;
+            assert!(told.contains("--send-dir"), "{told}");
+        }
+        session.end().await;
+    }
+    assert!(world.rooms_asked().is_empty());
+    world.stop().await;
+}
+
+/// What an agent sends is signed, with a caption and without, goes to the one room, and
+/// is what lies in its folder at that name.
+#[tokio::test]
+async fn send_media_signs_what_it_sends_and_reaches_nothing_but_its_folder() {
+    let base = Dir::new("mcp-send");
+    let folder = base.path().join("out");
+    std::fs::create_dir_all(folder.join("in")).unwrap();
+    std::fs::create_dir(folder.join(".git")).unwrap();
+    std::fs::write(folder.join("a.txt"), b"some text").unwrap();
+    std::fs::write(folder.join("in/b.txt"), b"more text").unwrap();
+    std::fs::write(folder.join(".git/config"), b"secret").unwrap();
+    std::fs::write(base.path().join("secret.txt"), b"secret").unwrap();
+    std::os::unix::fs::symlink(base.path().join("secret.txt"), folder.join("way.txt")).unwrap();
+    let real = folder.canonicalize().unwrap();
+    let world = World::start("mcp-sendto", vec![message("$1", ANN, "which?")]).await;
+    let mut session = Session::start_files(
+        world.socket(),
+        &[ANN],
+        Trust::Verified,
+        None,
+        None,
+        std::slice::from_ref(&folder),
+    );
+    let sent = session.ok("send_media", json!({ "path": "a.txt" })).await;
+    assert_eq!(sent, json!({ "sent": true, "event_id": "$file-1" }));
+    let whole = real.join("in/b.txt");
+    for caption in [json!(null), json!(" \u{200b}")] {
+        let arguments = json!({ "path": whole, "caption": caption });
+        session.ok("send_media", arguments).await;
+    }
+    let arguments = json!({ "path": "in/b.txt", "caption": "the **list**", "reply_to": "$1" });
+    session.ok("send_media", arguments).await;
+    let files = world.sent_files();
+    assert_eq!(files.len(), 4);
+    for file in &files {
+        assert_eq!(file.signature.as_deref(), Some("[builder] "));
+    }
+    assert_eq!(
+        (files[0].name.as_str(), &*files[0].bytes),
+        ("a.txt", &b"some text"[..])
+    );
+    assert_eq!(
+        (files[1].name.as_str(), &*files[1].bytes),
+        ("b.txt", &b"more text"[..])
+    );
+    assert!(files[..3].iter().all(|file| file.caption.is_none()));
+    assert_eq!(files[3].caption.as_deref(), Some("[builder] the **list**"));
+    assert_eq!(files[3].reply_to.as_deref(), Some("$1"));
+
+    for (path, why) in [
+        ("../secret.txt", "\"..\""),
+        ("in/../a.txt", "\"..\""),
+        ("way.txt", "link"),
+        (".git/config", "dot"),
+        ("none.txt", "no such file"),
+        ("in", "not a plain file"),
+        ("", "not a path"),
+        ("/etc/passwd", "not in a folder"),
+        (
+            base.path().join("secret.txt").to_str().unwrap(),
+            "not in a folder",
+        ),
+    ] {
+        let told = session.refused("send_media", json!({ "path": path })).await;
+        assert!(told.contains(why), "{path}: {told}");
+        assert!(!told.contains(real.to_str().unwrap()), "{told}");
+    }
+    let long = "x".repeat(proto::MAX_TEXT);
+    for arguments in [
+        json!({}),
+        json!({ "path": 7 }),
+        json!({ "path": ["a.txt", "in/b.txt"] }),
+        json!({ "path": "a.txt", "caption": 7 }),
+        json!({ "path": "a.txt", "caption": long }),
+        json!({ "path": "a.txt", "reply_to": "one" }),
+        json!({ "path": "a.txt", "room": OTHER_ROOM }),
+        json!({ "path": "a.txt", "name": "b.txt" }),
+        json!({ "path": "a.txt", "reply_to": "$none" }),
+    ] {
+        session.refused("send_media", arguments).await;
+    }
+    assert_eq!(world.sent_files().len(), 4);
+    assert_eq!(world.rooms_asked(), [ROOM]);
+    assert!(world.sent().is_empty());
+    assert!(world.odd().is_empty(), "{:?}", world.odd());
+    session.end().await;
+    world.stop().await;
+}
+
+/// A file can be the question: what was in the room before it is no answer, and what
+/// comes after it is.
+#[tokio::test]
+async fn an_answer_to_a_file_that_was_sent_is_what_a_wait_finds() {
+    for before in [vec![message("$1", ANN, "before")], Vec::new()] {
+        let world = World::start("mcp-ask", before).await;
+        let folder = Dir::new("mcp-ask-out");
+        std::fs::write(folder.path().join("a.txt"), b"which?").unwrap();
+        let mut session = Session::start_files(
+            world.socket(),
+            &[ANN],
+            Trust::Verified,
+            None,
+            None,
+            &[folder.path().to_owned()],
+        );
+        session.ok("send_media", json!({ "path": "a.txt" })).await;
+        world.post(message("$2", ANN, "that one"));
+        let found = session
+            .ok("wait_for_message", json!({ "timeout_seconds": 5 }))
+            .await;
+        assert_eq!(ids(&found), ["$2"]);
+        session.end().await;
+        world.stop().await;
+    }
+}
+
+/// A call that is cancelled stops what is on its way.
+#[tokio::test]
+async fn a_file_whose_call_is_cancelled_is_not_sent() {
+    let world = World::start("mcp-up-cut", Vec::new()).await;
+    world.slow_files(true);
+    let folder = Dir::new("mcp-up-cut-out");
+    std::fs::write(folder.path().join("a.txt"), b"a").unwrap();
+    let mut session = Session::start_files(
+        world.socket(),
+        &[ANN],
+        Trust::Verified,
+        None,
+        None,
+        &[folder.path().to_owned()],
+    );
+    let id = session
+        .begin("send_media", json!({ "path": "a.txt" }))
+        .await;
+    world
+        .until("the file is with the worker", |world| world.sending() == 1)
+        .await;
+    session
+        .say(json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": id }
+        }))
+        .await;
+    world
+        .until("it is given up", |world| world.given_up() == 1)
+        .await;
+    world.slow_files(false);
+    assert!(world.sent_files().is_empty());
+    session.end().await;
+    world.stop().await;
+}
+
 #[tokio::test]
 async fn a_message_can_answer_another_one_of_the_room() {
     let world = World::start("mcp-reply", vec![message("$1", ANN, "which one?")]).await;
@@ -929,8 +1160,17 @@ async fn a_serve_that_is_too_old_is_said_so_by_every_new_tool() {
             }
         }
     });
-    let mut session = Session::start_media(socket, &[ANN], Trust::Verified, None, Some(&files));
+    std::fs::write(files.path().join("a.txt"), b"a").unwrap();
+    let mut session = Session::start_files(
+        socket,
+        &[ANN],
+        Trust::Verified,
+        None,
+        Some(&files),
+        &[files.path().to_owned()],
+    );
     for (tool, arguments) in [
+        ("send_media", json!({ "path": "a.txt" })),
         ("send_message", json!({ "text": "x", "reply_to": "$1" })),
         ("read_messages", json!({ "before_event_id": "$1" })),
         ("edit_message", json!({ "event_id": "$1", "text": "x" })),
@@ -2411,10 +2651,11 @@ async fn what_serve_refuses_is_told_to_the_model() {
         from: Vec::new(),
         trust: Trust::Verified,
         media: None,
+        send: None,
     };
     assert_eq!(
         format!("{config:?}"),
-        "Config { from: 0, trust: Verified, media: false, .. }"
+        "Config { from: 0, trust: Verified, media: false, send: None, .. }"
     );
     let server = Arc::new(Server::new(config));
     let (mut input, server_input) = tokio::io::duplex(4096);
@@ -3077,6 +3318,7 @@ fn lone_server(dir: &Dir) -> Server {
         from: Vec::new(),
         trust: Trust::Verified,
         media: None,
+        send: None,
     })
 }
 
