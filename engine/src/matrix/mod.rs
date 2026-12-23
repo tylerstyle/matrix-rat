@@ -16,6 +16,8 @@ mod chaos;
 mod collect;
 pub use channel::{MatrixEventRx, MatrixEventTx, matrix_event_channel};
 mod convert;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod dehydrated_sdk;
 mod devices;
 mod directory;
 mod drafts;

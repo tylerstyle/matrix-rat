@@ -4105,6 +4105,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
     }
 
+    /// Not a test of ours: where matrix-sdk (0.21.0) keeps a value an app gives it. Opened
+    /// as we open them, the crypto store encrypts it, and the state store writes it into
+    /// its database as it is (only its name is hashed). So nothing secret may go into the
+    /// state store's custom values here; the browser's state store does encrypt them.
+    #[tokio::test]
+    async fn the_state_store_keeps_custom_values_in_the_clear_and_the_crypto_store_does_not() {
+        use matrix_sdk_base::StateStore;
+        use matrix_sdk_base::crypto::store::CryptoStore;
+        let paths = temp_paths("custom-values");
+        paths.create_dirs().unwrap();
+        let config = sqlite_store_config(&paths, "unit-test-secret");
+        let state = matrix_sdk::SqliteStateStore::open_with_config(&config)
+            .await
+            .unwrap();
+        let crypto = matrix_sdk::SqliteCryptoStore::open_with_config(&config)
+            .await
+            .unwrap();
+        let (in_state, in_crypto) = (b"value-in-the-state-store", b"value-in-the-crypto-store");
+        StateStore::set_custom_value(&state, b"a-name", in_state.to_vec())
+            .await
+            .unwrap();
+        CryptoStore::set_custom_value(&crypto, "a-name", in_crypto.to_vec())
+            .await
+            .unwrap();
+        StateStore::close(&state).await.unwrap();
+        CryptoStore::close(&crypto).await.unwrap();
+        drop((state, crypto));
+        let on_disk: Vec<u8> = std::fs::read_dir(paths.store_dir())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.is_file())
+            .flat_map(|path| std::fs::read(path).unwrap())
+            .collect();
+        let holds = |value: &[u8]| on_disk.windows(value.len()).any(|part| part == value);
+        assert!(holds(in_state), "the state store encrypts them now");
+        assert!(!holds(in_crypto));
+        let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
+    }
+
     #[tokio::test]
     async fn logout_removes_pending_drafts_and_half_written_temp_files() {
         let paths = temp_paths("logout-clears-pending-drafts");
