@@ -29,17 +29,18 @@ impl AvatarsClipKey {
     }
 }
 
-/// Computes the outer pixel box covering both the logical cell grid and the `#avatars`
-/// container, plus 2 px of slack so sub-cell edges on the right/bottom are never clipped.
+/// Computes the outer pixel box covering both the logical cell grid and the viewport
+/// (`#avatars` and `#term` share `#term-wrap`, filled within `viewport_px`), plus 2 px
+/// of slack so sub-cell edges on the right/bottom are never clipped.
 pub fn avatars_clip_outer_px(
     screen: (u16, u16),
     cell_size: (f32, f32),
-    container_px: (f64, f64),
+    viewport_px: (f64, f64),
 ) -> (f64, f64) {
     let cw = f64::from(cell_size.0);
     let ch = f64::from(cell_size.1);
-    let outer_w = (f64::from(screen.0) * cw).max(container_px.0.max(0.0)) + 2.0;
-    let outer_h = (f64::from(screen.1) * ch).max(container_px.1.max(0.0)) + 2.0;
+    let outer_w = (f64::from(screen.0) * cw).max(viewport_px.0.max(0.0)) + 2.0;
+    let outer_h = (f64::from(screen.1) * ch).max(viewport_px.1.max(0.0)) + 2.0;
     (outer_w, outer_h)
 }
 

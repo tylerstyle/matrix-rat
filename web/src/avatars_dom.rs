@@ -249,13 +249,15 @@ impl AvatarLayer {
     }
 
     /// Updates `#avatars`'s `--mr-avatars-clip` custom property with a CSP-clean CSS
-    /// `clip-path: path(evenodd, ...)` cutout around non-dimming overlays, skipping all DOM
-    /// reads when `cutouts` is empty and all DOM writes on steady frames.
+    /// `clip-path: path(evenodd, ...)` cutout around non-dimming overlays, using the
+    /// pre-draw `viewport_px` so steady and scrolled frames perform zero forced layout
+    /// reads and zero DOM writes when unchanged.
     pub(crate) fn sync_clip(
         &mut self,
         cutouts: &[BackdropRect],
         screen: (u16, u16),
         cell_size: (f32, f32),
+        viewport_px: (f64, f64),
     ) {
         if cutouts.is_empty() {
             if self.clip_cache.clear() {
@@ -263,11 +265,7 @@ impl AvatarLayer {
             }
             return;
         }
-        let container_px = (
-            f64::from(self.container.client_width()).max(0.0),
-            f64::from(self.container.client_height()).max(0.0),
-        );
-        let outer_px = avatars::avatars_clip_outer_px(screen, cell_size, container_px);
+        let outer_px = avatars::avatars_clip_outer_px(screen, cell_size, viewport_px);
         match self.clip_cache.update(cutouts, cell_size, outer_px) {
             None => {}
             Some(Some(value)) => {

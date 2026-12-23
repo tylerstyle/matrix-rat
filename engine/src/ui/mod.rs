@@ -321,11 +321,12 @@ pub(super) fn push_overlay_cutout(cutouts: &mut Vec<BackdropRect>, bounds: Rect,
 /// Records `rect` as a cutout punched out of `#avatars` around a non-dimming browser
 /// overlay (context menu, Quick-React Pill, completion popup, timeline corner pill).
 ///
-/// Existing cutouts are split around `rect` via [`subtract_backdrop`] before pushing,
-/// guaranteeing strictly disjoint rectangles so CSS `path(evenodd, ...)` never cancels
-/// overlapping subpaths into an unclipped island.
+/// No-ops on native terminals or while [`image::background_covered`] is true so callers
+/// need no platform/coverage guard. Existing cutouts are split around `rect` via
+/// [`subtract_backdrop`] before pushing, guaranteeing strictly disjoint rectangles so
+/// CSS `path(evenodd, ...)` never cancels overlapping subpaths into an unclipped island.
 pub(super) fn add_overlay_cutout(frame: &Frame, app: &mut App, rect: Rect) {
-    if !app.platform.is_browser() {
+    if !app.platform.is_browser() || image::background_covered(app) {
         return;
     }
     push_overlay_cutout(&mut app.overlay_cutouts, frame.area(), rect);
@@ -496,14 +497,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         };
         let keybar_top = (band.keybar_h > 0).then_some(band_top);
         let popup = complete::area(app, area, frame.area(), composer_area.y, keybar_top);
-        if let Some(popup_rect) = popup
-            && !image::background_covered(app)
-        {
-            if app.platform.is_browser() {
-                add_overlay_cutout(frame, app, popup_rect);
-            } else {
-                image::occlude_browser_overlays(frame, app, popup_rect);
-            }
+        if let Some(popup_rect) = popup {
+            add_overlay_cutout(frame, app, popup_rect);
         }
         timeline::draw(frame, app, timeline_area, popup);
         if band.keybar_h > 0 {

@@ -205,8 +205,7 @@ fn effective_row_style(
 /// ratatui's `Clear` / `Cell::reset()` resets it to `Color::Reset`. Requiring this
 /// sentinel in [`is_cleared_avatar_cell`] distinguishes a cleared avatar cell on
 /// `terminal`/`NO_COLOR` (`" "`, `Reset`, `Reset`, empty modifiers) from a `Clear`ed
-/// popup interior so `verify` / `occlude_browser_overlays` never restore tile letters
-/// inside an overlapping popup.
+/// popup interior so `verify` never restores tile letters inside an overlapping popup.
 const BROWSER_AVATAR_SENTINEL: Color = Color::Rgb(1, 2, 3);
 
 fn is_cleared_avatar_cell(
@@ -319,18 +318,6 @@ fn modal_hides_pictures(app: &App) -> bool {
 /// picture viewer or a video played over the chat (in the browser).
 pub fn background_covered(app: &App) -> bool {
     modal_hides_pictures(app) || app.help_open || app.images.viewer_open() || app.video_open()
-}
-
-/// Drops browser avatar and picture placements intersecting `rect` and restores any cells
-/// that still hold the cleared sentinel back to their original cells before `rect` is
-/// drawn over them (e.g. a completion popup). Already-overwritten cells are left
-/// untouched.
-pub fn occlude_browser_overlays(frame: &mut Frame, app: &mut App, rect: Rect) {
-    let restored = app.images.occlude_overlays_restoring(rect);
-    if restored.is_empty() {
-        return;
-    }
-    restore_cleared_cells(frame.buffer_mut(), restored);
 }
 
 /// Draws a room's or a person's picture over the cells of its coloured tile, once
@@ -1216,6 +1203,7 @@ mod tests {
             terminal
                 .draw(|frame| {
                     app.images.begin_frame();
+                    app.overlay_cutouts.clear();
                     let inline = Inline {
                         info: &info,
                         area,
@@ -1226,7 +1214,7 @@ mod tests {
                     };
                     draw_inline(frame, &mut app.images, &app.theme, inline);
                     if let Some(over) = over {
-                        occlude_browser_overlays(frame, app, over);
+                        crate::ui::add_overlay_cutout(frame, app, over);
                     }
                     verify(frame, app);
                 })
@@ -1254,10 +1242,13 @@ mod tests {
         };
         app.on_browser_image_decoded(*id, Ok((320, 240)));
         assert_eq!(shown(&mut app, false, None), (0, 1));
-        // Covered by a popup, by either way: no canvas, the preview with the name alone.
+        // Covered flag: no canvas, the preview with the name alone.
         assert_eq!(shown(&mut app, true, None), (120 - 9, 0));
-        let popup = Rect::new(10, 4, 15, 5);
-        assert_eq!(shown(&mut app, false, Some(popup)), (120 - 9, 0));
+        // Partially covered by a cutout: canvas stays mounted behind `#avatars` clip-path.
+        let partial = Rect::new(10, 4, 15, 5);
+        assert_eq!(shown(&mut app, false, Some(partial)), (0, 1));
+        // Wholly covered by a cutout: canvas drops and the preview with the name comes back.
+        assert_eq!(shown(&mut app, false, Some(area)), (120 - 9, 0));
     }
 
     /// An app with one message, `message`, open in a window of 80 by 24.
@@ -2217,7 +2208,7 @@ mod tests {
     }
 
     #[test]
-    fn browser_occlude_restores_only_still_cleared_cells() {
+    fn browser_verify_cutout_restores_only_still_cleared_cells() {
         use crate::matrix::MatrixEvent;
         use crate::platform::Platform;
 
@@ -2267,9 +2258,11 @@ mod tests {
                     Avatar::user(Rect::new(4, 2, 2, 1)),
                     false,
                 );
-                // Another widget already painted (5, 2) before occlusion runs.
+                // Another widget already painted (5, 2) before verify runs.
+                app.overlay_cutouts.clear();
                 frame.buffer_mut()[(5, 2)].set_symbol("X");
-                occlude_browser_overlays(frame, &mut app, Rect::new(4, 2, 1, 1));
+                crate::ui::add_overlay_cutout(frame, &mut app, Rect::new(4, 2, 2, 1));
+                verify(frame, &mut app);
             })
             .unwrap();
 
@@ -2493,10 +2486,11 @@ mod tests {
         assert_eq!(buf[(4, 2)].symbol(), "╭");
         assert_eq!(buf[(20, 7)].symbol(), "↓");
 
-        // 4. Occlusion drops intersecting placement and restores sentinel cells before popup draw.
+        // 4. Partial cutout keeps placement mounted; full cutout drops it and restores sentinel cells.
         terminal
             .draw(|frame| {
                 app.images.begin_frame();
+                app.overlay_cutouts.clear();
                 let inline = Inline {
                     info: &info,
                     area: Rect::new(4, 2, 40, 6),
@@ -2506,7 +2500,26 @@ mod tests {
                     covered: false,
                 };
                 draw_inline(frame, &mut app.images, &app.theme, inline);
-                occlude_browser_overlays(frame, &mut app, Rect::new(10, 4, 15, 5));
+                crate::ui::add_overlay_cutout(frame, &mut app, Rect::new(10, 4, 15, 5));
+                verify(frame, &mut app);
+            })
+            .unwrap();
+        assert_eq!(app.picture_placements().len(), 1);
+        terminal
+            .draw(|frame| {
+                app.images.begin_frame();
+                app.overlay_cutouts.clear();
+                let inline = Inline {
+                    info: &info,
+                    area: Rect::new(4, 2, 40, 6),
+                    skip: 0,
+                    size: (20, 6),
+                    play_mark: false,
+                    covered: false,
+                };
+                draw_inline(frame, &mut app.images, &app.theme, inline);
+                crate::ui::add_overlay_cutout(frame, &mut app, Rect::new(4, 2, 20, 6));
+                verify(frame, &mut app);
             })
             .unwrap();
         assert!(app.picture_placements().is_empty());
