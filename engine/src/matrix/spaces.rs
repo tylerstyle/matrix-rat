@@ -1367,6 +1367,8 @@ pub(super) mod fake {
         Status(u16, String),
         /// No answer, ever: a server that has gone quiet.
         Never,
+        /// Worked out at once, but a moment on its way.
+        Late(String),
     }
 
     pub type Answer = Box<dyn Fn(&Request) -> Option<Reply> + Send + Sync>;
@@ -1411,6 +1413,10 @@ pub(super) mod fake {
                             Some(Reply::Json(body)) => (200, body),
                             Some(Reply::Status(status, body)) => (status, body),
                             Some(Reply::Never) => return std::future::pending().await,
+                            Some(Reply::Late(body)) => {
+                                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                                (200, body)
+                            }
                             None => (200, usual(&request, &sync)),
                         };
                         let response = format!(

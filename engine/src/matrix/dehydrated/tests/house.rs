@@ -50,8 +50,16 @@ pub struct Trouble {
     pub silent_secret: bool,
     /// The same when the secret is to be written.
     pub silent_secret_writes: bool,
+    /// The secret is a moment on its way: what is answered may be of yesterday.
+    pub slow_secret: bool,
     /// It takes no secrets.
     pub no_secrets: bool,
+    /// Right after a copy of the secret was written, another device turns the feature off.
+    pub turned_off_after: bool,
+    /// It does not delete the stored device.
+    pub no_delete: bool,
+    /// Once all that the stored device holds was given out, another device deletes it.
+    pub taken_away: bool,
     /// While it is asked what the stored device holds, another app turns the feature off.
     pub turned_off_meanwhile: bool,
     /// With its last page it does not say where to go on from.
@@ -123,6 +131,9 @@ impl State {
             }
             if method == "GET" {
                 return match self.account.get(kind) {
+                    Some(content) if kind == SECRET && self.trouble.slow_secret => {
+                        Some(Reply::Late(content.to_string()))
+                    }
                     Some(content) => json(content.clone()),
                     None => Some(not_found()),
                 };
@@ -135,6 +146,11 @@ impl State {
                     .as_object()
                     .is_none_or(|all| all.is_empty());
                 self.log.push(if empty { "secret off" } else { "secret" });
+                if !empty && self.trouble.turned_off_after {
+                    self.account
+                        .insert(kind.to_owned(), json!({ "encrypted": {} }));
+                    return json(json!({}));
+                }
             }
             self.account.insert(kind.to_owned(), body);
             return json(json!({}));
@@ -250,6 +266,7 @@ impl State {
                 json(json!({ "device_id": body["device_id"] }))
             }
             "DELETE" if self.trouble.silent_delete => Some(Reply::Never),
+            "DELETE" if self.trouble.no_delete => Some(refused()),
             "DELETE" => match self.stored.take() {
                 Some(stored) => {
                     self.log.push("delete");
@@ -307,6 +324,10 @@ impl State {
         } else {
             json!({ "next_batch": (at + events.len()).to_string() })
         };
+        if self.trouble.taken_away && events.is_empty() {
+            self.stored = None;
+            self.waiting.clear();
+        }
         answer["events"] = json!(events);
         Some(Reply::Json(answer.to_string()))
     }

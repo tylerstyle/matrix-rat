@@ -549,7 +549,7 @@ fn every_page_fits_a_phone() {
                 key: RecoveryKey::new(RECOVERY_KEY.to_owned()),
             },
         ),
-        ("failed", CatchStep::Failed("It broke. ".repeat(12))),
+        ("failed", CatchStep::Failed("It broke. ".repeat(18))),
     ];
     for (width, height, key_bar) in [(41, 23, true), (36, 24, false), (36, 24, true)] {
         for (what, step) in &steps {

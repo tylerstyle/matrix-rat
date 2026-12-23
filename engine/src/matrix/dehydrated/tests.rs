@@ -145,6 +145,147 @@ async fn a_secret_that_cannot_be_emptied_leaves_it_on_whole() {
     assert_eq!(phone.catcher.state().await, FINE);
 }
 
+/// The server does not delete it just then: tried again, also by a device that has no key
+/// for it, and then nothing is asked any more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stored_device_that_could_not_be_deleted_is_deleted_at_a_later_look() {
+    for has_the_key in [true, false] {
+        let house = House::open().await;
+        let (phone, recovery_key) = house.first().await;
+        phone.turns_on(&recovery_key).await;
+        let phone = if has_the_key {
+            phone
+        } else {
+            house.another("SECOND", &recovery_key).await
+        };
+        assert_eq!(
+            phone.catcher.own_key().await.ok().flatten().is_some(),
+            has_the_key
+        );
+        house.trouble(Trouble {
+            no_delete: true,
+            ..Trouble::default()
+        });
+        let outcome = phone.catcher.handle(CatchCmd::Off).await;
+        assert!(
+            matches!(&outcome, CatchOutcome::Failed(why) if why.contains("tried again")),
+            "{outcome:?}"
+        );
+        assert_eq!(phone.catcher.state().await, Catching::Off);
+        assert!(phone.catcher.look().await.is_err());
+        assert!(house.stored_id().is_some());
+        house.trouble(Trouble::default());
+        house.log();
+        assert!(phone.catcher.look().await.is_ok());
+        assert_eq!(house.log().last(), Some(&"delete"), "key: {has_the_key}");
+        assert_eq!(house.stored_id(), None);
+        assert!(phone.catcher.own_key().await.ok().flatten().is_none());
+        let asked = house.asked();
+        assert!(phone.catcher.look().await.is_ok());
+        assert_eq!(house.asked(), asked, "it is done");
+    }
+}
+
+/// Another device turned it on again before the deleting was tried again: what is there
+/// now is that one's, and is never deleted for the turning off of before.
+#[tokio::test(flavor = "multi_thread")]
+async fn turned_on_again_elsewhere_nothing_is_left_to_delete() {
+    // (The second: recovery was turned off after that. Clearing up is for a device that
+    // has the key.)
+    for recovery_is_off in [false, true] {
+        let house = House::open().await;
+        let (phone, recovery_key) = house.first().await;
+        phone.turns_on(&recovery_key).await;
+        let other = house.another("SECOND", &recovery_key).await;
+        house.trouble(Trouble {
+            no_delete: true,
+            ..Trouble::default()
+        });
+        let outcome = other.catcher.handle(CatchCmd::Off).await;
+        assert!(matches!(outcome, CatchOutcome::Failed(_)), "{outcome:?}");
+        house.trouble(Trouble::default());
+        phone.turns_on(&recovery_key).await;
+        assert_eq!(phone.catcher.state().await, FINE);
+        if recovery_is_off {
+            house
+                .state()
+                .account
+                .insert("m.secret_storage.default_key".to_owned(), json!({}));
+        }
+        let stored = house.stored_id();
+        house.log();
+        assert!(other.catcher.look().await.is_ok());
+        assert!(house.log().is_empty(), "recovery off: {recovery_is_off}");
+        assert_eq!(house.stored_id(), stored);
+        // Dropped for good, not put off until the next time it is off.
+        house
+            .state()
+            .account
+            .insert(SECRET.to_owned(), json!({ "encrypted": {} }));
+        let asked = house.asked();
+        assert!(other.catcher.look().await.is_ok());
+        assert_eq!(house.asked(), asked);
+        assert_eq!(house.stored_id(), stored);
+    }
+}
+
+/// The same where the device that turned it off turns it on again.
+#[tokio::test(flavor = "multi_thread")]
+async fn turned_on_again_here_nothing_is_left_to_delete() {
+    let house = House::open().await;
+    let (phone, recovery_key) = house.first().await;
+    phone.turns_on(&recovery_key).await;
+    house.trouble(Trouble {
+        no_delete: true,
+        ..Trouble::default()
+    });
+    let outcome = phone.catcher.handle(CatchCmd::Off).await;
+    assert!(matches!(outcome, CatchOutcome::Failed(_)), "{outcome:?}");
+    assert!(phone.catcher.book().await.undeleted);
+    house.trouble(Trouble::default());
+    phone.turns_on(&recovery_key).await;
+    assert!(!phone.catcher.book().await.undeleted);
+    let stored = house.stored_id();
+    assert!(phone.catcher.look().await.is_ok());
+    assert_eq!(house.stored_id(), stored);
+    assert_eq!(phone.catcher.state().await, FINE);
+}
+
+/// Turning off waits for something long in the lane, and another device turns it on again
+/// meanwhile: its new stored device is not taken for the old one.
+#[tokio::test(flavor = "multi_thread")]
+async fn turned_on_again_elsewhere_while_turning_off_waits_it_stays_on() {
+    let house = House::open().await;
+    let (phone, recovery_key) = house.first().await;
+    phone.turns_on(&recovery_key).await;
+    let other = house.another("SECOND", &recovery_key).await;
+    let busy = other.catcher.lane().await;
+    let turning_off = {
+        let catcher = other.catcher.clone();
+        tokio::spawn(async move { catcher.handle(CatchCmd::Off).await })
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while house.copies() > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the secret is emptied at once");
+    phone.turns_on(&recovery_key).await;
+    let stored = house.stored_id();
+    house.log();
+    drop(busy);
+    let outcome = turning_off.await.unwrap();
+    assert!(
+        matches!(&outcome, CatchOutcome::Failed(why) if why.contains("turned it on again")),
+        "{outcome:?}"
+    );
+    assert!(other.catcher.look().await.is_ok());
+    assert!(!house.log().contains(&"delete"));
+    assert_eq!(house.stored_id(), stored);
+    assert_eq!(phone.catcher.state().await, FINE);
+}
+
 /// Without this no other device could be told from one that never had it: a device on
 /// which it is off asks the server for nothing.
 #[tokio::test(flavor = "multi_thread")]
@@ -749,6 +890,143 @@ async fn a_new_recovery_key_without_the_stored_devices_key_is_asked_about_first(
     assert_eq!(phone.catcher.state().await, on(true, false, true, false));
 }
 
+/// A device that has the feature on and is asked for a new recovery key: with the key of
+/// the stored device, or (`anew`) without, so that it starts over.
+async fn before_a_new_recovery_key(house: &House, anew: bool) -> Phone {
+    let (phone, recovery_key) = house.first().await;
+    phone.turns_on(&recovery_key).await;
+    if anew {
+        house.another("SECOND", &recovery_key).await
+    } else {
+        phone
+    }
+}
+
+/// While the new recovery key is made nobody holds the lane, and another device may turn
+/// the feature off at any moment of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn turned_off_while_a_new_recovery_key_is_made_it_stays_off() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum When {
+        BeforeTheSecretIsLocked,
+        RightAfterThat,
+        BeforeTheRest,
+    }
+    for when in [
+        When::BeforeTheSecretIsLocked,
+        When::RightAfterThat,
+        When::BeforeTheRest,
+    ] {
+        for anew in [false, true] {
+            let at = format!("{when:?}, anew: {anew}");
+            let house = House::open().await;
+            let phone = before_a_new_recovery_key(&house, anew).await;
+            let turned_off = || {
+                house
+                    .state()
+                    .account
+                    .insert(SECRET.to_owned(), json!({ "encrypted": {} }));
+            };
+            let before = phone.catcher.before_new_key().await.unwrap();
+            let RecoveryOutcome::Done { key: new, .. } = reset_key(&phone.client).await else {
+                panic!("no new recovery key");
+            };
+            match when {
+                When::BeforeTheSecretIsLocked => turned_off(),
+                When::RightAfterThat => house.trouble(Trouble {
+                    turned_off_after: true,
+                    ..Trouble::default()
+                }),
+                When::BeforeTheRest => {}
+            }
+            house.log();
+            let (locked, rest) = phone.catcher.after_new_key(&new, before).await;
+            assert!(locked, "nothing is left that the old one opens: {at}");
+            if when == When::BeforeTheSecretIsLocked {
+                assert!(house.log().is_empty(), "{at}");
+            }
+            if when == When::BeforeTheRest {
+                assert!(house.secret_with(&new).is_some(), "{at}");
+                turned_off();
+            }
+            house.log();
+            phone.catcher.finish(rest.unwrap()).await;
+            let log = house.log();
+            assert!(!log.contains(&"secret") && !log.contains(&"create"), "{at}");
+            assert_eq!(house.copies(), 0, "{at}");
+            assert_eq!(phone.catcher.state().await, Catching::Off, "{at}");
+            let own_key = phone.catcher.own_key().await.ok().flatten();
+            assert!(own_key.is_none(), "{at}");
+            // Emptied where there is a key for it; what others lock is theirs to delete.
+            assert_eq!(house.stored_id().is_some(), anew, "{at}");
+        }
+    }
+}
+
+/// Turned off and on again elsewhere before the rest is done: the secret and the stored
+/// device are another device's by now.
+#[tokio::test(flavor = "multi_thread")]
+async fn turned_off_and_on_again_elsewhere_a_new_recovery_key_takes_nothing_from_it() {
+    for anew in [false, true] {
+        let house = House::open().await;
+        let phone = before_a_new_recovery_key(&house, anew).await;
+        let before = phone.catcher.before_new_key().await.unwrap();
+        let RecoveryOutcome::Done { key: new, .. } = reset_key(&phone.client).await else {
+            panic!("no new recovery key");
+        };
+        let (locked, rest) = phone.catcher.after_new_key(&new, before).await;
+        assert!(locked);
+        let other = house.another("THIRD", &new).await;
+        turned_off_elsewhere(&house);
+        other.turns_on(&new).await;
+        let (there, stored) = (secret(&house), house.stored_id());
+        house.log();
+        phone.catcher.finish(rest.unwrap()).await;
+        assert!(house.log().is_empty(), "anew: {anew}");
+        assert_eq!(secret(&house), there);
+        assert_eq!(house.stored_id(), stored);
+        // Its own copy is not that one's: it says so, and asks for the recovery key.
+        assert_eq!(phone.catcher.state().await, on(true, false, true, false));
+        assert_eq!(other.catcher.state().await, FINE);
+    }
+}
+
+/// On this device nothing falls between the look at the secret and the writing of it: a
+/// turning off that is asked for just then has the last word.
+#[tokio::test(flavor = "multi_thread")]
+async fn turned_off_here_while_the_secret_is_being_locked_it_stays_off() {
+    for anew in [false, true] {
+        let house = House::open().await;
+        let phone = before_a_new_recovery_key(&house, anew).await;
+        let before = phone.catcher.before_new_key().await.unwrap();
+        let RecoveryOutcome::Done { key: new, .. } = reset_key(&phone.client).await else {
+            panic!("no new recovery key");
+        };
+        house.trouble(Trouble {
+            slow_secret: true,
+            ..Trouble::default()
+        });
+        let asked = house.asked();
+        let turning_off = async {
+            // The secret was asked for, and the answer is on its way.
+            while house.asked() == asked {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            phone.catcher.handle(CatchCmd::Off).await
+        };
+        let locking = async {
+            let (_, rest) = phone.catcher.after_new_key(&new, before).await;
+            phone.catcher.finish(rest.unwrap()).await;
+        };
+        let (outcome, ()) = tokio::join!(turning_off, locking);
+        assert!(matches!(outcome, CatchOutcome::Off), "{outcome:?}");
+        assert_eq!(house.copies(), 0, "anew: {anew}");
+        assert_eq!(phone.catcher.state().await, Catching::Off);
+        assert_eq!(house.stored_id(), None);
+        assert!(phone.catcher.own_key().await.ok().flatten().is_none());
+    }
+}
+
 /// Another app made a new recovery key and left the secret under the old one.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_secret_left_under_an_earlier_recovery_key_is_said_and_put_right_with_the_new_one() {
@@ -887,6 +1165,97 @@ async fn a_key_known_not_to_be_the_accounts_only_empties() {
     assert!(phone.reads(&second).await);
     assert_eq!(phone.catcher.state().await, FINE);
     opens_with_the_accounts_key(&house, &phone, &recovery_key).await;
+}
+
+/// Another device deletes the stored device while it is being emptied. None is made in that
+/// moment (it may have been turned off), and the user hears that nothing is caught.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stored_device_that_is_taken_away_meanwhile_is_not_said_to_be_on() {
+    for with_its_own in [false, true] {
+        let house = House::open().await;
+        let (phone, recovery_key, message) = if with_its_own {
+            with_a_key_of_its_own(&house).await
+        } else {
+            let (first, recovery_key) = house.first().await;
+            first.turns_on(&recovery_key).await;
+            let message = Sender::new().await.writes(&house, "!room:localhost").await;
+            let phone = house.another("SECOND", &recovery_key).await;
+            (phone, recovery_key, message)
+        };
+        house.trouble(Trouble {
+            taken_away: true,
+            ..Trouble::default()
+        });
+        house.log();
+        let outcome = phone
+            .catcher
+            .handle(CatchCmd::On {
+                key: recovery_key.clone(),
+                may_lose: false,
+            })
+            .await;
+        let at = format!("a key of its own: {with_its_own}");
+        assert!(
+            matches!(&outcome, CatchOutcome::Failed(why) if why == GONE),
+            "{at}: {outcome:?}"
+        );
+        assert!(phone.reads(&message).await, "{at}");
+        assert!(!house.log().contains(&"create"), "{at}");
+        // Only a key that is known to be the account's makes another one by itself.
+        let sure = !with_its_own;
+        assert_eq!(phone.catcher.state().await, on(false, sure, true, false));
+        assert_eq!(phone.catcher.look().await.is_ok(), sure, "{at}");
+        assert_eq!(house.stored_id().is_some(), sure, "{at}");
+        house.trouble(Trouble::default());
+        phone.turns_on(&recovery_key).await;
+        assert_eq!(phone.catcher.state().await, FINE, "{at}");
+        opens_with_the_accounts_key(&house, &phone, &recovery_key).await;
+        // Trying again by hand says the same.
+        house.trouble(Trouble {
+            taken_away: true,
+            ..Trouble::default()
+        });
+        let outcome = phone.catcher.handle(CatchCmd::Again).await;
+        assert!(
+            matches!(&outcome, CatchOutcome::Failed(why) if why == GONE),
+            "{at}: {outcome:?}"
+        );
+    }
+}
+
+/// Turned off by another device while it is being turned on here.
+#[tokio::test(flavor = "multi_thread")]
+async fn turned_off_elsewhere_while_it_is_turned_on_it_is_said_to_be_off() {
+    for trouble in [
+        Trouble {
+            turned_off_after: true,
+            ..Trouble::default()
+        },
+        Trouble {
+            turned_off_meanwhile: true,
+            ..Trouble::default()
+        },
+    ] {
+        let house = House::open().await;
+        let (phone, recovery_key) = house.first().await;
+        if trouble.turned_off_meanwhile {
+            // (While what a stored device holds is read, so one has to be there.)
+            phone.turns_on(&recovery_key).await;
+        }
+        house.trouble(trouble);
+        let outcome = phone
+            .catcher
+            .handle(CatchCmd::On {
+                key: recovery_key.clone(),
+                may_lose: false,
+            })
+            .await;
+        assert!(
+            matches!(&outcome, CatchOutcome::Failed(why) if why == OFF_MEANWHILE),
+            "{outcome:?}"
+        );
+        assert_eq!(phone.catcher.state().await, Catching::Off);
+    }
 }
 
 async fn opens_with_the_accounts_key(house: &House, phone: &Phone, recovery_key: &RecoveryKey) {
