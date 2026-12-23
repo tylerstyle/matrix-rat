@@ -741,11 +741,12 @@ mod tests {
         h1.send(MatrixCmd::Manage(ManageCmd::Invite {
             room_id: room_id.clone(),
             user_id: bob_id.clone(),
+            share: true,
         }));
         tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 match ev1.recv().await.expect("worker stopped") {
-                    MatrixEvent::Manage(ManageEvent::Done {
+                    MatrixEvent::Manage(ManageEvent::Invited {
                         change: crate::matrix::Change::Invite,
                         result,
                         ..
@@ -792,11 +793,12 @@ mod tests {
         h1.send(MatrixCmd::Manage(ManageCmd::Invite {
             room_id: room2_id.clone(),
             user_id: bob_id.clone(),
+            share: true,
         }));
         tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 match ev1.recv().await.expect("worker stopped") {
-                    MatrixEvent::Manage(ManageEvent::Done {
+                    MatrixEvent::Manage(ManageEvent::Invited {
                         change: crate::matrix::Change::Invite,
                         result,
                         ..

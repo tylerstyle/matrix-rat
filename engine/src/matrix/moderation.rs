@@ -1442,6 +1442,11 @@ mod tests {
                     {
                         return result;
                     }
+                    MatrixEvent::Manage(ManageEvent::Invited { change, result, .. })
+                        if change == expected =>
+                    {
+                        return result.map(|_| ()).map_err(|failed| failed.text);
+                    }
                     MatrixEvent::Error(err) => panic!("{err}"),
                     _ => {}
                 }
@@ -1622,6 +1627,7 @@ mod tests {
         alice.send(MatrixCmd::Manage(ManageCmd::Invite {
             room_id: room_id.to_owned(),
             user_id: bob_id.to_owned(),
+            share: true,
         }));
         wait_done(alice_events, Change::Invite).await.unwrap();
         let rid = <&RoomId>::try_from(room_id).unwrap();
@@ -1716,6 +1722,7 @@ mod tests {
             h_a.send(MatrixCmd::Manage(ManageCmd::Invite {
                 room_id: room_id.clone(),
                 user_id: bob_id.clone(),
+                share: true,
             }));
             wait_done(&mut ev_a, Change::Invite).await.unwrap();
 
@@ -2256,6 +2263,7 @@ mod tests {
             h_a.send(MatrixCmd::Manage(ManageCmd::Invite {
                 room_id: room_id.clone(),
                 user_id: bob_id.clone(),
+                share: true,
             }));
             wait_done(&mut ev_a, Change::Invite).await.unwrap();
             tokio::time::timeout(Duration::from_secs(60), async {

@@ -1782,10 +1782,18 @@ mod tests {
         // The room list knows no spaces; that does not close the form.
         app.on_matrix(MatrixEvent::Rooms(vec![room(RATS, "Rats")]));
         assert!(matches!(app.modal, Some(Modal::New(_))));
-        sent(&mut commands);
+        // A space has no messages to say anything of.
+        assert!(
+            !described(&mut commands)
+                .iter()
+                .any(|command| command.starts_with("PastMessages"))
+        );
         type_text(&mut app, "@bob:example.org");
         app.on_event(key(KeyCode::Enter));
-        assert_eq!(described(&mut commands), [format!("Invite({SPACE})")]);
+        assert_eq!(
+            described(&mut commands),
+            [format!("Invite({SPACE}, share: false)")]
+        );
     }
 
     #[test]

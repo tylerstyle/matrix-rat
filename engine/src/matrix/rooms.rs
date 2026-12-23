@@ -2450,7 +2450,7 @@ impl Timelines {
                 Ok(room) => {
                     let left = self.left.clone();
                     self.spawn("Could not join", async move {
-                        room.join().await.sdk()?;
+                        super::invite::join(&room).await.sdk()?;
                         // In it: no longer a room that was left. Only now: until the join
                         // went through, one left here stays as gone as it was.
                         left.clear(room.room_id());
@@ -13133,10 +13133,11 @@ mod tests {
             alice.manage(ManageCmd::Invite {
                 room_id: room_id.clone(),
                 user_id: bob.user_id.clone(),
+                share: true,
             });
             tokio::time::timeout(Duration::from_secs(30), async {
                 loop {
-                    if let Some(MatrixEvent::Manage(ManageEvent::Done { .. })) =
+                    if let Some(MatrixEvent::Manage(ManageEvent::Invited { .. })) =
                         alice.events.recv().await
                     {
                         break;
@@ -13786,10 +13787,11 @@ mod tests {
             alice.manage(ManageCmd::Invite {
                 room_id: room_id.clone(),
                 user_id: bob_user_id.clone(),
+                share: true,
             });
             tokio::time::timeout(Duration::from_secs(30), async {
                 loop {
-                    if let Some(MatrixEvent::Manage(ManageEvent::Done { .. })) =
+                    if let Some(MatrixEvent::Manage(ManageEvent::Invited { .. })) =
                         alice.events.recv().await
                     {
                         break;

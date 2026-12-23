@@ -23,6 +23,7 @@ mod emotes;
 #[cfg(any(test, feature = "fuzzing"))]
 pub(crate) mod fuzzing;
 mod identity;
+mod invite;
 #[cfg(not(target_family = "wasm"))]
 mod keyring;
 mod keywords;
@@ -101,6 +102,7 @@ pub use emotes::EmotePack;
 pub(crate) use emotes::clean_shortcode;
 pub use emotes::{CustomEmoji, EmoteCatalog, MAX_SHORTCODE_LEN, StickerItem, is_valid_mxc};
 pub use identity::{IdentityCmd, IdentityEvent, Watch as IdentityWatch};
+pub use invite::{InviteFailed, PastMessages, PastShared};
 pub use recovery::{RecoveryKey, RecoveryOutcome};
 // For `crate::logsafe`, which turns it into a word for the log.
 #[cfg(not(target_family = "wasm"))]

@@ -3699,9 +3699,10 @@ mod tests {
             handle.send(MatrixCmd::Manage(ManageCmd::Invite {
                 room_id: room_id.clone(),
                 user_id: bob_id.clone(),
+                share: true,
             }));
             recv_until(&mut events, "invite bob", |e| match e {
-                MatrixEvent::Manage(ManageEvent::Done {
+                MatrixEvent::Manage(ManageEvent::Invited {
                     change: Change::Invite,
                     result,
                     ..

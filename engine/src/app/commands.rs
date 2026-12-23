@@ -404,12 +404,16 @@ impl App {
                 } else {
                     Stage::Direct
                 };
-                // The form, filled in and sent as if typed there: it checks what it
-                // checks there, shows progress, and keeps a mistake to correct.
+                // The form, filled in: it checks what it checks there, shows progress, and
+                // keeps a mistake to correct. A chat is opened as if typed there. An
+                // invitation waits for one more Enter: the form says what of the room's past
+                // goes along, which cannot be taken back.
                 self.open_new_with(stage, |popup| {
                     popup.user.set(person.user_id.as_str());
                 });
-                self.submit_new();
+                if stage == Stage::Direct {
+                    self.submit_new();
+                }
                 Ok(false)
             }
             RoomCommand::Kick | RoomCommand::Ban | RoomCommand::Unban => {
@@ -1193,9 +1197,40 @@ mod tests {
         fn invite_and_direct_chats_go_through_their_forms() {
             let (mut app, mut commands) = connected(false);
             run(&mut app, "/invite @dave:example.org");
+            // Filled in, and not sent before the form has said what of the past goes along
+            // and Enter was pressed on that.
+            let asked = sent(&mut commands);
+            assert!(
+                !asked
+                    .iter()
+                    .any(|command| matches!(command, MatrixCmd::Manage(ManageCmd::Invite { .. })))
+            );
+            let request = asked
+                .iter()
+                .find_map(|command| match command {
+                    MatrixCmd::Manage(ManageCmd::PastMessages { request, room_id })
+                        if room_id == ROOM =>
+                    {
+                        Some(*request)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            assert!(matches!(
+                &app.modal,
+                Some(Modal::New(popup))
+                    if popup.busy.is_none() && popup.user.as_str() == "@dave:example.org"
+            ));
+            app.on_matrix(crate::matrix::MatrixEvent::Manage(
+                crate::matrix::ManageEvent::PastMessages {
+                    request,
+                    past: crate::matrix::PastMessages::Shareable,
+                },
+            ));
+            app.on_event(key(KeyCode::Enter));
             assert!(sent(&mut commands).iter().any(|command| matches!(
                 command,
-                MatrixCmd::Manage(ManageCmd::Invite { room_id, user_id })
+                MatrixCmd::Manage(ManageCmd::Invite { room_id, user_id, share: true })
                     if room_id == ROOM && user_id == "@dave:example.org"
             )));
             assert!(matches!(&app.modal, Some(Modal::New(popup)) if popup.busy.is_some()));

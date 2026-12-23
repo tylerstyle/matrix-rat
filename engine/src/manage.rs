@@ -429,6 +429,67 @@ impl Stage {
     }
 }
 
+/// Said when an invitation is sent off before it is known what it would share.
+pub const PAST_NOT_YET: &str =
+    "Still checking what they can read of the past. Try again in a moment.";
+
+/// What someone invited can read of what was written before; `share`: whether they are to
+/// be sent the keys, where that is the user's to say.
+fn past_note(past: crate::matrix::PastMessages, share: bool) -> &'static str {
+    use crate::matrix::PastMessages;
+    match past {
+        PastMessages::Shareable if share => "They can read what was written before they came.",
+        PastMessages::Shareable => "They can read only what is written from now on.",
+        PastMessages::Open => {
+            "They can read what was written before they came: this room is not encrypted."
+        }
+        PastMessages::FromInvite => {
+            "This room shows them only what is written after the invitation."
+        }
+        PastMessages::FromJoin => "This room shows them only what is written after they join.",
+        PastMessages::NoCrossSigning => {
+            "They can read only what is written from now on: sharing past messages takes \
+             cross-signing keys, which your account does not have yet."
+        }
+        PastMessages::Unverified => {
+            "They can read only what is written from now on: to share past messages, verify \
+             this device first."
+        }
+        PastMessages::Unknown => {
+            "What they can read of the past could not be found out. No keys to past messages \
+             are sent."
+        }
+    }
+}
+
+/// What the user is told of an invitation that went out: `accepted` a request to join, or
+/// sent of their own accord.
+pub fn invited_text(accepted: bool, past: crate::matrix::PastShared) -> &'static str {
+    use crate::matrix::PastShared;
+    match (accepted, past) {
+        (false, PastShared::Given) => "Invitation sent · past messages shared",
+        (false, PastShared::NoVerifiedDevice) => {
+            "Invitation sent · past messages not shared: they have no verified device"
+        }
+        (false, PastShared::Unsure) => {
+            "Invitation sent · past messages shared, if they have a verified device"
+        }
+        (false, PastShared::No) => "Invitation sent",
+        (true, PastShared::Given) => "Join request accepted · past messages shared",
+        (true, PastShared::NoVerifiedDevice) => {
+            "Join request accepted · past messages not shared: they have no verified device"
+        }
+        (true, PastShared::Unsure) => {
+            "Join request accepted · past messages shared, if they have a verified device"
+        }
+        (true, PastShared::No) => "Join request accepted",
+    }
+}
+
+/// Said when past messages were to be shared and the room turned out not to allow it any
+/// more: its settings can change while the popup is open.
+pub const INVITED_WITHOUT: &str = "Invitation sent · past messages could not be shared";
+
 /// Action button inside the Room Preview screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreviewButton {
@@ -556,6 +617,17 @@ pub struct NewPopup {
     pub room: Option<(String, String)>,
     /// That room is a space.
     pub into_space: bool,
+    /// What someone invited to that room can read of its past, once the worker has said;
+    /// never asked of a space, which has no messages.
+    pub past: Option<crate::matrix::PastMessages>,
+    /// Number of the request for [`Self::past`].
+    pub past_request: Option<u64>,
+    /// Send the keys to past messages along. On, as the room's own setting says, until the
+    /// user turns it off.
+    pub share_past: bool,
+    /// The person whose invitation is awaited: an answer about someone invited before,
+    /// from a popup closed since, is not this one's.
+    pub inviting: Option<String>,
     /// Number of the request whose answer is awaited; answers to others are not ours.
     pub request: Option<u64>,
     /// Type-ahead user search matches shown under the user ID field.
@@ -629,6 +701,9 @@ impl NewPopup {
     pub const EXTRA: usize = 3;
     pub const BUTTON: usize = 4;
 
+    /// The switch for past messages of an invitation, under the field for the person.
+    pub const SHARE: usize = 1;
+
     pub const DIR_SEARCH: usize = 0;
     pub const DIR_SERVER: usize = 1;
 
@@ -648,6 +723,10 @@ impl NewPopup {
             error: None,
             room: None,
             into_space: false,
+            past: None,
+            past_request: None,
+            share_past: true,
+            inviting: None,
             request: None,
             user_results: Vec::new(),
             user_selected: None,
@@ -683,7 +762,8 @@ impl NewPopup {
             Stage::Create | Stage::CreateSpace => Self::BUTTON + 1,
             Stage::Browse => 2,
             Stage::Preview => usize::from(self.preview_has_reason()) + self.preview_buttons().len(),
-            Stage::Direct | Stage::Invite => 1,
+            Stage::Direct => 1,
+            Stage::Invite => 1 + usize::from(self.share_offered()),
         }
     }
 
@@ -726,9 +806,45 @@ impl NewPopup {
         match (self.stage, slot) {
             (Stage::Create | Stage::CreateSpace, Self::ACCESS) => self.public = !self.public,
             (Stage::Create, Self::EXTRA) if !self.public => self.encrypted = !self.encrypted,
+            (Stage::Invite, Self::SHARE) if self.share_offered() => {
+                self.share_past = !self.share_past;
+                // What failed was failing to share: not the news any more.
+                self.error = None;
+            }
             _ => return false,
         }
         true
+    }
+
+    /// Whether the user has a say in sharing past messages with the person invited.
+    pub fn share_offered(&self) -> bool {
+        self.stage == Stage::Invite && self.past == Some(crate::matrix::PastMessages::Shareable)
+    }
+
+    /// What the person invited will be able to read of the past, in a line for the popup.
+    pub fn past_note(&self) -> Option<&'static str> {
+        if self.stage != Stage::Invite {
+            return None;
+        }
+        match self.past {
+            Some(past) => Some(past_note(past, self.share_past)),
+            None => self
+                .past_request
+                .map(|_| "Checking what they can read of the past…"),
+        }
+    }
+
+    /// The worker's answer to `request`.
+    pub fn answer_past(&mut self, request: u64, past: crate::matrix::PastMessages) {
+        if self.past_request != Some(request) {
+            return;
+        }
+        self.past = Some(past);
+        // "Still checking" is over.
+        if self.busy.is_none() && self.error.as_deref() == Some(PAST_NOT_YET) {
+            self.error = None;
+        }
+        self.focus = self.focus.min(self.slots() - 1);
     }
 
     /// Whether the slot can take the cursor: a private space has nothing to say in
