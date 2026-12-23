@@ -33,9 +33,9 @@ use super::blurhash::Previews;
 use super::halfblocks::HalfblockGrid;
 use super::{
     BROWSER_MAX_DECODE_SIDE, BROWSER_THUMBNAIL_PIXELS, BlurHash, DecodeLimits, Decoded,
-    EMOTE_CELLS, EMOTE_IN_FLIGHT, Graphics, MAX_COLS, MAX_ROWS, Pixels, Protocol, Request,
-    STICKER_MAX_CELLS, Slot, THUMBNAIL_PIXELS, UNKNOWN_CELLS, browser_bitmap_target,
-    browser_skip_download_reason, demo_picture, fit_cells, inline_limit,
+    EMOTE_IN_FLIGHT, Graphics, MAX_COLS, MAX_ROWS, Pixels, Protocol, Request, STICKER_MAX_CELLS,
+    Slot, THUMBNAIL_PIXELS, UNKNOWN_CELLS, browser_bitmap_target, browser_skip_download_reason,
+    demo_picture, fit_cells, inline_limit,
 };
 use crate::app::OsRequest;
 use crate::model::{DEMO_IMAGE, ImageInfo, ImageSource};
@@ -84,9 +84,12 @@ const AVATAR_DIRECT_MAX_SIDE: u32 = 512;
 /// [`ImageStore::avatar`]), and one more is spare. Frames that draw it at more sizes
 /// keep them all, until two frames in a row draw fewer.
 const AVATAR_SIZES: usize = 3;
-/// Custom emoji pictures kept natively; at 64x64 each that is some 4 MB at the very most.
-/// Custom emoji are kitty-only (`emote_pictures()` is false in the browser).
+/// Custom emoji pictures kept natively, and the memory they may take together with what
+/// was made of them for the terminal: 128 of the largest (128x128), or all 256 of the
+/// usual smaller ones. Those on screen always stay. Custom emoji are kitty-only
+/// (`emote_pictures()` is false in the browser).
 const EMOTE_ENTRIES: usize = 256;
+const EMOTE_BYTES: usize = 8 * 1024 * 1024;
 /// Sizes remembered for pictures whose message did not state one.
 const LEARNED_ENTRIES: usize = 4096;
 /// A request the worker never answered (it restarted) may be made again after this.
@@ -411,7 +414,7 @@ enum Target {
     Inline(String),
     Viewer,
     Avatar(String, (u16, u16)),
-    Emote(String),
+    Emote(String, (u16, u16)),
 }
 
 /// A small picture by its `mxc://` address: a room's or a person's picture, or a
@@ -433,6 +436,19 @@ impl Small {
         self.state = SmallState::Failed {
             retry_at: Instant::now() + retry_wait(self.failures),
         };
+    }
+
+    /// The memory its pixels take, and what was made of them for the terminal.
+    fn bytes(&self) -> usize {
+        match &self.state {
+            SmallState::Ready { pixels, encoded } => {
+                pixels.as_bytes().len() + encoded.iter().map(|made| made.bytes).sum::<usize>()
+            }
+            SmallState::Loading { .. }
+            | SmallState::Failed { .. }
+            | SmallState::RetryLater { .. }
+            | SmallState::BrowserReady { .. } => 0,
+        }
     }
 
     /// Asked for, and not given up on: the worker may still answer.
@@ -628,7 +644,7 @@ enum SmallState {
     Ready {
         pixels: Pixels,
         /// One for each size it is drawn at, the one drawn last at the end. A custom
-        /// emoji has the one size; a room picture can have more.
+        /// emoji has three at most (in a line, and big in two or three rows).
         encoded: Vec<Encoded>,
     },
     /// Browser-native avatar backed by header-checked compressed bytes in
@@ -2238,15 +2254,16 @@ impl ImageStore {
                     pixels: decoded.pixels,
                     encoded: Vec::new(),
                 };
+                self.evict_emotes();
             }
             // The name stays where it is, and the picture is tried again later.
             Err(_) => small.fail(),
         }
     }
 
-    /// A custom emoji's picture ready to draw into its two cells, if it is there.
-    /// `covered` as for [`ImageStore::inline`].
-    pub fn emote(&mut self, url: &str, covered: bool) -> Option<&mut Encoded> {
+    /// A custom emoji's picture ready to draw into `cells`, if it is there: two cells in
+    /// a line of text, more for one drawn big. `covered` as for [`ImageStore::inline`].
+    pub fn emote(&mut self, url: &str, cells: (u16, u16), covered: bool) -> Option<&mut Encoded> {
         if !self.is_kitty() {
             return None;
         }
@@ -2254,7 +2271,7 @@ impl ImageStore {
         let frame = self.frame;
         let missing = matches!(
             &self.emotes.get(url)?.state,
-            SmallState::Ready { encoded, .. } if encoded.is_empty()
+            SmallState::Ready { encoded, .. } if encoded.iter().all(|made| made.size != cells)
         );
         let id = if missing && !covered {
             self.fresh_id()
@@ -2273,15 +2290,22 @@ impl ImageStore {
             if covered {
                 return None;
             }
-            encoded.extend(encode_emote(pixels, graphics, id, EMOTE_CELLS));
+            encoded.extend(encode_emote(pixels, graphics, id, cells));
+            // What was made counts too. This emoji stays: it is drawn in this frame.
+            self.evict_emotes();
         }
+        let SmallState::Ready { encoded, .. } = &mut self.emotes.get_mut(url)?.state else {
+            return None;
+        };
         encoded
-            .first_mut()
+            .iter_mut()
+            .find(|made| made.size == cells)
             .filter(|encoded| encoded.shown || !covered)
     }
 
-    pub fn sent_emote(&mut self, url: &str, x: u16, y: u16) {
-        self.unverified.push((Target::Emote(url.to_owned()), x, y));
+    pub fn sent_emote(&mut self, url: &str, cells: (u16, u16), x: u16, y: u16) {
+        self.unverified
+            .push((Target::Emote(url.to_owned(), cells), x, y));
     }
 
     /// Whether a custom emoji's data was painted over at this cell in the last frame,
@@ -2295,10 +2319,12 @@ impl ImageStore {
         std::mem::take(&mut self.redraw)
     }
 
-    /// Keeps the custom emoji pictures within their limit, dropping those unseen for
+    /// Keeps the custom emoji pictures within their limits, dropping those unseen for
     /// longest. One on its way stays, or more than [`EMOTE_IN_FLIGHT`] could be.
     fn evict_emotes(&mut self) {
-        while self.emotes.len() > EMOTE_ENTRIES {
+        while self.emotes.len() > EMOTE_ENTRIES
+            || self.emotes.values().map(Small::bytes).sum::<usize>() > EMOTE_BYTES
+        {
             let oldest = self
                 .emotes
                 .iter()
@@ -2903,13 +2929,13 @@ impl ImageStore {
                         Self::settle_one(&mut self.garbage, encoded, *cells, kept);
                     }
                 }
-                Target::Emote(url) => {
+                Target::Emote(url, cells) => {
                     if let Some(Small {
                         state: SmallState::Ready { encoded, .. },
                         ..
                     }) = self.emotes.get_mut(url)
                     {
-                        Self::settle_one(&mut self.garbage, encoded, EMOTE_CELLS, kept);
+                        Self::settle_one(&mut self.garbage, encoded, *cells, kept);
                         if !kept {
                             emote_lost = true;
                             self.emotes_painted_over.push((x, y));
@@ -3289,6 +3315,7 @@ pub fn reconcile_oriented_size(original: (u32, u32), bitmap_size: (u32, u32)) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::images::EMOTE_CELLS;
     use crate::images::decode_avatar;
     use crate::images::testing::*;
     use std::io::Cursor;
@@ -3989,7 +4016,7 @@ mod tests {
         store.request_emote(bad);
         assert_eq!(store.take_emote_requests().len(), 2);
         assert!(!store.emote_ready(good));
-        assert!(store.emote(good, false).is_none());
+        assert!(store.emote(good, EMOTE_CELLS, false).is_none());
 
         let before = store.emote_rev;
         store.on_emote(bad, Err("could not be loaded".into()));
@@ -4003,15 +4030,15 @@ mod tests {
         assert!(store.emote_rev > before);
         assert!(store.emote_ready(good));
         // Nothing new is sent to the terminal while a popup may cover it.
-        assert!(store.emote(good, true).is_none());
-        let encoded = store.emote(good, false).unwrap();
+        assert!(store.emote(good, EMOTE_CELLS, true).is_none());
+        let encoded = store.emote(good, EMOTE_CELLS, false).unwrap();
         assert_eq!(encoded.size, EMOTE_CELLS);
         // The whole box, 2x10 by 20 pixels, transparent where the picture is not.
         assert_eq!(encoded.bytes, 20 * 20 * 4);
         assert!(!encoded.shown);
-        store.sent_emote(good, 4, 2);
+        store.sent_emote(good, EMOTE_CELLS, 4, 2);
         store.verify(|x, y| (x, y) == (4, 2));
-        assert!(store.emote(good, true).unwrap().shown);
+        assert!(store.emote(good, EMOTE_CELLS, true).unwrap().shown);
 
         // A late or unasked-for answer changes nothing.
         let rev = store.emote_rev;
@@ -4037,8 +4064,8 @@ mod tests {
         // The copy at (2, 3) carries the data, and something drawn later in the frame
         // goes over it: the picture is freed, and the frame is to be drawn again.
         assert!(!store.emote_painted_over(2, 3));
-        assert!(store.emote(url, false).is_some());
-        store.sent_emote(url, 2, 3);
+        assert!(store.emote(url, EMOTE_CELLS, false).is_some());
+        store.sent_emote(url, EMOTE_CELLS, 2, 3);
         store.verify(|_, _| false);
         assert!(store.take_redraw());
         assert!(!store.take_redraw());
@@ -4047,9 +4074,9 @@ mod tests {
         // Then that cell is passed over, and the copy at (10, 5) carries it.
         store.begin_frame();
         assert!(store.emote_painted_over(2, 3));
-        assert!(store.emote(url, true).is_none());
-        assert!(!store.emote(url, false).unwrap().shown);
-        store.sent_emote(url, 10, 5);
+        assert!(store.emote(url, EMOTE_CELLS, true).is_none());
+        assert!(!store.emote(url, EMOTE_CELLS, false).unwrap().shown);
+        store.sent_emote(url, EMOTE_CELLS, 10, 5);
         store.verify(|x, y| (x, y) == (10, 5));
         assert!(!store.take_redraw());
         assert!(!store.emote_painted_over(2, 3));
@@ -4058,7 +4085,7 @@ mod tests {
         // freed again, and no frame asks for another.
         for _ in 0..3 {
             store.begin_frame();
-            assert!(store.emote(url, false).unwrap().shown);
+            assert!(store.emote(url, EMOTE_CELLS, false).unwrap().shown);
             store.verify(|_, _| false);
             assert!(!store.take_redraw());
             assert!(store.cleanup_sequence(false).is_empty());
@@ -4073,7 +4100,7 @@ mod tests {
             let url = format!("mxc://x/e{n}");
             store.request_emote(&url);
             store.on_emote(&url, Ok(decoded(64, 64)));
-            assert!(store.emote(&url, false).is_some());
+            assert!(store.emote(&url, EMOTE_CELLS, false).is_some());
         }
         assert_eq!(store.emotes.len(), EMOTE_ENTRIES);
         // The oldest are gone, their copies in the terminal are freed, and room
@@ -4082,6 +4109,89 @@ mod tests {
         assert!(store.emote_ready(&format!("mxc://x/e{}", EMOTE_ENTRIES + 19)));
         assert_eq!(store.cleanup_sequence(false).matches("a=d,d=I").count(), 20);
         assert!(store.entries.is_empty() && store.avatars.is_empty());
+    }
+
+    /// In a line of text, and big in two or three rows: each is made once, all of them
+    /// stay while they are drawn, and all go with the picture.
+    #[test]
+    fn a_custom_emoji_is_made_for_each_size_it_is_drawn_at() {
+        let mut store = ImageStore::new(kitty());
+        let url = "mxc://x/blob";
+        store.request_emote(url);
+        store.on_emote(url, Ok(decoded(128, 128)));
+        let sizes = [EMOTE_CELLS, (4, 2), (6, 3)];
+        for _ in 0..3 {
+            store.begin_frame();
+            for cells in sizes {
+                let made = store.emote(url, cells, false).unwrap();
+                assert_eq!(made.size, cells);
+                let pixels = usize::from(cells.0) * 10 * usize::from(cells.1) * 20;
+                assert_eq!(made.bytes, pixels * 4);
+                if !made.shown {
+                    store.sent_emote(url, cells, cells.0, cells.1);
+                }
+            }
+            store.verify(|_, _| true);
+        }
+        // Each was sent once, and is told apart from the others when it is painted over.
+        assert!(
+            sizes
+                .iter()
+                .all(|cells| store.emote(url, *cells, true).is_some())
+        );
+        store.begin_frame();
+        let small = store.emotes.get_mut(url).unwrap();
+        let SmallState::Ready { encoded, .. } = &mut small.state else {
+            panic!("the picture is there");
+        };
+        assert_eq!(encoded.len(), 3);
+        encoded[1].shown = false;
+        assert!(store.emote(url, (4, 2), false).is_some());
+        store.sent_emote(url, (4, 2), 7, 7);
+        store.verify(|_, _| false);
+        assert_eq!(store.cleanup_sequence(false).matches("a=d,d=I").count(), 1);
+        assert!(store.emote(url, EMOTE_CELLS, true).unwrap().shown);
+        assert!(store.emote(url, (6, 3), true).unwrap().shown);
+    }
+
+    /// Large ones are kept by the memory they take, not only by their number; those on
+    /// screen stay whatever they take.
+    #[test]
+    fn custom_emoji_pictures_have_a_limit_of_memory_too() {
+        let mut store = ImageStore::new(kitty());
+        let bytes = |store: &ImageStore| store.emotes.values().map(Small::bytes).sum::<usize>();
+        for n in 0..EMOTE_ENTRIES {
+            store.begin_frame();
+            let url = format!("mxc://x/e{n}");
+            store.request_emote(&url);
+            store.on_emote(&url, Ok(decoded(128, 128)));
+            for cells in [EMOTE_CELLS, (6, 3)] {
+                assert!(store.emote(&url, cells, false).is_some());
+            }
+            assert!(bytes(&store) <= EMOTE_BYTES, "{n}: {}", bytes(&store));
+        }
+        assert!(store.emotes.len() > 60, "{}", store.emotes.len());
+        assert!(store.emotes.len() < EMOTE_ENTRIES);
+        assert!(!store.emote_ready("mxc://x/e0"));
+        assert!(store.emote_ready(&format!("mxc://x/e{}", EMOTE_ENTRIES - 1)));
+
+        // More than fits, all in one frame: none of them is dropped.
+        let mut store = ImageStore::new(kitty());
+        store.begin_frame();
+        let urls: Vec<String> = (0..150).map(|n| format!("mxc://x/e{n}")).collect();
+        for url in &urls {
+            store.request_emote(url);
+            store.on_emote(url, Ok(decoded(128, 128)));
+            assert!(store.emote(url, EMOTE_CELLS, false).is_some());
+        }
+        assert!(bytes(&store) > EMOTE_BYTES);
+        assert!(urls.iter().all(|url| store.emote_ready(url)));
+        // The next frame that adds one drops those not on screen any more.
+        store.begin_frame();
+        store.request_emote("mxc://x/new");
+        store.on_emote("mxc://x/new", Ok(decoded(128, 128)));
+        assert!(store.emote("mxc://x/new", EMOTE_CELLS, false).is_some());
+        assert!(bytes(&store) <= EMOTE_BYTES);
     }
 
     #[test]

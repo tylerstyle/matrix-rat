@@ -582,9 +582,10 @@ pub fn browser_wasm_skip_download_reason(
 /// Room pictures are kept as squares of this size; they are shown in two cells (four
 /// by two in the room list with room previews), which is some 20 to 80 pixels each way.
 pub const AVATAR_PIXELS: (u32, u32) = (96, 96);
-/// Custom emoji are fetched as thumbnails no larger than this.
+/// Custom emoji are fetched as thumbnails no larger than this: enough for one drawn big
+/// (three rows, see `ui::jumbo`) on a screen with small pixels.
 #[cfg(any(not(target_family = "wasm"), test))]
-pub const EMOTE_PIXELS: (u32, u32) = (64, 64);
+pub const EMOTE_PIXELS: (u32, u32) = (128, 128);
 /// Columns and rows a custom emoji's picture takes in a line of text or on a reaction:
 /// the width of an ordinary emoji, so lines keep their layout.
 pub const EMOTE_CELLS: (u16, u16) = (2, 1);
