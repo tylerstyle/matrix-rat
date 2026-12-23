@@ -2548,7 +2548,7 @@ async fn close_held_index_for_good(
 /// What came of waiting on the login screen.
 enum LoginNext {
     /// A login: its session, and a note for the user if there is one.
-    Session(session::ActiveSession, Option<String>),
+    Session(Box<session::ActiveSession>, Option<String>),
     /// "Try again" after a start that could not open the saved session.
     Retry,
 }
@@ -2717,7 +2717,7 @@ impl Worker {
                     let first = browser_login_back(&self.events, false);
                     match self.wait_for_login(None, None, None, first).await {
                         None => return,
-                        Some(LoginNext::Session(active, notice)) => (active, notice),
+                        Some(LoginNext::Session(active, notice)) => (*active, notice),
                         Some(LoginNext::Retry) => continue,
                     }
                 }
@@ -2736,7 +2736,7 @@ impl Worker {
                     };
                     match self.wait_for_login(None, None, Some(hold), first).await {
                         None => return,
-                        Some(LoginNext::Session(active, notice)) => (active, notice),
+                        Some(LoginNext::Session(active, notice)) => (*active, notice),
                         // The restore again, from the start.
                         Some(LoginNext::Retry) => continue,
                     }
@@ -2768,7 +2768,7 @@ impl Worker {
                         .await
                     {
                         None => return,
-                        Some(LoginNext::Session(active, notice)) => (active, notice),
+                        Some(LoginNext::Session(active, notice)) => (*active, notice),
                         Some(LoginNext::Retry) => continue,
                     }
                 }
@@ -3325,7 +3325,7 @@ impl Worker {
                 Some(Ok((active, notice))) => {
                     #[cfg(not(target_family = "wasm"))]
                     client_slot.set(&active.client);
-                    return Some(LoginNext::Session(active, notice));
+                    return Some(LoginNext::Session(Box::new(active), notice));
                 }
                 Some(Err(err)) => {
                     tracing::warn!(why = %crate::logsafe::kind_any(&err), "login failed");
