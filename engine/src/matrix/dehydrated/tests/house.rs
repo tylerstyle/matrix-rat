@@ -1,0 +1,655 @@
+//! A homeserver for one account that remembers: its devices and signing keys, its account
+//! data, its key backup and the stored device, as far as the feature asks for them. And
+//! the two sides that talk through it: devices of the account, and someone who writes to
+//! it.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use matrix_sdk::Client;
+use matrix_sdk::config::{StoreConfig, SyncSettings};
+use matrix_sdk::ruma::api::client::keys::{claim_keys, get_keys};
+use matrix_sdk::ruma::events::{AnyGlobalAccountDataEvent, AnyMessageLikeEventContent};
+use matrix_sdk::ruma::serde::Raw;
+use matrix_sdk::ruma::{OwnedDeviceId, RoomId, TransactionId, UserId, device_id};
+use matrix_sdk_base::cross_process_lock::CrossProcessLockConfig;
+use matrix_sdk_base::crypto::store::{DynCryptoStore, MemoryStore};
+use matrix_sdk_base::crypto::{
+    DecryptionSettings, EncryptionSettings, OlmMachine, OlmMachineBuilder, TrustRequirement,
+};
+use serde_json::{Value, json};
+use tokio::sync::mpsc::UnboundedReceiver;
+
+use super::super::*;
+use crate::matrix::recovery::{self, RecoveryOutcome};
+use crate::matrix::spaces::fake::{self, Reply};
+use crate::matrix::{MatrixEventRx, matrix_event_channel};
+
+pub const BOB: &str = "@bob:localhost";
+pub const SECRET: &str = DEHYDRATION_KEY_SECRET_NAME;
+const DEVICE: &str = "/org.matrix.msc3814.v1/dehydrated_device";
+
+/// What goes wrong at the server.
+#[derive(Clone, Copy, Default)]
+pub struct Trouble {
+    /// It has no stored devices.
+    pub unsupported: bool,
+    /// Asked for what the stored device holds, it answers this many times and then fails.
+    pub events_left: Option<usize>,
+    /// It gives out the same place to go on from each time.
+    pub same_place: bool,
+    /// It never gets to an end: it goes on giving out what it gave already.
+    pub round_and_round: bool,
+    /// It answers that question with nothing at all.
+    pub silent: bool,
+    /// It takes no new stored device.
+    pub no_create: bool,
+    /// It takes no secrets.
+    pub no_secrets: bool,
+    /// While it is asked what the stored device holds, another app turns the feature off.
+    pub turned_off_meanwhile: bool,
+    /// With its last page it does not say where to go on from.
+    pub no_place: bool,
+}
+
+#[derive(Default)]
+pub struct State {
+    pub account: BTreeMap<String, Value>,
+    /// The keys of the account's devices, with the signatures they got.
+    pub devices: BTreeMap<String, Value>,
+    /// `master_key`, `self_signing_key` and `user_signing_key`.
+    identity: BTreeMap<String, Value>,
+    backup: Option<Value>,
+    /// The ids of the message keys in the backup.
+    pub backed_up: Vec<String>,
+    /// The stored device, as it was put there.
+    pub stored: Option<Value>,
+    /// What was sent to it.
+    pub waiting: Vec<Value>,
+    /// What is sent to it once everything before was given out.
+    pub late: Vec<Value>,
+    /// How many of these it gives out at a time.
+    pub page: usize,
+    pub trouble: Trouble,
+    /// What was done to the stored device and its secret, in order.
+    pub log: Vec<&'static str>,
+}
+
+pub struct House {
+    server: fake::Server,
+    state: Arc<Mutex<State>>,
+}
+
+fn not_found() -> Reply {
+    Reply::Status(404, r#"{"errcode":"M_NOT_FOUND","error":"-"}"#.to_owned())
+}
+
+fn refused() -> Reply {
+    Reply::Status(403, r#"{"errcode":"M_FORBIDDEN","error":"-"}"#.to_owned())
+}
+
+/// Adds the signatures of `new` to those of `old`.
+fn sign(old: &mut Value, new: &Value) {
+    let Some(users) = new["signatures"].as_object() else {
+        return;
+    };
+    for (user, signatures) in users {
+        for (key, signature) in signatures.as_object().into_iter().flatten() {
+            old["signatures"][user][key] = signature.clone();
+        }
+    }
+}
+
+impl State {
+    fn answer(&mut self, request: &fake::Request) -> Option<Reply> {
+        let path = request.path.as_str();
+        let method = request.method.as_str();
+        let body = serde_json::from_str::<Value>(&request.body).unwrap_or(Value::Null);
+        let json = |value: Value| Some(Reply::Json(value.to_string()));
+        if let Some((_, rest)) = path.split_once(DEVICE) {
+            return self.stored_device(method, rest, &body);
+        }
+        if let Some((_, kind)) = path.rsplit_once("/account_data/") {
+            if method == "GET" {
+                return match self.account.get(kind) {
+                    Some(content) => json(content.clone()),
+                    None => Some(not_found()),
+                };
+            }
+            if kind == SECRET {
+                if self.trouble.no_secrets {
+                    return Some(refused());
+                }
+                let empty = body["encrypted"]
+                    .as_object()
+                    .is_none_or(|all| all.is_empty());
+                self.log.push(if empty { "secret off" } else { "secret" });
+            }
+            self.account.insert(kind.to_owned(), body);
+            return json(json!({}));
+        }
+        if path.ends_with("/sync") {
+            let events: Vec<Value> = self
+                .account
+                .iter()
+                .map(|(kind, content)| json!({ "type": kind, "content": content }))
+                .collect();
+            return json(json!({
+                "next_batch": "s1",
+                "account_data": { "events": events },
+                "device_one_time_keys_count": { "signed_curve25519": 50 },
+            }));
+        }
+        if path.ends_with("/keys/upload") {
+            if let Some(id) = body["device_keys"]["device_id"].as_str() {
+                self.devices
+                    .insert(id.to_owned(), body["device_keys"].clone());
+            }
+            return json(json!({ "one_time_key_counts": { "signed_curve25519": 50 } }));
+        }
+        if path.ends_with("/keys/device_signing/upload") {
+            for name in ["master_key", "self_signing_key", "user_signing_key"] {
+                if body[name].is_object() {
+                    self.identity.insert(name.to_owned(), body[name].clone());
+                }
+            }
+            return json(json!({}));
+        }
+        if path.ends_with("/keys/signatures/upload") {
+            for (id, signed) in body[fake::ME].as_object().into_iter().flatten() {
+                if let Some(device) = self.devices.get_mut(id) {
+                    sign(device, signed);
+                } else if let Some(master) = self.identity.get_mut("master_key") {
+                    sign(master, signed);
+                }
+            }
+            return json(json!({ "failures": {} }));
+        }
+        if path.ends_with("/devices") {
+            let stored = self.stored.as_ref().map(|stored| &stored["device_id"]);
+            let ids = self.devices.keys().map(|id| json!(id));
+            let devices: Vec<Value> = ids
+                .chain(stored.cloned())
+                .map(|id| json!({ "device_id": id }))
+                .collect();
+            return json(json!({ "devices": devices }));
+        }
+        if path.ends_with("/keys/query") {
+            return json(self.keys());
+        }
+        if path.ends_with("/keys/claim") {
+            return json(json!({ "one_time_keys": {} }));
+        }
+        if path.ends_with("/room_keys/version") {
+            if method == "POST" {
+                let mut backup = body;
+                backup["version"] = json!("1");
+                backup["count"] = json!(0);
+                backup["etag"] = json!("0");
+                self.backup = Some(backup);
+                return json(json!({ "version": "1" }));
+            }
+            return match &self.backup {
+                Some(backup) => json(backup.clone()),
+                None => Some(not_found()),
+            };
+        }
+        if path.ends_with("/room_keys/keys") && method == "PUT" {
+            for room in body["rooms"].as_object().into_iter().flatten() {
+                let sessions = room.1["sessions"].as_object().into_iter().flatten();
+                self.backed_up.extend(sessions.map(|(id, _)| id.clone()));
+            }
+            return json(json!({ "count": self.backed_up.len(), "etag": "1" }));
+        }
+        None
+    }
+
+    fn stored_device(&mut self, method: &str, rest: &str, body: &Value) -> Option<Reply> {
+        let json = |value: Value| Some(Reply::Json(value.to_string()));
+        if self.trouble.unsupported {
+            return Some(Reply::Status(
+                404,
+                r#"{"errcode":"M_UNRECOGNIZED","error":"-"}"#.to_owned(),
+            ));
+        }
+        if rest.ends_with("/events") {
+            return self.events(rest, body);
+        }
+        match method {
+            "GET" => {
+                if self.log.last() == Some(&"read") {
+                    self.waiting.append(&mut self.late);
+                }
+                match &self.stored {
+                    Some(stored) => json(json!({
+                        "device_id": stored["device_id"],
+                        "device_data": stored["device_data"],
+                    })),
+                    None => Some(not_found()),
+                }
+            }
+            "PUT" => {
+                if self.trouble.no_create {
+                    return Some(refused());
+                }
+                self.log.push("create");
+                self.waiting.clear();
+                self.stored = Some(body.clone());
+                json(json!({ "device_id": body["device_id"] }))
+            }
+            "DELETE" => match self.stored.take() {
+                Some(stored) => {
+                    self.log.push("delete");
+                    self.waiting.clear();
+                    json(json!({ "device_id": stored["device_id"] }))
+                }
+                None => Some(not_found()),
+            },
+            other => panic!("{other} on a stored device"),
+        }
+    }
+
+    fn events(&mut self, rest: &str, body: &Value) -> Option<Reply> {
+        let there = self
+            .stored
+            .as_ref()
+            .and_then(|stored| stored["device_id"].as_str())
+            .is_some_and(|id| rest == format!("/{id}/events"));
+        if !there {
+            return Some(not_found());
+        }
+        self.log.push("read");
+        if self.trouble.silent {
+            return Some(Reply::Never);
+        }
+        if let Some(left) = &mut self.trouble.events_left {
+            if *left == 0 {
+                return Some(refused());
+            }
+            *left -= 1;
+        }
+        if self.trouble.turned_off_meanwhile {
+            self.account
+                .insert(SECRET.to_owned(), json!({ "encrypted": {} }));
+        }
+        let mut at = body["next_batch"]
+            .as_str()
+            .and_then(|at| at.parse::<usize>().ok())
+            .unwrap_or(0);
+        if self.trouble.round_and_round && at >= self.waiting.len() {
+            // Another place each time, and the same things there.
+            at = 0;
+        }
+        let events: Vec<Value> = self
+            .waiting
+            .iter()
+            .skip(at)
+            .take(self.page.max(1))
+            .cloned()
+            .collect();
+        let mut answer = if self.trouble.same_place {
+            json!({ "next_batch": "here" })
+        } else if self.trouble.no_place && at + events.len() >= self.waiting.len() {
+            json!({})
+        } else {
+            json!({ "next_batch": (at + events.len()).to_string() })
+        };
+        answer["events"] = json!(events);
+        Some(Reply::Json(answer.to_string()))
+    }
+
+    /// The account's keys, the stored device's among them, as everybody sees them.
+    fn keys(&self) -> Value {
+        let mut devices: serde_json::Map<String, Value> = self
+            .devices
+            .iter()
+            .map(|(id, keys)| (id.clone(), keys.clone()))
+            .collect();
+        if let Some(stored) = &self.stored
+            && let Some(id) = stored["device_id"].as_str()
+        {
+            devices.insert(id.to_owned(), stored["device_keys"].clone());
+        }
+        let mut keys = json!({ "device_keys": { fake::ME: devices }, "failures": {} });
+        for (name, group) in [
+            ("master_key", "master_keys"),
+            ("self_signing_key", "self_signing_keys"),
+            ("user_signing_key", "user_signing_keys"),
+        ] {
+            if let Some(key) = self.identity.get(name) {
+                keys[group] = json!({ fake::ME: key });
+            }
+        }
+        keys
+    }
+}
+
+impl House {
+    pub async fn open() -> Self {
+        let state = Arc::new(Mutex::new(State {
+            page: 1,
+            ..State::default()
+        }));
+        let answering = state.clone();
+        let server = fake::Server::answering(
+            json!({}),
+            Box::new(move |request| answering.lock().unwrap().answer(request)),
+        )
+        .await;
+        Self { server, state }
+    }
+
+    pub fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap()
+    }
+
+    pub fn trouble(&self, trouble: Trouble) {
+        self.state().trouble = trouble;
+    }
+
+    pub fn url(&self) -> &str {
+        &self.server.url
+    }
+
+    /// What was done to the stored device and its secret since the last call.
+    pub fn log(&self) -> Vec<&'static str> {
+        std::mem::take(&mut self.state().log)
+    }
+
+    pub fn stored_id(&self) -> Option<String> {
+        self.state().stored.as_ref()?["device_id"]
+            .as_str()
+            .map(str::to_owned)
+    }
+
+    /// How often the server was asked for anything about the stored device or its secret.
+    pub fn asked(&self) -> usize {
+        self.server
+            .requests()
+            .iter()
+            .filter(|request| request.path.contains(DEVICE) || request.path.ends_with(SECRET))
+            .count()
+    }
+
+    /// Whether the feature's secret opens with `recovery_key`, and what it is.
+    pub fn secret_with(&self, recovery_key: &RecoveryKey) -> Option<DehydratedDeviceKey> {
+        let state = self.state();
+        let id = state.account["m.secret_storage.default_key"]["key"]
+            .as_str()?
+            .to_owned();
+        // An old recovery key is asked for its own copy too.
+        let ids: Vec<String> = state.account[SECRET]["encrypted"]
+            .as_object()?
+            .keys()
+            .cloned()
+            .chain([id])
+            .collect();
+        let copies: SecretEventContent =
+            serde_json::from_value(state.account[SECRET].clone()).ok()?;
+        let secret = Secret {
+            default_key: None,
+            copies: copies.encrypted,
+        };
+        ids.iter().find_map(|id| {
+            let about = state.account.get(&format!("m.secret_storage.key.{id}"))?;
+            let event = json!({ "type": format!("m.secret_storage.key.{id}"), "content": about });
+            let Ok(AnyGlobalAccountDataEvent::SecretStorageKey(about)) =
+                serde_json::from_value(event)
+            else {
+                return None;
+            };
+            let storage =
+                SecretStorageKey::from_account_data(recovery_key.as_str(), about.content).ok()?;
+            secret.open(id, &storage)
+        })
+    }
+
+    /// The copies there are of the feature's secret.
+    pub fn copies(&self) -> usize {
+        self.state().account[SECRET]["encrypted"]
+            .as_object()
+            .map_or(0, serde_json::Map::len)
+    }
+
+    /// The first device of an account with recovery set up, and the recovery key.
+    pub async fn first(&self) -> (Phone, RecoveryKey) {
+        let phone = Phone::log_in(self, "FIRST").await;
+        let RecoveryOutcome::Done { key, .. } = recovery::set_up(&phone.client, None).await else {
+            panic!("recovery was not set up");
+        };
+        phone.look_around().await;
+        (phone, key)
+    }
+
+    /// Another device, which took everything with the recovery key.
+    pub async fn another(&self, id: &str, recovery_key: &RecoveryKey) -> Phone {
+        let phone = Phone::log_in(self, id).await;
+        phone
+            .client
+            .encryption()
+            .recovery()
+            .recover(recovery_key.as_str())
+            .await
+            .expect("the recovery key opens everything");
+        phone.look_around().await;
+        phone
+    }
+}
+
+/// A device of the account.
+pub struct Phone {
+    pub client: Client,
+    pub catcher: Catcher,
+    pub store: Arc<DynCryptoStore>,
+    pub events: MatrixEventRx,
+    pub imported: UnboundedReceiver<()>,
+    id: OwnedDeviceId,
+}
+
+impl Phone {
+    pub async fn log_in(house: &House, id: &str) -> Self {
+        use matrix_sdk::authentication::SessionTokens;
+        use matrix_sdk::authentication::matrix::MatrixSession;
+        let (store, crypto) = CryptoHandle::share(MemoryStore::new());
+        let client = Client::builder()
+            .homeserver_url(house.url())
+            .store_config(
+                StoreConfig::new(CrossProcessLockConfig::SingleProcess).crypto_store(store.clone()),
+            )
+            .build()
+            .await
+            .unwrap();
+        let session = matrix_sdk::AuthSession::Matrix(MatrixSession {
+            meta: matrix_sdk::SessionMeta {
+                user_id: fake::ME.try_into().unwrap(),
+                device_id: id.into(),
+            },
+            tokens: SessionTokens {
+                access_token: "token".into(),
+                refresh_token: None,
+            },
+        });
+        client.restore_session(session).await.unwrap();
+        client.sync_once(SyncSettings::default()).await.unwrap();
+        let (events, seen) = matrix_event_channel();
+        let (imported, came) = tokio::sync::mpsc::unbounded_channel();
+        let mut catcher = Catcher::new(client.clone(), crypto, events, Arc::default(), imported);
+        catcher.limits.request = Duration::from_secs(5);
+        catcher.times.start = Duration::ZERO;
+        catcher.times.spread = Duration::ZERO;
+        Self {
+            client,
+            catcher,
+            store,
+            events: seen,
+            imported: came,
+            id: id.into(),
+        }
+    }
+
+    /// Hears what is new on the server: its account data, and the account's own devices.
+    pub async fn look_around(&self) {
+        self.client
+            .sync_once(SyncSettings::default())
+            .await
+            .unwrap();
+        self.client
+            .encryption()
+            .request_user_identity(<&UserId>::try_from(fake::ME).unwrap())
+            .await
+            .unwrap();
+    }
+
+    pub async fn turns_on(&self, recovery_key: &RecoveryKey) {
+        let outcome = self
+            .catcher
+            .handle(CatchCmd::On {
+                key: recovery_key.clone(),
+                may_lose: false,
+            })
+            .await;
+        assert!(matches!(outcome, CatchOutcome::On), "{outcome:?}");
+    }
+
+    /// Whether this device can read `message`.
+    pub async fn reads(&self, message: &Value) -> bool {
+        const SETTINGS: DecryptionSettings = DecryptionSettings {
+            sender_device_trust_requirement: TrustRequirement::Untrusted,
+        };
+        let room = message["room_id"].as_str().unwrap();
+        OlmMachineBuilder::new(<&UserId>::try_from(fake::ME).unwrap(), &self.id)
+            .with_crypto_store(self.store.clone())
+            .build()
+            .await
+            .unwrap()
+            .decrypt_room_event(
+                &Raw::from_json_string(message.to_string()).unwrap(),
+                <&RoomId>::try_from(room).unwrap(),
+                &SETTINGS,
+            )
+            .await
+            .is_ok()
+    }
+
+    /// The news of fetching so far.
+    pub fn news(&mut self) -> Vec<Fetching> {
+        let mut news = Vec::new();
+        while let Ok(event) = self.events.try_recv() {
+            if let MatrixEvent::Devices(DevicesEvent::Fetching(fetching)) = event {
+                news.push(fetching);
+            }
+        }
+        news
+    }
+}
+
+/// Someone who writes to the account.
+pub struct Sender(OlmMachine);
+
+impl Sender {
+    pub async fn new() -> Self {
+        Self(OlmMachine::new(<&UserId>::try_from(BOB).unwrap(), device_id!("BOBS")).await)
+    }
+
+    /// Writes into the encrypted room `room`: the key goes to the account's stored device,
+    /// the message comes back. A room's messages all have one key.
+    pub async fn writes(&self, house: &House, room: &str) -> Value {
+        let me = <&UserId>::try_from(fake::ME).unwrap();
+        let room_id = <&RoomId>::try_from(room).unwrap();
+        let (id, keys, one_time, identity) = {
+            let mut state = house.state();
+            let identity = state.identity.clone();
+            let stored = state.stored.as_mut().expect("a stored device");
+            let one_time = stored["one_time_keys"].as_object_mut().and_then(|keys| {
+                let id = keys.keys().next()?.clone();
+                keys.remove_entry(&id)
+            });
+            let id: OwnedDeviceId = stored["device_id"].as_str().unwrap().into();
+            (id, stored["device_keys"].clone(), one_time, identity)
+        };
+        let raw = |value: &Value| value.to_string();
+        let mut devices = get_keys::v3::Response::new();
+        devices.device_keys = BTreeMap::from([(
+            me.to_owned(),
+            BTreeMap::from([(id.clone(), Raw::from_json_string(raw(&keys)).unwrap())]),
+        )]);
+        // A stored device that its owner did not sign is given nothing.
+        let public = |name: &str| {
+            let key = Raw::from_json_string(raw(&identity[name])).unwrap();
+            BTreeMap::from([(me.to_owned(), key)])
+        };
+        devices.master_keys = public("master_key");
+        devices.self_signing_keys = public("self_signing_key");
+        self.0
+            .mark_request_as_sent(&TransactionId::new(), &devices)
+            .await
+            .unwrap();
+        if let Some((claim, _)) = self
+            .0
+            .get_missing_sessions(std::iter::once(me))
+            .await
+            .unwrap()
+        {
+            let (key_id, key) = one_time.expect("a one-time key of the stored device");
+            let claimed = claim_keys::v3::Response::new(BTreeMap::from([(
+                me.to_owned(),
+                BTreeMap::from([(
+                    id.clone(),
+                    BTreeMap::from([(
+                        key_id.try_into().unwrap(),
+                        Raw::from_json_string(raw(&key)).unwrap(),
+                    )]),
+                )]),
+            )]));
+            self.0.mark_request_as_sent(&claim, &claimed).await.unwrap();
+        }
+        let sent = self
+            .0
+            .share_room_key(room_id, std::iter::once(me), EncryptionSettings::default())
+            .await
+            .unwrap();
+        for request in sent {
+            assert_eq!(request.event_type.to_string(), "m.room.encrypted");
+            for content in request
+                .messages
+                .values()
+                .flat_map(|devices| devices.values())
+            {
+                house.state().waiting.push(json!({
+                    "type": "m.room.encrypted",
+                    "sender": BOB,
+                    "content": serde_json::from_str::<Value>(content.json().get()).unwrap(),
+                }));
+            }
+            let sent =
+                matrix_sdk::ruma::api::client::to_device::send_event_to_device::v3::Response::new();
+            self.0
+                .mark_request_as_sent(&request.txn_id, &sent)
+                .await
+                .unwrap();
+        }
+        let plain = Raw::<AnyMessageLikeEventContent>::from_json_string(
+            json!({ "msgtype": "m.text", "body": "while you were away" }).to_string(),
+        )
+        .unwrap();
+        let encrypted = self
+            .0
+            .encrypt_room_event_raw(room_id, "m.room.message", &plain)
+            .await
+            .unwrap();
+        json!({
+            "type": "m.room.encrypted", "event_id": "$message", "sender": BOB,
+            "origin_server_ts": 1_795_000_000_000u64, "room_id": room,
+            "content": serde_json::from_str::<Value>(encrypted.content.json().get()).unwrap(),
+        })
+    }
+
+    /// One message each into `count` rooms, each with a key of its own.
+    pub async fn writes_into(&self, house: &House, count: usize) -> Vec<Value> {
+        let mut messages = Vec::new();
+        for n in 0..count {
+            messages.push(self.writes(house, &format!("!room{n}:localhost")).await);
+        }
+        messages
+    }
+}

@@ -17,6 +17,7 @@ mod collect;
 pub use channel::{MatrixEventRx, MatrixEventTx, matrix_event_channel};
 mod convert;
 pub(crate) mod crypto_handle;
+mod dehydrated;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod dehydrated_sdk;
 mod devices;
@@ -95,6 +96,7 @@ pub use collect::{
     ARCHIVE_EVENTS, Archived, CollectCmd, CollectEvent, GalleryEnd, LAST_EVENTS, UnreadText,
     WalkMemory,
 };
+pub use dehydrated::{CatchCmd, CatchOutcome, Catching, Fetching};
 pub use devices::{
     BackupUpload, DevicesCmd, DevicesEvent, ServerBackup, Session, SessionList, SessionTrust,
     SignOutOutcome,
@@ -2174,6 +2176,9 @@ pub struct WorkerOptions {
     /// ([`DevicesEvent::RecoveryHint`]): a request to the server, and a wait of up to two
     /// minutes. Only where someone can see the offer.
     pub recovery_hint: bool,
+    /// Look after the device that catches messages while the account is logged out
+    /// (`dehydrated`). Only the app: a daemon has no use for it, nor a way to ask.
+    pub catch_messages: bool,
     /// How long a running sync may go without an answer before it counts as stalled
     /// ([`SYNC_STALL`]; shorter in tests).
     pub sync_stall: Duration,
@@ -2188,6 +2193,7 @@ impl WorkerOptions {
             back_pagination: true,
             search_history,
             recovery_hint: true,
+            catch_messages: true,
             sync_stall: SYNC_STALL,
         }
     }
@@ -2201,6 +2207,7 @@ impl WorkerOptions {
             back_pagination: false,
             search_history: false,
             recovery_hint: false,
+            catch_messages: false,
             sync_stall: SYNC_STALL,
         }
     }
@@ -3619,6 +3626,7 @@ impl Worker {
         let mut devices = devices::Devices::new(client.clone(), self.events.clone());
         let mut identities = identity::Identities::new(client.clone(), self.events.clone());
         devices.offer_recovery_hint(&self.options);
+        devices.catch_messages(&active.crypto, &self.options);
         #[cfg(not(target_family = "wasm"))]
         let mut agent = agent::Agent::new(
             client.clone(),
@@ -4300,13 +4308,20 @@ impl Worker {
                         // Can take a while (downloads keys); must not block the loop.
                         let recovery = client.encryption().recovery();
                         let events = self.events.clone();
+                        let then = devices.after_recovery(RecoveryKey::typed(&key));
                         while session_tasks.try_join_next().is_some() {}
-                        session_tasks.spawn(run_guarded_recover(events, async move {
-                            recovery
-                                .recover(key.trim())
-                                .await
-                                .map_err(|err| err.to_string())
-                        }));
+                        session_tasks.spawn(async move {
+                            let recovered = run_guarded_recover(events.clone(), async move {
+                                recovery
+                                    .recover(key.trim())
+                                    .await
+                                    .map_err(|err| err.to_string())
+                            })
+                            .await;
+                            if recovered {
+                                run_guarded_fetching(events, then).await;
+                            }
+                        });
                     }
                     Some(MatrixCmd::Logout) => {
                         // While the session can still say so: this device's pusher goes
@@ -4578,16 +4593,18 @@ impl Worker {
     }
 }
 
-/// Panic-guarded wrapper for `MatrixCmd::Recover`.
+/// Panic-guarded wrapper for `MatrixCmd::Recover`: whether the key was accepted.
 async fn run_guarded_recover(
     events: crate::matrix::MatrixEventTx,
     work: impl std::future::Future<Output = Result<(), String>>,
-) {
+) -> bool {
     let events_fail = events.clone();
+    let recovered = std::sync::atomic::AtomicBool::new(false);
     crate::reply_guard::run_or_reply_on_panic(
         "session::recover",
-        async move {
+        async {
             let result = work.await;
+            recovered.store(result.is_ok(), std::sync::atomic::Ordering::Relaxed);
             let _ = events.send(MatrixEvent::RecoverResult(result));
         },
         move || {
@@ -4596,6 +4613,21 @@ async fn run_guarded_recover(
             )));
         },
     )
+    .await;
+    recovered.into_inner()
+}
+
+/// Panic-guarded wrapper for what follows `MatrixCmd::Recover`: fetching what was caught
+/// while the account was logged out.
+async fn run_guarded_fetching(
+    events: crate::matrix::MatrixEventTx,
+    work: impl std::future::Future<Output = ()>,
+) {
+    crate::reply_guard::run_or_reply_on_panic("session::fetch_caught", work, move || {
+        let _ = events.send(MatrixEvent::Devices(DevicesEvent::Fetching(
+            Fetching::Failed(Some("something went wrong on this device")),
+        )));
+    })
     .await;
 }
 
@@ -8491,7 +8523,10 @@ mod tests {
                 request: 1,
                 password: Some(zeroize::Zeroizing::new("hunter2".to_owned())),
             }),
-            MatrixCmd::Devices(DevicesCmd::ResetRecoveryKey { request: 2 }),
+            MatrixCmd::Devices(DevicesCmd::ResetRecoveryKey {
+                request: 2,
+                may_lose: false,
+            }),
             MatrixCmd::Devices(DevicesCmd::SaveRecoveryKey {
                 request: 3,
                 dir: "/home/someone/Downloads".into(),
@@ -8500,6 +8535,13 @@ mod tests {
             }),
             MatrixCmd::Devices(DevicesCmd::DismissRecoveryHint),
             MatrixCmd::Devices(DevicesCmd::KeyConfirmed),
+            MatrixCmd::Devices(DevicesCmd::Catch {
+                request: 4,
+                command: CatchCmd::On {
+                    key: RecoveryKey::new(KEY.to_owned()),
+                    may_lose: true,
+                },
+            }),
         ];
         let outcomes = [
             RecoveryOutcome::Done {
@@ -8534,6 +8576,14 @@ mod tests {
                 }),
                 MatrixEvent::Devices(DevicesEvent::RecoveryHint),
                 MatrixEvent::Devices(DevicesEvent::KeyUnconfirmed),
+                MatrixEvent::Devices(DevicesEvent::Catch {
+                    request: 4,
+                    outcome: CatchOutcome::Loses(RecoveryKey::new(KEY.to_owned())),
+                }),
+                MatrixEvent::Devices(DevicesEvent::Catch {
+                    request: 5,
+                    outcome: CatchOutcome::Failed("raw error detail".into()),
+                }),
             ]);
         let mut text = String::new();
         for command in &commands {
@@ -12687,13 +12737,31 @@ mod tests {
     #[tokio::test]
     async fn panicking_recover_and_report_content_emit_error_fallbacks() {
         let (tx, mut rx) = crate::matrix::matrix_event_channel();
-        super::run_guarded_recover(tx.clone(), async {
+        let recovered = super::run_guarded_recover(tx.clone(), async {
             panic!("synthetic recover panic");
         })
         .await;
         assert!(matches!(
             rx.try_recv(),
             Ok(MatrixEvent::RecoverResult(Err(_)))
+        ));
+        assert!(!recovered, "nothing is fetched after it");
+        // Fetching what was caught while logged out follows a key that was accepted, and
+        // only that; its own panic is told as well.
+        for (result, goes_on) in [(Ok(()), true), (Err("no".to_owned()), false)] {
+            let recovered = super::run_guarded_recover(tx.clone(), async { result }).await;
+            assert_eq!(recovered, goes_on);
+            assert!(matches!(rx.try_recv(), Ok(MatrixEvent::RecoverResult(_))));
+        }
+        super::run_guarded_fetching(tx.clone(), async {
+            panic!("synthetic fetching panic");
+        })
+        .await;
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(MatrixEvent::Devices(DevicesEvent::Fetching(
+                Fetching::Failed(Some(_))
+            )))
         ));
 
         super::run_guarded_report_content(tx, async {

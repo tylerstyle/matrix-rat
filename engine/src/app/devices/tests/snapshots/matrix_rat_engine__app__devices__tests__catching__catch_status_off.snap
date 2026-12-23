@@ -1,0 +1,28 @@
+---
+source: engine/src/app/devices/tests/catching.rs
+expression: text
+---
+"╭ 1 Rooms ────────── + ╮╭ 2 #Rats ─────────────────────────────────────────────╮"
+"│ Filter rooms…        ││                                                      │"
+"│ ○ Unread  ○ People   ││                                                      │"
+"│ Rooms                ││                                                      │"
+"│▌ R ╭ Key backup and recovery ───────────────────────────────────────────╮    │"
+"│▌   │                                                                    │    │"
+"│    │   The server has a key backup (version 7): 12 message keys.        │    │"
+"│    │ ✓ This device has a backup key: it saves new message keys to its   │    │"
+"│    │ backup and can read old ones from it.                              │    │"
+"│    │ ✓ No keys are waiting to be uploaded.                              │    │"
+"│    │ ✓ Recovery is set up: your recovery key unlocks all this on a new  │    │"
+"│    │ device.                                                            │    │"
+"│    │                                                                    │    │"
+"│    │   Messages sent while no device of yours is logged in cannot be    │    │"
+"│    │ read later. “Catch messages” changes that.                         │─── │"
+"│    │                                                                    │    │"
+"│    │  Reset recovery key…    Catch messages: off…    Export keys…       │    │"
+"│    │  Import keys…    Close                                             │    │"
+"│    ╰─────────── r reset key · c catch · e export · i import · Esc close ╯    │"
+"│                      │╰──────────────────────────────────────────────────────╯"
+"│                      │╭ 3 Message ──────────────────────────────── A  alice ─╮"
+"│                      ││ Type a message…                                📎 🙂 │" Hidden by multi-width symbols: [(74, " "), (77, " ")]
+"╰──────────────────────╯╰──────────────────────────────────────────────────────╯"
+" ◌ connecting…  Enter send    Ctrl-P palette  F1 help  F2 settings  F3 rat-dark "

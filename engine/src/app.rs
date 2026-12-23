@@ -2,6 +2,7 @@
 
 mod attach;
 mod big_upload;
+mod catching;
 mod code;
 pub mod collect;
 mod commands;
@@ -1894,12 +1895,16 @@ impl App {
     }
 
     /// What the status line says for as long as it holds: an unsaved session first
-    /// (a restart could ask to log in again), else the page's note.
+    /// (a restart could ask to log in again), then the page's note, then that messages are
+    /// being fetched.
     pub(crate) fn status_note(&self) -> Option<&'static str> {
         if self.session_unsaved {
             Some(SESSION_UNSAVED)
-        } else {
+        } else if self.page_note.is_some() {
             self.page_note
+        } else {
+            // May take minutes; the popup says how far it is.
+            self.devices.fetching.map(|_| "fetching missed messages")
         }
     }
 
@@ -3743,6 +3748,9 @@ impl App {
         }
         self.forget_collections();
         self.devices.recovery_request = None;
+        self.devices.catch_request = None;
+        self.devices.catch_again = false;
+        self.devices.fetching = None;
         self.devices.leave_asked = None;
         self.devices.leaving_anyway = false;
         self.devices.retried.clear();
@@ -3810,6 +3818,9 @@ impl App {
                         if let Some(save) = &mut shown.save {
                             save.request = None;
                         }
+                    }
+                    crate::devices::KeysStage::Catch(form) => {
+                        form.request = None;
                     }
                 },
                 Modal::Keywords(popup) => {
@@ -6135,7 +6146,9 @@ impl App {
                 (_, crate::devices::Click::Import) => self.open_key_import(),
                 (
                     _,
-                    crate::devices::Click::SetUpRecovery | crate::devices::Click::ResetRecoveryKey,
+                    crate::devices::Click::SetUpRecovery
+                    | crate::devices::Click::ResetRecoveryKey
+                    | crate::devices::Click::Catch,
                 ) => self.open_recovery_at(click),
                 _ => {}
             },
@@ -16433,6 +16446,31 @@ mod tests {
         type_text(&mut app, "typed into the password");
         shown.push(format!("{app:?} {:?}", app.text_focus()));
         app.devices.pending_key = None;
+        // Catching messages while logged out: the recovery key typed there, offered to be
+        // used right after it was made, or kept for a yes; and what went wrong.
+        let recovery_key = || crate::matrix::RecoveryKey::new("Hush Hush Hush".to_owned());
+        let mut typed = crate::catching::CatchForm::open(Some(crate::matrix::Catching::Off));
+        if let Some(field) = typed.field_mut() {
+            *field = LineEdit::from("Hush Hush Hush");
+        }
+        let mut loses = crate::catching::CatchForm::offer(recovery_key());
+        loses.step = crate::catching::CatchStep::Loses {
+            key: recovery_key(),
+        };
+        let mut failed = crate::catching::CatchForm::offer(recovery_key());
+        failed.step = crate::catching::CatchStep::Failed("no answer from private.example".into());
+        for form in [
+            typed,
+            crate::catching::CatchForm::offer(recovery_key()),
+            loses,
+            failed,
+        ] {
+            app.modal = Some(Modal::Keys(Box::new(crate::devices::KeysPopup {
+                stage: crate::devices::KeysStage::Catch(form),
+                focus: None,
+            })));
+            shown.push(format!("{app:?} {:?}", app.text_focus()));
+        }
 
         // Pushes while closed: the gateway the server offers, the browser's language,
         // a subscription on its way, and a room a tapped notification named.

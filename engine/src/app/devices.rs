@@ -82,6 +82,7 @@ impl App {
         self.devices.list = None;
         self.devices.backup = Default::default();
         self.devices.upload = Default::default();
+        self.devices.catching = None;
         self.send_matrix(MatrixCmd::Devices(DevicesCmd::Watch(Some(watch))));
     }
 
@@ -452,7 +453,12 @@ impl App {
                 self.fs_queries.clear_keys();
                 self.recovery_start(true);
             }
+            (KeysStage::Status, Click::Catch) => {
+                self.fs_queries.clear_keys();
+                self.catch_open();
+            }
             (KeysStage::SetUp(_) | KeysStage::Key(_), _) => self.recovery_click(click),
+            (KeysStage::Catch(_), _) => self.catch_click(click),
             _ => {}
         }
     }
@@ -751,6 +757,7 @@ impl App {
                     KeyCode::Char('k') if plain => Some(Click::RecoveryKey),
                     KeyCode::Char('s') if plain => Some(Click::SetUpRecovery),
                     KeyCode::Char('r') if plain => Some(Click::ResetRecoveryKey),
+                    KeyCode::Char('c') if plain => Some(Click::Catch),
                     KeyCode::Char('e') if plain => Some(Click::Export),
                     KeyCode::Char('i') if plain => Some(Click::Import),
                     _ => None,
@@ -762,6 +769,10 @@ impl App {
             }
             KeysStage::SetUp(_) | KeysStage::Key(_) => {
                 self.on_recovery_key(code, mods);
+                return;
+            }
+            KeysStage::Catch(_) => {
+                self.on_catch_key(code, mods);
                 return;
             }
             KeysStage::Export(form) => (
@@ -823,7 +834,10 @@ impl App {
                             form.error = None;
                         }
                     }
-                    KeysStage::Status | KeysStage::SetUp(_) | KeysStage::Key(_) => {}
+                    KeysStage::Status
+                    | KeysStage::SetUp(_)
+                    | KeysStage::Key(_)
+                    | KeysStage::Catch(_) => {}
                 }
                 None
             }
@@ -878,6 +892,13 @@ impl App {
                         && let Some(col) = rel_col
                     {
                         password.place(col, true);
+                    }
+                }
+                KeysStage::Catch(form) => {
+                    if let Some(field) = form.field_mut()
+                        && let Some(col) = rel_col
+                    {
+                        field.place(col, false);
                     }
                 }
                 KeysStage::Key(shown) => {
@@ -935,6 +956,10 @@ impl App {
                     Some(&mut form.passphrase)
                 }
                 KeysStage::SetUp(form) => form.password_mut(),
+                KeysStage::Catch(form) => {
+                    form.typed();
+                    form.field_mut()
+                }
                 KeysStage::Status
                 | KeysStage::Export(_)
                 | KeysStage::Import(_)
@@ -1022,7 +1047,8 @@ impl App {
                 KeysStage::Status
                 | KeysStage::Export(_)
                 | KeysStage::Import(_)
-                | KeysStage::SetUp(_) => {}
+                | KeysStage::SetUp(_)
+                | KeysStage::Catch(_) => {}
             },
             _ => {}
         }
@@ -1068,13 +1094,18 @@ impl App {
         }
         match event {
             // News for a popup that was closed (and maybe opened again) since.
-            DevicesEvent::List { watch, .. } | DevicesEvent::Backup { watch, .. }
+            DevicesEvent::List { watch, .. }
+            | DevicesEvent::Backup { watch, .. }
+            | DevicesEvent::Catching { watch, .. }
                 if self.devices.watch != Some(watch) => {}
             DevicesEvent::List { list, .. } => self.devices.list = Some(list),
             DevicesEvent::Backup { server, upload, .. } => {
                 self.devices.backup = server;
                 self.devices.upload = upload;
             }
+            DevicesEvent::Catching { state, .. } => self.on_catching(state),
+            DevicesEvent::Catch { request, outcome } => self.on_catch(request, outcome),
+            DevicesEvent::Fetching(news) => self.on_fetching(news),
             DevicesEvent::Renamed { request, result } => {
                 let shown = match &mut self.modal {
                     Some(Modal::Sessions(popup)) => match &mut popup.stage {
@@ -1125,7 +1156,8 @@ impl App {
                         | KeysStage::Export(_)
                         | KeysStage::Import(_)
                         | KeysStage::SetUp(_)
-                        | KeysStage::Key(_) => false,
+                        | KeysStage::Key(_)
+                        | KeysStage::Catch(_) => false,
                     },
                     _ => false,
                 };
@@ -1157,7 +1189,8 @@ impl App {
                         | KeysStage::Export(_)
                         | KeysStage::Import(_)
                         | KeysStage::SetUp(_)
-                        | KeysStage::Key(_) => false,
+                        | KeysStage::Key(_)
+                        | KeysStage::Catch(_) => false,
                     },
                     _ => false,
                 };
@@ -1308,6 +1341,8 @@ mod tests {
     use crate::ui;
     use crate::ui::hit::HitId;
     use crate::verify::VerifyPopup;
+
+    mod catching;
 
     const ROOM: &str = "!room:example.org";
     /// The message that could not be decrypted.
@@ -2172,7 +2207,7 @@ mod tests {
                     request,
                     password.map(|password| password.as_str().to_owned()),
                 )),
-                MatrixCmd::Devices(DevicesCmd::ResetRecoveryKey { request }) => {
+                MatrixCmd::Devices(DevicesCmd::ResetRecoveryKey { request, .. }) => {
                     Some((request, None))
                 }
                 _ => None,
@@ -2762,7 +2797,7 @@ mod tests {
         let request = sent
             .iter()
             .find_map(|command| match command {
-                MatrixCmd::Devices(DevicesCmd::ResetRecoveryKey { request }) => Some(*request),
+                MatrixCmd::Devices(DevicesCmd::ResetRecoveryKey { request, .. }) => Some(*request),
                 _ => None,
             })
             .expect("a new key asked for");
@@ -3107,6 +3142,7 @@ mod tests {
                         security.recovery = RecoveryStatus::Ready;
                         let labels = [
                             " Reset recovery key… ",
+                            " Catch messages… ",
                             " Export keys… ",
                             " Import keys… ",
                             " Close ",

@@ -527,6 +527,8 @@ fn popup_state(app: &App) -> String {
                         KeysStage::SetUp(_) => "SetUp",
                         KeysStage::Key(shown) if shown.save.is_some() => "Key saving",
                         KeysStage::Key(_) => "Key",
+                        KeysStage::Catch(form) if form.request.is_some() => "Catch busy",
+                        KeysStage::Catch(_) => "Catch",
                     }
                 ),
                 Modal::Keywords(k) => format!("confirm={}", k.confirm.is_some()),
@@ -1235,6 +1237,34 @@ fn fixtures() -> Vec<Fixture> {
             },
             has_esc_footer: false,
             backdrop_ignored: true,
+        },
+        // The switch: its recovery key is typed, Esc steps back to the status page.
+        Fixture {
+            name: "keys catch messages",
+            setup: |app| {
+                app.modal = Some(Modal::Keys(Box::new(KeysPopup {
+                    stage: KeysStage::Catch(crate::catching::CatchForm::open(Some(
+                        crate::matrix::Catching::Off,
+                    ))),
+                    focus: None,
+                })));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        // Offered while the new recovery key is at hand: Esc is "Not now".
+        Fixture {
+            name: "keys catch messages offer",
+            setup: |app| {
+                app.modal = Some(Modal::Keys(Box::new(KeysPopup {
+                    stage: KeysStage::Catch(crate::catching::CatchForm::offer(
+                        test_shown_key().key().clone(),
+                    )),
+                    focus: None,
+                })));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
         },
         // Naming its file: Esc steps back to the key.
         Fixture {

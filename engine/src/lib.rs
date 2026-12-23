@@ -28,6 +28,7 @@ mod action;
 mod app;
 mod archive;
 mod audio;
+mod catching;
 mod catchup;
 mod clipboard;
 mod collect;

@@ -272,6 +272,9 @@ async fn archive_with_name_at(
     // `backups::handle_downloaded_room_keys` calls `olm_machine.store().import_room_keys`
     // -> `CryptoStoreWrapper::save_inbound_group_sessions` -> `room_keys_received_sender`,
     // and to-device keys go through `CryptoStoreWrapper::save_changes` -> the same sender.
+    // One source is silent: keys out of the stored device (`matrix::dehydrated`) are saved
+    // into the crypto store directly. Those saved by the time a page is decrypted are used;
+    // for one saved during the short wait below, the archive is made once more by hand.
     let mut key_stream = room
         .client()
         .encryption()

@@ -43,6 +43,11 @@ pub enum Click {
     SaveKey,
     /// "I've saved it": the only way out of the page that shows the recovery key.
     KeySaved,
+    /// Catch messages while logged out: the switch. From anywhere, it opens the key backup
+    /// popup there.
+    Catch,
+    /// Turn that off: asked once more.
+    CatchOff,
 }
 
 /// What the app keeps for both popups. The list and the backup's state are only kept
@@ -84,6 +89,15 @@ pub struct DevicesState {
     /// The user chose to leave anyway: nothing holds it up any more (not the browser's
     /// question on closing the page either).
     pub leaving_anyway: bool,
+    /// Whether messages are caught while the account is logged out, as the server had it
+    /// last. `None` until the worker has answered the open popup.
+    pub catching: Option<crate::matrix::Catching>,
+    /// Turning that on or off, or fetching what was caught, is under way: its request.
+    pub catch_request: Option<u64>,
+    /// Whether that is another try to fetch.
+    pub catch_again: bool,
+    /// What was caught is being fetched: how far it got.
+    pub fetching: Option<crate::catching::Fetched>,
 }
 
 /// Session ids, event ids and the reasons of failures stay out of a log: counts and
@@ -108,6 +122,9 @@ impl std::fmt::Debug for DevicesState {
             .field("pending_dismiss_hint", &self.pending_dismiss_hint)
             .field("leave_asked", &self.leave_asked.map(|(how, _)| how))
             .field("leaving_anyway", &self.leaving_anyway)
+            .field("catching", &self.catching)
+            .field("catch_request", &self.catch_request)
+            .field("fetching", &self.fetching)
             .finish_non_exhaustive()
     }
 }
@@ -483,17 +500,25 @@ pub enum KeysStage {
     SetUp(crate::recovery::SetUpForm),
     /// The new recovery key, until the user says it is saved.
     Key(crate::recovery::ShownKey),
+    /// Catching messages while logged out: the pages behind the switch.
+    Catch(crate::catching::CatchForm),
 }
 
 /// The buttons of the status page, in order. The first is what recovery needs next:
 /// set it up, enter its key on this device, or make a new key.
-pub fn status_buttons(security: Option<Security>) -> [Click; 4] {
+pub fn status_buttons(security: Option<Security>) -> [Click; 5] {
     let first = match security.map(|security| security.recovery) {
         Some(RecoveryStatus::NotSetUp) => Click::SetUpRecovery,
         Some(RecoveryStatus::Ready) => Click::ResetRecoveryKey,
         Some(RecoveryStatus::NeedsKey | RecoveryStatus::Unknown) | None => Click::RecoveryKey,
     };
-    [first, Click::Export, Click::Import, Click::Cancel]
+    [
+        first,
+        Click::Catch,
+        Click::Export,
+        Click::Import,
+        Click::Cancel,
+    ]
 }
 
 #[derive(Debug, Clone, Default)]

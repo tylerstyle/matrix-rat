@@ -317,6 +317,52 @@ pub(super) async fn offline_client_tracked(
     Ok((client, crypto))
 }
 
+/// A profile of its own for the tests of what uses a session's stores: device `TESTED` of
+/// the fake homeserver's account, with the stores opened as a session's are.
+#[cfg(test)]
+pub(super) async fn test_profile(homeserver: &str, tag: &str) -> (Paths, Client, CryptoHandle) {
+    use matrix_sdk::authentication::matrix::MatrixSession;
+    let root = std::env::temp_dir().join(format!("matrix-rat-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let paths = Paths {
+        config_dir: root.join("config"),
+        data_dir: root.join("data"),
+        log_dir: root.join("log"),
+        runtime_dir: root.join("run"),
+        profile: "test".into(),
+    };
+    paths.create_dirs().unwrap();
+    let (client, crypto) =
+        offline_client_tracked(&paths, homeserver, "unit-test-secret", false, None)
+            .await
+            .unwrap();
+    let session = MatrixSession {
+        meta: matrix_sdk::SessionMeta {
+            user_id: super::spaces::fake::ME.try_into().unwrap(),
+            device_id: "TESTED".into(),
+        },
+        tokens: matrix_sdk::authentication::SessionTokens {
+            access_token: "token".into(),
+            refresh_token: None,
+        },
+    };
+    client
+        .restore_session(matrix_sdk::AuthSession::Matrix(session))
+        .await
+        .unwrap();
+    client
+        .sync_once(matrix_sdk::config::SyncSettings::default())
+        .await
+        .unwrap();
+    (paths, client, crypto)
+}
+
+/// Ends the session of [`test_profile`] as [`close`] does: whether no store stayed open.
+#[cfg(test)]
+pub(super) async fn test_profile_closes(client: Client, paths: &Paths) -> bool {
+    close_stores(client, &paths.store_dir()).await
+}
+
 /// Closes those of the stores that opened when another did not ([`offline_client_tracked`]),
 /// at most [`CLOSE_MOST`]: each writes its journal into its database and lets its
 /// connection to write go, on every system. (What closes their files last still runs

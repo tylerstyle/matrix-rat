@@ -1,0 +1,28 @@
+---
+source: engine/src/app/devices/tests/catching.rs
+expression: text
+---
+"╭ 1 Rooms ────────── + ╮╭ 2 #Rats ─────────────────────────────────────────────╮"
+"│ Filter rooms…        ││                                                      │"
+"│ ○ Unread  ○ People   ││                                                      │"
+"│ Rooms                ││                                                      │"
+"│▌ R ╭ Key backup and recovery ───────────────────────────────────────────╮    │"
+"│▌   │                                                                    │    │"
+"│    │   The server has a key backup (version 7): 12 message keys.        │    │"
+"│    │ ✓ This device has a backup key: it saves new message keys to its   │    │"
+"│    │ backup and can read old ones from it.                              │    │"
+"│    │ ✓ No keys are waiting to be uploaded.                              │    │"
+"│    │ ✓ Recovery is set up: your recovery key unlocks all this on a new  │    │"
+"│    │ device.                                                            │    │"
+"│    │                                                                    │    │"
+"│    │ ✓ Messages sent while no device of yours is logged in are caught:  │─── │"
+"│    │ your recovery key opens them after the next login.                 │    │"
+"│    │                                                                    │    │"
+"│    │  Reset recovery key…    Catch messages: on…    Export keys…        │    │"
+"│    │  Import keys…    Close                                             │    │"
+"│    ╰─────────── r reset key · c catch · e export · i import · Esc close ╯────╯"
+"│                      │╭ 3 Message ──────────────────────────────── A  alice ─╮"
+"│                      ││ Type a message…                                📎 🙂 │" Hidden by multi-width symbols: [(74, "i"), (77, " ")]
+"╰──────────────────────╯╰──────────────────────────────────────────────────────╯"
+" On: messages sent while no device of yours is logged in are caught from now    "
+" on.                                                                            "
