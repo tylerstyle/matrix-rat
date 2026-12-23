@@ -526,6 +526,10 @@ fn a_damaged_png_is_refused() {
     let refused: &[(&str, Vec<u8>)] = &[
         ("no end", bytes[..end].to_vec()),
         ("an end cut short", bytes[..bytes.len() - 1].to_vec()),
+        (
+            "an end whose checksum is something else",
+            [&bytes[..bytes.len() - 4], b"told"].concat(),
+        ),
         ("no data", [&bytes[..33], &bytes[end..]].concat()),
         ("no header", [&bytes[..8], &bytes[33..]].concat()),
         ("two headers", with(&bytes[8..33])),
