@@ -2573,7 +2573,9 @@ if (part("demo")) {
       `menuQrOk=${menuQrOk}, closed=${menuQrClosed}`);
 
     // 3. Desktop native #emoji-overlay: auto-focus search, flat search filter, restore
-    //    sectioned grid, category tab jump, full-viewport #backdrop without span churn, Esc close.
+    //    sectioned grid, category tab jump, Alt-Arrow step, full-viewport #backdrop without
+    //    span churn, Esc close. Clear mutations accumulated by Steps 1 & 2 first.
+    await s3Page.eval(`window.__s3GridMut.clear()`);
     await s3Page.key("e", "KeyE", 69, 1); // Alt-E
     await sleep(120);
     const openMutated = await s3Page.eval(`(() => { const n = window.__s3GridMut.size; window.__s3GridMut.clear(); return n; })()`);
@@ -2656,36 +2658,45 @@ if (part("demo")) {
     const searchInfo = await s3Page.eval(`(() => {
       const ov = document.getElementById('emoji-overlay');
       const secs = ov ? ov.querySelectorAll('.mr-ep-section').length : -1;
-      const glyphs = ov ? [...ov.querySelectorAll('.mr-ep-cell')].map((el) => el.textContent) : [];
-      return { secs, hasRat: glyphs.includes('🐀'), count: glyphs.length };
+      const glyphs = ov ? [...ov.querySelectorAll('.mr-ep-cell')].map((el) => el.textContent || '') : [];
+      return { secs, hasRat: glyphs.includes('🐀'), count: glyphs.length, firstGlyph: glyphs[0] ?? '' };
     })()`);
-    // Shift+click keeps Compose picker open and inserts into draft.
-    const shiftPickStayedOpen = await s3Page.eval(`(() => {
-      const cell = [...document.querySelectorAll('#emoji-overlay .mr-ep-cell')].find((el) => el.textContent === '🐀');
-      if (!cell) return false;
+    // Shift+click keeps Compose picker open and inserts the clicked glyph into the draft.
+    // Pick the first visible result so minimal-font hosts without U+1F400 (where TofuProbe
+    // intentionally hides 🐀) still verify search + Shift+click + composer insertion cleanly.
+    const shiftPick = await s3Page.eval(`(() => {
+      const cells = [...document.querySelectorAll('#emoji-overlay .mr-ep-cell')];
+      const cell = cells.find((el) => el.textContent === '🐀') ?? cells[0];
+      if (!cell) return { clicked: false, picked: '' };
+      const picked = cell.textContent || '';
       cell.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, shiftKey: true }));
-      return true;
+      return { clicked: true, picked };
     })()`);
     await sleep(100);
     const stillOpenAfterShift = await s3Page.eval(`!document.getElementById('emoji-overlay').hidden`);
-    // Clear search -> restores sectioned grid; click Flags tab -> scrolls & activates.
+    // Click Flags tab while searching -> clears query, restores sectioned grid, and performs
+    // the deferred scroll jump straight to Flags.
     await s3Page.eval(`(() => {
-      const s = document.getElementById('emoji-search');
-      if (s) { s.value = ''; s.dispatchEvent(new Event('input', { bubbles: true })); }
-      return true;
+      const ov = document.getElementById('emoji-overlay');
+      const flagsTab = [...ov.querySelectorAll('.mr-ep-tab')].find((el) => el.textContent === '🏁');
+      if (flagsTab) flagsTab.click();
+      return !!flagsTab;
     })()`);
     await sleep(120);
     const clearedInfo = await s3Page.eval(`(() => {
       const ov = document.getElementById('emoji-overlay');
       const flagsTab = [...ov.querySelectorAll('.mr-ep-tab')].find((el) => el.textContent === '🏁');
-      if (flagsTab) flagsTab.click();
       return {
         secs: ov.querySelectorAll('.mr-ep-section').length,
         flagsActive: !!flagsTab && flagsTab.classList.contains('active'),
         scrollTop: document.getElementById('emoji-scroll')?.scrollTop ?? 0,
+        searchVal: document.getElementById('emoji-search')?.value ?? null,
       };
     })()`);
+    // Alt-ArrowLeft steps back one category tab from Flags.
+    await s3Page.key("ArrowLeft", "ArrowLeft", 37, 1);
     await sleep(80);
+    const altLeftTab = await s3Page.eval(`document.querySelector('#emoji-overlay .mr-ep-tab.active')?.textContent ?? ''`);
     const steadyBdMut = await s3Page.eval(`(() => { window.__s3BdObs.disconnect(); return window.__s3BdMut; })()`);
     await s3Page.eval(`window.__s3GridMut.clear()`);
     await s3Page.key("Escape", "Escape", 27);
@@ -2693,19 +2704,30 @@ if (part("demo")) {
     const closeMutated = await s3Page.eval(`(() => { window.__s3GridObs.disconnect(); return window.__s3GridMut.size; })()`);
     const closedBd = await backdropState();
     const afterCloseHidden = await s3Page.eval(`document.getElementById('emoji-overlay').hidden === true`);
-    const draftHasRat = (await s3Page.text()).includes("🐀");
+    // Verify the picked glyph landed inside the "3 Message" composer box itself (not merely
+    // matching pre-existing timeline text).
+    const draftHasPicked = shiftPick.picked ? await s3Page.eval(`(() => {
+      const g = ${GRID}; if (!g) return false;
+      const rows = [...g.children].map((r) => [...r.children].map((c) => c.textContent || '').join(''));
+      const start = rows.findIndex((r) => r.includes('3 Message'));
+      if (start < 0) return false;
+      const end = rows.findIndex((r, i) => i > start && r.includes('╰'));
+      const body = rows.slice(start + 1, end > start ? end : rows.length).join('');
+      return body.includes(${JSON.stringify(shiftPick.picked)});
+    })()`) : false;
 
-    ok("S3 emoji-overlay: desktop popover auto-focuses search, filters flat results, Shift+click stays open, restores sections, tab jumps, and #backdrop stays quiet",
+    ok("S3 emoji-overlay: desktop popover auto-focuses search, filters flat results, Shift+click stays open, tab jump clears search & scrolls, Alt-Arrow steps tab, and #backdrop stays quiet",
       idleBd?.hidden === true && idleBd?.display === "none"
       && pickerOpenInfo.open && !pickerOpenInfo.sheet && pickerOpenInfo.focusedSearch
       && pickerOpenInfo.secs >= 9 && !pickerOpenInfo.hasAllTab && pickerOpenInfo.hasFlagsTab
       && openBd && !openBd.hidden && openBd.rects.length >= 1 && Math.abs(openBd.opacity - 0.5) < 0.02
-      && searchInfo.secs === 0 && searchInfo.hasRat
-      && shiftPickStayedOpen && stillOpenAfterShift && draftHasRat
+      && searchInfo.secs === 0 && searchInfo.count > 0
+      && shiftPick.clicked && shiftPick.picked.length > 0 && stillOpenAfterShift && draftHasPicked
       && clearedInfo.secs >= 9 && clearedInfo.flagsActive && clearedInfo.scrollTop > 0
+      && altLeftTab.length > 0 && altLeftTab !== "🏁"
       && totalSpans > 8000 && openMutated < 2000 && closeMutated < 2000
       && steadyBdMut === 0 && afterCloseHidden && closedBd?.hidden === true && closedBd?.display === "none",
-      JSON.stringify({ pickerOpenInfo, searchInfo, stillOpenAfterShift, draftHasRat, clearedInfo, openMutated, closeMutated, steadyBdMut }));
+      JSON.stringify({ pickerOpenInfo, searchInfo, shiftPick, stillOpenAfterShift, draftHasPicked, clearedInfo, altLeftTab, openMutated, closeMutated, steadyBdMut }));
 
     // Centered Command Palette shows 4 #backdrop strips covering everything outside it;
     // pointer events pass through #backdrop to #term spans and clicking a dimmed cell closes it;
