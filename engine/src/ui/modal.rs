@@ -508,6 +508,7 @@ fn setting_status_text_role(
         | Setting::DateStyle
         | Setting::SkinTone
         | Setting::BigEmoji
+        | Setting::AnimatedImages
         | Setting::PhoneEnter
         | Setting::Mouse
         | Setting::EscClosesChat
@@ -558,6 +559,7 @@ fn push_setting_visuals(
         | Setting::LinkPreviews
         | Setting::DateStyle
         | Setting::SkinTone
+        | Setting::AnimatedImages
         | Setting::PhoneEnter => {
             if label_fits && 4 + width(&value) <= widths.inline_room {
                 out.push(SettingVisual::Inline { index, setting });
@@ -1040,6 +1042,7 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
                     | Setting::LinkPreviews
                     | Setting::DateStyle
                     | Setting::SkinTone
+                    | Setting::AnimatedImages
                     | Setting::PhoneEnter => {
                         spans.extend(cycle_spans(
                             app,

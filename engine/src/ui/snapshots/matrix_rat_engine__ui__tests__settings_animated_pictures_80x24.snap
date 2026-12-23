@@ -1,0 +1,28 @@
+---
+source: engine/src/ui/mod.rs
+expression: "render(&mut app, width, 24)"
+---
+"╭ 1 Rooms╭ Settings ──────────────────────────────────────────────────╮────────╮"
+"│ Filter │ Appearance                                                 │       ││"
+"│ ○ Unrea│   Theme                 ◂ rat-dark ▸                       │h is a ││"
+"│ Favouri│   Follow dark/light     ○ off                              │       ││"
+"│▌R  rust│   Room list width       ◂ 24 ▸                             │ the   ││"
+"│ M  matr│   Room previews         ○ off                              │       ││"
+"│ People │   Rooms bar             ● on                               │───────┃│"
+"│ B  bob │   Link previews         ◂ off ▸                            │       ┃│"
+"│ C  caro│   Date style            ◂ 16 Dec ▸                         │ded?   ┃│"
+"│ Rooms  │   Skin tone             ◂ 👋 Default ▸                     │       ┃│" Hidden by multi-width symbols: [(38, " ")]
+"│ D  desi│   Big emoji             ● on                               │       ┃│"
+"│ N  nixo│ › Animated pictures     ◂ auto ▸                           │still …┃│"
+"│ O  off-│ Behaviour                                                  │       ┃│"
+"│        │   Mouse                 ● on                               │       ┃│"
+"│        │   Esc closes the chat   ● on                               │       ┃│"
+"│        │   Typing notices        ● on                               │       ┃│"
+"│        │   Read receipts         ● on                               │       ┃│"
+"│        │   Read markers          ● on                               │       ┃│"
+"│        │   Search history        ● 3 months                       ▼ │ 🐀    ┃│" Hidden by multi-width symbols: [(73, " ")]
+"│        │ GIFs and animated stickers: play while they are on screen, │────────╯"
+"│        │ or once clicked, in terminals that can (kitty, Ghostty     │────────╮"
+"│        │ 1.4).                                                      │  📎 🙂 │" Hidden by multi-width symbols: [(74, " "), (77, " ")]
+"╰────────╰───────────────── ↑↓ select · ←→ change · Enter · Esc close ╯────────╯"
+" ● demo data  Enter send      Ctrl-P palette  F1 help  F2 settings  F3 rat-dark "

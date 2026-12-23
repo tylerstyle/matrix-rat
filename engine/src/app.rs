@@ -2872,6 +2872,7 @@ impl App {
             Setting::DateStyle => self.date_style.label().to_owned(),
             Setting::SkinTone => self.skin_tone.label().to_owned(),
             Setting::BigEmoji => switch(self.big_emoji),
+            Setting::AnimatedImages => self.animated_images.label().to_owned(),
             Setting::PhoneEnter => self.phone_enter.label().to_owned(),
             Setting::Mouse => switch(self.mouse),
             Setting::EscClosesChat => switch(self.esc_closes_chat),
@@ -3063,6 +3064,11 @@ impl App {
                 // The rows are laid out with it (see `Lay::big`), so they follow by
                 // themselves.
                 self.save_setting("big_emoji", self.big_emoji);
+            }
+            Setting::AnimatedImages => {
+                self.animated_images = self.animated_images.step(if delta < 0 { -1 } else { 1 });
+                self.images.set_animated_images(self.animated_images);
+                self.save_setting("animated_images", self.animated_images.name());
             }
             Setting::RoomPreviews => {
                 self.room_previews = !self.room_previews;
@@ -5984,7 +5990,7 @@ impl App {
                         } else if has_file {
                             self.save_attachment(true)
                         } else {
-                            self.open_image(i) || self.open_link(i, 0)
+                            self.play_image(i) || self.open_image(i) || self.open_link(i, 0)
                         }
                     }
                     None => false,
@@ -6665,6 +6671,7 @@ impl App {
                             | Setting::DateStyle
                             | Setting::SkinTone
                             | Setting::BigEmoji
+                            | Setting::AnimatedImages
                             | Setting::PhoneEnter
                             | Setting::Mouse
                             | Setting::EscClosesChat
@@ -13699,6 +13706,29 @@ mod tests {
         app.on_event(key(KeyCode::Char(' ')));
         assert!(app.big_emoji);
         assert!(Config::load(&file).unwrap().big_emoji);
+        // Animated pictures: auto, on click, off, round.
+        {
+            use crate::config::AnimatedImages;
+            app.on_event(key(KeyCode::Down));
+            assert_eq!(app.setting_value(Setting::AnimatedImages), "auto");
+            app.on_event(key(KeyCode::Enter));
+            assert_eq!(app.animated_images, AnimatedImages::Click);
+            assert_eq!(app.setting_value(Setting::AnimatedImages), "on click");
+            assert_eq!(
+                Config::load(&file).unwrap().animated_images,
+                AnimatedImages::Click
+            );
+            app.on_event(key(KeyCode::Right));
+            assert_eq!(app.animated_images, AnimatedImages::Off);
+            app.on_event(key(KeyCode::Right));
+            assert_eq!(app.animated_images, AnimatedImages::Auto);
+            app.on_event(key(KeyCode::Left));
+            app.on_event(key(KeyCode::Right));
+            assert_eq!(
+                Config::load(&file).unwrap().animated_images,
+                AnimatedImages::Auto
+            );
+        }
         app.on_event(key(KeyCode::Down));
         app.on_event(key(KeyCode::Enter));
         assert!(!app.mouse);

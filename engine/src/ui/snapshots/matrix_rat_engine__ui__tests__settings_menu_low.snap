@@ -13,9 +13,9 @@ expression: "render(&mut app, 70, 18)"
 "│ C │   Date style            ◂ 16 Dec ▸                         │  ┃│"
 "│ Ro│   Skin tone             ◂ 👋 Default ▸                     │  ┃│" Hidden by multi-width symbols: [(33, " ")]
 "│ D │   Big emoji             ● on                               │  ┃│"
-"│ N │ Behaviour                                                  │  ┃│"
-"│ O │   Mouse                 ● on                               │  ┃│"
-"│   │   Esc closes the chat   ● on                             ▼ │───╯"
+"│ N │   Animated pictures     ◂ auto ▸                           │  ┃│"
+"│ O │ Behaviour                                                  │  ┃│"
+"│   │   Mouse                 ● on                             ▼ │───╯"
 "│   │ F3 cycles this, or the active dark/light slot when paired; │───╮"
 "│   │ themes/ files reload live.                                 │🙂 │" Hidden by multi-width symbols: [(67, " ")]
 "╰───╰───────────────── ↑↓ select · ←→ change · Enter · Esc close ╯───╯"

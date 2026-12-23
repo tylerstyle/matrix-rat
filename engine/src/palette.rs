@@ -454,6 +454,7 @@ pub struct PaletteContext {
     pub date_style: crate::dates::DateStyle,
     pub skin_tone: crate::emoji::SkinTone,
     pub big_emoji: bool,
+    pub animated_images: crate::config::AnimatedImages,
     pub phone_enter: crate::config::PhoneEnter,
     pub text_size: u8,
     pub notifications: bool,
@@ -576,6 +577,7 @@ impl std::fmt::Debug for PaletteContext {
                 &(self.skin_tone != crate::emoji::SkinTone::Default),
             )
             .field("big_emoji", &self.big_emoji)
+            .field("animated_images", &self.animated_images)
             .field("phone_enter", &self.phone_enter)
             .field("text_size", &self.text_size)
             .field("notifications", &self.notifications)
@@ -2745,6 +2747,13 @@ fn collect_settings(ctx: &PaletteContext, out: &mut Vec<Entry>) {
             enabled: true,
         },
         SettingItem {
+            target: Target::Action(Action::Setting(Setting::AnimatedImages)),
+            title: Setting::AnimatedImages.label(),
+            hint: Some(ctx.animated_images.label().to_owned()),
+            aliases: &["gif", "animated gifs", "autoplay", "animation", "setting"],
+            enabled: true,
+        },
+        SettingItem {
             target: Target::Action(Action::Setting(Setting::Notifications)),
             title: Setting::Notifications.label(),
             hint: Some(
@@ -3133,6 +3142,7 @@ mod tests {
             date_style: crate::dates::DateStyle::DayMonth,
             skin_tone: crate::emoji::SkinTone::Default,
             big_emoji: true,
+            animated_images: crate::config::AnimatedImages::Auto,
             phone_enter: crate::config::PhoneEnter::Newline,
             text_size: crate::config::TEXT_SIZE_DEFAULT,
             notifications: true,

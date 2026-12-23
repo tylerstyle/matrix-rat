@@ -1281,6 +1281,29 @@ mod tests {
         insta::assert_snapshot!("settings_small_bottom", bottom);
     }
 
+    #[test]
+    fn the_setting_for_animated_pictures_and_its_hint_fit_a_low_and_a_narrow_window() {
+        use crate::modal::{Modal, Setting};
+        for width in [80, 41] {
+            let mut app = App::demo();
+            render(&mut app, width, 24);
+            app.perform(Action::OpenSettings);
+            let Some(Modal::Settings(menu)) = &mut app.modal else {
+                panic!("no settings");
+            };
+            let steps = Setting::ALL.len();
+            let reached = (0..steps).any(|_| {
+                menu.step(1);
+                menu.current() == Setting::AnimatedImages
+            });
+            assert!(reached);
+            insta::assert_snapshot!(
+                format!("settings_animated_pictures_{width}x24"),
+                render(&mut app, width, 24)
+            );
+        }
+    }
+
     /// The text of cells `xs` of row `y`, as it reads on the screen: the cell a wide symbol
     /// (the key bar's ☰ say) covers is left out.
     fn cells_text(buffer: &ratatui::buffer::Buffer, y: u16, xs: std::ops::Range<u16>) -> String {
