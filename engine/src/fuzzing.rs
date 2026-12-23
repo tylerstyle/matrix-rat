@@ -42,6 +42,7 @@ pub const TARGETS: &[(&str, Check)] = &[
     ("text", text),
     ("format", format),
     ("images", images),
+    ("picture_metadata", picture_metadata),
     ("blurhash", blurhash),
     ("highlight", highlight),
     ("syntax_pack", syntax_pack),
@@ -521,6 +522,82 @@ fn decoded(bytes: &[u8], max: (u32, u32)) {
             max.1
         );
     }
+}
+
+/// F16: a file made ready to be sent without its metadata (`crate::picture_metadata`).
+/// What comes back of a picture is that picture still, no longer than it was but for a
+/// small block that says how it is turned, ends where its image does, and has nothing
+/// left to take out: neither for a second round nor for other readers of such blocks.
+pub fn picture_metadata(data: &[u8]) {
+    use crate::picture_metadata::{What, check, clean, what};
+    use image::{ImageDecoder, ImageFormat, ImageReader};
+
+    /// The new Exif block with what a PNG chunk has around it, the most of the formats.
+    const TURNED: usize = 26 + 12;
+
+    let checked = check("file", None, data);
+    let cleaned = clean("file", None, data.to_vec());
+    let format = match what("file", None, data) {
+        What::Other => {
+            assert!(
+                checked.is_ok() && cleaned.as_deref() == Ok(data),
+                "a file that is no picture was changed or refused"
+            );
+            return;
+        }
+        What::Uncleanable => {
+            assert!(
+                checked.is_err() && cleaned.is_err(),
+                "a picture that cannot be cleaned was let through"
+            );
+            return;
+        }
+        What::Cleanable(format) => format,
+    };
+    let Ok(cleaned) = cleaned else {
+        return;
+    };
+    assert!(checked.is_ok(), "the check refused what can be cleaned");
+    assert!(
+        cleaned.len() <= data.len() + TURNED,
+        "a cleaned picture of {} bytes made of {}",
+        cleaned.len(),
+        data.len()
+    );
+    assert!(
+        clean("file", None, cleaned.clone()).as_ref() == Ok(&cleaned),
+        "a second round changed or refused a cleaned picture"
+    );
+    #[expect(clippy::wildcard_enum_match_arm, reason = "foreign image::ImageFormat")]
+    let end: &[u8] = match format {
+        ImageFormat::Jpeg => &[0xFF, 0xD9],
+        ImageFormat::Png => b"\0\0\0\0IEND\xaeB`\x82",
+        ImageFormat::Gif => b";",
+        _ => b"",
+    };
+    assert!(
+        cleaned.ends_with(end),
+        "something follows the end of the image"
+    );
+    let reader = ImageReader::with_format(std::io::Cursor::new(&cleaned), format);
+    let Ok(mut decoder) = reader.into_decoder() else {
+        return;
+    };
+    if let Ok(Some(exif)) = decoder.exif_metadata() {
+        // One directory of one entry, the orientation, and no place.
+        assert!(
+            exif.len() == 26 && exif.starts_with(b"II*\0\x08\0\0\0\x01\0\x12\x01"),
+            "an Exif block other than ours is left"
+        );
+    }
+    assert!(
+        !matches!(decoder.xmp_metadata(), Ok(Some(_))),
+        "XMP is left"
+    );
+    assert!(
+        !matches!(decoder.iptc_metadata(), Ok(Some(_))),
+        "IPTC is left"
+    );
 }
 
 /// F15: the blurred preview a sender puts with a picture: what passes is as long as its

@@ -1267,6 +1267,11 @@ pub(crate) mod tests {
     /// A folder of its own for one test, removed when dropped.
     pub(crate) struct Scratch(pub PathBuf);
 
+    /// Every ending the app knows, and the type a file of that name is sent with.
+    pub(crate) fn types_by_ending() -> impl Iterator<Item = (&'static str, &'static str)> {
+        BY_EXTENSION.iter().copied()
+    }
+
     impl Scratch {
         pub(crate) fn new(test: &str) -> Self {
             let dir = std::env::temp_dir()

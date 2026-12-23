@@ -472,7 +472,11 @@ pub(crate) fn jpeg_header(bytes: &[u8]) -> Result<JpegHeader, String> {
 /// Parses EXIF `APP1` payload (`Exif\0\0` + TIFF header + IFD0) for tag `0x0112`
 /// (Orientation) with zero allocations.
 fn parse_exif_orientation(payload: &[u8]) -> Option<u16> {
-    let tiff = payload.strip_prefix(b"Exif\0\0")?;
+    tiff_orientation(payload.strip_prefix(b"Exif\0\0")?)
+}
+
+/// [`parse_exif_orientation`] from the TIFF header on, as PNG and WebP hold an Exif block.
+pub(crate) fn tiff_orientation(tiff: &[u8]) -> Option<u16> {
     let le = match tiff.get(0..4)? {
         b"II\x2a\x00" => true,
         b"MM\x00\x2a" => false,
