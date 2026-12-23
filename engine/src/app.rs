@@ -1030,6 +1030,11 @@ pub struct App {
     /// overlay (`#backdrop`), populated during [`crate::ui::draw`] on `Platform::Browser`
     /// (always empty on the terminal).
     pub(crate) backdrop_dim: Vec<crate::ui::BackdropRect>,
+    /// Strictly disjoint cell rectangles punched out of `#avatars` via CSS
+    /// `clip-path: path(evenodd, ...)` around non-dimming overlays (context menu,
+    /// Quick-React Pill, completion popup, timeline corner pills) on `Platform::Browser`
+    /// (always empty on the terminal or when `background_covered` is true).
+    pub(crate) overlay_cutouts: Vec<crate::ui::BackdropRect>,
     /// Transcripts and translations under messages, and the programs that make them.
     notes: notes::NotesState,
     /// Archiving a room and catching up on it: the requests, and the summary command.
@@ -1130,6 +1135,7 @@ impl std::fmt::Debug for App {
             .field("screen", &self.screen)
             .field("editor_request", &self.editor_request.is_some())
             .field("images", &self.images)
+            .field("overlay_cutouts", &self.overlay_cutouts.len())
             .field("threads", &self.threads)
             .field("attach", &self.attach)
             .field("big_uploads", &self.big_uploads)
@@ -1527,6 +1533,7 @@ impl App {
             video: Default::default(),
             video_bottom_rows: 0,
             backdrop_dim: Vec::new(),
+            overlay_cutouts: Vec::new(),
             notes: Default::default(),
             collect: Default::default(),
             gallery_behind: None,
@@ -2184,6 +2191,13 @@ impl App {
     /// always empty on the terminal or when no dimming overlay is open).
     pub fn backdrop_dim(&self) -> &[crate::ui::BackdropRect] {
         &self.backdrop_dim
+    }
+
+    /// Strictly disjoint grid cell rectangles cut out of `#avatars` around non-dimming
+    /// browser overlays on the last [`draw`](crate::ui::draw) frame (browser only; always
+    /// empty on the terminal or when a dimming overlay hides the background).
+    pub fn overlay_cutouts(&self) -> &[crate::ui::BackdropRect] {
+        &self.overlay_cutouts
     }
 
     /// Decoded `ImageBitmap` dimensions `(width, height)` for an active browser picture

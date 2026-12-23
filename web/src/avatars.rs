@@ -5,7 +5,132 @@
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
-use matrix_rat_engine::engine::{App, AvatarKind, AvatarPlacement};
+use matrix_rat_engine::engine::{App, AvatarKind, AvatarPlacement, BackdropRect};
+
+/// Pure clip-path memoization key for `#avatars`'s `--mr-avatars-clip` custom property.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AvatarsClipKey {
+    cutouts: Vec<BackdropRect>,
+    cell_w_bits: u32,
+    cell_h_bits: u32,
+    outer_w_bits: u64,
+    outer_h_bits: u64,
+}
+
+impl AvatarsClipKey {
+    pub fn new(cutouts: &[BackdropRect], cell_size: (f32, f32), outer_px: (f64, f64)) -> Self {
+        Self {
+            cutouts: cutouts.to_vec(),
+            cell_w_bits: cell_size.0.to_bits(),
+            cell_h_bits: cell_size.1.to_bits(),
+            outer_w_bits: outer_px.0.to_bits(),
+            outer_h_bits: outer_px.1.to_bits(),
+        }
+    }
+}
+
+/// Computes the outer pixel box covering both the logical cell grid and the `#avatars`
+/// container, plus 2 px of slack so sub-cell edges on the right/bottom are never clipped.
+pub fn avatars_clip_outer_px(
+    screen: (u16, u16),
+    cell_size: (f32, f32),
+    container_px: (f64, f64),
+) -> (f64, f64) {
+    let cw = f64::from(cell_size.0);
+    let ch = f64::from(cell_size.1);
+    let outer_w = (f64::from(screen.0) * cw).max(container_px.0.max(0.0)) + 2.0;
+    let outer_h = (f64::from(screen.1) * ch).max(container_px.1.max(0.0)) + 2.0;
+    (outer_w, outer_h)
+}
+
+/// Formats a CSP-clean CSS `clip-path: path(evenodd, ...)` value punching exact cell
+/// cutouts out of `#avatars`.
+///
+/// Returns `None` when `cutouts` has no non-empty rectangles or when `cell_size` /
+/// `outer_px` is non-finite or non-positive. Callers must pass strictly disjoint
+/// rectangles (as produced by `add_overlay_cutout` in the engine) so `evenodd` never
+/// cancels overlapping subpaths into an unclipped island.
+pub fn format_avatars_clip_path(
+    cutouts: &[BackdropRect],
+    cell_size: (f32, f32),
+    outer_px: (f64, f64),
+) -> Option<String> {
+    let (cell_w, cell_h) = (f64::from(cell_size.0), f64::from(cell_size.1));
+    let (outer_w, outer_h) = outer_px;
+    if cutouts.is_empty()
+        || !cell_w.is_finite()
+        || !cell_h.is_finite()
+        || cell_w <= 0.0
+        || cell_h <= 0.0
+        || !outer_w.is_finite()
+        || !outer_h.is_finite()
+        || outer_w <= 0.0
+        || outer_h <= 0.0
+    {
+        return None;
+    }
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let mut count = 0usize;
+    for r in cutouts {
+        if r.width == 0 || r.height == 0 {
+            continue;
+        }
+        if count == 0 {
+            let _ = write!(out, "path(evenodd, \"M0 0 H{outer_w:.2} V{outer_h:.2} H0 Z");
+        }
+        let x0 = f64::from(r.x) * cell_w;
+        let y0 = f64::from(r.y) * cell_h;
+        let x1 = f64::from(r.x.saturating_add(r.width)) * cell_w;
+        let y1 = f64::from(r.y.saturating_add(r.height)) * cell_h;
+        let _ = write!(out, " M{x0:.2} {y0:.2} H{x1:.2} V{y1:.2} H{x0:.2} Z");
+        count += 1;
+    }
+    if count == 0 {
+        return None;
+    }
+    out.push_str("\")");
+    Some(out)
+}
+
+/// Steady-frame memoization state for `#avatars`'s `--mr-avatars-clip` custom property.
+#[derive(Default)]
+pub struct AvatarsClipCache {
+    last: Option<AvatarsClipKey>,
+}
+
+impl AvatarsClipCache {
+    /// Returns the DOM action needed for `--mr-avatars-clip`:
+    /// - `None`: unchanged (zero DOM writes on steady frames)
+    /// - `Some(None)`: remove `--mr-avatars-clip`
+    /// - `Some(Some(css))`: set `--mr-avatars-clip` to `css`
+    pub fn update(
+        &mut self,
+        cutouts: &[BackdropRect],
+        cell_size: (f32, f32),
+        outer_px: (f64, f64),
+    ) -> Option<Option<String>> {
+        if cutouts.is_empty() {
+            return self.last.take().map(|_| None);
+        }
+        let key = AvatarsClipKey::new(cutouts, cell_size, outer_px);
+        if self.last.as_ref() == Some(&key) {
+            return None;
+        }
+        let value = format_avatars_clip_path(cutouts, cell_size, outer_px);
+        if value.is_some() {
+            self.last = Some(key);
+            Some(value)
+        } else {
+            self.last.take().map(|_| None)
+        }
+    }
+
+    /// Clears the cached clip key, returning `true` if a property was active and must be removed.
+    pub fn clear(&mut self) -> bool {
+        self.last.take().is_some()
+    }
+}
 
 /// Upper bound on cached off-screen avatar `blob:` object URLs.
 ///
@@ -1235,5 +1360,105 @@ mod tests {
 
         state.clear(&mut ops);
         assert_eq!(ops.revoked_urls.len(), ops.created_urls.len());
+    }
+
+    fn cutout(x: u16, y: u16, width: u16, height: u16) -> BackdropRect {
+        BackdropRect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn avatars_clip_path_formats_disjoint_cutouts_and_guards_bad_metrics() {
+        // Empty cutouts -> None.
+        assert_eq!(
+            format_avatars_clip_path(&[], (9.0, 18.0), (900.0, 600.0)),
+            None
+        );
+        // Empty-only rect -> None.
+        assert_eq!(
+            format_avatars_clip_path(&[cutout(5, 5, 0, 4)], (9.0, 18.0), (900.0, 600.0)),
+            None
+        );
+        // Non-finite / non-positive cell_size or outer_px -> None.
+        let one = [cutout(10, 4, 20, 6)];
+        assert_eq!(
+            format_avatars_clip_path(&one, (0.0, 18.0), (900.0, 600.0)),
+            None
+        );
+        assert_eq!(
+            format_avatars_clip_path(&one, (9.0, f32::NAN), (900.0, 600.0)),
+            None
+        );
+        assert_eq!(
+            format_avatars_clip_path(&one, (9.0, 18.0), (f64::INFINITY, 600.0)),
+            None
+        );
+        assert_eq!(
+            format_avatars_clip_path(&one, (9.0, 18.0), (900.0, -1.0)),
+            None
+        );
+
+        // Single cutout -> outer rect + 1 hole subpath.
+        let outer = avatars_clip_outer_px((100, 30), (9.0, 18.0), (800.0, 500.0));
+        assert_eq!(outer, (902.0, 542.0));
+        assert_eq!(
+            format_avatars_clip_path(&one, (9.0, 18.0), outer).as_deref(),
+            Some(
+                "path(evenodd, \"M0 0 H902.00 V542.00 H0 Z M90.00 72.00 H270.00 V180.00 H90.00 Z\")"
+            )
+        );
+
+        // Two cutouts (corner pill + context menu) -> outer rect + 2 hole subpaths (3 'M' commands).
+        let two = [cutout(68, 22, 10, 1), cutout(20, 8, 24, 10)];
+        let css = format_avatars_clip_path(&two, (10.0, 20.0), (1002.0, 602.0)).unwrap();
+        assert_eq!(css.matches("M").count(), 3);
+        assert_eq!(
+            css,
+            "path(evenodd, \"M0 0 H1002.00 V602.00 H0 Z M680.00 440.00 H780.00 V460.00 H680.00 Z M200.00 160.00 H440.00 V360.00 H200.00 Z\")"
+        );
+    }
+
+    #[test]
+    fn avatars_clip_cache_memoizes_steady_frames_and_clears() {
+        let mut cache = AvatarsClipCache::default();
+        let outer = (902.0, 542.0);
+        // Empty -> empty performs zero DOM writes.
+        assert_eq!(cache.update(&[], (9.0, 18.0), outer), None);
+
+        let one = [cutout(10, 4, 20, 6)];
+        let first = cache.update(&one, (9.0, 18.0), outer);
+        assert!(matches!(first, Some(Some(ref s)) if s.starts_with("path(evenodd, ")));
+        // Steady frame with identical inputs -> zero DOM writes.
+        assert_eq!(cache.update(&one, (9.0, 18.0), outer), None);
+
+        // Changed cell size invalidates memo.
+        let second = cache.update(&one, (10.0, 18.0), outer);
+        assert!(matches!(second, Some(Some(_))));
+
+        // Invalid cell size clears active clip property.
+        assert_eq!(cache.update(&one, (0.0, 18.0), outer), Some(None));
+        // Already cleared -> zero DOM writes.
+        assert_eq!(cache.update(&[], (9.0, 18.0), outer), None);
+
+        // Active clip followed by empty -> removes property once, then no-op.
+        assert!(matches!(
+            cache.update(&one, (9.0, 18.0), outer),
+            Some(Some(_))
+        ));
+        assert_eq!(cache.update(&[], (9.0, 18.0), outer), Some(None));
+        assert_eq!(cache.update(&[], (9.0, 18.0), outer), None);
+
+        // Explicit clear() reports whether a property must be removed.
+        assert!(!cache.clear());
+        assert!(matches!(
+            cache.update(&one, (9.0, 18.0), outer),
+            Some(Some(_))
+        ));
+        assert!(cache.clear());
+        assert!(!cache.clear());
     }
 }

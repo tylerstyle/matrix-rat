@@ -195,6 +195,7 @@ body {
   z-index: 2;
   pointer-events: none;
   overflow: hidden;
+  clip-path: var(--mr-avatars-clip, none);
 }
 #avatars .mr-avatar,
 #avatars canvas.mr-picture {

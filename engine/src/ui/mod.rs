@@ -307,9 +307,34 @@ pub(super) fn undim_backdrop(app: &mut App, cutout: Rect) {
     }
 }
 
+/// Pushes `rect` (clamped to `bounds`) into `cutouts`, splitting existing entries around
+/// `rect` via [`subtract_backdrop`] so cutouts remain strictly pairwise disjoint.
+pub(super) fn push_overlay_cutout(cutouts: &mut Vec<BackdropRect>, bounds: Rect, rect: Rect) {
+    let rect = rect.intersection(bounds);
+    if rect.is_empty() {
+        return;
+    }
+    subtract_backdrop(cutouts, rect);
+    cutouts.push(BackdropRect::from_rect(rect));
+}
+
+/// Records `rect` as a cutout punched out of `#avatars` around a non-dimming browser
+/// overlay (context menu, Quick-React Pill, completion popup, timeline corner pill).
+///
+/// Existing cutouts are split around `rect` via [`subtract_backdrop`] before pushing,
+/// guaranteeing strictly disjoint rectangles so CSS `path(evenodd, ...)` never cancels
+/// overlapping subpaths into an unclipped island.
+pub(super) fn add_overlay_cutout(frame: &Frame, app: &mut App, rect: Rect) {
+    if !app.platform.is_browser() {
+        return;
+    }
+    push_overlay_cutout(&mut app.overlay_cutouts, frame.area(), rect);
+}
+
 pub fn draw(frame: &mut Frame, app: &mut App) {
     app.hits.clear();
     app.backdrop_dim.clear();
+    app.overlay_cutouts.clear();
     app.images.begin_frame();
     // The composer says where it is when it is drawn. In a frame without it (the room
     // list alone, or too little room) what it said for an earlier, perhaps larger,
@@ -471,8 +496,14 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         };
         let keybar_top = (band.keybar_h > 0).then_some(band_top);
         let popup = complete::area(app, area, frame.area(), composer_area.y, keybar_top);
-        if let Some(popup_rect) = popup {
-            image::occlude_browser_overlays(frame, app, popup_rect);
+        if let Some(popup_rect) = popup
+            && !image::background_covered(app)
+        {
+            if app.platform.is_browser() {
+                add_overlay_cutout(frame, app, popup_rect);
+            } else {
+                image::occlude_browser_overlays(frame, app, popup_rect);
+            }
         }
         timeline::draw(frame, app, timeline_area, popup);
         if band.keybar_h > 0 {
@@ -8353,6 +8384,92 @@ mod tests {
                         && y < kb_rect.bottom())
             },
             "phone browser video below-band with key bar cut out",
+        );
+    }
+
+    #[test]
+    fn browser_overlay_cutouts_are_pairwise_disjoint_and_suppressed_when_background_covered() {
+        use crate::action::Action;
+        use crate::model::{Message, Room, RoomKind, SendState};
+        use crate::platform::Platform;
+        use ratatui::layout::Rect;
+
+        // 1. Overlapping cutouts normalize to strictly pairwise-disjoint rectangles.
+        let mut app = App::demo();
+        app.set_platform(Platform::Browser);
+        let mut room = Room::new("!cutout:example.org", "cutout", RoomKind::Room);
+        for i in 0..30 {
+            room.messages.push(Message {
+                id: format!("m-{i}"),
+                state: SendState::Sent,
+                sender: "alice".into(),
+                time: "10:00".into(),
+                day: "Today".into(),
+                body: format!("message {i}"),
+                ..Message::default()
+            });
+        }
+        app.rooms = vec![room];
+        app.active = 0;
+        app.timeline.scroll = 5;
+
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        term.draw(|frame| {
+            super::draw(frame, &mut app);
+            assert!(
+                !app.overlay_cutouts().is_empty(),
+                "scrolled timeline must record corner pill cutout"
+            );
+            let a = Rect::new(10, 5, 20, 8);
+            let b = Rect::new(18, 8, 16, 10);
+            super::add_overlay_cutout(frame, &mut app, a);
+            super::add_overlay_cutout(frame, &mut app, b);
+            super::add_overlay_cutout(frame, &mut app, Rect::new(0, 0, 0, 5));
+            super::add_overlay_cutout(frame, &mut app, Rect::new(75, 20, 20, 20));
+        })
+        .unwrap();
+
+        let cutouts = app.overlay_cutouts();
+        assert!(cutouts.len() >= 3);
+        for i in 0..cutouts.len() {
+            let ri = Rect::new(
+                cutouts[i].x,
+                cutouts[i].y,
+                cutouts[i].width,
+                cutouts[i].height,
+            );
+            assert!(!ri.is_empty());
+            assert!(ri.right() <= 80 && ri.bottom() <= 24, "must clamp: {ri:?}");
+            for rj_src in &cutouts[i + 1..] {
+                let rj = Rect::new(rj_src.x, rj_src.y, rj_src.width, rj_src.height);
+                assert!(
+                    ri.intersection(rj).is_empty(),
+                    "overlay_cutouts must be strictly disjoint: {ri:?} vs {rj:?}"
+                );
+            }
+        }
+        assert!(
+            cutouts.iter().any(|c| c.contains(19, 9)),
+            "overlap cell must stay covered by exactly one cutout"
+        );
+
+        // 2. Dimming modals (Settings, Help) must NOT leak background corner-pill cutouts.
+        app.perform(Action::OpenSettings);
+        assert!(super::image::background_covered(&app));
+        term.draw(|frame| super::draw(frame, &mut app)).unwrap();
+        assert!(
+            app.overlay_cutouts().is_empty(),
+            "Settings must not leak corner pill cutouts: {:?}",
+            app.overlay_cutouts()
+        );
+        app.modal = None;
+        app.perform(Action::ToggleHelp);
+        assert!(super::image::background_covered(&app));
+        term.draw(|frame| super::draw(frame, &mut app)).unwrap();
+        assert!(
+            app.overlay_cutouts().is_empty(),
+            "Help must not leak corner pill cutouts: {:?}",
+            app.overlay_cutouts()
         );
     }
 }

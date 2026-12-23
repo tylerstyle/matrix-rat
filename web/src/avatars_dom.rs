@@ -16,13 +16,13 @@
 
 use std::rc::Rc;
 
-use matrix_rat_engine::engine::App;
+use matrix_rat_engine::engine::{App, BackdropRect};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 use web_sys::{Element, Event, HtmlElement, HtmlImageElement, Url};
 
 use crate::audio_dom;
-use crate::avatars::{self, AvatarKey, AvatarSlots, SlotGeometry, SlotOps};
+use crate::avatars::{self, AvatarKey, AvatarSlots, AvatarsClipCache, SlotGeometry, SlotOps};
 use crate::dom;
 
 struct AvatarSlot {
@@ -187,18 +187,22 @@ impl SlotOps<AvatarSlot, String> for DomOps<'_> {
 }
 
 pub(crate) struct AvatarLayer {
-    container: Element,
+    container: HtmlElement,
     state: AvatarSlots<AvatarSlot, String>,
+    clip_cache: AvatarsClipCache,
     on_load: Option<Rc<dyn Fn(u64)>>,
     on_error: Option<Rc<dyn Fn(u64)>>,
 }
 
 impl AvatarLayer {
     pub(crate) fn new() -> Result<Self, &'static str> {
-        let container = dom::element("avatars").ok_or("no #avatars")?;
+        let container: HtmlElement = dom::element("avatars")
+            .and_then(|el| el.dyn_into().ok())
+            .ok_or("no #avatars")?;
         Ok(Self {
             container,
             state: AvatarSlots::default(),
+            clip_cache: AvatarsClipCache::default(),
             on_load: None,
             on_error: None,
         })
@@ -244,9 +248,46 @@ impl AvatarLayer {
         self.state.invalidate_id(id, &mut ops)
     }
 
-    /// Removes every avatar `<div><img></div>` and revokes every cached `blob:` URL (on
-    /// logout, need-login, need-reauth, or shell stop).
+    /// Updates `#avatars`'s `--mr-avatars-clip` custom property with a CSP-clean CSS
+    /// `clip-path: path(evenodd, ...)` cutout around non-dimming overlays, skipping all DOM
+    /// reads when `cutouts` is empty and all DOM writes on steady frames.
+    pub(crate) fn sync_clip(
+        &mut self,
+        cutouts: &[BackdropRect],
+        screen: (u16, u16),
+        cell_size: (f32, f32),
+    ) {
+        if cutouts.is_empty() {
+            if self.clip_cache.clear() {
+                let _ = self.container.style().remove_property("--mr-avatars-clip");
+            }
+            return;
+        }
+        let container_px = (
+            f64::from(self.container.client_width()).max(0.0),
+            f64::from(self.container.client_height()).max(0.0),
+        );
+        let outer_px = avatars::avatars_clip_outer_px(screen, cell_size, container_px);
+        match self.clip_cache.update(cutouts, cell_size, outer_px) {
+            None => {}
+            Some(Some(value)) => {
+                let _ = self
+                    .container
+                    .style()
+                    .set_property("--mr-avatars-clip", &value);
+            }
+            Some(None) => {
+                let _ = self.container.style().remove_property("--mr-avatars-clip");
+            }
+        }
+    }
+
+    /// Removes every avatar `<div><img></div>`, revokes every cached `blob:` URL, and
+    /// clears `--mr-avatars-clip` (on logout, need-login, need-reauth, or shell stop).
     pub(crate) fn clear(&mut self) {
+        if self.clip_cache.clear() {
+            let _ = self.container.style().remove_property("--mr-avatars-clip");
+        }
         let mut ops = DomOps {
             container: &self.container,
             on_load: self.on_load.as_ref(),

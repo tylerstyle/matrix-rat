@@ -1566,6 +1566,7 @@ impl ImageStore {
         placements: &mut Vec<T>,
         guards: &mut Vec<BrowserAvatarGuard>,
         intact: &impl Fn(u16, u16, Color, Color, Modifier) -> bool,
+        is_cutout: &impl Fn(u16, u16) -> bool,
     ) -> Vec<SavedAvatarCell> {
         if placements.is_empty() {
             return Vec::new();
@@ -1574,16 +1575,25 @@ impl ImageStore {
         let mut kept_placements = Vec::with_capacity(placements.len());
         let mut kept_guards = Vec::with_capacity(guards.len());
         for (placement, guard) in placements.drain(..).zip(guards.drain(..)) {
-            let still_clear = guard.cells.iter().all(|cell| {
-                intact(
+            let mut uncovered_count = 0usize;
+            let mut still_clear = true;
+            for cell in &guard.cells {
+                if is_cutout(cell.x, cell.y) {
+                    continue;
+                }
+                uncovered_count += 1;
+                if !intact(
                     cell.x,
                     cell.y,
                     cell.expected_fg,
                     cell.expected_bg,
                     cell.expected_modifier,
-                )
-            });
-            if still_clear {
+                ) {
+                    still_clear = false;
+                    break;
+                }
+            }
+            if uncovered_count > 0 && still_clear {
                 kept_placements.push(placement);
                 kept_guards.push(guard);
             } else {
@@ -1632,33 +1642,39 @@ impl ImageStore {
     }
 
     /// End-of-frame verification for browser avatar placements (mirroring kitty's
-    /// [`Self::verify`]): drops any placement whose cleared cells were overwritten by
-    /// something drawn later in the frame so overlays outside `app.modal` cannot have
-    /// avatar canvases poke through, returning any still-cleared cells of dropped
-    /// placements so the caller restores their initial tiles without clobbering the
-    /// overwritten cells.
+    /// [`Self::verify`]): cells inside `is_cutout` are legitimately covered by a clipped
+    /// non-dimming overlay, so placements stay mounted when at least one cell lies outside
+    /// all cutouts and every uncovered cell still holds its sentinel. Placements that are
+    /// 100% inside cutouts or overwritten outside cutouts are dropped, returning any
+    /// still-cleared cells so the caller restores their initial tiles without clobbering
+    /// the overwritten cells.
     pub(crate) fn verify_browser_avatars(
         &mut self,
         intact: impl Fn(u16, u16, Color, Color, Modifier) -> bool,
+        is_cutout: impl Fn(u16, u16) -> bool,
     ) -> Vec<SavedAvatarCell> {
         Self::verify_list(
             &mut self.avatar_placements,
             &mut self.avatar_guards,
             &intact,
+            &is_cutout,
         )
     }
 
-    /// End-of-frame verification for browser picture placements: drops any placement whose
-    /// cleared cells were overwritten by something drawn later in the frame (popup, menu,
-    /// toast, pill, completion) and returns any still-cleared cells to restore.
+    /// End-of-frame verification for browser picture placements: cells inside `is_cutout`
+    /// are legitimately covered by a clipped non-dimming overlay; placements 100% inside
+    /// cutouts or overwritten outside cutouts are dropped and any still-cleared cells are
+    /// returned to restore.
     pub(crate) fn verify_browser_pictures(
         &mut self,
         intact: impl Fn(u16, u16, Color, Color, Modifier) -> bool,
+        is_cutout: impl Fn(u16, u16) -> bool,
     ) -> Vec<SavedAvatarCell> {
         Self::verify_list(
             &mut self.picture_placements,
             &mut self.picture_guards,
             &intact,
+            &is_cutout,
         )
     }
 
