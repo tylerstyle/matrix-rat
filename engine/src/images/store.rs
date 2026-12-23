@@ -2222,6 +2222,9 @@ impl ImageStore {
                     pixels: decoded.pixels,
                     encoded: Vec::new(),
                 };
+                // It may have been asked for many frames ago. Room for it is made by
+                // dropping others: gone at once, it would only be fetched again.
+                small.used = self.frame;
                 self.evict_emotes();
             }
             // The name stays where it is, and the picture is tried again later.
@@ -4160,6 +4163,30 @@ mod tests {
         store.on_emote("mxc://x/new", Ok(decoded(128, 128)));
         assert!(store.emote("mxc://x/new", EMOTE_CELLS, false).is_some());
         assert!(bytes(&store) <= EMOTE_BYTES);
+    }
+
+    /// One asked for long ago (a reaction's, not drawn since) that arrives when the memory
+    /// is used up: what was on screen before it goes, not the one just fetched.
+    #[test]
+    fn a_custom_emoji_that_arrives_late_is_not_dropped_for_the_room_it_takes() {
+        let mut store = ImageStore::new(kitty());
+        store.begin_frame();
+        store.request_emote("mxc://x/late");
+        for n in 0..EMOTE_BYTES / (128 * 128 * 4) {
+            store.begin_frame();
+            let url = format!("mxc://x/e{n}");
+            store.request_emote(&url);
+            store.on_emote(&url, Ok(decoded(128, 128)));
+        }
+        let bytes = |store: &ImageStore| store.emotes.values().map(Small::bytes).sum::<usize>();
+        assert_eq!(bytes(&store), EMOTE_BYTES);
+        assert!(store.emote_ready("mxc://x/e0"));
+        store.begin_frame();
+        store.on_emote("mxc://x/late", Ok(decoded(128, 128)));
+        assert!(store.emote_ready("mxc://x/late"));
+        assert!(!store.emote_ready("mxc://x/e0"));
+        assert!(store.emote_ready("mxc://x/e1"));
+        assert_eq!(bytes(&store), EMOTE_BYTES);
     }
 
     #[test]
