@@ -685,7 +685,6 @@ pub trait PictureSlotOps<S> {
     fn backing(slot: &S) -> (u32, u32);
     fn still_id(slot: &S) -> u64;
     fn apply_geometry(&mut self, slot: &mut S, geom: PictureGeometry);
-    #[expect(clippy::too_many_arguments, reason = "slot creation inputs")]
     fn create<H: PictureHost>(
         &mut self,
         host: &H,

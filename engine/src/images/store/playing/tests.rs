@@ -1535,7 +1535,7 @@ fn browser_anim_eviction_paths_still_reload_and_not_ready_store() {
     let mut app3 = setup_app();
     let gif3 = moving("m1-not-ready");
     let expected_aid3 = app3.images.anim_id_for(&gif3.key);
-    assert!(app3.images.entries.get(&gif3.key).is_none());
+    assert!(!app3.images.entries.contains_key(&gif3.key));
     app3.on_matrix(MatrixEvent::BrowserAnim {
         key: gif3.key.clone(),
         result: Ok(BrowserAnim {
