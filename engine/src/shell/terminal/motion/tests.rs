@@ -47,6 +47,11 @@ impl Run {
             .position(|room| room.name == "off-topic")
             .unwrap();
         app.rooms.swap(0, room);
+        // The large one takes long to make without the compiler's optimisations.
+        app.rooms[0].messages.retain(|message| {
+            let key = message.image.as_ref().map(|image| image.key.as_str());
+            key != Some(crate::model::DEMO_LARGE_ANIMATION)
+        });
         let written = Written::default();
         // Not the app's own: other tests draw at the same time.
         let crash: &'static ForCrash = Box::leak(Box::new(ForCrash::new()));

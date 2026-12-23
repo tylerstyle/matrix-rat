@@ -46,7 +46,7 @@ use crate::platform::Platform;
 pub use animation::prepare as prepare_animation;
 pub use animation::{Animation, Job, Refused};
 pub use blurhash::BlurHash;
-pub use demo::DEMO_ANIMATION_PIXELS;
+pub use demo::demo_animation_pixels;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use detect::{in_multiplexer, placeholders_broken};
 #[cfg(target_family = "wasm")]

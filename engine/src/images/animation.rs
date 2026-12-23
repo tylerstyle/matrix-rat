@@ -2,8 +2,10 @@
 //! terminal with kitty's graphics protocol is sent, once, to play them by itself.
 //!
 //! The file is a stranger's. Nothing its header says is believed: frames are decoded one
-//! after the other, and what is counted is what came out (`Caps`). A picture over the
-//! limits stays still, and says that it could move (see `ui::image`).
+//! after the other, and what is counted is what came out (`Caps`). A picture whose frames
+//! take too much memory at the size they are shown gets smaller ones, which the terminal
+//! scales up; one that is still over the limits stays still, and says that it could move
+//! (see `ui::image`).
 
 use std::collections::VecDeque;
 
@@ -52,10 +54,34 @@ pub struct Animation {
     pub(super) bytes: usize,
 }
 
-#[cfg(test)]
+#[cfg(all(any(test, feature = "fuzzing"), not(target_family = "wasm")))]
 impl Animation {
     pub fn frame_count(&self) -> usize {
         self.frames.len() + 1
+    }
+
+    /// What all frames take in the terminal.
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// What the first cell it is drawn into holds: the first frame, and a character that
+    /// stands for a part of it.
+    pub fn first_cell(&self) -> String {
+        use ratatui::widgets::Widget;
+        use ratatui_image::sliced::{SignedPosition, SlicedImage};
+        let area = ratatui::layout::Rect::new(0, 0, self.first.size.0, self.first.size.1);
+        let mut buffer = ratatui::buffer::Buffer::empty(area);
+        let position = SignedPosition { x: 0, y: 0 };
+        SlicedImage::new(&self.first.protocol, position).render(area, &mut buffer);
+        let cell = buffer.cell((0, 0));
+        cell.map(|cell| cell.symbol().to_owned())
+            .unwrap_or_default()
+    }
+
+    /// The escape sequences of the later frames.
+    pub fn later_frames(&self) -> impl Iterator<Item = &[u8]> {
+        self.frames.iter().map(Vec::as_slice)
     }
 }
 
@@ -122,6 +148,8 @@ fn is_animated_webp(file: &[u8]) -> bool {
 
 #[cfg(not(target_family = "wasm"))]
 pub use native::prepare;
+#[cfg(all(any(test, feature = "fuzzing"), not(target_family = "wasm")))]
+pub(crate) use native::{Caps, prepare_within};
 
 #[cfg(not(target_family = "wasm"))]
 mod native {
@@ -136,19 +164,23 @@ mod native {
 
     use super::*;
     use crate::images::Protocol;
-    use crate::images::store::{COMPRESS_ABOVE, encode_fitted, fit_to_cells};
+    use crate::images::store::{COMPRESS_ABOVE, encode_fitted, fit_to_pixels, pixels_of_cells};
     use crate::time::Instant;
 
     /// The most frames one picture may have.
     const MAX_FRAMES: usize = 300;
-    /// The most memory its frames may take in the terminal (see [`MAX_BYTES_ALL`]).
+    /// The most memory its frames may take in the terminal (see [`MAX_BYTES_ALL`]). Those
+    /// of a picture that would take more are made smaller, down to half its size (see
+    /// [`smaller`]).
     const MAX_BYTES: usize = 32 * 1024 * 1024;
     /// The most pixels of the picture itself (its canvas): each frame is composed at that size
     /// before it is scaled down, however small the part of it that changes.
     const MAX_CANVAS: u64 = 3840 * 2160;
-    /// What the decoder may allocate: the canvas a few times over.
-    const MAX_ALLOC: u64 = 4 * 4 * MAX_CANVAS;
-    /// How long the frames of one file may take to prepare. Looked at between frames.
+    /// What the decoder may allocate for each pixel of the canvas: its four bytes a few
+    /// times over.
+    const ALLOC_PER_PIXEL: u64 = 4 * 4;
+    /// How long the frames of one file may take to prepare, all in all: also where they are
+    /// made a second time, smaller. Looked at between frames.
     const MAX_TIME: Duration = Duration::from_secs(10);
     /// A frame shown for less than this many milliseconds is meant to be shown for
     /// [`USUAL_GAP`], as browsers take it: files that say 0 or 10 were made for programs that
@@ -160,18 +192,29 @@ mod native {
 
     /// The limits of one picture.
     #[derive(Clone, Copy)]
-    pub(super) struct Caps {
-        pub(super) frames: usize,
-        pub(super) bytes: usize,
-        pub(super) time: Duration,
+    pub struct Caps {
+        pub frames: usize,
+        pub bytes: usize,
+        pub canvas: u64,
+        pub time: Duration,
     }
 
     impl Caps {
-        pub(super) const USUAL: Self = Self {
+        pub const USUAL: Self = Self {
             frames: MAX_FRAMES,
             bytes: MAX_BYTES,
+            canvas: MAX_CANVAS,
             time: MAX_TIME,
         };
+    }
+
+    /// What came of a file's frames at one size.
+    enum Made {
+        All(Animation),
+        /// So many frames take too much memory at this size.
+        TooLarge {
+            frames: usize,
+        },
     }
 
     /// Decodes all frames of `file`, scales each to the size it is shown at and makes the
@@ -180,7 +223,7 @@ mod native {
         prepare_within(file, job, Caps::USUAL)
     }
 
-    pub(super) fn prepare_within(file: &[u8], job: Job, caps: Caps) -> Result<Animation, Refused> {
+    pub fn prepare_within(file: &[u8], job: Job, caps: Caps) -> Result<Animation, Refused> {
         let Some(Protocol::Kitty {
             compress,
             animate: true,
@@ -189,10 +232,32 @@ mod native {
             return Err(Refused::Failed);
         };
         let started = Instant::now();
+        let shown = pixels_of_cells(job.size, job.graphics.font);
+        let frames = match make(file, job, compress, shown, caps, started)? {
+            Made::All(animation) => return Ok(animation),
+            Made::TooLarge { frames } => frames,
+        };
+        let less = smaller(job, frames, caps.bytes).ok_or(Refused::TooMuch)?;
+        match make(file, job, compress, less, caps, started)? {
+            Made::All(animation) => Ok(animation),
+            Made::TooLarge { .. } => Err(Refused::TooMuch),
+        }
+    }
+
+    /// Makes all frames of `file`, `pixels` large each. Once they take too much memory
+    /// they are only counted: at which size they would fit depends on how many there are.
+    fn make(
+        file: &[u8],
+        job: Job,
+        compress: bool,
+        pixels: (u32, u32),
+        caps: Caps,
+        started: Instant,
+    ) -> Result<Made, Refused> {
         let mut first: Option<(DynamicImage, u32)> = None;
         let mut later = VecDeque::new();
-        let (mut count, mut bytes) = (0usize, 0usize);
-        for frame in frames(file)? {
+        let mut count = 0usize;
+        for frame in frames(file, caps)? {
             // Damaged or cut off here: what came before plays. (A decoder that failed is
             // not asked again: some fail for ever.)
             let Ok(frame) = frame else { break };
@@ -200,46 +265,95 @@ mod native {
             if count > caps.frames || started.elapsed() > caps.time {
                 return Err(Refused::TooMuch);
             }
+            if memory(pixels, count) > caps.bytes {
+                first = None;
+                later = VecDeque::new();
+                if smaller(job, count, caps.bytes).is_none() {
+                    // However many more there are.
+                    return Err(Refused::TooMuch);
+                }
+                continue;
+            }
             let gap = gap(frame.delay());
-            let shown = fit_to_cells(
-                &DynamicImage::ImageRgba8(frame.into_buffer()),
-                job.size,
-                job.graphics.font,
-            )
-            .into_rgba8();
-            bytes = bytes.saturating_add(shown.as_raw().len());
-            if bytes > caps.bytes {
-                return Err(Refused::TooMuch);
-            }
+            let shown = fit_to_pixels(&DynamicImage::ImageRgba8(frame.into_buffer()), pixels);
             if first.is_none() {
-                first = Some((DynamicImage::ImageRgba8(shown), gap));
+                first = Some((shown, gap));
             } else {
-                later.push_back(transmission(job.id, &shown, gap, compress));
+                later.push_back(transmission(job.id, &shown.into_rgba8(), gap, compress));
             }
+        }
+        let bytes = memory(pixels, count);
+        if bytes > caps.bytes {
+            return Ok(Made::TooLarge { frames: count });
         }
         let Some((first, gap)) = first.filter(|_| !later.is_empty()) else {
             return Err(Refused::Still);
         };
-        Ok(Animation {
+        Ok(Made::All(Animation {
             first: encode_fitted(first, job.size, job.id, compress).ok_or(Refused::Failed)?,
             gap,
             frames: later,
             bytes,
-        })
+        }))
+    }
+
+    /// What `frames` frames of so many pixels take in the terminal.
+    fn memory((width, height): (u32, u32), frames: usize) -> usize {
+        let one = u64::from(width) * u64::from(height) * 4;
+        usize::try_from(one)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(frames)
+    }
+
+    /// The pixels each frame gets where `frames` of them take more than `bytes` at the size
+    /// they are shown: fewer, of the same shape, for the terminal to scale up. `None` if
+    /// they do not fit at half that size (in each direction) either.
+    ///
+    /// The terminal makes the picture as large as fits into its cells and puts it into the
+    /// middle of them, so another shape would leave a border. And it does so for each row
+    /// of cells by itself; Ghostty cuts the row's part out of the picture in whole pixels.
+    /// So each row of cells has a whole number of the picture's pixels, or the rows would
+    /// not meet, and the width is the one that goes with it. That is rounded: of the sizes
+    /// that fit, down to an eighth less than the largest, the first one is taken that is off
+    /// by no more than a quarter of a pixel on the screen, or else the one that is off by the
+    /// least.
+    pub(super) fn smaller(job: Job, frames: usize, bytes: usize) -> Option<(u32, u32)> {
+        let (width, _) = pixels_of_cells(job.size, job.graphics.font);
+        let (rows, tall) = (u32::from(job.size.1), u32::from(job.graphics.font.1));
+        let mut largest = None;
+        let mut best: Option<((u32, u32), f64)> = None;
+        for row in (tall.div_ceil(2)..tall).rev() {
+            let exact = f64::from(width) * f64::from(row) / f64::from(tall);
+            let pixels = (exact.round() as u32, rows * row);
+            if pixels.0 == 0 || memory(pixels, frames) > bytes {
+                continue;
+            }
+            if row * 8 < *largest.get_or_insert(row) * 7 {
+                break;
+            }
+            let off = (f64::from(pixels.0) - exact).abs() * f64::from(tall) / f64::from(row);
+            if off <= 0.25 {
+                return Some(pixels);
+            }
+            if best.is_none_or(|(_, least)| off < least) {
+                best = Some((pixels, off));
+            }
+        }
+        best.map(|(pixels, _)| pixels)
     }
 
     /// The frames of a file, each composed to the whole picture as the format says (what
     /// is left of the one before, transparency, a part of the picture only). A file of
     /// another kind, or with one picture, is still.
-    fn frames(file: &[u8]) -> Result<Frames<'_>, Refused> {
+    fn frames(file: &[u8], caps: Caps) -> Result<Frames<'_>, Refused> {
         let reader = Cursor::new(file);
         let mut limits = Limits::default();
-        limits.max_alloc = Some(MAX_ALLOC);
+        limits.max_alloc = Some(caps.canvas.saturating_mul(ALLOC_PER_PIXEL));
         let failed = |_| Refused::Failed;
         let fits = |(width, height): (u32, u32)| {
             if width == 0 || height == 0 {
                 Err(Refused::Failed)
-            } else if u64::from(width) * u64::from(height) > MAX_CANVAS {
+            } else if u64::from(width) * u64::from(height) > caps.canvas {
                 Err(Refused::TooMuch)
             } else {
                 Ok(())

@@ -3,6 +3,7 @@ use ratatui::backend::TestBackend;
 use ratatui::layout::Rect;
 
 use super::*;
+use crate::images::animation::{Caps, prepare_within};
 use crate::images::kitty_model::KittyModel;
 use crate::images::testing::{decoded, kitty, kitty_that_plays, remote_image};
 use crate::images::{Graphics, MAX_DOWNLOAD, prepare_animation};
@@ -491,6 +492,40 @@ fn frames_for_a_picture_off_screen_give_way_to_one_that_is_seen() {
     let job = screen.makes_frames(&dog, false, long_ago);
     screen.comes(&dog, false, job);
     assert_eq!(screen.kept(), [&cat.key]);
+}
+
+/// More than there is memory for at the size it is shown at: it plays at a lower
+/// resolution, in the same cells as the picture that stood still there.
+#[test]
+fn a_gif_that_is_too_large_plays_with_fewer_pixels_in_the_same_cells() {
+    let mut screen = Screen::new();
+    let cat = moving("cat");
+    screen.draw(&[&cat]);
+    let still = screen.terminal.pictures[&1].clone();
+    assert_eq!(
+        (still.pixels, still.cells),
+        ([Some(120), Some(60)], [Some(12), Some(3)])
+    );
+    screen.draw(&[&cat]);
+    let request = screen.images.take_animation_requests().remove(0);
+    let caps = Caps {
+        bytes: 2 * FRAME,
+        ..Caps::USUAL
+    };
+    let made = prepare_within(&gif(4), request.job, caps).map(Box::new);
+    screen
+        .images
+        .on_animation(&request.key, false, request.job, made);
+    assert_eq!(screen.draw(&[&cat]), ["show 2", "free 1"]);
+    screen.send();
+    let plays = &screen.terminal.pictures[&2];
+    assert!(plays.playing && plays.gaps.len() == 4);
+    assert_eq!(
+        (plays.pixels, plays.cells),
+        ([Some(84), Some(42)], still.cells)
+    );
+    // What counts is what it takes, not what it would.
+    assert_eq!(screen.images.playing.bytes(), 4 * 4 * 84 * 42);
 }
 
 #[test]

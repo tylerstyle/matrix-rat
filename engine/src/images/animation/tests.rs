@@ -5,8 +5,9 @@ use base64::Engine;
 use gif::DisposalMethod;
 use image::{Delay, RgbaImage};
 
-use super::native::{Caps, gap, prepare_within, transmission};
+use super::native::{gap, smaller, transmission};
 use super::*;
+use crate::images::store::pixels_of_cells;
 use crate::images::testing::{kitty, kitty_that_plays, remote_image};
 use crate::images::tests::{
     ANIMATED, FIRST, SECOND, animated_gif, animated_png, animated_webp, same_colour,
@@ -267,32 +268,229 @@ fn a_file_with_endless_frames_is_given_up_on() {
     assert_eq!(refused(&frames(301)), Some(Refused::TooMuch));
 }
 
+/// The limits, with so many bytes for all frames.
+fn bytes(bytes: usize) -> Caps {
+    Caps {
+        bytes,
+        ..Caps::USUAL
+    }
+}
+
+/// The sizes of the later frames, in pixels.
+fn sizes(animation: &Animation) -> Vec<(u32, u32)> {
+    let frames = animation.later_frames();
+    frames
+        .map(|frame| read(frame).pixels.dimensions())
+        .collect()
+}
+
 #[test]
 fn frames_that_take_too_much_memory_or_time_are_given_up_on() {
     let file = gif_of(CANVAS, [0, 1, 2].map(|_| Part::default()));
-    let one = 4 * 10 * 20;
-    let within = |caps: Caps| prepare_within(&file, job(), caps).err();
-    let bytes = |bytes: usize| Caps {
-        bytes,
-        ..Caps::USUAL
-    };
-    assert_eq!(within(bytes(3 * one)), None);
-    assert_eq!(within(bytes(3 * one - 1)), Some(Refused::TooMuch));
-    assert_eq!(
-        within(Caps {
+    let within = |caps: Caps| prepare_within(&file, job(), caps);
+    // Half of the 10 by 20 pixels in each direction is as small as they get.
+    let least = 3 * 4 * 5 * 10;
+    let animation = within(bytes(least)).unwrap();
+    assert_eq!(sizes(&animation), [(5, 10), (5, 10)]);
+    assert_eq!(animation.bytes(), least);
+    assert_eq!(within(bytes(least - 1)).err(), Some(Refused::TooMuch));
+    // The time is for all of it, the second pass too.
+    for bytes in [least, usize::MAX] {
+        let caps = Caps {
+            bytes,
             time: Duration::ZERO,
             ..Caps::USUAL
+        };
+        assert_eq!(within(caps).err(), Some(Refused::TooMuch));
+    }
+}
+
+/// Too much memory at the size it is shown at: all frames are made smaller then, the first
+/// too, and nobody is told anything else about where the picture goes.
+#[test]
+fn a_picture_that_takes_too_much_memory_gets_smaller_frames() {
+    let colours = [1, 2, 3, 1];
+    let file = gif_of(
+        CANVAS,
+        colours.map(|colour| Part {
+            colour,
+            ..Part::default()
         }),
-        Some(Refused::TooMuch)
     );
-    // The size that counts is the one it is shown at, not the file's: 300 frames of
-    // 40 by 12 cells are more than 32 MiB.
-    let large = Job {
-        size: (40, 12),
+    // Forty by sixty pixels.
+    let job = Job {
+        size: (4, 3),
         ..job()
     };
-    let file = gif_of(CANVAS, std::iter::repeat_with(Part::default).take(300));
-    assert_eq!(prepare(&file, large).err(), Some(Refused::TooMuch));
+    let full = 4 * 4 * 40 * 60;
+    let whole = prepare_within(&file, job, bytes(full)).unwrap();
+    assert_eq!(sizes(&whole), [(40, 60); 3]);
+    assert_eq!(whole.bytes(), full);
+
+    // A little less room than that: one pixel less in each row of cells.
+    let barely = prepare_within(&file, job, bytes(full - 1)).unwrap();
+    assert_eq!(sizes(&barely), [(38, 57); 3]);
+    let less = prepare_within(&file, job, bytes(barely.bytes() - 1)).unwrap();
+    // The first of them travels in the cells, like the picture that stands still.
+    let first = |animation: &Animation| {
+        let cell = animation.first_cell();
+        let head = cell.split_once(';').unwrap().0;
+        let key = |key: &str| {
+            let mut keys = head.split("\x1b_G").last().unwrap().split(',');
+            let value = keys.find_map(|part| part.strip_prefix(key)?.strip_prefix('='));
+            value.unwrap().parse::<u32>().unwrap()
+        };
+        [key("s"), key("v"), key("c"), key("r")]
+    };
+    assert_eq!(first(&whole), [40, 60, 4, 3]);
+    assert_eq!(first(&less), [36, 54, 4, 3]);
+    assert_eq!((less.first.size, less.gap), ((4, 3), 100));
+    assert_eq!(sizes(&less), [(36, 54); 3]);
+    assert_eq!(less.bytes(), 4 * 4 * 36 * 54);
+    // All of them, in their order, each filling as much of the picture as before.
+    for (frames, height) in [(&whole, 60), (&less, 54)] {
+        for (frame, number) in frames.later_frames().zip([2, 3, 1]) {
+            let pixels = read(frame).pixels;
+            // The file is half as wide as it is high.
+            let filled = |x: u32, y: u32| pixels.get_pixel(x, y).0 == colour(number);
+            assert!(filled(0, 0) && filled(height / 2 - 1, height - 1));
+            assert_eq!(pixels.get_pixel(height / 2, 0).0, NOTHING);
+        }
+    }
+}
+
+/// However many frames follow: how small they have to be is only known at the end, and that
+/// they are too many also counts there.
+#[test]
+fn a_picture_with_too_many_frames_is_not_helped_by_smaller_ones() {
+    let frames = |count: usize| gif_of(CANVAS, std::iter::repeat_with(Part::default).take(count));
+    let within = |file: &[u8], most: usize, bytes: usize| {
+        let caps = Caps {
+            frames: most,
+            bytes,
+            ..Caps::USUAL
+        };
+        prepare_within(file, job(), caps)
+    };
+    let one = 4 * 10 * 20;
+    let animation = within(&frames(12), 12, 5 * one).unwrap();
+    assert_eq!(animation.frame_count(), 12);
+    assert_eq!(
+        within(&frames(13), 12, 5 * one).err(),
+        Some(Refused::TooMuch)
+    );
+    // So many do not fit at half the size either: no need to count them all.
+    assert_eq!(
+        within(&frames(21), 300, 5 * one).err(),
+        Some(Refused::TooMuch)
+    );
+    assert!(within(&frames(20), 300, 5 * one).is_ok());
+}
+
+/// The terminal scales the picture up to the cells it is placed in. For that to look like
+/// the picture it takes the place of, and like one picture, the smaller one has the shape
+/// of those cells and whole pixels for each row of them.
+#[test]
+fn smaller_frames_have_the_shape_of_the_cells_they_are_shown_in() {
+    const MOST: usize = 32 * 1024 * 1024;
+    let mut seen = 0;
+    for font in [
+        (7, 15),
+        (8, 16),
+        (9, 19),
+        (10, 20),
+        (10, 22),
+        (10, 24),
+        (17, 34),
+    ] {
+        for size in [
+            (1, 1),
+            (3, 2),
+            (13, 12),
+            (34, 12),
+            (40, 9),
+            (40, 12),
+            (110, 40),
+        ] {
+            for frames in [2, 40, 90, 130, 180, 240, 300] {
+                let job = Job {
+                    size,
+                    graphics: Graphics {
+                        font,
+                        ..kitty_that_plays()
+                    },
+                    ..job()
+                };
+                let (width, height) = pixels_of_cells(size, font);
+                let needed = (width * height * 4) as usize * frames;
+                if needed <= MOST {
+                    continue;
+                }
+                let case = format!("{frames} frames of {size:?} cells of {font:?}");
+                let Some((less_wide, less_high)) = smaller(job, frames, MOST) else {
+                    assert!(needed > MOST * 7 / 2, "{case}");
+                    continue;
+                };
+                seen += 1;
+                assert!(
+                    (less_wide * less_high * 4) as usize * frames <= MOST,
+                    "{case}"
+                );
+                assert!(less_wide * 2 >= width && less_high * 2 >= height, "{case}");
+                assert_eq!(less_high % u32::from(size.1), 0, "{case}");
+                // Scaled up it is as wide as the cells, to a pixel at most.
+                let shown = f64::from(less_wide) * f64::from(height) / f64::from(less_high);
+                let off = (shown - f64::from(width)).abs();
+                assert!(off <= 1.0, "{case}: {off}");
+                // And it is not much smaller than it has to be: the memory is there.
+                let could = (MOST as f64 / needed as f64).sqrt();
+                let is = f64::from(less_high) / f64::from(height);
+                let step = 1.0 / f64::from(font.1);
+                assert!(is >= could * 7.0 / 8.0 - step, "{case}: {is}, not {could}");
+            }
+        }
+    }
+    assert!(seen > 40, "{seen}");
+}
+
+/// The demo's one, wherever it is looked at: more than there is memory for, but less than
+/// four times that.
+#[test]
+fn the_large_picture_of_the_demo_plays_in_smaller_frames_with_every_usual_font() {
+    use crate::images::demo::demo_animation_frames;
+    use crate::images::{demo_animation_pixels, fit_cells, inline_limit};
+    use crate::model::{DEMO_ANIMATION, DEMO_LARGE_ANIMATION, DEMO_LONG_ANIMATION};
+
+    let of = |key: &str| {
+        let frames = usize::from(demo_animation_frames(key).unwrap());
+        (demo_animation_pixels(key).unwrap(), frames)
+    };
+    let most = Caps::USUAL;
+    for font in [(8, 16), (9, 19), (10, 20), (10, 22), (10, 24), (17, 34)] {
+        for limit in [inline_limit(100), (100, 40)] {
+            let needs = |key: &str| {
+                let (pixels, frames) = of(key);
+                let size = fit_cells(pixels, font, limit);
+                let (width, height) = pixels_of_cells(size, font);
+                (size, frames, (width * height * 4) as usize * frames)
+            };
+            let (size, frames, needed) = needs(DEMO_LARGE_ANIMATION);
+            assert!(frames <= most.frames && needed > most.bytes, "{font:?}");
+            let job = Job {
+                size,
+                graphics: Graphics {
+                    font,
+                    ..kitty_that_plays()
+                },
+                ..job()
+            };
+            assert!(smaller(job, frames, most.bytes).is_some(), "{font:?}");
+            // The other two: one is no trouble, one has too many frames whatever they take.
+            let (_, frames, needed) = needs(DEMO_ANIMATION);
+            assert!(frames <= most.frames && needed <= most.bytes, "{font:?}");
+        }
+    }
+    assert_eq!(of(DEMO_LONG_ANIMATION).1, most.frames + 1);
 }
 
 /// Its frames are composed at the size of the whole picture, however small they are.
@@ -393,6 +591,7 @@ fn junk_is_refused() {
         assert!(!may_move(file), "{file:?}");
     }
     // Every byte of a good file changed in turn: an answer, and no panic.
+    let mut answers = [0, 0];
     for good in [
         gif_of(CANVAS, [Part::default(), Part::default()]),
         animated_png(),
@@ -402,10 +601,12 @@ fn junk_is_refused() {
             for value in [0, 0x7f, 0xff] {
                 let mut bad = good.clone();
                 bad[at] = value;
-                let _ = std::panic::catch_unwind(|| prepare(&bad, job()).is_ok());
+                answers[usize::from(prepare(&bad, job()).is_ok())] += 1;
             }
         }
     }
+    let [refused, played] = answers;
+    assert!(refused > 50 && played > 50, "{refused} and {played}");
 }
 
 /// A terminal that shows pictures and cannot play them, or that shows none.
@@ -495,4 +696,94 @@ fn an_animation_prints_numbers_only() {
         format!("{animation:?}"),
         "Animation { frames: 2, bytes: 1600, .. }"
     );
+}
+
+/// Like a film with the 256 colours of a GIF: every frame is another picture, dithered, so
+/// that nothing in it is easy to pack.
+fn film(width: u16, height: u16, frames: u16) -> Vec<u8> {
+    let palette: Vec<u8> = (0..=255u8)
+        .flat_map(|index| [index & 0xe0, (index & 0x1c) << 3, index << 6])
+        .collect();
+    let mut file = Vec::new();
+    let mut encoder = gif::Encoder::new(&mut file, width, height, &palette).unwrap();
+    for frame in 0..frames {
+        let pixel = |x: u16, y: u16| {
+            let mixed = (u32::from(x) * 7919 + u32::from(y) * 104_729 + u32::from(frame))
+                .wrapping_mul(2_654_435_761);
+            let dither = (mixed >> 27) as u16;
+            let red = (x / 2 + frame * 3 + dither) / 32 % 8;
+            let green = (y / 2 + frame + dither) / 32 % 8;
+            let blue = (x + y + dither) / 64 % 4;
+            (red << 5 | green << 2 | blue) as u8
+        };
+        let buffer: Vec<u8> = (0..height)
+            .flat_map(|y| (0..width).map(move |x| pixel(x, y)))
+            .collect();
+        encoder
+            .write_frame(&gif::Frame {
+                width,
+                height,
+                delay: 5,
+                buffer: buffer.into(),
+                ..gif::Frame::default()
+            })
+            .unwrap();
+    }
+    drop(encoder);
+    file
+}
+
+/// How long the frames of a large file take: made at the size they are shown at, whatever
+/// memory that takes, and within the limits, where it is decoded twice.
+#[test]
+#[ignore = "a measurement: run alone and in release, see crate::measure"]
+fn measure_frames_made_once_and_twice() {
+    use crate::images::{fit_cells, inline_limit};
+    use crate::measure::time_runs;
+    if !crate::measure::wanted() {
+        return;
+    }
+    for (width, height, count) in [
+        (320, 240, 280),
+        (480, 270, 150),
+        (640, 360, 150),
+        (800, 600, 120),
+        (1280, 720, 100),
+    ] {
+        let file = film(width, height, count);
+        println!(
+            "{width}x{height}, {count} frames, {:.1} MiB:",
+            file.len() as f64 / 1024.0 / 1024.0
+        );
+        for font in [(8, 16), (10, 20), (17, 34)] {
+            let pixels = (u32::from(width), u32::from(height));
+            let job = Job {
+                size: fit_cells(pixels, font, inline_limit(120)),
+                graphics: Graphics {
+                    font,
+                    ..kitty_that_plays()
+                },
+                ..job()
+            };
+            let unlimited = Caps {
+                bytes: usize::MAX,
+                time: Duration::MAX,
+                ..Caps::USUAL
+            };
+            let once = time_runs(3, || {
+                assert!(prepare_within(&file, job, unlimited).is_ok());
+            });
+            let usual = Caps {
+                time: Duration::MAX,
+                ..Caps::USUAL
+            };
+            let mut size = None;
+            let within = time_runs(3, || {
+                let made = prepare_within(&file, job, usual);
+                size = made.ok().and_then(|made| sizes(&made).first().copied());
+            });
+            let full = pixels_of_cells(job.size, font);
+            println!("  {font:?}: {full:?} once {once}; within the limits {size:?} {within}");
+        }
+    }
 }

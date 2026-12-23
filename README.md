@@ -1172,8 +1172,9 @@ There is no command that lists or removes profiles; a profile is its two folders
   The frames are kept in the terminal's memory, so there are limits: 300 frames and 32 MiB for
   one picture, 96 MiB for all together. What counts is the size it is shown at, so it depends
   on your font: of a GIF 480 pixels wide, about 135 frames fit with cells of 8 × 16 pixels, 85
-  with 10 × 20 and 60 with 17 × 34. A picture over the limits stays still, with a `GIF` badge
-  in its corner.
+  with 10 × 20 and 60 with 17 × 34. With more frames than that it plays at a lower resolution,
+  in the same place and size: down to half of it, which leaves room for four times as many. A
+  picture that is over the limits even so stays still, with a `GIF` badge in its corner.
   "GIFs" that a bridge brings as MP4 are videos, and room pictures never move.
 - **Quick reactions and the emoji picker**: pressing `r` on a message (or opening its context
   menu when there is room above it) shows the floating **Quick-React Pill** with up to 7

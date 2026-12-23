@@ -9,6 +9,9 @@ pub struct Shown {
     /// How long each frame is shown, in milliseconds. One frame: it stands still.
     pub gaps: Vec<u32>,
     pub playing: bool,
+    /// The width and height of its data in pixels, and of the cells it was placed in.
+    pub pixels: [Option<u32>; 2],
+    pub cells: [Option<u32>; 2],
 }
 
 #[derive(Default)]
@@ -85,6 +88,8 @@ impl KittyModel {
                 let picture = Shown {
                     gaps: vec![0],
                     playing: false,
+                    pixels: [number("s"), number("v")],
+                    cells: [number("c"), number("r")],
                 };
                 assert!(self.pictures.insert(id, picture).is_none(), "sent twice");
                 format!("show {id}")
@@ -94,6 +99,10 @@ impl KittyModel {
                 let gap = number("z").unwrap();
                 let picture = self.pictures.get_mut(&id).expect("a frame of no picture");
                 picture.gaps.push(gap);
+                // Another size would be a part of the picture.
+                if picture.pixels != [None; 2] {
+                    assert_eq!(picture.pixels, [number("s"), number("v")], "{head}");
+                }
                 format!("frame {id}")
             }
             "a" => {

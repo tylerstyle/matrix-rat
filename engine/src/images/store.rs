@@ -39,7 +39,7 @@ use super::{
     fit_cells, inline_limit,
 };
 use crate::app::OsRequest;
-use crate::model::{DEMO_IMAGE, ImageInfo, ImageSource};
+use crate::model::{ImageInfo, ImageSource};
 use crate::platform::Platform;
 use crate::time::Instant;
 
@@ -141,24 +141,28 @@ pub struct Encoded {
     drawn: u64,
 }
 
-/// `pixels` scaled to fit `size` cells, and padded with transparency: exactly as many
-/// pixels as those cells cover.
+/// The pixels that `size` cells cover.
 #[cfg(not(target_family = "wasm"))]
-pub(super) fn fit_to_cells(
-    pixels: &DynamicImage,
-    size: (u16, u16),
-    font: (u16, u16),
-) -> DynamicImage {
+pub(super) fn pixels_of_cells(size: (u16, u16), font: (u16, u16)) -> (u32, u32) {
+    let pixels = |cells: u16, cell: u16| u32::from(cells) * u32::from(cell);
+    (pixels(size.0, font.0), pixels(size.1, font.1))
+}
+
+/// `picture` scaled to fit into `pixels`, and padded with transparency to be exactly as
+/// large.
+#[cfg(not(target_family = "wasm"))]
+pub(super) fn fit_to_pixels(picture: &DynamicImage, pixels: (u32, u32)) -> DynamicImage {
+    let side = |pixels: u32| u16::try_from(pixels).unwrap_or(u16::MAX);
     Resize::Fit(Some(FilterType::Triangle)).resize(
-        pixels,
-        FontSize::new(font.0, font.1),
-        Size::new(size.0, size.1),
+        picture,
+        FontSize::new(1, 1),
+        Size::new(side(pixels.0), side(pixels.1)),
         None,
     )
 }
 
-/// What kitty's protocol sends for a picture that already has the pixels of its cells
-/// (see [`fit_to_cells`]).
+/// What kitty's protocol sends for a picture that has the shape of its cells (see
+/// [`fit_to_pixels`]): their pixels, or fewer, for the terminal to scale up.
 #[cfg(not(target_family = "wasm"))]
 pub(super) fn encode_fitted(
     fitted: DynamicImage,
@@ -191,7 +195,7 @@ fn encode(
 ) -> Option<Encoded> {
     match graphics.protocol? {
         Protocol::Kitty { compress, .. } => {
-            let fitted = fit_to_cells(pixels, size, graphics.font);
+            let fitted = fit_to_pixels(pixels, pixels_of_cells(size, graphics.font));
             encode_fitted(fitted, size, kitty_id, compress)
         }
         Protocol::Halfblocks => {
@@ -3094,11 +3098,8 @@ impl ImageStore {
                     bitmap_size: None,
                     sample_requested: false,
                 };
-                viewer.original = Some(if info.key == DEMO_IMAGE {
-                    (1280, 720)
-                } else {
-                    super::DEMO_ANIMATION_PIXELS
-                });
+                viewer.original =
+                    Some(super::demo_animation_pixels(&info.key).unwrap_or((1280, 720)));
             }
             ImageSource::Matrix(media) => self.requests.push(Request {
                 key: info.key.clone(),

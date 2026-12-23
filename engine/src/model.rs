@@ -1538,8 +1538,10 @@ impl fmt::Debug for ThreadInfo {
 pub const OWN_NAME: &str = "you";
 /// Cache key of the picture in the demo data.
 pub const DEMO_IMAGE: &str = "demo:palette";
-/// Those of its pictures that move, and of the one that is too long to.
+/// Those of its pictures that move, of the one that is so large that it plays at a lower
+/// resolution, and of the one that is too long to play.
 pub const DEMO_ANIMATION: &str = "demo:orbit";
+pub const DEMO_LARGE_ANIMATION: &str = "demo:parade";
 pub const DEMO_LONG_ANIMATION: &str = "demo:marathon";
 
 fn msg(sender: &str, day: &str, time: &str, body: &str) -> Message {
@@ -1793,6 +1795,12 @@ pub fn demo_rooms() -> Vec<Room> {
             msg(
                 "grace",
                 "Today",
+                "10:08",
+                "🖼  parade.gif\nToo much memory at its size: it plays at a lower resolution.",
+            ),
+            msg(
+                "grace",
+                "Today",
                 "10:09",
                 "🖼  marathon.gif\nToo many frames to play in a terminal.",
             ),
@@ -1810,7 +1818,7 @@ pub fn demo_rooms() -> Vec<Room> {
         source: ImageSource::Demo,
         name: name.into(),
         caption: Some(caption.into()),
-        dimensions: Some(crate::images::DEMO_ANIMATION_PIXELS),
+        dimensions: crate::images::demo_animation_pixels(key),
         size: None,
         mime: Some("image/gif".into()),
         sticker: false,
@@ -1818,11 +1826,16 @@ pub fn demo_rooms() -> Vec<Room> {
         animated: Some(true),
     };
     off_topic.messages[0].image = Some(moving(
+        DEMO_LARGE_ANIMATION,
+        "parade.gif",
+        "Too much memory at its size: it plays at a lower resolution.",
+    ));
+    off_topic.messages[1].image = Some(moving(
         DEMO_LONG_ANIMATION,
         "marathon.gif",
         "Too many frames to play in a terminal.",
     ));
-    off_topic.messages[1].image = Some(moving(DEMO_ANIMATION, "orbit.gif", "This one plays."));
+    off_topic.messages[2].image = Some(moving(DEMO_ANIMATION, "orbit.gif", "This one plays."));
 
     vec![
         rust,
