@@ -11,7 +11,7 @@ use std::time::Duration;
 #[cfg(not(target_family = "wasm"))]
 use image::imageops::FilterType;
 use image::{DynamicImage, RgbaImage};
-use ratatui::buffer::Cell;
+use ratatui::buffer::{Buffer, Cell};
 use ratatui::layout::Rect;
 #[cfg(not(target_family = "wasm"))]
 use ratatui::layout::Size;
@@ -32,6 +32,7 @@ use super::BROWSER_FULL_PIXELS;
 use super::blurhash::Previews;
 use super::demo::demo_still;
 use super::halfblocks::HalfblockGrid;
+use super::kitty_cells::KittyCells;
 use super::{
     BROWSER_MAX_DECODE_SIDE, BROWSER_THUMBNAIL_PIXELS, BlurHash, DecodeLimits, Decoded,
     EMOTE_IN_FLIGHT, Graphics, MAX_COLS, MAX_ROWS, Pixels, Protocol, Request, STICKER_MAX_CELLS,
@@ -133,7 +134,7 @@ pub struct Encoded {
     pub size: (u16, u16),
     pub protocol: SlicedProtocol,
     /// The id the terminal knows the picture by (kitty only).
-    pub(super) kitty_id: Option<u32>,
+    pub kitty_id: Option<u32>,
     /// The terminal has received it. Until then the picture travels inside the first
     /// cell it is drawn into, and is lost if something else is drawn over that cell.
     pub shown: bool,
@@ -736,6 +737,8 @@ pub struct ImageStore {
     animating: bool,
     /// Transmissions put into the current frame: where their first cell is.
     unverified: Vec<(Target, u16, u16)>,
+    /// The kitty pictures drawn in this frame, for [`Self::name_parts`].
+    kitty_cells: Vec<KittyCells>,
     /// Ids of pictures the terminal still holds but will not be asked to show again.
     garbage: Vec<u32>,
     next_id: u32,
@@ -858,6 +861,7 @@ impl ImageStore {
             spinner: 0,
             animating: false,
             unverified: Vec::new(),
+            kitty_cells: Vec::new(),
             garbage: Vec::new(),
             next_id: seed,
             #[cfg(any(not(target_family = "wasm"), test))]
@@ -1170,6 +1174,7 @@ impl ImageStore {
         self.frame += 1;
         self.animating = false;
         self.unverified.clear();
+        self.kitty_cells.clear();
         self.encoded_this_frame = 0;
         self.avatar_placements.clear();
         self.avatar_guards.clear();
@@ -1421,6 +1426,7 @@ impl ImageStore {
         self.learned.clear();
         self.requests.clear();
         self.unverified.clear();
+        self.kitty_cells.clear();
         self.avatars.clear();
         self.avatar_requests.clear();
         self.clear_browser_avatars();
@@ -3267,6 +3273,21 @@ impl ImageStore {
         }
     }
 
+    /// Remembers that a picture was drawn into `area`, without its first `skip` rows.
+    /// `kitty_id`: its [`Encoded::kitty_id`].
+    pub fn drew(&mut self, area: Rect, skip: u16, kitty_id: Option<u32>) {
+        let cells = kitty_id.map(|id| KittyCells { area, skip, id });
+        self.kitty_cells.extend(cells);
+    }
+
+    /// Called with the finished frame: a kitty picture goes on to the right of whatever
+    /// is drawn over it.
+    pub fn name_parts(&mut self, buffer: &mut Buffer) {
+        for cells in self.kitty_cells.drain(..) {
+            cells.name_parts(buffer);
+        }
+    }
+
     /// Remembers that an untransmitted picture was put into the frame at this cell.
     pub fn sent_inline(&mut self, key: &str, x: u16, y: u16) {
         self.unverified.push((Target::Inline(key.to_owned()), x, y));
@@ -3281,7 +3302,8 @@ impl ImageStore {
     /// that picture is encoded again for the next frame.
     ///
     /// Only that one cell matters: the transmission is the whole picture, and the
-    /// other cells are plain placeholders that may be covered freely. Whatever is drawn
+    /// other cells are plain placeholders that may be covered freely (what is right of
+    /// it is the business of [`Self::name_parts`]). Whatever is drawn
     /// over the timeline later in a frame either sets `covered` (popups, the viewer,
     /// the timeline's pills and the completion popup), which holds new transmissions
     /// back, or is caught here.

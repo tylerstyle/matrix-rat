@@ -24,6 +24,7 @@ pub(crate) mod demo;
 #[cfg(not(target_family = "wasm"))]
 mod detect;
 pub(crate) mod halfblocks;
+pub(crate) mod kitty_cells;
 #[cfg(test)]
 pub(crate) mod kitty_model;
 mod store;

@@ -64,9 +64,9 @@ pub fn draw_inline(frame: &mut Frame, images: &mut ImageStore, theme: &Theme, in
         // preview) instead of blank cells, then clear to the row background sentinel.
         placeholder(frame, images, theme, &inline, None);
         if gif_loop {
-            draw_gif_loop_mark(frame, theme, area);
+            draw_gif_loop_mark(frame, theme, area, area.bottom().saturating_sub(1));
         } else if play_mark {
-            draw_play_mark(frame, theme, area);
+            draw_play_mark(frame, theme, area, area.bottom().saturating_sub(1));
         }
         let guard = clear_browser_cells(frame, theme, area, true, None);
         images.set_last_picture_guard(guard);
@@ -80,9 +80,9 @@ pub fn draw_inline(frame: &mut Frame, images: &mut ImageStore, theme: &Theme, in
     if covered && images.is_inline_picture_bitmap_ready(&info.key) {
         placeholder(frame, images, theme, &inline, None);
         if gif_loop {
-            draw_gif_loop_mark(frame, theme, area);
+            draw_gif_loop_mark(frame, theme, area, area.bottom().saturating_sub(1));
         } else if play_mark {
-            draw_play_mark(frame, theme, area);
+            draw_play_mark(frame, theme, area, area.bottom().saturating_sub(1));
         }
         return;
     }
@@ -90,8 +90,9 @@ pub fn draw_inline(frame: &mut Frame, images: &mut ImageStore, theme: &Theme, in
     let mut badge = None;
     match images.inline(&info.key, size, covered) {
         Some(encoded) => {
-            let pending = !encoded.shown;
+            let (pending, kitty_id) = (!encoded.shown, encoded.kitty_id);
             render(frame, theme, encoded, area, skip);
+            images.drew(area, skip, kitty_id);
             // The same picture can be on screen twice (a sticker sent twice). Only the
             // first copy drawn carries the data; the other refers to it and must not
             // be mistaken for a failed transmission, which would delete it.
@@ -112,18 +113,19 @@ pub fn draw_inline(frame: &mut Frame, images: &mut ImageStore, theme: &Theme, in
             placeholder(frame, images, theme, &inline, spinner);
         }
     }
+    let covered = images.rows_covered(&info.key, size).unwrap_or(size.1);
+    let row = badge_row(area, skip, covered);
     if gif_loop {
-        draw_gif_loop_mark(frame, theme, area);
+        draw_gif_loop_mark(frame, theme, area, row);
     } else if play_mark {
-        draw_play_mark(frame, theme, area);
+        draw_play_mark(frame, theme, area, row);
     }
     let text = match badge {
         Some(MotionBadge::Still) => " GIF ".to_owned(),
         Some(MotionBadge::Coming) => format!(" {} GIF ", images.spinner()),
         None => return,
     };
-    let covered = images.rows_covered(&info.key, size).unwrap_or(size.1);
-    draw_motion_badge(frame, theme, area, badge_row(area, skip, covered), &text);
+    draw_motion_badge(frame, theme, area, row, &text);
 }
 
 /// The row for a picture's badge: the last one in `area` that the picture covers
@@ -136,10 +138,8 @@ fn badge_row(area: Rect, skip: u16, covered: u16) -> u16 {
 }
 
 /// What a picture that can move and does not has in its corner, where there is room beside
-/// it. In the last cells of a row: only the first cell of each row of a kitty picture says
-/// which part of it is shown, and the others follow the one on their left, so the ones
-/// after the badge would show the wrong part. Its first cell, which may carry the
-/// picture's data, stays free as with the play mark.
+/// it: the last cells of `row`. Its first cell, which may carry the picture's data, stays
+/// free as with the play mark.
 fn draw_motion_badge(frame: &mut Frame, theme: &Theme, area: Rect, row: u16, text: &str) {
     let wide = u16::try_from(width(text)).unwrap_or(u16::MAX);
     if area.height >= 2 && area.width > wide {
@@ -155,30 +155,22 @@ fn draw_motion_badge(frame: &mut Frame, theme: &Theme, area: Rect, row: u16, tex
 
 /// The " ▶ " badge of a video's thumbnail in `area`, where it is at least 6 by 2 cells.
 /// The top-left cell `(area.x, area.y)` stays untouched because Kitty anchors image
-/// placement data there; the badge goes on the bottom-left row instead.
-fn draw_play_mark(frame: &mut Frame, theme: &Theme, area: Rect) {
+/// placement data there; the badge goes to the left end of `row`, one further down.
+fn draw_play_mark(frame: &mut Frame, theme: &Theme, area: Rect, row: u16) {
     if area.height >= 2 && area.width >= 6 {
-        frame.buffer_mut().set_stringn(
-            area.x + 1,
-            area.bottom() - 1,
-            " ▶ ",
-            3,
-            theme.style(Role::UnreadBadge),
-        );
+        frame
+            .buffer_mut()
+            .set_stringn(area.x + 1, row, " ▶ ", 3, theme.style(Role::UnreadBadge));
     }
 }
 
 /// The " GIF " badge of a bridged silent looping video (`fi.mau.gif == true`) thumbnail
 /// in `area`, in place of " ▶ " where it is at least 6 by 2 cells.
-fn draw_gif_loop_mark(frame: &mut Frame, theme: &Theme, area: Rect) {
+fn draw_gif_loop_mark(frame: &mut Frame, theme: &Theme, area: Rect, row: u16) {
     if area.height >= 2 && area.width >= 6 {
-        frame.buffer_mut().set_stringn(
-            area.x + 1,
-            area.bottom() - 1,
-            " GIF ",
-            5,
-            theme.style(Role::UnreadBadge),
-        );
+        frame
+            .buffer_mut()
+            .set_stringn(area.x + 1, row, " GIF ", 5, theme.style(Role::UnreadBadge));
     }
 }
 
@@ -416,13 +408,14 @@ pub fn draw_avatar(
     let Some(encoded) = images.avatar(url, size, covered) else {
         return;
     };
-    let pending = !encoded.shown;
+    let (pending, kitty_id) = (!encoded.shown, encoded.kitty_id);
     // The tile's colour stays behind a picture with transparent parts; its bold
     // letter goes.
     frame
         .buffer_mut()
         .set_style(area, Style::new().remove_modifier(Modifier::all()));
     render(frame, theme, encoded, area, skip);
+    images.drew(area, skip, kitty_id);
     // Two rooms can share a picture. Only the first one drawn carries the data; the
     // others just refer to it and must not be mistaken for a failed transmission.
     let carries_data = frame
@@ -462,7 +455,7 @@ pub fn draw_emote(
     let Some(encoded) = images.emote(url, cells, covered) else {
         return;
     };
-    let pending = !encoded.shown;
+    let (pending, kitty_id) = (!encoded.shown, encoded.kitty_id);
     // The background (a selected message, a reaction chip) stays behind the
     // picture's transparent parts; underlines and the like of the text around do not
     // belong on it.
@@ -470,6 +463,7 @@ pub fn draw_emote(
         .buffer_mut()
         .set_style(area, Style::new().remove_modifier(Modifier::all()));
     render(frame, theme, encoded, area, 0);
+    images.drew(area, 0, kitty_id);
     // The same emoji is often on screen many times: only the first one drawn carries
     // the data, as with room pictures. The others are drawn after it, or not at all
     // while it is not shown (see `ImageStore::emote`).
@@ -816,6 +810,7 @@ pub fn draw_viewer(frame: &mut Frame, app: &mut App, area: Rect) {
     }
     let theme = &app.theme;
     let mut sent = None;
+    let mut kitty_id = None;
     let mut drawn = false;
     let info = app.images.viewer_info().cloned();
     if let Some(info) = &info {
@@ -824,6 +819,7 @@ pub fn draw_viewer(frame: &mut Frame, app: &mut App, area: Rect) {
     let message = match app.images.viewer_content(size, covered) {
         ViewerContent::Ready(encoded) => {
             render(frame, theme, encoded, rect, 0);
+            kitty_id = encoded.kitty_id;
             if !encoded.shown {
                 sent = Some((rect.x, rect.y));
             }
@@ -834,6 +830,7 @@ pub fn draw_viewer(frame: &mut Frame, app: &mut App, area: Rect) {
         ViewerContent::Preparing => Some(("Preparing the picture…".to_owned(), true, Role::Muted)),
         ViewerContent::Failed(reason) => Some((format!("{name}: {reason}"), false, Role::Error)),
     };
+    app.images.drew(rect, 0, kitty_id);
     if let Some((x, y)) = sent {
         app.images.sent_viewer(x, y);
     }
@@ -986,7 +983,8 @@ fn viewer_sides(frame: &mut Frame, app: &mut App, area: Rect, nav: ViewerNav) ->
 }
 
 /// Runs last in a frame: checks which picture transmissions and cleared browser avatar /
-/// picture cells survived whatever was drawn after them.
+/// picture cells survived whatever was drawn after them, and has the rest of a kitty
+/// picture go on beside it.
 pub fn verify(frame: &mut Frame, app: &mut App) {
     let cutouts = &app.overlay_cutouts;
     let is_cutout = |x: u16, y: u16| cutouts.iter().any(|c| c.contains(x, y));
@@ -996,6 +994,7 @@ pub fn verify(frame: &mut Frame, app: &mut App) {
             .cell((x, y))
             .is_some_and(|cell| cell.symbol().starts_with('\x1b'))
     });
+    app.images.name_parts(buffer);
     let restored_avatars = app.images.verify_browser_avatars(
         |x, y, fg, bg, modifier| is_cleared_avatar_cell(buffer, x, y, fg, bg, modifier),
         is_cutout,
@@ -1031,6 +1030,57 @@ mod tests {
         assert_eq!(on_screen(5, 1), 0);
         assert_eq!(badge_row(Rect::new(0, 10, 9, 2), 0, 0), 11);
         assert_eq!(badge_row(Rect::new(0, 10, 9, 0), 0, 0), 10);
+    }
+
+    /// A video's preview picture of 160x90 pixels, in cells of 10x20: it covers four rows
+    /// and half of the fifth.
+    #[test]
+    fn a_video_preview_is_whole_beside_its_play_mark() {
+        use crate::images::kitty_cells::shown_in;
+
+        let theme = Theme::builtin(DEFAULT_THEME).unwrap();
+        let info = remote_image("mxc://example.org/video", Some((160, 90)));
+        let mut app = App::demo();
+        app.images = ImageStore::new(kitty());
+        app.images.begin_frame();
+        app.images.request(&info);
+        app.images.on_loaded(&info.key, false, Ok(decoded(160, 90)));
+        for skip in [0, 2] {
+            let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
+            let area = Rect::new(2, 1, 16, 5 - skip);
+            terminal
+                .draw(|frame| {
+                    app.images.begin_frame();
+                    let inline = Inline {
+                        info: &info,
+                        area,
+                        skip,
+                        size: (16, 5),
+                        play_mark: true,
+                        covered: false,
+                    };
+                    draw_inline(frame, &mut app.images, &theme, inline);
+                    // Something in the middle of the row above the mark's.
+                    let over = Rect::new(8, area.bottom() - 3, 3, 1);
+                    frame.render_widget(Clear, over);
+                    verify(frame, &mut app);
+                })
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            // In the last row that the picture covers.
+            let mark = area.bottom() - 2;
+            assert_eq!(buffer[(4, mark)].symbol(), "▶");
+            let id = shown_in(buffer, area.x, area.y).unwrap().0;
+            let mut parts = 0;
+            for at in area.positions() {
+                if let Some(shown) = shown_in(buffer, at.x, at.y) {
+                    let row = usize::from(at.y - area.y + skip);
+                    assert_eq!(shown, (id, row, usize::from(at.x - area.x)), "at {at:?}");
+                    parts += 1;
+                }
+            }
+            assert_eq!(parts, usize::from(area.width * area.height) - 3 - 3);
+        }
     }
 
     /// Draws the picture at both places, then checks the frame as `verify` does.

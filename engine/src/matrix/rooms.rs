@@ -10971,6 +10971,148 @@ mod tests {
         );
     }
 
+    /// The first sync after a login brings only the newest messages of a room. A mention
+    /// further up was made before the login and is still counted: the app fetches back to
+    /// what was read last.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver (scripts/dev-homeserver.sh)"]
+    async fn mentions_from_before_a_fresh_login_are_counted() {
+        use matrix_sdk::ruma::api::client::receipt::create_receipt::v3::ReceiptType;
+        use matrix_sdk::ruma::api::client::room::create_room::v3 as create_room;
+        use matrix_sdk::ruma::events::Mentions;
+        use matrix_sdk::ruma::events::receipt::ReceiptThread;
+        use matrix_sdk::ruma::events::room::message::RoomMessageEventContent as Text;
+
+        /// More than the first sync brings (20).
+        const LATER: u64 = 30;
+
+        let homeserver = std::env::var("MATRIX_RAT_TEST_HOMESERVER")
+            .unwrap_or_else(|_| "http://127.0.0.1:6167".to_owned());
+        let login = |user: &'static str, password: &'static str| {
+            let homeserver = homeserver.clone();
+            async move {
+                let client = matrix_sdk::Client::builder()
+                    .homeserver_url(&homeserver)
+                    .build()
+                    .await
+                    .unwrap();
+                client
+                    .matrix_auth()
+                    .login_username(user, password)
+                    .initial_device_display_name("matrix-rat early mentions")
+                    .send()
+                    .await
+                    .unwrap();
+                client
+            }
+        };
+        let maker = login("alice", "alicepass").await;
+        let bob = login("bob", "bobpass").await;
+        let alice_id = maker.user_id().unwrap().to_owned();
+        let bob_id = bob.user_id().unwrap().to_owned();
+        let mut rooms = Vec::new();
+        for (name, mentions) in [
+            ("@room", Mentions::with_room_mention()),
+            ("her name", Mentions::with_user_ids([alice_id])),
+        ] {
+            let mut request = create_room::Request::new();
+            request.name = Some(format!("early mention: {name}"));
+            request.preset = Some(create_room::RoomPreset::PublicChat);
+            request.invite = vec![bob_id.clone()];
+            // Whoever mentions everyone needs the power for it.
+            request.power_level_content_override = Some(
+                matrix_sdk::ruma::serde::Raw::new(&serde_json::json!({
+                    "users": { bob_id.as_str(): 100 }
+                }))
+                .unwrap()
+                .cast_unchecked(),
+            );
+            let id = maker
+                .create_room(request)
+                .await
+                .unwrap()
+                .room_id()
+                .to_owned();
+            let room = bob.join_room_by_id(&id).await.unwrap();
+            let first = room.send(Text::text_plain("first")).await.unwrap();
+            let _ = maker.sync_once(SyncSettings::default()).await.unwrap();
+            maker
+                .get_room(&id)
+                .unwrap()
+                .send_single_receipt(
+                    ReceiptType::Read,
+                    ReceiptThread::Unthreaded,
+                    first.response.event_id,
+                )
+                .await
+                .unwrap();
+            room.send(Text::text_plain("look here").add_mentions(mentions))
+                .await
+                .unwrap();
+            for n in 0..LATER {
+                room.send(Text::text_plain(format!("later {n}")))
+                    .await
+                    .unwrap();
+            }
+            rooms.push(id);
+        }
+
+        let root = std::env::temp_dir().join(format!("matrix-rat-early-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = Paths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            log_dir: root.join("log"),
+            runtime_dir: root.join("run"),
+            profile: "it".into(),
+        };
+        paths.create_dirs().unwrap();
+        // As the app starts it: `serve` has no room list to count for.
+        let (handle, mut events) = crate::matrix::spawn_app(paths, false);
+        handle.send(MatrixCmd::LoginPassword {
+            homeserver,
+            username: "alice".to_owned(),
+            password: "alicepass".to_owned().into(),
+        });
+        // One mention, and every message after the one that was read.
+        let mut counted = vec![None; rooms.len()];
+        let all = tokio::time::timeout(Duration::from_secs(60), async {
+            while counted.iter().any(|counts| *counts != Some((1, LATER + 1))) {
+                match events.recv().await.expect("worker stopped") {
+                    MatrixEvent::LoginFailed(err) | MatrixEvent::Error(err) => panic!("{err}"),
+                    MatrixEvent::Rooms(list) => {
+                        for (id, counts) in rooms.iter().zip(&mut counted) {
+                            *counts = list
+                                .iter()
+                                .find(|room| room.id == id.as_str())
+                                .map(|room| (room.mentions, room.notifications));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await;
+
+        handle.send(MatrixCmd::Shutdown);
+        while events.recv().await.is_some() {}
+        for id in &rooms {
+            for client in [&maker, &bob] {
+                if let Some(room) = client.get_room(id) {
+                    let _ = room.leave().await;
+                    let _ = room.forget().await;
+                }
+            }
+        }
+        let _ = maker.matrix_auth().logout().await;
+        let _ = bob.matrix_auth().logout().await;
+        let _ = std::fs::remove_dir_all(root);
+        assert!(
+            all.is_ok(),
+            "(mentions, messages) of the rooms: {counted:?}"
+        );
+    }
+
     /// Alice logs in, fetches room members, mentions Bob, and Bob receives the event with
     /// `m.mentions` containing Bob's user id.
     #[tokio::test(flavor = "multi_thread")]

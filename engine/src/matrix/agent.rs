@@ -2333,6 +2333,32 @@ mod tests {
             .expect("listen");
         assert_eq!(listener.room_id(), room_id);
 
+        // The person's client knows the agent's device, or it sends no key to it: it asked
+        // for the account's devices at the invitation, perhaps before the new device had
+        // uploaded its keys, and Continuwuity's /v3/sync tells it of an account that joins
+        // only if the two share another encrypted room. (`/v5` tells it: the app syncs so.)
+        let known = async {
+            while person
+                .encryption()
+                .get_user_devices(&own_user)
+                .await
+                .expect("the devices")
+                .devices()
+                .next()
+                .is_none()
+            {
+                person
+                    .encryption()
+                    .request_user_identity(&own_user)
+                    .await
+                    .expect("the person asks for the agent's devices");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        };
+        tokio::time::timeout(within(30), known)
+            .await
+            .expect("the person knows the agent's device");
+
         // The person asks.
         let question = format!("what is the answer, {stamp}?");
         let asked = person_room
