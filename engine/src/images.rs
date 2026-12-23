@@ -44,7 +44,7 @@ use crate::platform::Platform;
 
 #[cfg(not(target_family = "wasm"))]
 pub use animation::prepare as prepare_animation;
-pub use animation::{Animation, Job, Refused};
+pub use animation::{Animation, BrowserAnim, BrowserAnimError, Job, Refused};
 pub use blurhash::BlurHash;
 pub use demo::demo_animation_pixels;
 #[cfg(not(target_family = "wasm"))]

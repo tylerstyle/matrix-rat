@@ -311,6 +311,8 @@ pub(crate) enum Work {
     Deadlines,
     /// The system's colour scheme changed.
     Scheme(ColorScheme),
+    /// The system's `prefers-reduced-motion: reduce` setting changed.
+    ReducedMotion(bool),
     /// The Matrix worker said something.
     Matrix(MatrixEvent),
     /// Files from the picker, a paste or a drop: `App::on_files`.
@@ -568,6 +570,12 @@ pub(crate) struct Shell {
     dpr_watch: listen::DprWatch,
     /// Page Lifecycle `"freeze"` / `"resume"` listeners with `Drop` cleanup (`A1-8`, `A1-9`).
     lifecycle_watch: listen::LifecycleWatch,
+    /// `matchMedia("(prefers-reduced-motion: reduce)")` watcher with `Drop` cleanup.
+    motion_watch: listen::MotionWatch,
+    /// Whether `document.hidden` was true on the last visibility/pagehide event.
+    document_hidden: Cell<bool>,
+    /// Whether the browser window currently holds focus.
+    window_focused: Cell<bool>,
     /// The visual viewport and the pin last written for it (`--vv-*`), shared with its
     /// listeners; `None` in a browser without a visual viewport.
     viewport_watch: Option<Rc<listen::ViewportWatch>>,
@@ -703,6 +711,11 @@ impl Shell {
         let bar_visible = keybar_mode.visible(coarse);
         app.set_coarse_pointer(coarse);
         app.set_key_bar(bar_visible);
+        app.set_picture_animations(true);
+        app.set_browser_animation_limit(bitmaps::browser_anim_file_limit(coarse));
+        app.set_reduced_motion(dom::prefers_reduced_motion());
+        let mut initial_bitmaps = bitmaps::BitmapStore::default();
+        let _ = initial_bitmaps.set_anim_limits(coarse);
         let field = field_dom::TextField::new().map_err(|kind| failed(kind, worker.as_ref()))?;
         field.update_visibility(modality, keybar_mode == KeyBarMode::Never);
         // Pin `body` to `visualViewport` and apply initial `--mr-font-size` BEFORE
@@ -803,11 +816,14 @@ impl Shell {
             viewer_zoom: RefCell::new(pointer::ViewerZoom::default()),
             text_size: Cell::new(initial_text_size),
             glide: RefCell::new(pointer::ScrollGlide::default()),
-            bitmaps: RefCell::new(bitmaps::BitmapStore::default()),
+            bitmaps: RefCell::new(initial_bitmaps),
             decode_queue: RefCell::new(bitmaps::DecodeQueue::default()),
             avatar_downscale_queue: RefCell::new(bitmaps::AvatarDownscaleQueue::default()),
             dpr_watch: listen::DprWatch::default(),
             lifecycle_watch: listen::LifecycleWatch::default(),
+            motion_watch: listen::MotionWatch::default(),
+            document_hidden: Cell::new(dom::document_hidden()),
+            window_focused: Cell::new(dom::has_document_focus()),
             viewport_watch,
             badge: Cell::new(page::BadgeSync::default()),
             sync_nudge: Cell::new(page::SyncNudgeGate::default()),
@@ -843,6 +859,10 @@ impl Shell {
             return Err(failed(kind, shell.worker.as_ref()));
         }
         if let Err(kind) = shell.lifecycle_watch.install(&shell) {
+            shell.closed.set(true);
+            return Err(failed(kind, shell.worker.as_ref()));
+        }
+        if let Err(kind) = shell.motion_watch.install(&shell) {
             shell.closed.set(true);
             return Err(failed(kind, shell.worker.as_ref()));
         }
@@ -1362,9 +1382,9 @@ impl Shell {
         let Some(cell_size) = self.cell_metrics.get() else {
             return;
         };
-        let (Ok(mut app), Ok(bitmaps), Ok(mut pictures), Ok(vz)) = (
+        let (Ok(mut app), Ok(mut bitmaps), Ok(mut pictures), Ok(vz)) = (
             self.app.try_borrow_mut(),
-            self.bitmaps.try_borrow(),
+            self.bitmaps.try_borrow_mut(),
             self.pictures.try_borrow_mut(),
             self.viewer_zoom.try_borrow(),
         ) else {
@@ -1372,13 +1392,17 @@ impl Shell {
             return;
         };
         let theme_rev = app.theme_rev();
+        let animate_allowed = !self.document_hidden.get()
+            && self.window_focused.get()
+            && app.backdrop_dim().is_empty();
         pictures.sync(
             &mut app,
-            &bitmaps,
+            &mut bitmaps,
             cell_size,
             dom::device_pixel_ratio(),
             theme_rev,
             vz.transform(),
+            animate_allowed,
         );
     }
 
@@ -1431,6 +1455,38 @@ impl Shell {
         }
     }
 
+    pub(crate) fn set_window_focused(&self, focused: bool) {
+        if self.window_focused.replace(focused) != focused {
+            self.grid_draw_needed.set(true);
+            self.ask_frame();
+        }
+    }
+
+    pub(crate) fn set_document_hidden(&self, hidden: bool) {
+        if self.document_hidden.replace(hidden) != hidden {
+            self.grid_draw_needed.set(true);
+            self.ask_frame();
+        }
+    }
+
+    pub(crate) fn pause_animations_for_pagehide(&self) {
+        self.document_hidden.set(true);
+        if let Ok(mut pictures) = self.pictures.try_borrow_mut() {
+            pictures.release_all_anims();
+        }
+    }
+
+    pub(crate) fn resume_after_pageshow(&self) {
+        let hidden = dom::document_hidden();
+        let focused = dom::has_document_focus();
+        let changed = self.document_hidden.replace(hidden) != hidden
+            || self.window_focused.replace(focused) != focused;
+        if changed {
+            self.grid_draw_needed.set(true);
+            self.ask_frame();
+        }
+    }
+
     /// Updates engine key-bar visibility and `#field` presentation when the primary
     /// pointer coarseness changes (e.g. tablet docking/undocking a mouse).
     pub(crate) fn update_coarse_pointer(&self, coarse: bool) {
@@ -1445,8 +1501,20 @@ impl Shell {
             let before = app.key_bar_visible();
             app.set_coarse_pointer(coarse);
             app.set_key_bar(bar_visible);
+            app.set_browser_animation_limit(bitmaps::browser_anim_file_limit(coarse));
             before != bar_visible
         });
+        let evicted = self
+            .bitmaps
+            .try_borrow_mut()
+            .ok()
+            .map(|mut store| store.set_anim_limits(coarse))
+            .unwrap_or_default();
+        if !evicted.is_empty()
+            && let Ok(mut pictures) = self.pictures.try_borrow_mut()
+        {
+            pictures.release_anim_ids(&evicted);
+        }
         let was_overlay = self.field.is_overlay();
         let field_layout_changed = self
             .field
@@ -2025,6 +2093,7 @@ impl Shell {
                 | Work::Deadlines
                 | Work::Matrix(_)
                 | Work::Scheme(_)
+                | Work::ReducedMotion(_)
                 | Work::StorageEstimate { .. }
                 | Work::PushSubscribed { .. }
                 | Work::PushUnsubscribed { .. }
@@ -2095,6 +2164,9 @@ impl Shell {
                     self.color_scheme.set(scheme);
                     self.scheme_changed.set(true);
                     app.on_color_scheme(scheme);
+                }
+                Work::ReducedMotion(reduced) => {
+                    app.set_reduced_motion(reduced);
                 }
                 Work::Matrix(event) => app.on_matrix(event),
                 Work::Files(files) => app.on_files(files),
@@ -2560,16 +2632,20 @@ impl Shell {
             vz.reset();
         }
         {
-            let bitmaps = self.bitmaps.borrow();
+            let mut bitmaps = self.bitmaps.borrow_mut();
             let theme_rev = app.theme_rev();
             let viewer_transform = self.viewer_zoom.borrow().transform();
+            let animate_allowed = !self.document_hidden.get()
+                && self.window_focused.get()
+                && app.backdrop_dim().is_empty();
             self.pictures.borrow_mut().sync(
                 &mut app,
-                &bitmaps,
+                &mut bitmaps,
                 cell_size,
                 dpr,
                 theme_rev,
                 viewer_transform,
+                animate_allowed,
             );
         }
         let video_overlay = app.video_overlay();
@@ -2749,6 +2825,7 @@ impl Shell {
                     mime,
                     original,
                     target,
+                    keep_anim,
                 } => {
                     if let Ok(mut queue) = self.decode_queue.try_borrow_mut() {
                         queue.enqueue(bitmaps::DecodeJob {
@@ -2757,9 +2834,30 @@ impl Shell {
                             mime,
                             original,
                             target,
+                            keep_anim,
                         });
                     }
                     self.pump_decode_queue();
+                }
+                OsRequest::StoreAnimBlob { id, bytes, mime } => {
+                    let byte_len = bytes.len();
+                    let blob = bitmaps::make_blob(&bytes, mime);
+                    drop(bytes);
+                    if let Ok(blob) = blob {
+                        let evicted = self
+                            .bitmaps
+                            .try_borrow_mut()
+                            .ok()
+                            .map(|mut store| store.insert_anim_blob(id, blob, byte_len))
+                            .unwrap_or_default();
+                        if !evicted.is_empty()
+                            && let Ok(mut pictures) = self.pictures.try_borrow_mut()
+                        {
+                            pictures.release_anim_ids(&evicted);
+                        }
+                        self.grid_draw_needed.set(true);
+                        self.ask_frame();
+                    }
                 }
                 OsRequest::DownscaleAvatar {
                     id,
@@ -2896,9 +2994,14 @@ impl Shell {
                         out.release(self.audio_active());
                     }
                 }
-                OsRequest::PlayVideo { id, bytes, mime } => {
+                OsRequest::PlayVideo {
+                    id,
+                    bytes,
+                    mime,
+                    gif_loop,
+                } => {
                     let update = match self.video() {
-                        Some(out) => out.play(self, id, bytes, mime),
+                        Some(out) => out.play(self, id, bytes, mime, gif_loop),
                         None => Some(VideoUpdate {
                             id,
                             event: VideoEvent::Unsupported,
@@ -3071,8 +3174,14 @@ impl Shell {
                     shell.pump_decode_queue();
                     return;
                 }
-                let decoded =
-                    bitmaps::decode_bitmap(job.bytes, job.mime, job.original, job.target).await;
+                let decoded = bitmaps::decode_bitmap_keeping_blob(
+                    job.bytes,
+                    job.mime,
+                    job.original,
+                    job.target,
+                    job.keep_anim,
+                )
+                .await;
                 if let Some(supported) = bitmaps::resize_supported()
                     && let Ok(mut q) = shell.decode_queue.try_borrow_mut()
                 {
@@ -3090,16 +3199,27 @@ impl Shell {
                             .try_borrow()
                             .is_ok_and(|q| q.generation() != generation);
                     match decoded {
-                        Ok(bitmap) if stale => {
+                        Ok((bitmap, kept)) if stale => {
+                            drop(kept);
                             bitmap.close();
                             None
                         }
-                        Ok(bitmap) => {
+                        Ok((bitmap, kept)) => {
                             let size = (bitmap.width(), bitmap.height());
+                            let mut evicted = Vec::new();
                             if let Ok(mut store) = shell.bitmaps.try_borrow_mut() {
                                 store.insert(id, bitmap);
+                                if let Some((blob, byte_len)) = kept {
+                                    evicted = store.insert_anim_blob(id, blob, byte_len);
+                                }
                             } else {
+                                drop(kept);
                                 bitmap.close();
+                            }
+                            if !evicted.is_empty()
+                                && let Ok(mut pictures) = shell.pictures.try_borrow_mut()
+                            {
+                                pictures.release_anim_ids(&evicted);
                             }
                             Some(Ok(size))
                         }
@@ -3107,7 +3227,8 @@ impl Shell {
                         Err(reason) => Some(Err(reason)),
                     }
                 } else {
-                    if let Ok(bitmap) = decoded {
+                    if let Ok((bitmap, kept)) = decoded {
+                        drop(kept);
                         bitmap.close();
                     }
                     None
@@ -3224,6 +3345,7 @@ impl Shell {
         dom::sync_grid_cursor(&mut self.cursor_el.borrow_mut(), None);
         self.dpr_watch.clear();
         self.lifecycle_watch.clear();
+        self.motion_watch.clear();
         if let Ok(mut notify_dom) = self.notify_dom.try_borrow_mut() {
             notify_dom.clear();
         }

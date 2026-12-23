@@ -1065,6 +1065,7 @@ mod tests {
                     mime: Some("audio/ogg".to_owned()),
                 })),
                 mime: None,
+                gif_loop: false,
             }),
             ..Message::default()
         }

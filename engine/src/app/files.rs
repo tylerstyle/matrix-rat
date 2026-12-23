@@ -325,6 +325,7 @@ mod tests {
                 source: Box::new(MediaSource::Plain(OwnedMxcUri::from(key))),
                 audio: None,
                 mime: None,
+                gif_loop: false,
             }),
             ..Message::default()
         }

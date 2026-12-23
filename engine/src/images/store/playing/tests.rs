@@ -104,6 +104,7 @@ impl Screen {
                         size,
                         play_mark: false,
                         covered,
+                        gif_loop: false,
                     };
                     draw_inline(frame, images, &theme, inline);
                     if painted_over {
@@ -971,6 +972,7 @@ fn the_browser_is_told_which_pictures_play() {
             mime: "image/png",
             original: (120, 60),
             target: (120, 60),
+            moves: false,
         });
         let requests = app.take_os_requests();
         let [OsRequest::DecodeImage { id, .. }] = requests.as_slice() else {
@@ -989,6 +991,7 @@ fn the_browser_is_told_which_pictures_play() {
                     size: SIZE,
                     play_mark: false,
                     covered: false,
+                    gif_loop: false,
                 };
                 draw_inline(frame, &mut app.images, &app.theme, inline);
             })
@@ -1006,4 +1009,235 @@ fn the_browser_is_told_which_pictures_play() {
     // Until then all of them stand still.
     assert!(!plays(false, AnimatedImages::Auto, &cat, false));
     assert!(!plays(false, AnimatedImages::Click, &cat, false));
+}
+
+#[test]
+fn browser_reduced_motion_byte_cap_badge_and_full_anim_fetch() {
+    use crate::app::{App, OsRequest};
+    use crate::images::{BrowserAnim, BrowserAnimError};
+    use crate::matrix::MatrixEvent;
+    use crate::platform::Platform;
+
+    let draw_once = |app: &mut App, info: &ImageInfo, gif_loop: bool| {
+        app.images.begin_frame();
+        let mut window = Terminal::new(TestBackend::new(40, 24)).unwrap();
+        window
+            .draw(|frame| {
+                let inline = Inline {
+                    info,
+                    area: Rect::new(0, 0, SIZE.0, SIZE.1),
+                    skip: 0,
+                    size: SIZE,
+                    play_mark: false,
+                    gif_loop,
+                    covered: false,
+                };
+                draw_inline(frame, &mut app.images, &app.theme, inline);
+            })
+            .unwrap();
+    };
+
+    // 1. Reduced motion treats Auto like Click (still + GIF badge; click plays; Off stays off).
+    let mut app = App::demo();
+    app.set_platform(Platform::Browser);
+    app.set_browser_metrics(9.0, 18.0, 2.0, (900.0, 600.0));
+    app.set_picture_animations(true);
+    app.set_browser_animation_limit(10 * 1024 * 1024);
+    app.set_reduced_motion(true);
+    let cat = moving("cat");
+    app.images.request(&cat);
+    app.on_matrix(MatrixEvent::ImageBytes {
+        key: cat.key.clone(),
+        full: false,
+        bytes: b"GIF89a...".to_vec(),
+        mime: "image/gif",
+        original: (120, 60),
+        target: (120, 60),
+        moves: true,
+    });
+    let [OsRequest::DecodeImage { id, keep_anim, .. }] = app.take_os_requests()[..] else {
+        panic!("expected DecodeImage");
+    };
+    assert!(keep_anim, "small moving GIF keeps its blob on first fetch");
+    app.on_browser_image_decoded(id, Ok((120, 60)));
+
+    draw_once(&mut app, &cat, false);
+    assert!(!app.picture_placements()[0].plays);
+    assert!(app.picture_placements()[0].gif_badge);
+    assert!(app.images.take_browser_anim_requests().is_empty());
+
+    // Explicit click still plays even under reduced motion.
+    assert!(app.images.start_on_click(&cat));
+    draw_once(&mut app, &cat, false);
+    assert!(app.picture_placements()[0].plays);
+    assert!(!app.picture_placements()[0].gif_badge);
+
+    // Off stays Off with no badge under reduced motion.
+    app.images.set_animated_images(AnimatedImages::Off);
+    draw_once(&mut app, &cat, false);
+    assert!(!app.picture_placements()[0].plays);
+    assert!(!app.picture_placements()[0].gif_badge);
+
+    // 2. Over byte cap shows GIF badge, refuses click-to-play and keeps no blob.
+    let mut capped = App::demo();
+    capped.set_platform(Platform::Browser);
+    capped.set_browser_metrics(9.0, 18.0, 2.0, (900.0, 600.0));
+    capped.set_picture_animations(true);
+    capped.set_browser_animation_limit(100);
+    let mut big = moving("big");
+    big.size = Some(500);
+    capped.images.request(&big);
+    capped.on_matrix(MatrixEvent::ImageBytes {
+        key: big.key.clone(),
+        full: false,
+        bytes: vec![0; 150],
+        mime: "image/gif",
+        original: (120, 60),
+        target: (120, 60),
+        moves: true,
+    });
+    let [OsRequest::DecodeImage { id, keep_anim, .. }] = capped.take_os_requests()[..] else {
+        panic!("expected DecodeImage");
+    };
+    assert!(!keep_anim, "over-limit GIF must not retain blob");
+    capped.on_browser_image_decoded(id, Ok((120, 60)));
+    draw_once(&mut capped, &big, false);
+    assert!(!capped.picture_placements()[0].plays);
+    assert!(capped.picture_placements()[0].gif_badge);
+    assert!(!capped.images.plays_on_click(&big));
+
+    // 3. fi.mau.gif video thumbnail gets gif_badge = true, plays = false.
+    let mut video_app = App::demo();
+    video_app.set_platform(Platform::Browser);
+    video_app.set_browser_metrics(9.0, 18.0, 2.0, (900.0, 600.0));
+    video_app.set_picture_animations(true);
+    let mut thumb = remote_image("mxc://example.org/mau", Some((120, 60)));
+    thumb.animated = Some(false);
+    video_app.images.request(&thumb);
+    video_app.on_matrix(MatrixEvent::ImageBytes {
+        key: thumb.key.clone(),
+        full: false,
+        bytes: vec![1, 2, 3],
+        mime: "image/jpeg",
+        original: (120, 60),
+        target: (120, 60),
+        moves: false,
+    });
+    let [OsRequest::DecodeImage { id, .. }] = video_app.take_os_requests()[..] else {
+        panic!("expected DecodeImage");
+    };
+    video_app.on_browser_image_decoded(id, Ok((120, 60)));
+    draw_once(&mut video_app, &thumb, true);
+    assert!(!video_app.picture_placements()[0].plays);
+    assert!(video_app.picture_placements()[0].gif_badge);
+
+    // 4. Thumbnailed GIF triggers one debounced BrowserAnim fetch and emits StoreAnimBlob;
+    //    !moves marks still and never loops; Failed never loops.
+    let mut thumb_app = App::demo();
+    thumb_app.set_platform(Platform::Browser);
+    thumb_app.set_browser_metrics(9.0, 18.0, 2.0, (900.0, 600.0));
+    thumb_app.set_picture_animations(true);
+    thumb_app.set_browser_animation_limit(10 * 1024 * 1024);
+    let mut gif = moving("thumb-gif");
+    gif.size = Some(400_000);
+    thumb_app.images.request(&gif);
+    thumb_app.on_matrix(MatrixEvent::ImageBytes {
+        key: gif.key.clone(),
+        full: false,
+        bytes: vec![1, 2, 3],
+        mime: "image/jpeg",
+        original: (120, 60),
+        target: (120, 60),
+        moves: false,
+    });
+    let [OsRequest::DecodeImage { id, keep_anim, .. }] = thumb_app.take_os_requests()[..] else {
+        panic!("expected DecodeImage");
+    };
+    assert!(!keep_anim);
+    thumb_app.on_browser_image_decoded(id, Ok((120, 60)));
+    // Wait past REST (200 ms) so debounced fetch triggers.
+    thumb_app.images.playing.rest = Duration::ZERO;
+    draw_once(&mut thumb_app, &gif, false);
+    let reqs = thumb_app.images.take_browser_anim_requests();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].key, gif.key);
+    assert_eq!(reqs[0].max_bytes, 10 * 1024 * 1024);
+    // Second draw does not re-request.
+    draw_once(&mut thumb_app, &gif, false);
+    assert!(thumb_app.images.take_browser_anim_requests().is_empty());
+    // Arriving animated bytes emit StoreAnimBlob for the existing bitmap id.
+    thumb_app.on_matrix(MatrixEvent::BrowserAnim {
+        key: gif.key.clone(),
+        result: Ok(BrowserAnim {
+            bytes: b"GIF89a!".to_vec(),
+            mime: "image/gif",
+            moves: true,
+        }),
+    });
+    assert!(matches!(
+        thumb_app.take_os_requests().as_slice(),
+        [OsRequest::StoreAnimBlob { id: got, mime: "image/gif", .. }] if *got == id
+    ));
+
+    // Still response marks still and removes badge without looping.
+    let mut still_webp = remote_image("mxc://example.org/still-webp", Some((120, 60)));
+    still_webp.mime = Some("image/webp".to_owned());
+    thumb_app.images.request(&still_webp);
+    thumb_app.on_matrix(MatrixEvent::ImageBytes {
+        key: still_webp.key.clone(),
+        full: false,
+        bytes: vec![1, 2, 3],
+        mime: "image/jpeg",
+        original: (120, 60),
+        target: (120, 60),
+        moves: false,
+    });
+    let [OsRequest::DecodeImage { id: wid, .. }] = thumb_app.take_os_requests()[..] else {
+        panic!("expected DecodeImage");
+    };
+    thumb_app.on_browser_image_decoded(wid, Ok((120, 60)));
+    draw_once(&mut thumb_app, &still_webp, false);
+    assert_eq!(thumb_app.images.take_browser_anim_requests().len(), 1);
+    thumb_app.on_matrix(MatrixEvent::BrowserAnim {
+        key: still_webp.key.clone(),
+        result: Ok(BrowserAnim {
+            bytes: Vec::new(),
+            mime: "image/webp",
+            moves: false,
+        }),
+    });
+    draw_once(&mut thumb_app, &still_webp, false);
+    assert!(
+        !thumb_app
+            .picture_placements()
+            .iter()
+            .any(|p| p.id == wid && (p.plays || p.gif_badge))
+    );
+    assert!(thumb_app.images.take_browser_anim_requests().is_empty());
+
+    // Error response never loops.
+    let mut err_gif = moving("err-gif");
+    err_gif.size = Some(400_000);
+    thumb_app.images.request(&err_gif);
+    thumb_app.on_matrix(MatrixEvent::ImageBytes {
+        key: err_gif.key.clone(),
+        full: false,
+        bytes: vec![1, 2, 3],
+        mime: "image/jpeg",
+        original: (120, 60),
+        target: (120, 60),
+        moves: false,
+    });
+    let [OsRequest::DecodeImage { id: eid, .. }] = thumb_app.take_os_requests()[..] else {
+        panic!("expected DecodeImage");
+    };
+    thumb_app.on_browser_image_decoded(eid, Ok((120, 60)));
+    draw_once(&mut thumb_app, &err_gif, false);
+    assert_eq!(thumb_app.images.take_browser_anim_requests().len(), 1);
+    thumb_app.on_matrix(MatrixEvent::BrowserAnim {
+        key: err_gif.key.clone(),
+        result: Err(BrowserAnimError::Failed),
+    });
+    draw_once(&mut thumb_app, &err_gif, false);
+    assert!(thumb_app.images.take_browser_anim_requests().is_empty());
 }

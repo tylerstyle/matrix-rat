@@ -311,6 +311,7 @@ pub(crate) mod tests {
             ))),
             audio: None,
             mime: None,
+            gif_loop: false,
         });
         message
     }

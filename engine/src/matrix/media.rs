@@ -402,6 +402,7 @@ impl Media {
                                 mime: payload.mime,
                                 original: payload.original,
                                 target: payload.target,
+                                moves: payload.moves,
                             },
                             Err(reason) => MatrixEvent::Image {
                                 key,
@@ -555,6 +556,85 @@ impl Media {
                         answer(&events, key, result.map(Box::new));
                     },
                     move || answer(&events_fail, key_fail, Err(images::Refused::Failed)),
+                )
+                .await;
+            });
+        }
+    }
+
+    /// Fetches the full file of an inline picture for browser animation, strictly capped
+    /// by `max_bytes` and sharing the browser inflight byte budget. Drops bytes in the
+    /// worker when header inspection shows the file cannot move.
+    pub fn fetch_browser_anim(
+        &self,
+        key: String,
+        media: MediaRef,
+        size: Option<u64>,
+        max_bytes: u64,
+    ) {
+        let answer = move |events: &crate::matrix::MatrixEventTx, key, result| {
+            let _ = events.send(MatrixEvent::BrowserAnim { key, result });
+        };
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let _ = (media, size, max_bytes);
+            answer(&self.events, key, Err(images::BrowserAnimError::Failed));
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            if max_bytes == 0 || size.is_some_and(|declared| declared > max_bytes) {
+                answer(&self.events, key, Err(images::BrowserAnimError::TooLarge));
+                return;
+            }
+            let id = (format!("anim {key}"), false);
+            if !lock_or_recover(&self.busy).insert(id.clone()) {
+                return;
+            }
+            let client = self.client.clone();
+            let events = self.events.clone();
+            let busy = self.busy.clone();
+            let slots = self.slots.clone();
+            let inflight_budget = self.inflight_budget.clone();
+            let mut fetches = lock_or_recover(&self.fetches);
+            while fetches.try_join_next().is_some() {}
+            let key_fail = key.clone();
+            let events_fail = events.clone();
+            fetches.spawn(async move {
+                crate::reply_guard::run_or_reply_on_panic(
+                    "media::browser_anim",
+                    async move {
+                        let busy_guard = crate::reply_guard::ReplyOnDrop::new({
+                            let busy = busy.clone();
+                            let id = id.clone();
+                            move || {
+                                lock_or_recover(&busy).remove(&id);
+                            }
+                        });
+                        let result = async {
+                            let _slot = slots
+                                .acquire()
+                                .await
+                                .map_err(|_| images::BrowserAnimError::Failed)?;
+                            load_browser_anim(
+                                &client,
+                                &media,
+                                size,
+                                max_bytes,
+                                inflight_budget.as_ref(),
+                            )
+                            .await
+                        }
+                        .await;
+                        drop(busy_guard);
+                        answer(&events, key, result);
+                    },
+                    move || {
+                        answer(
+                            &events_fail,
+                            key_fail,
+                            Err(images::BrowserAnimError::Failed),
+                        )
+                    },
                 )
                 .await;
             });
@@ -1635,6 +1715,7 @@ struct BrowserImagePayload {
     mime: &'static str,
     original: (u32, u32),
     target: (u32, u32),
+    moves: bool,
 }
 
 #[cfg(target_family = "wasm")]
@@ -1659,6 +1740,7 @@ async fn load_browser(
     )
     .await?;
     let header = images::check_browser_bitmap_header(&bytes)?;
+    let moves = images::animation::may_move(&bytes);
     let ceiling = max_pixels.unwrap_or_else(|| images::browser_bitmap_target(full));
     let target = images::fit_within(header.oriented_dimensions, ceiling);
     Ok(BrowserImagePayload {
@@ -1666,6 +1748,56 @@ async fn load_browser(
         mime: header.mime,
         original: header.oriented_dimensions,
         target,
+        moves,
+    })
+}
+
+#[cfg(target_family = "wasm")]
+async fn load_browser_anim(
+    client: &Client,
+    media: &MediaRef,
+    size: Option<u64>,
+    max_bytes: u64,
+    budget: Option<&ByteBudget>,
+) -> Result<images::BrowserAnim, images::BrowserAnimError> {
+    let mut deadline = TimeoutBudget::new(TIMEOUT);
+    let bytes = match get_timed_budgeted(
+        client,
+        &media.full,
+        None,
+        max_bytes,
+        size,
+        max_bytes,
+        budget,
+        &mut deadline,
+    )
+    .await
+    {
+        TimedGet::Ok(bytes) => bytes,
+        TimedGet::Refused(Refused::TooLarge(_)) => {
+            return Err(images::BrowserAnimError::TooLarge);
+        }
+        TimedGet::Refused(_) | TimedGet::TimedOut | TimedGet::Busy => {
+            return Err(images::BrowserAnimError::Failed);
+        }
+    };
+    if bytes.len() as u64 > max_bytes {
+        return Err(images::BrowserAnimError::TooLarge);
+    }
+    let header = images::check_browser_bitmap_header(&bytes)
+        .map_err(|_| images::BrowserAnimError::Failed)?;
+    let moves = images::animation::may_move(&bytes);
+    if !moves {
+        return Ok(images::BrowserAnim {
+            bytes: Vec::new(),
+            mime: header.mime,
+            moves: false,
+        });
+    }
+    Ok(images::BrowserAnim {
+        bytes,
+        mime: header.mime,
+        moves: true,
     })
 }
 
@@ -3913,6 +4045,7 @@ mod tests {
             size: Some(png.len() as u64),
             mime: Some("image/png".to_owned()),
             audio: None,
+            gif_loop: false,
         };
 
         // 1. Launch fetch (picture), save (browser download), fetch_audio (in-memory),
@@ -4030,6 +4163,7 @@ mod tests {
             size: Some(15_000),
             mime: Some("audio/ogg".to_owned()),
             audio: None,
+            gif_loop: false,
         };
 
         // 1. fetch_audio (would need 96 MiB if reserving audio::MAX_FILE).
@@ -4150,6 +4284,7 @@ mod tests {
             size: Some(300_000_000),
             mime: None,
             audio: None,
+            gif_loop: false,
         };
         media.save(
             huge("s-big"),
@@ -4219,6 +4354,7 @@ mod tests {
             size: Some(15_000),
             mime: Some("audio/ogg".to_owned()),
             audio: None,
+            gif_loop: false,
         };
         media.save(
             liar("s-liar"),
@@ -4868,6 +5004,7 @@ mod tests {
                     ..Default::default()
                 })),
                 mime: None,
+                gif_loop: false,
             }
         };
         let root = std::env::temp_dir().join(format!("matrix-rat-sound-{}", std::process::id()));

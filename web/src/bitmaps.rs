@@ -73,6 +73,210 @@ pub fn can_decode_unresized_fallback(original: (u32, u32)) -> bool {
             <= UNRESIZED_FALLBACK_MAX_PIXELS
 }
 
+/// Maximum animated compressed blobs and total bytes retained in JS outside wasm memory.
+pub const MAX_ANIM_BLOBS_DESKTOP: usize = 16;
+pub const MAX_ANIM_BYTES_DESKTOP: usize = 24 * 1024 * 1024;
+pub const MAX_ANIM_BLOBS_TOUCH: usize = 8;
+pub const MAX_ANIM_BYTES_TOUCH: usize = 10 * 1024 * 1024;
+
+/// Per-file compressed byte limit for animated pictures in the browser.
+pub const BROWSER_ANIM_FILE_LIMIT_DESKTOP: u64 = 10 * 1024 * 1024;
+pub const BROWSER_ANIM_FILE_LIMIT_TOUCH: u64 = 4 * 1024 * 1024;
+
+/// Returns the per-file animated picture byte cap for desktop or touch/coarse screens.
+pub const fn browser_anim_file_limit(coarse: bool) -> u64 {
+    if coarse {
+        BROWSER_ANIM_FILE_LIMIT_TOUCH
+    } else {
+        BROWSER_ANIM_FILE_LIMIT_DESKTOP
+    }
+}
+
+/// Returns `(max_blobs, max_bytes)` for [`AnimBlobCache`] on desktop or touch/coarse screens.
+pub const fn anim_cache_limits(coarse: bool) -> (usize, usize) {
+    if coarse {
+        (MAX_ANIM_BLOBS_TOUCH, MAX_ANIM_BYTES_TOUCH)
+    } else {
+        (MAX_ANIM_BLOBS_DESKTOP, MAX_ANIM_BYTES_DESKTOP)
+    }
+}
+
+#[cfg(any(target_family = "wasm", test))]
+struct AnimBlobEntry<P> {
+    payload: P,
+    byte_len: usize,
+    last_used: u64,
+}
+
+/// Bounded LRU store for compressed animated image payloads (`web_sys::Blob` on wasm32,
+/// keeping animated bytes completely outside wasm linear memory). Tracks a monotonic `rev`
+/// bumped on every insert, eviction, remove, or clear so `PictureSlots::sync` compares one
+/// integer on steady frames.
+#[cfg(any(target_family = "wasm", test))]
+pub(crate) struct AnimBlobCache<P> {
+    entries: std::collections::HashMap<u64, AnimBlobEntry<P>>,
+    total_bytes: usize,
+    max_blobs: usize,
+    max_bytes: usize,
+    clock: u64,
+    rev: u64,
+}
+
+#[cfg(any(target_family = "wasm", test))]
+impl<P> Default for AnimBlobCache<P> {
+    fn default() -> Self {
+        Self::with_limits(MAX_ANIM_BLOBS_DESKTOP, MAX_ANIM_BYTES_DESKTOP)
+    }
+}
+
+#[cfg(any(target_family = "wasm", test))]
+impl<P> AnimBlobCache<P> {
+    pub(crate) fn with_limits(max_blobs: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: std::collections::HashMap::new(),
+            total_bytes: 0,
+            max_blobs: max_blobs.max(1),
+            max_bytes: max_bytes.max(1),
+            clock: 0,
+            rev: 0,
+        }
+    }
+
+    fn bump_clock(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
+
+    fn bump_rev(&mut self) {
+        self.rev = self.rev.wrapping_add(1);
+    }
+
+    pub(crate) fn rev(&self) -> u64 {
+        self.rev
+    }
+
+    pub(crate) fn get(&self, id: u64) -> Option<&P> {
+        self.entries.get(&id).map(|entry| &entry.payload)
+    }
+
+    pub(crate) fn contains(&self, id: u64) -> bool {
+        self.entries.contains_key(&id)
+    }
+
+    pub(crate) fn touch(&mut self, id: u64) {
+        let now = self.bump_clock();
+        if let Some(entry) = self.entries.get_mut(&id) {
+            entry.last_used = now;
+        }
+    }
+
+    /// Updates count/byte caps and returns IDs evicted to satisfy the tighter limits.
+    pub(crate) fn set_limits(&mut self, max_blobs: usize, max_bytes: usize) -> Vec<u64> {
+        self.max_blobs = max_blobs.max(1);
+        self.max_bytes = max_bytes.max(1);
+        let evicted = self.evict(0);
+        if !evicted.is_empty() {
+            self.bump_rev();
+        }
+        evicted
+    }
+
+    /// Inserts `payload` under `id`, returning any IDs evicted to stay within caps.
+    /// Entries strictly larger than `max_bytes` are refused without evicting anything.
+    pub(crate) fn insert(&mut self, id: u64, payload: P, byte_len: usize) -> Vec<u64> {
+        if byte_len > self.max_bytes {
+            return Vec::new();
+        }
+        if let Some(old) = self.entries.remove(&id) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.byte_len);
+        }
+        let evicted = self.evict_for(byte_len);
+        let now = self.bump_clock();
+        self.entries.insert(
+            id,
+            AnimBlobEntry {
+                payload,
+                byte_len,
+                last_used: now,
+            },
+        );
+        self.total_bytes = self.total_bytes.saturating_add(byte_len);
+        self.bump_rev();
+        evicted
+    }
+
+    fn evict(&mut self, reserve_bytes: usize) -> Vec<u64> {
+        let mut evicted = Vec::new();
+        while self.entries.len() > self.max_blobs
+            || self.total_bytes.saturating_add(reserve_bytes) > self.max_bytes
+        {
+            let Some((&oldest_id, _)) = self
+                .entries
+                .iter()
+                .min_by_key(|&(&id, entry)| (entry.last_used, id))
+            else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest_id) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.byte_len);
+                evicted.push(oldest_id);
+            }
+        }
+        evicted
+    }
+
+    fn evict_for(&mut self, new_bytes: usize) -> Vec<u64> {
+        let mut evicted = Vec::new();
+        while self.entries.len() >= self.max_blobs
+            || self.total_bytes.saturating_add(new_bytes) > self.max_bytes
+        {
+            let Some((&oldest_id, _)) = self
+                .entries
+                .iter()
+                .min_by_key(|&(&id, entry)| (entry.last_used, id))
+            else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest_id) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.byte_len);
+                evicted.push(oldest_id);
+            }
+        }
+        evicted
+    }
+
+    pub(crate) fn remove(&mut self, ids: &[u64]) {
+        let mut changed = false;
+        for id in ids {
+            if let Some(removed) = self.entries.remove(id) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.byte_len);
+                changed = true;
+            }
+        }
+        if changed {
+            self.bump_rev();
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        if !self.entries.is_empty() {
+            self.entries.clear();
+            self.total_bytes = 0;
+            self.bump_rev();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+}
+
 #[cfg(any(target_family = "wasm", test))]
 pub(crate) struct DecodeJob {
     pub id: u64,
@@ -80,6 +284,7 @@ pub(crate) struct DecodeJob {
     pub mime: &'static str,
     pub original: (u32, u32),
     pub target: (u32, u32),
+    pub keep_anim: bool,
 }
 
 #[cfg(any(target_family = "wasm", test))]
@@ -717,12 +922,46 @@ mod dom_impl {
     #[derive(Default)]
     pub(crate) struct BitmapStore {
         bitmaps: HashMap<u64, ImageBitmap>,
+        anim_blobs: super::AnimBlobCache<Blob>,
         scratch: Option<HtmlCanvasElement>,
     }
 
     impl BitmapStore {
         pub(crate) fn get(&self, id: u64) -> Option<&ImageBitmap> {
             self.bitmaps.get(&id)
+        }
+
+        pub(crate) fn anim_blob(&self, id: u64) -> Option<&Blob> {
+            self.anim_blobs.get(id)
+        }
+
+        pub(crate) fn has_anim_blob(&self, id: u64) -> bool {
+            self.anim_blobs.contains(id)
+        }
+
+        pub(crate) fn anim_rev(&self) -> u64 {
+            self.anim_blobs.rev()
+        }
+
+        pub(crate) fn touch_anim_blob(&mut self, id: u64) {
+            self.anim_blobs.touch(id);
+        }
+
+        pub(crate) fn set_anim_limits(&mut self, coarse: bool) -> Vec<u64> {
+            let (max_blobs, max_bytes) = super::anim_cache_limits(coarse);
+            self.anim_blobs.set_limits(max_blobs, max_bytes)
+        }
+
+        pub(crate) fn insert_anim_blob(
+            &mut self,
+            id: u64,
+            blob: Blob,
+            byte_len: usize,
+        ) -> Vec<u64> {
+            if !self.bitmaps.contains_key(&id) {
+                return Vec::new();
+            }
+            self.anim_blobs.insert(id, blob, byte_len)
         }
 
         pub(crate) fn insert(&mut self, id: u64, bitmap: ImageBitmap) {
@@ -792,6 +1031,7 @@ mod dom_impl {
         }
 
         pub(crate) fn release(&mut self, ids: &[u64]) {
+            self.anim_blobs.remove(ids);
             for id in ids {
                 if let Some(bitmap) = self.bitmaps.remove(id) {
                     bitmap.close();
@@ -800,6 +1040,7 @@ mod dom_impl {
         }
 
         pub(crate) fn clear(&mut self) {
+            self.anim_blobs.clear();
             for (_, bitmap) in self.bitmaps.drain() {
                 bitmap.close();
             }
@@ -810,17 +1051,21 @@ mod dom_impl {
         }
     }
 
-    pub(crate) async fn decode_bitmap(
+    pub(crate) async fn decode_bitmap_keeping_blob(
         bytes: Vec<u8>,
         mime: &'static str,
         original: (u32, u32),
         target: (u32, u32),
-    ) -> Result<ImageBitmap, String> {
+        keep_anim: bool,
+    ) -> Result<(ImageBitmap, Option<(Blob, usize)>), String> {
+        let byte_len = bytes.len();
         let blob = make_blob(&bytes, mime)?;
         drop(bytes);
-        decode_blob_bitmap(&blob, original, target)
+        let bitmap = decode_blob_bitmap(&blob, original, target)
             .await
-            .map_err(|err| err.message().to_owned())
+            .map_err(|err| err.message().to_owned())?;
+        let kept = keep_anim.then_some((blob, byte_len));
+        Ok((bitmap, kept))
     }
 
     /// [`decode_bitmap`] for a `Blob` the page holds already (a picked `File`): nothing of
@@ -1066,7 +1311,7 @@ mod dom_impl {
 
 #[cfg(target_family = "wasm")]
 pub(crate) use dom_impl::{
-    BitmapStore, decode_bitmap, decode_blob_bitmap, downscale_avatar_blob, make_blob,
+    BitmapStore, decode_bitmap_keeping_blob, decode_blob_bitmap, downscale_avatar_blob, make_blob,
     resize_supported,
 };
 
@@ -1116,6 +1361,7 @@ mod tests {
                 mime: "image/png",
                 original: (640, 480),
                 target: (100, 100),
+                keep_anim: false,
             });
         }
         // Pop 1 and 2 (active limit = 2).
@@ -1133,8 +1379,14 @@ mod tests {
         let (gen0, j4) = queue.pop_ready().unwrap();
         assert_eq!(j4.id, 4);
         assert_eq!(
-            (j4.bytes.as_slice(), j4.mime, j4.original, j4.target),
-            (&[4][..], "image/png", (640, 480), (100, 100))
+            (
+                j4.bytes.as_slice(),
+                j4.mime,
+                j4.original,
+                j4.target,
+                j4.keep_anim
+            ),
+            (&[4][..], "image/png", (640, 480), (100, 100), false)
         );
         assert!(queue.pop_ready().is_none());
 
@@ -1145,6 +1397,7 @@ mod tests {
             mime: "image/png",
             original: (640, 480),
             target: (100, 100),
+            keep_anim: false,
         });
         queue.clear();
         assert_ne!(queue.generation(), gen0);
@@ -1170,6 +1423,7 @@ mod tests {
                 mime: "image/jpeg",
                 original: (2000, 1500),
                 target: (160, 120),
+                keep_anim: false,
             });
         }
         let (_, first) = queue.pop_ready().expect("first job starts");
@@ -1588,6 +1842,55 @@ mod tests {
         );
         assert_eq!(queue.pending_len(), 1);
         assert_eq!(queue.pending_bytes(), 120);
+    }
+
+    #[test]
+    fn anim_blob_cache_enforces_lru_count_bytes_limits_and_rev() {
+        assert_eq!(browser_anim_file_limit(false), 10 * 1024 * 1024);
+        assert_eq!(browser_anim_file_limit(true), 4 * 1024 * 1024);
+        assert_eq!(anim_cache_limits(false), (16, 24 * 1024 * 1024));
+        assert_eq!(anim_cache_limits(true), (8, 10 * 1024 * 1024));
+
+        let mut cache: AnimBlobCache<u8> = AnimBlobCache::with_limits(3, 100);
+        let r0 = cache.rev();
+        // Oversized single entry is refused without changing rev or evicting.
+        assert!(cache.insert(99, 9, 101).is_empty());
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.rev(), r0);
+
+        assert!(cache.insert(1, 1, 30).is_empty());
+        assert!(cache.insert(2, 2, 30).is_empty());
+        assert!(cache.insert(3, 3, 30).is_empty());
+        assert_eq!((cache.len(), cache.total_bytes()), (3, 90));
+        // Touch 1 so 2 becomes least recently used.
+        cache.touch(1);
+        let evicted = cache.insert(4, 4, 30);
+        assert_eq!(evicted, vec![2]);
+        assert!(!cache.contains(2));
+        assert_eq!(cache.get(1), Some(&1));
+        assert!(cache.contains(1) && cache.contains(3) && cache.contains(4));
+
+        // Byte cap evicts oldest until new entry fits.
+        let evicted = cache.insert(5, 5, 50);
+        assert_eq!(evicted, vec![3, 1]);
+        assert_eq!((cache.len(), cache.total_bytes()), (2, 80));
+
+        // Tighter limits (e.g. switching to touch) evict oldest entries immediately.
+        let evicted = cache.set_limits(1, 50);
+        assert_eq!(evicted, vec![4]);
+        assert_eq!((cache.len(), cache.total_bytes()), (1, 50));
+        assert!(cache.contains(5));
+
+        let r_before = cache.rev();
+        cache.remove(&[5]);
+        assert_ne!(cache.rev(), r_before);
+        assert_eq!((cache.len(), cache.total_bytes()), (0, 0));
+
+        assert!(cache.insert(6, 6, 10).is_empty());
+        let r_clear = cache.rev();
+        cache.clear();
+        assert_ne!(cache.rev(), r_clear);
+        assert_eq!((cache.len(), cache.total_bytes()), (0, 0));
     }
 
     #[test]

@@ -60,12 +60,10 @@ pub(crate) const BROWSER_HIDDEN_ACTIONS: [Action; 13] = [
     Action::OpenExternal,
 ];
 
-/// The 12 settings rows hidden on [`Platform::Browser`] (`docs/WEB-PHASE-2.md` §3).
+/// The 11 settings rows hidden on [`Platform::Browser`] (`docs/WEB-PHASE-2.md` §3).
 /// Kept in one place so the settings menu, the command palette and the tests share
 /// the same list.
-pub(crate) const BROWSER_HIDDEN_SETTINGS: [Setting; 12] = [
-    // Nothing plays in the page yet: see `ImageStore::set_browser_animations`.
-    Setting::AnimatedImages,
+pub(crate) const BROWSER_HIDDEN_SETTINGS: [Setting; 11] = [
     Setting::Mouse,
     Setting::SearchHistory,
     Setting::DownloadDir,
@@ -211,7 +209,7 @@ mod tests {
             assert!(!action.available_on(Platform::Browser));
         }
 
-        assert_eq!(BROWSER_HIDDEN_SETTINGS.len(), 12);
+        assert_eq!(BROWSER_HIDDEN_SETTINGS.len(), 11);
         for (i, setting) in BROWSER_HIDDEN_SETTINGS.iter().enumerate() {
             assert!(
                 !BROWSER_HIDDEN_SETTINGS[..i].contains(setting),

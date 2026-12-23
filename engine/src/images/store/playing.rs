@@ -22,8 +22,12 @@ use super::{
     Duration, Encoded, Entry, HashMap, ImageInfo, ImageStore, Instant, LEARNED_ENTRIES,
     REQUEST_TIMEOUT, State, Viewer,
 };
+use crate::app::OsRequest;
 use crate::config::AnimatedImages;
-use crate::images::animation::{Animation, AnimationRequest, Job, MAX_BYTES_ALL, Refused, Stated};
+use crate::images::animation::{
+    Animation, AnimationRequest, BrowserAnim, BrowserAnimError, BrowserAnimRequest, Job,
+    MAX_BYTES_ALL, Refused, Stated,
+};
 use crate::model::ImageSource;
 
 /// Animations kept at once, playing or not.
@@ -106,11 +110,19 @@ pub enum MotionBadge {
     Coming,
 }
 
+/// Default maximum compressed bytes the browser will retain/fetch for an animated picture
+/// on desktop (`10 MiB`). Phones/touch override this to `4 MiB`.
+pub const DEFAULT_BROWSER_ANIM_MAX_BYTES: u64 = 10 * 1024 * 1024;
+
 /// The state of all pictures that move.
 pub(super) struct Playing {
     mode: AnimatedImages,
-    /// The browser's overlay plays them. (Not yet: see [`ImageStore::set_browser_animations`].)
+    /// The browser's overlay plays them ([`ImageStore::set_browser_animations`]).
     browser: bool,
+    /// System `prefers-reduced-motion: reduce`: treats `Auto` like `Click`.
+    reduced_motion: bool,
+    /// Browser compressed-byte ceiling per animated picture.
+    browser_max_bytes: u64,
     motions: Vec<Motion>,
     known: HashMap<Place, Known>,
     /// Pictures whose file was seen to be of a kind that moves, whatever the message
@@ -118,9 +130,15 @@ pub(super) struct Playing {
     moving: HashSet<String>,
     /// Pictures that turned out to have one frame.
     still: HashSet<String>,
+    /// Pictures whose actual file exceeded `browser_max_bytes`.
+    too_large: HashSet<String>,
+    /// Inline pictures for which a browser full-file animated fetch was already attempted
+    /// (prevents loops if the file turns out to be still or fails).
+    full_anim_requested: HashSet<String>,
     /// Pictures the user started, for "On click".
     started: HashSet<String>,
     requests: Vec<AnimationRequest>,
+    browser_requests: Vec<BrowserAnimRequest>,
     rest: Duration,
     most_bytes: usize,
 }
@@ -130,12 +148,17 @@ impl Default for Playing {
         Self {
             mode: AnimatedImages::default(),
             browser: false,
+            reduced_motion: false,
+            browser_max_bytes: DEFAULT_BROWSER_ANIM_MAX_BYTES,
             motions: Vec::new(),
             known: HashMap::new(),
             moving: HashSet::new(),
             still: HashSet::new(),
+            too_large: HashSet::new(),
+            full_anim_requested: HashSet::new(),
             started: HashSet::new(),
             requests: Vec::new(),
+            browser_requests: Vec::new(),
             rest: REST,
             most_bytes: MAX_BYTES_ALL,
         }
@@ -149,8 +172,11 @@ impl Playing {
         self.known.clear();
         self.moving.clear();
         self.still.clear();
+        self.too_large.clear();
+        self.full_anim_requested.clear();
         self.started.clear();
         self.requests.clear();
+        self.browser_requests.clear();
     }
 
     /// Whether a picture that was only waiting to be looked at for long enough is due.
@@ -233,6 +259,60 @@ impl ImageStore {
         self.playing.browser = on;
     }
 
+    /// Mirrors the system `prefers-reduced-motion: reduce` setting. When `true` and the
+    /// user chose [`AnimatedImages::Auto`], pictures behave like [`AnimatedImages::Click`]
+    /// (still with `" GIF "` badge until clicked/opened). [`AnimatedImages::Off`] stays
+    /// off.
+    pub fn set_reduced_motion(&mut self, reduced: bool) {
+        if self.playing.reduced_motion == reduced {
+            return;
+        }
+        self.playing.reduced_motion = reduced;
+        self.playing.known.clear();
+        self.redraw = true;
+    }
+
+    /// Sets the maximum compressed file size (in bytes) the browser will fetch/retain for
+    /// animated pictures (`10 MiB` desktop, `4 MiB` touch/coarse).
+    pub fn set_browser_animation_limit(&mut self, max_bytes: u64) {
+        if self.playing.browser_max_bytes == max_bytes {
+            return;
+        }
+        self.playing.browser_max_bytes = max_bytes;
+        self.playing.too_large.clear();
+        self.playing.full_anim_requested.clear();
+        self.redraw = true;
+    }
+
+    /// Effective mode after applying `prefers-reduced-motion: reduce`.
+    fn effective_mode(&self) -> AnimatedImages {
+        if self.playing.reduced_motion && self.playing.mode == AnimatedImages::Auto {
+            AnimatedImages::Click
+        } else {
+            self.playing.mode
+        }
+    }
+
+    /// Whether a file of `size` bytes fits within the browser's animation byte cap.
+    pub(super) fn within_browser_anim_limit(&self, key: &str, bytes: usize) -> bool {
+        if bytes as u64 <= self.playing.browser_max_bytes {
+            true
+        } else {
+            let _ = key;
+            false
+        }
+    }
+
+    /// Remembers a picture whose actual file exceeded the browser's animation byte cap.
+    pub(super) fn note_browser_too_large(&mut self, key: &str) {
+        remember(&mut self.playing.too_large, &self.entries, key);
+    }
+
+    /// Remembers a picture whose full file turned out to have no animation.
+    pub(super) fn note_still(&mut self, key: &str) {
+        remember(&mut self.playing.still, &self.entries, key);
+    }
+
     /// Whether pictures can play here at all.
     pub fn can_play(&self) -> bool {
         self.graphics.animates() || self.browser_pictures() && self.playing.browser
@@ -268,9 +348,14 @@ impl ImageStore {
             matches!(
                 self.playing.known.get(&place),
                 Some(Known::TooMuch { .. } | Known::NoRoom { .. })
-            )
+            ) || (self.browser_pictures()
+                && self.playing.browser
+                && (self.playing.too_large.contains(&info.key)
+                    || info
+                        .size
+                        .is_some_and(|bytes| bytes > self.playing.browser_max_bytes)))
         };
-        self.playing.mode == AnimatedImages::Click
+        self.effective_mode() == AnimatedImages::Click
             && self.can_play()
             && !self.playing.started.contains(&info.key)
             && self.motion_of(info) == Stated::Moves
@@ -293,7 +378,7 @@ impl ImageStore {
 
     /// Whether the picture is to play where it is shown.
     fn wanted(&self, info: &ImageInfo, viewer: bool) -> bool {
-        match self.playing.mode {
+        match self.effective_mode() {
             AnimatedImages::Auto => true,
             // Opening the viewer is a click of its own.
             AnimatedImages::Click => viewer || self.playing.started.contains(&info.key),
@@ -301,12 +386,131 @@ impl ImageStore {
         }
     }
 
-    /// Tells the browser's overlay whether the picture placed last is to play.
+    /// Tells the browser's overlay whether the picture placed last is to play, whether
+    /// it should display the `" GIF "` badge, and (for thumbnailed inline animations)
+    /// schedules at most one debounced full-file fetch.
     pub fn set_last_picture_plays(&mut self, info: &ImageInfo, viewer: bool) {
+        let motion = self.motion_of(info);
+        let browser_mode = self.browser_pictures() && self.playing.browser;
+        let over_limit = browser_mode
+            && (self.playing.too_large.contains(&info.key)
+                || info
+                    .size
+                    .is_some_and(|bytes| bytes > self.playing.browser_max_bytes));
+        let active_mode = self.can_play() && self.effective_mode() != AnimatedImages::Off;
         let plays =
-            self.can_play() && self.wanted(info, viewer) && self.motion_of(info) != Stated::Still;
+            active_mode && !over_limit && self.wanted(info, viewer) && motion != Stated::Still;
+        let gif_badge = !viewer && active_mode && motion == Stated::Moves && !plays;
         if let Some(placed) = self.picture_placements.last_mut() {
             placed.plays = plays;
+            placed.gif_badge = gif_badge;
+        }
+        if !viewer
+            && browser_mode
+            && plays
+            && !self.playing.moving.contains(&info.key)
+            && !self.playing.full_anim_requested.contains(&info.key)
+            && matches!(&info.source, ImageSource::Matrix(_))
+        {
+            self.maybe_request_browser_full_anim(info);
+        }
+    }
+
+    /// Marks the browser picture placement just added as a bridged looping GIF video
+    /// thumbnail (`fi.mau.gif == true`): never auto-played as an `<img>`, shows `" GIF "`
+    /// instead of `" ▶ "`.
+    pub fn set_last_picture_gif_badge(&mut self) {
+        if let Some(placed) = self.picture_placements.last_mut() {
+            placed.plays = false;
+            placed.gif_badge = true;
+        }
+    }
+
+    /// Schedules at most one debounced (`REST = 200 ms`, immediate on explicit click)
+    /// full-file animated fetch for an inline picture whose thumbnail did not move.
+    fn maybe_request_browser_full_anim(&mut self, info: &ImageInfo) {
+        let ImageSource::Matrix(media) = &info.source else {
+            return;
+        };
+        let place = Place {
+            key: info.key.clone(),
+            viewer: false,
+        };
+        let frame = self.frame;
+        let since = match self.playing.known.get(&place).copied() {
+            Some(Known::Seen { since, frame: seen }) if seen + 1 >= frame => since,
+            _ => Instant::now(),
+        };
+        let clicked = self.effective_mode() == AnimatedImages::Click;
+        if clicked || since.elapsed() >= self.playing.rest {
+            self.playing.known.remove(&place);
+            remember(
+                &mut self.playing.full_anim_requested,
+                &self.entries,
+                &info.key,
+            );
+            self.playing.browser_requests.push(BrowserAnimRequest {
+                key: info.key.clone(),
+                media: media.clone(),
+                size: info.size,
+                max_bytes: self.playing.browser_max_bytes,
+            });
+        } else {
+            self.playing
+                .known
+                .insert(place, Known::Seen { since, frame });
+            self.forget_known();
+        }
+    }
+
+    /// Drains queued browser full-file animated fetches for the worker.
+    pub fn take_browser_anim_requests(&mut self) -> Vec<BrowserAnimRequest> {
+        std::mem::take(&mut self.playing.browser_requests)
+    }
+
+    /// Handles the outcome of [`crate::matrix::MatrixCmd::FetchBrowserAnim`].
+    pub(crate) fn on_browser_anim(
+        &mut self,
+        key: &str,
+        result: Result<BrowserAnim, BrowserAnimError>,
+    ) {
+        match result {
+            Ok(anim) if !anim.moves => {
+                self.note_still(key);
+                self.redraw = true;
+            }
+            Ok(anim) => {
+                if !self.within_browser_anim_limit(key, anim.bytes.len()) {
+                    self.note_browser_too_large(key);
+                    self.redraw = true;
+                    return;
+                }
+                self.note_moves(key, true);
+                if let Some(Entry {
+                    state:
+                        State::Ready {
+                            bitmap_id: Some(id),
+                            ..
+                        },
+                    ..
+                }) = self.entries.get(key)
+                {
+                    let id = *id;
+                    self.bitmap_requests.push(OsRequest::StoreAnimBlob {
+                        id,
+                        bytes: anim.bytes,
+                        mime: anim.mime,
+                    });
+                    self.redraw = true;
+                }
+            }
+            Err(BrowserAnimError::TooLarge) => {
+                self.note_browser_too_large(key);
+                self.redraw = true;
+            }
+            Err(BrowserAnimError::Failed) => {
+                // Keep `key` in `full_anim_requested` so errors never loop.
+            }
         }
     }
 
@@ -362,7 +566,7 @@ impl ImageStore {
         size: (u16, u16),
         covered: bool,
     ) -> Option<MotionBadge> {
-        if !self.can_play() || self.playing.mode == AnimatedImages::Off {
+        if !self.graphics.animates() || self.playing.mode == AnimatedImages::Off {
             return None;
         }
         let moves = self.motion_of(info);
@@ -376,7 +580,7 @@ impl ImageStore {
         let frame = self.frame;
         // Between the messages only: the viewer has its frame around it to say things.
         let badge = |badge| (!viewer && moves == Stated::Moves).then_some(badge);
-        let clicked = self.playing.mode == AnimatedImages::Click;
+        let clicked = self.effective_mode() == AnimatedImages::Click;
         let coming = if clicked {
             badge(MotionBadge::Coming)
         } else {

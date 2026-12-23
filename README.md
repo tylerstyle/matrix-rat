@@ -268,9 +268,10 @@ all of the room's threads, newest activity first, also those whose first message
 up: type to filter by text or sender, `Tab` shows only the ones you started or answered
 in, `Enter` opens one.
 
-GIFs and other pictures that move play in the chat by themselves, in terminals that can
-(kitty, Ghostty 1.4); with `animated_images = "click"` the first `o`, `v` or click plays
-one, and the next opens it. See Good to know.
+GIFs and other pictures that move play in the chat by themselves, in the browser and in
+terminals that can (kitty, Ghostty 1.4); with `animated_images = "click"` (or when
+`prefers-reduced-motion: reduce` is enabled in the browser) the first `o`, `v` or click
+plays one, and the next opens it. See Good to know.
 
 Opening a picture from a chat message (`o`, `v`, or a click/tap) opens the picture viewer,
 where `←` `→` (or `h` `l`, clicking/tapping `‹` `›` on its sides, or a horizontal swipe in
@@ -624,7 +625,7 @@ Setting `preset = "vim"` keeps the default keys and adds:
 | `date_style` | the date next to the time on messages from an earlier day (yesterday too), as in `14:05 - 16 Dec`; today's messages show the time only. `"day-month"` (default: `16 Dec`, and `16 Dec 2025` from twelve months back), `"dd.mm.yy"` (`16.12.25`), `"iso"` (`2025-12-16`), `"us"` (`12/16/25`) or `"off"` (the time only). Never guessed from the system's language settings; the day lines between days (`Today`, `Yesterday`, `Tue 3 Nov 2026`) stay as they are. In a narrow window the date goes before the time does. At midnight today's messages get their date without a restart. Also **Date style** in the settings (in the browser too) and the command palette |
 | `skin_tone` | skin tone applied live to modifiable emoji in the Quick-React Pill, the emoji picker and its recent row: `"default"` (default), `"light"`, `"medium-light"`, `"medium"`, `"medium-dark"` or `"dark"`. Also **Skin tone** in **Settings → Appearance** (`F2`) and the command palette |
 | `big_emoji` | `true` (default): a message of one to five emoji and nothing else is drawn big, one or two in three rows, more in two. In the browser, and in terminals with kitty's text sizing protocol ([kitty](https://sw.kovidgoyal.net/kitty/) 0.40 or later); see Good to know. Also **Big emoji** in **Settings → Appearance** and the command palette |
-| `animated_images` | GIFs, animated WebP and APNG pictures and stickers, in terminals that can play them (kitty, Ghostty 1.4): `"auto"` (default) plays them in the chat while they are on screen, `"click"` shows a `GIF` badge and plays one when you open it (`o`, `v` or a click; once more opens the viewer), `"off"` shows them still. Not in the browser yet. See Good to know. Also **Animated pictures** in **Settings → Appearance** and the command palette |
+| `animated_images` | GIFs, animated WebP and APNG pictures and stickers, in the browser and in terminals that can play them (kitty, Ghostty 1.4): `"auto"` (default) plays them in the chat and viewer while visible, `"click"` shows a `GIF` badge and plays one when you open it (`o`, `v` or a click; once more opens the viewer), `"off"` shows them still. In the browser, `prefers-reduced-motion: reduce` behaves like `"click"`. See Good to know. Also **Animated pictures** in **Settings → Appearance** and the command palette |
 | `quick_reactions` (file only) | up to 7 unique Unicode emoji or `:shortcode:` / `shortcode` names (each at most 64 UTF-8 bytes, no toned duplicates of the same base emoji) for the floating Quick-React Pill, e.g. `["👍", ":rocket:", "fire"]`. Empty, duplicate, over-long or unknown entries fall back to the 7 defaults (`👍`, `❤️`, `😂`, `🎉`, `😮`, `😢`, `🔥`) with a warning |
 | `do_not_disturb` | `true`: no notifications for now. The switch "Do not disturb" in the settings and the command palette (type `dnd`) changes it; the status line says when it is on |
 | `window_title` | `true` (default): the terminal's title is `matrix-rat (3)` while 3 messages wait, `matrix-rat` when none do: the numbers on the room list's badges added up (messages, not rooms; muted rooms, invitations and join requests do not count; do not disturb changes nothing), never a room's name. The title from before is put back when matrix-rat ends, and around `Ctrl-Z` and the editor, in terminals that keep a stack of titles (xterm, kitty, foot, Alacritty and others; elsewhere the shell usually sets its own again). `false` (or "Unread count in title" in the settings): the title is left alone |
@@ -1181,14 +1182,22 @@ There is no command that lists or removes profiles; a profile is its two folders
   **Big emoji** in the settings) turns them off. Quotes, the room list, search and
   notifications always show normal size.
 - **Pictures that move**: GIFs, animated WebP and APNG pictures, and stickers of these kinds,
-  play in the chat and in the viewer, in terminals whose graphics protocol knows frames: kitty
-  and Ghostty 1.4 or later. matrix-rat asks the terminal at start; `matrix-rat doctor` says
-  what it answered. Others (WezTerm, everything inside tmux, zellij or screen), and the browser
-  for now, show the still picture.
-  The still picture comes first, as ever. Once it has been on screen for a moment the whole
-  file is fetched (up to 20 MiB) and its frames are sent to the terminal, once and a little at a
-  time, so that typing is not held up; it plays when all of them are there. Over SSH that takes
-  its time: half a megabyte in a second at most, so a large GIF may need a minute.
+  play in the chat and in the viewer, in the browser and in terminals whose graphics protocol
+  knows frames: kitty and Ghostty 1.4 or later. matrix-rat asks the terminal at start;
+  `matrix-rat doctor` says what it answered. Other terminals (WezTerm, everything inside tmux,
+  zellij or screen) show the still picture.
+  In the browser, animations play in an overlay while visible, focused, uncovered, and (in the
+  viewer) unzoomed; scrolling off-screen, hiding the tab, unfocusing the window, or opening a
+  dimmed popup swaps back to the still canvas and revokes the `blob:` URL. System
+  `prefers-reduced-motion: reduce` behaves like `"click"` (still with a `GIF` badge until
+  clicked; `"off"` stays off). Per-file caps are 10 MiB on desktop and 4 MiB on touch screens;
+  room pictures stay still on their first frame, and bridged `fi.mau.gif` MP4s loop muted in
+  the video player with a `GIF` badge on their timeline thumbnail.
+  In terminals, the still picture comes first, as ever. Once it has been on screen for a
+  moment the whole file is fetched (up to 20 MiB) and its frames are sent to the terminal,
+  once and a little at a time, so that typing is not held up; it plays when all of them are
+  there. Over SSH that takes its time: half a megabyte in a second at most, so a large GIF may
+  need a minute.
   A picture stops when you do not look at it: scrolled away, in another room, under a popup, or
   while the terminal window does not have the focus.
   The frames are kept in the terminal's memory, so there are limits: 300 frames and 32 MiB for

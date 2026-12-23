@@ -240,6 +240,53 @@ impl Drop for LifecycleWatch {
     }
 }
 
+struct MotionListener {
+    query: MediaQueryList,
+    closure: Closure<dyn FnMut(Event)>,
+}
+
+/// Watches `matchMedia("(prefers-reduced-motion: reduce)")` with guaranteed cleanup in
+/// [`Self::clear`] and [`Drop`].
+#[derive(Default)]
+pub(crate) struct MotionWatch {
+    active: RefCell<Option<MotionListener>>,
+}
+
+impl MotionWatch {
+    pub(crate) fn install(&self, shell: &Rc<Shell>) -> Result<(), &'static str> {
+        self.clear();
+        let Some(query) = dom::reduced_motion_query() else {
+            return Ok(());
+        };
+        let weak: Weak<Shell> = Rc::downgrade(shell);
+        let closure = Closure::<dyn FnMut(Event)>::new(move |_| {
+            if let Some(shell) = weak.upgrade() {
+                shell.run(Work::ReducedMotion(dom::prefers_reduced_motion()));
+            }
+        });
+        query
+            .add_event_listener_with_callback("change", closure.as_ref().unchecked_ref())
+            .map_err(|_| "a listener could not be added")?;
+        *self.active.borrow_mut() = Some(MotionListener { query, closure });
+        Ok(())
+    }
+
+    pub(crate) fn clear(&self) {
+        if let Some(listener) = self.active.borrow_mut().take() {
+            let _ = listener.query.remove_event_listener_with_callback(
+                "change",
+                listener.closure.as_ref().unchecked_ref(),
+            );
+        }
+    }
+}
+
+impl Drop for MotionWatch {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
 /// `window.visualViewport` and the pin last written for it (`--vv-*`), in one place for
 /// its listeners ([`install_viewport`]) and for the checks without an event: the shell's
 /// beat and the settle checks after the text field's blur (iOS standalone web apps
@@ -822,6 +869,7 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
     on(&window, "focus", {
         let shell = shell.clone();
         move |_| {
+            shell.set_window_focused(true);
             shell.run(Work::Input(InputEvent::FocusGained));
             shell.close_open_room_notifications();
         }
@@ -835,6 +883,7 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
             pinch.clone(),
         );
         move |_| {
+            shell.set_window_focused(false);
             shell.cancel_glide();
             held.set(None);
             bar_hold.set(None);
@@ -856,6 +905,7 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
         );
         move |_| {
             if document.hidden() {
+                shell.set_document_hidden(true);
                 shell.pause_video();
                 shell.run(Work::StopRecording);
                 shell.cancel_glide();
@@ -868,9 +918,12 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
                 shell.run(Work::Input(InputEvent::FocusLost));
                 shell.run(Work::FlushDraft);
             } else {
+                let focused = document.has_focus().unwrap_or(false);
+                shell.set_document_hidden(false);
+                shell.set_window_focused(focused);
                 shell.close_open_room_notifications();
                 shell.nudge_sync();
-                if document.has_focus().unwrap_or(false) {
+                if focused {
                     shell.run(Work::Input(InputEvent::FocusGained));
                 }
             }
@@ -885,6 +938,7 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
             if !shell.stopped() {
                 // The page goes (or into the back-forward cache): its sound stops and
                 // its `Blob`s go. A locked screen is no `pagehide`: there it plays on.
+                shell.pause_animations_for_pagehide();
                 shell.stop_audio(true);
                 shell.close_video_and_notify(true);
                 shell.clear_emoji();
@@ -914,6 +968,7 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
     on(&window, "pageshow", {
         let shell = shell.clone();
         move |event| {
+            shell.resume_after_pageshow();
             if !event
                 .dyn_ref::<PageTransitionEvent>()
                 .is_some_and(PageTransitionEvent::persisted)

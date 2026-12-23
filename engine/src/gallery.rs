@@ -633,6 +633,7 @@ pub(crate) mod testing {
             source: Box::new(MediaSource::Plain(owned_mxc_uri!("mxc://example.org/f"))),
             audio: None,
             mime: None,
+            gif_loop: false,
         }
     }
 

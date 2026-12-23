@@ -494,6 +494,14 @@ pub enum MatrixCmd {
         viewer: bool,
         job: crate::images::Job,
     },
+    /// Fetch the full file of an inline picture for the browser's animated `<img>`
+    /// overlay, strictly capped by `max_bytes`; answered with [`MatrixEvent::BrowserAnim`].
+    FetchBrowserAnim {
+        key: String,
+        media: Box<crate::model::MediaRef>,
+        size: Option<u64>,
+        max_bytes: u64,
+    },
     /// Like [`MatrixCmd::OpenRoom`], for the thread that starts at the event `root`
     /// (which may have no replies yet).
     OpenThread {
@@ -810,6 +818,10 @@ impl MatrixCmd {
             Self::FetchAnimation { viewer, .. } => {
                 ("FetchAnimation", vec![Some(format!("viewer: {viewer}"))])
             }
+            Self::FetchBrowserAnim { max_bytes, .. } => (
+                "FetchBrowserAnim",
+                vec![Some(format!("max_bytes: {max_bytes}"))],
+            ),
             // The address is from a message.
             Self::LinkPreview { .. } => ("LinkPreview", vec![]),
             Self::Verification(command) => ("Verification", vec![Some(format!("{command:?}"))]),
@@ -1292,6 +1304,12 @@ pub enum MatrixEvent {
         mime: &'static str,
         original: (u32, u32),
         target: (u32, u32),
+        moves: bool,
+    },
+    /// Outcome of [`MatrixCmd::FetchBrowserAnim`].
+    BrowserAnim {
+        key: String,
+        result: Result<crate::images::BrowserAnim, crate::images::BrowserAnimError>,
     },
     /// The encryption status of this device changed.
     Security(Security),
@@ -1762,6 +1780,7 @@ impl MatrixEvent {
                 bytes,
                 original,
                 target,
+                moves,
                 ..
             } => (
                 "ImageBytes",
@@ -1770,8 +1789,10 @@ impl MatrixEvent {
                     Some(format!("bytes_len: {}", bytes.len())),
                     Some(format!("original: {}x{}", original.0, original.1)),
                     Some(format!("target: {}x{}", target.0, target.1)),
+                    Some(format!("moves: {moves}")),
                 ],
             ),
+            Self::BrowserAnim { result, .. } => ("BrowserAnim", vec![Some(format!("{result:?}"))]),
             Self::Avatar { result, .. } => ("Avatar", vec![ok(result.is_ok())]),
             Self::AvatarBytes {
                 bytes,
@@ -3179,6 +3200,7 @@ impl Worker {
                 | MatrixCmd::FetchAvatar { .. }
                 | MatrixCmd::FetchEmotePicture { .. }
                 | MatrixCmd::FetchAnimation { .. }
+                | MatrixCmd::FetchBrowserAnim { .. }
                 | MatrixCmd::OpenThread { .. }
                 | MatrixCmd::BigUpload(
                     BigUploadCmd::Cancel { .. }
@@ -5053,6 +5075,7 @@ fn refuse_command_during_restart(command: MatrixCmd, events: &crate::matrix::Mat
         | MatrixCmd::FetchAvatar { .. }
         | MatrixCmd::FetchEmotePicture { .. }
         | MatrixCmd::FetchAnimation { .. }
+        | MatrixCmd::FetchBrowserAnim { .. }
         | MatrixCmd::LinkPreview { .. }
         | MatrixCmd::EnsureEmotePacks { .. }
         | MatrixCmd::FetchMembers { .. }
@@ -8249,6 +8272,7 @@ mod tests {
             )),
             audio: None,
             mime: None,
+            gif_loop: false,
         };
         let save_dir = MatrixCmd::SaveFile {
             file: attachment.clone(),

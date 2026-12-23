@@ -765,6 +765,7 @@ pub(super) fn event_message(
                                     .and_then(|i| i.mimetype.as_deref())
                                     .map(sanitize_line)
                                     .filter(|m| !m.is_empty());
+                                file.gif_loop = is_mau_gif(event);
                             }
                             if let Some(thumb_src) = info.and_then(|i| i.thumbnail_source.clone()) {
                                 let thumb_info = info.and_then(|i| i.thumbnail_info.as_deref());
@@ -1179,8 +1180,49 @@ pub(super) fn attach_media(
         source: Box::new(source.clone()),
         audio: None,
         mime: None,
+        gif_loop: false,
     });
     text
+}
+
+#[derive(serde::Deserialize)]
+struct MauGifInfo {
+    #[serde(rename = "fi.mau.gif")]
+    gif: Option<bool>,
+}
+
+#[derive(serde::Deserialize)]
+struct MauGifContent {
+    #[serde(rename = "fi.mau.gif")]
+    gif: Option<bool>,
+    info: Option<MauGifInfo>,
+}
+
+/// Checks whether a Matrix `m.video` event marks itself as a bridged silent looping GIF
+/// via `content.info["fi.mau.gif"] == true` or `content["fi.mau.gif"] == true`.
+fn is_mau_gif(event: &EventTimelineItem) -> bool {
+    event
+        .original_json()
+        .and_then(|raw| raw.get_field::<MauGifContent>("content").ok().flatten())
+        .is_some_and(|content| {
+            content.info.as_ref().and_then(|info| info.gif) == Some(true)
+                || content.gif == Some(true)
+        })
+}
+
+#[cfg(test)]
+fn is_mau_gif_json(json: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    struct RawEvent {
+        content: Option<MauGifContent>,
+    }
+    serde_json::from_str::<RawEvent>(json)
+        .ok()
+        .and_then(|raw| raw.content)
+        .is_some_and(|content| {
+            content.info.as_ref().and_then(|info| info.gif) == Some(true)
+                || content.gif == Some(true)
+        })
 }
 
 /// What the UI needs to show a picture. Everything in it comes from the sender.
@@ -2233,5 +2275,23 @@ mod tests {
             ),
             ["RM", "471'", "472'"]
         );
+    }
+
+    #[test]
+    fn mau_gif_flag_detects_bridged_looping_videos_strictly() {
+        assert!(is_mau_gif_json(
+            r#"{"content":{"msgtype":"m.video","info":{"fi.mau.gif":true}}}"#
+        ));
+        assert!(is_mau_gif_json(
+            r#"{"content":{"msgtype":"m.video","fi.mau.gif":true}}"#
+        ));
+        assert!(!is_mau_gif_json(
+            r#"{"content":{"msgtype":"m.video","info":{"fi.mau.gif":false}}}"#
+        ));
+        assert!(!is_mau_gif_json(
+            r#"{"content":{"msgtype":"m.video","info":{"fi.mau.gif":"true"}}}"#
+        ));
+        assert!(!is_mau_gif_json(r#"{"content":{"msgtype":"m.video"}}"#));
+        assert!(!is_mau_gif_json("not json"));
     }
 }

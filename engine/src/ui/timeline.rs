@@ -2667,12 +2667,14 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup: Option<Rect>) {
                 count as u16,
             );
             let pic_rect = Rect::new(rect.x, rect.y, rect.width.min(slot.cols), rect.height);
+            let gif_loop = msg.is_gif_loop() && msg.state != SendState::Failed;
             let inline = super::image::Inline {
                 info,
                 area: rect,
                 skip: slot.row,
                 size: (slot.cols, slot.rows),
-                play_mark: msg.is_playable() && msg.state != SendState::Failed,
+                play_mark: msg.is_playable() && msg.state != SendState::Failed && !gif_loop,
+                gif_loop,
                 covered: if browser {
                     covered
                 } else {
@@ -3833,6 +3835,7 @@ mod tests {
             )),
             audio: None,
             mime: None,
+            gif_loop: false,
         });
 
         let mut video = room.messages[0].clone();
@@ -3848,6 +3851,7 @@ mod tests {
             )),
             audio: None,
             mime: None,
+            gif_loop: false,
         });
         let thumb_key = "mxc://example.org/vthumb";
         video.image = Some(crate::images::testing::remote_image(
@@ -4421,6 +4425,7 @@ mod tests {
             )),
             audio: None,
             mime: None,
+            gif_loop: false,
         });
         let mut room = demo_rooms().remove(0);
         room.messages = vec![by(alice, "alice", "listen"), voice];

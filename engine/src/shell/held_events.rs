@@ -83,6 +83,7 @@ fn snapshot_of(event: &MatrixEvent) -> Option<Snapshot<'_>> {
         | MatrixEvent::Error(_)
         | MatrixEvent::Image { .. }
         | MatrixEvent::ImageBytes { .. }
+        | MatrixEvent::BrowserAnim { .. }
         | MatrixEvent::Security(_)
         | MatrixEvent::Verification(_)
         | MatrixEvent::CrossSigningSetUp(_)

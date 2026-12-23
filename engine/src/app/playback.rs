@@ -1396,6 +1396,7 @@ mod tests {
                 source: Box::new(MediaSource::Plain(address.as_str().into())),
                 audio: Some(Arc::new(meta)),
                 mime: None,
+                gif_loop: false,
             }),
             ..Message::default()
         }

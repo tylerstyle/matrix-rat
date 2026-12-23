@@ -87,6 +87,7 @@ fn voice_message(id: &str) -> Message {
                 mime: Some("audio/ogg".into()),
             })),
             mime: None,
+            gif_loop: false,
         }),
         ..Message::default()
     }
@@ -992,6 +993,7 @@ fn browser_hides_note_and_voice_play_targets_and_shows_play_media_note() {
         size: Some(1024),
         audio: None,
         mime: Some("video/mp4".into()),
+        gif_loop: false,
     });
     web.rooms[0].messages.push(video);
     web.take_os_requests();
@@ -1163,6 +1165,7 @@ fn browser_hides_login_quit_catchup_completion_viewer_external_and_status_play()
             source: Box::new(source),
             audio: None,
             mime: None,
+            gif_loop: false,
         });
         msg
     };

@@ -700,6 +700,8 @@ pub struct Attachment {
     pub audio: Option<std::sync::Arc<AudioMeta>>,
     /// Stated MIME type from the sender (e.g. `"video/mp4"`), untrusted and never logged.
     pub mime: Option<String>,
+    /// Bridged silent looping video (`fi.mau.gif == true` on `m.video`).
+    pub gif_loop: bool,
 }
 
 /// Hand-written: an encrypted source carries the key of the file, and the name and MIME
@@ -708,11 +710,12 @@ impl std::fmt::Debug for Attachment {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "Attachment({:?}, size: {:?}, audio: {:?}, mime: {})",
+            "Attachment({:?}, size: {:?}, audio: {:?}, mime: {}, gif_loop: {})",
             self.kind,
             self.size,
             self.audio,
-            self.mime.is_some()
+            self.mime.is_some(),
+            self.gif_loop
         )
     }
 }
@@ -840,6 +843,7 @@ impl ImageInfo {
                 source: Box::new(media.full.clone()),
                 audio: None,
                 mime: self.mime.clone(),
+                gif_loop: false,
             }),
         }
     }
@@ -1021,6 +1025,11 @@ impl Message {
                 .file
                 .as_ref()
                 .is_some_and(|file| matches!(file.kind, MediaKind::Audio | MediaKind::Voice))
+    }
+
+    /// Whether this is a bridged silent looping video (`fi.mau.gif == true`).
+    pub fn is_gif_loop(&self) -> bool {
+        self.is_video() && self.file.as_ref().is_some_and(|file| file.gif_loop)
     }
 
     /// Whether this is a video message (not deleted).

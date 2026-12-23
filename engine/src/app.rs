@@ -229,13 +229,23 @@ pub enum OsRequest {
     /// `createImageBitmap`, scaled to fit `target`; answered with
     /// [`App::on_browser_image_decoded`]. `original` carries the header-parsed dimensions
     /// so browsers lacking `ImageBitmapOptions` resize support (Safari < 17) can enforce a
-    /// safe unresized pixel cap before decoding. The terminal never gets it.
+    /// safe unresized pixel cap before decoding. When `keep_anim` is true, the compressed
+    /// `Blob` is also kept in the JS animation store (outside wasm memory) under `id`.
+    /// The terminal never gets it.
     DecodeImage {
         id: u64,
         bytes: Vec<u8>,
         mime: &'static str,
         original: (u32, u32),
         target: (u32, u32),
+        keep_anim: bool,
+    },
+    /// The browser's: attach already-fetched animated compressed bytes to an existing
+    /// decoded bitmap `id` in the JS animation store (no re-decode of the still frame).
+    StoreAnimBlob {
+        id: u64,
+        bytes: Vec<u8>,
+        mime: &'static str,
     },
     /// The browser's: decode and downscale an oversized (`> 512×512`) fallback avatar off
     /// wasm linear memory via `createImageBitmap` + offscreen `<canvas>`; answered with
@@ -308,6 +318,7 @@ pub enum OsRequest {
         id: u64,
         bytes: Vec<u8>,
         mime: &'static str,
+        gif_loop: bool,
     },
     /// The browser's: save the video already loaded in `<video>` (`Stage::Playing` or
     /// `Stage::TapToPlay`) straight from its existing `Blob` without re-fetching or
@@ -424,6 +435,7 @@ impl std::fmt::Debug for OsRequest {
                 mime,
                 original,
                 target,
+                keep_anim,
             } => {
                 return f
                     .debug_struct("DecodeImage")
@@ -432,6 +444,15 @@ impl std::fmt::Debug for OsRequest {
                     .field("mime", mime)
                     .field("original", original)
                     .field("target", target)
+                    .field("keep_anim", keep_anim)
+                    .finish();
+            }
+            Self::StoreAnimBlob { id, bytes, mime } => {
+                return f
+                    .debug_struct("StoreAnimBlob")
+                    .field("id", id)
+                    .field("bytes_len", &bytes.len())
+                    .field("mime", mime)
                     .finish();
             }
             Self::DownscaleAvatar {
@@ -507,12 +528,18 @@ impl std::fmt::Debug for OsRequest {
             }
             Self::UnlockVideo => "UnlockVideo",
             Self::ReleaseVideo => "ReleaseVideo",
-            Self::PlayVideo { id, bytes, mime } => {
+            Self::PlayVideo {
+                id,
+                bytes,
+                mime,
+                gif_loop,
+            } => {
                 return f
                     .debug_struct("PlayVideo")
                     .field("id", id)
                     .field("bytes_len", &bytes.len())
                     .field("mime", mime)
+                    .field("gif_loop", gif_loop)
                     .finish();
             }
             Self::DownloadVideo { .. } => "DownloadVideo",
@@ -2231,6 +2258,20 @@ impl App {
         self.dirty = true;
     }
 
+    /// Mirrors `prefers-reduced-motion: reduce`: treats `Auto` like `On click` (still
+    /// with `" GIF "` badge until clicked/opened). `Off` stays `Off`.
+    pub fn set_reduced_motion(&mut self, reduced: bool) {
+        self.images.set_reduced_motion(reduced);
+        self.dirty = true;
+    }
+
+    /// Sets the browser's compressed-byte cap per animated picture (`10 MiB` desktop,
+    /// `4 MiB` touch/coarse).
+    pub fn set_browser_animation_limit(&mut self, max_bytes: u64) {
+        self.images.set_browser_animation_limit(max_bytes);
+        self.dirty = true;
+    }
+
     /// Real `<canvas>` message and viewer pictures placed over cells during the last
     /// [`draw`](crate::ui::draw) frame (browser only; always empty on the terminal).
     pub fn picture_placements(&self) -> &[crate::images::PicturePlacement] {
@@ -2584,6 +2625,7 @@ impl App {
                 | OsRequest::EstimateStorage { .. }
                 | OsRequest::ApplyUpdate
                 | OsRequest::DecodeImage { .. }
+                | OsRequest::StoreAnimBlob { .. }
                 | OsRequest::DownscaleAvatar { .. }
                 | OsRequest::SampleBitmapRgba { .. }
                 | OsRequest::ReleaseImages(_)
@@ -7227,9 +7269,14 @@ impl App {
                 mime,
                 original,
                 target,
+                moves,
             } => {
                 self.images
-                    .on_image_bytes(&key, full, bytes, mime, original, target);
+                    .on_image_bytes(&key, full, bytes, mime, original, target, moves);
+            }
+            MatrixEvent::BrowserAnim { key, result } => {
+                self.images.on_browser_anim(&key, result);
+                self.dirty = true;
             }
             MatrixEvent::Avatar { url, result } => self.images.on_avatar(&url, result),
             MatrixEvent::AvatarBytes {
@@ -10024,6 +10071,7 @@ mod tests {
             )),
             audio: None,
             mime: None,
+            gif_loop: false,
         });
         app.rooms[0].messages[4].kind = MsgKind::Redacted;
         app.perform(Action::EditLast);

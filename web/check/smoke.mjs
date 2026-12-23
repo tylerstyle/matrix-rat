@@ -3057,6 +3057,232 @@ if (part("demo")) {
   }
 }
 
+// --- 2a. Animated pictures in the browser (GIF overlay, settings, viewer, reduced motion) ---
+
+if (part("gif-browser")) {
+  const animState = (p) => p.eval(`(() => {
+    const anims = [...document.querySelectorAll("#avatars .mr-picture-anim")];
+    const imgs = anims.map((el) => {
+      const img = el.querySelector("img.mr-picture-anim-img");
+      const r = el.getBoundingClientRect();
+      return {
+        viewer: el.classList.contains("mr-picture-viewer"),
+        src: img?.getAttribute("src") ?? "",
+        complete: !!img?.complete,
+        naturalWidth: img?.naturalWidth ?? 0,
+        naturalHeight: img?.naturalHeight ?? 0,
+        rect: { x: r.x, y: r.y, w: r.width, h: r.height },
+      };
+    });
+    const canvases = [...document.querySelectorAll("#avatars canvas.mr-picture")].map((c) => {
+      const r = c.getBoundingClientRect();
+      return {
+        viewer: c.classList.contains("mr-picture-viewer"),
+        zoom: parseFloat(c.getAttribute("data-zoom") ?? "0"),
+        w: c.width,
+        h: c.height,
+        rect: { x: r.x, y: r.y, w: r.width, h: r.height },
+      };
+    });
+    return { anims: imgs, canvases };
+  })()`);
+  const waitAnim = async (p, pred, desc, ms = 6000) => {
+    const end = Date.now() + ms;
+    let last = null;
+    while (Date.now() < end) {
+      last = await animState(p);
+      if (pred(last)) return last;
+      await sleep(80);
+    }
+    return last;
+  };
+  const openOffTopic = async (p) => {
+    await p.key("k", "KeyK", 75, 2); // Ctrl-K room filter
+    await sleep(80);
+    for (const [ch, code, keyCode] of [
+      ["o", "KeyO", 79], ["f", "KeyF", 70], ["f", "KeyF", 70], ["-", "Minus", 189],
+      ["t", "KeyT", 84], ["o", "KeyO", 79], ["p", "KeyP", 80], ["i", "KeyI", 73], ["c", "KeyC", 67],
+    ]) {
+      await p.key(ch, code, keyCode, 0, ch);
+    }
+    await sleep(100);
+    await p.key("Enter", "Enter", 13);
+    await p.waitText("This one plays.", 8000);
+  };
+  const stepAnimatedSetting = async (p, expectLabel) => {
+    await p.key("F2", "F2", 113);
+    await p.waitText("Animated pictures", 5000);
+    const row = await p.find("Animated pictures");
+    if (!row) {
+      await p.key("Escape", "Escape", 27);
+      return false;
+    }
+    await p.click(row[0] + 40, row[1]);
+    await sleep(100);
+    await p.key("ArrowRight", "ArrowRight", 39);
+    const hit = await p.waitText(expectLabel, 3000);
+    await p.key("Escape", "Escape", 27);
+    await p.waitGone("Animated pictures", 5000);
+    return hit;
+  };
+
+  const gifPage = await Page.open("gif-browser", demoUrl, 1280, 800);
+  try {
+    await gifPage.waitText("Rooms", 10000);
+    await openOffTopic(gifPage);
+
+    // 1. Auto (default): orbit.gif mounts as .mr-picture-anim img[src^="blob:"].
+    const autoState = await waitAnim(
+      gifPage,
+      (s) => s.anims.some((a) => !a.viewer && a.src.startsWith("blob:") && a.complete && a.naturalWidth > 0),
+      "auto anim mounts",
+    );
+    const autoAnim = autoState.anims.find((a) => !a.viewer);
+    ok("gif-browser: Auto mounts .mr-picture-anim img[src^='blob:'] with loaded GIF in off-topic",
+      !!autoAnim && autoAnim.src.startsWith("blob:") && autoAnim.complete && autoAnim.naturalWidth > 0,
+      JSON.stringify(autoState));
+
+    // 2. Switch Settings -> Animated pictures -> on click: unmounts anim, shows still canvas.
+    const setClick = await stepAnimatedSetting(gifPage, "on click");
+    const clickStill = await waitAnim(
+      gifPage,
+      (s) => s.anims.length === 0 && s.canvases.some((c) => !c.viewer && c.w > 0 && c.h > 0),
+      "on click stops auto play",
+    );
+    ok("gif-browser: switching Animated pictures to on click swaps back to still canvas",
+      setClick && clickStill.anims.length === 0 && clickStill.canvases.some((c) => !c.viewer && c.w > 0),
+      JSON.stringify({ setClick, clickStill }));
+
+    // 3. First click on orbit.gif plays it inline; second click opens viewer playing at 1x.
+    const picRect = clickStill.canvases.find((c) => !c.viewer)?.rect;
+    if (picRect) {
+      await gifPage.click(picRect.x + picRect.w * 0.5, picRect.y + picRect.h * 0.5);
+    }
+    const clickPlaying = await waitAnim(
+      gifPage,
+      (s) => s.anims.some((a) => !a.viewer && a.src.startsWith("blob:") && a.complete && a.naturalWidth > 0),
+      "first click plays inline",
+    );
+    ok("gif-browser: first click in on click mode plays orbit.gif inline",
+      clickPlaying.anims.some((a) => !a.viewer && a.src.startsWith("blob:") && a.complete && a.naturalWidth > 0),
+      JSON.stringify(clickPlaying));
+
+    const playRect = clickPlaying.anims.find((a) => !a.viewer)?.rect;
+    if (playRect) {
+      await gifPage.click(playRect.x + playRect.w * 0.5, playRect.y + playRect.h * 0.5);
+    }
+    const viewerPlaying = await waitAnim(
+      gifPage,
+      (s) => s.anims.some((a) => a.viewer && a.src.startsWith("blob:") && a.complete && a.naturalWidth > 0),
+      "second click opens viewer playing",
+    );
+    ok("gif-browser: second click opens viewer playing .mr-picture-anim at 1x zoom",
+      viewerPlaying.anims.some((a) => a.viewer && a.src.startsWith("blob:") && a.complete && a.naturalWidth > 0),
+      JSON.stringify(viewerPlaying));
+
+    // Pinch-zoom inside viewer swaps back to zoomed still canvas.
+    const gViewer = await gifPage.geometry();
+    const vcx = gViewer.term.left + gViewer.columns * gViewer.cellW * 0.5;
+    const vcy = gViewer.term.top + gViewer.rows * gViewer.cellH * 0.5;
+    await gifPage.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 2 });
+    await gifPage.pinch(vcx, vcy, 40, 120, 6);
+    const viewerZoomed = await waitAnim(
+      gifPage,
+      (s) => s.anims.length === 0 && s.canvases.some((c) => c.viewer && c.zoom > 1.5),
+      "viewer zoom swaps back to still canvas",
+    );
+    await gifPage.cmd("Emulation.setTouchEmulationEnabled", { enabled: false, maxTouchPoints: 0 });
+    ok("gif-browser: zooming viewer swaps .mr-picture-anim back to zoomed still canvas",
+      viewerZoomed.anims.length === 0 && viewerZoomed.canvases.some((c) => c.viewer && c.zoom > 1.5),
+      JSON.stringify(viewerZoomed));
+
+    await gifPage.key("Escape", "Escape", 27);
+    await sleep(150);
+
+    // 4. Switch Settings -> off: unmounts anim and keeps still canvas.
+    const setOff = await stepAnimatedSetting(gifPage, "off");
+    const offState = await waitAnim(
+      gifPage,
+      (s) => s.anims.length === 0 && s.canvases.some((c) => !c.viewer && c.w > 0),
+      "off keeps still canvas",
+    );
+    ok("gif-browser: switching Animated pictures to off keeps still canvas",
+      setOff && offState.anims.length === 0 && offState.canvases.some((c) => !c.viewer && c.w > 0),
+      JSON.stringify({ setOff, offState }));
+
+    // 5. Switch back to auto; verify modal cover (F1) and room switch unmount immediately.
+    const setAuto = await stepAnimatedSetting(gifPage, "auto");
+    const backAuto = await waitAnim(
+      gifPage,
+      (s) => s.anims.some((a) => !a.viewer && a.src.startsWith("blob:")),
+      "auto remounts",
+    );
+    await gifPage.key("F1", "F1", 112);
+    await gifPage.waitText("This help", 5000);
+    const coveredState = await waitAnim(gifPage, (s) => s.anims.length === 0, "help unmounts anim");
+    await gifPage.key("Escape", "Escape", 27);
+    await gifPage.waitGone("This help", 5000);
+    const uncoveredState = await waitAnim(
+      gifPage,
+      (s) => s.anims.some((a) => !a.viewer && a.src.startsWith("blob:")),
+      "closing help remounts anim",
+    );
+    await gifPage.key("k", "KeyK", 75, 2);
+    await sleep(80);
+    for (const [ch, code, keyCode] of [["r", "KeyR", 82], ["u", "KeyU", 85], ["s", "KeyS", 83], ["t", "KeyT", 84]]) {
+      await gifPage.key(ch, code, keyCode, 0, ch);
+    }
+    await sleep(100);
+    await gifPage.key("Enter", "Enter", 13);
+    await gifPage.waitGone("This one plays.", 5000);
+    const roomSwitched = await waitAnim(gifPage, (s) => s.anims.length === 0, "room switch unmounts anim");
+    ok("gif-browser: Help overlay and room switch unmount .mr-picture-anim cleanly",
+      setAuto && backAuto.anims.length > 0 && coveredState.anims.length === 0 &&
+      uncoveredState.anims.length > 0 && roomSwitched.anims.length === 0,
+      JSON.stringify({
+        setAuto,
+        back: backAuto.anims.length,
+        covered: coveredState.anims.length,
+        uncovered: uncoveredState.anims.length,
+        switched: roomSwitched.anims.length,
+      }));
+  } finally {
+    await gifPage.close();
+  }
+
+  // 6. prefers-reduced-motion: reduce pauses Auto to still canvas and resumes live when cleared.
+  const rmPage = await Page.open("gif-reduced-motion", null, 1280, 800);
+  try {
+    await rmPage.cmd("Emulation.setEmulatedMedia", {
+      features: [{ name: "prefers-reduced-motion", value: "reduce" }],
+    });
+    await rmPage.navigate(demoUrl);
+    await rmPage.waitText("Rooms", 10000);
+    await openOffTopic(rmPage);
+    await sleep(300);
+    const reducedState = await waitAnim(
+      rmPage,
+      (s) => s.canvases.some((c) => !c.viewer && c.w > 0),
+      "reduced motion shows still canvas",
+    );
+    await rmPage.cmd("Emulation.setEmulatedMedia", {
+      features: [{ name: "prefers-reduced-motion", value: "no-preference" }],
+    });
+    const resumedState = await waitAnim(
+      rmPage,
+      (s) => s.anims.some((a) => !a.viewer && a.src.startsWith("blob:") && a.complete && a.naturalWidth > 0),
+      "clearing reduced motion plays live",
+    );
+    ok("gif-browser: prefers-reduced-motion pauses Auto to still canvas and resumes live when cleared",
+      reducedState.anims.length === 0 &&
+      reducedState.canvases.some((c) => !c.viewer && c.w > 0) &&
+      resumedState.anims.some((a) => !a.viewer && a.src.startsWith("blob:") && a.complete && a.naturalWidth > 0),
+      JSON.stringify({ reducedState, resumedState }));
+  } finally {
+    await rmPage.close();
+  }
+}
+
 // --- 2b. Touch: tap selects, long press opens context menu, swipe scrolls, page fixed --
 
 if (part("touch")) {

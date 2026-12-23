@@ -2488,6 +2488,12 @@ impl Timelines {
                 viewer,
                 job,
             } => self.media.fetch_animation(key, *media, size, viewer, job),
+            MatrixCmd::FetchBrowserAnim {
+                key,
+                media,
+                size,
+                max_bytes,
+            } => self.media.fetch_browser_anim(key, *media, size, max_bytes),
             MatrixCmd::LinkPreview { url } => self.previews.fetch(url),
             MatrixCmd::FetchImage {
                 key,
