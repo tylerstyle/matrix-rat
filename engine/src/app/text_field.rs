@@ -1100,6 +1100,17 @@ impl App {
                         Go,
                     )
                 }
+                SessionStage::Grant(grant) => {
+                    let digits = grant.digits()?;
+                    line(
+                        T::Devices(0),
+                        K::Identifier,
+                        &digits.field,
+                        "Digits",
+                        "Send",
+                        Go,
+                    )
+                }
                 SessionStage::List | SessionStage::Rename(_) | SessionStage::SignOut(_) => None,
             },
             Modal::Keys(popup) => match &popup.stage {
@@ -1396,6 +1407,9 @@ impl App {
                         }
                         outcome
                     }
+                    SessionStage::Grant(grant) => grant
+                        .digits_mut()
+                        .map_or(Ignored, |digits| digits.edit(set)),
                     SessionStage::List => Ignored,
                 },
                 Some(Modal::Keys(popup)) => match &mut popup.stage {
@@ -1682,6 +1696,7 @@ mod tests {
     use super::*;
     use crate::complete::{Member, MentionKind, MentionMark};
     use crate::devices::{ExportForm, ImportForm, KeysPopup, Rename, SessionsPopup, SignOut};
+    use crate::grant::{Grant, Step};
     use crate::input::InputEvent;
     use crate::manage::{BanPrompt, Confirm, InfoPopup, InfoRow, PreviewButton, RoleChooser};
     use crate::matrix::{
@@ -2502,6 +2517,31 @@ mod tests {
             },
             Case {
                 setup: |app| {
+                    let mut grant = Grant::new(Some(1), Step::Making);
+                    grant.ask_digits();
+                    if let Some(digits) = grant.digits_mut() {
+                        digits.error = Some("both");
+                    }
+                    app.modal = Some(Modal::Sessions(Box::new(SessionsPopup {
+                        stage: SessionStage::Grant(Box::new(grant)),
+                        ..SessionsPopup::default()
+                    })));
+                },
+                kind: IDENT,
+                label: "Digits",
+                text: "",
+                cursor: 0,
+                submit: "Send",
+                enter: EnterHint::Go,
+                typed: "42",
+                hook: Some(|app| {
+                    matches!(&app.modal, Some(Modal::Sessions(p))
+                        if matches!(&p.stage, SessionStage::Grant(g)
+                            if g.digits().is_some_and(|d| d.error.is_none())))
+                }),
+            },
+            Case {
+                setup: |app| {
                     let mut form = ExportForm::new(Path::new("keys.txt"));
                     form.focus = 0;
                     form.error = Some("exists".into());
@@ -3015,6 +3055,13 @@ mod tests {
             ("saved list", Modal::Saved(SavedPopup::list())),
             ("sessions list", Modal::Sessions(Box::default())),
             (
+                "a device being added",
+                Modal::Sessions(Box::new(SessionsPopup {
+                    stage: SessionStage::Grant(Box::new(Grant::new(Some(1), Step::Keys))),
+                    ..SessionsPopup::default()
+                })),
+            ),
+            (
                 "key status",
                 Modal::Keys(Box::new(KeysPopup {
                     stage: KeysStage::Status,
@@ -3067,6 +3114,7 @@ mod tests {
             mime: None,
             sticker: false,
             blurhash: None,
+            animated: None,
         });
         nothing(&mut app, "viewer");
     }

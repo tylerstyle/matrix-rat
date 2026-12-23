@@ -9,18 +9,23 @@
 //! The types, the sizes and decoding are here. Asking the terminal what it can draw is in
 //! [`detect`]; the cache, with what the terminal is sent (ratatui-image's encodings,
 //! made on a thread of their own for the viewer), is in [`store`]; the blurred preview of
-//! a picture that is not there yet is in [`blurhash`].
+//! a picture that is not there yet is in [`blurhash`]; the frames of one that moves are
+//! made in [`animation`].
 
 // The bytes come from a file of someone else's: they are read with `get` and the like,
 // and an index or slice that cannot fail says why.
 #![cfg_attr(not(test), warn(clippy::indexing_slicing))]
 
+pub mod animation;
 #[cfg(feature = "bench-pictures")]
 pub mod bench;
 mod blurhash;
+pub(crate) mod demo;
 #[cfg(not(target_family = "wasm"))]
 mod detect;
 pub(crate) mod halfblocks;
+#[cfg(test)]
+pub(crate) mod kitty_model;
 mod store;
 
 #[cfg(any(not(target_family = "wasm"), test, feature = "bench-pictures"))]
@@ -37,18 +42,22 @@ use matrix_sdk::ruma::events::room::MediaSource;
 use crate::model::{ImageInfo, ImageSource, MediaRef};
 use crate::platform::Platform;
 
+#[cfg(not(target_family = "wasm"))]
+pub use animation::prepare as prepare_animation;
+pub use animation::{Animation, Job, Refused};
 pub use blurhash::BlurHash;
+pub use demo::demo_animation_pixels;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use detect::{in_multiplexer, placeholders_broken};
 #[cfg(target_family = "wasm")]
 pub use store::SlicedProtocol;
+#[cfg(not(target_family = "wasm"))]
+pub use store::{ANIMATIONS_AT_ONCE, ANIMATIONS_MOST, EncodeDone, NATIVE_ENCODE_PER_FRAME};
 pub use store::{
     AvatarKind, AvatarPlacement, AvatarScaleError, BROWSER_ENCODE_PER_FRAME, Encoded, ImageStore,
-    PictureKind, PicturePlacement, ViewerContent,
+    MotionBadge, PictureKind, PicturePlacement, ViewerContent,
 };
 pub(crate) use store::{BrowserAvatarGuard, SavedAvatarCell};
-#[cfg(not(target_family = "wasm"))]
-pub use store::{EncodeDone, NATIVE_ENCODE_PER_FRAME};
 
 /// The largest picture drawn between messages, in cells.
 pub const MAX_COLS: u16 = 40;
@@ -472,7 +481,11 @@ pub(crate) fn jpeg_header(bytes: &[u8]) -> Result<JpegHeader, String> {
 /// Parses EXIF `APP1` payload (`Exif\0\0` + TIFF header + IFD0) for tag `0x0112`
 /// (Orientation) with zero allocations.
 fn parse_exif_orientation(payload: &[u8]) -> Option<u16> {
-    let tiff = payload.strip_prefix(b"Exif\0\0")?;
+    tiff_orientation(payload.strip_prefix(b"Exif\0\0")?)
+}
+
+/// [`parse_exif_orientation`] from the TIFF header on, as PNG and WebP hold an Exif block.
+pub(crate) fn tiff_orientation(tiff: &[u8]) -> Option<u16> {
     let le = match tiff.get(0..4)? {
         b"II\x2a\x00" => true,
         b"MM\x00\x2a" => false,
@@ -600,6 +613,8 @@ pub struct Decoded {
     pub pixels: Pixels,
     /// Pixel size of the file before scaling down.
     pub original: (u32, u32),
+    /// The file is of a kind that can have more than one frame (see [`animation`]).
+    pub moves: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -607,6 +622,8 @@ pub enum Protocol {
     Kitty {
         /// The terminal accepts compressed transmissions.
         compress: bool,
+        /// Pictures can have frames, and play by themselves.
+        animate: bool,
     },
     Halfblocks,
 }
@@ -636,6 +653,11 @@ impl Graphics {
             font: NOMINAL_FONT,
         }
     }
+
+    /// Whether animated pictures can play here.
+    pub fn animates(&self) -> bool {
+        matches!(self.protocol, Some(Protocol::Kitty { animate: true, .. }))
+    }
 }
 
 /// The cells a picture of `pixels` takes when it must fit into `max` cells: scaled down
@@ -657,6 +679,16 @@ pub fn fit_cells(pixels: (u32, u32), font: (u16, u16), max: (u16, u16)) -> (u16,
         cells(width, font_width, max_cols),
         cells(height, font_height, max_rows),
     )
+}
+
+/// How many of the rows of `size` cells a picture of `pixels` covers completely: it is
+/// scaled to fit into them, from their top left corner on. The last row is often covered
+/// in part only.
+pub fn rows_covered(pixels: (u32, u32), font: (u16, u16), size: (u16, u16)) -> u16 {
+    let (width, height) = (f64::from(pixels.0.max(1)), f64::from(pixels.1.max(1)));
+    let (row, rows) = (f64::from(font.1.max(1)), f64::from(size.1));
+    let scale = (f64::from(size.0) * f64::from(font.0) / width).min(rows * row / height);
+    ((height * scale).round() / row).floor().min(rows) as u16
 }
 
 /// The most cells a picture may take between messages in a pane this wide.
@@ -816,7 +848,11 @@ fn decode_jpeg_scaled(
         (orig_w, orig_h)
     };
     let pixels = Arc::new(DynamicImage::ImageRgba8(image.into_rgba8()));
-    Ok(Decoded { pixels, original })
+    Ok(Decoded {
+        pixels,
+        original,
+        moves: false,
+    })
 }
 
 /// [`decode`] with explicit [`DecodeLimits`], so browser and native limits are both
@@ -895,7 +931,11 @@ pub fn decode_with_limits(
     };
     // One pixel format from here on.
     let pixels = Arc::new(DynamicImage::ImageRgba8(image.into_rgba8()));
-    Ok(Decoded { pixels, original })
+    Ok(Decoded {
+        pixels,
+        original,
+        moves: animation::may_move(bytes),
+    })
 }
 
 /// The picture of the demo data: a palette, warm to cool, light at the top.
@@ -948,6 +988,8 @@ pub fn decode_avatar(bytes: &[u8]) -> Result<Decoded, String> {
     Ok(Decoded {
         pixels: Arc::new(square),
         original: decoded.original,
+        // Room pictures stay still.
+        moves: false,
     })
 }
 
@@ -1067,6 +1109,7 @@ pub mod testing {
             mime: Some("image/png".to_owned()),
             sticker: false,
             blurhash: None,
+            animated: None,
         }
     }
 
@@ -1074,13 +1117,28 @@ pub mod testing {
         Decoded {
             pixels: Arc::new(demo_picture(width, height)),
             original: (width, height),
+            moves: false,
         }
     }
 
     pub fn kitty() -> Graphics {
         Graphics {
-            protocol: Some(Protocol::Kitty { compress: false }),
+            protocol: Some(Protocol::Kitty {
+                compress: false,
+                animate: false,
+            }),
             font: (10, 20),
+        }
+    }
+
+    /// A terminal that also plays the pictures that move.
+    pub fn kitty_that_plays() -> Graphics {
+        Graphics {
+            protocol: Some(Protocol::Kitty {
+                compress: false,
+                animate: true,
+            }),
+            ..kitty()
         }
     }
 
@@ -1229,7 +1287,7 @@ mod tests {
     }
 
     /// One chunk of a PNG file: its length, its type and data, and their checksum.
-    fn png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+    pub(super) fn png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
         let mut chunk = (data.len() as u32).to_be_bytes().to_vec();
         chunk.extend(kind);
         chunk.extend(data);
@@ -1239,7 +1297,7 @@ mod tests {
     }
 
     /// The chunks of a PNG file as (type, data).
-    fn png_chunks(file: &[u8]) -> Vec<([u8; 4], Vec<u8>)> {
+    pub(super) fn png_chunks(file: &[u8]) -> Vec<([u8; 4], Vec<u8>)> {
         let mut chunks = Vec::new();
         let mut at = 8;
         while at + 8 <= file.len() {
@@ -1251,13 +1309,13 @@ mod tests {
         chunks
     }
 
-    const FIRST: Rgba<u8> = Rgba([220, 30, 30, 255]);
-    const SECOND: Rgba<u8> = Rgba([30, 30, 220, 255]);
-    const ANIMATED: (u32, u32) = (8, 6);
+    pub(super) const FIRST: Rgba<u8> = Rgba([220, 30, 30, 255]);
+    pub(super) const SECOND: Rgba<u8> = Rgba([30, 30, 220, 255]);
+    pub(super) const ANIMATED: (u32, u32) = (8, 6);
 
     /// Whether `pixel` is `colour`, give or take a shade: a GIF keeps its colours in a
     /// table, and an animated WebP rounds them when a frame is laid on its canvas.
-    fn same_colour(pixel: [u8; 4], colour: Rgba<u8>) -> bool {
+    pub(super) fn same_colour(pixel: [u8; 4], colour: Rgba<u8>) -> bool {
         pixel
             .iter()
             .zip(colour.0)
@@ -1265,7 +1323,7 @@ mod tests {
     }
 
     /// A GIF of two frames: the first all `FIRST`, the second all `SECOND`.
-    fn animated_gif() -> Vec<u8> {
+    pub(super) fn animated_gif() -> Vec<u8> {
         let mut gif = Vec::new();
         {
             let mut encoder = image::codecs::gif::GifEncoder::new(&mut gif);
@@ -1280,7 +1338,7 @@ mod tests {
 
     /// The same as an animated PNG: the picture of a plain PNG is the first frame, the
     /// second one follows in the chunks that only an animation has.
-    fn animated_png() -> Vec<u8> {
+    pub(super) fn animated_png() -> Vec<u8> {
         let still = |colour| {
             let mut png = Vec::new();
             DynamicImage::ImageRgba8(RgbaImage::from_pixel(ANIMATED.0, ANIMATED.1, colour))
@@ -1340,7 +1398,7 @@ mod tests {
     }
 
     /// The same as an animated WebP: two frames that each fill the canvas.
-    fn animated_webp() -> Vec<u8> {
+    pub(super) fn animated_webp() -> Vec<u8> {
         // The picture data of a still WebP of one colour, as the frames hold it.
         let still = |colour| {
             let mut webp = Vec::new();
@@ -1731,6 +1789,7 @@ mod tests {
                 mime: mime.map(str::to_owned),
                 sticker: false,
                 blurhash: None,
+                animated: None,
             }
         };
 
@@ -1867,6 +1926,7 @@ mod tests {
             mime: Some("image/png".into()),
             sticker: false,
             blurhash: None,
+            animated: None,
         };
         assert_eq!(browser_skip_download_reason(Platform::Browser, &demo), None);
     }
@@ -2264,5 +2324,36 @@ mod tests {
             file.extend_from_slice(&isobmff_box(b"moov", &[]));
         }
         file
+    }
+
+    /// Counted in the picture as it is sent: the rows without a transparent rest below it.
+    #[test]
+    fn the_rows_a_picture_covers_completely_are_those_it_fills() {
+        let limit = (40, 12);
+        for font in [(8, 16), (10, 20), (10, 22), (10, 24), (17, 34)] {
+            for pixels in [
+                (240, 160),
+                (320, 240),
+                (480, 270),
+                (90, 400),
+                (33, 21),
+                (5, 3),
+            ] {
+                let size = fit_cells(pixels, font, limit);
+                let picture = RgbaImage::from_pixel(pixels.0, pixels.1, Rgba([9, 9, 9, 255]));
+                let cells = store::pixels_of_cells(size, font);
+                let sent = store::fit_to_pixels(&picture.into(), cells).into_rgba8();
+                let filled = (0..size.1).take_while(|row| {
+                    let last = u32::from(row + 1) * u32::from(font.1) - 1;
+                    sent.get_pixel(0, last).0[3] == 255
+                });
+                let filled = u16::try_from(filled.count()).unwrap();
+                let case = format!("{pixels:?} in cells of {font:?}");
+                assert_eq!(rows_covered(pixels, font, size), filled, "{case}");
+            }
+        }
+        // As it was seen: 240 by 160 pixels end a quarter into their eighth row.
+        assert_eq!(rows_covered((240, 160), (10, 22), (24, 8)), 7);
+        assert_eq!(rows_covered((0, 0), (0, 0), (0, 0)), 0);
     }
 }

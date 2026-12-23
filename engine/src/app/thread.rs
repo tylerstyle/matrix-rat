@@ -669,6 +669,7 @@ impl App {
                 | MatrixCmd::LinkPreview { .. }
                 | MatrixCmd::FetchAvatar { .. }
                 | MatrixCmd::FetchEmotePicture { .. }
+                | MatrixCmd::FetchAnimation { .. }
                 | MatrixCmd::OpenThread { .. }
                 | MatrixCmd::InThread { .. }
                 | MatrixCmd::SendFiles { .. }

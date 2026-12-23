@@ -98,6 +98,7 @@ fn command_line_facts(
     .map(str::trim)
     .filter(|name| !name.is_empty())
     .any(|name| crate::theme::Theme::builtin(name).is_none());
+    let environment = Facts::from_environment();
     Facts {
         size,
         keyboard_enhanced: asked.map(|asked| asked.keyboard_enhanced),
@@ -106,6 +107,8 @@ fn command_line_facts(
         image_mode: config.images,
         graphics: asked.map(|asked| asked.graphics),
         text_sizing: asked.map(|asked| asked.text_sizing),
+        placeholders_broken: environment.placeholders_broken
+            || asked.is_some_and(|asked| asked.placeholders_broken),
         notifications: config.notifications,
         do_not_disturb: config.do_not_disturb,
         secret_store: config.secret_store,
@@ -128,7 +131,7 @@ fn command_line_facts(
         // Asked at once (ffmpeg runs twice, each for at most a few seconds).
         video: Some(crate::transcode::found_here()),
         last_crash,
-        ..Facts::from_environment()
+        ..environment
     }
 }
 

@@ -83,15 +83,19 @@ impl App {
         self.devices.backup = Default::default();
         self.devices.upload = Default::default();
         self.send_matrix(MatrixCmd::Devices(DevicesCmd::Watch(Some(watch))));
+        if matches!(self.modal, Some(Modal::Sessions(_))) {
+            self.ask_grant_support();
+        }
     }
 
     /// Called a few times a second: tells the worker to stop watching once neither
-    /// popup is open (popups close in many places).
+    /// popup is open (popups close in many places), and to stop adding a device.
     pub(super) fn devices_watch(&mut self) {
         let open = matches!(self.modal, Some(Modal::Sessions(_) | Modal::Keys(_)));
         if !open && self.devices.watch.take().is_some() {
             self.send_matrix(MatrixCmd::Devices(DevicesCmd::Watch(None)));
         }
+        self.grant_watch();
     }
 
     /// A control of one of the two popups, clicked or chosen by key.
@@ -158,6 +162,8 @@ impl App {
                     self.verify_session(session.device_id, session.current, session.trust);
                 }
             }
+            (SessionStage::List, Click::AddDevice) => self.add_device(),
+            (SessionStage::Grant(_), _) => self.grant_click(click),
             (SessionStage::Rename(_) | SessionStage::SignOut(_), Click::Cancel) => {
                 // A request that is under way goes on; its outcome is told in a toast.
                 popup.stage = SessionStage::List;
@@ -330,6 +336,7 @@ impl App {
                     KeyCode::Char('r') if plain => Some(Click::Rename),
                     KeyCode::Char('v') if plain => Some(Click::Verify),
                     KeyCode::Char('a') if plain => Some(Click::Addresses),
+                    KeyCode::Char('n') if plain => Some(Click::AddDevice),
                     KeyCode::Delete => Some(Click::SignOut),
                     _ => None,
                 }
@@ -381,6 +388,7 @@ impl App {
                     _ => None,
                 }
             }
+            SessionStage::Grant(_) => return self.on_grant_key(code, mods),
         };
         if let Some(click) = click {
             self.devices_click(click);
@@ -850,6 +858,13 @@ impl App {
                         password.place(col, true);
                     }
                 }
+                SessionStage::Grant(grant) => {
+                    if let Some(digits) = grant.digits_mut()
+                        && let Some(col) = rel_col
+                    {
+                        digits.field.place(col, false);
+                    }
+                }
                 SessionStage::List | SessionStage::Rename(_) | SessionStage::SignOut(_) => {}
             },
             Some(Modal::Keys(popup)) => match &mut popup.stage {
@@ -914,7 +929,10 @@ impl App {
                     sign_out.error = None;
                     sign_out.password.as_mut()
                 }
-                SessionStage::List | SessionStage::Rename(_) | SessionStage::SignOut(_) => None,
+                SessionStage::List
+                | SessionStage::Rename(_)
+                | SessionStage::SignOut(_)
+                | SessionStage::Grant(_) => None,
             },
             Some(Modal::Keys(popup)) => match &mut popup.stage {
                 KeysStage::Export(form)
@@ -966,6 +984,11 @@ impl App {
                         && password.paste(first_line).changed()
                     {
                         sign_out.error = None;
+                    }
+                }
+                SessionStage::Grant(grant) => {
+                    if let Some(digits) = grant.digits_mut() {
+                        digits.edit(|field| field.paste(first_line));
                     }
                 }
                 SessionStage::List | SessionStage::Rename(_) | SessionStage::SignOut(_) => {}
@@ -1088,9 +1111,10 @@ impl App {
                             }
                             true
                         }
-                        SessionStage::List | SessionStage::Rename(_) | SessionStage::SignOut(_) => {
-                            false
-                        }
+                        SessionStage::List
+                        | SessionStage::Rename(_)
+                        | SessionStage::SignOut(_)
+                        | SessionStage::Grant(_) => false,
                     },
                     _ => false,
                 };
@@ -1105,6 +1129,10 @@ impl App {
             DevicesEvent::RecoveryKeySaved { request, result } => {
                 self.on_recovery_key_saved(request, result);
             }
+            DevicesEvent::GrantSupport { request, support } => {
+                self.on_grant_support(request, support);
+            }
+            DevicesEvent::Grant { request, step } => self.on_grant(request, step),
             DevicesEvent::RecoveryHint => self.devices.recovery_hint = true,
             DevicesEvent::KeyUnconfirmed => self.devices.key_unconfirmed = true,
             DevicesEvent::Exported { request, result } => {
@@ -1184,7 +1212,10 @@ impl App {
                     let name = sign_out.label.clone();
                     Some((popup, name))
                 }
-                SessionStage::List | SessionStage::Rename(_) | SessionStage::SignOut(_) => None,
+                SessionStage::List
+                | SessionStage::Rename(_)
+                | SessionStage::SignOut(_)
+                | SessionStage::Grant(_) => None,
             },
             _ => None,
         };
@@ -1286,7 +1317,7 @@ impl App {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use tokio::sync::mpsc::UnboundedReceiver;
@@ -1315,11 +1346,11 @@ mod tests {
     /// Midday, so that the date is the same in (nearly) every time zone.
     const SEEN: u64 = 1_699_963_200_000;
 
-    fn key(code: KeyCode) -> InputEvent {
+    pub(in crate::app) fn key(code: KeyCode) -> InputEvent {
         InputEvent::Key(KeyEvent::new(code, KeyModifiers::NONE))
     }
 
-    fn click(col: u16, row: u16) -> InputEvent {
+    pub(in crate::app) fn click(col: u16, row: u16) -> InputEvent {
         InputEvent::Mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: col,
@@ -1328,18 +1359,18 @@ mod tests {
         })
     }
 
-    fn type_text(app: &mut App, text: &str) {
+    pub(in crate::app) fn type_text(app: &mut App, text: &str) {
         for c in text.chars() {
             app.on_event(key(KeyCode::Char(c)));
         }
     }
 
-    fn screen(app: &mut App, terminal: &mut Terminal<TestBackend>) -> String {
+    pub(in crate::app) fn screen(app: &mut App, terminal: &mut Terminal<TestBackend>) -> String {
         terminal.draw(|f| ui::draw(f, app)).unwrap();
         format!("{}", terminal.backend())
     }
 
-    fn find(text: &str, needle: &str) -> (u16, u16) {
+    pub(in crate::app) fn find(text: &str, needle: &str) -> (u16, u16) {
         for (row, line) in text.lines().enumerate() {
             if let Some(byte) = line.find(needle) {
                 let col = crate::text::width(&line[..byte]);
@@ -1349,14 +1380,18 @@ mod tests {
         panic!("{needle:?} not on screen:\n{text}");
     }
 
-    fn toast(app: &App) -> &str {
+    pub(in crate::app) fn toast(app: &App) -> &str {
         app.toast
             .as_ref()
             .map(|(text, _)| text.as_str())
             .unwrap_or("")
     }
 
-    fn security(device: DeviceTrust, backup: BackupStatus, recovery: RecoveryStatus) -> Security {
+    pub(in crate::app) fn security(
+        device: DeviceTrust,
+        backup: BackupStatus,
+        recovery: RecoveryStatus,
+    ) -> Security {
         Security {
             device,
             identity: Identity::Present,
@@ -1369,7 +1404,8 @@ mod tests {
         }
     }
 
-    fn connected() -> (App, Terminal<TestBackend>, UnboundedReceiver<MatrixCmd>) {
+    pub(in crate::app) fn connected() -> (App, Terminal<TestBackend>, UnboundedReceiver<MatrixCmd>)
+    {
         let (handle, commands) = MatrixHandle::for_test();
         let config = Config::default();
         let mut app = App::new(&config, std::path::PathBuf::new(), Some(handle));
@@ -1435,7 +1471,7 @@ mod tests {
         (app, terminal, commands)
     }
 
-    fn drain(commands: &mut UnboundedReceiver<MatrixCmd>) -> Vec<MatrixCmd> {
+    pub(in crate::app) fn drain(commands: &mut UnboundedReceiver<MatrixCmd>) -> Vec<MatrixCmd> {
         let mut out = Vec::new();
         while let Ok(cmd) = commands.try_recv() {
             out.push(cmd);
@@ -1454,7 +1490,7 @@ mod tests {
         }
     }
 
-    fn sessions() -> SessionList {
+    pub(in crate::app) fn sessions() -> SessionList {
         let mut old = session("OLDDEVICE", None, false, SessionTrust::NoKeys);
         old.last_seen = None;
         old.last_ip = None;
@@ -1478,12 +1514,12 @@ mod tests {
         }
     }
 
-    fn devices(event: DevicesEvent) -> MatrixEvent {
+    pub(in crate::app) fn devices(event: DevicesEvent) -> MatrixEvent {
         MatrixEvent::Devices(event)
     }
 
     /// News for the popup that is open.
-    fn listed(app: &App, list: Result<SessionList, String>) -> MatrixEvent {
+    pub(in crate::app) fn listed(app: &App, list: Result<SessionList, String>) -> MatrixEvent {
         devices(DevicesEvent::List {
             watch: app.devices.watch.unwrap_or(0),
             list,
@@ -1520,7 +1556,10 @@ mod tests {
         app.perform(Action::Setting(Setting::Sessions));
         assert!(matches!(
             drain(&mut commands).as_slice(),
-            [MatrixCmd::Devices(DevicesCmd::Watch(Some(_)))]
+            [
+                MatrixCmd::Devices(DevicesCmd::Watch(Some(_))),
+                MatrixCmd::Devices(DevicesCmd::GrantSupport { .. })
+            ]
         ));
         app.on_matrix(listed(&app, Ok(sessions())));
         (app, terminal, commands)
@@ -1566,7 +1605,10 @@ mod tests {
         assert!(matches!(app.modal, Some(Modal::Sessions(_))));
         assert!(matches!(
             drain(&mut commands).as_slice(),
-            [MatrixCmd::Devices(DevicesCmd::Watch(Some(_)))]
+            [
+                MatrixCmd::Devices(DevicesCmd::Watch(Some(_))),
+                MatrixCmd::Devices(DevicesCmd::GrantSupport { .. })
+            ]
         ));
         let text = screen(&mut app, &mut terminal);
         find(&text, "Loading…");

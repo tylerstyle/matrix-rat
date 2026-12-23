@@ -818,6 +818,7 @@ impl App {
             file: upload.file.clone(),
             caption: upload.caption.clone(),
             reply_to: upload.reply_to.clone(),
+            metadata: self.picture_metadata(),
         });
         let command = match &upload.thread_root {
             Some(root) => MatrixCmd::InThread {
@@ -1804,6 +1805,53 @@ mod tests {
         let sent = commands(&mut receiver);
         assert_eq!(starts(&sent), [(2, 1, "!b".to_owned(), None, false, None)]);
         assert_eq!(label(&app, 2), "◌ uploading 0%");
+    }
+
+    /// A picture whose metadata the worker could not remove waits on its stand-in; tried
+    /// again after the setting was turned off it goes as it is. Files that waited behind it
+    /// go as the setting is when their turn comes.
+    #[test]
+    fn an_upload_tried_again_goes_as_the_setting_is_then() {
+        use crate::picture_metadata::Metadata;
+
+        let (mut app, mut receiver) = connected();
+        let setting = Action::Setting(crate::modal::Setting::RemovePictureMetadata);
+        app.perform(setting);
+        app.on_files(vec![big("photo.jpg"), small("notes.txt")]);
+        commands(&mut receiver);
+        key(&mut app, KeyCode::Enter);
+        let started = |sent: &[MatrixCmd]| {
+            sent.iter().find_map(|command| match command {
+                MatrixCmd::BigUpload(BigUploadCmd::Start {
+                    metadata, attempt, ..
+                }) => Some((*attempt, *metadata)),
+                _ => None,
+            })
+        };
+        let sent = commands(&mut receiver);
+        assert_eq!(started(&sent), Some((1, Metadata::Remove)));
+        let reason = crate::upload::METADATA_STAYS.to_owned();
+        app.on_matrix(update(1, 1, BigUploadState::Failed(reason)));
+        let of_send = |sent: &[MatrixCmd]| {
+            sent.iter().find_map(|command| match command {
+                MatrixCmd::SendFiles { metadata, .. } => Some(*metadata),
+                _ => None,
+            })
+        };
+        let mut sent = commands(&mut receiver);
+        app.perform(setting);
+        let at = (0..app.messages().len())
+            .find(|at| app.big_upload_at(*at).is_some())
+            .expect("its stand-in");
+        assert!(app.retry_big_upload_at(at));
+        sent.extend(commands(&mut receiver));
+        assert_eq!(started(&sent), Some((2, Metadata::Keep)));
+        app.on_matrix(update(1, 2, BigUploadState::Sent));
+        // (They go when the upload before them is settled, which a failed one is too.)
+        assert_eq!(
+            (of_send(&sent), of_send(&commands(&mut receiver))),
+            (Some(Metadata::Remove), None)
+        );
     }
 
     /// Files sent before a big one, whose send stopped part-way (the session ended once

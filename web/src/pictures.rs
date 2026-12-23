@@ -911,6 +911,7 @@ mod tests {
             skip,
             total_rows: total,
             kind: PictureKind::Inline { play_mark: false },
+            plays: false,
         }
     }
 
@@ -1321,6 +1322,7 @@ mod tests {
                     skip: 0,
                     total_rows: 10,
                     kind: PictureKind::Viewer,
+                    plays: false,
                 },
             ],
             sizes: HashMap::from([(10, (400, 300)), (99, (4000, 2000))]),

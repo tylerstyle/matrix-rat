@@ -668,7 +668,7 @@ pub(super) async fn save_key(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use serde_json::{Value, json};
 
     use super::*;
@@ -1106,7 +1106,7 @@ mod tests {
     };
 
     /// A plain SDK client (like Element would be) logged in as a new device, synced once.
-    async fn plain_login(name: &str, password: &str) -> Client {
+    pub(in crate::matrix) async fn plain_login(name: &str, password: &str) -> Client {
         let client = Client::builder()
             .homeserver_url(homeserver())
             .build()
@@ -1186,7 +1186,7 @@ mod tests {
     /// Sets recovery up through the worker as the app does: first without the
     /// password, which the server asks for, then with a wrong one, then with the right
     /// one. Returns the recovery key, once the device says recovery is ready.
-    async fn set_up_here(
+    pub(in crate::matrix) async fn set_up_here(
         a: &MatrixHandle,
         events: &mut crate::matrix::MatrixEventRx,
         password: &str,
@@ -1236,7 +1236,10 @@ mod tests {
     }
 
     /// Ends the worker's session on the server and stops the worker.
-    async fn log_out(handle: MatrixHandle, mut events: crate::matrix::MatrixEventRx) {
+    pub(in crate::matrix) async fn log_out(
+        handle: MatrixHandle,
+        mut events: crate::matrix::MatrixEventRx,
+    ) {
         handle.send(MatrixCmd::Logout);
         wait_for(&mut events, "the logout", |e| {
             matches!(e, MatrixEvent::LoggedOut)

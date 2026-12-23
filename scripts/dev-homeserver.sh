@@ -7,6 +7,8 @@
 #   scripts/dev-homeserver.sh continuwuity   # continuwuity (data in target/dev-homeserver)
 #   scripts/dev-homeserver.sh tuwunel        # tuwunel 2.1 from host nixpkgs (data in target/dev-homeserver-tuwunel-2.1)
 #   scripts/dev-homeserver.sh tuwunel-2.1    # alias for tuwunel (same 2.1 data folder)
+#   scripts/dev-homeserver.sh tuwunel-oidc   # tuwunel 2.1 with its own login server (OAuth): login by the browser
+#                                            # and by QR code (data in target/dev-homeserver-tuwunel-oidc)
 #
 # MATRIX_RAT_HOMESERVER selects the server when no argument is given. Each server keeps
 # its own RocksDB directory so one-way schema migrations never collide (Tuwunel 2.1 keeps
@@ -31,8 +33,15 @@ case "$server" in
     pkg="matrix-tuwunel"
     bin="tuwunel"
     ;;
+  tuwunel-oidc)
+    # The same server, set up to offer OAuth. In a folder of its own: with OAuth it
+    # announces other ways to log in, which the other suites do not expect.
+    dir="$PWD/target/dev-homeserver-tuwunel-oidc"
+    pkg="matrix-tuwunel"
+    bin="tuwunel"
+    ;;
   *)
-    echo "usage: $(basename "$0") [continuwuity|tuwunel|tuwunel-2.1]" >&2
+    echo "usage: $(basename "$0") [continuwuity|tuwunel|tuwunel-2.1|tuwunel-oidc]" >&2
     exit 2
     ;;
 esac
@@ -83,6 +92,26 @@ burst_count = 0
 [global.rate_limiting.login.failed]
 per_second = 0
 burst_count = 0
+CONF
+fi
+
+if [ "$server" = "tuwunel-oidc" ]; then
+  # Its login server needs an address that browsers and clients reach it by, and offers
+  # the login by QR code (the device code grant and the rendezvous, MSC4388) with it.
+  # Its limits have settings of their own; a test run logs in many times a minute.
+  cat >> "$dir/config.toml" <<CONF
+
+[global.well_known]
+client = "http://localhost:$port"
+
+[global.authentication.oidc]
+native_auth = true
+rc_per_second = 1000
+rc_burst_count = 1000
+
+[global.rendezvous]
+rc_per_second = 1000
+rc_burst_count = 1000
 CONF
 fi
 

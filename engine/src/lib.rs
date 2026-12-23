@@ -51,6 +51,7 @@ mod fuzz_regressions;
 #[doc(hidden)]
 pub mod fuzzing;
 mod gallery;
+mod grant;
 mod highlight;
 mod identity;
 mod images;
@@ -74,6 +75,7 @@ mod notify;
 mod palette;
 mod paths;
 mod people;
+mod picture_metadata;
 mod platform;
 mod previews;
 mod probes;

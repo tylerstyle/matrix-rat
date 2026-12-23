@@ -12,7 +12,7 @@ use ratatui_image::sliced::{SignedPosition, SlicedImage, SlicedProtocol};
 use super::hit::HitId;
 use crate::app::{App, ViewerNav};
 use crate::images::{
-    AvatarKind, BrowserAvatarGuard, EMOTE_CELLS, Encoded, ImageStore, SavedAvatarCell,
+    AvatarKind, BrowserAvatarGuard, EMOTE_CELLS, Encoded, ImageStore, MotionBadge, SavedAvatarCell,
     ViewerContent, fit_cells, human_size,
 };
 use crate::model::ImageInfo;
@@ -64,6 +64,7 @@ pub fn draw_inline(frame: &mut Frame, images: &mut ImageStore, theme: &Theme, in
         }
         let guard = clear_browser_cells(frame, theme, area, true, None);
         images.set_last_picture_guard(guard);
+        images.set_last_picture_plays(info, false);
         return;
     }
     if covered && images.is_inline_picture_bitmap_ready(&info.key) {
@@ -73,6 +74,8 @@ pub fn draw_inline(frame: &mut Frame, images: &mut ImageStore, theme: &Theme, in
         }
         return;
     }
+    images.place_first_frame(&info.key, false, size, covered);
+    let mut badge = None;
     match images.inline(&info.key, size, covered) {
         Some(encoded) => {
             let pending = !encoded.shown;
@@ -87,6 +90,10 @@ pub fn draw_inline(frame: &mut Frame, images: &mut ImageStore, theme: &Theme, in
             if pending && carries_data {
                 images.sent_inline(&info.key, area.x, area.y);
             }
+            // A video's preview picture is no picture that plays by itself.
+            if !play_mark {
+                badge = images.motion_drawn(info, false, size, covered);
+            }
         }
         None => {
             let spinner = images.is_loading(&info.key).then(|| images.spinner());
@@ -95,6 +102,40 @@ pub fn draw_inline(frame: &mut Frame, images: &mut ImageStore, theme: &Theme, in
     }
     if play_mark {
         draw_play_mark(frame, theme, area);
+    }
+    let text = match badge {
+        Some(MotionBadge::Still) => " GIF ".to_owned(),
+        Some(MotionBadge::Coming) => format!(" {} GIF ", images.spinner()),
+        None => return,
+    };
+    let covered = images.rows_covered(&info.key, size).unwrap_or(size.1);
+    draw_motion_badge(frame, theme, area, badge_row(area, skip, covered), &text);
+}
+
+/// The row for a picture's badge: the last one in `area` that the picture covers
+/// completely, so that the badge does not hang over its lower edge; the last one of all if
+/// there is none. `covered`: how many rows it covers, with the `skip` ones scrolled out.
+fn badge_row(area: Rect, skip: u16, covered: u16) -> u16 {
+    let covered = covered.saturating_sub(skip).min(area.height);
+    let rows = if covered == 0 { area.height } else { covered };
+    area.y + rows.saturating_sub(1)
+}
+
+/// What a picture that can move and does not has in its corner, where there is room beside
+/// it. In the last cells of a row: only the first cell of each row of a kitty picture says
+/// which part of it is shown, and the others follow the one on their left, so the ones
+/// after the badge would show the wrong part. Its first cell, which may carry the
+/// picture's data, stays free as with the play mark.
+fn draw_motion_badge(frame: &mut Frame, theme: &Theme, area: Rect, row: u16, text: &str) {
+    let wide = u16::try_from(width(text)).unwrap_or(u16::MAX);
+    if area.height >= 2 && area.width > wide {
+        frame.buffer_mut().set_stringn(
+            area.right() - wide,
+            row,
+            text,
+            usize::from(wide),
+            theme.style(Role::UnreadBadge),
+        );
     }
 }
 
@@ -737,6 +778,9 @@ pub fn draw_viewer(frame: &mut Frame, app: &mut App, area: Rect) {
             Some(app.theme.style(Role::Text)),
         );
         app.images.set_last_picture_guard(guard);
+        if let Some(info) = app.images.viewer_info().cloned() {
+            app.images.set_last_picture_plays(&info, true);
+        }
         return;
     }
     if covered && app.images.is_viewer_bitmap_ready() {
@@ -744,12 +788,18 @@ pub fn draw_viewer(frame: &mut Frame, app: &mut App, area: Rect) {
     }
     let theme = &app.theme;
     let mut sent = None;
+    let mut drawn = false;
+    let info = app.images.viewer_info().cloned();
+    if let Some(info) = &info {
+        app.images.place_first_frame(&info.key, true, size, covered);
+    }
     let message = match app.images.viewer_content(size, covered) {
         ViewerContent::Ready(encoded) => {
             render(frame, theme, encoded, rect, 0);
             if !encoded.shown {
                 sent = Some((rect.x, rect.y));
             }
+            drawn = true;
             None
         }
         ViewerContent::Loading => Some((format!("Loading {name}…"), true, Role::Muted)),
@@ -758,6 +808,10 @@ pub fn draw_viewer(frame: &mut Frame, app: &mut App, area: Rect) {
     };
     if let Some((x, y)) = sent {
         app.images.sent_viewer(x, y);
+    }
+    // Not a video's preview picture, stepped to in the gallery.
+    if let Some(info) = info.filter(|_| drawn && !play) {
+        app.images.motion_drawn(&info, true, size, covered);
     }
     if let Some((text, busy, role)) = message {
         let text = if busy {
@@ -936,6 +990,20 @@ mod tests {
     use crate::images::BlurHash;
     use crate::images::testing::{decoded, kitty, remote_image};
     use crate::theme::DEFAULT_THEME;
+
+    /// The badge of a picture that could play, for one that covers five of its six rows.
+    #[test]
+    fn a_badge_goes_into_a_row_that_the_picture_covers_completely() {
+        let on_screen = |skip: u16, rows: u16| badge_row(Rect::new(0, 10, 9, rows), skip, 5) - 10;
+        assert_eq!(on_screen(0, 6), 4);
+        // Cut by the edge of the chat: below, and above.
+        assert_eq!(on_screen(0, 3), 2);
+        assert_eq!(on_screen(3, 3), 1);
+        // None of those is on screen, or there is none at all: the last one there is.
+        assert_eq!(on_screen(5, 1), 0);
+        assert_eq!(badge_row(Rect::new(0, 10, 9, 2), 0, 0), 11);
+        assert_eq!(badge_row(Rect::new(0, 10, 9, 0), 0, 0), 10);
+    }
 
     /// Draws the picture at both places, then checks the frame as `verify` does.
     /// Gives the number of cells that carry a transmission.
@@ -3074,6 +3142,7 @@ mod tests {
             mime: None,
             sticker: false,
             blurhash: None,
+            animated: None,
         });
         let mut terminal = Terminal::new(TestBackend::new(40, 24)).unwrap();
         terminal

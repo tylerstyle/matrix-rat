@@ -113,6 +113,7 @@ fn picture_message(id: &str) -> Message {
             mime: None,
             sticker: false,
             blurhash: None,
+            animated: None,
             source: ImageSource::Matrix(Box::new(MediaRef {
                 full: source,
                 thumbnail: None,

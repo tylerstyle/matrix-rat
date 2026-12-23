@@ -934,7 +934,8 @@ impl App {
             .collect();
         if paths.is_empty() {
             for file in &files {
-                if let Some(problem) = self.size_refusal(&file.name, file.size) {
+                let problem = self.size_refusal(&file.name, file.size);
+                if let Some(problem) = problem.or_else(|| self.metadata_refusal(file)) {
                     self.show_toast(problem);
                     return true;
                 }
@@ -1024,9 +1025,9 @@ impl App {
         for file in &pending.files {
             let is_voice = self.attach.voice(file).is_some();
             let problem = match &file.source {
-                Source::Bytes { .. } | Source::Picked(_) => {
-                    self.size_refusal(&file.name, file.size)
-                }
+                Source::Bytes { .. } | Source::Picked(_) => self
+                    .size_refusal(&file.name, file.size)
+                    .or_else(|| self.metadata_refusal(file)),
                 Source::Path(_) => match results_iter.next() {
                     Some(Ok(now)) => {
                         let name = if is_voice { &file.name } else { &now.name };
@@ -1168,6 +1169,7 @@ impl App {
                             files: outgoing,
                             caption: cap,
                             reply_to: rep,
+                            metadata: self.picture_metadata(),
                             noted: Vec::new(),
                         });
                         self.attach.handed.insert(
@@ -1271,6 +1273,7 @@ impl App {
             files: outgoing,
             caption: item.caption,
             reply_to: item.reply_to,
+            metadata: self.picture_metadata(),
             noted,
         };
         let command = match item.thread_root {

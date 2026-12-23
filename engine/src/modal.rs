@@ -1592,6 +1592,8 @@ pub enum Setting {
     SkinTone,
     /// Messages of one to five emoji and nothing else are drawn big (`ui::jumbo`).
     BigEmoji,
+    /// Which pictures that move play (`images::animation`).
+    AnimatedImages,
     Mouse,
     /// Whether `Esc` in the composer, with nothing left to cancel, closes the chat.
     EscClosesChat,
@@ -1635,6 +1637,8 @@ pub enum Setting {
     Logout,
     /// Whether the messages say who has read them (shown next to `ReadReceipts`).
     ReadMarkers,
+    /// Whether the pictures that are sent lose their metadata (`crate::picture_metadata`).
+    RemovePictureMetadata,
     /// Whether three months of every room's history are fetched for search.
     SearchHistory,
     /// Theme used when the terminal is dark.
@@ -1661,7 +1665,7 @@ pub enum Setting {
 }
 
 impl Setting {
-    pub const ALL: [Setting; 44] = [
+    pub const ALL: [Setting; 46] = [
         Setting::Theme,
         Setting::ThemePairing,
         Setting::ThemeDark,
@@ -1674,12 +1678,14 @@ impl Setting {
         Setting::DateStyle,
         Setting::SkinTone,
         Setting::BigEmoji,
+        Setting::AnimatedImages,
         Setting::Mouse,
         Setting::EscClosesChat,
         Setting::PhoneEnter,
         Setting::TypingNotices,
         Setting::ReadReceipts,
         Setting::ReadMarkers,
+        Setting::RemovePictureMetadata,
         Setting::SearchHistory,
         Setting::Notifications,
         Setting::PushWhenClosed,
@@ -1722,13 +1728,15 @@ impl Setting {
             | Setting::LinkPreviews
             | Setting::DateStyle
             | Setting::SkinTone
-            | Setting::BigEmoji => "Appearance",
+            | Setting::BigEmoji
+            | Setting::AnimatedImages => "Appearance",
             Setting::Mouse
             | Setting::EscClosesChat
             | Setting::PhoneEnter
             | Setting::TypingNotices
             | Setting::ReadReceipts
             | Setting::ReadMarkers
+            | Setting::RemovePictureMetadata
             | Setting::SearchHistory
             | Setting::Notifications
             | Setting::PushWhenClosed
@@ -1770,6 +1778,7 @@ impl Setting {
             Setting::DateStyle => "Date style",
             Setting::SkinTone => "Skin tone",
             Setting::BigEmoji => "Big emoji",
+            Setting::AnimatedImages => "Animated pictures",
             Setting::Mouse => "Mouse",
             Setting::EscClosesChat => "Esc closes the chat",
             Setting::PhoneEnter => "Enter on phones",
@@ -1777,6 +1786,7 @@ impl Setting {
             Setting::TypingNotices => "Typing notices",
             Setting::ReadReceipts => "Read receipts",
             Setting::ReadMarkers => "Read markers",
+            Setting::RemovePictureMetadata => "Remove picture metadata",
             Setting::SearchHistory => "Search history",
             Setting::Notifications => "Notifications",
             Setting::PushWhenClosed => "Notifications when closed",
@@ -1845,6 +1855,7 @@ impl Setting {
                 | Setting::LinkPreviews
                 | Setting::DateStyle
                 | Setting::SkinTone
+                | Setting::AnimatedImages
                 | Setting::Mouse
                 | Setting::EscClosesChat
                 | Setting::PhoneEnter
@@ -1852,6 +1863,7 @@ impl Setting {
                 | Setting::TypingNotices
                 | Setting::ReadReceipts
                 | Setting::ReadMarkers
+                | Setting::RemovePictureMetadata
                 | Setting::SearchHistory
                 | Setting::DoNotDisturb
                 | Setting::Keywords
@@ -1901,6 +1913,9 @@ impl Setting {
             Setting::BigEmoji => {
                 "A message of one to five emoji and nothing else is shown bigger, in terminals that can (kitty)."
             }
+            Setting::AnimatedImages => {
+                "GIFs and animated stickers: play while they are on screen, or once clicked, in terminals that can (kitty, Ghostty 1.4)."
+            }
             Setting::Mouse => "Off: the terminal's own text selection works instead of clicking.",
             Setting::EscClosesChat => {
                 "Esc in the composer, with nothing left to cancel, goes to the room list. Off: Esc stops at the composer."
@@ -1914,6 +1929,9 @@ impl Setting {
             Setting::TypingNotices => "Show others when you are typing.",
             Setting::ReadReceipts => "Show others how far you have read.",
             Setting::ReadMarkers => "Show under messages who has read up to there.",
+            Setting::RemovePictureMetadata => {
+                "Pictures go without place, date and camera. HEIC, TIFF, SVG and raw ones are then not sent. Videos keep theirs."
+            }
             Setting::SearchHistory => {
                 "Fetch three months of every room's messages in the background, so Ctrl-G finds them. Costs data and disk."
             }
