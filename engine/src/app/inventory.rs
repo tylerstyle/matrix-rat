@@ -1683,6 +1683,42 @@ fn find_backdrop_cell(app: &App, width: u16, height: u16) -> (u16, u16) {
 /// tap leaves that state too except on Login, Recovery, Verify and busy
 /// UserInfo/OwnProfile (where it does nothing); and at 40 columns the footer's `Esc`
 /// part is drawn and works.
+/// A shell gives a field to the browser by what it is said to hold: a recovery key that
+/// passes for a password is offered to be saved as one.
+#[test]
+fn every_secret_field_says_what_it_holds() {
+    use crate::app::TextKind;
+
+    let mut keys = 0;
+    for fixture in fixtures() {
+        let mut app = App::demo();
+        (fixture.setup)(&mut app);
+        let Some(focus) = app.text_focus() else {
+            continue;
+        };
+        let name = fixture.name;
+        match focus.label() {
+            "Password" => assert_eq!(focus.kind(), TextKind::ACCOUNT_PASSWORD, "{name}"),
+            "Recovery key" => {
+                keys += 1;
+                assert_eq!(focus.kind(), TextKind::RECOVERY_KEY, "{name}");
+            }
+            "Passphrase" | "Once more" => {
+                assert_eq!(focus.kind(), TextKind::PASSPHRASE, "{name}");
+            }
+            // A new secret: say here which kind it is.
+            other => assert!(
+                !matches!(focus.kind(), TextKind::Secret { .. }),
+                "{name}: {other}"
+            ),
+        }
+    }
+    assert!(
+        keys >= 2,
+        "the recovery key is asked for in two places: {keys}"
+    );
+}
+
 #[test]
 fn every_popup_escape_footer_tap_and_backdrop_agree_and_fit_narrow() {
     let mut seen = BTreeSet::new();

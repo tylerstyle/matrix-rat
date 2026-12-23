@@ -3,8 +3,9 @@
 
 1. Moves trunk's inline module loader into a file of its own (loader-<hash>.js, with its
    subresource integrity), so the content security policy needs no 'unsafe-inline' (or a
-   hash) for scripts: trunk 0.21 can only inline it. Checks that no inline script or style
-   element is left.
+   hash) for scripts: trunk 0.21 can only inline it. Puts web/early.js, the one script that
+   runs before the first paint, into the page's head (early-<hash>.js, the same way). Checks
+   that no inline script or style element is left.
 2. Writes the workspace version and commit into <meta name="build">, UTC build time into
    <meta name="build-time">, and for preview builds (MATRIX_RAT_PREVIEW) the short commit
    into <meta name="preview"> so the top bar shows "matrix-rat <version> · preview <sha>".
@@ -33,6 +34,7 @@ import tomllib
 from pathlib import Path
 
 WORKER = "sw.js"
+EARLY = "early.js"
 SYNTAXES_RE = re.compile(r"^syntaxes-[0-9a-f]{16}\.packdump$")
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 COMMIT_RE = re.compile(r"^[0-9a-f]{7,40}(\+dirty)?$")
@@ -1186,6 +1188,22 @@ def wrap_loader(raw_code: str) -> str:
     return "\n".join(parts)
 
 
+def place_early_script(html: str, stage: Path, repo_root: Path, public_url: str) -> str:
+    """Stages web/early.js under a name with its hash and puts it before the title, ahead of
+    the stylesheet and every other script. No `async`, `defer` or `type="module"`: it must
+    have run before the page is painted."""
+    try:
+        code = (repo_root / "web" / EARLY).read_bytes()
+    except OSError as exc:
+        raise PostBuildError("early.js could not be read") from exc
+    name = f"early-{hashlib.sha256(code).hexdigest()[:16]}.js"
+    (stage / name).write_bytes(code)
+    if html.count("<title>") != 1:
+        raise PostBuildError("no place for early.js: expected one <title>")
+    tag = f'<script src="{public_url}{name}" integrity="{sri(code)}" crossorigin="anonymous"></script>'
+    return html.replace("<title>", f"{tag}\n    <title>", 1)
+
+
 def run_post_build(stage: Path, repo_root: Path, env: dict[str, str]) -> None:
     public_url = normalize_public_url(env.get("TRUNK_PUBLIC_URL"))
     html_file = stage / "index.html"
@@ -1208,6 +1226,7 @@ def run_post_build(stage: Path, repo_root: Path, env: dict[str, str]) -> None:
         f'integrity="{sri(code_bytes)}" crossorigin="anonymous"></script>'
     )
     html = html[: match.start()] + tag + html[match.end() :]
+    html = place_early_script(html, stage, repo_root, public_url)
     if re.search(r"<script(?![^>]*\ssrc=)[^>]*>", html, re.I):
         raise PostBuildError("an inline script is left")
     if re.search(r"<style\b", html, re.I):

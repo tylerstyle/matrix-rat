@@ -6,8 +6,10 @@
 //! non-secret inputs), or `<input id="field-secret">` (passwords, passphrases, and
 //! recovery keys). Inactive controls stay detached (and `#field-secret` is wiped and
 //! neutralized before detaching) so WebKit never mistakes non-password inputs for a
-//! login form. Never writes back the shell's own `Edit` (which would break iOS
-//! autocorrect).
+//! login form. There are two elements with the id `field-secret`, of which at most one is
+//! in the page: one for secrets shown as dots, and one that never was a password field, for
+//! the recovery key, which a browser would else offer to save as a password. Never writes
+//! back the shell's own `Edit` (which would break iOS autocorrect).
 
 use std::cell::Cell;
 
@@ -31,6 +33,8 @@ pub(crate) struct TextField {
     textarea: HtmlTextAreaElement,
     line: HtmlInputElement,
     secret: HtmlInputElement,
+    /// `#field-secret` for a secret shown as typed; never `type="password"`.
+    shown_secret: HtmlInputElement,
     send: HtmlButtonElement,
     mode: FieldMode,
     presentation: Cell<FieldPresentation>,
@@ -61,6 +65,12 @@ impl TextField {
             .ok_or("no #field-secret")?
             .dyn_into::<HtmlInputElement>()
             .map_err(|_| "#field-secret is not an input")?;
+        // Copied before the other one can have been a password field.
+        let shown_secret = secret
+            .clone_node()
+            .ok()
+            .and_then(|node| node.dyn_into::<HtmlInputElement>().ok())
+            .ok_or("no copy of #field-secret")?;
         let send = dom::element("field-send")
             .ok_or("no #field-send")?
             .dyn_into::<HtmlButtonElement>()
@@ -71,6 +81,7 @@ impl TextField {
             textarea,
             line,
             secret,
+            shown_secret,
             send,
             mode,
             presentation: Cell::new(FieldPresentation::Hidden),
@@ -85,7 +96,7 @@ impl TextField {
             cleared_when_none: Cell::new(false),
             last_synced: Cell::new(None),
         };
-        // Detach all three controls immediately so no inactive input (and especially no
+        // Detach all controls immediately so no inactive input (and especially no
         // `#field-secret`) sits in the DOM until needed.
         field.textarea.set_disabled(true);
         let _ = field.textarea.set_attribute("hidden", "");
@@ -95,6 +106,7 @@ impl TextField {
         field.line.remove();
         neutralize_secret_el(&field.secret);
         field.secret.remove();
+        neutralize_secret_el(&field.shown_secret);
         Ok(field)
     }
 
@@ -106,8 +118,18 @@ impl TextField {
         &self.line
     }
 
-    pub(crate) fn secret(&self) -> &HtmlInputElement {
-        &self.secret
+    /// Both `#field-secret` controls: the one shown as dots, and the one shown as typed.
+    pub(crate) fn secrets(&self) -> [&HtmlInputElement; 2] {
+        [&self.secret, &self.shown_secret]
+    }
+
+    /// The `#field-secret` that `element` names.
+    fn secret_el(&self, element: FieldElement) -> &HtmlInputElement {
+        if element == FieldElement::ShownSecretInput {
+            &self.shown_secret
+        } else {
+            &self.secret
+        }
     }
 
     pub(crate) fn send_button(&self) -> &HtmlButtonElement {
@@ -275,7 +297,20 @@ impl TextField {
 
     /// Whether `#field-text`, `#field-line`, or `#field-secret` currently has DOM focus.
     pub(crate) fn is_dom_focused(&self) -> bool {
-        focused_control().is_some()
+        self.focused_control().is_some()
+    }
+
+    /// Which of the field's controls has the DOM focus, if one has.
+    fn focused_control(&self) -> Option<FieldElement> {
+        let active = dom::document().and_then(|doc| doc.active_element())?;
+        match active.id().as_str() {
+            "field-text" => Some(FieldElement::TextArea),
+            "field-line" => Some(FieldElement::LineInput),
+            "field-secret" => Some(FieldElement::for_secret(
+                active.dyn_ref::<HtmlInputElement>() != Some(&self.shown_secret),
+            )),
+            _ => None,
+        }
     }
 
     /// Reads the current value and UTF-8 grapheme-boundary caret offset from whichever
@@ -286,10 +321,10 @@ impl TextField {
         }
         let kind = self.active_kind.get()?;
         let (value, sel) = match kind {
-            TextKind::Secret { .. } => {
-                let value = self.secret.value();
-                let sel = self
-                    .secret
+            TextKind::Secret { masked, .. } => {
+                let secret = self.secret_el(FieldElement::for_secret(masked));
+                let value = secret.value();
+                let sel = secret
                     .selection_start()
                     .ok()
                     .flatten()
@@ -329,11 +364,14 @@ impl TextField {
         }
         let kind = self.active_kind.get()?;
         let (value, start, end) = match kind {
-            TextKind::Secret { .. } => (
-                self.secret.value(),
-                self.secret.selection_start().ok().flatten(),
-                self.secret.selection_end().ok().flatten(),
-            ),
+            TextKind::Secret { masked, .. } => {
+                let secret = self.secret_el(FieldElement::for_secret(masked));
+                (
+                    secret.value(),
+                    secret.selection_start().ok().flatten(),
+                    secret.selection_end().ok().flatten(),
+                )
+            }
             TextKind::Line(_) => (
                 self.line.value(),
                 self.line.selection_start().ok().flatten(),
@@ -358,7 +396,9 @@ impl TextField {
             let node: &Element = match active {
                 FieldElement::TextArea => self.textarea.as_ref(),
                 FieldElement::LineInput => self.line.as_ref(),
-                FieldElement::SecretInput => self.secret.as_ref(),
+                FieldElement::SecretInput | FieldElement::ShownSecretInput => {
+                    self.secret_el(active).as_ref()
+                }
             };
             if node.parent_element().as_ref() != Some(&self.container) {
                 let _ = self.container.insert_before(node, Some(self.send.as_ref()));
@@ -393,14 +433,19 @@ impl TextField {
                 self.line.remove();
             }
         }
-        if plan.wipe_and_neutralize_secret
-            || (next != Some(FieldElement::SecretInput) && self.secret_dirty.get())
-        {
-            neutralize_secret_el(&self.secret);
-            self.secret_dirty.set(false);
+        let to_secret = next.is_some_and(FieldElement::is_secret);
+        for element in [FieldElement::SecretInput, FieldElement::ShownSecretInput] {
+            let secret = self.secret_el(element);
+            let leaving = plan.leave_secret == Some(element);
+            if leaving || (!to_secret && self.secret_dirty.get()) {
+                neutralize_secret_el(secret);
+            }
+            if leaving && secret.parent_node().is_some() {
+                secret.remove();
+            }
         }
-        if plan.detach_secret && self.secret.parent_node().is_some() {
-            self.secret.remove();
+        if !to_secret {
+            self.secret_dirty.set(false);
         }
         self.mounted.set(next);
     }
@@ -445,7 +490,7 @@ impl TextField {
 
         // Which control has the focus as the sync begins (nothing before the value sync
         // below gives a control the focus); read again at the end where none is to keep it.
-        let control_focused = focused_control();
+        let control_focused = self.focused_control();
         let was_dom_focused = control_focused.is_some();
         let classes = self.container.class_list();
         let Some(focus) = focus else {
@@ -518,27 +563,24 @@ impl TextField {
         self.attach_control(attrs.element);
 
         match attrs.element {
-            FieldElement::SecretInput => {
+            FieldElement::SecretInput | FieldElement::ShownSecretInput => {
                 self.secret_dirty.set(true);
+                let secret = self.secret_el(attrs.element);
 
-                if self.secret.type_() != attrs.input_type {
-                    self.secret.set_type(attrs.input_type);
+                if secret.type_() != attrs.input_type {
+                    secret.set_type(attrs.input_type);
                 }
-                set_or_remove_attr(&self.secret, "inputmode", attrs.input_mode);
-                set_attr_if_changed(&self.secret, "placeholder", focus.label());
-                set_attr_if_changed(&self.secret, "aria-label", focus.label());
-                set_attr_if_changed(&self.secret, "enterkeyhint", attrs.enter_key_hint);
-                set_attr_if_changed(&self.secret, "autocomplete", attrs.autocomplete);
-                set_attr_if_changed(&self.secret, "autocapitalize", attrs.autocapitalize);
-                set_attr_if_changed(&self.secret, "autocorrect", attrs.autocorrect);
-                set_attr_if_changed(&self.secret, "spellcheck", attrs.spellcheck);
-                set_bool_marker_attr(
-                    &self.secret,
-                    "data-1p-ignore",
-                    attrs.suppress_password_managers,
-                );
+                set_or_remove_attr(secret, "inputmode", attrs.input_mode);
+                set_attr_if_changed(secret, "placeholder", focus.label());
+                set_attr_if_changed(secret, "aria-label", focus.label());
+                set_attr_if_changed(secret, "enterkeyhint", attrs.enter_key_hint);
+                set_attr_if_changed(secret, "autocomplete", attrs.autocomplete);
+                set_attr_if_changed(secret, "autocapitalize", attrs.autocapitalize);
+                set_attr_if_changed(secret, "autocorrect", attrs.autocorrect);
+                set_attr_if_changed(secret, "spellcheck", attrs.spellcheck);
+                set_bool_marker_attr(secret, "data-1p-ignore", attrs.suppress_password_managers);
                 set_or_remove_attr(
-                    &self.secret,
+                    secret,
                     "data-lpignore",
                     if attrs.suppress_password_managers {
                         "true"
@@ -547,7 +589,7 @@ impl TextField {
                     },
                 );
                 set_or_remove_attr(
-                    &self.secret,
+                    secret,
                     "data-bwignore",
                     if attrs.suppress_password_managers {
                         "true"
@@ -555,18 +597,17 @@ impl TextField {
                         ""
                     },
                 );
-                let _ = self.secret.remove_attribute("hidden");
-                self.secret.set_disabled(false);
+                let _ = secret.remove_attribute("hidden");
+                secret.set_disabled(false);
 
-                let text_diverged = force_sync && self.secret.value() != focus.text();
+                let text_diverged = force_sync && secret.value() != focus.text();
                 if text_diverged {
                     self.cancel_composition_state();
                 }
                 if !self.composing.get() || target_changed || text_diverged {
                     self.composing.set(false);
-                    let may_set_caret =
-                        plan.may_set_caret(control_focused == Some(FieldElement::SecretInput));
-                    sync_input_value(&self.secret, focus.text(), focus.cursor(), may_set_caret);
+                    let may_set_caret = plan.may_set_caret(control_focused == Some(attrs.element));
+                    sync_input_value(secret, focus.text(), focus.cursor(), may_set_caret);
                 }
             }
             FieldElement::LineInput => {
@@ -628,10 +669,11 @@ impl TextField {
         match plan {
             FieldFocusPlan::Release => self.cancel_composition_state(),
             FieldFocusPlan::Focus => match attrs.element {
-                FieldElement::SecretInput => {
-                    let _ = self.secret.focus();
+                FieldElement::SecretInput | FieldElement::ShownSecretInput => {
+                    let secret = self.secret_el(attrs.element);
+                    let _ = secret.focus();
                     let pos = field::byte_to_utf16(focus.text(), focus.cursor());
-                    let _ = self.secret.set_selection_range(pos, pos);
+                    let _ = secret.set_selection_range(pos, pos);
                 }
                 FieldElement::LineInput => {
                     let _ = self.line.focus();
@@ -650,7 +692,7 @@ impl TextField {
         // (if leaving `#field-secret`) and detach the old control in this same task.
         self.detach_inactive(Some(attrs.element));
         let ended_focused = if plan.ends_focused() {
-            let focused = focused_control();
+            let focused = self.focused_control();
             self.set_overlay_focused(focused.is_some());
             focused
         } else {
@@ -685,8 +727,10 @@ impl TextField {
         if !self.secret_dirty.get() {
             return;
         }
-        if !self.secret.value().is_empty() {
-            self.secret.set_value("");
+        for secret in self.secrets() {
+            if !secret.value().is_empty() {
+                secret.set_value("");
+            }
         }
         self.secret_dirty.set(false);
     }
@@ -758,17 +802,6 @@ fn set_bool_marker_attr(el: &Element, name: &str, present: bool) {
         }
     } else if el.has_attribute(name) {
         let _ = el.remove_attribute(name);
-    }
-}
-
-/// Which of the field's controls has the DOM focus, if one has.
-fn focused_control() -> Option<FieldElement> {
-    let active = dom::document().and_then(|doc| doc.active_element())?;
-    match active.id().as_str() {
-        "field-text" => Some(FieldElement::TextArea),
-        "field-line" => Some(FieldElement::LineInput),
-        "field-secret" => Some(FieldElement::SecretInput),
-        _ => None,
     }
 }
 

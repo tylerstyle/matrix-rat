@@ -12410,7 +12410,7 @@ mod tests {
             })
             .await
             .expect("an answer in time");
-            let why = "IMG_1.heic was not sent: its metadata could not be removed. Turn off \
+            let why = "Not sent, its metadata could not be removed: IMG_1.heic. Turn off \
                        Remove picture metadata to send it as it is";
             assert_eq!(answer, (send, why.to_owned()));
         }

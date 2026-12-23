@@ -363,25 +363,31 @@ impl NotReady {
 }
 
 /// Why a picture is not sent while the metadata of pictures is to be removed (the setting
-/// `remove_picture_metadata`): it cannot be removed from this one. After the picture's
-/// name, or where that is said already.
-pub const METADATA_STAYS: &str = "its metadata could not be removed. Turn off Remove picture \
-                                  metadata to send it as it is";
+/// `remove_picture_metadata`): it cannot be removed from this one.
+pub const METADATA_STAYS: &str = "its metadata could not be removed";
 
 /// [`METADATA_STAYS`] for a picture that the browser never holds whole
 /// ([`crate::files::BIG_FILE`]).
 pub fn too_large_to_clean() -> String {
     format!(
-        "the browser removes the metadata of pictures of up to {} only. Turn off Remove picture \
-         metadata to send it as it is",
+        "too large for the browser to remove its metadata (over {})",
         human_size_down(crate::files::BIG_FILE)
     )
 }
 
-/// The picture `name` was not sent, and `why`: what to do about it comes last in that, and
-/// is not to be cut off for a long name.
+/// What to do about either.
+const SEND_AS_IT_IS: &str = "Turn off Remove picture metadata to send it as it is";
+
+/// `why` a picture was not sent, and what to do about it, where it is seen which picture
+/// is meant.
+pub fn picture_stays(why: &str) -> String {
+    format!("{why}. {SEND_AS_IT_IS}")
+}
+
+/// The picture `name` was not sent, and `why`. That comes first: a phone shows little more
+/// than half a line of it until it is tapped.
 pub fn picture_not_sent(name: &str, why: &str) -> String {
-    format!("{} was not sent: {why}", truncate(name, 40))
+    format!("Not sent, {why}: {}. {SEND_AS_IT_IS}", truncate(name, 40))
 }
 
 /// A file read into memory, with what the message about it will say.
@@ -3048,7 +3054,7 @@ pub(crate) mod tests {
                 assert_eq!(
                     refused.told(),
                     format!(
-                        "{name} was not sent: its metadata could not be removed. Turn off \
+                        "Not sent, its metadata could not be removed: {name}. Turn off \
                          Remove picture metadata to send it as it is"
                     )
                 );
@@ -3131,8 +3137,18 @@ pub(crate) mod tests {
         assert!(told.ends_with("Turn off Remove picture metadata to send it as it is"));
         assert_eq!(
             picture_not_sent("huge.png", &too_large_to_clean()),
-            "huge.png was not sent: the browser removes the metadata of pictures of up to 20 MB \
-             only. Turn off Remove picture metadata to send it as it is"
+            "Not sent, too large for the browser to remove its metadata (over 20 MB): huge.png. \
+             Turn off Remove picture metadata to send it as it is"
         );
+        // What a phone's one line of it says, however long the name is.
+        for why in [METADATA_STAYS, &too_large_to_clean()] {
+            let told = picture_not_sent(&"long".repeat(30), why);
+            let line = truncate(&told, 38);
+            assert!(line.starts_with("Not sent, "), "{line}");
+            assert!(
+                line.contains("metadata") || line.contains("too large"),
+                "{line}"
+            );
+        }
     }
 }

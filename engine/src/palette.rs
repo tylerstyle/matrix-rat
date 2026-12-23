@@ -1904,6 +1904,23 @@ fn action_meta<'a>(
             &["search messages", "global search", "find across rooms"],
         ),
         Action::FocusRoomFilter => (Cow::Borrowed(description), &["filter rooms", "alt-r"]),
+        // The room's settings are a part of that window.
+        Action::RoomInfo => (
+            Cow::Borrowed(description),
+            &[
+                "room settings",
+                "guest access",
+                "who can join",
+                "join rule",
+                "room directory",
+                "public directory",
+                "who can read history",
+                "permissions",
+                "room picture",
+                "room addresses",
+                "upgrade room",
+            ],
+        ),
         Action::FilterUnread => (
             if ctx.filter_unread {
                 Cow::Owned(format!("{description} (on)"))
@@ -2113,7 +2130,6 @@ fn action_meta<'a>(
         | Action::SelectTheme(_)
         | Action::Setting(_)
         | Action::NewRoom
-        | Action::RoomInfo
         | Action::LeaveRoom
         | Action::InviteUser
         | Action::Manage(_)
@@ -3162,6 +3178,22 @@ mod tests {
         };
         assert_eq!(pick.about(), ("Room: ", "Ra[2Jts".to_owned()));
         assert_eq!(pick.nothing(), "no matching spaces");
+    }
+
+    /// They are a part of the room's window, which does not say so in its name. Found on a
+    /// phone: nothing came up for any of these.
+    #[test]
+    fn the_rooms_settings_are_found_by_what_they_are_called() {
+        for query in ["room settings", "guest", "access", "public directory"] {
+            let mut p = Palette::open(sample_context());
+            p.set_query(query.into());
+            assert!(
+                p.filtered
+                    .iter()
+                    .any(|at| p.entries[*at].target == Target::Action(Action::RoomInfo)),
+                "{query}"
+            );
+        }
     }
 
     fn sample_context() -> PaletteContext {

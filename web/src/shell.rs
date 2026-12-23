@@ -1421,9 +1421,8 @@ impl Shell {
             return false;
         };
         let theme_rev = app.theme_rev();
-        let animate_allowed = !self.document_hidden.get()
-            && self.window_focused.get()
-            && app.backdrop_dim().is_empty();
+        let animate_allowed =
+            !self.document_hidden.get() && self.window_focused.get() && app.pictures_may_move();
         pictures.sync(
             &mut app,
             &mut bitmaps,
@@ -1810,6 +1809,32 @@ impl Shell {
     fn apply_theme_colors(&self, colors: PageColors) {
         dom::apply_page_colors(colors);
         self.apply_default_cell_colors(colors);
+        self.keep_page_colors();
+    }
+
+    /// Keeps the colours the page starts with next time, for the system in dark and in light
+    /// mode: `early.js` gives them to the page before the first paint. The demo writes
+    /// nothing.
+    fn keep_page_colors(&self) {
+        if self.demo {
+            return;
+        }
+        let schemes = [ColorScheme::Dark, ColorScheme::Light];
+        let Ok(kept) = self
+            .app
+            .try_borrow()
+            .map(|app| schemes.map(|scheme| app.page_colors_in(scheme).map(page::kept_colors)))
+        else {
+            return;
+        };
+        for (scheme, colors) in schemes.into_iter().zip(kept) {
+            let key = page::kept_colors_key(scheme);
+            // Refused by a full or forbidden storage: that start has the system's colours.
+            let _ = match colors {
+                Some(colors) => dom::local_set(key, &colors),
+                None => dom::local_remove(key),
+            };
+        }
     }
 
     fn apply_default_cell_colors(&self, colors: PageColors) {
@@ -2725,9 +2750,8 @@ impl Shell {
             let mut bitmaps = self.bitmaps.borrow_mut();
             let theme_rev = app.theme_rev();
             let viewer_transform = self.viewer_zoom.borrow().transform();
-            let animate_allowed = !self.document_hidden.get()
-                && self.window_focused.get()
-                && app.backdrop_dim().is_empty();
+            let animate_allowed =
+                !self.document_hidden.get() && self.window_focused.get() && app.pictures_may_move();
             self.pictures.borrow_mut().sync(
                 &mut app,
                 &mut bitmaps,

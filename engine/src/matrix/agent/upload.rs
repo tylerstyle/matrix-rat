@@ -108,7 +108,7 @@ pub(super) async fn send(room: &Room, file: FileToSend, metadata: Metadata) -> R
 }
 
 /// Why the picture `name` is not sent: what the user reads of the same
-/// ([`crate::upload::METADATA_STAYS`]) says how to turn the setting off, which is not for
+/// ([`crate::upload::picture_not_sent`]) says how to turn the setting off, which is not for
 /// an agent to do; it hears what it can send instead.
 fn metadata_stays(name: &str) -> String {
     format!(
