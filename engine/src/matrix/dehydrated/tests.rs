@@ -929,9 +929,10 @@ async fn with_a_key_of_its_own(house: &House) -> (Phone, RecoveryKey, serde_json
 async fn comes_at_once(seen: &mut crate::matrix::MatrixEventRx) -> RecoveryOutcome {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            match seen.recv().await.expect("the worker") {
-                MatrixEvent::Devices(DevicesEvent::Recovery { outcome, .. }) => return outcome,
-                _ => {}
+            if let MatrixEvent::Devices(DevicesEvent::Recovery { outcome, .. }) =
+                seen.recv().await.expect("the worker")
+            {
+                return outcome;
             }
         }
     })
