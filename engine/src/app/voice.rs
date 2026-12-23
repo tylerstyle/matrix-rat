@@ -1851,6 +1851,7 @@ mod tests {
             mime: None,
             sticker: false,
             blurhash: None,
+            animated: None,
         });
         assert!(app.images.viewer_open());
         app.on_event(key(KeyCode::Esc));

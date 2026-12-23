@@ -3046,6 +3046,7 @@ mod tests {
             mime: None,
             sticker: false,
             blurhash: None,
+            animated: None,
         });
         let mut terminal = Terminal::new(TestBackend::new(40, 24)).unwrap();
         terminal

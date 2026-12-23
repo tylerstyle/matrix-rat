@@ -1075,6 +1075,7 @@ pub mod testing {
             mime: Some("image/png".to_owned()),
             sticker: false,
             blurhash: None,
+            animated: None,
         }
     }
 
@@ -1753,6 +1754,7 @@ mod tests {
                 mime: mime.map(str::to_owned),
                 sticker: false,
                 blurhash: None,
+                animated: None,
             }
         };
 
@@ -1889,6 +1891,7 @@ mod tests {
             mime: Some("image/png".into()),
             sticker: false,
             blurhash: None,
+            animated: None,
         };
         assert_eq!(browser_skip_download_reason(Platform::Browser, &demo), None);
     }

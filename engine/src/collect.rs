@@ -411,6 +411,7 @@ pub(crate) mod tests {
             mime: None,
             sticker: false,
             blurhash: None,
+            animated: None,
         });
         let picture = entry(&picture).unwrap();
         assert_eq!(picture.kind, Kind::Media("Picture"));

@@ -12467,6 +12467,7 @@ mod tests {
             mime: None,
             sticker,
             blurhash: None,
+            animated: None,
         };
         let mut notice = unsent("1", "Heads up");
         notice.kind = MsgKind::Notice;
@@ -17113,6 +17114,7 @@ mod tests {
             mime: None,
             sticker: false,
             blurhash: None,
+            animated: None,
         });
         assert!(!app.call_banner_visible());
         app.on_matrix(MatrixEvent::CallRinging(mk_ring("$r2")));

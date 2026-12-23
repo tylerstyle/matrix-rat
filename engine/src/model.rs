@@ -762,6 +762,8 @@ pub struct ImageInfo {
     /// picture is there. On the message rather than in the image cache, so it is still
     /// here after the cache let go of the picture.
     pub blurhash: Option<BlurHash>,
+    /// Whether it moves (a GIF, an animated sticker), if its sender said so.
+    pub animated: Option<bool>,
 }
 
 /// Hand-written: its address, its name, its mime type, its preview and the caption stay
@@ -776,6 +778,7 @@ impl fmt::Debug for ImageInfo {
             .field("mime", &self.mime.is_some())
             .field("sticker", &self.sticker)
             .field("blurhash", &self.blurhash.is_some())
+            .field("animated", &self.animated)
             .finish_non_exhaustive()
     }
 }
@@ -1736,6 +1739,7 @@ pub fn demo_rooms() -> Vec<Room> {
         mime: Some("image/png".into()),
         sticker: false,
         blurhash: None,
+        animated: None,
     });
 
     let mut welcome = room(

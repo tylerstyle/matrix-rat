@@ -853,6 +853,7 @@ fn a_half_block_picture_and_its_viewer() {
         mime: None,
         sticker: false,
         blurhash: None,
+        animated: None,
     };
     let mut pic_msg = message(200, "🖼  <script>pic</script>.png");
     pic_msg.image = Some(info.clone());

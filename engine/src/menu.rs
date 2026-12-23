@@ -1420,6 +1420,7 @@ mod tests {
             mime: None,
             sticker: false,
             blurhash: None,
+            animated: None,
         });
         let items = message_items(&picture, CONNECTED, &keys());
         assert!(labels(&items).contains(&"View picture"));
@@ -1445,6 +1446,7 @@ mod tests {
             mime: None,
             sticker: false,
             blurhash: None,
+            animated: None,
         });
         let pic_items = message_items(&matrix_picture, CONNECTED, &keys());
         assert!(labels(&pic_items).contains(&"Download original"));
