@@ -138,9 +138,11 @@ mod watch;
 /// escape codes) stays the crate's.
 pub mod engine {
     pub use crate::app::{
-        App, EnterHint, LineKind, OsRequest, ReadyNotices, SecretKind, TextFocus, TextKind,
+        App, BrowserEmojiEntry, BrowserEmojiSection, BrowserEmojiState, BrowserQuickReact,
+        EnterHint, LineKind, OsRequest, ReadyNotices, SecretKind, TextFocus, TextKind,
         UpdateBanner,
     };
+    pub use crate::emoji::{EmojiCategory, SkinTone};
     // The browser's page plays sounds itself: what it is asked (`OsRequest::PlayAudio`,
     // `OsRequest::AudioControl`), what it can play, and what it answers (`App::on_audio`).
     pub use crate::audio::{

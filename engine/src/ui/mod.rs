@@ -338,6 +338,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     app.hits.clear();
     app.backdrop_dim.clear();
     app.overlay_cutouts.clear();
+    app.browser_quick_react = None;
     app.images.begin_frame();
     // The composer says where it is when it is drawn. In a frame without it (the room
     // list alone, or too little room) what it said for an earlier, perhaps larger,
@@ -7269,8 +7270,8 @@ mod tests {
         insta::assert_snapshot!("emoji_picker_composer_80x24", comp80);
 
         // 3. Phone touch grid (41x23): larger 5x2 touch cells AND 2-row category tabs for
-        //    both reaction and composer flows.
-        let mut phone_react = make_app(&storage, Platform::Browser, true, true);
+        //    both reaction and composer flows (TUI surface; browser uses native HTML overlay).
+        let mut phone_react = make_app(&storage, Platform::Terminal, true, true);
         phone_react.perform(Action::Focus(Pane::Timeline));
         phone_react.timeline.selected = Some(0);
         phone_react.perform(Action::React);
@@ -7293,7 +7294,7 @@ mod tests {
         assert_eq!(cat0.height, crate::modal::EMOJI_ROW_HEIGHT_TOUCH);
         insta::assert_snapshot!("emoji_picker_react_phone", p_react);
 
-        let mut phone_comp = make_app(&storage, Platform::Browser, true, true);
+        let mut phone_comp = make_app(&storage, Platform::Terminal, true, true);
         phone_comp.perform(Action::OpenEmoji);
         let p_comp = render(&mut phone_comp, 41, 23);
         let c_cell0 = phone_comp
@@ -7471,7 +7472,8 @@ mod tests {
         use crate::platform::Platform;
         use ratatui::layout::Rect;
 
-        for platform in [Platform::Terminal, Platform::Browser] {
+        // Browser uses the native HTML `#emoji-overlay`; the 55x16 TUI cap applies to Terminal.
+        for platform in [Platform::Terminal] {
             for (w, h) in [(210u16, 60u16), (151, 42)] {
                 let mut app = App::demo();
                 app.set_platform(platform);
@@ -8069,10 +8071,6 @@ mod tests {
 
             open_kind(&mut browser, kind);
             bterm.draw(|f| super::draw(f, &mut browser)).unwrap();
-            let overlay = browser
-                .hits
-                .rect_of(HitId::Overlay)
-                .expect("popup overlay rect");
             let buf = bterm.backend().buffer();
             for y in 0..40u16 {
                 for x in 0..120u16 {
@@ -8084,23 +8082,34 @@ mod tests {
                     }
                 }
             }
-            assert!(
-                browser.backdrop_dim().len() <= 4,
-                "{kind}: desktop popup should need <= 4 strips, got {:?}",
-                browser.backdrop_dim()
-            );
-            check_disjoint_and_exact(
-                &browser,
-                120,
-                40,
-                &|x, y| {
-                    !(x >= overlay.x
-                        && x < overlay.right()
-                        && y >= overlay.y
-                        && y < overlay.bottom())
-                },
-                kind,
-            );
+            if kind == "emoji" {
+                // On Browser, `#emoji-overlay` is native HTML above `#backdrop`, so the
+                // entire grid is dimmed cleanly without carving a TUI cutout rectangle.
+                assert_eq!(browser.backdrop_dim().len(), 1);
+                check_disjoint_and_exact(&browser, 120, 40, &|_, _| true, kind);
+            } else {
+                let overlay = browser
+                    .hits
+                    .rect_of(HitId::Overlay)
+                    .expect("popup overlay rect");
+                assert!(
+                    browser.backdrop_dim().len() <= 4,
+                    "{kind}: desktop popup should need <= 4 strips, got {:?}",
+                    browser.backdrop_dim()
+                );
+                check_disjoint_and_exact(
+                    &browser,
+                    120,
+                    40,
+                    &|x, y| {
+                        !(x >= overlay.x
+                            && x < overlay.right()
+                            && y >= overlay.y
+                            && y < overlay.bottom())
+                    },
+                    kind,
+                );
+            }
 
             // Close popup -> backdrop_dim clears.
             browser.modal = None;

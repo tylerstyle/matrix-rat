@@ -301,7 +301,7 @@ pub(super) fn settle(frame: &mut Frame, app: &mut App) {
             .all(|at| is_marked(frame.buffer_mut(), at.x, at.y));
         if app.platform.is_browser() && untouched {
             // The page cuts them at the timeline's edges by itself.
-            place(&mut app.jumbo.placements, area, skip, &block);
+            place(frame, app, area, skip, &block);
         } else if whole && untouched {
             draw_big(frame, app, area, &block);
             if !stood.contains(&area) {
@@ -329,21 +329,38 @@ fn is_marked(buffer: &Buffer, x: u16, y: u16) -> bool {
         .is_some_and(|cell| cell.symbol() == MARK)
 }
 
-/// For the browser: one placement for each emoji (Unicode ones: it shows no pictures of
-/// custom emoji).
-fn place(placements: &mut Vec<JumboPlacement>, area: Rect, skip: u16, block: &Block) {
+/// For the browser: Unicode big emoji go to `#jumbo` via `JumboPlacement`, while custom
+/// emoji go to `#avatars` as clipped `AvatarKind::Emote` tiles.
+fn place(frame: &mut Frame, app: &mut App, area: Rect, skip: u16, block: &Block) {
     let cols = block.scale * 2;
     for (emoji, x) in block.emoji.iter().zip((area.x..).step_by(cols.into())) {
-        if let Emoji::Unicode(emoji) = emoji {
-            placements.push(JumboPlacement {
+        let width = cols.min(area.right().saturating_sub(x));
+        if width == 0 {
+            continue;
+        }
+        match emoji {
+            Emoji::Unicode(emoji) => app.jumbo.placements.push(JumboPlacement {
                 emoji,
                 x,
                 y: area.y,
-                width: cols.min(area.right().saturating_sub(x)),
+                width,
                 height: area.height,
                 skip,
                 total_rows: block.scale,
-            });
+            }),
+            Emoji::Custom(url) => {
+                let rect = Rect::new(x, area.y, width, area.height);
+                super::image::draw_emote_clipped(
+                    frame,
+                    &mut app.images,
+                    &app.theme,
+                    url,
+                    rect,
+                    skip,
+                    block.scale,
+                    false,
+                );
+            }
         }
     }
 }
