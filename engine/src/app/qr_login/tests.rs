@@ -416,6 +416,21 @@ fn every_end_has_its_words_and_a_way_on() {
 }
 
 #[test]
+fn where_there_is_no_browser_either_the_password_is_the_next_way() {
+    for end in [QrLoginEnd::NotOffered, QrLoginEnd::NeedsHttps] {
+        let (mut app, _terminal, _commands, request) = making();
+        if let Some(Modal::Login(form)) = &mut app.modal {
+            form.no_browser = Some("no browser here");
+        }
+        app.on_matrix(ended(request, end, Left::Nothing));
+        arm(&mut app);
+        app.on_event(key(KeyCode::Enter));
+        assert!(form(&app).code.is_none());
+        assert_eq!(form(&app).focus, LoginForm::PASSWORD_BUTTON);
+    }
+}
+
+#[test]
 fn a_code_too_long_to_be_shown_ends_it_once_the_worker_has_undone_it() {
     let (mut app, mut terminal, mut commands, request) = making();
     let endless = CodeData(vec![7; 4000]);

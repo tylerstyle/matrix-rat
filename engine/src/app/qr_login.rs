@@ -77,13 +77,18 @@ impl App {
     /// Back to the login screen, as it was.
     fn leave_qr_login(&mut self) {
         if let Some(Modal::Login(form)) = &mut self.modal {
-            // Where it is not offered, the browser is the next thing to try.
+            // Where it is not offered, the browser is the next thing to try, or the password
+            // where there is none.
             let other_way = form.code.as_ref().is_some_and(
                 |qr| matches!(qr.step, Step::Ended { end, .. } if !may_try_again(end)),
             );
             form.leave_code();
             if other_way {
-                form.focus_slot(LoginForm::BROWSER_BUTTON);
+                form.focus_slot(if form.allows_browser() {
+                    LoginForm::BROWSER_BUTTON
+                } else {
+                    LoginForm::PASSWORD_BUTTON
+                });
             }
         }
     }
