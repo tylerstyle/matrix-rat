@@ -2166,7 +2166,15 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup: Option<Rect>) {
         let inner = block.inner(area);
         frame.render_widget(block, area);
         app.hits.add(area, HitId::Pane(Pane::Timeline));
-        let line = Line::from(Span::styled(" No rooms yet.", app.theme.style(Role::Muted)));
+        let text = if app.rooms.is_empty()
+            && !app.is_logged_out()
+            && matches!(app.sync, Some(crate::matrix::SyncStatus::Connecting))
+        {
+            " Connecting…"
+        } else {
+            " No rooms yet."
+        };
+        let line = Line::from(Span::styled(text, app.theme.style(Role::Muted)));
         crate::ui::draw_line(frame.buffer_mut(), inner, &line);
         return;
     };

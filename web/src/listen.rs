@@ -247,12 +247,13 @@ impl Drop for LifecycleWatch {
 pub(crate) struct ViewportWatch {
     viewport: VisualViewport,
     pins: Cell<viewport::PinTracker>,
+    kbd_open: Cell<bool>,
 }
 
 impl ViewportWatch {
-    /// The pin for the visual viewport as it is now.
-    fn sample(&self) -> Option<viewport::ViewportPin> {
-        viewport::viewport_pin(dom::visual_viewport_metrics(&self.viewport))
+    /// Current visual-viewport metrics.
+    fn metrics(&self) -> viewport::VisualViewportMetrics {
+        dom::visual_viewport_metrics(&self.viewport)
     }
 
     /// Takes `next` as written and says what changed since the pin written last.
@@ -263,15 +264,36 @@ impl ViewportWatch {
         change
     }
 
+    /// Updates `body.mr-kbd-open` only when the soft-keyboard-open boolean changes.
+    fn sync_kbd_open(&self, metrics: viewport::VisualViewportMetrics) -> bool {
+        let open = viewport::soft_keyboard_open(dom::layout_viewport_height(), metrics);
+        if self.kbd_open.replace(open) == open {
+            return false;
+        }
+        dom::set_kbd_open(open);
+        true
+    }
+
     /// Reads the visual viewport and does what its `resize`/`scroll` listener does when
     /// something changed since the pin written last (the pin, and `resize` on `window` for
     /// a new size); while nothing changed, nothing is written.
     pub(crate) fn recheck(&self) -> viewport::PinChange {
-        let next = self.sample();
+        let metrics = self.metrics();
+        let next = viewport::viewport_pin(metrics);
         let change = self.update(next);
+        let kbd_changed = self.sync_kbd_open(metrics);
         match change {
-            viewport::PinChange::Unchanged => {}
-            viewport::PinChange::Moved => dom::apply_viewport_pin(next),
+            viewport::PinChange::Unchanged => {
+                if kbd_changed {
+                    dom::dispatch_resize();
+                }
+            }
+            viewport::PinChange::Moved => {
+                dom::apply_viewport_pin(next);
+                if kbd_changed {
+                    dom::dispatch_resize();
+                }
+            }
             viewport::PinChange::Resized => {
                 dom::apply_viewport_pin(next);
                 dom::dispatch_resize();
@@ -299,20 +321,28 @@ pub(crate) fn install_viewport() -> Result<Option<Rc<ViewportWatch>>, &'static s
     let Some(viewport) = window.visual_viewport() else {
         return Ok(None);
     };
-    let initial = viewport::viewport_pin(dom::visual_viewport_metrics(&viewport));
+    let initial_metrics = dom::visual_viewport_metrics(&viewport);
+    let initial = viewport::viewport_pin(initial_metrics);
     dom::apply_viewport_pin(initial);
+    let initial_kbd = viewport::soft_keyboard_open(dom::layout_viewport_height(), initial_metrics);
+    if initial_kbd {
+        dom::set_kbd_open(true);
+    }
     let watch = Rc::new(ViewportWatch {
         viewport: viewport.clone(),
         pins: Cell::new(viewport::PinTracker::new(initial)),
+        kbd_open: Cell::new(initial_kbd),
     });
 
     on(&window, "resize", {
         let watch = watch.clone();
         move |_| {
-            let next = watch.sample();
+            let metrics = watch.metrics();
+            let next = viewport::viewport_pin(metrics);
             if watch.update(next) != viewport::PinChange::Unchanged {
                 dom::apply_viewport_pin(next);
             }
+            let _ = watch.sync_kbd_open(metrics);
         }
     })?;
 
@@ -435,6 +465,14 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
                         held.set(None);
                     }
                 }
+            }
+        }
+    })?;
+    on(&term, "pointerleave", {
+        let shell = shell.clone();
+        move |_| {
+            if !shell.stopped() {
+                shell.reset_hover_cursor();
             }
         }
     })?;
@@ -800,6 +838,7 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
             if let Some(viewport) = window.visual_viewport() {
                 shell.observe_visual_viewport(dom::visual_viewport_metrics(&viewport));
             }
+            shell.refresh_cached_grid();
             shell.sync_overlay_rect();
             shell.ask_frame();
         }
@@ -809,12 +848,16 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
             let (shell, viewport) = (shell.clone(), viewport.clone());
             move |_| {
                 shell.observe_visual_viewport(dom::visual_viewport_metrics(&viewport));
+                shell.refresh_cached_grid();
                 shell.sync_overlay_rect();
             }
         })?;
         on(&viewport, "scroll", {
             let shell = shell.clone();
-            move |_| shell.sync_overlay_rect()
+            move |_| {
+                shell.refresh_cached_grid();
+                shell.sync_overlay_rect();
+            }
         })?;
     }
 
@@ -1411,6 +1454,7 @@ fn pointer_down(
     shell.cancel_glide();
     shell.observe_pointer_type(&event.pointer_type());
     if is_touch(event) {
+        shell.reset_hover_cursor();
         // One pointer at a time: ignore touch while a mouse drag or bar hold is active.
         if held.get().is_some() || bar_hold.get().is_some() {
             return;
@@ -1638,6 +1682,18 @@ fn pointer_move(
             bar_hold.set(None);
         }
         return;
+    }
+    if event.pointer_type() == "mouse" && held.get().is_none() {
+        if shell.emoji_interactive() || shell.video_interactive() {
+            shell.reset_hover_cursor();
+        } else if let Some(cell) = shell
+            .cached_grid()
+            .and_then(|grid| grid.cell_at(event.client_x().into(), event.client_y().into()))
+        {
+            shell.update_hover_cursor(cell.0, cell.1);
+        } else {
+            shell.reset_hover_cursor();
+        }
     }
     let Some(press) = pressed(held, event) else {
         return;

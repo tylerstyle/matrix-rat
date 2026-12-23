@@ -1663,6 +1663,89 @@ if (part("demo")) {
   const fontOk = await page.eval("document.fonts.check('15px MatrixRatMono') && document.fonts.check('bold 15px MatrixRatMono')");
   ok("the bundled font is loaded, regular and bold", fontOk === true);
 
+  // web-perf-1.9: pre-Wasm #splash is hidden after first draw, viewport-fit=cover meta is
+  // set, and fine-pointer hover cursors update cleanly with zero steady-frame class churn.
+  const splashAndViewport = await page.eval(`(() => {
+    const splash = document.getElementById('splash');
+    const vp = document.querySelector('meta[name="viewport"]')?.getAttribute('content') ?? '';
+    return {
+      splashExists: !!splash,
+      splashHidden: !!splash?.hidden,
+      viewportFitCover: vp.includes('viewport-fit=cover'),
+    };
+  })()`);
+  ok("?demo: #splash exists and is hidden once first frame renders",
+    splashAndViewport.splashExists && splashAndViewport.splashHidden,
+    JSON.stringify(splashAndViewport));
+  ok("?demo: <meta name=\"viewport\"> includes viewport-fit=cover",
+    splashAndViewport.viewportFitCover);
+
+  const cursorPts = await page.eval(`(() => {
+    const g = ${GRID};
+    if (!g || !g.children.length) return null;
+    const rows = [...g.children].map((r) => [...r.children].map((s) => s.textContent || ' ').join(''));
+    const center = (rowIdx, colIdx) => {
+      const cell = g.children[rowIdx]?.children[colIdx];
+      if (!cell) return null;
+      const r = cell.getBoundingClientRect();
+      return [r.left + r.width / 2, r.top + r.height / 2];
+    };
+    const roomRow = rows.findIndex((r) => r.slice(0, 25).includes(' rust'));
+    const splitCol = (() => {
+      const r = rows[0].indexOf('╮');
+      return r >= 0 ? r : rows[0].indexOf('┐');
+    })();
+    const compRow = rows.findIndex((r) => r.includes('3 Message'));
+    const tlStart = splitCol >= 0 ? splitCol + 2 : 30;
+    let bare = null;
+    for (let y = 2; y < (compRow > 2 ? compRow : rows.length - 2) && !bare; y++) {
+      const tail = rows[y].slice(tlStart, rows[y].length - 3);
+      if (tail.trim().length === 0) bare = center(y, Math.min(rows[y].length - 4, tlStart + 10));
+    }
+    return {
+      room: roomRow >= 0 ? center(roomRow, 6) : null,
+      splitter: splitCol >= 0 ? center(2, splitCol) : null,
+      composer: compRow >= 0 && rows[compRow + 1]
+        ? center(compRow + 1, Math.min(rows[compRow + 1].length - 3, tlStart + 4))
+        : null,
+      bare,
+    };
+  })()`);
+  const termCursorClass = () => page.eval(`(() => {
+    const c = document.getElementById('term')?.classList;
+    return {
+      pointer: !!c?.contains('mr-cursor-pointer'),
+      text: !!c?.contains('mr-cursor-text'),
+      colResize: !!c?.contains('mr-cursor-col-resize'),
+    };
+  })()`);
+  let hoverRoom = null, hoverSplit = null, hoverComp = null, hoverBare = null, hoverLeave = null, idleClassMutations = -1;
+  if (cursorPts?.room && cursorPts?.splitter && cursorPts?.composer && cursorPts?.bare) {
+    await page.cmd("Input.dispatchMouseEvent", { type: "mouseMoved", x: cursorPts.room[0], y: cursorPts.room[1] });
+    hoverRoom = await termCursorClass();
+    await page.cmd("Input.dispatchMouseEvent", { type: "mouseMoved", x: cursorPts.splitter[0], y: cursorPts.splitter[1] });
+    hoverSplit = await termCursorClass();
+    await page.cmd("Input.dispatchMouseEvent", { type: "mouseMoved", x: cursorPts.composer[0], y: cursorPts.composer[1] });
+    hoverComp = await termCursorClass();
+    await page.cmd("Input.dispatchMouseEvent", { type: "mouseMoved", x: cursorPts.bare[0], y: cursorPts.bare[1] });
+    hoverBare = await termCursorClass();
+    await page.eval(`(() => {
+      window.__mrCursorMut = 0;
+      window.__mrCursorObs = new MutationObserver((list) => { window.__mrCursorMut += list.length; });
+      window.__mrCursorObs.observe(document.getElementById('term'), { attributes: true, attributeFilter: ['class'] });
+    })()`);
+    await sleep(250);
+    idleClassMutations = await page.eval(`(() => { window.__mrCursorObs?.disconnect(); return window.__mrCursorMut; })()`);
+    await page.cmd("Input.dispatchMouseEvent", { type: "mouseMoved", x: cursorPts.room[0], y: cursorPts.room[1] });
+    await page.eval(`document.getElementById('term')?.dispatchEvent(new PointerEvent('pointerleave', { pointerType: 'mouse', bubbles: false }))`);
+    hoverLeave = await termCursorClass();
+  }
+  const only = (c, k) => !!c && c.pointer === (k === 'pointer') && c.text === (k === 'text') && c.colResize === (k === 'colResize');
+  ok("?demo: hover cursors switch between pointer, col-resize, text, and default with zero idle class mutations",
+    only(hoverRoom, 'pointer') && only(hoverSplit, 'colResize') && only(hoverComp, 'text') &&
+    only(hoverBare, 'none') && only(hoverLeave, 'none') && idleClassMutations === 0,
+    JSON.stringify({ hoverRoom, hoverSplit, hoverComp, hoverBare, hoverLeave, idleClassMutations }));
+
   // Visible text cursor in the browser grid (CSS class mr-cursor, moves with Left/Right,
   // hides when Help has focus, shows in modal line fields).
   await page.type("abcd");

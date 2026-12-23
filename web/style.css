@@ -75,6 +75,9 @@ body {
   width: var(--vv-width, 100%);
   height: var(--vv-height, 100dvh);
   margin: 0;
+  box-sizing: border-box;
+  padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px)
+    env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -84,6 +87,9 @@ body {
   /* Emoji and CJK, which DejaVu Sans Mono lacks, come from the system's fonts. */
   font-family: "MatrixRatMono", monospace;
   font-size: var(--mr-font-size);
+}
+body.mr-kbd-open {
+  padding-bottom: 0;
 }
 /* A fixed height: ratzilla measures #term only when the window is resized, so nothing
    above it may change its height later. */
@@ -184,6 +190,15 @@ body {
 }
 #term.mr-page-zoomed {
   touch-action: pinch-zoom;
+}
+#term.mr-cursor-pointer {
+  cursor: pointer;
+}
+#term.mr-cursor-text {
+  cursor: text;
+}
+#term.mr-cursor-col-resize {
+  cursor: col-resize;
 }
 /* Browser picture avatars (one <div class="mr-avatar"><img class="mr-avatar-img"></div>
    per active placement) and real pictures (one <canvas class="mr-picture">) over
@@ -814,8 +829,6 @@ body {
   overscroll-behavior: contain;
   padding: 0 10px 10px;
   background: var(--mr-bg);
-  scrollbar-color: var(--mr-outline) transparent;
-  scrollbar-width: thin;
 }
 .mr-ep-section {
   display: block;
@@ -970,7 +983,8 @@ body {
   order: 4;
   border-bottom: 0;
   border-top: 1px solid var(--mr-outline);
-  padding: 5px 6px calc(6px + env(safe-area-inset-bottom, 0px));
+  /* body owns env(safe-area-inset-bottom) when the soft keyboard is closed. */
+  padding: 5px 6px 6px;
 }
 #emoji-overlay.mr-ep-sheet .mr-ep-tab {
   min-height: 40px;
@@ -1189,7 +1203,7 @@ body {
    bleed through. */
 #overlay {
   position: absolute;
-  inset: var(--bar-height) 0 0 0;
+  inset: calc(var(--bar-height) + env(safe-area-inset-top, 0px)) 0 0 0;
   z-index: 10;
   box-sizing: border-box;
   overflow: auto;
@@ -1197,7 +1211,9 @@ body {
   flex-direction: column;
   align-items: center;
   justify-content: safe center;
-  padding: 16px;
+  padding: 16px calc(16px + env(safe-area-inset-right, 0px))
+    calc(16px + env(safe-area-inset-bottom, 0px))
+    calc(16px + env(safe-area-inset-left, 0px));
   text-align: center;
   background: var(--mr-bg);
 }
@@ -1307,6 +1323,112 @@ body {
     padding: 0 16px;
   }
 }
+/* Crisp press feedback on native HTML interactive controls. */
+#bar-reload:active,
+#overlay button:active,
+#video-close:active,
+#video-download:active,
+#field-send:not(:disabled):active,
+#emoji-close:active,
+.mr-ep-tab:active,
+.mr-ep-pack-toggle:active,
+.mr-ep-cell:active,
+.mr-qr-slot:active,
+.mr-qr-more:active {
+  opacity: 0.78;
+}
+@media (prefers-reduced-motion: no-preference) {
+  #bar-reload:active,
+  #overlay button:active,
+  #video-close:active,
+  #video-download:active,
+  #field-send:not(:disabled):active,
+  #emoji-close:active,
+  .mr-ep-tab:active,
+  .mr-ep-pack-toggle:active,
+  .mr-ep-cell:active,
+  .mr-qr-slot:active,
+  .mr-qr-more:active {
+    transform: scale(0.97);
+  }
+}
+/* Theme-aware slim scrollbars across scrollable browser containers. */
+#emoji-scroll,
+#overlay,
+#overlay-note,
+#overlay-draft-text,
+#field-text {
+  scrollbar-width: thin;
+  scrollbar-color: var(--mr-outline) transparent;
+}
+#emoji-scroll::-webkit-scrollbar,
+#overlay::-webkit-scrollbar,
+#overlay-note::-webkit-scrollbar,
+#overlay-draft-text::-webkit-scrollbar,
+#field-text::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+#emoji-scroll::-webkit-scrollbar-track,
+#overlay::-webkit-scrollbar-track,
+#overlay-note::-webkit-scrollbar-track,
+#overlay-draft-text::-webkit-scrollbar-track,
+#field-text::-webkit-scrollbar-track {
+  background: transparent;
+}
+#emoji-scroll::-webkit-scrollbar-thumb,
+#overlay::-webkit-scrollbar-thumb,
+#overlay-note::-webkit-scrollbar-thumb,
+#overlay-draft-text::-webkit-scrollbar-thumb,
+#field-text::-webkit-scrollbar-thumb {
+  background: var(--mr-outline);
+  border-radius: 3px;
+}
+#emoji-scroll::-webkit-scrollbar-thumb:hover,
+#overlay::-webkit-scrollbar-thumb:hover,
+#overlay-note::-webkit-scrollbar-thumb:hover,
+#overlay-draft-text::-webkit-scrollbar-thumb:hover,
+#field-text::-webkit-scrollbar-thumb:hover {
+  background: var(--mr-muted);
+}
+/* Pre-Wasm splash screen: above #term-wrap, below #overlay (10) and .noscript (11). */
+#splash {
+  position: fixed;
+  inset: 0;
+  z-index: 8;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  background: var(--mr-bg);
+  color: var(--mr-fg);
+  pointer-events: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+#splash[hidden] {
+  display: none;
+}
+.mr-splash-mark {
+  font-size: 20px;
+  font-weight: bold;
+  letter-spacing: 0.04em;
+  color: var(--mr-fg);
+}
+.mr-splash-sub {
+  font-size: 13px;
+  color: var(--mr-muted);
+}
 .noscript {
-  padding: 16px;
+  position: fixed;
+  inset: 0;
+  z-index: 11;
+  margin: 0;
+  padding: calc(16px + env(safe-area-inset-top, 0px))
+    calc(16px + env(safe-area-inset-right, 0px))
+    calc(16px + env(safe-area-inset-bottom, 0px))
+    calc(16px + env(safe-area-inset-left, 0px));
+  background: var(--mr-bg);
+  color: var(--mr-fg);
 }

@@ -2088,6 +2088,111 @@ impl App {
         std::mem::take(&mut self.dirty)
     }
 
+    /// Pointer cursor hint for fine-pointer browser hover over `#term`.
+    pub fn cursor_kind_at(&self, col: u16, row: u16) -> CursorHint {
+        let Some(hit) = self.hits.at(col, row) else {
+            return CursorHint::Default;
+        };
+        match hit {
+            HitId::Splitter => CursorHint::ColResize,
+            HitId::ComposerText
+            | HitId::Pane(Pane::Composer)
+            | HitId::RoomFilter
+            | HitId::Input(_) => CursorHint::Text,
+            HitId::Pane(Pane::Sidebar | Pane::Timeline)
+            | HitId::Backdrop
+            | HitId::Overlay
+            | HitId::SavedGap
+            | HitId::Message(_) => CursorHint::Default,
+            HitId::Room(_)
+            | HitId::BarRoom(_)
+            | HitId::Reaction(_, _)
+            | HitId::Link(_, _)
+            | HitId::Field(_)
+            | HitId::InputLabel(_)
+            | HitId::Emoji(_)
+            | HitId::Setting(_, _)
+            | HitId::Button(_)
+            | HitId::Do(_)
+            | HitId::PopupEscape
+            | HitId::Image(_)
+            | HitId::PlayMedia(_)
+            | HitId::NoteButton(_, _)
+            | HitId::CopyCode(_, _)
+            | HitId::Thread(_)
+            | HitId::ReplyQuote(_)
+            | HitId::Attachment(_)
+            | HitId::AttachmentPlay(_)
+            | HitId::Palette(_)
+            | HitId::GlobalSearch(_)
+            | HitId::Complete(_)
+            | HitId::Menu(_)
+            | HitId::KeybindRow(_)
+            | HitId::KeybindBtn(_)
+            | HitId::IgnoredRow(_)
+            | HitId::IgnoredUnignore(_)
+            | HitId::ReportIgnoreToggle
+            | HitId::ReportSubmit
+            | HitId::UserSearchRow(_)
+            | HitId::UserSearchInfo(_)
+            | HitId::Sender(_)
+            | HitId::UserInfoRow(_)
+            | HitId::UserInfoCopy
+            | HitId::UserInfoBanSubmit
+            | HitId::UserInfoRoleOption(_)
+            | HitId::OwnProfileSlot(_)
+            | HitId::PinnedRow(_)
+            | HitId::PinnedUnpin(_)
+            | HitId::ReasonConfirmBtn(_)
+            | HitId::Toast
+            | HitId::ToastDetails
+            | HitId::PollAnswer(_, _)
+            | HitId::PollFormSlot(_)
+            | HitId::PollFormRemove(_)
+            | HitId::PollFormMaxStep(_)
+            | HitId::PollVoteAnswer(_)
+            | HitId::PollVoteBtn(_)
+            | HitId::StickerRow(_)
+            | HitId::StickerPackGlobal
+            | HitId::EmojiPackGlobal(_)
+            | HitId::EmojiCategory(_)
+            | HitId::QuickReact(_)
+            | HitId::QuickReactMore
+            | HitId::DetailsFlip
+            | HitId::DetailsCopy
+            | HitId::DoctorCopy
+            | HitId::CrashNoteView
+            | HitId::CrashNoteCopy
+            | HitId::CrashNoteHide
+            | HitId::CrashNoteClear
+            | HitId::PasteText
+            | HitId::ThreadRow(_)
+            | HitId::ThreadsMore
+            | HitId::ThreadsMine
+            | HitId::GalleryRow(_)
+            | HitId::GalleryMore
+            | HitId::ViewerStep(_)
+            | HitId::ViewerPlay
+            | HitId::Collect(_)
+            | HitId::KeywordRow(_)
+            | HitId::KeywordRemove(_)
+            | HitId::SavedRow(_)
+            | HitId::SavedRemind(_)
+            | HitId::SavedRemove(_)
+            | HitId::ReminderChoice(_)
+            | HitId::ReminderDue
+            | HitId::StatusMentions
+            | HitId::StatusPlayback
+            | HitId::AudioSpeed
+            | HitId::StatusRecording
+            | HitId::StatusUpload
+            | HitId::UpdateReload
+            | HitId::WorkerRestart
+            | HitId::KeyBar(_)
+            | HitId::ComposerSend => CursorHint::Pointer,
+        }
+    }
+
     /// Pane bucket under `(column, row)` for resetting browser wheel fractional remainders
     /// when the pointer moves between panes or into/out of a modal or help screen.
     pub fn scroll_pane_key(&self, column: u16, row: u16) -> u8 {
@@ -17877,6 +17982,16 @@ mod tests {
             "expected KeywordsCmd::Watch re-issued on restart: {kw_cmds:?}"
         );
     }
+}
+
+/// Pointer cursor hint for fine-pointer browser hover over `#term`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CursorHint {
+    #[default]
+    Default,
+    Pointer,
+    Text,
+    ColResize,
 }
 
 /// Step specification for [`App::scroll_at`]: either a discrete terminal wheel notch
