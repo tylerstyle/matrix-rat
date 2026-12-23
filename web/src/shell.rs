@@ -29,8 +29,8 @@ use matrix_rat_engine::engine::{
     PageColors, Paths, Picked, PictureKind, Platform, PlayerEvent, PlayerUpdate,
     PushSubscribeFailure, PushSubscription, ReadyNotices, RecordUpdate, SecretStoreMode, Storage,
     StorageEstimate, SyncStatus, TextKind, UpdateBanner, VideoEvent, VideoUpdate, WorkerOptions,
-    Zeroizing, browser_login_offered, draw,
-    install_syntaxes, interval, set_browser_write_fenced, sleep_until, spawn_with, yield_turn,
+    Zeroizing, browser_login_offered, draw, install_syntaxes, interval, set_browser_write_fenced,
+    sleep_until, spawn_with, yield_turn,
 };
 use ratzilla::CellSized;
 use ratzilla::DomBackend;
