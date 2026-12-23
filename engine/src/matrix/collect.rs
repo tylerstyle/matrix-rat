@@ -3720,7 +3720,7 @@ mod tests {
 
     /// While a flood comes in, each collection opens a timeline as sync brings more:
     /// matrix-sdk-ui 0.19.1 could then hold messages twice, a copy even after newer ones
-    /// (see [`without_repeats`], kept on 0.20.0 as a safety net). What is collected must
+    /// (see [`without_repeats`], kept as a safety net). What is collected must
     /// still be each message once, in the order sent.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs a local homeserver"]
