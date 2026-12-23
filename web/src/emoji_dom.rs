@@ -51,6 +51,7 @@ struct TofuProbe {
     canvas: HtmlCanvasElement,
     ctx: CanvasRenderingContext2d,
     baseline: Option<GlyphProbe>,
+    double_baseline: Option<GlyphProbe>,
     single_em_w: f64,
     cache: HashMap<String, bool>,
 }
@@ -76,17 +77,19 @@ impl TofuProbe {
         ctx.set_font(PROBE_FONT);
         ctx.set_text_align("center");
         ctx.set_text_baseline("middle");
-        let init = render_probe_strip(&ctx, &["😀", "\u{10FFFD}"]);
+        let init = render_probe_strip(&ctx, &["😀", "\u{10FFFD}", "\u{10FFFD}\u{10FFFD}"]);
         let single_em_w = init
             .as_ref()
             .and_then(|v| v.first().copied())
             .filter(|p| p.ink_pixels > 0)
             .map_or(16.0, |p| f64::from(p.max_x.saturating_sub(p.min_x) + 1));
-        let baseline = init.and_then(|v| v.get(1).copied());
+        let baseline = init.as_ref().and_then(|v| v.get(1).copied());
+        let double_baseline = init.and_then(|v| v.get(2).copied());
         Some(Self {
             canvas,
             ctx,
             baseline,
+            double_baseline,
             single_em_w,
             cache: HashMap::new(),
         })
@@ -120,6 +123,7 @@ impl TofuProbe {
                 let hide = emoji::should_hide_glyph(
                     glyph,
                     self.baseline.as_ref(),
+                    self.double_baseline.as_ref(),
                     Some(&sample),
                     self.single_em_w,
                     rendered_w,
@@ -1050,12 +1054,14 @@ impl EmojiOverlay {
                         flat.push(match entry {
                             BrowserEmojiEntry::Unicode {
                                 glyph,
+                                base_glyph,
                                 name,
                                 shortcode,
                                 is_recent,
                             } => BuiltEntryPublic::Unicode {
                                 idx,
                                 glyph: glyph.to_owned(),
+                                base_glyph: base_glyph.to_owned(),
                                 name: name.to_owned(),
                                 shortcode: shortcode.map(str::to_owned),
                                 is_recent,
@@ -1083,12 +1089,14 @@ impl EmojiOverlay {
                             items.push(match entry {
                                 BrowserEmojiEntry::Unicode {
                                     glyph,
+                                    base_glyph,
                                     name,
                                     shortcode,
                                     is_recent,
                                 } => BuiltEntryPublic::Unicode {
                                     idx,
                                     glyph: glyph.to_owned(),
+                                    base_glyph: base_glyph.to_owned(),
                                     name: name.to_owned(),
                                     shortcode: shortcode.map(str::to_owned),
                                     is_recent,
@@ -1145,6 +1153,7 @@ impl EmojiOverlay {
             EmojiFocusAct::None
         };
         let mut sync_visible = false;
+        let mut jumped_to_category = false;
 
         if let (Some(secs), Some(flat)) = (built_sections, built_flat) {
             if !newly_opened {
@@ -1161,6 +1170,7 @@ impl EmojiOverlay {
                 && let Some(cat) = self.pending_jump_category.take()
             {
                 self.jump_to_category(cat);
+                jumped_to_category = true;
             }
             sync_visible = true;
         } else if let Some(updates) = patched_ids {
@@ -1201,6 +1211,9 @@ impl EmojiOverlay {
 
         if newly_opened || self.overlay.hidden() {
             self.overlay.set_hidden(false);
+        }
+        if newly_opened && !jumped_to_category {
+            self.scroll.set_scroll_top(0);
         }
 
         if sync_visible && let Some(indices) = self.sync_visible_emotes(app, true) {
@@ -1308,15 +1321,27 @@ impl EmojiOverlay {
             let mut glyphs: Vec<&str> = Vec::new();
             if is_searching {
                 for item in &flat_items {
-                    if let BuiltEntryPublic::Unicode { glyph, .. } = item {
+                    if let BuiltEntryPublic::Unicode {
+                        glyph, base_glyph, ..
+                    } = item
+                    {
                         glyphs.push(glyph.as_str());
+                        if base_glyph != glyph {
+                            glyphs.push(base_glyph.as_str());
+                        }
                     }
                 }
             } else {
                 for sec in &sections {
                     for item in &sec.items {
-                        if let BuiltEntryPublic::Unicode { glyph, .. } = item {
+                        if let BuiltEntryPublic::Unicode {
+                            glyph, base_glyph, ..
+                        } = item
+                        {
                             glyphs.push(glyph.as_str());
+                            if base_glyph != glyph {
+                                glyphs.push(base_glyph.as_str());
+                            }
                         }
                     }
                 }
@@ -1476,11 +1501,14 @@ impl EmojiOverlay {
         match item.as_kind() {
             EntryKind::Unicode {
                 glyph,
+                base_glyph,
                 name,
                 shortcode,
                 is_recent,
             } => {
-                if self.is_tofu_hidden(glyph) {
+                if self.is_tofu_hidden(glyph)
+                    || (base_glyph != glyph && self.is_tofu_hidden(base_glyph))
+                {
                     return false;
                 }
                 let _ = btn.set_attribute("aria-label", name);
@@ -1848,7 +1876,18 @@ impl EmojiOverlay {
         if visible.is_empty() {
             return None;
         }
-        let cols: isize = if self.last_sheet_mode.get() { 7 } else { 8 };
+        let cols: isize = if self.last_sheet_mode.get() {
+            let grid_w = self
+                .scroll
+                .query_selector(".mr-ep-grid")
+                .ok()
+                .flatten()
+                .map(|g| f64::from(g.client_width()))
+                .unwrap_or(0.0);
+            emoji::sheet_grid_columns(grid_w) as isize
+        } else {
+            8
+        };
         let current = start.unwrap_or(visible[0]);
         let pos = visible.iter().position(|&i| i == current).unwrap_or(0) as isize;
         let next_pos = (pos + dx + dy * cols).clamp(0, (visible.len() - 1) as isize) as usize;
@@ -1898,6 +1937,7 @@ impl EmojiOverlay {
 
     fn close_dom(&self, clear_prev_focus: bool) {
         self.backdrop_down.set(false);
+        self.scroll.set_scroll_top(0);
         self.overlay.set_hidden(true);
         let _ = self
             .overlay
@@ -1992,6 +2032,7 @@ fn offset_top_in(el: &HtmlElement, ancestor: &HtmlElement) -> f64 {
 enum EntryKind<'a> {
     Unicode {
         glyph: &'a str,
+        base_glyph: &'a str,
         name: &'a str,
         shortcode: Option<&'a str>,
         is_recent: bool,
@@ -2029,12 +2070,14 @@ impl EntryLike for BuiltEntryPublic {
         match self {
             Self::Unicode {
                 glyph,
+                base_glyph,
                 name,
                 shortcode,
                 is_recent,
                 ..
             } => EntryKind::Unicode {
                 glyph,
+                base_glyph,
                 name,
                 shortcode: shortcode.as_deref(),
                 is_recent: *is_recent,
@@ -2059,6 +2102,7 @@ enum BuiltEntryPublic {
     Unicode {
         idx: usize,
         glyph: String,
+        base_glyph: String,
         name: String,
         shortcode: Option<String>,
         is_recent: bool,

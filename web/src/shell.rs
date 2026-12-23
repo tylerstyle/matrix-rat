@@ -305,6 +305,9 @@ pub(crate) enum Work {
     Input(InputEvent),
     /// Mirrors a non-collapsed DOM selection (or clears it) in the focused composer.
     ComposerSelection(Option<(usize, usize)>),
+    /// The shell's native text control lost DOM focus: clear active room-filter focus
+    /// without marking the app dirty or forcing a DOM write.
+    ClearRoomFilterActive,
     /// The 250 ms beat: `App::on_tick`.
     Tick,
     /// A search's debounce deadline may have come.
@@ -1957,6 +1960,22 @@ impl Shell {
         }
     }
 
+    /// Clears active room-filter focus after the shell's native text control loses DOM
+    /// focus, skipping queued work when the room filter is not currently active.
+    pub(crate) fn clear_room_filter_active(self: &Rc<Self>) {
+        if self.stopped() {
+            return;
+        }
+        if self
+            .app
+            .try_borrow()
+            .is_ok_and(|app| !app.room_filter_active())
+        {
+            return;
+        }
+        self.run(Work::ClearRoomFilterActive);
+    }
+
     /// Handles a tap on the phone Send block beside the message box: submits the composer
     /// when enabled while preserving soft-keyboard focus state (no blur if open, no
     /// unsolicited open if the timeline was focused).
@@ -2174,6 +2193,7 @@ impl Shell {
             work,
             Work::Input(InputEvent::Edit { .. } | InputEvent::Scroll { .. })
                 | Work::ComposerSelection(_)
+                | Work::ClearRoomFilterActive
                 | Work::Tick
                 | Work::Deadlines
                 | Work::Matrix(_)
@@ -2250,6 +2270,9 @@ impl Shell {
                     }
                 }
                 Work::ComposerSelection(range) => app.set_composer_selection(range),
+                Work::ClearRoomFilterActive => {
+                    let _ = app.clear_room_filter_active();
+                }
                 Work::Tick => app.on_tick(),
                 // Each does its search only if its deadline has come.
                 Work::Deadlines => {
