@@ -66,6 +66,13 @@ impl CryptoHandle {
     ) -> Result<(Client, Self), ClientBuildError> {
         let threads = super::threads::SUPPORT;
         let inner = BaseClient::new(stores, threads, DmRoomDefinition::default());
+        #[cfg_attr(
+            target_family = "wasm",
+            expect(
+                clippy::arc_with_non_send_sync,
+                reason = "the browser runs on one thread; BaseClient holds JS handles that are not Send, while natively the Arc is shared between tasks"
+            )
+        )]
         let ours = Arc::new(inner.clone());
         self.inner = Some(Arc::downgrade(&ours));
         let client = builder
