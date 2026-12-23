@@ -1309,26 +1309,26 @@ impl Flow {
         answers: &mut UnboundedReceiver<Answer>,
     ) -> Result<VerificationRequest, String> {
         // Before anybody is invited: whether there is something to verify at all.
-        let mut identity = identity_of(client, user_id).await?;
+        let mut identity = unless_cancelled(answers, identity_of(client, user_id)).await??;
         let (chat, made) = match client.get_dm_room(user_id) {
             Some(chat) => (chat, false),
-            // Encrypted, marked as direct, and the other person is invited.
-            None => (
-                client
-                    .create_dm(user_id)
-                    .await
-                    .map_err(|err| format!("Could not start a chat with them: {err}"))?,
-                true,
-            ),
+            // Encrypted, marked as direct, and the other person is invited. Not given up
+            // halfway when the user cancels: the chat would be there without its mark. The
+            // popup is closed by then, and nothing more is done.
+            None => match rt::timeout(super::requests::STEP, client.create_dm(user_id)).await {
+                Ok(Ok(chat)) => (chat, true),
+                Ok(Err(err)) => return Err(format!("Could not start a chat with them: {err}")),
+                Err(_) => return Err("Starting a chat with them timed out".to_owned()),
+            },
         };
         if self
             .wait_for_join(client, &chat, user_id, made, answers)
             .await?
         {
             // Some time went by: they may have logged in only now.
-            identity = identity_of(client, user_id).await?;
+            identity = unless_cancelled(answers, identity_of(client, user_id)).await??;
         }
-        know_member(&chat, user_id).await;
+        unless_cancelled(answers, know_member(&chat, user_id)).await?;
         self.show(VerifyStage::Waiting);
         identity
             .request_verification_with_methods(vec![VerificationMethod::SasV1])
@@ -1351,7 +1351,10 @@ impl Flow {
         let began = Instant::now();
         let mut waited = false;
         while began.elapsed() < JOIN_WITHIN {
-            match rt::timeout(super::requests::STEP, membership(chat, user_id)).await {
+            // What is known of up to here is not news after the question.
+            while news.try_recv().is_ok() {}
+            let asked = rt::timeout(super::requests::STEP, membership(chat, user_id));
+            match unless_cancelled(answers, asked).await? {
                 // (The SDK has to know the chat as the one with them, which the sync tells
                 // it: it would make a second one.)
                 Ok(Ok(Some(MembershipState::Join))) => {
@@ -1366,10 +1369,12 @@ impl Flow {
                         self.peer
                     ));
                 }
+                // The server does not show the invitation yet: a second one would be refused.
+                Ok(Ok(None)) if invited => {}
                 // They left the chat, or it is an old one they never were in.
                 Ok(Ok(_)) => {
-                    super::invite::invite_alone(chat, user_id)
-                        .await
+                    unless_cancelled(answers, super::invite::invite_alone(chat, user_id))
+                        .await?
                         .map_err(|err| format!("Could not invite them to your chat: {err}"))?;
                     invited = true;
                 }
@@ -1399,17 +1404,7 @@ impl Flow {
                     () = rt::sleep(JOIN_LOOK_AGAIN) => {}
                 }
             };
-            pin_mut!(pause);
-            loop {
-                tokio::select! {
-                    () = &mut pause => break,
-                    answer = answers.recv() => {
-                        if matches!(answer, None | Some(Answer::Cancel)) {
-                            return Err("You cancelled the verification".to_owned());
-                        }
-                    }
-                }
-            }
+            unless_cancelled(answers, pause).await?;
         }
         Err(format!(
             "{} has not accepted the invitation to your chat yet. Verify them once they are in it.",
@@ -1891,6 +1886,33 @@ const JOIN_WITHIN: Duration = Duration::from_secs(10 * 60);
 /// how often at most when there is.
 const JOIN_LOOK_AGAIN: Duration = Duration::from_secs(10);
 const JOIN_AT_MOST_EVERY: Duration = Duration::from_secs(1);
+/// Before each look at who is in a chat ([`know_member`]): a server may take a moment to
+/// list somebody it was just told to invite.
+const KNOW_MEMBER_PAUSES: [Duration; 3] = [
+    Duration::ZERO,
+    Duration::from_millis(250),
+    Duration::from_secs(1),
+];
+
+/// `work`'s output, or the reason to end as soon as the user cancels: `work` does not even
+/// begin if they already have. (No other answer means anything before the request is out.)
+async fn unless_cancelled<T>(
+    answers: &mut UnboundedReceiver<Answer>,
+    work: impl Future<Output = T>,
+) -> Result<T, String> {
+    pin_mut!(work);
+    loop {
+        tokio::select! {
+            biased;
+            answer = answers.recv() => {
+                if matches!(answer, None | Some(Answer::Cancel)) {
+                    return Err("You cancelled the verification".to_owned());
+                }
+            }
+            done = &mut work => return Ok(done),
+        }
+    }
+}
 
 /// The cryptographic identity of another person as their server has it now, and with it
 /// their devices: the SDK drops the answer of a device it does not know without a word.
@@ -1936,30 +1958,38 @@ async fn membership(
 /// and a list fetched in that moment counts as the whole one. The person missing in it could
 /// read nothing sent there, and would be invited a second time, which the server refuses.
 pub(super) async fn know_member(room: &Room, user_id: &UserId) {
-    for _ in 0..3 {
-        room.mark_members_missing();
-        match rt::timeout(super::requests::STEP, room.sync_members()).await {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => tracing::warn!(
-                why = %crate::logsafe::kind(&err),
-                "could not fetch the members of a direct chat"
-            ),
-            Err(_) => tracing::warn!(
-                why = %crate::logsafe::TIMED_OUT,
-                "could not fetch the members of a direct chat"
-            ),
+    let known = rt::timeout(super::requests::STEP, async {
+        for pause in KNOW_MEMBER_PAUSES {
+            rt::sleep(pause).await;
+            room.mark_members_missing();
+            if let Err(err) = room.sync_members().await {
+                tracing::warn!(
+                    why = %crate::logsafe::kind(&err),
+                    "could not fetch the members of a direct chat"
+                );
+            }
+            if let Ok(Some(member)) = room.get_member_no_sync(user_id).await
+                && matches!(
+                    member.membership(),
+                    MembershipState::Join | MembershipState::Invite
+                )
+            {
+                return true;
+            }
         }
-        if let Ok(Some(member)) = room.get_member_no_sync(user_id).await
-            && matches!(
-                member.membership(),
-                MembershipState::Join | MembershipState::Invite
-            )
-        {
-            return;
-        }
+        false
+    })
+    .await;
+    if known.is_err() {
+        tracing::warn!(
+            why = %crate::logsafe::TIMED_OUT,
+            "could not fetch the members of a direct chat"
+        );
     }
-    // Whoever sends next asks once more.
-    room.mark_members_missing();
+    if !matches!(known, Ok(true)) {
+        // Whoever sends next asks once more.
+        room.mark_members_missing();
+    }
 }
 
 /// Whether asking this account's other devices for message keys can be of use. The SDK
@@ -4184,7 +4214,8 @@ pub(super) mod tests {
     }
 
     /// Alice, who has a chat with Bob: `memberships` says how he stands to it, one after
-    /// the other as the server is asked, the last from then on.
+    /// the other as the server is asked, the last from then on. (`none`: it knows of
+    /// nothing. `never`: no answer.)
     struct AskingBob {
         server: crate::matrix::spaces::fake::Server,
         client: Client,
@@ -4223,8 +4254,14 @@ pub(super) mod tests {
                         .path
                         .ends_with(&format!("/state/m.room.member/{}", inviting::BOB))
                     {
-                        let n = asked.fetch_add(1, Ordering::SeqCst);
-                        json!({ "membership": now(n) })
+                        match now(asked.fetch_add(1, Ordering::SeqCst)) {
+                            "never" => return Some(Reply::Never),
+                            "none" => {
+                                let error = json!({ "errcode": "M_NOT_FOUND", "error": "" });
+                                return Some(Reply::Status(404, error.to_string()));
+                            }
+                            known => json!({ "membership": known }),
+                        }
                     } else if inviting::is_members(request) {
                         let last = asked.load(Ordering::SeqCst).saturating_sub(1);
                         inviting::member_list(&[(fake::ME, "join"), (inviting::BOB, now(last))])
@@ -4330,6 +4367,69 @@ pub(super) mod tests {
         assert!(!asking.verifier.busy());
         assert_eq!(asking.sent(), 0);
         asking.verifier.abandon().await;
+    }
+
+    /// Someone who had left the chat is invited again: once, also while the server does not
+    /// show the invitation yet (it refuses a second one).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn someone_who_left_the_chat_is_invited_once() {
+        let mut asking = AskingBob::start(&["leave", "none", "invite", "join"]).await;
+        assert_eq!(asking.next().await.stage, VerifyStage::Waiting);
+        assert_eq!(asking.next().await.stage, VerifyStage::Invited);
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while asking.sent() == 0 {
+                asking.news().await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("Bob was never asked");
+        let invites = crate::matrix::invite::tests::count(&asking.server, |request| {
+            request.path.ends_with("/invite")
+        });
+        assert_eq!(invites, 1);
+        asking.verifier.abandon().await;
+    }
+
+    /// Cancel counts at once also while the server is being asked something, and nothing
+    /// goes out after it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn nobody_is_asked_after_a_cancel() {
+        use crate::matrix::invite::tests::count;
+
+        let mut asking = AskingBob::start(&["never"]).await;
+        let waiting = asking.next().await;
+        assert_eq!(waiting.stage, VerifyStage::Waiting);
+        let look = |request: &crate::matrix::spaces::fake::Request| {
+            request.path.contains("/state/m.room.member/")
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while count(&asking.server, look) == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the server was not asked about Bob");
+        asking
+            .verifier
+            .handle(VerifyCmd::Answer {
+                flow: waiting.flow,
+                answer: Answer::Cancel,
+            })
+            .await;
+        let ended = asking.next().await.stage;
+        assert!(matches!(ended, VerifyStage::Cancelled { .. }), "{ended:?}");
+        assert_eq!(asking.sent(), 0);
+        assert_eq!(count(&asking.server, |r| r.path.ends_with("/invite")), 0);
+        asking.verifier.abandon().await;
+
+        // What was cancelled already does not begin.
+        let (answers, mut answer_rx) = unbounded_channel();
+        answers.send(Answer::Cancel).unwrap();
+        let mut began = false;
+        let work = async { began = true };
+        assert!(unless_cancelled(&mut answer_rx, work).await.is_err());
+        assert!(!began);
     }
 
     /// Someone there is no chat with yet: the direct chat is made for the verification, and
