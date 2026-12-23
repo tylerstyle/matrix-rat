@@ -4341,12 +4341,12 @@ if (part("field")) {
   await imePage.key("p", "KeyP", 80, 2); // Ctrl-P opens Command palette
   const escPalOpen = await imePage.waitText("Command palette", 3000);
   await imePage.eval(`(() => {
-    const ta = document.getElementById('field-text');
-    ta.focus();
-    ta.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
-    ta.value = 'esc-cmd';
-    ta.dispatchEvent(new CompositionEvent('compositionend', { data: 'esc-cmd', bubbles: true }));
-    ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, cancelable: true, bubbles: true }));
+    const line = document.getElementById('field-line');
+    line.focus();
+    line.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+    line.value = 'esc-cmd';
+    line.dispatchEvent(new CompositionEvent('compositionend', { data: 'esc-cmd', bubbles: true }));
+    line.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, cancelable: true, bubbles: true }));
     return true;
   })()`);
   const escClosed = await imePage.waitGone("Command palette", 3000);
