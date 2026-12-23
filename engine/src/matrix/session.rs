@@ -2842,11 +2842,16 @@ mod tests {
         for file in [&saved, &aside, &pending, &notes] {
             std::fs::write(file, b"{}").unwrap();
         }
+        // What a login by QR code left that was cut short has an account's keys in it.
+        let cut_short = paths.login_store_dir();
+        std::fs::create_dir_all(&cut_short).unwrap();
+        std::fs::write(cut_short.join("db"), b"keys").unwrap();
         let keyring = TestKeyring::default();
         forget_with(&paths, None, &keyring).await;
         assert!(saved.exists() && aside.exists() && pending.exists() && notes.exists());
         clear_with(&paths, None, &keyring).await;
         assert!(saved.exists() && aside.exists() && pending.exists() && notes.exists());
+        assert!(!cut_short.exists());
         assert!(!paths.store_dir().exists());
         assert!(paths.data_dir.join("store.previous").exists());
         assert!(paths.data_dir.join("store.previous.1/store/db").exists());
