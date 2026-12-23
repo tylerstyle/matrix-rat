@@ -94,7 +94,7 @@ release workflow and 375 headless browser checks; 3528 and 99 at 1.8.0, with 51 
 (13 more around a deliberate crash), and 14 fuzz targets run 30 minutes each before the release;
 besides 14 measurements that are run by hand).
 
-**Stack.** `matrix-sdk`, `matrix-sdk-ui` and `matrix-sdk-base` 0.20.1 (0.20.0 up to 1.7.0, 0.19.1 up to 1.0.3),
+**Stack.** `matrix-sdk`, `matrix-sdk-ui` and `matrix-sdk-base` 0.21.0 (0.20.1 in 1.8.0, 0.20.0 up to 1.7.0, 0.19.1 up to 1.0.3),
 and in the browser since 1.5.0 `matrix-sdk-indexeddb` too, all pinned exactly (every
 minor release breaks APIs); `ratatui` 0.30 on `crossterm` 0.29; `tokio`;
 `ratatui-image`, `image` and `imagesize` 0.15.0 for pictures; `comrak` for Markdown; `syntect` (pure-Rust matcher)
@@ -387,7 +387,7 @@ robustness, run as this one was: research, a joint report, a review, a locked pl
   proc-macro reached through matrix-sdk-indexeddb in the browser, so only at build time),
   besides chrono's above; anymap2 left the tree with matrix-sdk 0.20 (it took anymap3).
 - **Loading older messages can panic inside matrix-sdk** (matrix-rust-sdk #5416, "The chunk
-  is not found", still open; not named as fixed in 0.20.0): `matrix::paging::backwards`
+  is not found", still open; not named as fixed in 0.20.0 or 0.21.0): `matrix::paging::backwards`
   makes it a failed load, clears the event caches at most every five minutes, and is the
   only caller of `Timeline::paginate_backwards` (`clippy.toml`). The cause seen on the dev
   homeserver with 0.19.1, all caches cleared at the start of every session of an account
@@ -407,7 +407,7 @@ robustness, run as this one was: research, a joint report, a review, a locked pl
   message twice. Our fix stays as a safety net: 0.20.0 can still apply updates twice when a
   timeline falls more than 32 updates behind (`RecvError::Lagged` reloads the events but keeps
   the old receiver; checked 2026-11-21 on `main` and again in the 0.20.0 source on 2026-11-27,
-  matrix-rust-sdk issue #7533, not named as fixed).
+  matrix-rust-sdk issue #7533; fixed in 0.21.0 by PR #7570).
   Seen once more on 2026-11-23, in the same test on the 1.0.2 release commit: after a flood,
   three messages stood again after forty newer ones, and keeping the later copy in place made
   them the "newest". A server test that collects again and again while 1500 messages come in

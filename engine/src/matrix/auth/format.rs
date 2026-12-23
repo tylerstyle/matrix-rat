@@ -13,10 +13,12 @@
 
 use serde::Deserialize;
 
-/// The form this build keeps a profile in.
-pub(crate) const FORMAT: u32 = 1;
+/// The form this build keeps a profile in. 1: matrix-rat 1.8 (matrix-sdk 0.20). 2: since
+/// 1.9 (matrix-sdk 0.21), whose state store saves an invitation without a time, which
+/// 0.20 cannot read back: one such room and its store does not open.
+pub(crate) const FORMAT: u32 = 2;
 /// The first matrix-rat that keeps it so: what an older one tells the user to use.
-const FORMAT_SINCE: &str = "1.8.0";
+const FORMAT_SINCE: &str = "1.9.0";
 /// A mark longer than this is not ours.
 pub(crate) const MOST: usize = 256;
 
@@ -92,17 +94,28 @@ mod tests {
             read(Some(r#"{"format":0,"since":"1.0.0"}"#)),
             Found::Usable { due: true }
         );
+        // A profile of 1.8: opened, and marked anew after it.
+        assert_eq!(
+            read(Some(r#"{"format":1,"since":"1.8.0"}"#)),
+            Found::Usable { due: true }
+        );
         assert_eq!(read(Some("not json")), Found::Usable { due: true });
-        let newer = read(Some(r#"{"format":2,"since":"2.1.0"}"#));
+        let next = FORMAT + 1;
+        let newer = read(Some(&format!(r#"{{"format":{next},"since":"2.1.0"}}"#)));
         assert_eq!(newer, Found::Newer(Some("2.1.0".to_owned())));
         assert!(newer_reason(Some("2.1.0")).contains("use matrix-rat 2.1.0 or newer"));
         // What it names is only digits and dots: nothing else goes on screen.
         assert_eq!(
-            read(Some(r#"{"format":2,"since":"\u001b[2J evil"}"#)),
+            read(Some(&format!(
+                r#"{{"format":{next},"since":"\u001b[2J evil"}}"#
+            ))),
             Found::Newer(None)
         );
-        assert_eq!(read(Some(r#"{"format":3}"#)), Found::Newer(None));
-        let long = format!(r#"{{"format":2,"since":"{}"}}"#, "9".repeat(400));
+        assert_eq!(
+            read(Some(&format!(r#"{{"format":{next}}}"#))),
+            Found::Newer(None)
+        );
+        let long = format!(r#"{{"format":{next},"since":"{}"}}"#, "9".repeat(400));
         assert_eq!(read(Some(&long)), Found::Usable { due: true });
         assert!(newer_reason(None).contains("use that newer version"));
     }

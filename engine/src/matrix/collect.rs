@@ -911,9 +911,9 @@ where
 
 /// `items` with each event once: matrix-sdk-ui 0.19.1 can hold an event in a live
 /// timeline twice (its builder reads the event cache a second time after subscribing to
-/// it, and what came in between is applied again; fixed in 0.20.0, PR #7284). Kept as a
-/// safety net: a timeline that falls behind its updates can still apply them twice
-/// (matrix-rust-sdk issue #7533, not named as fixed in 0.20.0). The repeated copy lands
+/// it, and what came in between is applied again; fixed in 0.20.0, PR #7284), and one
+/// that fell behind its updates could apply them twice until 0.21.0 (issue #7533, PR
+/// #7570). Kept as a safety net. The repeated copy lands
 /// wherever the replayed update points, which can be after newer events (seen in the
 /// server test while a flood came in: three messages again after forty newer ones).
 /// So each event keeps its first copy's place, as the
@@ -3720,7 +3720,7 @@ mod tests {
 
     /// While a flood comes in, each collection opens a timeline as sync brings more:
     /// matrix-sdk-ui 0.19.1 could then hold messages twice, a copy even after newer ones
-    /// (see [`without_repeats`], kept on 0.20.0 as a safety net). What is collected must
+    /// (see [`without_repeats`], kept as a safety net). What is collected must
     /// still be each message once, in the order sent.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs a local homeserver"]

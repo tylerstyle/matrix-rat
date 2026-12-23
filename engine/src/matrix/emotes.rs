@@ -16,7 +16,7 @@ use matrix_sdk::ruma::events::room::image_pack::RoomImagePackEventContent;
 use matrix_sdk::ruma::events::{GlobalAccountDataEventType, StateEventType, SyncStateEvent};
 use matrix_sdk::ruma::{MxcUri, RoomId};
 use matrix_sdk::{Client, Room, RoomState};
-use matrix_sdk_ui::image_packs::{ImagePack, image_packs};
+use matrix_sdk_ui::image_packs::{ImagePack, available_image_packs};
 use matrix_sdk_ui::spaces::SpaceService;
 use serde_json::Value;
 use tokio::sync::Notify;
@@ -1026,7 +1026,7 @@ async fn load_sdk_packs(
     {
         let mut out: Vec<EmotePack> = match rt::timeout(
             SDK_PACKS_TIMEOUT,
-            image_packs(&room, space_service),
+            available_image_packs(&room, space_service),
         )
         .await
         {
@@ -1105,7 +1105,7 @@ async fn load_sdk_packs(
 }
 
 /// Puts the open room's packs that only the fallback found (`rescued`, sorted) where
-/// `image_packs` puts a room's own packs: after the globally enabled ones and the room's
+/// `available_image_packs` puts a room's own packs: after the globally enabled ones and the room's
 /// others, before the packs of its spaces. A space's pack can reach the store before the
 /// room's own, and the room's shortcodes must still win over its spaces'.
 fn place_rescued(out: &mut Vec<EmotePack>, rescued: Vec<EmotePack>, room_id: &str) {
