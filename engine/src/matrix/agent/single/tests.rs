@@ -928,20 +928,28 @@ async fn an_agent_answers_edits_reacts_reads_back_and_downloads_a_verified_users
         .response
         .event_id;
     // Taken as the person's once the keys are there.
+    let mut seen = None;
     let counts = async {
         loop {
-            if let Ok(payload) = call("read_messages", json!({})).await
-                && let Some(message) = of(&payload, question.as_str())
+            let payload = call("read_messages", json!({})).await;
+            let message = payload
+                .as_ref()
+                .ok()
+                .and_then(|payload| of(payload, question.as_str()));
+            if let Some(message) = &message
                 && message["from_user"] == json!(true)
             {
                 return;
             }
+            seen = Some((payload.err(), message));
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     };
-    tokio::time::timeout(Duration::from_secs(90), counts)
-        .await
-        .expect("the person's message counts as theirs");
+    let counted = tokio::time::timeout(Duration::from_secs(90), counts).await;
+    assert!(
+        counted.is_ok(),
+        "the person's message does not count as theirs: {seen:?}"
+    );
 
     // The answer, and its edit.
     let sent = call(

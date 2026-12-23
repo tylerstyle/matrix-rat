@@ -367,6 +367,10 @@ fn flow_body(
             rows
         }
         VerifyStage::Confirmed => vec![text(format!("Waiting for {other} to confirm…"))],
+        VerifyStage::Saving => vec![
+            text("You both confirmed. Storing it on your server…".to_owned()),
+            muted("Keep matrix-rat open until this is done."),
+        ],
         VerifyStage::Done => {
             let (headline, detail) = match (flow.own, flow.this_device) {
                 (true, true) => (
@@ -407,7 +411,7 @@ fn flow_body(
     };
     let footer = if flow.stage.is_final() && buttons.len() > 1 {
         "Tab move · Enter choose · Esc close"
-    } else if flow.stage.is_final() {
+    } else if flow.stage.is_final() || flow.stage == VerifyStage::Saving {
         "Enter or Esc close"
     } else if flow.stage == VerifyStage::Requested {
         "Tab move · Enter choose · Esc decline"
