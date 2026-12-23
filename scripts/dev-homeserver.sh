@@ -9,6 +9,9 @@
 #   scripts/dev-homeserver.sh tuwunel-2.1    # alias for tuwunel (same 2.1 data folder)
 #   scripts/dev-homeserver.sh tuwunel-oidc   # tuwunel 2.1 with its own login server (OAuth): login by the browser
 #                                            # and by QR code (data in target/dev-homeserver-tuwunel-oidc)
+#   scripts/dev-homeserver.sh continuwuity-oauth
+#                                            # continuwuity, its own login server reachable: the same logins
+#                                            # (data in target/dev-homeserver-continuwuity-oauth)
 #
 # MATRIX_RAT_HOMESERVER selects the server when no argument is given. Each server keeps
 # its own RocksDB directory so one-way schema migrations never collide (Tuwunel 2.1 keeps
@@ -23,6 +26,13 @@ port="${MATRIX_RAT_DEV_PORT:-6167}"
 case "$server" in
   continuwuity)
     dir="$PWD/target/dev-homeserver"
+    pkg="matrix-continuwuity"
+    bin="conduwuit"
+    ;;
+  continuwuity-oauth)
+    # The same server, which always offers OAuth, but by default at https://localhost/,
+    # where nothing answers. In a folder of its own, like Tuwunel's below.
+    dir="$PWD/target/dev-homeserver-continuwuity-oauth"
     pkg="matrix-continuwuity"
     bin="conduwuit"
     ;;
@@ -41,7 +51,7 @@ case "$server" in
     bin="tuwunel"
     ;;
   *)
-    echo "usage: $(basename "$0") [continuwuity|tuwunel|tuwunel-2.1|tuwunel-oidc]" >&2
+    echo "usage: $(basename "$0") [continuwuity|continuwuity-oauth|tuwunel|tuwunel-2.1|tuwunel-oidc]" >&2
     exit 2
     ;;
 esac
@@ -92,6 +102,18 @@ burst_count = 0
 [global.rate_limiting.login.failed]
 per_second = 0
 burst_count = 0
+CONF
+fi
+
+if [ "$server" = "continuwuity-oauth" ]; then
+  # Two devices that wait for each other ask once a second each, and its default is 30
+  # requests a minute for all of an address: a few codes in a row end with a 429.
+  echo "unauthenticated_request_ratelimit = 100000" >> "$dir/config.toml"
+  # The address its login server gives out: one that browsers and clients reach it by.
+  cat >> "$dir/config.toml" <<CONF
+
+[global.well_known]
+client = "http://localhost:$port"
 CONF
 fi
 

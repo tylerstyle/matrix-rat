@@ -143,7 +143,7 @@ impl Refusal {
 /// Why it ended without a new device. What became of the device: [`end_outcome`].
 pub fn end_words(end: GrantEnd) -> &'static str {
     match end {
-        GrantEnd::Expired => "The code has expired: it works for about ten minutes.",
+        GrantEnd::Expired => "The code has expired: a server keeps it for a few minutes only.",
         GrantEnd::WrongDigits => {
             "Those were not the digits of the device that scanned the code, so this was \
              stopped. Somebody else may have scanned your code. If \
@@ -170,6 +170,11 @@ pub fn end_words(end: GrantEnd) -> &'static str {
              on how. An update of that app may help."
         }
         GrantEnd::Unreachable => "The server could not be reached, or did not answer in time.",
+        GrantEnd::TooManyRequests => {
+            "The server takes only so many requests a minute, and waiting for the other \
+             device used them up. Wait a minute, have that device ready to scan, then make \
+             a new code."
+        }
         GrantEnd::Failed => "That did not work.",
     }
 }
@@ -191,6 +196,7 @@ pub fn end_outcome(end: GrantEnd, approvable: bool) -> Option<&'static str> {
         | GrantEnd::CancelledThere
         | GrantEnd::NoCommonWay
         | GrantEnd::Unreachable
+        | GrantEnd::TooManyRequests
         | GrantEnd::Failed => Some(if approvable {
             MAY_STILL_COME
         } else {

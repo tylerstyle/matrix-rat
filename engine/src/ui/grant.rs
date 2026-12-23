@@ -193,7 +193,7 @@ fn draw_code_step(frame: &mut Frame, app: &mut App, area: Rect, code: &Modules) 
          your account.",
         Role::Error,
     );
-    say("It works for about ten minutes.", Role::Muted);
+    say("It works for a few minutes only.", Role::Muted);
     // The way out is always there: the button, and in the whole screen the hint that
     // else stands in the popup's border.
     let hint = u16::from(place.frame.is_none());
