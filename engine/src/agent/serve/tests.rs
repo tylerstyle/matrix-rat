@@ -608,18 +608,20 @@ async fn what_a_client_says_in_the_middle_of_a_download_ends_it() {
     assert_eq!(raw.hear().await, Read::Eof);
     assert!(world.fetched().is_empty());
 
-    // While the file is on its way.
+    // While the file is on its way: a request, and less than a line.
     world.slow_files(true);
-    let mut raw = wanting(&world, "$p").await;
-    world
-        .until("the file is asked for", |world| world.fetched().len() == 1)
-        .await;
-    raw.say(r#"{"op":"send","room":"Agents","text":"now"}"#)
-        .await;
-    assert_eq!(raw.hear().await, Read::Eof);
-    world
-        .until("it is given up", |world| world.given_up() == 1)
-        .await;
+    let request = b"{\"op\":\"send\",\"room\":\"Agents\",\"text\":\"now\"}\n";
+    for (n, said) in [(1, &request[..]), (2, b"x")] {
+        let mut raw = wanting(&world, "$p").await;
+        world
+            .until("the file is asked for", |world| world.fetched().len() == n)
+            .await;
+        raw.give(said).await;
+        assert_eq!(raw.hear().await, Read::Eof);
+        world
+            .until("it is given up", |world| world.given_up() == n)
+            .await;
+    }
     assert!(world.sent().is_empty());
     world.stop().await;
 }

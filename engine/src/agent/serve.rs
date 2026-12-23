@@ -1789,7 +1789,7 @@ where
     // all, stops the transfer.
     let fetched = tokio::select! {
         fetched = hub.fetch(file, until) => fetched,
-        _ = lines.next(None, None) => return false,
+        () = lines.stirs() => return false,
     };
     let Transfer { bytes, place } = match fetched {
         Ok(transfer) => transfer,
@@ -1813,7 +1813,7 @@ where
     let handed = tokio::select! {
         // Out of time half-way: the connection ends, which says that this is no file.
         handed = tokio::time::timeout_at(until, hand_over) => handed.unwrap_or(false),
-        _ = lines.next(None, None) => false,
+        () = lines.stirs() => false,
     };
     drop(place);
     handed
