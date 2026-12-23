@@ -1850,6 +1850,7 @@ mod tests {
             size: Some(10),
             mime: None,
             sticker: false,
+            blurhash: None,
         });
         assert!(app.images.viewer_open());
         app.on_event(key(KeyCode::Esc));

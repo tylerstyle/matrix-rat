@@ -491,6 +491,12 @@ impl Theme {
         }
     }
 
+    /// Whether there are colours at all (`NO_COLOR` is not set): without them a picture
+    /// made of coloured cells says nothing.
+    pub fn has_colors(&self) -> bool {
+        !self.no_color
+    }
+
     /// Whether RGB colours pass through unchanged (neither `NO_COLOR` nor 256-colour
     /// downgrade is active).
     #[cfg(any(not(target_family = "wasm"), test))]

@@ -4133,6 +4133,7 @@ mod tests {
             size: Some(2_200_000),
             mime: Some("image/png".into()),
             sticker: false,
+            blurhash: None,
         };
         let photo_12mp_no_thumb = ImageInfo {
             key: "mxc://example.org/12mp".into(),
@@ -5762,6 +5763,7 @@ mod tests {
             dimensions: Some((100, 100)),
             mime: Some("image/png".to_owned()),
             sticker: false,
+            blurhash: None,
             source: ImageSource::Matrix(Box::new(crate::model::MediaRef {
                 full: matrix_sdk::ruma::events::room::MediaSource::Plain(
                     "mxc://example.org/busy-pic".into(),
