@@ -1683,7 +1683,7 @@ fn pointer_move(
         }
         return;
     }
-    if event.pointer_type() == "mouse" && held.get().is_none() {
+    if !is_touch(event) && held.get().is_none() {
         if shell.emoji_interactive() || shell.video_interactive() {
             shell.reset_hover_cursor();
         } else if let Some(cell) = shell

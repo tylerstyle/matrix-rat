@@ -1649,7 +1649,7 @@ function runScaffold({
     return el;
   };
   const ids = [
-    "bar", "bar-update", "bar-update-text", "bar-reload",
+    "bar", "bar-update", "bar-update-text", "bar-reload", "splash",
     "field", "field-text", "field-line", "field-secret",
     "video-overlay", "video-player",
     "overlay", "overlay-text", "overlay-note", "overlay-hint",
@@ -2069,6 +2069,7 @@ async function checkRegisterStop() {
   byId("field-secret").value = "TOP_SECRET_RECOVERY_KEY";
   byId("field-secret").focus();
   byId("video-overlay").hidden = false;
+  byId("splash").hidden = false;
 
   // Register a simulated dead-Wasm beforeunload handler that would prompt if invoked.
   let wasmBeforeUnloadCalled = false;
@@ -2098,6 +2099,7 @@ async function checkRegisterStop() {
   assert.strictEqual(byId("field").classList.contains("mr-field-overlay"), false);
   assert.strictEqual(byId("video-player").paused, true);
   assert.strictEqual(byId("video-overlay").hidden, true);
+  assert.strictEqual(byId("splash").hidden, true);
   assert.strictEqual(windowObj.onbeforeunload, null);
 
   // Capture-phase beforeunload guard blocks the dead Wasm handler from prompting.

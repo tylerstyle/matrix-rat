@@ -1719,7 +1719,8 @@ if (part("demo")) {
       colResize: !!c?.contains('mr-cursor-col-resize'),
     };
   })()`);
-  let hoverRoom = null, hoverSplit = null, hoverComp = null, hoverBare = null, hoverLeave = null, idleClassMutations = -1;
+  let hoverRoom = null, hoverSplit = null, hoverComp = null, hoverBare = null, hoverLeave = null,
+    hoverUnderPopup = null, hoverAfterPopup = null, idleClassMutations = -1;
   if (cursorPts?.room && cursorPts?.splitter && cursorPts?.composer && cursorPts?.bare) {
     await page.cmd("Input.dispatchMouseEvent", { type: "mouseMoved", x: cursorPts.room[0], y: cursorPts.room[1] });
     hoverRoom = await termCursorClass();
@@ -1737,14 +1738,24 @@ if (part("demo")) {
     await sleep(250);
     idleClassMutations = await page.eval(`(() => { window.__mrCursorObs?.disconnect(); return window.__mrCursorMut; })()`);
     await page.cmd("Input.dispatchMouseEvent", { type: "mouseMoved", x: cursorPts.room[0], y: cursorPts.room[1] });
+    // Opening and closing Help with keys updates hover cursor without moving the pointer.
+    await page.key("F1", "F1", 112);
+    await page.waitText("This help");
+    await sleep(80);
+    hoverUnderPopup = await termCursorClass();
+    await page.key("Escape", "Escape", 27);
+    await page.waitGone("This help");
+    await sleep(80);
+    hoverAfterPopup = await termCursorClass();
     await page.eval(`document.getElementById('term')?.dispatchEvent(new PointerEvent('pointerleave', { pointerType: 'mouse', bubbles: false }))`);
     hoverLeave = await termCursorClass();
   }
   const only = (c, k) => !!c && c.pointer === (k === 'pointer') && c.text === (k === 'text') && c.colResize === (k === 'colResize');
-  ok("?demo: hover cursors switch between pointer, col-resize, text, and default with zero idle class mutations",
+  ok("?demo: hover cursors switch between pointer, col-resize, text, and default with zero idle class mutations and update under a resting pointer",
     only(hoverRoom, 'pointer') && only(hoverSplit, 'colResize') && only(hoverComp, 'text') &&
-    only(hoverBare, 'none') && only(hoverLeave, 'none') && idleClassMutations === 0,
-    JSON.stringify({ hoverRoom, hoverSplit, hoverComp, hoverBare, hoverLeave, idleClassMutations }));
+    only(hoverBare, 'none') && only(hoverUnderPopup, 'none') && only(hoverAfterPopup, 'pointer') &&
+    only(hoverLeave, 'none') && idleClassMutations === 0,
+    JSON.stringify({ hoverRoom, hoverSplit, hoverComp, hoverBare, hoverUnderPopup, hoverAfterPopup, hoverLeave, idleClassMutations }));
 
   // Visible text cursor in the browser grid (CSS class mr-cursor, moves with Left/Right,
   // hides when Help has focus, shows in modal line fields).
@@ -3667,6 +3678,100 @@ if (part("viewport")) {
     narrowKb.enterWidth === narrowKb.arrowWidths[0] && narrowKb.submit === null &&
     narrowSb.visible && narrowSb.widthCells === 6 && narrowSb.heightRows === 3,
     `${sizeNote(narrowG)}, line=${JSON.stringify(narrowKb.line)}, arrows=${JSON.stringify(narrowKb.arrowWidths)}/${JSON.stringify(narrowKb.arrowGaps)}, sendBlock=${narrowSb.widthCells}x${narrowSb.heightRows}`);
+
+  // Safe-area insets (Emulation.setSafeAreaInsetsOverride): #term lies inside the insets,
+  // #bar and #overlay clear the top/side/bottom insets, #field.mr-field-overlay stays on
+  // the composer's grid cells, and tapping a room still selects the right room.
+  const safePage = await Page.open("viewport-safe-area", null, 390, 844);
+  try {
+    let insetErr = null;
+    try {
+      await safePage.cmd("Emulation.setSafeAreaInsetsOverride", {
+        insets: { top: 24, bottom: 20, left: 12, right: 12 },
+      });
+    } catch (err) {
+      insetErr = err?.message || String(err);
+    }
+    if (insetErr) {
+      ok("safe-area insets: Emulation.setSafeAreaInsetsOverride supported", false, insetErr);
+    } else {
+      await safePage.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, configuration: "mobile", maxTouchPoints: 2 });
+      await safePage.size(390, 844, true);
+      await safePage.navigate(demoUrl);
+      await safePage.waitFor((t) => t.includes("3 Message") || t.includes("📎"), "demo drawn with safe-area insets");
+      const sg = await safePage.waitGeometry((x) => x.rows > 20 && fits(x));
+      await sleep(80);
+      const safeLayout = await safePage.eval(`(() => {
+        const iw = window.innerWidth;
+        const ih = window.innerHeight;
+        const term = document.getElementById('term').getBoundingClientRect();
+        const bar = document.getElementById('bar');
+        const ov = document.getElementById('overlay');
+        const prevBarHidden = bar.hidden;
+        const prevOvHidden = ov.hidden;
+        bar.hidden = false;
+        ov.hidden = false;
+        const barRect = bar.getBoundingClientRect();
+        const ovRect = ov.getBoundingClientRect();
+        const ovCs = getComputedStyle(ov);
+        const pad = {
+          top: parseFloat(ovCs.paddingTop) || 0,
+          right: parseFloat(ovCs.paddingRight) || 0,
+          bottom: parseFloat(ovCs.paddingBottom) || 0,
+          left: parseFloat(ovCs.paddingLeft) || 0,
+        };
+        bar.hidden = prevBarHidden;
+        ov.hidden = prevOvHidden;
+        return {
+          iw, ih,
+          term: { left: term.left, top: term.top, right: term.right, bottom: term.bottom },
+          barTop: barRect.top,
+          barBottom: barRect.bottom,
+          barHeight: barRect.height,
+          ovTop: ovRect.top,
+          pad,
+        };
+      })()`);
+      const safeFld = (await safePage.fieldState()).rect;
+      const safeCells = await composerCellsRect(safePage);
+      const safeErr = rectErr(safeFld, safeCells);
+
+      await safePage.size(900, 600, true);
+      const wideG = await safePage.waitGeometry((x) => x.columns >= 60 && fits(x));
+      await safePage.waitFor((t) => t.includes(" design") && t.includes(" rust"), "sidebar rooms visible under safe-area insets");
+      await sleep(80);
+      const topBefore = (await safePage.text()).split("\n")[0] || "";
+      const targetName = topBefore.includes("#design") ? "rust" : "design";
+      const targetPt = await safePage.find(` ${targetName}`, 0, 28);
+      if (targetPt) await safePage.tap(targetPt[0] + wideG.cellW, targetPt[1], 7);
+      const tappedRight = !!targetPt && (await safePage.waitFor(
+        (t) => (t.split("\n")[0] || "").includes(`#${targetName}`),
+        `#${targetName} opened under safe-area insets`,
+        5000,
+      ));
+      const wideTerm = await safePage.geometry();
+      const termInside =
+        safeLayout.term.left >= 11.5 &&
+        safeLayout.term.top >= 23.5 &&
+        safeLayout.term.right <= safeLayout.iw - 11.5 &&
+        safeLayout.term.bottom <= safeLayout.ih - 19.5;
+      const overlayClear =
+        safeLayout.barTop >= 23.5 &&
+        safeLayout.ovTop >= safeLayout.barBottom - 0.5 &&
+        safeLayout.ovTop >= safeLayout.barHeight + 23.5 &&
+        safeLayout.pad.left >= 27.5 &&
+        safeLayout.pad.right >= 27.5 &&
+        safeLayout.pad.bottom >= 35.5;
+      ok("safe-area insets: #term, #bar, #overlay, overlay #field, and room taps respect insets",
+        fits(sg) && termInside && overlayClear && safeErr <= 2.0 && fits(wideTerm) && tappedRight,
+        JSON.stringify({ safeLayout, safeErr: Number(safeErr.toFixed(2)), targetName, tappedRight }));
+    }
+  } finally {
+    await safePage.cmd("Emulation.setSafeAreaInsetsOverride", {
+      insets: { top: 0, bottom: 0, left: 0, right: 0 },
+    }).catch(() => {});
+    await safePage.close().catch(() => {});
+  }
 }
 
 // --- 2d. Invisible phone overlay field & mr.text_field=always (Task 129 / step 15) ---
@@ -17905,6 +18010,65 @@ if (part("crash-note")) {
       "non-blocking crash pill on login screen", 10000);
     ok("crash-note: non-demo startup surfaces status pill without hijacking the Login modal",
       loginShown && pillOnLogin);
+
+    // 4b. Failed Wasm load hides #splash and shows unobstructed #bar + #overlay.
+    const noWasmPage = await Page.open("crash-note-no-wasm", null, 1280, 800);
+    const wasmBlocked = [];
+    const onWasmPaused = (params) => {
+      const pathname = new URL(params.request.url).pathname;
+      wasmBlocked.push(pathname);
+      expectedFailures.push({ path: pathname, status: 503 });
+      noWasmPage.cmd("Fetch.fulfillRequest", {
+        requestId: params.requestId,
+        responseCode: 503,
+        responseHeaders: [{ name: "Content-Type", value: "text/plain" }],
+        body: "",
+      }).catch(() => {});
+    };
+    const fetchEntry = {
+      method: "Fetch.requestPaused",
+      predicate: (data) => data.sessionId === noWasmPage.sessionId,
+      resolve: (params) => {
+        onWasmPaused(params);
+        eventListeners.push(fetchEntry);
+      },
+    };
+    try {
+      await noWasmPage.cmd("Fetch.enable", { patterns: [{ urlPattern: "*.wasm*" }] });
+      eventListeners.push(fetchEntry);
+      await noWasmPage.navigate(pageUrl);
+      const overlayShown = await (async () => {
+        const end = Date.now() + 15000;
+        while (Date.now() < end) {
+          const shown = await noWasmPage.eval("!document.getElementById('overlay')?.hidden").catch(() => false);
+          if (shown) return true;
+          await sleep(100);
+        }
+        return false;
+      })();
+      const noWasmState = await noWasmPage.eval(`(() => {
+        const splash = document.getElementById('splash');
+        const bar = document.getElementById('bar');
+        const br = bar ? bar.getBoundingClientRect() : null;
+        const hit = br && br.width > 0 && br.height > 0
+          ? document.elementFromPoint(br.left + br.width / 2, br.top + br.height / 2)
+          : null;
+        return {
+          splashHidden: !!splash && splash.hidden === true,
+          barHidden: !bar || bar.hidden === true,
+          barUnobstructed: !!hit && !!bar && (hit === bar || bar.contains(hit)),
+          hitId: hit?.id ?? hit?.tagName ?? '',
+        };
+      })()`);
+      ok("crash-note: failed Wasm load hides #splash and leaves #bar visible and unobstructed",
+        wasmBlocked.length > 0 && overlayShown && noWasmState.splashHidden &&
+        !noWasmState.barHidden && noWasmState.barUnobstructed,
+        JSON.stringify({ wasmBlocked: wasmBlocked.length, overlayShown, ...noWasmState }));
+    } finally {
+      const idx = eventListeners.indexOf(fetchEntry);
+      if (idx >= 0) eventListeners.splice(idx, 1);
+      await noWasmPage.close().catch(() => {});
+    }
   } finally {
     await page.close().catch(() => {});
   }

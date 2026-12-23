@@ -1007,6 +1007,8 @@ pub struct App {
     startup_room_wait: Duration,
     /// True once at least one `MatrixEvent::Rooms` list was received in this session.
     rooms_received: bool,
+    /// True once `MatrixEvent::CaughtUp` arrived in this session (or in `App::demo()`).
+    caught_up: bool,
     /// Matrix user IDs currently ignored by this account (`m.ignored_user_list`).
     pub(crate) ignored_users: std::collections::BTreeSet<String>,
     /// Monotonic counter for active/debounced user directory searches.
@@ -1362,6 +1364,7 @@ impl App {
         );
         // Not the machine's own folder, so screens look the same everywhere.
         app.download_dir = "~/Downloads".to_owned();
+        app.caught_up = true;
         app
     }
 
@@ -1536,6 +1539,7 @@ impl App {
                 Duration::from_secs(4)
             },
             rooms_received: false,
+            caught_up: false,
             ignored_users: std::collections::BTreeSet::new(),
             user_search_gen: 0,
             user_search_debounce: None,
@@ -2104,11 +2108,17 @@ impl App {
             | HitId::Overlay
             | HitId::SavedGap
             | HitId::Message(_) => CursorHint::Default,
+            HitId::Field(_) => {
+                if matches!(&self.modal, Some(Modal::Login(form)) if form.busy.is_some()) {
+                    CursorHint::Default
+                } else {
+                    CursorHint::Pointer
+                }
+            }
             HitId::Room(_)
             | HitId::BarRoom(_)
             | HitId::Reaction(_, _)
             | HitId::Link(_, _)
-            | HitId::Field(_)
             | HitId::InputLabel(_)
             | HitId::Emoji(_)
             | HitId::Setting(_, _)
@@ -2583,6 +2593,19 @@ impl App {
     /// Whether the session has ended (logged out or waiting on the login/reauth form).
     pub fn is_logged_out(&self) -> bool {
         self.logged_out
+    }
+
+    /// Whether a logged-in account with no rooms yet is still waiting for the worker's
+    /// first server answer (`MatrixEvent::CaughtUp`).
+    pub(crate) fn initial_sync_pending(&self) -> bool {
+        self.rooms.is_empty()
+            && !self.is_logged_out()
+            && self.user_id.is_some()
+            && !self.caught_up
+            && !matches!(
+                self.sync,
+                Some(SyncStatus::Offline | SyncStatus::Error(_) | SyncStatus::Stopped)
+            )
     }
 
     /// Asks the Matrix worker to wake or restart sync when returning from background or
@@ -4149,6 +4172,7 @@ impl App {
         self.pending_jump = None;
         self.pending_date_jump = None;
         self.rooms_received = false;
+        self.caught_up = false;
         self.search_gen += 1;
         // The next session's worker says again how far its fetch is.
         self.history_run = crate::matrix::HistoryRun::Off;
@@ -6909,6 +6933,7 @@ impl App {
             }
             MatrixEvent::LoggedOut => {
                 self.composer.set_selection(None);
+                self.caught_up = false;
                 self.forget_what_the_account_kept();
                 // The SDK holds the stores open until the page goes: the next start
                 // deletes them.
@@ -7040,6 +7065,7 @@ impl App {
                 self.user_id = Some(user_id);
                 self.send_matrix(MatrixCmd::Previews(self.room_previews));
                 self.logged_out = false;
+                self.caught_up = false;
                 self.session_started = Some(Instant::now());
                 self.unread.session_begins();
                 self.discover_push();
@@ -7049,7 +7075,10 @@ impl App {
                 }
                 self.maybe_open_startup_target();
             }
-            MatrixEvent::CaughtUp => self.unread.caught_up(),
+            MatrixEvent::CaughtUp => {
+                self.caught_up = true;
+                self.unread.caught_up();
+            }
             MatrixEvent::SyncTrouble(trouble) => self.sync_trouble = Some(trouble),
             MatrixEvent::Sync(status) => {
                 self.sync = Some(status);

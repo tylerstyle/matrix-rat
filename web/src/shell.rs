@@ -473,6 +473,8 @@ pub(crate) struct Shell {
     cached_grid: Cell<Option<pointer::Grid>>,
     /// Last hover cursor hint applied to `#term` (`mr-cursor-*`).
     last_cursor: Cell<CursorHint>,
+    /// Last hovered grid cell under a non-touch pointer, re-evaluated on `draw()`.
+    last_hover_cell: Cell<Option<(u16, u16)>>,
     /// Work that came while other work was under way.
     queue: RefCell<VecDeque<(Work, GestureFocus)>>,
     /// Work is under way (a listener's, or a frame's): new work waits in the queue.
@@ -767,6 +769,7 @@ impl Shell {
             cell_metrics: Cell::new(Some(initial_cell)),
             cached_grid: Cell::new(None),
             last_cursor: Cell::new(CursorHint::Default),
+            last_hover_cell: Cell::new(None),
             queue: RefCell::new(VecDeque::new()),
             busy: Cell::new(false),
             frame_asked: Cell::new(false),
@@ -2608,7 +2611,9 @@ impl Shell {
             )
         });
         if video_interactive || self.emoji_interactive() {
-            self.set_term_cursor(CursorHint::Default);
+            self.reset_hover_cursor();
+        } else if let Some((col, row)) = self.last_hover_cell.get() {
+            self.set_term_cursor(app.cursor_kind_at(col, row));
         }
         self.sync_overlay_rect_for(
             app.text_focus_rect(),
@@ -3244,7 +3249,7 @@ impl Shell {
         files_dom::revoke_pending_downloads();
         service_worker::set_listener(None);
         dom::show_bar(true);
-        self.set_term_cursor(CursorHint::Default);
+        self.reset_hover_cursor();
         self.cached_grid.set(None);
         dom::sync_grid_cursor(&mut self.cursor_el.borrow_mut(), None);
         self.dpr_watch.clear();
@@ -3372,7 +3377,11 @@ impl Shell {
     /// Updates `#term`'s hover cursor class for grid cell `(col, row)` only when the hint
     /// changes (zero DOM writes on steady hover; skips while busy to avoid borrow panics).
     pub(crate) fn update_hover_cursor(&self, col: u16, row: u16) {
-        if self.stopped() || self.busy.get() {
+        if self.stopped() {
+            return;
+        }
+        self.last_hover_cell.set(Some((col, row)));
+        if self.busy.get() {
             return;
         }
         let Ok(app) = self.app.try_borrow() else {
@@ -3383,8 +3392,9 @@ impl Shell {
         self.set_term_cursor(hint);
     }
 
-    /// Resets `#term`'s hover cursor class to the default arrow.
+    /// Resets `#term`'s hover cursor class to the default arrow and clears the resting cell.
     pub(crate) fn reset_hover_cursor(&self) {
+        self.last_hover_cell.set(None);
         self.set_term_cursor(CursorHint::Default);
     }
 

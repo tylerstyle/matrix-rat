@@ -2166,10 +2166,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup: Option<Rect>) {
         let inner = block.inner(area);
         frame.render_widget(block, area);
         app.hits.add(area, HitId::Pane(Pane::Timeline));
-        let text = if app.rooms.is_empty()
-            && !app.is_logged_out()
-            && matches!(app.sync, Some(crate::matrix::SyncStatus::Connecting))
-        {
+        let text = if app.initial_sync_pending() {
             " Connecting…"
         } else {
             " No rooms yet."
