@@ -158,11 +158,13 @@ fn scans(
     let (show, shown) = unbounded_channel();
     let data = QrCodeData::from_bytes(code).expect("the code holds a login");
     let (phone, goes_on) = (phone.clone(), goes_on.clone());
+    // One task for both: a scan that is given up is not to wait for `goes_on` any more,
+    // and take what is meant for the next one.
     let task = tokio::spawn(async move {
         let oauth = phone.oauth();
         let grant = oauth.grant_login_with_qr_code().scan(&data);
         let mut progress = Box::pin(grant.subscribe_to_progress());
-        let watching = tokio::spawn(async move {
+        let watching = async move {
             while let Some(news) = progress.next().await {
                 match news {
                     GrantLoginProgress::EstablishingSecureChannel(QrProgress { check_code }) => {
@@ -181,10 +183,12 @@ fn scans(
                     | GrantLoginProgress::Done => {}
                 }
             }
-        });
-        let ended = grant.await;
-        watching.abort();
-        ended
+            std::future::pending().await
+        };
+        tokio::select! {
+            ended = grant => ended,
+            () = watching => unreachable!("it only watches"),
+        }
     });
     (shown, task)
 }
@@ -262,7 +266,8 @@ async fn up_to_the_approval(
 }
 
 /// Waits until the session here is verified and has all keys. On the way nothing comes
-/// that makes the app ask for the recovery key or offer to set recovery up.
+/// that makes the app ask for the recovery key or offer to set recovery up. A login that
+/// ends instead is named at once.
 async fn has_everything(events: &mut MatrixEventRx) {
     let (mut logged_in, mut asks) = (false, false);
     let mut states = Vec::new();
@@ -271,6 +276,10 @@ async fn has_everything(events: &mut MatrixEventRx) {
             logged_in = true;
             false
         }
+        MatrixEvent::LoginQr {
+            step: step @ QrLoginStep::Ended { .. },
+            ..
+        } => panic!("no session: {step:?}"),
         MatrixEvent::Recovery(RecoveryStatus::NeedsKey)
         | MatrixEvent::Devices(DevicesEvent::RecoveryHint) => {
             asks = true;
