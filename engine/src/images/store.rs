@@ -133,6 +133,45 @@ pub struct Encoded {
     drawn: u64,
 }
 
+/// `pixels` scaled to fit `size` cells, and padded with transparency: exactly as many
+/// pixels as those cells cover.
+#[cfg(not(target_family = "wasm"))]
+pub(super) fn fit_to_cells(
+    pixels: &DynamicImage,
+    size: (u16, u16),
+    font: (u16, u16),
+) -> DynamicImage {
+    Resize::Fit(Some(FilterType::Triangle)).resize(
+        pixels,
+        FontSize::new(font.0, font.1),
+        Size::new(size.0, size.1),
+        None,
+    )
+}
+
+/// What kitty's protocol sends for a picture that already has the pixels of its cells
+/// (see [`fit_to_cells`]).
+#[cfg(not(target_family = "wasm"))]
+pub(super) fn encode_fitted(
+    fitted: DynamicImage,
+    size: (u16, u16),
+    kitty_id: u32,
+    compress: bool,
+) -> Option<Encoded> {
+    let compress = compress && fitted.width() * fitted.height() > COMPRESS_ABOVE;
+    let bytes = fitted.as_bytes().len() / 3 * 4;
+    let cells = Size::new(size.0, size.1);
+    let kitty = Kitty::new(fitted, cells, kitty_id, false, compress, false).ok()?;
+    Some(Encoded {
+        size,
+        protocol: SlicedProtocol::Kitty(kitty),
+        kitty_id: Some(kitty_id),
+        shown: false,
+        bytes,
+        drawn: 0,
+    })
+}
+
 /// Turns pixels into what the terminal draws. `None` if pictures are off or the
 /// encoding failed.
 #[cfg(not(target_family = "wasm"))]
@@ -142,26 +181,13 @@ fn encode(
     graphics: Graphics,
     kitty_id: u32,
 ) -> Option<Encoded> {
-    let cells = Size::new(size.0, size.1);
     match graphics.protocol? {
-        Protocol::Kitty { compress } => {
-            let font = FontSize::new(graphics.font.0, graphics.font.1);
-            // Exactly as many pixels as the cells cover, padded with transparency.
-            let fitted = Resize::Fit(Some(FilterType::Triangle)).resize(pixels, font, cells, None);
-            let compress = compress && fitted.width() * fitted.height() > COMPRESS_ABOVE;
-            let bytes = fitted.as_bytes().len() / 3 * 4;
-            let kitty = Kitty::new(fitted, cells, kitty_id, false, compress, false).ok()?;
-            Some(Encoded {
-                size,
-                protocol: SlicedProtocol::Kitty(kitty),
-                kitty_id: Some(kitty_id),
-                shown: false,
-                bytes,
-                drawn: 0,
-            })
+        Protocol::Kitty { compress, .. } => {
+            let fitted = fit_to_cells(pixels, size, graphics.font);
+            encode_fitted(fitted, size, kitty_id, compress)
         }
         Protocol::Halfblocks => {
-            let halfblocks = Halfblocks::new(pixels.clone(), cells).ok()?;
+            let halfblocks = Halfblocks::new(pixels.clone(), Size::new(size.0, size.1)).ok()?;
             Some(Encoded {
                 size,
                 protocol: SlicedProtocol::Halfblocks(halfblocks),

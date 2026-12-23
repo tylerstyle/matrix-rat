@@ -76,6 +76,7 @@ impl Graphics {
             (true, Some(font)) => Self {
                 protocol: Some(Protocol::Kitty {
                     compress: reply.compression,
+                    animate: reply.animation,
                 }),
                 font,
             },
@@ -86,9 +87,15 @@ impl Graphics {
 }
 
 /// WezTerm and Konsole answer the kitty graphics check but do not place pictures
-/// through Unicode placeholders correctly.
+/// through Unicode placeholders correctly. WezTerm also stores the frames of an animation
+/// without ever playing them, which no question finds out. Neither is asked about
+/// pictures at all.
 pub(crate) fn placeholders_broken() -> bool {
-    let set = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+    known_broken(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+}
+
+/// [`placeholders_broken`], for an environment in which `set` says what is there.
+fn known_broken(set: impl Fn(&str) -> bool) -> bool {
     set("WEZTERM_EXECUTABLE") || set("KONSOLE_VERSION")
 }
 
@@ -113,6 +120,7 @@ mod tests {
         let kitty = Reply {
             kitty: true,
             compression: true,
+            animation: true,
             cell: Some((9, 18)),
             complete: true,
             ..Reply::default()
@@ -120,10 +128,21 @@ mod tests {
         assert_eq!(
             Graphics::from_reply(kitty, Some((7, 14))),
             Graphics {
-                protocol: Some(Protocol::Kitty { compress: true }),
+                protocol: Some(Protocol::Kitty {
+                    compress: true,
+                    animate: true,
+                }),
                 font: (9, 18)
             }
         );
+        // One that shows pictures, but has no frames for them.
+        let still = Reply {
+            animation: false,
+            ..kitty
+        };
+        assert!(Graphics::from_reply(kitty, None).animates());
+        assert!(!Graphics::from_reply(still, None).animates());
+        assert!(!Graphics::halfblocks().animates() && !Graphics::off().animates());
         // The cell size may come from the system instead.
         let no_cell = Reply {
             cell: None,
@@ -142,5 +161,16 @@ mod tests {
             Graphics::from_reply(Reply::default(), Some((7, 14))),
             Graphics::halfblocks()
         );
+    }
+
+    /// WezTerm would answer the question for frames with OK twice, and play nothing.
+    #[test]
+    fn wezterm_is_known_by_its_name_and_not_asked_about_pictures() {
+        assert!(known_broken(|name| name == "WEZTERM_EXECUTABLE"));
+        assert!(known_broken(|name| name == "KONSOLE_VERSION"));
+        assert!(!known_broken(
+            |name| name == "GHOSTTY_BIN_DIR" || name == "KITTY_WINDOW_ID"
+        ));
+        assert!(!known_broken(|_| false));
     }
 }

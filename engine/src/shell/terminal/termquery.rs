@@ -17,9 +17,11 @@ use std::time::Duration;
 use crate::theme::ColorScheme;
 use crate::time::Instant;
 
-/// Six questions in one write:
+/// Seven questions in one write:
 /// - the kitty graphics protocol, by asking it to check a one-pixel picture (`i=31`);
 /// - the same with a compressed pixel (`i=32`), for compressed transmissions;
+/// - whether pictures can have more than one frame: a one-pixel picture is stored
+///   (`i=77`, nothing is drawn), a second frame added to it, and both taken away again;
 /// - the kitty keyboard protocol (`CSI ? u`);
 /// - the size of a cell in pixels (`CSI 16 t`);
 /// - the terminal's background colour (`OSC 11`).
@@ -28,12 +30,18 @@ use crate::time::Instant;
 /// it: its reply means the others have been answered or ignored.
 const QUERY: &[u8] = b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\
 \x1b_Gi=32,s=1,v=1,a=q,t=d,f=24,o=z;eJxjYGAAAAADAAE=\x1b\\\
+\x1b_Ga=t,i=77,f=24,s=1,v=1,t=d;AAAA\x1b\\\
+\x1b_Ga=f,i=77,f=24,s=1,v=1,t=d,z=100;AAAA\x1b\\\
+\x1b_Ga=d,d=I,i=77\x1b\\\
 \x1b[?u\x1b[16t\x1b]11;?\x1b\\\x1b[c";
 
 /// Same graphics + keyboard + cell probe without appearance queries, when the desktop
 /// portal already supplied an initial dark/light preference.
 const GRAPHICS_QUERY: &[u8] = b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\
 \x1b_Gi=32,s=1,v=1,a=q,t=d,f=24,o=z;eJxjYGAAAAADAAE=\x1b\\\
+\x1b_Ga=t,i=77,f=24,s=1,v=1,t=d;AAAA\x1b\\\
+\x1b_Ga=f,i=77,f=24,s=1,v=1,t=d,z=100;AAAA\x1b\\\
+\x1b_Ga=d,d=I,i=77\x1b\\\
 \x1b[?u\x1b[16t\x1b[c";
 
 /// Keyboard + appearance probe when graphics detection is skipped (disabled, half
@@ -69,6 +77,10 @@ pub struct Reply {
     pub kitty: bool,
     /// It also accepts compressed transmissions.
     pub compression: bool,
+    /// It stored a picture and a second frame for it. (Playing them, `a=a`, gets no
+    /// answer from any terminal: one that has frames but does not play them has to be
+    /// known by its name, see `images::placeholders_broken`.)
+    pub animation: bool,
     /// The terminal answered `CSI ? <flags> u` (kitty keyboard protocol).
     pub keyboard_enhanced: bool,
     /// Width and height of a cell in pixels.
@@ -207,6 +219,8 @@ pub fn parse(bytes: &[u8]) -> Reply {
     let mut reply = Reply {
         kitty: text.contains("\x1b_Gi=31;OK"),
         compression: text.contains("\x1b_Gi=32;OK"),
+        // The picture alone is no answer: a terminal without frames stores that too.
+        animation: text.contains("\x1b_Gi=77;OK\x1b\\") && text.contains("\x1b_Gi=77,r=2;OK\x1b\\"),
         ..Reply::default()
     };
     // Where the cursor was, each time it was asked for.
@@ -479,6 +493,54 @@ mod tests {
         );
     }
 
+    /// What terminals answer to the picture with two frames.
+    #[test]
+    fn frames_are_taken_only_from_a_terminal_that_stored_the_second_one() {
+        // Ghostty 1.4 and kitty 0.51, as they answered.
+        let ghostty = parse(
+            b"\x1b_Gi=31;OK\x1b\\\x1b_Gi=32;OK\x1b\\\x1b_Gi=77;OK\x1b\\\x1b_Gi=77,r=2;OK\x1b\\\
+\x1b[?0u\x1b[6;34;17t\x1b[?62;22;52c",
+        );
+        assert!(ghostty.complete && ghostty.kitty && ghostty.compression && ghostty.animation);
+        // kitty's last answer ends with an empty parameter.
+        let kitty = parse(
+            b"\x1b_Gi=31;OK\x1b\\\x1b_Gi=32;OK\x1b\\\x1b_Gi=77;OK\x1b\\\x1b_Gi=77,r=2;OK\x1b\\\
+\x1b[?0u\x1b[6;20;10t\x1b[?62;52;c",
+        );
+        assert!(kitty.complete && kitty.kitty && kitty.animation);
+
+        let animation = |answers: &str| parse(format!("{answers}\x1b[?62;c").as_bytes()).animation;
+        // No answer, and a terminal with pictures but without frames (Ghostty before 1.4).
+        assert!(!animation(""));
+        assert!(!animation("\x1b_Gi=31;OK\x1b\\\x1b_Gi=77;OK\x1b\\"));
+        assert!(!animation(
+            "\x1b_Gi=77;OK\x1b\\\x1b_Gi=77;EINVAL:unimplemented action\x1b\\"
+        ));
+        assert!(!animation("\x1b_Gi=77;OK\x1b\\\x1b_Gi=77,r=2;ENOSPC\x1b\\"));
+        // Half an answer, and the second half alone.
+        assert!(!animation("\x1b_Gi=77;OK\x1b\\\x1b_Gi=77,r=2;O"));
+        assert!(!animation("\x1b_Gi=77,r=2;OK\x1b\\"));
+        // One that prints the question instead of reading it.
+        assert!(!animation(&String::from_utf8_lossy(QUERY)));
+    }
+
+    /// The frames are asked for in the same write as the rest and taken away again, and
+    /// only where pictures are asked about at all.
+    #[test]
+    fn the_question_for_frames_leaves_no_picture_behind() {
+        for request in [QUERY, GRAPHICS_QUERY] {
+            let asked = String::from_utf8_lossy(request);
+            let at = |what: &str| asked.find(what).expect(what);
+            assert!(at("a=t,i=77,") < at("a=f,i=77,"));
+            assert!(at("a=f,i=77,") < at("\x1b_Ga=d,d=I,i=77\x1b\\"));
+            // Stored, not shown; and with answers (no `q=`).
+            assert!(!asked.contains("a=T") && !asked.contains("q=2"));
+        }
+        for request in [APPEARANCE_QUERY, KEYBOARD_QUERY] {
+            assert!(!String::from_utf8_lossy(request).contains("\x1b_G"));
+        }
+    }
+
     /// What terminals answer to the three questions for the cursor (the first is at the
     /// start of the first row), with the last answer after them.
     #[test]
@@ -693,6 +755,7 @@ mod tests {
             Reply {
                 kitty: true,
                 compression: false,
+                animation: false,
                 keyboard_enhanced: false,
                 cell: Some((17, 34)),
                 reported_scheme: None,

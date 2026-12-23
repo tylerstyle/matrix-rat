@@ -608,6 +608,8 @@ pub enum Protocol {
     Kitty {
         /// The terminal accepts compressed transmissions.
         compress: bool,
+        /// Pictures can have frames, and play by themselves.
+        animate: bool,
     },
     Halfblocks,
 }
@@ -636,6 +638,11 @@ impl Graphics {
             protocol: Some(Protocol::Halfblocks),
             font: NOMINAL_FONT,
         }
+    }
+
+    /// Whether animated pictures can play here.
+    pub fn animates(&self) -> bool {
+        matches!(self.protocol, Some(Protocol::Kitty { animate: true, .. }))
     }
 }
 
@@ -1080,8 +1087,22 @@ pub mod testing {
 
     pub fn kitty() -> Graphics {
         Graphics {
-            protocol: Some(Protocol::Kitty { compress: false }),
+            protocol: Some(Protocol::Kitty {
+                compress: false,
+                animate: false,
+            }),
             font: (10, 20),
+        }
+    }
+
+    /// A terminal that also plays the pictures that move.
+    pub fn kitty_that_plays() -> Graphics {
+        Graphics {
+            protocol: Some(Protocol::Kitty {
+                compress: false,
+                animate: true,
+            }),
+            ..kitty()
         }
     }
 

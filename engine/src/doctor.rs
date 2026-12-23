@@ -821,6 +821,18 @@ fn pictures(facts: &Facts) -> Section {
             },
         ),
     });
+    if let Some(Protocol::Kitty { animate, .. }) = graphics.protocol {
+        lines.push(if animate {
+            fine("GIFs", "play in the chat")
+        } else {
+            with(
+                "GIFs",
+                "stand still",
+                Level::Note,
+                "the terminal did not take a picture of two frames; kitty and Ghostty 1.4 do",
+            )
+        });
+    }
     if graphics.protocol.is_some() {
         lines.push(fine(
             "Cell size",
@@ -1369,7 +1381,10 @@ pub(crate) fn sample() -> Facts {
         mouse: true,
         image_mode: ImageMode::Auto,
         graphics: Some(Graphics {
-            protocol: Some(Protocol::Kitty { compress: true }),
+            protocol: Some(Protocol::Kitty {
+                compress: true,
+                animate: true,
+            }),
             font: (9, 18),
         }),
         text_sizing: Some(true),
@@ -1835,6 +1850,32 @@ mod tests {
         // The page draws them in the browser.
         facts.platform = Platform::Browser;
         assert!(!has_line(&Report::new(&facts), "Big emoji"));
+    }
+
+    #[test]
+    fn whether_gifs_play_is_said_where_real_pictures_are_shown() {
+        let mut facts = kitty_desktop();
+        let kitty = |animate| crate::images::Graphics {
+            protocol: Some(crate::images::Protocol::Kitty {
+                compress: true,
+                animate,
+            }),
+            font: (9, 18),
+        };
+        facts.graphics = Some(kitty(true));
+        assert_eq!(line(&Report::new(&facts), "GIFs").value, "play in the chat");
+        // An older Ghostty, or WezTerm.
+        facts.graphics = Some(kitty(false));
+        let report = Report::new(&facts);
+        let gifs = line(&report, "GIFs");
+        assert_eq!(
+            (gifs.value.as_str(), gifs.level),
+            ("stand still", Level::Note)
+        );
+        assert!(gifs.hint.as_deref().unwrap().contains("Ghostty 1.4"));
+        // Half blocks have a line that says why.
+        facts.graphics = Some(crate::images::Graphics::halfblocks());
+        assert!(!has_line(&Report::new(&facts), "GIFs"));
     }
 
     #[test]
