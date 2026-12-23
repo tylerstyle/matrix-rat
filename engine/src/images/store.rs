@@ -112,8 +112,10 @@ pub(super) const COMPRESS_ABOVE: u32 = 16 * 1024;
 
 mod playing;
 
+pub use playing::MotionBadge;
 use playing::Playing;
-pub use playing::{AT_ONCE as ANIMATIONS_AT_ONCE, MOST as ANIMATIONS_MOST, MotionBadge};
+#[cfg(not(target_family = "wasm"))]
+pub use playing::{AT_ONCE as ANIMATIONS_AT_ONCE, MOST as ANIMATIONS_MOST};
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 

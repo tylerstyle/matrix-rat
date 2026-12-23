@@ -13,10 +13,8 @@ use super::is_animated_png;
 use super::store::Encoded;
 use crate::model::{ImageInfo, MediaRef};
 
-/// The most memory one picture's frames may take in the terminal: four bytes for each
-/// pixel of each frame, at the size they are shown.
-pub const MAX_BYTES: usize = 32 * 1024 * 1024;
-/// The same for all pictures the terminal holds frames of, playing or not.
+/// The most memory the frames of all pictures together may take in the terminal, playing
+/// or not: four bytes for each pixel of each frame, at the size they are shown.
 pub const MAX_BYTES_ALL: usize = 96 * 1024 * 1024;
 
 /// What the frames are to be made for.
@@ -143,6 +141,8 @@ mod native {
 
     /// The most frames one picture may have.
     const MAX_FRAMES: usize = 300;
+    /// The most memory its frames may take in the terminal (see [`MAX_BYTES_ALL`]).
+    const MAX_BYTES: usize = 32 * 1024 * 1024;
     /// The most pixels of the picture itself (its canvas): each frame is composed at that size
     /// before it is scaled down, however small the part of it that changes.
     const MAX_CANVAS: u64 = 3840 * 2160;

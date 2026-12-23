@@ -76,6 +76,13 @@ enum Known {
 }
 
 /// An animation the terminal has, or is being sent.
+#[cfg_attr(
+    target_family = "wasm",
+    expect(
+        dead_code,
+        reason = "some of it is for the terminal only: the browser plays by itself"
+    )
+)]
 struct Motion {
     place: Place,
     id: u32,
@@ -241,12 +248,10 @@ impl ImageStore {
         if info.animated == Some(false) || self.playing.still.contains(&info.key) {
             return Stated::Still;
         }
-        match Stated::of(info) {
-            Stated::Still | Stated::Unknown if self.playing.moving.contains(&info.key) => {
-                Stated::Moves
-            }
-            stated => stated,
+        if self.playing.moving.contains(&info.key) {
+            return Stated::Moves;
         }
+        Stated::of(info)
     }
 
     /// Whether a click on this picture (or its key) plays it, instead of opening the
