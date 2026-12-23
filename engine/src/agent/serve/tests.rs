@@ -4,6 +4,7 @@
 use std::path::Path;
 use std::time::Duration;
 
+use serde_json::{Map, Value};
 use tokio::io::AsyncWriteExt;
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
@@ -11,7 +12,10 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use super::*;
 use crate::agent::client::{ClientError, Conn, Listener};
 use crate::agent::proto::Item;
-use crate::agent::testing::{ANN, BOT, Dir, EVE, Fake, ROOM, ROOM_NAME, message, own, quick, room};
+use crate::agent::testing::{
+    ANN, BOT, Dir, EVE, Fake, OTHER_ROOM, ROOM, ROOM_NAME, World, doubted, message, own, picture,
+    quick, room,
+};
 
 /// The refusal a request ended with.
 fn refusal<T>(result: Result<T, ClientError>) -> Refusal {
@@ -77,6 +81,30 @@ impl Raw {
         match self.hear().await {
             Read::Line(line) => line,
             other => panic!("not a line: {other:?}"),
+        }
+    }
+
+    /// The next so many bytes, which are no line.
+    async fn bytes(&mut self, count: usize) -> std::io::Result<Vec<u8>> {
+        self.lines.bytes(count, Duration::from_secs(10)).await
+    }
+
+    /// Asks for the file of a message and hears which message that is.
+    async fn offered(&mut self, event_id: &str) -> Map<String, Value> {
+        let request = Request::Download {
+            room: ROOM.into(),
+            event_id: event_id.into(),
+        };
+        self.say(&request.line()).await;
+        self.header().await
+    }
+
+    /// The next line, which has to say that all is well.
+    async fn header(&mut self) -> Map<String, Value> {
+        let line = self.line().await;
+        match proto::parse_header(&line) {
+            Some(Ok(header)) => header,
+            _ => panic!("refused: {line}"),
         }
     }
 
@@ -364,6 +392,376 @@ async fn read_hands_out_the_messages_as_the_worker_tells_them() {
     assert_eq!(refusal(conn.read(ROOM, 500).await).code, Code::BadRequest);
     assert_eq!(refusal(conn.read("Nowhere", 5).await).code, Code::NotFound);
     assert!(fake.asked_nothing());
+    fake.stop().await;
+}
+
+/// A connection that has asked for the file of a message, was told which message that
+/// is, and has said that it wants the file.
+async fn wanting(world: &World, event_id: &str) -> Raw {
+    let mut raw = Raw::open(&world.socket()).await;
+    raw.offered(event_id).await;
+    raw.say(&proto::fetch_line()).await;
+    raw
+}
+
+/// An answer to a message, a page of older ones, an edit and a reaction: each reaches
+/// the worker as it was asked for, and what the worker says comes back.
+#[tokio::test]
+async fn what_names_a_message_reaches_the_worker_as_it_was_asked() {
+    let history = vec![
+        message("$1", ANN, "one"),
+        own("$2", "[builder] two"),
+        message("$3", ANN, "three"),
+    ];
+    let world = World::start("named", history).await;
+    let mut conn = Conn::open(&world.socket()).await.unwrap();
+
+    // Cleaned like the text of a send.
+    let answer = conn.reply(ROOM_NAME, "$1", "yes\u{1b}[1m").await.unwrap();
+    assert_eq!(world.replies(), [("$1".to_owned(), "yes[1m".to_owned())]);
+    let (room_id, read) = conn.read(ROOM, 1).await.unwrap();
+    assert_eq!(room_id, ROOM);
+    assert_eq!(read[0].event_id, answer);
+    assert_eq!(read[0].reply_to.as_deref(), Some("$1"));
+    // Nothing went out as a plain message instead.
+    assert!(world.sent().is_empty());
+
+    let (room_id, page) = conn.page(ROOM_NAME, "$3", 1).await.unwrap();
+    assert_eq!(room_id, ROOM);
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].event_id, "$2");
+    let (_, page) = conn.page(ROOM, "$3", 100).await.unwrap();
+    assert_eq!(page.len(), 2);
+
+    let room_id = conn
+        .edit(ROOM_NAME, "$2", "[builder] ", "[builder] 2")
+        .await
+        .unwrap();
+    assert_eq!(room_id, ROOM);
+    assert_eq!(
+        world.edits(),
+        [("$2".into(), "[builder] ".into(), "[builder] 2".into())]
+    );
+
+    // The same reaction again changes nothing, and says so.
+    for already in [false, true] {
+        let reacted = conn.react(ROOM_NAME, "$1", "\u{1f44d}").await.unwrap();
+        assert_eq!(reacted, (ROOM.to_owned(), already));
+    }
+    assert_eq!(world.reactions(), [("$1".into(), "\u{1f44d}".into())]);
+
+    // A message that is not in the room, and one of another room.
+    assert_eq!(
+        refusal(conn.reply(ROOM, "$none", "x").await).code,
+        Code::Failed
+    );
+    assert_eq!(
+        refusal(conn.page(ROOM, "$none", 5).await).code,
+        Code::Failed
+    );
+    assert_eq!(
+        refusal(conn.react(OTHER_ROOM, "$1", "ok").await).code,
+        Code::Failed
+    );
+    assert_eq!(
+        refusal(conn.edit("Nowhere", "$2", "[a] ", "[a] x").await).code,
+        Code::NotFound
+    );
+    assert_eq!(world.reactions().len(), 1);
+    assert!(world.odd().is_empty());
+    world.stop().await;
+}
+
+/// `serve` looks at the signature itself, whoever asks: no edit reaches the worker
+/// that names less than a whole one, or whose text is not signed the same.
+#[tokio::test]
+async fn an_edit_that_is_not_signed_never_reaches_the_worker() {
+    let world = World::start("unsigned", vec![own("$1", "[builder] one")]).await;
+    let mut conn = Conn::open(&world.socket()).await.unwrap();
+    for (signature, text) in [
+        ("", "[builder] x"),
+        ("[", "[builder] x"),
+        ("[builder] ", "x"),
+        ("[builder] ", "[other] x"),
+        ("[builder] ", "[builder] "),
+    ] {
+        let refused = refusal(conn.edit(ROOM, "$1", signature, text).await);
+        assert_eq!(refused.code, Code::BadRequest, "{signature:?} {text:?}");
+    }
+    for key in ["", "two words", "\u{1b}"] {
+        let refused = refusal(conn.react(ROOM, "$1", key).await);
+        assert_eq!(refused.code, Code::BadRequest, "{key:?}");
+    }
+    assert!(world.edits().is_empty() && world.reactions().is_empty());
+    assert!(world.rooms_asked().is_empty());
+    world.stop().await;
+}
+
+#[tokio::test]
+async fn a_download_tells_the_message_first_and_fetches_nothing_that_is_turned_down() {
+    let world = World::start("offer", vec![picture("$p", ANN), message("$t", ANN, "x")]).await;
+    // Bytes that would be lines, and a name that would be a path.
+    let file = b"\x89PNG\r\n\x1a\n\n{\"ok\":false}\n".to_vec();
+    world.put_file("$p", "photo.png", file.clone());
+    let mut raw = Raw::open(&world.socket()).await;
+    let offer = raw.offered("$p").await;
+    assert_eq!(offer["room"], ROOM);
+    assert_eq!(offer["name"], "photo.png");
+    assert_eq!(offer["message"]["event_id"], "$p");
+    assert_eq!(offer["message"]["verified"], true);
+    assert_eq!(offer["message"]["media"]["kind"], "image");
+    assert!(offer.get("bytes").is_none());
+    // The client goes away: that is all.
+    drop(raw);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(world.fetched().is_empty());
+
+    // It wants the file: its length and type, its bytes, and the connection goes on.
+    let mut raw = wanting(&world, "$p").await;
+    let header = raw.header().await;
+    assert_eq!(header["bytes"], file.len());
+    assert_eq!(header["mime"], "image/png");
+    assert_eq!(raw.bytes(file.len()).await.unwrap(), file);
+    assert_eq!(world.fetched(), ["$p"]);
+    raw.say(r#"{"op":"rooms"}"#).await;
+    assert_eq!(raw.header().await["count"], 2);
+    for _ in 0..2 {
+        raw.line().await;
+    }
+
+    // Nothing to be had: a message without a file, one that is not there, one of
+    // another room.
+    let offer = raw.offered("$t").await;
+    assert_eq!(offer["message"]["event_id"], "$t");
+    raw.say(&proto::fetch_line()).await;
+    assert!(raw.refused().await.message.contains("no file"));
+    raw.say(r#"{"op":"download","room":"Agents","event_id":"$none"}"#)
+        .await;
+    assert!(raw.refused().await.message.contains("no such message"));
+    raw.say(r#"{"op":"download","room":"Other","event_id":"$p"}"#)
+        .await;
+    assert!(raw.refused().await.message.contains("no such message"));
+    assert_eq!(world.fetched().len(), 1);
+    world.stop().await;
+}
+
+/// Whatever a client makes of a message, `serve` itself hands over no file of one that
+/// is not from a verified sender.
+#[tokio::test]
+async fn no_file_of_a_message_that_is_not_verified_leaves_serve() {
+    let deleted = Msg {
+        kind: "redacted".into(),
+        ..doubted("$3", ANN, "", None, "redacted")
+    };
+    let locked = crate::agent::testing::locked("$4", ANN);
+    let world = World::start(
+        "unverified",
+        vec![
+            doubted("$1", ANN, "x", None, "unverified_identity"),
+            doubted("$2", ANN, "x", None, "not_encrypted"),
+            deleted,
+            locked,
+        ],
+    )
+    .await;
+    let mut raw = Raw::open(&world.socket()).await;
+    for event_id in ["$1", "$2", "$3", "$4"] {
+        world.put_file(event_id, "x", vec![1, 2, 3]);
+        let offer = raw.offered(event_id).await;
+        assert_eq!(offer["message"]["verified"], false);
+        raw.say(&proto::fetch_line()).await;
+        assert!(
+            raw.refused().await.message.contains("verified"),
+            "{event_id}"
+        );
+    }
+    assert!(world.fetched().is_empty());
+    world.stop().await;
+}
+
+/// After the message was told, a client says that it wants the file, or nothing.
+/// Anything else ends the connection, and nothing is fetched for it or no longer.
+#[tokio::test]
+async fn what_a_client_says_in_the_middle_of_a_download_ends_it() {
+    let world = World::start("middle", vec![picture("$p", ANN)]).await;
+    world.put_file("$p", "x", vec![7; 100]);
+    let mut raw = Raw::open(&world.socket()).await;
+    raw.offered("$p").await;
+    raw.say(r#"{"op":"rooms"}"#).await;
+    assert_eq!(raw.refused().await.code, Code::BadRequest);
+    assert_eq!(raw.hear().await, Read::Eof);
+    assert!(world.fetched().is_empty());
+
+    // While the file is on its way.
+    world.slow_files(true);
+    let mut raw = wanting(&world, "$p").await;
+    world
+        .until("the file is asked for", |world| world.fetched().len() == 1)
+        .await;
+    raw.say(r#"{"op":"send","room":"Agents","text":"now"}"#)
+        .await;
+    assert_eq!(raw.hear().await, Read::Eof);
+    world
+        .until("it is given up", |world| world.given_up() == 1)
+        .await;
+    assert!(world.sent().is_empty());
+    world.stop().await;
+}
+
+/// Two files are on their way at once. The next one waits until one of them has
+/// arrived, or until whoever wanted it is gone.
+#[tokio::test]
+async fn two_files_at_a_time_are_fetched_and_a_client_that_goes_makes_room() {
+    let world = World::start("two", vec![picture("$p", ANN)]).await;
+    world.put_file("$p", "x", b"the file".to_vec());
+    world.slow_files(true);
+    let mut clients = Vec::new();
+    for _ in 0..2 {
+        clients.push(wanting(&world, "$p").await);
+    }
+    world
+        .until("two are asked for", |world| world.fetched().len() == 2)
+        .await;
+    let mut third = wanting(&world, "$p").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(world.fetched().len(), 2);
+    // One of the two goes.
+    clients.pop();
+    world
+        .until("the third is asked for", |world| {
+            world.given_up() == 1 && world.fetched().len() == 3
+        })
+        .await;
+    let mut fourth = wanting(&world, "$p").await;
+    world.slow_files(false);
+    for raw in [&mut clients[0], &mut third, &mut fourth] {
+        assert_eq!(raw.header().await["bytes"], 8);
+        assert_eq!(raw.bytes(8).await.unwrap(), b"the file");
+    }
+    // And the places are free: two more, one after the other and then at once.
+    let again = || async { wanting(&world, "$p").await.header().await["bytes"].as_u64() };
+    assert_eq!(again().await, Some(8));
+    assert_eq!(tokio::join!(again(), again()), (Some(8), Some(8)));
+    world.stop().await;
+}
+
+/// A client that asks for a large file and does not read it holds a place no longer
+/// than a line may take to be written.
+#[tokio::test]
+async fn a_client_that_does_not_read_its_file_is_dropped() {
+    let limits = Limits {
+        write: Duration::from_millis(300),
+        ..quick()
+    };
+    let world = World::start_with("deaf", vec![picture("$p", ANN)], limits).await;
+    let file = vec![7u8; 8 * 1024 * 1024];
+    world.put_file("$p", "x", file.clone());
+    let mut deaf = Vec::new();
+    for _ in 0..2 {
+        deaf.push(wanting(&world, "$p").await);
+    }
+    world
+        .until("both are asked for", |world| world.fetched().len() == 2)
+        .await;
+    // Both places are taken by clients that read nothing; a third gets its file.
+    let mut raw = wanting(&world, "$p").await;
+    assert_eq!(raw.header().await["bytes"], file.len());
+    assert!(raw.bytes(file.len()).await.unwrap() == file);
+    // What the others find is no whole file.
+    for mut raw in deaf {
+        assert_eq!(raw.header().await["bytes"], file.len());
+        let part = raw.bytes(file.len()).await;
+        assert_eq!(part.unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+    world.stop().await;
+}
+
+#[tokio::test]
+async fn a_download_has_an_end_and_leaves_nothing_behind() {
+    let limits = Limits {
+        transfer: Duration::from_millis(400),
+        ..quick()
+    };
+    let world = World::start_with("slow", vec![picture("$p", ANN)], limits).await;
+    world.put_file("$p", "x", vec![7; 10]);
+    world.slow_files(true);
+    let mut raw = wanting(&world, "$p").await;
+    assert_eq!(raw.refused().await.code, Code::Timeout);
+    world
+        .until("it is given up", |world| world.given_up() == 1)
+        .await;
+
+    // `serve` stops while a file is on its way: the client does not wait for it.
+    let mut world = world;
+    let mut raw = wanting(&world, "$p").await;
+    world
+        .until("it is asked for", |world| world.fetched().len() == 2)
+        .await;
+    world.fake.stop().await;
+    let mut last = raw.hear().await;
+    if let Read::Line(line) = &last {
+        assert!(matches!(proto::parse_header(line), Some(Err(_))), "{line}");
+        last = raw.hear().await;
+    }
+    assert_eq!(last, Read::Eof);
+    world.stop().await;
+}
+
+/// A session that starts again knows nothing of the requests of the one before: who
+/// waits is told so at once.
+#[tokio::test]
+async fn a_session_that_starts_again_ends_what_was_asked_of_the_one_before() {
+    let mut fake = Fake::ready("restart", quick()).await;
+    let socket = fake.socket.clone();
+    let ask = |request: Request| {
+        let socket = socket.clone();
+        tokio::spawn(async move {
+            let mut raw = Raw::open(&socket).await;
+            raw.say(&request.line()).await;
+            raw.refused().await
+        })
+    };
+    let (room, event_id) = (ROOM.to_owned(), "$e".to_owned());
+    let asked = [
+        ask(Request::Edit {
+            room: room.clone(),
+            event_id: event_id.clone(),
+            signature: "[a] ".into(),
+            text: "[a] x".into(),
+        }),
+        ask(Request::React {
+            room: room.clone(),
+            event_id: event_id.clone(),
+            key: "ok".into(),
+        }),
+        ask(Request::Download { room, event_id }),
+    ];
+    for _ in 0..asked.len() {
+        fake.asked().await;
+    }
+    fake.tell(MatrixEvent::LoggedIn {
+        user_id: BOT.into(),
+    });
+    for asked in asked {
+        assert_eq!(asked.await.unwrap().code, Code::Failed);
+    }
+    fake.stop().await;
+}
+
+/// A reaction is not encrypted, whoever it seems to come from: it is no news.
+#[tokio::test]
+async fn a_reaction_is_told_to_nobody_who_listens() {
+    let mut fake = Fake::ready("reacted", quick()).await;
+    let first = message("$1", ANN, "one");
+    let mut listener = listening(&mut fake, vec![first.clone()]).await;
+    let reacted = Msg {
+        reactions: proto::reactions([("yes", 1)]),
+        ..first
+    };
+    fake.watched(vec![reacted.clone()]);
+    let second = message("$2", ANN, "two");
+    fake.watched(vec![reacted, second.clone()]);
+    assert_eq!(next(&mut listener).await.unwrap(), second);
     fake.stop().await;
 }
 
@@ -1198,6 +1596,35 @@ fn the_debug_output_of_the_hub_holds_nothing_private() {
         room: "!hidden-room:example.org".into(),
         reply,
     });
+    let (room, event_id) = ("Secret Garden", "$launch:example.org");
+    let (reply, _editing) = oneshot::channel();
+    hub.on_request(HubRequest::Edit {
+        room: room.into(),
+        event_id: event_id.into(),
+        signature: "[needle] ".into(),
+        text: "[needle] the launch codes".into(),
+        reply,
+    });
+    let (reply, _reacting) = oneshot::channel();
+    hub.on_request(HubRequest::React {
+        room: room.into(),
+        event_id: event_id.into(),
+        key: "needle".into(),
+        reply,
+    });
+    let (reply, _finding) = oneshot::channel();
+    hub.on_request(HubRequest::Find {
+        room: room.into(),
+        event_id: event_id.into(),
+        reply,
+    });
+    let (reply, _fetching) = oneshot::channel();
+    let place = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+    hub.on_request(HubRequest::Fetch {
+        file: HeldFile::for_test("needle"),
+        place,
+        reply,
+    });
     let secret = message(
         "$launch:example.org",
         "@alice:example.org",
@@ -1222,6 +1649,10 @@ fn the_debug_output_of_the_hub_holds_nothing_private() {
         "waiting: 1",
         "sends: 1",
         "reads: 1",
+        "edits: 1",
+        "reactions: 1",
+        "finds: 1",
+        "fetches: 1",
         "watched: 1",
         "listeners: 1",
     ] {

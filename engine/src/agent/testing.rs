@@ -1,6 +1,7 @@
 //! For the tests of the agent channel: a folder of their own, and a `serve` whose
 //! worker is the test itself (a pair of channels in place of the SDK).
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -8,10 +9,11 @@ use std::time::Duration;
 
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
-use super::proto::Msg;
+use super::proto::{MediaHint, Msg, Reaction};
 use super::serve::{Limits, Served};
 use crate::matrix::{
-    AgentCmd, AgentEvent, MatrixCmd, MatrixEvent, MatrixHandle, RoomCategory, RoomSummary,
+    AgentCmd, AgentEvent, Found, HeldFile, MatrixCmd, MatrixEvent, MatrixHandle, RoomCategory,
+    RoomSummary,
 };
 
 /// A fresh folder for one test, removed at its end. Its path is short: a socket's
@@ -51,6 +53,7 @@ pub fn quick() -> Limits {
         answer: Duration::from_secs(10),
         ready: Duration::from_secs(10),
         sync: Duration::from_secs(10),
+        transfer: Duration::from_secs(10),
         stop: Duration::from_millis(50),
         grace: Duration::from_secs(2),
         backlog: 64,
@@ -102,6 +105,9 @@ pub fn message(event_id: &str, sender: &str, body: &str) -> Msg {
         warning: None,
         verified: true,
         untrusted: None,
+        reply_to: None,
+        media: None,
+        reactions: Vec::new(),
     }
 }
 
@@ -121,6 +127,19 @@ pub fn locked(event_id: &str, sender: &str) -> Msg {
     Msg {
         kind: "undecryptable".to_owned(),
         ..doubted(event_id, sender, "Unable to decrypt", None, "undecryptable")
+    }
+}
+
+/// A picture that `sender` sent, verified as theirs.
+pub fn picture(event_id: &str, sender: &str) -> Msg {
+    Msg {
+        kind: "image".to_owned(),
+        media: Some(MediaHint {
+            kind: "image".to_owned(),
+            bytes: Some(3),
+            mime: Some("image/png".to_owned()),
+        }),
+        ..message(event_id, sender, "photo.png")
     }
 }
 
@@ -245,11 +264,26 @@ struct State {
     reads: usize,
     /// What the worker was asked that is not the agent channel's business.
     odd: Vec<String>,
+    /// By the id of its message: what the sender calls a file, and its bytes.
+    files: HashMap<String, (String, Vec<u8>)>,
+    /// The messages whose files were fetched.
+    fetched: Vec<String>,
+    /// A file that is asked for is not told until this is over; those that wait.
+    slow: bool,
+    fetching: Vec<(u64, String)>,
+    /// The requests that nobody waited for any more.
+    given_up: Vec<u64>,
+    /// The texts sent as answers, each with the message it answers.
+    replies: Vec<(String, String)>,
+    /// The messages that were changed, with the signature the caller named.
+    edits: Vec<(String, String, String)>,
+    /// The reactions of the account.
+    reactions: Vec<(String, String)>,
 }
 
 /// A `serve` whose worker is played by a task: one room with messages that can be
-/// read, watched and sent to, as the real one would answer. For tests of what is
-/// built on the socket.
+/// read, watched, sent to, answered, changed and reacted to, and with files, as the
+/// real one would answer. For tests of what is built on the socket.
 pub struct World {
     pub fake: Fake,
     state: Arc<Mutex<State>>,
@@ -260,7 +294,11 @@ impl World {
     /// Two rooms are known ([`ROOM`] and [`OTHER_ROOM`]), the first sync is through,
     /// and [`ROOM`] holds `messages`.
     pub async fn start(name: &str, messages: Vec<Msg>) -> Self {
-        let mut fake = Fake::start(name, quick()).await;
+        Self::start_with(name, messages, quick()).await
+    }
+
+    pub async fn start_with(name: &str, messages: Vec<Msg>, limits: Limits) -> Self {
+        let mut fake = Fake::start(name, limits).await;
         fake.tell(MatrixEvent::Rooms(vec![
             room(ROOM, ROOM_NAME),
             room(OTHER_ROOM, OTHER_ROOM_NAME),
@@ -318,6 +356,64 @@ impl World {
     /// The texts sent to the room so far.
     pub fn sent(&self) -> Vec<String> {
         self.state.lock().unwrap().sent.clone()
+    }
+
+    /// The message `event_id` holds a file that its sender calls `name`.
+    pub fn put_file(&self, event_id: &str, name: &str, bytes: Vec<u8>) {
+        let mut state = self.state.lock().unwrap();
+        state
+            .files
+            .insert(event_id.to_owned(), (name.to_owned(), bytes));
+    }
+
+    /// From now on files stay on their way, or no longer do (those on their way
+    /// arrive).
+    pub fn slow_files(&self, slow: bool) {
+        let mut state = self.state.lock().unwrap();
+        state.slow = slow;
+        if !slow {
+            for (request, event_id) in std::mem::take(&mut state.fetching) {
+                let event = fetched(&state, request, &event_id);
+                let _ = self.fake.events.send(MatrixEvent::Agent(event));
+            }
+        }
+    }
+
+    /// The messages whose files the worker was asked to fetch.
+    pub fn fetched(&self) -> Vec<String> {
+        self.state.lock().unwrap().fetched.clone()
+    }
+
+    /// How many requests the worker was told to give up.
+    pub fn given_up(&self) -> usize {
+        self.state.lock().unwrap().given_up.len()
+    }
+
+    /// The texts sent as answers, each with the message it answers.
+    pub fn replies(&self) -> Vec<(String, String)> {
+        self.state.lock().unwrap().replies.clone()
+    }
+
+    /// The messages that were changed: id, the signature asked for, the new text.
+    pub fn edits(&self) -> Vec<(String, String, String)> {
+        self.state.lock().unwrap().edits.clone()
+    }
+
+    /// The reactions of the account: the message, and the key.
+    pub fn reactions(&self) -> Vec<(String, String)> {
+        self.state.lock().unwrap().reactions.clone()
+    }
+
+    /// Waits until `reached` says so of the world.
+    pub async fn until(&self, what: &str, reached: impl Fn(&Self) -> bool) {
+        let waiting = async {
+            while !reached(self) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), waiting)
+            .await
+            .unwrap_or_else(|_| panic!("never happened: {what}"));
     }
 
     /// The rooms the worker was asked about, each once.
@@ -378,6 +474,21 @@ fn tell_watched(state: &State, events: &crate::matrix::MatrixEventTx) {
     }
 }
 
+/// The answer to a fetch of the file of `event_id`.
+fn fetched(state: &State, request: u64, event_id: &str) -> AgentEvent {
+    AgentEvent::Fetched {
+        request,
+        result: state
+            .files
+            .get(event_id)
+            .map(|(_, bytes)| bytes.clone())
+            .ok_or_else(|| "could not fetch the file".to_owned()),
+    }
+}
+
+const NO_ROOM: &str = "the account is not in this room";
+const NO_MESSAGE: &str = "there is no such message in this room";
+
 /// The worker's part: answers what `serve` asks about [`ROOM`], and notes the rest.
 async fn play(
     mut commands: UnboundedReceiver<MatrixCmd>,
@@ -397,28 +508,38 @@ async fn play(
                 continue;
             }
         };
-        let (AgentCmd::Send { room_id, .. }
-        | AgentCmd::Read { room_id, .. }
-        | AgentCmd::Watch { room_id }
-        | AgentCmd::Unwatch { room_id }) = &command;
-        state.rooms.push(room_id.clone());
-        let known = room_id == ROOM;
+        let room_id = match &command {
+            AgentCmd::Send { room_id, .. }
+            | AgentCmd::Read { room_id, .. }
+            | AgentCmd::Watch { room_id }
+            | AgentCmd::Unwatch { room_id }
+            | AgentCmd::Reply { room_id, .. }
+            | AgentCmd::Page { room_id, .. }
+            | AgentCmd::Edit { room_id, .. }
+            | AgentCmd::React { room_id, .. }
+            | AgentCmd::Find { room_id, .. } => Some(room_id),
+            AgentCmd::Fetch { .. } | AgentCmd::GiveUp { .. } => None,
+        };
+        let known = room_id.is_none_or(|room_id| room_id == ROOM);
+        state.rooms.extend(room_id.cloned());
+        let place = |state: &State, event_id: &str| {
+            state
+                .messages
+                .iter()
+                .position(|message| known && message.event_id == event_id)
+        };
         match command {
-            AgentCmd::Send {
-                request,
-                text: plain,
-                ..
-            } => {
+            AgentCmd::Send { request, text, .. } => {
                 if !known {
                     tell(AgentEvent::Sent {
                         request,
-                        result: Err("the account is not in this room".to_owned()),
+                        result: Err(NO_ROOM.to_owned()),
                     });
                     continue;
                 }
-                state.sent.push(plain.clone());
+                state.sent.push(text.clone());
                 let event_id = format!("$sent-{}", state.sent.len());
-                state.messages.push(own(&event_id, &plain));
+                state.messages.push(own(&event_id, &text));
                 tell(AgentEvent::Sent {
                     request,
                     result: Ok(event_id),
@@ -433,13 +554,13 @@ async fn play(
                     result: if known {
                         Ok(state.messages[skip..].to_vec())
                     } else {
-                        Err("the account is not in this room".to_owned())
+                        Err(NO_ROOM.to_owned())
                     },
                 });
             }
             AgentCmd::Watch { room_id } if !known => tell(AgentEvent::WatchEnded {
                 room_id,
-                reason: "the account is not in this room".to_owned(),
+                reason: NO_ROOM.to_owned(),
             }),
             AgentCmd::Watch { .. } => {
                 state.watched = true;
@@ -449,6 +570,122 @@ async fn play(
                 if known {
                     state.watched = false;
                 }
+            }
+            AgentCmd::Reply {
+                request,
+                event_id,
+                text,
+                ..
+            } => {
+                if place(&state, &event_id).is_none() {
+                    tell(AgentEvent::Sent {
+                        request,
+                        result: Err(NO_MESSAGE.to_owned()),
+                    });
+                    continue;
+                }
+                state.replies.push((event_id.clone(), text.clone()));
+                let id = format!("$reply-{}", state.replies.len());
+                state.messages.push(Msg {
+                    reply_to: Some(event_id),
+                    ..own(&id, &text)
+                });
+                tell(AgentEvent::Sent {
+                    request,
+                    result: Ok(id),
+                });
+                tell_watched(&state, &events);
+            }
+            AgentCmd::Page {
+                request,
+                before,
+                limit,
+                ..
+            } => tell(AgentEvent::Read {
+                request,
+                result: match place(&state, &before) {
+                    Some(at) => Ok(state.messages[at.saturating_sub(limit)..at].to_vec()),
+                    None => Err(NO_MESSAGE.to_owned()),
+                },
+            }),
+            AgentCmd::Edit {
+                request,
+                event_id,
+                signature,
+                text,
+                ..
+            } => {
+                let at = place(&state, &event_id);
+                let result = match at.and_then(|at| state.messages.get_mut(at)) {
+                    None => Err(NO_MESSAGE.to_owned()),
+                    // As the real worker checks it (`matrix::agent::single`).
+                    Some(message) if !message.own || !message.body.starts_with(&signature) => {
+                        Err("the message is not signed with this agent's name".to_owned())
+                    }
+                    Some(message) => {
+                        message.body.clone_from(&text);
+                        message.edited = true;
+                        state.edits.push((event_id, signature, text));
+                        Ok(format!("$edit-{}", state.edits.len()))
+                    }
+                };
+                tell(AgentEvent::Sent { request, result });
+                tell_watched(&state, &events);
+            }
+            AgentCmd::React {
+                request,
+                event_id,
+                key,
+                ..
+            } => {
+                let at = place(&state, &event_id);
+                let result = match at.and_then(|at| state.messages.get_mut(at)) {
+                    None => Err(NO_MESSAGE.to_owned()),
+                    Some(message) => {
+                        let already = message.reactions.iter().any(|known| known.key == key);
+                        if !already {
+                            message.reactions.push(Reaction {
+                                key: key.clone(),
+                                count: 1,
+                            });
+                            state.reactions.push((event_id, key));
+                        }
+                        Ok(already)
+                    }
+                };
+                tell(AgentEvent::Reacted { request, result });
+                tell_watched(&state, &events);
+            }
+            AgentCmd::Find {
+                request, event_id, ..
+            } => {
+                let result = match place(&state, &event_id).map(|at| &state.messages[at]) {
+                    None => Err(NO_MESSAGE.to_owned()),
+                    Some(message) => {
+                        let file = state.files.get(&event_id);
+                        Ok(Box::new(Found {
+                            message: message.clone(),
+                            name: file.map(|(name, _)| name.clone()),
+                            file: file
+                                .map(|_| HeldFile::for_test(event_id.trim_start_matches('$')))
+                                .ok_or("there is no file in this message"),
+                        }))
+                    }
+                };
+                tell(AgentEvent::Found { request, result });
+            }
+            AgentCmd::Fetch { request, file } => {
+                let event_id = format!("${}", file.id());
+                state.fetched.push(event_id.clone());
+                if state.slow {
+                    state.fetching.push((request, event_id));
+                } else {
+                    tell(fetched(&state, request, &event_id));
+                }
+            }
+            AgentCmd::GiveUp { request } => {
+                state.given_up.push(request);
+                state.fetching.retain(|(waiting, _)| *waiting != request);
             }
         }
     }

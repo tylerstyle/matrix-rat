@@ -28,6 +28,8 @@
 mod archive;
 mod gallery;
 
+#[cfg(not(target_family = "wasm"))]
+pub(super) use archive::{Said, Vouched, vouched};
 pub use gallery::{GalleryEnd, WalkMemory};
 
 use std::sync::Arc;

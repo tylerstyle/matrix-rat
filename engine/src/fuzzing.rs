@@ -914,6 +914,7 @@ fn push_notification(body: &[u8]) {
 fn agent_lines(line: &str) {
     use crate::agent::proto::{self, Item, Request};
     let room = |room: &str| !room.trim().is_empty() && room.len() <= proto::MAX_ROOM;
+    let event = |id: &str| id.starts_with('$') && id.len() <= proto::MAX_ID;
     match Request::parse(line) {
         Ok(Request::Send { room: name, text }) => {
             assert!(room(&name), "a request's room");
@@ -927,8 +928,71 @@ fn agent_lines(line: &str) {
             assert!((1..=proto::READ_MAX).contains(&limit), "a request's limit");
         }
         Ok(Request::Listen { room: name }) => assert!(room(&name), "a request's room"),
+        Ok(Request::Reply {
+            room: name,
+            event_id,
+            text,
+        }) => {
+            assert!(room(&name) && event(&event_id), "a reply's room and event");
+            assert!(text.len() <= proto::MAX_TEXT, "a reply over its bytes");
+        }
+        Ok(Request::Page {
+            room: name,
+            before,
+            limit,
+        }) => {
+            assert!(room(&name) && event(&before), "a page's room and event");
+            assert!((1..=proto::READ_MAX).contains(&limit), "a page's limit");
+        }
+        Ok(Request::Edit {
+            room: name,
+            event_id,
+            signature,
+            text,
+        }) => {
+            assert!(room(&name) && event(&event_id), "an edit's room and event");
+            assert!(
+                proto::check_signed(&signature, &text).is_ok(),
+                "an edit that is not signed"
+            );
+        }
+        Ok(Request::React {
+            room: name,
+            event_id,
+            key,
+        }) => {
+            assert!(
+                room(&name) && event(&event_id),
+                "a reaction's room and event"
+            );
+            assert_shown(&key, "a reaction");
+        }
+        Ok(Request::Download {
+            room: name,
+            event_id,
+        }) => assert!(
+            room(&name) && event(&event_id),
+            "a download's room and event"
+        ),
         Ok(Request::Rooms) | Err(_) => {}
     }
+    // What a sender calls a file and says it is, and what a reaction shows.
+    if let Some(name) = proto::clean_file_name(line) {
+        assert_shown(&name, "a file's name");
+        assert!(!name.contains('/'), "a file's name with a path");
+    }
+    if let Some(mime) = proto::clean_mime(line) {
+        assert_shown(&mime, "a file's type");
+        assert!(
+            mime.len() <= proto::MAX_MIME,
+            "a file's type over its bytes"
+        );
+    }
+    for reaction in proto::reactions([(line, 1)]) {
+        assert_shown(&reaction.key, "a reaction");
+    }
+    let kind = crate::agent::filetype::of(line.as_bytes());
+    assert!(!kind.ending.is_empty(), "a file without an ending");
     let refusal = |refusal: &proto::Refusal| {
         assert_shown(&refusal.message, "a refusal");
         assert!(

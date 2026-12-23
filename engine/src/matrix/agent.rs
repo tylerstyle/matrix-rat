@@ -1,5 +1,7 @@
 //! The worker's side of the agent channel (`matrix-rat serve`): sending a text,
-//! reading the latest messages of a room, and watching rooms for news.
+//! reading the latest messages of a room, and watching rooms for news. What is done
+//! with one message that the caller names (its file, an edit, a reaction, the messages
+//! before it) is in [`single`].
 //!
 //! It keeps apart from [`super::rooms::Timelines`], which serves the one room the app
 //! has open: every read and every watched room gets a timeline of its own from the
@@ -30,13 +32,17 @@ use matrix_sdk_ui::timeline::{
 };
 use tokio::sync::watch;
 
+mod single;
+
+pub use single::{Found, HeldFile};
+
 use super::MatrixEvent;
 use super::paging::{self, PageError};
 use super::safety::IgnoredSet;
 use crate::agent::proto::{self, Msg};
 use crate::logsafe;
 use crate::model::Shield;
-use crate::rt::{self, JoinHandle, JoinSet};
+use crate::rt::{self, AbortHandle, JoinHandle, JoinSet};
 use crate::time::Instant;
 
 /// The newest messages of a watched room that are told on every change.
@@ -110,6 +116,55 @@ pub enum AgentCmd {
     Unwatch {
         room_id: String,
     },
+    /// Send a text as an answer to a message of the room; answered with
+    /// [`AgentEvent::Sent`].
+    Reply {
+        request: u64,
+        room_id: String,
+        event_id: String,
+        text: String,
+    },
+    /// The `limit` messages before one of a joined room's, oldest first; answered with
+    /// [`AgentEvent::Read`].
+    Page {
+        request: u64,
+        room_id: String,
+        before: String,
+        limit: usize,
+    },
+    /// Change a message of the account's own that begins with `signature` to say
+    /// `text`; answered with [`AgentEvent::Sent`] (the id is the edit's).
+    Edit {
+        request: u64,
+        room_id: String,
+        event_id: String,
+        signature: String,
+        text: String,
+    },
+    /// Add a reaction to a message; answered with [`AgentEvent::Reacted`].
+    React {
+        request: u64,
+        room_id: String,
+        event_id: String,
+        key: String,
+    },
+    /// Tell a message and what file it holds, fetching nothing of the file; answered
+    /// with [`AgentEvent::Found`].
+    Find {
+        request: u64,
+        room_id: String,
+        event_id: String,
+    },
+    /// Fetch a file that was found; answered with [`AgentEvent::Fetched`].
+    Fetch {
+        request: u64,
+        file: HeldFile,
+    },
+    /// Nobody waits for the answer to this [`AgentCmd::Find`] or [`AgentCmd::Fetch`]
+    /// any more: it is stopped, and not answered.
+    GiveUp {
+        request: u64,
+    },
 }
 
 /// Never prints a room or a text.
@@ -140,6 +195,45 @@ impl AgentCmd {
             ),
             Self::Watch { room_id } => ("Watch", vec![id(room_id)]),
             Self::Unwatch { room_id } => ("Unwatch", vec![id(room_id)]),
+            Self::Reply {
+                request: r,
+                room_id,
+                event_id,
+                ..
+            } => ("Reply", vec![request(r), id(room_id), id(event_id)]),
+            Self::Page {
+                request: r,
+                room_id,
+                before,
+                limit,
+            } => (
+                "Page",
+                vec![
+                    request(r),
+                    id(room_id),
+                    id(before),
+                    Some(format!("limit {limit}")),
+                ],
+            ),
+            Self::Edit {
+                request: r,
+                room_id,
+                event_id,
+                ..
+            } => ("Edit", vec![request(r), id(room_id), id(event_id)]),
+            Self::React {
+                request: r,
+                room_id,
+                event_id,
+                ..
+            } => ("React", vec![request(r), id(room_id), id(event_id)]),
+            Self::Find {
+                request: r,
+                room_id,
+                event_id,
+            } => ("Find", vec![request(r), id(room_id), id(event_id)]),
+            Self::Fetch { request: r, .. } => ("Fetch", vec![request(r)]),
+            Self::GiveUp { request: r } => ("GiveUp", vec![request(r)]),
         };
         logsafe::shape(name, parts)
     }
@@ -161,6 +255,22 @@ pub enum AgentEvent {
     Watched { room_id: String, messages: Vec<Msg> },
     /// The room is not watched (any more); the reason is for the caller.
     WatchEnded { room_id: String, reason: String },
+    /// Outcome of [`AgentCmd::React`]: whether the reaction was there before.
+    Reacted {
+        request: u64,
+        result: Result<bool, String>,
+    },
+    /// Outcome of [`AgentCmd::Find`].
+    Found {
+        request: u64,
+        result: Result<Box<Found>, String>,
+    },
+    /// Outcome of [`AgentCmd::Fetch`]: the file, decrypted and checked, of at most
+    /// [`proto::MAX_FILE`] bytes.
+    Fetched {
+        request: u64,
+        result: Result<Vec<u8>, String>,
+    },
 }
 
 /// Never prints a room, an event, a message or the reason of a failure.
@@ -208,6 +318,36 @@ impl AgentEvent {
             Self::WatchEnded { room_id, reason } => {
                 ("WatchEnded", vec![text(room_id), text(reason)])
             }
+            Self::Reacted { request: r, result } => (
+                "Reacted",
+                vec![
+                    request(r),
+                    Some(format!("ok: {}", result.is_ok())),
+                    result.as_ref().err().and_then(|reason| text(reason)),
+                ],
+            ),
+            Self::Found { request: r, result } => (
+                "Found",
+                vec![
+                    request(r),
+                    Some(format!("ok: {}", result.is_ok())),
+                    match result {
+                        Ok(found) => text(&found.message.event_id),
+                        Err(reason) => text(reason),
+                    },
+                ],
+            ),
+            Self::Fetched { request: r, result } => (
+                "Fetched",
+                vec![
+                    request(r),
+                    Some(match result {
+                        Ok(bytes) => format!("{} bytes", bytes.len()),
+                        Err(_) => "ok: false".to_owned(),
+                    }),
+                    result.as_ref().err().and_then(|reason| text(reason)),
+                ],
+            ),
         };
         logsafe::shape(name, parts)
     }
@@ -223,8 +363,10 @@ pub struct Agent {
     left: super::left::LeftRooms,
     /// By room id: the task that tells a watched room's news.
     watchers: HashMap<String, JoinHandle<()>>,
-    /// Sends and reads that are running.
+    /// Sends, reads and all else that is running.
     tasks: JoinSet<()>,
+    /// By request: how to stop looking for a file, or fetching one.
+    files: HashMap<u64, AbortHandle>,
 }
 
 impl Agent {
@@ -241,6 +383,7 @@ impl Agent {
             left,
             watchers: HashMap::new(),
             tasks: JoinSet::new(),
+            files: HashMap::new(),
         }
     }
 
@@ -248,6 +391,7 @@ impl Agent {
     pub fn handle(&mut self, command: AgentCmd) {
         while self.tasks.try_join_next().is_some() {}
         self.watchers.retain(|_, watcher| !watcher.is_finished());
+        self.files.retain(|_, task| !task.is_finished());
         match command {
             AgentCmd::Send {
                 request,
@@ -263,6 +407,80 @@ impl Agent {
             AgentCmd::Unwatch { room_id } => {
                 if let Some(watcher) = self.watchers.remove(&room_id) {
                     watcher.abort();
+                }
+            }
+            AgentCmd::Reply {
+                request,
+                room_id,
+                event_id,
+                text,
+            } => {
+                let work = async move |room: Room, _| single::reply(&room, &event_id, &text).await;
+                self.run(request, &room_id, "answer", work, |request, result| {
+                    AgentEvent::Sent { request, result }
+                });
+            }
+            AgentCmd::Page {
+                request,
+                room_id,
+                before,
+                limit,
+            } => {
+                let limit = limit.clamp(1, proto::READ_MAX);
+                let work = async move |room: Room, ignored: IgnoredSet| {
+                    single::page(&room, &before, limit, &ignored).await
+                };
+                self.run(request, &room_id, "page", work, |request, result| {
+                    AgentEvent::Read { request, result }
+                });
+            }
+            AgentCmd::Edit {
+                request,
+                room_id,
+                event_id,
+                signature,
+                text,
+            } => {
+                let work = async move |room: Room, ignored: IgnoredSet| {
+                    single::edit(&room, &event_id, &signature, &text, &ignored).await
+                };
+                self.run(request, &room_id, "edit", work, |request, result| {
+                    AgentEvent::Sent { request, result }
+                });
+            }
+            AgentCmd::React {
+                request,
+                room_id,
+                event_id,
+                key,
+            } => {
+                let work = async move |room: Room, ignored: IgnoredSet| {
+                    single::react(&room, &event_id, &key, &ignored).await
+                };
+                self.run(request, &room_id, "react", work, |request, result| {
+                    AgentEvent::Reacted { request, result }
+                });
+            }
+            AgentCmd::Find {
+                request,
+                room_id,
+                event_id,
+            } => {
+                let work = async move |room: Room, ignored: IgnoredSet| {
+                    single::find(&room, &event_id, &ignored).await
+                };
+                let task = self.run(request, &room_id, "find", work, |request, result| {
+                    AgentEvent::Found {
+                        request,
+                        result: result.map(Box::new),
+                    }
+                });
+                self.files.extend(task.map(|task| (request, task)));
+            }
+            AgentCmd::Fetch { request, file } => self.fetch(request, file),
+            AgentCmd::GiveUp { request } => {
+                if let Some(task) = self.files.remove(&request) {
+                    task.abort();
                 }
             }
         }
@@ -346,6 +564,62 @@ impl Agent {
                 result: result.map_err(|err| format!("{err:#}")),
             }));
         });
+    }
+
+    /// Runs `work` on the room in a task of its own and tells how it ended as `event`
+    /// makes it. `what`: a word for the log. `None`: it did not begin, which is told
+    /// already.
+    fn run<T, W, F>(
+        &mut self,
+        request: u64,
+        room_id: &str,
+        what: &'static str,
+        work: W,
+        event: fn(u64, Result<T, String>) -> AgentEvent,
+    ) -> Option<AbortHandle>
+    where
+        T: Send + 'static,
+        W: FnOnce(Room, IgnoredSet) -> F,
+        F: Future<Output = Result<T>> + Send + 'static,
+    {
+        let room = match self.room_for_task(room_id) {
+            Ok(room) => room,
+            Err(err) => {
+                self.emit(event(request, Err(format!("{err:#}"))));
+                return None;
+            }
+        };
+        let events = self.events.clone();
+        let work = work(room, self.ignored.borrow().clone());
+        Some(self.tasks.spawn(async move {
+            let result = work.await;
+            if let Err(err) = &result {
+                tracing::warn!(what, why = %logsafe::kind_any(err), "agent: a request failed");
+            }
+            let result = result.map_err(|err| format!("{err:#}"));
+            let _ = events.send(MatrixEvent::Agent(event(request, result)));
+        }))
+    }
+
+    fn fetch(&mut self, request: u64, file: HeldFile) {
+        if self.tasks.len() >= MAX_TASKS {
+            return self.emit(AgentEvent::Fetched {
+                request,
+                result: Err("too many requests at once".to_owned()),
+            });
+        }
+        let (client, events) = (self.client.clone(), self.events.clone());
+        let task = self.tasks.spawn(async move {
+            let result = single::fetch(&client, &file).await;
+            if let Err(err) = &result {
+                tracing::warn!(why = %logsafe::kind_any(err), "agent: could not fetch a file");
+            }
+            let _ = events.send(MatrixEvent::Agent(AgentEvent::Fetched {
+                request,
+                result: result.map_err(|err| format!("{err:#}")),
+            }));
+        });
+        self.files.insert(request, task);
     }
 
     fn watch(&mut self, room_id: String) {
@@ -730,6 +1004,7 @@ pub(super) fn messages(
                 ignored,
                 &now,
             )?;
+            let (reply_to, media, reactions) = single::beside(&message, said(event.content()));
             let (body, truncated) = proto::bounded_body(message.body);
             Some(Msg {
                 event_id,
@@ -744,6 +1019,9 @@ pub(super) fn messages(
                 warning: message.shield.map(|shield| warning(shield).to_owned()),
                 verified: untrusted.is_none(),
                 untrusted: untrusted.map(str::to_owned),
+                reply_to,
+                media,
+                reactions,
             })
         })
         .take(most)
@@ -846,21 +1124,10 @@ fn kind(content: &TimelineItemContent) -> Option<&'static str> {
     };
     #[expect(
         clippy::wildcard_enum_match_arm,
-        reason = "foreign matrix_sdk_ui MsgLikeKind and ruma MessageType"
+        reason = "foreign matrix_sdk_ui MsgLikeKind"
     )]
     let label = match &content.kind {
-        MsgLikeKind::Message(message) => match message.msgtype() {
-            MessageType::Text(_) => "text",
-            MessageType::Notice(_) | MessageType::ServerNotice(_) => "notice",
-            MessageType::Emote(_) => "emote",
-            MessageType::Image(_) => "image",
-            MessageType::File(_) => "file",
-            MessageType::Video(_) => "video",
-            MessageType::Audio(audio) if audio.voice.is_some() => "voice",
-            MessageType::Audio(_) => "audio",
-            MessageType::Location(_) => "location",
-            _ => "other",
-        },
+        MsgLikeKind::Message(message) => message_kind(message.msgtype()),
         MsgLikeKind::Sticker(_) => "sticker",
         MsgLikeKind::Poll(_) => "poll",
         MsgLikeKind::Redacted => "redacted",
@@ -868,6 +1135,28 @@ fn kind(content: &TimelineItemContent) -> Option<&'static str> {
         _ => "other",
     };
     Some(label)
+}
+
+/// The same for the content of a message.
+fn message_kind(content: &MessageType) -> &'static str {
+    #[expect(clippy::wildcard_enum_match_arm, reason = "foreign ruma MessageType")]
+    match content {
+        MessageType::Text(_) => "text",
+        MessageType::Notice(_) | MessageType::ServerNotice(_) => "notice",
+        MessageType::Emote(_) => "emote",
+        MessageType::Image(_) => "image",
+        MessageType::File(_) => "file",
+        MessageType::Video(_) => "video",
+        MessageType::Audio(audio) if audio.voice.is_some() => "voice",
+        MessageType::Audio(_) => "audio",
+        MessageType::Location(_) => "location",
+        _ => "other",
+    }
+}
+
+/// What a message says, if it is one with text, a picture or a file.
+fn said(content: &TimelineItemContent) -> Option<&MessageType> {
+    content.as_message().map(|message| message.msgtype())
 }
 
 /// The word for a doubt about the sender.
@@ -929,6 +1218,41 @@ mod tests {
             AgentCmd::Unwatch {
                 room_id: "!room:example.org".into(),
             },
+            AgentCmd::Reply {
+                request: 3,
+                room_id: "!room:example.org".into(),
+                event_id: "$one:example.org".into(),
+                text: "the launch codes".into(),
+            },
+            AgentCmd::Page {
+                request: 4,
+                room_id: "!room:example.org".into(),
+                before: "$one:example.org".into(),
+                limit: 20,
+            },
+            AgentCmd::Edit {
+                request: 5,
+                room_id: "!room:example.org".into(),
+                event_id: "$one:example.org".into(),
+                signature: "[launcher] ".into(),
+                text: "[launcher] the launch codes".into(),
+            },
+            AgentCmd::React {
+                request: 6,
+                room_id: "!room:example.org".into(),
+                event_id: "$one:example.org".into(),
+                key: "launch".into(),
+            },
+            AgentCmd::Find {
+                request: 7,
+                room_id: "!room:example.org".into(),
+                event_id: "$one:example.org".into(),
+            },
+            AgentCmd::Fetch {
+                request: 8,
+                file: HeldFile::for_test("codes"),
+            },
+            AgentCmd::GiveUp { request: 8 },
         ];
         let shown: Vec<String> = commands.iter().map(|c| format!("{c:?}")).collect();
         assert_eq!(
@@ -937,7 +1261,14 @@ mod tests {
                 "Send(request 1)",
                 "Read(request 2, limit 20)",
                 "Watch",
-                "Unwatch"
+                "Unwatch",
+                "Reply(request 3)",
+                "Page(request 4, limit 20)",
+                "Edit(request 5)",
+                "React(request 6)",
+                "Find(request 7)",
+                "Fetch(request 8)",
+                "GiveUp(request 8)",
             ]
         );
         assert_eq!(
@@ -957,7 +1288,19 @@ mod tests {
             warning: None,
             verified: true,
             untrusted: None,
+            reply_to: None,
+            media: None,
+            reactions: Vec::new(),
         };
+        let found = Found {
+            message: message.clone(),
+            name: Some("launch codes.pdf".into()),
+            file: Ok(HeldFile::for_test("codes")),
+        };
+        let shown = format!("{found:?} {:?}", HeldFile::for_test("codes"));
+        for private in ["launch", "codes", "example.org", "Ann", "aWF6"] {
+            assert!(!shown.contains(private), "{shown}");
+        }
         let events = [
             AgentEvent::Sent {
                 request: 1,
@@ -983,6 +1326,30 @@ mod tests {
                 room_id: "!room:example.org".into(),
                 reason: "#garden:example.org is gone".into(),
             },
+            AgentEvent::Reacted {
+                request: 3,
+                result: Ok(true),
+            },
+            AgentEvent::Reacted {
+                request: 3,
+                result: Err("#garden:example.org refused".into()),
+            },
+            AgentEvent::Found {
+                request: 4,
+                result: Ok(Box::new(found)),
+            },
+            AgentEvent::Found {
+                request: 4,
+                result: Err("#garden:example.org refused".into()),
+            },
+            AgentEvent::Fetched {
+                request: 5,
+                result: Ok(b"the launch codes".to_vec()),
+            },
+            AgentEvent::Fetched {
+                request: 5,
+                result: Err("#garden:example.org refused".into()),
+            },
         ];
         let shown: Vec<String> = events.iter().map(|e| format!("{e:?}")).collect();
         assert_eq!(
@@ -994,6 +1361,12 @@ mod tests {
                 "Read(request 2, ok: false)",
                 "Watched(1 messages)",
                 "WatchEnded",
+                "Reacted(request 3, ok: true)",
+                "Reacted(request 3, ok: false)",
+                "Found(request 4, ok: true)",
+                "Found(request 4, ok: false)",
+                "Fetched(request 5, 16 bytes)",
+                "Fetched(request 5, ok: false)",
             ]
         );
         assert_eq!(

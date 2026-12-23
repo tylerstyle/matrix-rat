@@ -68,7 +68,7 @@ mod verify;
 use stores::measure_stores;
 
 #[cfg(not(target_family = "wasm"))]
-pub use agent::{AgentCmd, AgentEvent, MAX_WATCHED as AGENT_MAX_WATCHED};
+pub use agent::{AgentCmd, AgentEvent, Found, HeldFile, MAX_WATCHED as AGENT_MAX_WATCHED};
 pub use auth::{Hold, SecretStoreMode};
 // For the app's tests: the longest note the login screen gets after a logout.
 #[cfg(test)]
@@ -4845,13 +4845,15 @@ fn refuse_command_during_restart(command: MatrixCmd, events: &crate::matrix::Mat
         }
         #[cfg(not(target_family = "wasm"))]
         MatrixCmd::Agent(agent_cmd) => match agent_cmd {
-            AgentCmd::Send { request, .. } => {
+            AgentCmd::Send { request, .. }
+            | AgentCmd::Reply { request, .. }
+            | AgentCmd::Edit { request, .. } => {
                 let _ = events.send(MatrixEvent::Agent(AgentEvent::Sent {
                     request,
                     result: Err("reconnecting to the server".to_owned()),
                 }));
             }
-            AgentCmd::Read { request, .. } => {
+            AgentCmd::Read { request, .. } | AgentCmd::Page { request, .. } => {
                 let _ = events.send(MatrixEvent::Agent(AgentEvent::Read {
                     request,
                     result: Err("reconnecting to the server".to_owned()),
@@ -4863,7 +4865,25 @@ fn refuse_command_during_restart(command: MatrixCmd, events: &crate::matrix::Mat
                     reason: "reconnecting to the server".to_owned(),
                 }));
             }
-            AgentCmd::Unwatch { .. } => {}
+            AgentCmd::React { request, .. } => {
+                let _ = events.send(MatrixEvent::Agent(AgentEvent::Reacted {
+                    request,
+                    result: Err("reconnecting to the server".to_owned()),
+                }));
+            }
+            AgentCmd::Find { request, .. } => {
+                let _ = events.send(MatrixEvent::Agent(AgentEvent::Found {
+                    request,
+                    result: Err("reconnecting to the server".to_owned()),
+                }));
+            }
+            AgentCmd::Fetch { request, .. } => {
+                let _ = events.send(MatrixEvent::Agent(AgentEvent::Fetched {
+                    request,
+                    result: Err("reconnecting to the server".to_owned()),
+                }));
+            }
+            AgentCmd::Unwatch { .. } | AgentCmd::GiveUp { .. } => {}
         },
         // A message goes back to its conversation (`App::draft_not_sent`).
         MatrixCmd::Send { send, .. } => {
@@ -7929,6 +7949,14 @@ mod tests {
             room_id: "!room:example.org".into(),
         });
         assert_eq!(format!("{command:?}"), "Agent(Watch)");
+        let command = MatrixCmd::Agent(AgentCmd::Edit {
+            request: 5,
+            room_id: "!room:example.org".into(),
+            event_id: "$event:example.org".into(),
+            signature: "[builder of example.org] ".into(),
+            text: "[builder of example.org] the secret plan".into(),
+        });
+        assert_eq!(format!("{command:?}"), "Agent(Edit(request 5))");
         // Collecting a room's text: no room, no event, no name, no folder.
         let command = MatrixCmd::Collect(CollectCmd::Archive {
             request: 6,
@@ -8163,7 +8191,18 @@ mod tests {
             warning: None,
             verified: true,
             untrusted: None,
+            reply_to: Some("$secret:example.org".into()),
+            media: Some(crate::agent::proto::MediaHint {
+                kind: "file".into(),
+                bytes: Some(7),
+                mime: Some("example.org/secret".into()),
+            }),
+            reactions: vec![crate::agent::proto::Reaction {
+                key: "example.org".into(),
+                count: 1,
+            }],
         };
+        let found = told.clone();
         for (event, shown) in [
             (
                 AgentEvent::Sent {
@@ -8199,6 +8238,24 @@ mod tests {
                     reason: "not in #secret:example.org".into(),
                 },
                 "Agent(WatchEnded)",
+            ),
+            (
+                AgentEvent::Found {
+                    request: 6,
+                    result: Ok(Box::new(Found {
+                        message: found,
+                        name: Some("plan of example.org.pdf".into()),
+                        file: Ok(HeldFile::for_test("secret")),
+                    })),
+                },
+                "Agent(Found(request 6, ok: true))",
+            ),
+            (
+                AgentEvent::Fetched {
+                    request: 7,
+                    result: Ok(b"example.org".to_vec()),
+                },
+                "Agent(Fetched(request 7, 11 bytes))",
             ),
         ] {
             assert_eq!(format!("{:?}", MatrixEvent::Agent(event)), shown);
