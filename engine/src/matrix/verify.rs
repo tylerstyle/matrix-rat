@@ -1613,10 +1613,12 @@ async fn request_user(client: &Client, user_id: &UserId) -> Result<VerificationR
         .map_err(|err| format!("Could not send the verification request: {err}"))
 }
 
-/// Whether the SDK asks this account's other devices for message keys it lacks: it
-/// does while one of them is verified from here (`should_request_key` in
-/// matrix-sdk-crypto 0.19.1).
-async fn can_ask_for_keys(client: &Client) -> bool {
+/// Whether asking this account's other devices for message keys can be of use. The SDK
+/// asks while one of them is verified from here (`should_request_key` in
+/// matrix-sdk-crypto 0.21), also when that is only the stored device that catches
+/// messages while nobody is logged in ([`super::dehydrated`]). That one never answers, so
+/// for it alone no request has to hurry.
+pub(super) async fn can_ask_for_keys(client: &Client) -> bool {
     let (Some(user_id), Some(own)) = (client.user_id(), client.device_id()) else {
         return false;
     };
@@ -1627,13 +1629,13 @@ async fn can_ask_for_keys(client: &Client) -> bool {
         .is_ok_and(|devices| {
             devices
                 .devices()
-                .any(|device| device.device_id() != own && device.is_verified())
+                .any(|d| d.device_id() != own && !d.is_dehydrated() && d.is_verified())
         })
 }
 
 /// How many devices this account has, and whether another one is cross-signed, so it
-/// can vouch for this one.
-async fn own_devices(client: &Client) -> (usize, bool) {
+/// can vouch for this one. The stored device that catches messages is neither.
+pub(super) async fn own_devices(client: &Client) -> (usize, bool) {
     let (Some(user_id), Some(own)) = (client.user_id(), client.device_id()) else {
         return (0, false);
     };

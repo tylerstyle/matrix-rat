@@ -2,6 +2,7 @@
 
 mod attach;
 mod big_upload;
+mod catching;
 mod code;
 pub mod collect;
 mod commands;
@@ -366,6 +367,9 @@ const LOGOUT_NO_BACKUP: &str = "Key backup is not on: encrypted messages read he
      open again after logging out.";
 const LOGOUT_EARLIER_STORE: &str = "Logging out also deletes the store kept here from an \
      earlier login of this account, with its keys.";
+/// The logout's question says this too where the worker found it so.
+pub(crate) const LOGOUT_CAUGHT: &str = "Messages sent while you are logged out are caught: \
+     your recovery key fetches them.";
 const LOGOUT_UNSENT_NO_BACKUP: &str = "Some messages are not sent yet, and key backup is not \
      on: logging out drops them, and encrypted messages read here may not open again.";
 
@@ -1934,12 +1938,16 @@ impl App {
     }
 
     /// What the status line says for as long as it holds: an unsaved session first
-    /// (a restart could ask to log in again), else the page's note.
+    /// (a restart could ask to log in again), then the page's note, then that messages are
+    /// being fetched.
     pub(crate) fn status_note(&self) -> Option<&'static str> {
         if self.session_unsaved {
             Some(SESSION_UNSAVED)
-        } else {
+        } else if self.page_note.is_some() {
             self.page_note
+        } else {
+            // May take minutes; the popup says how far it is.
+            self.devices.fetching.map(|_| "fetching missed messages")
         }
     }
 
@@ -3382,6 +3390,7 @@ impl App {
                     self.show_toast("Not connected; restart the connection before logging out");
                     return;
                 }
+                let request = self.devices.next_request + 1;
                 let Some(Modal::Settings(menu)) = &mut self.modal else {
                     return;
                 };
@@ -3395,6 +3404,12 @@ impl App {
                     self.show_toast("Logging out…");
                 } else {
                     menu.confirm_logout = true;
+                    // The question does not wait for the answer.
+                    menu.logout_asked = Some(request);
+                    self.devices.next_request = request;
+                    self.send_matrix(MatrixCmd::Devices(
+                        crate::matrix::DevicesCmd::CatchesAfterLogout { request },
+                    ));
                 }
             }
         }
@@ -3928,6 +3943,9 @@ impl App {
         }
         self.forget_collections();
         self.devices.recovery_request = None;
+        self.devices.catch_request = None;
+        self.devices.catch_again = false;
+        self.devices.fetching = None;
         self.devices.leave_asked = None;
         self.devices.leaving_anyway = false;
         self.devices.retried.clear();
@@ -3998,6 +4016,9 @@ impl App {
                         if let Some(save) = &mut shown.save {
                             save.request = None;
                         }
+                    }
+                    crate::devices::KeysStage::Catch(form) => {
+                        form.request = None;
                     }
                 },
                 Modal::Keywords(popup) => {
@@ -6325,7 +6346,9 @@ impl App {
                 (_, crate::devices::Click::AddDevice) => self.open_add_device(),
                 (
                     _,
-                    crate::devices::Click::SetUpRecovery | crate::devices::Click::ResetRecoveryKey,
+                    crate::devices::Click::SetUpRecovery
+                    | crate::devices::Click::ResetRecoveryKey
+                    | crate::devices::Click::Catch,
                 ) => self.open_recovery_at(click),
                 _ => {}
             },
@@ -8753,7 +8776,7 @@ impl App {
                         {
                             if menu.selected != index {
                                 menu.selected = index;
-                                menu.confirm_logout = false;
+                                menu.stay_logged_in();
                                 menu.editing = None;
                             }
                             if menu.editing.is_none() {
@@ -9687,6 +9710,7 @@ mod tests {
         let _ = commands_sent(&mut commands);
         app.on_event(key(KeyCode::F(2)));
         app.change_setting(Setting::Logout, 0);
+        let _ = commands_sent(&mut commands);
         app.change_setting(Setting::Logout, 0);
         assert_eq!(commands_sent(&mut commands), ["Logout"]);
         assert_eq!(storage.names(), ["config"]);
@@ -14408,12 +14432,16 @@ mod tests {
         app.on_event(key(KeyCode::F(2)));
         app.on_event(key(KeyCode::Up));
         app.on_event(key(KeyCode::Enter));
-        assert!(drain(&mut commands).is_empty());
+        let asked = |commands: &mut _| {
+            let sent = drain(commands);
+            matches!(sent.as_slice(), [one] if one.contains("CatchesAfterLogout"))
+        };
+        assert!(asked(&mut commands));
         // Moving away withdraws the question.
         app.on_event(key(KeyCode::Up));
         app.on_event(key(KeyCode::Down));
         app.on_event(key(KeyCode::Enter));
-        assert!(drain(&mut commands).is_empty());
+        assert!(asked(&mut commands));
         app.on_event(key(KeyCode::Enter));
         assert_eq!(drain(&mut commands), ["Logout"]);
         assert!(app.modal.is_none());
@@ -16728,6 +16756,31 @@ mod tests {
         type_text(&mut app, "typed into the password");
         shown.push(format!("{app:?} {:?}", app.text_focus()));
         app.devices.pending_key = None;
+        // Catching messages while logged out: the recovery key typed there, offered to be
+        // used right after it was made, or kept for a yes; and what went wrong.
+        let recovery_key = || crate::matrix::RecoveryKey::new("Hush Hush Hush".to_owned());
+        let mut typed = crate::catching::CatchForm::open(Some(crate::matrix::Catching::Off));
+        if let Some(field) = typed.field_mut() {
+            *field = LineEdit::from("Hush Hush Hush");
+        }
+        let mut loses = crate::catching::CatchForm::offer(recovery_key());
+        loses.step = crate::catching::CatchStep::Loses {
+            key: recovery_key(),
+        };
+        let mut failed = crate::catching::CatchForm::offer(recovery_key());
+        failed.step = crate::catching::CatchStep::Failed("no answer from private.example".into());
+        for form in [
+            typed,
+            crate::catching::CatchForm::offer(recovery_key()),
+            loses,
+            failed,
+        ] {
+            app.modal = Some(Modal::Keys(Box::new(crate::devices::KeysPopup {
+                stage: crate::devices::KeysStage::Catch(form),
+                focus: None,
+            })));
+            shown.push(format!("{app:?} {:?}", app.text_focus()));
+        }
 
         // Pushes while closed: the gateway the server offers, the browser's language,
         // a subscription on its way, and a room a tapped notification named.

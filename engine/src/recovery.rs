@@ -154,6 +154,9 @@ pub enum SetUpStep {
     },
     /// A key backup is on the server that this device does not use: nothing was done.
     BackupExists,
+    /// A new key would lose the messages that were caught while the account was logged out
+    /// and that this device cannot fetch: nothing was done yet.
+    LosesCaught,
     Failed(String),
 }
 
@@ -224,6 +227,7 @@ impl SetUpForm {
             | SetUpStep::Password { .. }
             | SetUpStep::Web { .. }
             | SetUpStep::BackupExists
+            | SetUpStep::LosesCaught
             | SetUpStep::Failed(_) => None,
         }
     }
@@ -235,6 +239,7 @@ impl SetUpForm {
             | SetUpStep::Password { .. }
             | SetUpStep::Web { .. }
             | SetUpStep::BackupExists
+            | SetUpStep::LosesCaught
             | SetUpStep::Failed(_) => None,
         }
     }
@@ -264,6 +269,12 @@ impl SetUpForm {
             SetUpStep::Ask => vec![(" Set up ", Click::Confirm), (cancel, Click::Cancel)],
             SetUpStep::Password { .. } => {
                 vec![(" Continue ", Click::Confirm), (cancel, Click::Cancel)]
+            }
+            SetUpStep::LosesCaught => {
+                vec![
+                    (" Make a new key ", Click::Confirm),
+                    (cancel, Click::Cancel),
+                ]
             }
             SetUpStep::Web { url: Some(_) } => vec![
                 (" Open in browser ", Click::OpenWeb),
@@ -301,6 +312,7 @@ impl std::fmt::Debug for SetUpForm {
             SetUpStep::Password { .. } => "Password",
             SetUpStep::Web { .. } => "Web",
             SetUpStep::BackupExists => "BackupExists",
+            SetUpStep::LosesCaught => "LosesCaught",
             SetUpStep::Failed(_) => "Failed",
         };
         f.debug_struct("SetUpForm")

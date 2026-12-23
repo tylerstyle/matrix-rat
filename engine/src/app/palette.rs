@@ -139,6 +139,7 @@ impl App {
             backup_status: crate::devices::backup_setting_text(self.verify.security),
             recovery_set_up_refused: self.recovery_set_up_refusal().map(|why| why.short()),
             recovery_reset_refused: self.recovery_reset_refusal().map(|why| why.short()),
+            catch_refused: self.catch_refusal_from_afar().map(|why| why.short()),
             add_device_refused: self.grant_refused().map(|why| why.hint()),
             ignored_users: self.ignored_users.len(),
             wanted_theme: self.wanted_theme.clone(),
@@ -957,6 +958,13 @@ mod tests {
         assert!(matches!(
             &app.modal,
             Some(Modal::Settings(menu)) if menu.confirm_logout
+        ));
+        // (Only the question whether messages are caught meanwhile.)
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(crate::matrix::MatrixCmd::Devices(
+                crate::matrix::DevicesCmd::CatchesAfterLogout { .. }
+            ))
         ));
         assert!(rx.try_recv().is_err());
 

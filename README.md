@@ -496,6 +496,20 @@ The palette (`Ctrl-P`) offers the same while a room warns.
   with the reason where they cannot be done. `e` exports all message keys of this device to a file protected
   by a passphrase, `i` imports such a file (from matrix-rat or Element); drop the file
   on the window instead of typing its path.
+- **Catch messages** (`c` in **Key backup**, or "Catch messages while logged out…" in the
+  command palette; off until you turn it on) is for the time when **no device of yours is
+  logged in**. What is sent to you then in encrypted rooms can otherwise never be read,
+  because nobody was there to get the keys. Turned on, your homeserver holds a stored
+  device that receives them, locked with a key only your recovery key opens. Log in
+  again, enter your recovery key, and matrix-rat fetches what waited; messages in rooms
+  that are open already turn readable without a restart. Turning it on asks for your
+  recovery key once (right after you made a new one it is offered without typing). It
+  holds for your account, on every device: any app that knows it takes part, and it is
+  turned off for all of them in the same place. It needs recovery to be set up, a
+  verified device, and a homeserver with dehydrated devices (MSC3814, not part of the
+  Matrix standard yet: Tuwunel has it, many others do not); where something is missing the
+  button is grey and says what. When you choose **Log out** in the settings and it is on, the
+  question to confirm says that messages are caught.
 - A message that could not be decrypted says why. `d` (or "Try decrypting again" in its
   menu) looks for its key once more.
 
@@ -1259,6 +1273,24 @@ There is no command that lists or removes profiles; a profile is its two folders
   never replaces anything that is there, and a passphrase of fewer than 8 characters is
   refused. The folder must be on a file system with hard links (not a FAT-formatted
   stick). Delete the file when it has done its job.
+- **"Catch messages" in detail:** the stored device is no login. It is not in the list of
+  sessions, cannot verify anything, and the server calls it "Dehydrated device", which
+  says nothing about you or your app. Your devices with matrix-rat replace it about once a week, and
+  after every login with the recovery key; before that everything in it is fetched, and as
+  long as that has not worked to the end, or the server does not take the new one, it
+  stays, goes on catching, and is tried again. Only message keys are caught: the messages
+  are in the room's history anyway. A **new
+  recovery key** made here locks it anew, and the old one opens it no more. When this
+  device cannot do that (it was verified with another device and never had the recovery
+  key), it says before going on that messages caught and not fetched yet will be lost.
+  After a new recovery key from another app, enter the new one under "Catch messages".
+  Past messages that somebody shares with an invitation while you are logged out
+  everywhere are not caught: the Matrix library matrix-rat builds on does not keep them
+  (matrix-rust-sdk issue 7262).
+- **Your own verified devices pass keys on to each other:** when one of them sets up a new
+  key backup, it sends the backup's key, encrypted, to your other verified devices, so
+  that they use the new backup without your recovery key. Such keys are taken from
+  devices of your own account that this one has verified, and from nobody else.
 - **"Verified" in the session list** is checked on this device only when this device is
   verified itself; until then the list repeats what the server says ("says verified"),
   and nothing is shown as good news. A session's name is whatever that session (or

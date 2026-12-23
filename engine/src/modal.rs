@@ -2018,6 +2018,12 @@ pub struct SettingsMenu {
     pub selected: usize,
     /// Log out was chosen once; choosing it again does it.
     pub confirm_logout: bool,
+    /// The worker was asked, for that question, whether messages are caught after a
+    /// logout: its request.
+    pub logout_asked: Option<u64>,
+    /// It said that they are. Until then, and where it does not, the question says nothing
+    /// of it.
+    pub logout_caught: bool,
     /// The download folder, the audio player or the summary command while it is
     /// being typed.
     pub editing: Option<LineEdit>,
@@ -2086,8 +2092,15 @@ impl SettingsMenu {
                 }
             }
         }
-        self.confirm_logout = false;
+        self.stay_logged_in();
         self.editing = None;
+    }
+
+    /// Withdraws the question of a logout, with what was asked for it.
+    pub fn stay_logged_in(&mut self) {
+        self.confirm_logout = false;
+        self.logout_asked = None;
+        self.logout_caught = false;
     }
 }
 

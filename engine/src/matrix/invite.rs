@@ -201,8 +201,19 @@ async fn invite_alone(room: &Room, user: &UserId) -> matrix_sdk::Result<()> {
 /// devices that their owner has verified, and does not say when there was none.
 async fn given(client: &Client, user: &UserId) -> PastShared {
     match client.encryption().get_user_devices(user).await {
-        Ok(devices) if devices.devices().any(|d| d.is_cross_signed_by_owner()) => PastShared::Given,
-        Ok(_) => PastShared::NoVerifiedDevice,
+        Ok(devices) => {
+            let mut given = PastShared::NoVerifiedDevice;
+            for device in devices.devices().filter(|d| d.is_cross_signed_by_owner()) {
+                if !device.is_dehydrated() {
+                    return PastShared::Given;
+                }
+                // They went to a stored device that waits for its owner's next login
+                // (MSC3814). Whether that login makes something of them is up to its app:
+                // ours cannot either (matrix-rust-sdk issue 7262).
+                given = PastShared::Unsure;
+            }
+            given
+        }
         Err(err) => {
             tracing::debug!(why = %crate::logsafe::kind(&err), "could not look at an invited person's devices");
             PastShared::Unsure
@@ -318,6 +329,7 @@ mod tests {
     use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
     use matrix_sdk::ruma::{DeviceId, RoomId};
     use matrix_sdk_base::crypto::OlmMachine;
+    use matrix_sdk_base::crypto::store::types::DehydratedDeviceKey;
     use matrix_sdk_base::crypto::types::requests::AnyOutgoingRequest;
     use serde_json::{Value, json};
 
@@ -366,6 +378,32 @@ mod tests {
         }
         Keys {
             query,
+            claim: json!({ "one_time_keys": { user: { device: { key_id: key } } } }),
+        }
+    }
+
+    /// The same for someone who is logged in nowhere: what the server has is a stored
+    /// device (MSC3814) of theirs.
+    async fn stored_keys_of(user: &str) -> Keys {
+        let user_id = <&UserId>::try_from(user).unwrap();
+        let machine = OlmMachine::new(user_id, <&DeviceId>::from("GONE")).await;
+        let made = machine.bootstrap_cross_signing(false).await.unwrap();
+        let stored = machine.dehydrated_devices().create().await.unwrap();
+        let key = DehydratedDeviceKey::new();
+        let upload = stored
+            .keys_for_upload("Stored".to_owned(), &key)
+            .await
+            .unwrap();
+        let device = upload.device_id.as_str();
+        let one_time = serde_json::to_value(&upload.one_time_keys).unwrap();
+        let (key_id, key) = one_time.as_object().unwrap().iter().next().unwrap();
+        let identity = &made.upload_signing_keys_req;
+        Keys {
+            query: json!({
+                "device_keys": { user: { device: upload.device_keys } },
+                "master_keys": { user: identity.master_key },
+                "self_signing_keys": { user: identity.self_signing_key },
+            }),
             claim: json!({ "one_time_keys": { user: { device: { key_id: key } } } }),
         }
     }
@@ -555,6 +593,17 @@ mod tests {
         let result = invite(&client, ROOM, BOB, "invite", true, BUDGET).await;
         assert_eq!(result, Ok(PastShared::NoVerifiedDevice));
         assert_eq!(count(&server, is_to_device), 0);
+        assert_eq!(count(&server, is_invitation), 1);
+    }
+
+    /// The keys went out, so neither "they got nothing" nor "they have it" is true.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn keys_that_went_to_a_stored_device_alone_are_not_said_to_have_arrived() {
+        let bob = stored_keys_of(BOB).await;
+        let (server, client, _room) = alice_with_a_past(Some(bob), |_| None).await;
+        let result = invite(&client, ROOM, BOB, "invite", true, BUDGET).await;
+        assert_eq!(result, Ok(PastShared::Unsure));
+        assert_eq!(count(&server, is_to_device), 1);
         assert_eq!(count(&server, is_invitation), 1);
     }
 

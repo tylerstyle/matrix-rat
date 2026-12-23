@@ -504,6 +504,8 @@ pub struct PaletteContext {
     /// words; `None` where it can.
     pub recovery_set_up_refused: Option<&'static str>,
     pub recovery_reset_refused: Option<&'static str>,
+    /// Why catching messages while logged out cannot be turned on from here, if it cannot.
+    pub catch_refused: Option<&'static str>,
     /// Why no device can be added with a QR code from here, in a few words; `None` where
     /// it can, or where the server has yet to be asked.
     pub add_device_refused: Option<&'static str>,
@@ -598,6 +600,7 @@ impl std::fmt::Debug for PaletteContext {
             .field("backup_status", &self.backup_status)
             .field("recovery_set_up_refused", &self.recovery_set_up_refused)
             .field("recovery_reset_refused", &self.recovery_reset_refused)
+            .field("catch_refused", &self.catch_refused)
             .field("add_device_refused", &self.add_device_refused)
             .field("ignored_users", &self.ignored_users)
             .field("themes", &self.themes.len())
@@ -2987,6 +2990,19 @@ fn collect_settings(ctx: &PaletteContext, out: &mut Vec<Entry>) {
             enabled: ctx.connected && ctx.recovery_reset_refused.is_none(),
         },
         SettingItem {
+            target: Target::Action(Action::Devices(crate::devices::Click::Catch)),
+            title: "Catch messages while logged out…",
+            hint: ctx.catch_refused.map(str::to_owned),
+            aliases: &[
+                "dehydrated device",
+                "missed messages",
+                "offline messages",
+                "logged out",
+                "encryption",
+            ],
+            enabled: ctx.connected && ctx.catch_refused.is_none(),
+        },
+        SettingItem {
             target: Target::Action(Action::Devices(crate::devices::Click::Export)),
             title: "Export message keys to a file…",
             hint: (!ctx.platform.has_key_files())
@@ -3205,6 +3221,7 @@ mod tests {
             backup_status: "unknown",
             recovery_set_up_refused: Some("status not known yet"),
             recovery_reset_refused: Some("status not known yet"),
+            catch_refused: Some("status not known yet"),
             add_device_refused: None,
             ignored_users: 0,
             target: Some(("rust".to_owned(), crate::model::RoomKind::Room)),

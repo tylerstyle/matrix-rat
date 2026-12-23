@@ -1166,6 +1166,14 @@ impl App {
                     }
                     _ => None,
                 },
+                KeysStage::Catch(form) => line(
+                    T::Devices(0),
+                    K::Identifier,
+                    form.field()?,
+                    "Recovery key",
+                    "Continue",
+                    Go,
+                ),
                 KeysStage::Status | KeysStage::Export(_) | KeysStage::Import(_) => None,
             },
             // No text field: a paste into them is ignored too.
@@ -1447,6 +1455,13 @@ impl App {
                         }
                         _ => Ignored,
                     },
+                    KeysStage::Catch(form) => {
+                        let outcome = form.field_mut().map_or(Ignored, set);
+                        if outcome.changed() {
+                            form.typed();
+                        }
+                        outcome
+                    }
                     KeysStage::Status => Ignored,
                 },
                 _ => Ignored,

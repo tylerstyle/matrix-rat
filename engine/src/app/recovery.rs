@@ -3,6 +3,7 @@
 //! after login.
 
 use super::{App, OsRequest};
+use crate::catching::CatchForm;
 use crate::devices::{Click, KeysPopup, KeysStage, key_file_path};
 use crate::input::{KeyCode, KeyModifiers};
 use crate::lineedit::{EditKeys, LineEdit};
@@ -36,7 +37,10 @@ fn today() -> String {
 impl App {
     /// Why recovery cannot be set up from here right now, if it cannot.
     pub(crate) fn recovery_set_up_refusal(&self) -> Option<Refusal> {
-        if self.devices.recovery_request.is_some() || self.devices.pending_key.is_some() {
+        if self.devices.recovery_request.is_some()
+            || self.devices.pending_key.is_some()
+            || self.devices.catch_request.is_some()
+        {
             return Some(Refusal::Busy);
         }
         set_up_refusal(self.verify.security, &self.devices.backup)
@@ -44,7 +48,10 @@ impl App {
 
     /// Why a new recovery key cannot be made from here right now, if it cannot.
     pub(crate) fn recovery_reset_refusal(&self) -> Option<Refusal> {
-        if self.devices.recovery_request.is_some() || self.devices.pending_key.is_some() {
+        if self.devices.recovery_request.is_some()
+            || self.devices.pending_key.is_some()
+            || self.devices.catch_request.is_some()
+        {
             return Some(Refusal::Busy);
         }
         reset_refusal(self.verify.security)
@@ -179,6 +186,8 @@ impl App {
                 | Click::CopyKey
                 | Click::SaveKey
                 | Click::KeySaved
+                | Click::Catch
+                | Click::CatchOff
                 | Click::AddDevice
                 | Click::NewCode
                 | Click::CopyAddress => {}
@@ -210,11 +219,16 @@ impl App {
                 | Click::CopyKey
                 | Click::SaveKey
                 | Click::KeySaved
+                | Click::Catch
+                | Click::CatchOff
                 | Click::AddDevice
                 | Click::NewCode
                 | Click::CopyAddress => {}
             },
-            KeysStage::Status | KeysStage::Export(_) | KeysStage::Import(_) => {}
+            KeysStage::Status
+            | KeysStage::Export(_)
+            | KeysStage::Import(_)
+            | KeysStage::Catch(_) => {}
         }
     }
 
@@ -254,8 +268,10 @@ impl App {
             SetUpStep::Ask
             | SetUpStep::Web { .. }
             | SetUpStep::BackupExists
+            | SetUpStep::LosesCaught
             | SetUpStep::Failed(_) => None,
         };
+        let may_lose = matches!(form.step, SetUpStep::LosesCaught);
         let (reset, from_hint) = (form.reset, form.from_hint);
         form.request = Some(request);
         form.focus = 0;
@@ -267,7 +283,7 @@ impl App {
             self.send_matrix(MatrixCmd::Devices(DevicesCmd::DismissRecoveryHint));
         }
         let command = if reset {
-            DevicesCmd::ResetRecoveryKey { request }
+            DevicesCmd::ResetRecoveryKey { request, may_lose }
         } else {
             DevicesCmd::SetUpRecovery { request, password }
         };
@@ -409,9 +425,18 @@ impl App {
                  make a new key again later to be sure."
             }
         };
-        // The key is wiped as the page goes.
-        popup.stage = KeysStage::Status;
-        popup.focus = None;
+        // While the key is at hand, one more thing can be turned on with it. Otherwise it
+        // is wiped as the page goes.
+        let key = shown.key().clone();
+        let offer = self.catch_offer();
+        if let Some(Modal::Keys(popup)) = &mut self.modal {
+            popup.stage = if offer {
+                KeysStage::Catch(CatchForm::offer(key))
+            } else {
+                KeysStage::Status
+            };
+            popup.focus = None;
+        }
         self.show_toast(text);
         // No start offers a new key any more.
         self.send_matrix(MatrixCmd::Devices(DevicesCmd::KeyConfirmed));
@@ -494,7 +519,10 @@ impl App {
                     _ => None,
                 },
             },
-            KeysStage::Status | KeysStage::Export(_) | KeysStage::Import(_) => None,
+            KeysStage::Status
+            | KeysStage::Export(_)
+            | KeysStage::Import(_)
+            | KeysStage::Catch(_) => None,
         };
         if let Some(click) = click {
             self.devices_click(click);
@@ -512,7 +540,8 @@ impl App {
                 | KeysStage::Export(_)
                 | KeysStage::Import(_)
                 | KeysStage::SetUp(_)
-                | KeysStage::Key(_) => None,
+                | KeysStage::Key(_)
+                | KeysStage::Catch(_) => None,
             },
             _ => None,
         }
@@ -584,13 +613,20 @@ impl App {
                 SetUpStep::BackupExists,
                 Refusal::OlderBackup.long().to_owned(),
             ),
+            RecoveryOutcome::LosesCaught => (
+                SetUpStep::LosesCaught,
+                "No new recovery key was made: it needs an answer from you. Start it again \
+                 from Key backup and recovery."
+                    .to_owned(),
+            ),
             RecoveryOutcome::Failed(err) => (SetUpStep::Failed(err.clone()), err),
         };
         match self.waiting_form(request) {
             Some(form) => {
                 form.request = None;
+                // What cannot be undone is not the button an Enter falls on.
+                form.focus = usize::from(matches!(step, SetUpStep::LosesCaught));
                 form.step = step;
-                form.focus = 0;
                 form.rearm();
             }
             None => self.show_toast(gone),
@@ -616,7 +652,8 @@ impl App {
                 | KeysStage::Export(_)
                 | KeysStage::Import(_)
                 | KeysStage::SetUp(_)
-                | KeysStage::Key(_) => None,
+                | KeysStage::Key(_)
+                | KeysStage::Catch(_) => None,
             },
             _ => None,
         };

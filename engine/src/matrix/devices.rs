@@ -7,7 +7,7 @@
 use std::collections::HashSet;
 #[cfg(not(target_family = "wasm"))]
 use std::ffi::OsStr;
-use std::future::pending;
+use std::future::{Future, pending};
 #[cfg(not(target_family = "wasm"))]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 #[cfg(not(target_family = "wasm"))]
@@ -23,6 +23,7 @@ use matrix_sdk::config::RequestConfig;
 use matrix_sdk::encryption::backups::UploadState;
 #[cfg(not(target_family = "wasm"))]
 use matrix_sdk::encryption::{KeyExportError, RoomKeyImportError};
+use matrix_sdk::event_handler::EventHandlerDropGuard;
 use matrix_sdk::ruma::api::client::backup::get_latest_backup_info;
 use matrix_sdk::ruma::api::client::device::delete_devices;
 use matrix_sdk::ruma::api::client::discovery::get_authorization_server_metadata::v1::{
@@ -33,13 +34,15 @@ use matrix_sdk::ruma::api::client::uiaa::{
 };
 use matrix_sdk::ruma::api::error::ErrorKind;
 use matrix_sdk::ruma::{DeviceId, OwnedDeviceId};
-use matrix_sdk::{AuthApi, Client, HttpError};
+use matrix_sdk::{AuthApi, Client, HttpError, SendOutsideWasm};
 use tokio::sync::Notify;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use zeroize::Zeroizing;
 
+use super::crypto_handle::CryptoHandle;
+use super::dehydrated::{BeforeNewKey, CatchCmd, CatchOutcome, Catcher, Catching, Fetching, Rest};
 use super::grant::{self, GrantEnd, GrantStep, GrantSupport};
-use super::recovery::{self, RecoveryOutcome};
+use super::recovery::{self, RecoveryKey, RecoveryOutcome};
 use super::{MatrixEvent, WorkerOptions};
 use crate::rt::{self, AbortHandle, JoinHandle, JoinSet};
 
@@ -181,7 +184,16 @@ pub enum DevicesCmd {
         password: Option<Zeroizing<String>>,
     },
     /// Make a new recovery key (on a verified device that has every secret).
-    ResetRecoveryKey { request: u64 },
+    ResetRecoveryKey {
+        request: u64,
+        /// Said yes to losing the messages caught while logged out that this device cannot
+        /// fetch ([`RecoveryOutcome::LosesCaught`]).
+        may_lose: bool,
+    },
+    /// Catch messages while logged out: turn it on or off, or fetch them now.
+    Catch { request: u64, command: CatchCmd },
+    /// Whether what is sent after a logout is caught: asked with the question before one.
+    CatchesAfterLogout { request: u64 },
     /// Write the recovery key file, `text` whole, into `dir` under `name` (or a free
     /// name next to it): private, never over another file.
     SaveRecoveryKey {
@@ -223,7 +235,11 @@ impl std::fmt::Debug for DevicesCmd {
                 "SetUpRecovery({request}, password: {})",
                 password.is_some()
             ),
-            Self::ResetRecoveryKey { request } => write!(f, "ResetRecoveryKey({request})"),
+            Self::ResetRecoveryKey { request, may_lose } => {
+                write!(f, "ResetRecoveryKey({request}, may lose: {may_lose})")
+            }
+            Self::Catch { request, command } => write!(f, "Catch({request}, {command:?})"),
+            Self::CatchesAfterLogout { request } => write!(f, "CatchesAfterLogout({request})"),
             Self::SaveRecoveryKey { request, .. } => write!(f, "SaveRecoveryKey({request})"),
             Self::GrantSupport { request } => write!(f, "GrantSupport({request})"),
             Self::Grant { request } => write!(f, "Grant({request})"),
@@ -276,6 +292,15 @@ pub enum DevicesEvent {
         server: ServerBackup,
         upload: BackupUpload,
     },
+    /// Whether messages are caught while logged out: for the open popup, as the two above.
+    Catching { watch: u64, state: Catching },
+    /// The answer to [`DevicesCmd::Catch`].
+    Catch { request: u64, outcome: CatchOutcome },
+    /// The answer to [`DevicesCmd::CatchesAfterLogout`]: false also where the server could
+    /// not be asked.
+    CatchesAfterLogout { request: u64, caught: bool },
+    /// News of what was caught being fetched.
+    Fetching(Fetching),
     Renamed {
         request: u64,
         result: Result<(), String>,
@@ -338,6 +363,12 @@ impl std::fmt::Debug for DevicesEvent {
                 };
                 write!(f, "Backup({watch}, {server}, {upload:?})")
             }
+            Self::Catching { watch, state } => write!(f, "Catching({watch}, {state:?})"),
+            Self::Catch { request, outcome } => write!(f, "Catch({request}, {outcome:?})"),
+            Self::CatchesAfterLogout { request, caught } => {
+                write!(f, "CatchesAfterLogout({request}, {caught})")
+            }
+            Self::Fetching(news) => write!(f, "Fetching({news:?})"),
             Self::Renamed { request, result } => {
                 write!(f, "Renamed({request}, ok: {})", result.is_ok())
             }
@@ -379,6 +410,11 @@ pub struct Devices {
     tasks: JoinSet<()>,
     imported_tx: UnboundedSender<()>,
     imported_rx: UnboundedReceiver<()>,
+    /// Looks after the device that catches messages while the account is logged out.
+    /// Not for `serve` ([`WorkerOptions::catch_messages`]).
+    catcher: Option<Catcher>,
+    /// Hears of changes to it that were made elsewhere.
+    listening: Option<EventHandlerDropGuard>,
     /// How long one request the popup waits on may take ([`super::requests::STEP`];
     /// shorter in tests). The browser's SDK bounds none of them.
     budget: Duration,
@@ -406,9 +442,50 @@ impl Devices {
             tasks: JoinSet::new(),
             imported_tx,
             imported_rx,
+            catcher: None,
+            listening: None,
             budget: super::requests::STEP,
             granting: None,
             patience: grant::PATIENCE,
+        }
+    }
+
+    /// Looks after the device that catches messages while the account is logged out, from
+    /// now to the end of the session. Off (nothing is asked of the server) until the user
+    /// turns it on.
+    pub fn catch_messages(&mut self, crypto: &CryptoHandle, options: &WorkerOptions) {
+        if !options.catch_messages {
+            return;
+        }
+        let catcher = Catcher::new(
+            self.client.clone(),
+            crypto.clone(),
+            self.events.clone(),
+            self.refresh.clone(),
+            self.imported_tx.clone(),
+        );
+        self.listening = Some(catcher.listen());
+        self.catcher = Some(catcher.clone());
+        self.tasks.spawn(async move {
+            crate::reply_guard::supervise_background_loop(
+                "devices::look_after_catcher",
+                move || catcher.clone().look_after(),
+            )
+            .await;
+        });
+    }
+
+    /// To be run once the recovery key was accepted on this device: fetches what was
+    /// caught while the account was logged out, if it has that on.
+    pub(super) fn after_recovery(
+        &self,
+        recovery_key: RecoveryKey,
+    ) -> impl Future<Output = ()> + SendOutsideWasm + use<> {
+        let catcher = self.catcher.clone();
+        async move {
+            if let Some(catcher) = catcher {
+                catcher.after_recovery(&recovery_key).await;
+            }
         }
     }
 
@@ -439,7 +516,7 @@ impl Devices {
                     self.watcher = Some(rt::spawn(run_guarded_devices_watch(
                         id,
                         events.clone(),
-                        watch(client, events, refresh, id, budget),
+                        watch(client, self.catcher.clone(), events, refresh, id, budget),
                     )));
                 }
             }
@@ -582,12 +659,21 @@ impl Devices {
             }
             DevicesCmd::SetUpRecovery { request, password } => {
                 let refresh_fail = refresh.clone();
+                let catcher = self.catcher.clone();
                 self.spawn_guarded_task(
                     "devices::set_up_recovery",
                     async move {
                         let outcome = recovery::set_up(&client, password).await;
+                        let rest = match (&outcome, &catcher) {
+                            (RecoveryOutcome::Done { .. }, Some(catcher)) => {
+                                Some(catcher.after_set_up().await)
+                            }
+                            _ => None,
+                        };
+                        // The key is made: the user has it before anything else is done.
                         send(DevicesEvent::Recovery { request, outcome });
                         refresh.notify_one();
+                        finish_after_key(catcher, rest).await;
                     },
                     move || DevicesEvent::Recovery {
                         request,
@@ -598,14 +684,17 @@ impl Devices {
                     Some(refresh_fail),
                 );
             }
-            DevicesCmd::ResetRecoveryKey { request } => {
+            DevicesCmd::ResetRecoveryKey { request, may_lose } => {
                 let refresh_fail = refresh.clone();
+                let catcher = self.catcher.clone();
                 self.spawn_guarded_task(
                     "devices::reset_recovery_key",
                     async move {
-                        let outcome = recovery::reset_key(&client).await;
+                        let (outcome, rest) =
+                            new_recovery_key(&client, catcher.as_ref(), may_lose).await;
                         send(DevicesEvent::Recovery { request, outcome });
                         refresh.notify_one();
+                        finish_after_key(catcher, rest).await;
                     },
                     move || DevicesEvent::Recovery {
                         request,
@@ -614,6 +703,42 @@ impl Devices {
                         ),
                     },
                     Some(refresh_fail),
+                );
+            }
+            DevicesCmd::Catch { request, command } => {
+                let catcher = self.catcher.clone();
+                self.spawn_guarded_task(
+                    "devices::catch",
+                    async move {
+                        let outcome = match catcher {
+                            Some(catcher) => catcher.handle(command).await,
+                            None => CatchOutcome::Failed(CATCH_FAILED.to_owned()),
+                        };
+                        send(DevicesEvent::Catch { request, outcome });
+                    },
+                    move || DevicesEvent::Catch {
+                        request,
+                        outcome: CatchOutcome::Failed(CATCH_FAILED.to_owned()),
+                    },
+                    Some(refresh),
+                );
+            }
+            DevicesCmd::CatchesAfterLogout { request } => {
+                let catcher = self.catcher.clone();
+                self.spawn_guarded_task(
+                    "devices::catches_after_logout",
+                    async move {
+                        let caught = match catcher {
+                            Some(catcher) => catcher.catches().await,
+                            None => false,
+                        };
+                        send(DevicesEvent::CatchesAfterLogout { request, caught });
+                    },
+                    move || DevicesEvent::CatchesAfterLogout {
+                        request,
+                        caught: false,
+                    },
+                    None,
                 );
             }
             DevicesCmd::SaveRecoveryKey {
@@ -809,6 +934,7 @@ impl Devices {
             watcher.abort();
         }
         self.tasks.abort_all();
+        self.listening = None;
     }
 }
 
@@ -816,6 +942,62 @@ impl Drop for Devices {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+const CATCH_FAILED: &str = "Something went wrong on this device.";
+
+/// Makes a new recovery key, with what it means for the messages caught while the account
+/// is logged out: the secret that opens them goes under the new key and off the old one.
+/// Where this device cannot open them, they are only given up if `may_lose` says so. With
+/// the outcome comes what is left to do once the user has it.
+pub(super) async fn new_recovery_key(
+    client: &Client,
+    catcher: Option<&Catcher>,
+    may_lose: bool,
+) -> (RecoveryOutcome, Option<Rest>) {
+    let Some(catcher) = catcher else {
+        return (recovery::reset_key(client).await, None);
+    };
+    let before = match catcher.before_new_key().await {
+        Ok(BeforeNewKey::Lose { holds: true }) if !may_lose => {
+            return (RecoveryOutcome::LosesCaught, None);
+        }
+        Ok(before) => before,
+        Err(failed) => return (RecoveryOutcome::Failed(failed.to_owned()), None),
+    };
+    let outcome = recovery::reset_key(client).await;
+    let RecoveryOutcome::Done { key, old_key_left } = outcome else {
+        return (outcome, None);
+    };
+    let (caught, rest) = guarded_relock(catcher.after_new_key(&key, before)).await;
+    if !caught {
+        tracing::warn!("the secret of the stored device is not under the new recovery key alone");
+    }
+    let outcome = RecoveryOutcome::Done {
+        key,
+        old_key_left: old_key_left || !caught,
+    };
+    (outcome, rest)
+}
+
+/// Runs [`Catcher::after_new_key`]: a panic there leaves the old key in place, and must not
+/// take the new one from the user, which is made already.
+async fn guarded_relock(work: impl Future<Output = (bool, Option<Rest>)>) -> (bool, Option<Rest>) {
+    crate::crash::catch_unwind_future(work)
+        .await
+        .unwrap_or((false, None))
+}
+
+async fn finish_after_key(catcher: Option<Catcher>, rest: Option<Rest>) {
+    if let (Some(catcher), Some(rest)) = (catcher, rest) {
+        guarded_rest(async move { catcher.finish(rest).await }).await;
+    }
+}
+
+/// Runs what is left to do after a recovery key. Its request has been answered: a panic
+/// here must not answer it a second time, with a failure, over the key on the screen.
+async fn guarded_rest(work: impl Future<Output = ()>) {
+    crate::reply_guard::run_or_reply_on_panic("devices::after_recovery_key", work, || {}).await;
 }
 
 /// Panic-guarded wrapper for `Devices`'s sessions watcher.
@@ -845,6 +1027,7 @@ async fn run_guarded_devices_watch(
 /// news is not recognisable and waits for the clock.
 async fn watch(
     client: Client,
+    catcher: Option<Catcher>,
     events: crate::matrix::MatrixEventTx,
     refresh: Arc<Notify>,
     id: u64,
@@ -862,6 +1045,7 @@ async fn watch(
     let mut asked = HashSet::new();
     let mut last_list = None;
     let mut last_backup = None;
+    let mut last_catching = None;
     let mut server = ServerBackup::Unknown;
     let mut upload = BackupUpload::Unknown;
     let mut fetch = true;
@@ -887,6 +1071,18 @@ async fn watch(
             server = rt::timeout(budget, server_backup(&client))
                 .await
                 .unwrap_or_default();
+            if let Some(catcher) = &catcher {
+                let now = rt::timeout(budget, catcher.state())
+                    .await
+                    .unwrap_or_default();
+                if last_catching != Some(now) {
+                    let _ = events.send(MatrixEvent::Devices(DevicesEvent::Catching {
+                        watch: id,
+                        state: now,
+                    }));
+                    last_catching = Some(now);
+                }
+            }
         }
         let now = (server.clone(), upload);
         if last_backup.as_ref() != Some(&now) {
@@ -950,7 +1146,10 @@ async fn watch(
 /// because the store had none: each is asked about once, so that a session that
 /// simply has no keys (a bot, a bridge, an old web login) costs one request, not one
 /// per look.
-async fn list(client: &Client, asked: &mut HashSet<OwnedDeviceId>) -> Result<SessionList, String> {
+pub(super) async fn list(
+    client: &Client,
+    asked: &mut HashSet<OwnedDeviceId>,
+) -> Result<SessionList, String> {
     let (Some(user_id), Some(own)) = (client.user_id(), client.device_id()) else {
         return Err("Not logged in".to_owned());
     };
@@ -2527,5 +2726,57 @@ mod tests {
                 outcome: RecoveryOutcome::Failed(_),
             })
         ));
+    }
+
+    /// The recovery key is on the screen when what is left to do goes wrong: no second
+    /// answer comes for its request.
+    #[tokio::test]
+    async fn a_panic_after_the_recovery_key_was_given_answers_nothing() {
+        let client = Client::builder()
+            .homeserver_url("http://127.0.0.1:1")
+            .build()
+            .await
+            .unwrap();
+        let (tx, mut rx) = crate::matrix::matrix_event_channel();
+        let mut devices = Devices::new(client, tx.clone());
+        let recovery = |outcome| {
+            MatrixEvent::Devices(DevicesEvent::Recovery {
+                request: 9,
+                outcome,
+            })
+        };
+        devices.spawn_guarded_task(
+            "devices::set_up_recovery",
+            async move {
+                let _ = tx.send(recovery(RecoveryOutcome::Done {
+                    key: RecoveryKey::new("EsTx".to_owned()),
+                    old_key_left: false,
+                }));
+                super::guarded_rest(async {
+                    panic!("synthetic panic while clearing away");
+                })
+                .await;
+            },
+            || DevicesEvent::Recovery {
+                request: 9,
+                outcome: RecoveryOutcome::Failed(String::new()),
+            },
+            None,
+        );
+        while devices.tasks.join_next().await.is_some() {}
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(MatrixEvent::Devices(DevicesEvent::Recovery {
+                outcome: RecoveryOutcome::Done { .. },
+                ..
+            }))
+        ));
+        assert!(rx.try_recv().is_err(), "answered twice");
+        // Before the user has it, a panic only means that the old key was left in place.
+        let (locked, rest) = super::guarded_relock(async {
+            panic!("synthetic panic while locking anew");
+        })
+        .await;
+        assert!(!locked && rest.is_none());
     }
 }

@@ -883,8 +883,15 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
     let theme = app.theme.clone();
     // The last lines belong to what the selected row does: they are kept free also
     // where the rows alone would fill the popup, and the rows scroll instead.
-    let hint_wrapped =
-        crate::text::wrap_at_spaces(&settings_hint(app, menu), inner.width.max(1) as usize);
+    let hint_width = inner.width.max(1) as usize;
+    let mut hint_wrapped = crate::text::wrap_at_spaces(&settings_hint(app, menu), hint_width);
+    // Asked to confirm a logout: what it does not lose, after what it does.
+    if menu.current() == Setting::Logout && menu.confirm_logout && menu.logout_caught {
+        hint_wrapped.extend(crate::text::wrap_at_spaces(
+            crate::app::LOGOUT_CAUGHT,
+            hint_width,
+        ));
+    }
     let needed_hint = u16::try_from(hint_wrapped.len()).unwrap_or(u16::MAX);
     let hint_lines: u16 = match inner.height {
         0..=5 => 0,

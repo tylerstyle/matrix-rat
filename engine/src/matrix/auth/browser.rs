@@ -42,6 +42,7 @@ pub use super::{
     ActiveSession, Blocked, Hold, ReauthKind, ReauthOutcome, ReauthTarget, RestoreOutcome,
 };
 use crate::logsafe::Why;
+use crate::matrix::crypto_handle::CryptoHandle;
 use crate::matrix::media_store::LeanMediaStore;
 use crate::matrix::{MatrixCmd, MatrixEvent, WorkerOptions};
 use crate::paths::Paths;
@@ -434,13 +435,14 @@ fn stores_newer(err: &matrix_sdk_indexeddb::OpenStoreError) -> bool {
 /// A client on a login's stores, at the known address (no request: a saved session
 /// starts offline too). The stores are the SDK's IndexedDB stores, encrypted with the
 /// passphrase, as `ClientBuilder::indexeddb_store` opens them; only its media store has
-/// ours in front of it, which keeps large files out of it (`matrix::media_store`).
+/// ours in front of it, which keeps large files out of it (`matrix::media_store`). With
+/// the client comes a weak way to its crypto store ([`CryptoHandle`]).
 async fn store_client(
     homeserver: &str,
     store: &str,
     passphrase: &str,
     back_pagination: bool,
-) -> Result<Client, StoresNotOpen> {
+) -> Result<(Client, CryptoHandle), StoresNotOpen> {
     page::hold_idb_shared_lock().await;
     let stores = IndexeddbStores::open(store, Some(passphrase))
         .await
@@ -456,9 +458,10 @@ async fn store_client(
     // One page holds the stores, as one process does natively: the lease of the SDK's
     // lock between processes would be written to IndexedDB 20 times a second. (One page
     // per origin: the Web Locks of web/src/lock.rs.)
+    let (crypto, handle) = CryptoHandle::share(stores.crypto);
     let config = StoreConfig::new(CrossProcessLockConfig::SingleProcess)
         .state_store(stores.state)
-        .crypto_store(stores.crypto)
+        .crypto_store(crypto)
         .event_cache_store(stores.event_cache)
         .media_store(LeanMediaStore::new(stores.media));
     Client::builder()
@@ -471,6 +474,7 @@ async fn store_client(
         .handle_refresh_tokens()
         .build()
         .await
+        .map(|client| (client, handle))
         .map_err(|_| {
             page::log_kind("the client could not be built on the local stores");
             StoresNotOpen::Unreadable
@@ -594,7 +598,7 @@ async fn commit_new_stores(
     let passphrase = record::new_passphrase(&random()?);
     let typed_homeserver = new.typed_homeserver.clone();
     let (session, record) = new.record(store);
-    let client = store_client(
+    let (client, crypto) = store_client(
         &record.homeserver,
         &record.store,
         &passphrase,
@@ -632,6 +636,7 @@ async fn commit_new_stores(
         passphrase,
         in_keyring: false,
         keyring_profile: None,
+        crypto,
         target: record.target(),
     })
 }
@@ -649,7 +654,7 @@ async fn commit_kept(
     if saved.user != new.user || saved.device != new.device {
         bail!(NOT_RESTORED);
     }
-    let client = store_client(
+    let (client, crypto) = store_client(
         &saved.homeserver,
         &saved.store,
         &passphrase,
@@ -673,6 +678,7 @@ async fn commit_kept(
         passphrase,
         in_keyring: false,
         keyring_profile: None,
+        crypto,
         target: saved.target(),
     })
 }
@@ -1013,9 +1019,9 @@ async fn restore_record(
         &passphrase,
         options.back_pagination,
     );
-    let client = if pending_delete_may_block_open {
+    let (client, crypto) = if pending_delete_may_block_open {
         match crate::rt::timeout(page::DATABASE_WAIT, open).await {
-            Ok(Ok(client)) => client,
+            Ok(Ok(opened)) => opened,
             Ok(Err(not)) => return blocked(not.hold(), note, not.text()),
             Err(_) => {
                 page::log_kind("the local stores did not open in time after a blocked reset");
@@ -1024,7 +1030,7 @@ async fn restore_record(
         }
     } else {
         match open.await {
-            Ok(client) => client,
+            Ok(opened) => opened,
             Err(not) => return blocked(not.hold(), note, not.text()),
         }
     };
@@ -1039,6 +1045,7 @@ async fn restore_record(
         passphrase,
         in_keyring: false,
         keyring_profile: None,
+        crypto,
         target,
     };
     match note {

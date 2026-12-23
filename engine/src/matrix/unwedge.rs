@@ -152,9 +152,9 @@ impl Drop for Unwedge {
 
 /// Sender identity extracted from an undecryptable Olm to-device event.
 #[derive(Clone, PartialEq, Eq)]
-struct Candidate {
-    sender: OwnedUserId,
-    sender_key: String,
+pub(super) struct Candidate {
+    pub(super) sender: OwnedUserId,
+    pub(super) sender_key: String,
 }
 
 impl fmt::Debug for Candidate {
@@ -705,8 +705,9 @@ async fn handle_candidate(
     Box::pin(send_repair(client, device, own_user, own_device, limiter)).await;
 }
 
-/// Looks up `candidate` strictly in the local crypto store.
-async fn resolve_local_device(client: &Client, candidate: &Candidate) -> Option<Device> {
+/// Looks up `candidate` strictly in the local crypto store. A stored device (MSC3814) is
+/// not looked for: it only receives, so whoever writes with its key is not worth an answer.
+pub(super) async fn resolve_local_device(client: &Client, candidate: &Candidate) -> Option<Device> {
     let devices = match client
         .encryption()
         .get_user_devices(&candidate.sender)
@@ -723,6 +724,7 @@ async fn resolve_local_device(client: &Client, candidate: &Candidate) -> Option<
     };
     devices.devices().find(|d| {
         !d.is_deleted()
+            && !d.is_dehydrated()
             && d.curve25519_key()
                 .is_some_and(|k| k.to_base64() == candidate.sender_key)
     })

@@ -911,7 +911,7 @@ fn keys_popup_greys_export_and_import_with_reason_in_browser() {
         Some(BROWSER_KEYS_UNAVAILABLE)
     );
 
-    // Tab skips Export and Import in Browser: 1st Tab -> RecoveryKey, 2nd Tab -> Cancel.
+    // Tab skips Export and Import in Browser: RecoveryKey, Catch, Cancel.
     key(&mut app, KeyCode::Tab);
     let Some(Modal::Keys(ref k)) = app.modal else {
         panic!("Keys modal unexpectedly closed on first Tab");
@@ -920,6 +920,11 @@ fn keys_popup_greys_export_and_import_with_reason_in_browser() {
     key(&mut app, KeyCode::Tab);
     let Some(Modal::Keys(ref k)) = app.modal else {
         panic!("Keys modal unexpectedly closed on second Tab");
+    };
+    assert_eq!(k.focused(app.verify.security), Click::Catch);
+    key(&mut app, KeyCode::Tab);
+    let Some(Modal::Keys(ref k)) = app.modal else {
+        panic!("Keys modal unexpectedly closed on third Tab");
     };
     assert_eq!(k.focused(app.verify.security), Click::Cancel);
 
@@ -940,7 +945,7 @@ fn keys_popup_greys_export_and_import_with_reason_in_browser() {
         );
     }
 
-    // On Terminal, Tab reaches Export (2nd Tab) and `e` opens ExportForm as before.
+    // On Terminal, Tab reaches Export (3rd Tab) and `e` opens ExportForm as before.
     let mut term_app = rich_app(Platform::Terminal);
     term_app.perform(Action::Setting(Setting::KeyBackup));
     key(&mut term_app, KeyCode::Tab);
@@ -949,8 +954,9 @@ fn keys_popup_greys_export_and_import_with_reason_in_browser() {
     };
     assert_eq!(k.focused(term_app.verify.security), Click::RecoveryKey);
     key(&mut term_app, KeyCode::Tab);
+    key(&mut term_app, KeyCode::Tab);
     let Some(Modal::Keys(ref k)) = term_app.modal else {
-        panic!("Terminal Keys modal unexpectedly closed on second Tab");
+        panic!("Terminal Keys modal unexpectedly closed on third Tab");
     };
     assert_eq!(k.focused(term_app.verify.security), Click::Export);
     key(&mut term_app, KeyCode::Char('e'));

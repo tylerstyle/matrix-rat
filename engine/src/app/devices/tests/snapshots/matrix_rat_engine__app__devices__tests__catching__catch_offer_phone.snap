@@ -1,0 +1,27 @@
+---
+source: engine/src/app/devices/tests/catching.rs
+expression: text
+---
+" ╭ Catch messages while logged out ────╮ "
+"╭│                                     │╮"
+"││ Messages sent while you are logged  ││"
+"││ out everywhere cannot be read       ││"
+"││ later. This keeps their keys on     ││"
+"││ your homeserver, locked with your   ││"
+"││ recovery key.                       ││"
+"││                                     ││"
+"││ It can be turned on and off here at ││"
+"││ any time.                           ││"
+"││                                     ││"
+"││  Turn on    Not now                 ││"
+"│╰─── Tab choose · Enter · Esc not now ╯│"
+"╰───────────────────────────────────────╯"
+"                                         "
+"                                         "
+"≡ Esc Tab Ctl Alt  ↵   ←   ↑   ↓   →  Pst"
+"                                         "
+"                                         "
+"╭ 3 Message ────────── A  alice ─╮       "
+"│ Type a message…          📎 🙂 │   ➤   " Hidden by multi-width symbols: [(28, " "), (31, " ")]
+"╰────────────────────────────────╯       "
+"               connecting…               "

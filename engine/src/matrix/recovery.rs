@@ -53,6 +53,11 @@ impl RecoveryKey {
         Self(Zeroizing::new(key))
     }
 
+    /// One that was typed or pasted.
+    pub fn typed(text: &str) -> Self {
+        Self::new(text.trim().to_owned())
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -92,6 +97,10 @@ pub enum RecoveryOutcome {
     /// A key backup is on the server without recovery (made by another app, or an
     /// older one). Nothing was changed: it is neither used nor replaced from here.
     BackupExists,
+    /// Messages may be waiting that were caught while the account was logged out, and this
+    /// device has no key for them: a new recovery key would lose them. Nothing was
+    /// changed.
+    LosesCaught,
     Failed(String),
 }
 
@@ -104,6 +113,7 @@ impl std::fmt::Debug for RecoveryOutcome {
             Self::NeedsPassword { rejected } => write!(f, "NeedsPassword(rejected: {rejected})"),
             Self::Web { url } => write!(f, "Web(url: {})", url.is_some()),
             Self::BackupExists => f.write_str("BackupExists"),
+            Self::LosesCaught => f.write_str("LosesCaught"),
             Self::Failed(_) => f.write_str("Failed"),
         }
     }
@@ -375,7 +385,7 @@ async fn keep_only_new_key(client: &Client, recovery_key: &RecoveryKey) -> bool 
 /// The secret storage key behind `recovery_key`, read from the account data the way
 /// `SecretStorage::open_secret_store` reads it (and checked against its description
 /// there), with its id. `None` if the default key is no longer the one it stands for.
-async fn open_new_key(
+pub(super) async fn open_new_key(
     client: &Client,
     recovery_key: &RecoveryKey,
 ) -> Option<(String, SecretStorageKey)> {
@@ -1394,6 +1404,7 @@ pub(super) mod tests {
         let old = set_up_here(&a, &mut a_events, &password).await;
         a.send(MatrixCmd::Devices(DevicesCmd::ResetRecoveryKey {
             request: 5,
+            may_lose: false,
         }));
         let RecoveryOutcome::Done {
             key: new,

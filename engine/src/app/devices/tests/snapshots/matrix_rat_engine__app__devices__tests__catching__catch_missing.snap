@@ -1,0 +1,28 @@
+---
+source: engine/src/app/devices/tests/catching.rs
+expression: "screen(&mut app, &mut terminal)"
+---
+"╭ 1 Rooms ────────── + ╮╭ 2 #Rats ─────────────────────────────────────────────╮"
+"│ Filter rooms…        ││                                                      │"
+"│ ○ Unread  ○ People   ││                                                      │"
+"│ Rooms                ││                                                      │"
+"│▌ R   Rats            ││                                                      │"
+"│▌     bob: Unable to… ││                                                      │"
+"│                      ││                                                      │"
+"│                      ││                                                      │"
+"│    ╭ Catch messages while logged out ───────────────────────────────────╮    │"
+"│    │                                                                    │    │"
+"│    │ It is on for your account, but the place for them is missing on    │    │"
+"│    │ the server: nothing is caught now.                                 │    │"
+"│    │                                                                    │    │"
+"│    │  Try again    Turn off…    Back                                    │    │"
+"│    ╰───────────────────────────────────── Tab choose · Enter · Esc back ╯─── │"
+"│                      ││● bob  12:00                                          │"
+"│                      ││  hello from bob                                      │"
+"│                      ││· Unable to decrypt: sent before this device was      │"
+"│                      ││  logged in. Verify this device to read it            │"
+"│                      │╰──────────────────────────────────────────────────────╯"
+"│                      │╭ 3 Message ──────────────────────────────── A  alice ─╮"
+"│                      ││ Type a message…                                📎 🙂 │" Hidden by multi-width symbols: [(74, " "), (77, " ")]
+"╰──────────────────────╯╰──────────────────────────────────────────────────────╯"
+" ◌ connecting…  Enter send    Ctrl-P palette  F1 help  F2 settings  F3 rat-dark "

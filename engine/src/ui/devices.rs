@@ -8,6 +8,7 @@ use super::hit::{HitId, InputTarget};
 use super::modal::{button, centered, draw_paste_text, field, popup, row};
 use crate::action::Action;
 use crate::app::App;
+use crate::catching::{CatchForm, CatchStep, catch_label, catch_lines};
 use crate::devices::{
     BROWSER_KEYS_UNAVAILABLE, Click, ExportForm, ImportForm, KeysPopup, KeysStage, SessionStage,
     SessionsPopup, Tone, backup_lines, label, last_seen, no_recovery_key_reason, session_lines,
@@ -511,15 +512,29 @@ pub fn draw_keys(frame: &mut Frame, app: &mut App, area: Rect, state: &mut KeysP
         KeysStage::Status => {
             let security = app.verify.security;
             let key_files = app.platform.has_key_files();
+            let toned = |(tone, text): (Tone, String)| match tone {
+                Tone::Good => (format!("✓ {text}"), Role::StatusOk),
+                Tone::Warn => (format!("! {text}"), Role::Error),
+                Tone::Plain => (format!("  {text}"), Role::Text),
+            };
             let mut body: Vec<(String, Role)> =
                 backup_lines(security, &app.devices.backup, app.devices.upload)
                     .into_iter()
-                    .map(|(tone, text)| match tone {
-                        Tone::Good => (format!("✓ {text}"), Role::StatusOk),
-                        Tone::Warn => (format!("! {text}"), Role::Error),
-                        Tone::Plain => (format!("  {text}"), Role::Text),
-                    })
+                    .map(toned)
                     .collect();
+            let caught = catch_lines(security, app.devices.catching, false);
+            // What is wrong with it comes first: on a phone the end of the words is cut.
+            let wrong = caught.iter().any(|(tone, _)| *tone == Tone::Warn);
+            let gap = (!caught.is_empty()).then(|| (String::new(), Role::Muted));
+            let caught = caught.into_iter().map(toned);
+            if wrong {
+                body.splice(0..0, caught.chain(gap));
+            } else {
+                body.extend(gap.into_iter().chain(caught));
+            }
+            if let Some(fetched) = app.devices.fetching {
+                body.push((format!("  {}", fetched.line()), Role::Muted));
+            }
             if app.devices.recovery_request.is_some() {
                 body.push((
                     "  Under way: the recovery key is shown here when it is ready.".to_owned(),
@@ -550,7 +565,13 @@ pub fn draw_keys(frame: &mut Frame, app: &mut App, area: Rect, state: &mut KeysP
             } else {
                 (" Enter recovery key ", None, "k recovery key")
             };
-            let labels = [first, " Export keys… ", " Import keys… ", " Close "];
+            let labels = [
+                first,
+                catch_label(app.devices.catching),
+                " Export keys… ",
+                " Import keys… ",
+                " Close ",
+            ];
             let buttons = order
                 .iter()
                 .zip(labels)
@@ -568,15 +589,18 @@ pub fn draw_keys(frame: &mut Frame, app: &mut App, area: Rect, state: &mut KeysP
             if refusal.is_some() {
                 disabled.push(order[0]);
             }
+            if app.catch_refusal_from_afar().is_some() {
+                disabled.push(Click::Catch);
+            }
             if !key_files {
                 disabled.extend([Click::Export, Click::Import]);
             } else if checking_export {
                 disabled.push(Click::Export);
             }
             let footer = if key_files {
-                format!("{first_key} · e export · i import · Esc close")
+                format!("{first_key} · c catch · e export · i import · Esc close")
             } else {
-                format!("{first_key} · Esc close")
+                format!("{first_key} · c catch · Esc close")
             };
             let dialog = Dialog {
                 title: "Key backup and recovery",
@@ -592,6 +616,7 @@ pub fn draw_keys(frame: &mut Frame, app: &mut App, area: Rect, state: &mut KeysP
         }
         KeysStage::SetUp(form) => draw_set_up(frame, app, area, form),
         KeysStage::Key(shown) => draw_key(frame, app, area, shown),
+        KeysStage::Catch(form) => draw_catch(frame, app, area, form),
         KeysStage::Export(form) => {
             let checking = app.keys_fs_checking_export();
             let busy = form.request.is_some() || checking;
@@ -832,6 +857,19 @@ fn draw_set_up(frame: &mut Frame, app: &mut App, area: Rect, form: &mut SetUpFor
             text("", Role::Text);
             text("Nothing was changed.", Role::Muted);
         }
+        SetUpStep::LosesCaught => {
+            text(
+                "Messages caught while you were logged out, and not fetched yet, will be \
+                 lost: this device has no key for them.",
+                Role::Text,
+            );
+            text("", Role::Text);
+            text(
+                "To keep them, cancel, and enter the recovery key you have now under “Catch \
+                 messages”. Make a new one only if you no longer have it.",
+                Role::Muted,
+            );
+        }
         SetUpStep::Failed(error) => {
             text(
                 "That did not work. What was done so far is kept: trying again goes on \
@@ -873,6 +911,141 @@ fn draw_set_up(frame: &mut Frame, app: &mut App, area: Rect, form: &mut SetUpFor
     };
     let dialog = Dialog {
         title,
+        footer,
+        body,
+        fields,
+        buttons,
+        disabled: &[],
+        note,
+        paste_text,
+    };
+    draw_dialog(frame, app, area, dialog);
+}
+
+/// The pages behind the switch for catching messages while logged out.
+fn draw_catch(frame: &mut Frame, app: &mut App, area: Rect, form: &mut CatchForm) {
+    // Each page fits a phone (41x23 with the key bar) whole: a dialog has no more to scroll
+    // to, its words give way.
+    const WHAT: &str = "Messages sent while you are logged out everywhere cannot be read later. \
+                        This keeps their keys on your homeserver, locked with your recovery key.";
+    let busy = form.request.is_some();
+    let typing = form.typing();
+    let mut body: Vec<(String, Role)> = Vec::new();
+    let mut note = None;
+    let mut text = |line: &str, role: Role| body.push((line.to_owned(), role));
+    match &form.step {
+        _ if busy => match app.devices.fetching {
+            Some(fetched) => {
+                text(&fetched.line(), Role::Muted);
+                text("", Role::Text);
+                text("You can close this: it goes on by itself.", Role::Muted);
+            }
+            None => text("Asking your homeserver…", Role::Muted),
+        },
+        CatchStep::Asking => text("Asking your homeserver…", Role::Muted),
+        CatchStep::Key {
+            rejected, go_on, ..
+        } => {
+            if *rejected {
+                // Read already: the room is the note's.
+            } else if *go_on {
+                text(
+                    "Messages are being caught for your account. Enter your recovery key: this \
+                     device then fetches what waits there, and keeps it going.",
+                    Role::Text,
+                );
+            } else {
+                text(WHAT, Role::Text);
+            }
+            text("", Role::Text);
+            text("The key is used once, and not kept.", Role::Muted);
+            if *rejected {
+                note = Some((
+                    "That is not your recovery key. Nothing was changed.".to_owned(),
+                    Role::Error,
+                ));
+            }
+        }
+        CatchStep::Offer { .. } => {
+            text(WHAT, Role::Text);
+            text("", Role::Text);
+            text("It can be turned on and off here at any time.", Role::Muted);
+        }
+        CatchStep::On(state) => {
+            let lines = catch_lines(app.verify.security, Some(*state), true);
+            let well = lines.iter().all(|(tone, _)| *tone == Tone::Good);
+            for (tone, line) in lines {
+                text(&line, tone_role(tone));
+            }
+            if well {
+                text("", Role::Text);
+                text(
+                    "It holds for your account, on all your devices.",
+                    Role::Muted,
+                );
+            }
+        }
+        CatchStep::TurnOff { loses } => {
+            text(
+                "Turn it off for your account? Messages sent while no device of yours is \
+                 logged in then cannot be read later.",
+                Role::Text,
+            );
+            if *loses {
+                text("", Role::Text);
+                text(
+                    "What waits there now is lost: this device has no key for it. To fetch it \
+                     first, go back and enter your recovery key.",
+                    Role::Error,
+                );
+            }
+        }
+        CatchStep::Loses { .. } => {
+            text(
+                "Messages are waiting on your homeserver that were caught earlier, locked \
+                 with a key that neither your recovery key nor this device opens. Another app \
+                 may have put them there.",
+                Role::Text,
+            );
+            text("", Role::Text);
+            text(
+                "Starting anew deletes them. Cancel changes nothing.",
+                Role::Text,
+            );
+        }
+        CatchStep::Failed(error) => note = Some((error.clone(), Role::Error)),
+    }
+    let focus = form.focus;
+    let buttons = form
+        .buttons()
+        .into_iter()
+        .enumerate()
+        .map(|(at, (label, click))| (label, click, at == focus))
+        .collect();
+    let footer = match &form.step {
+        _ if busy => "Esc back",
+        _ if typing => "Enter go on · Esc cancel",
+        CatchStep::Offer { .. } => "Tab choose · Enter · Esc not now",
+        CatchStep::Asking
+        | CatchStep::Key { .. }
+        | CatchStep::On(_)
+        | CatchStep::TurnOff { .. }
+        | CatchStep::Loses { .. }
+        | CatchStep::Failed(_) => "Tab choose · Enter · Esc back",
+    };
+    let paste_text = app.platform.is_browser() && typing;
+    let fields = match form.field_mut() {
+        Some(field) => vec![FieldSpec {
+            label: "Recovery key",
+            value: field,
+            masked: false,
+            focused: true,
+            slot: 0,
+        }],
+        None => Vec::new(),
+    };
+    let dialog = Dialog {
+        title: "Catch messages while logged out",
         footer,
         body,
         fields,
