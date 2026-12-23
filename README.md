@@ -627,6 +627,7 @@ Setting `preset = "vim"` keeps the default keys and adds:
 | `rooms_bar` | `true` (default): while the room list is out of sight (put away with `Ctrl-B`, or a chat is open in a window below 60 columns), a line above the chat with **☰ Rooms** and the rooms that have new notifications. `false` (or "Rooms bar" in the settings): no such line, the chat has it |
 | `esc_closes_chat` | `true` (default): `Esc` in the composer, with no reply, edit or thread left to step back from, closes the chat and goes to the room list. `false`: `Esc` stops at the composer |
 | `read_receipts`, `read_markers`, `typing_notices` | what others see of you, and what you see of them |
+| `remove_picture_metadata` | `false` (default). `true`: the pictures you send go without their metadata (the place, the time, the camera, comments), and a picture it cannot be removed from is not sent. **Not videos and other files**, see Good to know. Also **Remove picture metadata** in the settings (in the browser too) and the command palette; `matrix-rat serve` goes by it as well, as it was when `serve` started |
 | `search_history` | `true` (default): once a session, shortly after the start, three months of every room's messages are fetched in the background, so that `Ctrl-G` finds them; it costs data and disk (see Good to know). `false` (or "Search history" in the settings): search finds what was loaded while you used matrix-rat |
 | `notifications` | on or off in the menu; in the file also `"desktop"` or `"terminal"` instead of `"auto"` |
 | `download_dir` | where `s` saves attachments. A file appears there under its name only once it is complete; the hidden `.matrix-rat-….part` file it is written into first is removed at the next start if matrix-rat was killed meanwhile |
@@ -1126,6 +1127,25 @@ There is no command that lists or removes profiles; a profile is its two folders
   as an MP4), as Safari on an iPhone hands the page the original: converting is the terminal
   app's. A video sent from the terminal app carries its size and length, read from the file,
   so other apps show it in the right shape.
+- **Picture metadata**: a photo holds more than the picture: often the place where it was
+  taken, the time, the camera, a smaller copy of itself. matrix-rat sends it as it is unless
+  you turn on **Remove picture metadata** (`remove_picture_metadata = true`, off by default).
+  Then only what is needed to show the picture right stays: how it is turned, and its colour
+  information (a colour profile stays whole, and may name the screen of a screenshot).
+  Nothing is encoded again, so the picture looks as it did, with two exceptions: the extra
+  brightness of an HDR photo (its gain map) goes, and so does the video of a motion photo,
+  as both are further files behind the picture. An animation still moves.
+  It works for JPEG, PNG, WebP, GIF and BMP. A picture of another kind (HEIC, AVIF, TIFF,
+  JPEG XL, SVG, a camera's raw file) or a damaged one is **not sent**: you are told, and the
+  files and your text stay in the message box; in the browser that is so for pictures over
+  20 MB too. (Of more than 20 MB of files at once the browser reads the later ones only when
+  their turn comes: a damaged picture among those shows in the chat as not sent.) It holds for all the ways a picture of yours goes out: attached, dropped or
+  pasted, as your profile picture or a room's, and what agents and scripts send through
+  `matrix-rat serve` (which reads the setting when it starts).
+  What it does **not** cover: videos, which can hold the place too, and all other files (a
+  PDF, a document or an archive with photos in it); the name of a file; what is to be seen
+  in the picture; and forwarding, which passes on the picture as it is in the room, one that
+  you sent with its metadata too.
 - **Custom emoji and stickers** come from image packs: your own, the open room's, and
   those of other rooms you switched on for everywhere (packs are made in another client,
   such as Cinny or FluffyChat). They are loaded the first time something needs them
@@ -1296,7 +1316,7 @@ stays connected (`matrix-rat serve`); small commands talk to it over a private s
 | `matrix-rat read --room R [--limit N] [--from @user:server]…` | Prints recent messages as JSON lines (with `--from`, only verified messages from your account(s)). |
 | `matrix-rat listen --room R [--from @user:server]…` | Streams incoming messages and updates as JSON lines. |
 | `matrix-rat download --room R --from @user:server… --dir DIR EVENT_ID` | Saves the picture or file of one of your verified, encrypted messages in a folder, as a new file (25 MiB at most). |
-| `matrix-rat send-file --room R [--caption TEXT] [--reply-to EVENT_ID] FILE` | Sends one picture or file (25 MiB at most, no link, nothing hidden) and prints `{"event_id":"$…"}`. A photo keeps the place its camera wrote into it. |
+| `matrix-rat send-file --room R [--caption TEXT] [--reply-to EVENT_ID] FILE` | Sends one picture or file (25 MiB at most, no link, nothing hidden) and prints `{"event_id":"$…"}`. A photo keeps the place its camera wrote into it, unless `remove_picture_metadata` is on. |
 | `matrix-rat mcp --room R [--name N] [--from @user:server]… [--media-dir DIR] [--send-dir DIR]…` | An MCP server scoped to one room, requiring verified, encrypted messages for `--from`. Its tools: `send_message` (also as a reply), `edit_message` (the agent's own), `react`, `read_messages`, `wait_for_message`, with `--media-dir` `download_media` (your files only), and with `--send-dir` `send_media` (only files from that folder, and everyone in the room can see them). |
 
 Full setup, systemd user service, `.mcp.json` configuration, JSON schema, exit codes, and
