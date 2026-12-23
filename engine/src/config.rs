@@ -30,6 +30,30 @@ where
     }
 }
 
+fn deserialize_quick_reactions<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let values = Vec::<String>::deserialize(deserializer)?;
+    if values.is_empty() || values.len() > crate::emoji::MAX_QUICK_REACTIONS {
+        return Err(serde::de::Error::custom("quick_reactions out of range"));
+    }
+    let mut seen: Vec<&'static emojis::Emoji> = Vec::with_capacity(values.len());
+    for entry in &values {
+        let Some(emoji) = crate::emoji::resolve_quick_reaction(entry) else {
+            return Err(serde::de::Error::custom("invalid quick_reactions entry"));
+        };
+        let base = crate::emoji::apply_skin_tone(emoji, crate::emoji::SkinTone::Default);
+        if seen.contains(&base) {
+            return Err(serde::de::Error::custom("duplicate quick_reactions entry"));
+        }
+        seen.push(base);
+    }
+    Ok(Some(values))
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -86,6 +110,12 @@ pub struct Config {
     /// default: `16 Dec`, `16 Dec 2025` from twelve months back), "dd.mm.yy", "iso",
     /// "us" or "off" (the time only). Today's messages show the time only.
     pub date_style: crate::dates::DateStyle,
+    /// User-selected skin tone applied live to quick reactions, recent emoji, and the grid.
+    pub skin_tone: crate::emoji::SkinTone,
+    /// Optional custom quick-reaction list (1..=7 valid Unicode emoji or `:shortcode:`
+    /// entries). `None` uses [`crate::emoji::DEFAULT_QUICK_REACTIONS`].
+    #[serde(default, deserialize_with = "deserialize_quick_reactions")]
+    pub quick_reactions: Option<Vec<String>>,
     /// What Enter on a phone's own keyboard, and the key bar's `↵`, do in the browser's
     /// message box: "newline" (the default) or "send". The terminal app reads and ignores
     /// it.
@@ -179,6 +209,11 @@ impl std::fmt::Debug for Config {
             .field("room_previews", &self.room_previews)
             .field("link_previews", &self.link_previews)
             .field("date_style", &self.date_style)
+            .field(
+                "skin_tone_set",
+                &(self.skin_tone != crate::emoji::SkinTone::Default),
+            )
+            .field("quick_reactions_custom", &self.quick_reactions.is_some())
             .field("phone_enter", &self.phone_enter)
             .field("text_size", &self.text_size)
             .field("record_voice", &self.record_voice)
@@ -364,6 +399,8 @@ impl Default for Config {
             room_previews: true,
             link_previews: LinkPreviews::Off,
             date_style: crate::dates::DateStyle::DayMonth,
+            skin_tone: crate::emoji::SkinTone::Default,
+            quick_reactions: None,
             phone_enter: PhoneEnter::Newline,
             text_size: TEXT_SIZE_DEFAULT,
             record_voice: false,
@@ -1196,6 +1233,91 @@ mod tests {
         assert!(text.contains("# my dates"), "{text}");
         assert!(text.contains("# for selecting"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn skin_tone_defaults_parses_saves_and_warns_on_invalid() {
+        use crate::emoji::SkinTone;
+        assert_eq!(Config::default().skin_tone, SkinTone::Default);
+        assert_eq!(
+            Config::parse("mouse = false").unwrap().skin_tone,
+            SkinTone::Default
+        );
+        for tone in SkinTone::ALL {
+            let config = Config::parse(&format!("skin_tone = \"{}\"", tone.name())).unwrap();
+            assert_eq!(config.skin_tone, tone);
+            assert!(config.ignored.is_empty(), "{:?}", config.ignored);
+        }
+        for bad in [
+            "skin_tone = \"purple\"",
+            "skin_tone = \"Medium\"",
+            "skin_tone = 3",
+        ] {
+            let config = Config::parse(&format!("{bad}\nmouse = false")).unwrap();
+            assert_eq!(config.skin_tone, SkinTone::Default, "{bad}");
+            assert_eq!(config.ignored, vec!["skin_tone".to_owned()], "{bad}");
+            assert!(!config.mouse, "{bad}");
+        }
+        let dir = std::env::temp_dir().join(format!("matrix-rat-skintone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("config.toml");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, "# tones\nmouse = false\n").unwrap();
+        for tone in SkinTone::ALL {
+            save_setting(&at(&path), "skin_tone", tone.name()).unwrap();
+            let config = Config::load(&path).unwrap();
+            assert_eq!(config.skin_tone, tone);
+            assert!(!config.mouse);
+        }
+        // Debug records only whether a non-default skin tone is set.
+        let toned = Config::parse("skin_tone = \"medium-dark\"").unwrap();
+        let dbg = format!("{toned:?}");
+        assert!(dbg.contains("skin_tone_set: true"), "{dbg}");
+        assert!(!dbg.contains("MediumDark"), "{dbg}");
+        assert!(!dbg.contains("skin_tone:"), "{dbg}");
+        let default_dbg = format!("{:?}", Config::default());
+        assert!(
+            default_dbg.contains("skin_tone_set: false"),
+            "{default_dbg}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quick_reactions_validate_bounds_fallback_and_privacy() {
+        assert!(Config::default().quick_reactions.is_none());
+        let ok = Config::parse(r#"quick_reactions = ["👍", ":rocket:", "fire"]"#).unwrap();
+        assert_eq!(
+            ok.quick_reactions.as_deref(),
+            Some(&["👍".to_owned(), ":rocket:".to_owned(), "fire".to_owned()][..])
+        );
+        assert!(ok.ignored.is_empty());
+        // Debug never leaks configured emoji or shortcodes.
+        let dbg = format!("{ok:?}");
+        for secret in ["👍", "rocket", "fire"] {
+            assert!(!dbg.contains(secret), "{secret} leaked in {dbg}");
+        }
+        assert!(dbg.contains("quick_reactions_custom: true"), "{dbg}");
+
+        // Invalid, empty, duplicate (including toned vs base), >7, or >64-byte entries fall back.
+        let long = "a".repeat(65);
+        for bad in [
+            "quick_reactions = []".to_owned(),
+            r#"quick_reactions = ["not_a_real_shortcode"]"#.to_owned(),
+            r#"quick_reactions = ["👍", ":thumbsup:"]"#.to_owned(),
+            r#"quick_reactions = ["👍", "👍🏽"]"#.to_owned(),
+            r#"quick_reactions = ["😀","😃","😄","😁","😆","😅","😂","🤣"]"#.to_owned(),
+            format!(r#"quick_reactions = ["{long}"]"#),
+            "quick_reactions = \"👍\"".to_owned(),
+        ] {
+            let config = Config::parse(&format!("{bad}\nmouse = false")).unwrap();
+            assert!(config.quick_reactions.is_none(), "{bad}");
+            assert_eq!(config.ignored, vec!["quick_reactions".to_owned()], "{bad}");
+            assert!(!config.mouse, "{bad}");
+            let notice = config.ignored_notice().unwrap();
+            assert!(!notice.contains("not_a_real_shortcode"), "{notice}");
+            assert!(!notice.contains("😀"), "{notice}");
+        }
     }
 
     #[test]

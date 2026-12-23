@@ -306,7 +306,9 @@ fn restore_cleared_cells(buffer: &mut ratatui::buffer::Buffer, restored: Vec<Sav
 /// menu, like every popup, keeps them all back.
 fn modal_hides_pictures(app: &App) -> bool {
     match &app.modal {
-        Some(crate::modal::Modal::Menu(_)) => !app.platform().is_browser(),
+        Some(crate::modal::Modal::Menu(_) | crate::modal::Modal::QuickReact(_)) => {
+            !app.platform().is_browser()
+        }
         Some(_) => true,
         None => false,
     }
@@ -1716,13 +1718,26 @@ mod tests {
             panic!("no menu: {:?}", app.modal);
         };
         let (rect, _) = menu.place(app.screen).unwrap();
+        let pill = menu
+            .quick_react
+            .as_ref()
+            .and_then(|slots| {
+                crate::menu::Menu::place_quick_react(
+                    app.screen,
+                    slots.len(),
+                    menu.anchor,
+                    Some(rect),
+                )
+            })
+            .expect("Quick-React Pill fits above menu");
         assert!(video.rect().intersects(rect), "{rect:?} {video:?}");
         assert!(below.rect().intersects(rect), "{rect:?} {below:?}");
-        assert!(!above.rect().intersects(rect), "{rect:?} {above:?}");
-        // The pictures under the menu go, the one beside it stays.
+        assert!(above.rect().intersects(pill), "{pill:?} {above:?}");
+        // Every picture under the menu OR its floating Quick-React Pill is occluded.
         let after = app.picture_placements().to_vec();
-        assert_eq!(after, [above], "{rect:?}");
+        assert!(after.is_empty(), "{after:?} {rect:?} {pill:?}");
         assert_eq!(buffer[(rect.x, rect.y)].symbol(), "╭");
+        assert_eq!(buffer[(pill.x, pill.y)].symbol(), "╭");
         // The video's cells beside the menu are its framed placeholder again, the play
         // mark on its bottom row included (left of the menu).
         let mark_row = video.y + video.height - 1;

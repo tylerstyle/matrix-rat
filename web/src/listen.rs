@@ -892,6 +892,16 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
         }
     })?;
 
+    // Android Back button: clear any stale sentinel from a reload-while-overlay-open,
+    // then dismiss the topmost overlay when our single history sentinel is popped.
+    dom::clear_stale_overlay_history_sentinel();
+    on(&window, "popstate", {
+        let shell = shell.clone();
+        move |event| {
+            shell.on_popstate(dom::is_overlay_history_event(&event));
+        }
+    })?;
+
     // Returning from background or regaining connectivity nudges sync (at most once per 2 s).
     on(&window, "online", {
         let shell = shell.clone();

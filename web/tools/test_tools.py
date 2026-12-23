@@ -1488,11 +1488,21 @@ class PrecompressTests(unittest.TestCase):
             "event.filename",
             "ev.filename",
             "event.message",
-            "ev.message",
             ".style.",
             'setAttribute("style"',
         ):
             self.assertNotIn(forbidden, wrapped)
+        # `ev.message` may appear only inside the benign ResizeObserver loop predicate
+        # (never logged, stored, or rendered into the DOM).
+        self.assertEqual(
+            wrapped.count("ev.message"),
+            2,
+            "ev.message must be used only in isBenignResizeObserverError",
+        )
+        self.assertIn(
+            'ev.error == null &&\n        typeof ev.message === "string" &&\n        ev.message.startsWith("ResizeObserver loop")',
+            wrapped,
+        )
         # Pure-JS crash-note scaffold & H4 trap guard wire Copy/Clear, allowlist validation,
         # trapNote(kind), closed recordTrap(kind) (N3), teardown, SW fallback, and __mrCrashOverlay.
         for required in (
@@ -1821,6 +1831,7 @@ const validNote = [
   assert.strictEqual(api.showStopped, undefined);
   assert.strictEqual(typeof api.recordTrap, "function");
   assert.strictEqual(typeof api.registerStop, "function");
+  assert.strictEqual(typeof api.markCleanStopped, "function");
   assert.strictEqual(api.isValidNote(validNote), true);
 
   for (const kind of ["wasm-oom-or-trap", "stack-overflow", "module-load-failed", "js-error", "unhandled-rejection"]) {
@@ -2108,6 +2119,92 @@ async function checkRegisterStop() {
   assert.ok(stored && stored.includes("where: wasm-oom-or-trap\n"), stored);
   assert.ok(!stored.includes("CANARY_OOM_SECRET"));
   assert.ok(!stored.includes("secret.invalid"));
+}
+
+// 4b. Benign Chromium ResizeObserver loop notifications are ignored on window "error",
+//     while real ResizeObserver-prefixed Error objects and unrelated error:null events still trap.
+{
+  const benign1 = runScaffold();
+  benign1.windowObj.dispatchEvent("error", {
+    error: null,
+    message: "ResizeObserver loop completed with undelivered notifications.",
+  });
+  benign1.windowObj.dispatchEvent("error", {
+    error: undefined,
+    message: "ResizeObserver loop limit exceeded",
+  });
+  assert.strictEqual(benign1.byId("overlay").hidden, true);
+  assert.strictEqual(benign1.storage.get("mr.crash_note"), undefined);
+  assert.strictEqual(benign1.consoleLogs.length, 0);
+
+  const realErr = runScaffold();
+  realErr.windowObj.dispatchEvent("error", {
+    error: new Error("ResizeObserver loop real error"),
+    message: "ResizeObserver loop real error",
+  });
+  assert.strictEqual(realErr.byId("overlay").hidden, false);
+  assert.ok((realErr.storage.get("mr.crash_note") || "").includes("where: js-error\n"));
+
+  const hostileMsg = runScaffold();
+  const hostileEv = { error: null };
+  Object.defineProperty(hostileEv, "message", { get() { throw new Error("CANARY_MSG_GETTER"); } });
+  hostileMsg.windowObj.dispatchEvent("error", hostileEv);
+  assert.strictEqual(hostileMsg.byId("overlay").hidden, false);
+  assert.ok((hostileMsg.storage.get("mr.crash_note") || "").includes("where: js-error\n"));
+  assert.ok(!(hostileMsg.storage.get("mr.crash_note") || "").includes("CANARY_MSG_GETTER"));
+}
+
+// 4c. Clean stop (takeover/logout/quit) keeps overlay, mr.crash_note, and mr.crash_loop
+//     untouched on late traps; plain js-error/unhandledrejection do not release locks, while
+//     CRASH_LOOP_KINDS (wasm-oom-or-trap, stack-overflow) call deferLockRelease(3000) so a
+//     Wasm trap before worker_stopped() cannot hold tab locks forever.
+{
+  const { api, windowObj, byId, storage, sessionStore, consoleLogs, flushTimers } = runScaffold();
+  let lockReleased = 0;
+  let stopCalled = 0;
+  api.registerLock(() => { lockReleased += 1; });
+  api.registerStop(() => { stopCalled += 1; });
+  byId("overlay").hidden = false;
+  byId("overlay-text").textContent = "matrix-rat was opened in another tab or window; this page stopped. Reload to use it here.";
+  api.markCleanStopped();
+
+  assert.strictEqual(api.recordTrap("js-error"), false);
+  windowObj.dispatchEvent("error", { error: new Error("late error after takeover") });
+  windowObj.dispatchEvent("unhandledrejection", { reason: new Error("late rejection") });
+  flushTimers();
+  assert.strictEqual(lockReleased, 0, "non-crash-loop errors after clean stop must not release locks");
+  assert.strictEqual(stopCalled, 0);
+
+  assert.strictEqual(api.recordTrap("wasm-oom-or-trap"), false);
+  assert.strictEqual(lockReleased, 0, "clean-stop wasm trap defers lock release via 3s timer");
+  flushTimers();
+  assert.strictEqual(lockReleased, 1, "clean-stop wasm trap releases deferred locks when timer fires");
+
+  assert.strictEqual(stopCalled, 0);
+  assert.strictEqual(
+    byId("overlay-text").textContent,
+    "matrix-rat was opened in another tab or window; this page stopped. Reload to use it here.",
+  );
+  assert.strictEqual(byId("overlay").getAttribute("data-crash-recorded"), null);
+  assert.strictEqual(byId("overlay-note").hidden, true);
+  assert.strictEqual(storage.get("mr.crash_note"), undefined);
+  assert.strictEqual(sessionStore.get("mr.crash_loop"), undefined);
+  assert.strictEqual(consoleLogs.length, 0);
+}
+{
+  const { api, windowObj, byId, storage, sessionStore, consoleLogs, flushTimers } = runScaffold();
+  let lockReleased = 0;
+  api.registerLock(() => { lockReleased += 1; });
+  byId("overlay").hidden = false;
+  api.markCleanStopped();
+  windowObj.dispatchEvent("unhandledrejection", { reason: new RangeError("late stack overflow") });
+  assert.strictEqual(lockReleased, 0);
+  flushTimers();
+  assert.strictEqual(lockReleased, 1, "clean-stop stack-overflow also releases deferred locks");
+  assert.strictEqual(byId("overlay").getAttribute("data-crash-recorded"), null);
+  assert.strictEqual(storage.get("mr.crash_note"), undefined);
+  assert.strictEqual(sessionStore.get("mr.crash_loop"), undefined);
+  assert.strictEqual(consoleLogs.length, 0);
 }
 
 // 5. Pure-JS #bar-reload SW activation fallback works when stopped without entering dead Wasm (A7-9).

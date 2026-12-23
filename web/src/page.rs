@@ -382,6 +382,122 @@ pub fn syntax_should_retry_on_reconnect(state: SyntaxFetchState) -> bool {
     state == SyntaxFetchState::FailedOffline
 }
 
+/// Desired browser `history` / overlay action emitted by [`OverlayHistory`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HistoryAction {
+    None,
+    /// Push the single overlay sentinel entry (`history.pushState({ mrOverlay: 1 }, "")`).
+    PushSentinel,
+    /// Pop the sentinel we previously pushed (`history.back()`).
+    PopSentinel,
+    /// Dismiss the topmost overlay via the same `Esc` path.
+    DismissOverlay,
+}
+
+/// Single-sentinel state machine bridging dismissible overlays and Android Back
+/// (`history.pushState` / `popstate`). Keeps sentinel depth strictly `<= 1` and ignores
+/// synthetic `popstate` events emitted by our own [`HistoryAction::PopSentinel`] cleanup.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OverlayHistory {
+    sentinel_pushed: bool,
+    pending_backs: u32,
+    deferred_push: bool,
+    push_failed: bool,
+    disabled: bool,
+}
+
+impl OverlayHistory {
+    /// Current sentinel depth (`0` or `1`; strictly `<= 1`).
+    pub const fn depth(&self) -> u8 {
+        if self.sentinel_pushed { 1 } else { 0 }
+    }
+
+    /// Whether overlay Back handling has been disabled (on shell stop or page reload).
+    pub const fn is_disabled(&self) -> bool {
+        self.disabled
+    }
+
+    /// Synchronizes sentinel state with whether any dismissible overlay is currently open.
+    pub fn sync(&mut self, overlay_open: bool) -> HistoryAction {
+        if self.disabled {
+            return HistoryAction::None;
+        }
+        if overlay_open {
+            if self.sentinel_pushed || self.push_failed {
+                return HistoryAction::None;
+            }
+            if self.pending_backs > 0 {
+                // Wait for the in-flight `history.back()` popstate before pushing again so
+                // it cannot pop the newly pushed sentinel.
+                self.deferred_push = true;
+                return HistoryAction::None;
+            }
+            self.sentinel_pushed = true;
+            return HistoryAction::PushSentinel;
+        }
+        self.push_failed = false;
+        self.deferred_push = false;
+        if self.sentinel_pushed {
+            self.sentinel_pushed = false;
+            self.pending_backs = self.pending_backs.saturating_add(1);
+            return HistoryAction::PopSentinel;
+        }
+        HistoryAction::None
+    }
+
+    /// Handles a browser `popstate` event (`is_sentinel_state` is `true` when
+    /// `event.state.mrOverlay === 1`).
+    pub fn on_popstate(&mut self, is_sentinel_state: bool) -> HistoryAction {
+        if self.disabled {
+            return HistoryAction::None;
+        }
+        if self.pending_backs > 0 {
+            self.pending_backs -= 1;
+            if self.pending_backs == 0 && self.deferred_push {
+                self.deferred_push = false;
+                if !self.push_failed {
+                    self.sentinel_pushed = true;
+                    return HistoryAction::PushSentinel;
+                }
+            }
+            return HistoryAction::None;
+        }
+        if self.sentinel_pushed && !is_sentinel_state {
+            self.sentinel_pushed = false;
+            return HistoryAction::DismissOverlay;
+        }
+        if !self.sentinel_pushed && is_sentinel_state {
+            // Forward onto a previously popped sentinel: step back off it so a later
+            // overlay never stacks a second sentinel on top.
+            self.pending_backs = self.pending_backs.saturating_add(1);
+            return HistoryAction::PopSentinel;
+        }
+        HistoryAction::None
+    }
+
+    /// Records that `history.pushState` threw or was unavailable so we stop retrying
+    /// until all overlays close.
+    pub fn on_push_failed(&mut self) {
+        self.sentinel_pushed = false;
+        self.push_failed = true;
+    }
+
+    /// Records that `history.back()` threw synchronously so `pending_backs` does not
+    /// swallow a future real Back press.
+    pub fn on_back_failed(&mut self) {
+        self.pending_backs = self.pending_backs.saturating_sub(1);
+        if self.pending_backs == 0 {
+            self.deferred_push = false;
+        }
+    }
+
+    /// Disables further history transitions (on shell stop, takeover, or page reload).
+    pub fn disable(&mut self) {
+        self.disabled = true;
+        self.deferred_push = false;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -842,5 +958,114 @@ mod tests {
         assert!(!can_offer_cache_reset(false, false, true));
         assert!(!can_offer_cache_reset(false, true, false));
         assert!(!can_offer_cache_reset(true, false, false));
+    }
+
+    #[test]
+    fn overlay_history_pushes_once_dismisses_on_popstate_and_cleans_up_without_loop() {
+        let mut h = OverlayHistory::default();
+        assert_eq!(h.depth(), 0);
+        // Steady closed state never touches history.
+        assert_eq!(h.sync(false), HistoryAction::None);
+        // Unrelated popstate while no sentinel is pushed is ignored.
+        assert_eq!(h.on_popstate(false), HistoryAction::None);
+
+        // Opening an overlay pushes exactly one sentinel.
+        assert_eq!(h.sync(true), HistoryAction::PushSentinel);
+        assert_eq!(h.depth(), 1);
+        // Nested overlay (or repeated draws) never pushes a second sentinel.
+        assert_eq!(h.sync(true), HistoryAction::None);
+        assert_eq!(h.depth(), 1);
+
+        // Pressing Back onto sentinel state itself does not dismiss.
+        assert_eq!(h.on_popstate(true), HistoryAction::None);
+        assert_eq!(h.depth(), 1);
+
+        // Pressing Back pops the sentinel and dismisses the topmost overlay.
+        assert_eq!(h.on_popstate(false), HistoryAction::DismissOverlay);
+        assert_eq!(h.depth(), 0);
+        // Closed after Back: no extra history.back() is issued.
+        assert_eq!(h.sync(false), HistoryAction::None);
+        assert_eq!(h.depth(), 0);
+
+        // Nested overlay Back: overlay remains open after popstate, so one fresh sentinel
+        // is pushed again (depth returns to 1, never > 1).
+        assert_eq!(h.sync(true), HistoryAction::PushSentinel);
+        assert_eq!(h.on_popstate(false), HistoryAction::DismissOverlay);
+        assert_eq!(h.depth(), 0);
+        assert_eq!(h.sync(true), HistoryAction::PushSentinel);
+        assert_eq!(h.depth(), 1);
+
+        // Programmatic close (Esc / click / backdrop tap) pops the sentinel and ignores
+        // the resulting synthetic popstate without looping.
+        assert_eq!(h.sync(false), HistoryAction::PopSentinel);
+        assert_eq!(h.depth(), 0);
+        assert_eq!(h.on_popstate(false), HistoryAction::None);
+        assert_eq!(h.sync(false), HistoryAction::None);
+        assert_eq!(h.depth(), 0);
+    }
+
+    #[test]
+    fn overlay_history_handles_fast_reopen_failures_and_disable() {
+        let mut h = OverlayHistory::default();
+        assert_eq!(h.sync(true), HistoryAction::PushSentinel);
+        assert_eq!(h.sync(false), HistoryAction::PopSentinel);
+        // Re-opening before the synthetic popstate arrives defers the push until popstate.
+        assert_eq!(h.sync(true), HistoryAction::None);
+        assert_eq!(h.depth(), 0);
+        assert_eq!(h.on_popstate(false), HistoryAction::PushSentinel);
+        assert_eq!(h.depth(), 1);
+
+        // Closing again before popstate cancels the deferred push.
+        assert_eq!(h.sync(false), HistoryAction::PopSentinel);
+        assert_eq!(h.sync(true), HistoryAction::None);
+        assert_eq!(h.sync(false), HistoryAction::None);
+        assert_eq!(h.on_popstate(false), HistoryAction::None);
+        assert_eq!(h.depth(), 0);
+
+        // pushState failure stops retrying while open, then resets once closed.
+        assert_eq!(h.sync(true), HistoryAction::PushSentinel);
+        h.on_push_failed();
+        assert_eq!(h.depth(), 0);
+        assert_eq!(h.sync(true), HistoryAction::None);
+        assert_eq!(h.sync(false), HistoryAction::None);
+        assert_eq!(h.sync(true), HistoryAction::PushSentinel);
+        assert_eq!(h.depth(), 1);
+
+        // Synchronous back() failure clears pending_backs so the next Back still dismisses.
+        assert_eq!(h.sync(false), HistoryAction::PopSentinel);
+        h.on_back_failed();
+        assert_eq!(h.sync(true), HistoryAction::PushSentinel);
+        assert_eq!(h.on_popstate(false), HistoryAction::DismissOverlay);
+        assert_eq!(h.depth(), 0);
+
+        // Disabled history emits nothing on sync or popstate.
+        h.disable();
+        assert!(h.is_disabled());
+        assert_eq!(h.sync(true), HistoryAction::None);
+        assert_eq!(h.on_popstate(false), HistoryAction::None);
+        assert_eq!(h.on_popstate(true), HistoryAction::None);
+        assert_eq!(h.depth(), 0);
+    }
+
+    #[test]
+    fn overlay_history_steps_back_off_used_sentinel_after_forward() {
+        let mut h = OverlayHistory::default();
+        assert_eq!(h.sync(true), HistoryAction::PushSentinel);
+        assert_eq!(h.sync(false), HistoryAction::PopSentinel);
+        assert_eq!(h.on_popstate(false), HistoryAction::None);
+        assert_eq!(h.depth(), 0);
+
+        // User navigates Forward onto the used { mrOverlay: 1 } sentinel: step back off.
+        assert_eq!(h.on_popstate(true), HistoryAction::PopSentinel);
+        assert_eq!(h.depth(), 0);
+        // Resulting synthetic popstate is ignored.
+        assert_eq!(h.on_popstate(false), HistoryAction::None);
+        assert_eq!(h.depth(), 0);
+
+        // Reopening an overlay pushes one fresh sentinel, and Back dismisses it.
+        assert_eq!(h.sync(true), HistoryAction::PushSentinel);
+        assert_eq!(h.depth(), 1);
+        assert_eq!(h.on_popstate(false), HistoryAction::DismissOverlay);
+        assert_eq!(h.depth(), 0);
     }
 }

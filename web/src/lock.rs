@@ -497,6 +497,7 @@ impl Here {
             return;
         }
         clear_trap_stop_handler();
+        dom::mark_clean_stopped();
         let message = if already_released_worker {
             set_browser_write_fenced(true);
             page::MOVED_TO_ANOTHER_TAB
@@ -1041,6 +1042,7 @@ impl PeerSession {
             return;
         }
         clear_trap_stop_handler();
+        dom::mark_clean_stopped();
         dom::log_kind("matrix-rat was opened in another tab or window: this page stopped");
         if notify_stealer {
             self.transport.send(&PeerMsg::Stopping(self.tab_id.clone()));

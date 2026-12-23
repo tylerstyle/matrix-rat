@@ -1436,13 +1436,15 @@ pub async fn mark_soft_logout(_paths: &Paths, active: &ActiveSession) -> Result<
 }
 
 /// Saves refreshed tokens at once: the old refresh token no longer works. Only into
-/// the record of this session; one that is gone (logged out meanwhile) stays gone.
+/// the record of this session; one that is gone (logged out meanwhile) stays gone. It is
+/// written in one step, before this waits for anything (natively it is not: `_turn`).
 pub async fn save_tokens(
     _paths: &Paths,
     client: &Client,
     _passphrase: &str,
     _in_keyring: bool,
     _keyring_profile: Option<&str>,
+    _turn: impl Sized,
 ) -> Result<()> {
     if is_browser_write_fenced() {
         return Ok(());

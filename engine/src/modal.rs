@@ -384,17 +384,14 @@ impl std::fmt::Debug for RecoveryForm {
     }
 }
 
-/// What the reaction picker offers before anything is typed.
-const QUICK_REACTIONS: [&str; 10] = ["👍", "❤️", "😂", "🎉", "😮", "😢", "🙏", "👀", "✅", "🔥"];
-
 /// Columns an emoji takes in the picker: two for the glyph, one of spacing.
 pub const EMOJI_CELL: u16 = 3;
 /// Columns an emoji takes on touch screens: wider tap target with horizontal padding.
 pub const EMOJI_CELL_TOUCH: u16 = 5;
 /// Rows an emoji cell takes on touch screens: taller tap target.
 pub const EMOJI_ROW_HEIGHT_TOUCH: u16 = 2;
-/// Columns a custom emoji takes in the picker: its picture (where there is one) and its
-/// name, by which it is known in every terminal.
+/// Columns a custom emoji takes in the picker on non-Kitty terminals: its name, by which
+/// it is known in every terminal.
 pub const CUSTOM_CELL: u16 = 14;
 /// Columns a custom emoji takes on touch screens.
 pub const CUSTOM_CELL_TOUCH: u16 = 16;
@@ -428,19 +425,127 @@ enum Chosen {
     Custom { shortcode: String, url: String },
 }
 
-/// Results of one kind in a row of their own: the picker's grid is made of these.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Run {
-    /// Index of its first result, and how many it has.
-    start: usize,
-    len: usize,
-    /// Cells per row, and their width.
-    columns: usize,
-    cell: u16,
-    first_row: usize,
-    /// Logical section (0 = quick reactions, 1 = recently used, 2 = main grid) so each
-    /// section starts on its own row.
-    section: u8,
+/// Stable `m.room.image_pack` target for a custom pack section header's `[● all rooms]` toggle.
+#[derive(Clone, PartialEq, Eq)]
+pub struct EmojiPackTarget {
+    pub room_id: String,
+    pub state_key: String,
+    pub is_enabled_globally: bool,
+}
+
+/// Hand-written: room ids and state keys stay out of logs.
+impl std::fmt::Debug for EmojiPackTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EmojiPackTarget")
+            .field("is_enabled_globally", &self.is_enabled_globally)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One titled section inside the emoji picker's continuous list.
+#[derive(Clone, PartialEq, Eq)]
+pub struct EmojiSection {
+    pub category: emoji::EmojiCategory,
+    /// Uppercase display header (e.g. `"RECENT"`, `"BLOBS"`, `"SMILEYS & EMOTION"`).
+    pub title: String,
+    /// Range into [`EmojiPicker::results`].
+    pub range: std::ops::Range<usize>,
+    /// `true` when items belong to a custom pack subsection.
+    pub is_custom_pack: bool,
+    /// Stable `m.room.image_pack` toggle target attached directly to this pack's header.
+    pub pack_target: Option<EmojiPackTarget>,
+}
+
+/// Hand-written: custom pack names, room ids, and state keys stay out of logs.
+impl std::fmt::Debug for EmojiSection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EmojiSection")
+            .field("category", &self.category)
+            .field("range", &self.range)
+            .field("is_custom_pack", &self.is_custom_pack)
+            .field("has_pack_target", &self.pack_target.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// One visual row inside the emoji picker grid (either a section header or a row of items).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GridRowKind {
+    /// Section header row indexing into [`EmojiPicker::sections`].
+    Header(usize),
+    /// Item row covering `start..end` inside [`EmojiPicker::results`].
+    Items {
+        start: usize,
+        end: usize,
+        cell: u16,
+        section: Option<usize>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GridRow {
+    pub kind: GridRowKind,
+    /// Terminal rows tall (1 for headers and desktop items; 2 for touch items).
+    pub height: u16,
+}
+
+/// Floating standalone Quick-React Pill (`r` / `Action::React`).
+/// Opens near the targeted message without dimming the chat, supports `1`–`7`, arrow/Tab
+/// selection + `Enter`, and morphs directly into [`EmojiPicker`] on `+`, `Space`, or any
+/// typed letter / `:`.
+#[derive(Clone)]
+pub struct QuickReactPopup {
+    /// Identity of the targeted message (same follow lifecycle as `Menu`'s target).
+    pub target: crate::menu::MessageRef,
+    /// Skin-tone-applied quick-reaction slots (default 7).
+    pub slots: Vec<&'static Emoji>,
+    /// Selected index: `0..slots.len()` are emoji slots, `slots.len()` is `+`.
+    pub selected: usize,
+    /// Screen anchor near the targeted message.
+    pub anchor: crate::menu::Anchor,
+}
+
+/// Hand-written: message ids, room ids, thread ids and emoji glyphs stay out of logs.
+impl std::fmt::Debug for QuickReactPopup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QuickReactPopup")
+            .field("slot_count", &self.slots.len())
+            .field("selected", &self.selected)
+            .field("anchor", &self.anchor)
+            .finish_non_exhaustive()
+    }
+}
+
+impl QuickReactPopup {
+    pub fn new(
+        target: crate::menu::MessageRef,
+        slots: Vec<&'static Emoji>,
+        anchor: crate::menu::Anchor,
+    ) -> Self {
+        Self {
+            target,
+            slots,
+            selected: 0,
+            anchor,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn more_index(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub fn step(&mut self, delta: isize) {
+        let count = self.slots.len() + 1;
+        if count > 0 {
+            self.selected = (self.selected as isize + delta).rem_euclid(count as isize) as usize;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn selected_emoji(&self) -> Option<&'static Emoji> {
+        self.slots.get(self.selected).copied()
+    }
 }
 
 #[derive(Clone)]
@@ -448,34 +553,50 @@ pub struct EmojiPicker {
     /// Index and id of the message to react to; `None` inserts into the draft.
     pub react_to: Option<(usize, String)>,
     pub query: LineEdit,
-    /// Active category tab (`All`, `SmileysAndEmotion` … `Flags`, `Custom`).
+    /// Active category tab (updated by tab jumps and scroll-spy).
     pub category: emoji::EmojiCategory,
+    /// Skin tone applied live to recent Unicode emoji, the grid, and search hits.
+    skin_tone: emoji::SkinTone,
     /// Recently used emoji loaded from device storage when the picker opened.
     recent: Vec<emoji::RecentEntry>,
-    /// Leading items in `results` that belong to the fixed quick reactions row.
-    quick_len: usize,
-    /// Items immediately after `quick_len` that belong to the "recently used" row.
+    /// Leading items in `results` that belong to the `RECENT` section (empty query).
     recent_len: usize,
     /// The custom emoji of the image packs, as they were when it was opened or since.
     pub custom: Vec<CustomEmoji>,
+    /// Pre-lowercased search index parallel to `custom` (rebuilt only on open / `set_custom`).
+    custom_index: Vec<emoji::CustomSearchEntry>,
     /// Parallel to `custom`: `(room_id, state_key, is_enabled_globally)` for custom emoji
     /// from stable `m.room.image_pack` packs, or `None` for legacy/personal packs.
     custom_targets: Vec<Option<(String, String, bool)>>,
+    /// Reusable fuzzy matcher kept across keystrokes.
+    matcher: nucleo_matcher::Matcher,
+    /// Continuous sections when `query` is empty; empty during flat fuzzy search.
+    sections: Vec<EmojiSection>,
+    /// Category tabs currently offered (`Recent` when non-empty, `Custom` when packs exist,
+    /// plus all 9 Unicode groups).
+    available_categories: Vec<emoji::EmojiCategory>,
     pub results: Vec<Pick>,
     pub selected: usize,
-    /// First visible row of the grid.
+    /// First visible row index into [`Self::grid_layout`].
     pub scroll: usize,
     /// Grid size as of the last draw; arrow keys need it. `columns` counts emoji,
-    /// `custom_columns` custom emoji, which take wider cells.
+    /// `custom_columns` custom emoji (wider cells on non-Kitty terminals).
     pub columns: usize,
     pub custom_columns: usize,
     pub rows: usize,
+    /// Viewport height in terminal rows as of the last draw (for variable-height touch rows).
+    pub grid_height: u16,
     /// Cell dimensions as of the last draw (larger on touch screens).
     pub emoji_cell: u16,
     pub custom_cell: u16,
     pub cell_height: u16,
+    /// When `true`, custom emoji render as square 2×1 Kitty picture tiles matching Unicode
+    /// cell width; when `false`, they fall back to compact `:shortcode:` text chips.
+    pub kitty_custom_tiles: bool,
     /// Ask the next draw to bring the selection into view.
     pub reveal: bool,
+    /// Ask the next draw to scroll this section's header row to the top of the viewport.
+    pub reveal_header: Option<usize>,
     /// The grid column up and down aim for: where they started from, kept across
     /// shorter rows and rows of wider cells as a text editor keeps the cursor's column
     /// across shorter lines. Forgotten when the selection moves any other way.
@@ -492,9 +613,14 @@ impl std::fmt::Debug for EmojiPicker {
         f.debug_struct("EmojiPicker")
             .field("reaction", &self.react_to.is_some())
             .field("category", &self.category)
+            .field(
+                "skin_tone_set",
+                &(self.skin_tone != emoji::SkinTone::Default),
+            )
             .field("recent", &self.recent.len())
             .field("query_bytes", &self.query.len())
             .field("custom", &self.custom.len())
+            .field("sections", &self.sections.len())
             .field("results", &self.results.len())
             .field("selected", &self.selected)
             .field("scroll", &self.scroll)
@@ -504,7 +630,13 @@ impl std::fmt::Debug for EmojiPicker {
 
 impl Default for EmojiPicker {
     fn default() -> Self {
-        Self::build(None, Vec::new(), Vec::new(), Vec::new())
+        Self::build(
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            emoji::SkinTone::Default,
+        )
     }
 }
 
@@ -514,26 +646,38 @@ impl EmojiPicker {
         recent: Vec<emoji::RecentEntry>,
         custom: Vec<CustomEmoji>,
         custom_targets: Vec<Option<(String, String, bool)>>,
+        skin_tone: emoji::SkinTone,
     ) -> Self {
+        let custom_index = custom
+            .iter()
+            .map(emoji::CustomSearchEntry::from_emoji)
+            .collect();
         let mut picker = Self {
             react_to,
             query: LineEdit::new(),
-            category: emoji::EmojiCategory::All,
+            category: emoji::EmojiCategory::SmileysAndEmotion,
+            skin_tone,
             recent,
-            quick_len: 0,
             recent_len: 0,
             custom,
+            custom_index,
             custom_targets,
+            matcher: emoji::new_matcher(),
+            sections: Vec::new(),
+            available_categories: emoji::EmojiCategory::UNICODE.to_vec(),
             results: Vec::new(),
             selected: 0,
             scroll: 0,
             columns: 12,
             custom_columns: 3,
             rows: 8,
+            grid_height: 8,
             emoji_cell: EMOJI_CELL,
             custom_cell: CUSTOM_CELL,
             cell_height: 1,
+            kitty_custom_tiles: false,
             reveal: true,
+            reveal_header: None,
             goal: None,
             #[cfg(test)]
             refilter_count: 0,
@@ -543,28 +687,71 @@ impl EmojiPicker {
     }
 
     /// Opens a picker for either composing (`react_to = None`) or reacting (`Some(...)`),
-    /// loading recent history and custom packs up front so `refilter()` runs once instead
-    /// of up to four times on open.
+    /// loading recent history, custom packs, and skin tone up front so `refilter()` runs
+    /// once on open.
     pub fn open(
         react_to: Option<(usize, String)>,
         recent: &[emoji::RecentEntry],
         catalog: &EmoteCatalog,
+        skin_tone: emoji::SkinTone,
     ) -> Self {
         let items = catalog.emojis_with_targets();
         let custom: Vec<CustomEmoji> = items.iter().map(|(e, _)| (*e).clone()).collect();
         let custom_targets: Vec<Option<(String, String, bool)>> =
             items.into_iter().map(|(_, t)| t).collect();
-        Self::build(react_to, recent.to_vec(), custom, custom_targets)
+        Self::build(react_to, recent.to_vec(), custom, custom_targets, skin_tone)
     }
 
     #[cfg(test)]
     pub fn for_reaction(index: usize, message_id: String) -> Self {
-        Self::open(Some((index, message_id)), &[], &EmoteCatalog::default())
+        Self::open(
+            Some((index, message_id)),
+            &[],
+            &EmoteCatalog::default(),
+            emoji::SkinTone::Default,
+        )
     }
 
     #[cfg(test)]
     pub fn refilter_count(&self) -> usize {
         self.refilter_count
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "read-only accessor for browser emoji picker (Part 2)"
+        )
+    )]
+    pub fn skin_tone(&self) -> emoji::SkinTone {
+        self.skin_tone
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "accessor for browser emoji picker (Part 2)")
+    )]
+    pub fn set_skin_tone(&mut self, skin_tone: emoji::SkinTone) {
+        if self.skin_tone != skin_tone {
+            self.skin_tone = skin_tone;
+            self.refilter();
+        }
+    }
+
+    /// Read-only view of the continuous sections (empty during flat fuzzy search).
+    pub fn sections(&self) -> &[EmojiSection] {
+        &self.sections
+    }
+
+    /// Whether the picker is currently showing flat fuzzy-ranked search results.
+    pub fn is_searching(&self) -> bool {
+        !self.query.is_empty()
+    }
+
+    /// The section containing result `index`, if in continuous sectioned mode.
+    pub fn section_of_result(&self, index: usize) -> Option<&EmojiSection> {
+        self.sections.iter().find(|sec| sec.range.contains(&index))
     }
 
     /// Populates the picker's "recently used" history from `recent` and refreshes results.
@@ -574,86 +761,315 @@ impl EmojiPicker {
         self.refilter();
     }
 
-    /// Category tabs currently offered: `Custom` is included only when custom emoji exist.
-    pub fn categories(&self) -> &'static [emoji::EmojiCategory] {
-        if self.custom.is_empty() {
-            &emoji::EmojiCategory::WITHOUT_CUSTOM
-        } else {
-            &emoji::EmojiCategory::ALL
-        }
+    /// Category tabs currently offered: `Recent` (when resolved recents exist), `Custom`
+    /// (when custom packs exist), followed by all 9 Unicode groups.
+    pub fn categories(&self) -> &[emoji::EmojiCategory] {
+        &self.available_categories
     }
 
-    /// Switches to `category` (clearing any search query when changing tabs) and
-    /// refreshes results. `Custom` falls back to `All` when no custom emoji are available.
+    /// Jumps to `category`'s section header (clearing any active search query first).
+    /// Missing `Recent` / `Custom` falls back to the first available category.
     pub fn set_category(&mut self, category: emoji::EmojiCategory) {
-        let category = if category == emoji::EmojiCategory::Custom && self.custom.is_empty() {
-            emoji::EmojiCategory::All
-        } else {
-            category
-        };
-        if self.category == category {
-            return;
+        if !self.query.is_empty() {
+            self.query.clear();
+            self.refilter();
         }
-        self.category = category;
-        self.query.clear();
-        self.refilter();
-        self.reveal = true;
+        let target = if self.available_categories.contains(&category) {
+            category
+        } else {
+            self.available_categories
+                .first()
+                .copied()
+                .unwrap_or(emoji::EmojiCategory::SmileysAndEmotion)
+        };
+        let Some(sec_idx) = self.sections.iter().position(|sec| sec.category == target) else {
+            self.category = target;
+            return;
+        };
+        self.category = target;
+        self.selected = self.sections[sec_idx].range.start;
+        self.goal = None;
+        self.reveal = false;
+        self.reveal_header = Some(sec_idx);
+        let layout = self.grid_layout();
+        if let Some(header_row) = layout
+            .iter()
+            .position(|row| matches!(row.kind, GridRowKind::Header(idx) if idx == sec_idx))
+        {
+            let max_scroll = self.max_scroll_for_height(&layout, self.grid_height.max(1));
+            self.scroll = header_row.min(max_scroll);
+        }
     }
 
     /// Steps forward (`1`) or backward (`-1`) through the currently offered category tabs.
     pub fn step_category(&mut self, delta: isize) {
-        let next = self.category.step_in(self.categories(), delta);
+        let next = self.category.step_in(&self.available_categories, delta);
         self.set_category(next);
     }
 
-    /// Whether result `index` sits in the "recently used" row.
+    /// Whether result `index` sits in the `RECENT` section.
     pub fn is_recent(&self, index: usize) -> bool {
-        self.recent_len > 0 && (self.quick_len..self.quick_len + self.recent_len).contains(&index)
+        self.recent_len > 0 && index < self.recent_len
     }
 
-    /// Count of results in the fixed quick reactions row (non-zero in reaction flow on
-    /// `All` with empty query).
-    #[cfg(test)]
-    pub fn quick_len(&self) -> usize {
-        self.quick_len
-    }
-
-    /// Count of results in the "recently used" row.
-    #[cfg(test)]
+    /// Count of results in the `RECENT` section (empty query).
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "read-only accessor for browser emoji picker (Part 2)"
+        )
+    )]
     pub fn recent_len(&self) -> usize {
         self.recent_len
     }
 
-    /// Offers the custom emoji of `catalog` too. Only filters again when they changed.
-    /// Packs that arrive while the picker is open leave the selection on the emoji it
-    /// was on where that one is still offered, and the view where it was.
+    /// Offers the custom emoji of `catalog` too. Only filters again when they changed
+    /// (or a pack's `(room_id, state_key)` identity changed). Packs that arrive while the
+    /// picker is open leave the selection on its emoji inside the same section where
+    /// possible, keep the first visible row anchored by what it shows rather than its row
+    /// number, and only keep `reveal` set when the selection was already in view.
     pub fn set_custom(&mut self, catalog: &EmoteCatalog) {
         let items = catalog.emojis_with_targets();
         let custom: Vec<CustomEmoji> = items.iter().map(|(e, _)| (*e).clone()).collect();
         let custom_targets: Vec<Option<(String, String, bool)>> =
             items.into_iter().map(|(_, t)| t).collect();
         if custom == self.custom {
-            self.custom_targets = custom_targets;
-            return;
+            if custom_targets == self.custom_targets {
+                return;
+            }
+            let same_identity = custom_targets.len() == self.custom_targets.len()
+                && custom_targets
+                    .iter()
+                    .zip(&self.custom_targets)
+                    .all(|(a, b)| match (a, b) {
+                        (None, None) => true,
+                        (Some((ra, sa, _)), Some((rb, sb, _))) => ra == rb && sa == sb,
+                        _ => false,
+                    });
+            if same_identity {
+                self.custom_targets = custom_targets;
+                for sec in &mut self.sections {
+                    if let Some(pack_target) = &mut sec.pack_target
+                        && let Some(Pick::Custom(at)) = self.results.get(sec.range.start)
+                        && let Some(Some((_, _, enabled))) = self.custom_targets.get(*at)
+                    {
+                        pack_target.is_enabled_globally = *enabled;
+                    }
+                }
+                return;
+            }
         }
-        let chosen = self.selected().and_then(|pick| self.chosen(pick));
-        let (selected, scroll, goal) = (self.selected, self.scroll, self.goal);
+
+        enum ScrollAnchor {
+            Header {
+                category: emoji::EmojiCategory,
+                is_custom_pack: bool,
+                title: String,
+            },
+            Item {
+                category: Option<emoji::EmojiCategory>,
+                chosen: Chosen,
+            },
+        }
+
+        let old_layout = self.grid_layout();
+        let old_selected = self.selected;
+        let old_scroll = self.scroll;
+        let old_goal = self.goal;
+        let chosen_category = self.section_of_result(old_selected).map(|s| s.category);
+        let chosen_item = self.selected().and_then(|pick| self.chosen(pick));
+        let viewport_h = self.grid_height.max(1);
+        let sel_row = old_layout.iter().position(|row| match row.kind {
+            GridRowKind::Items { start, end, .. } => (start..end).contains(&old_selected),
+            GridRowKind::Header(_) => false,
+        });
+        let was_in_view = sel_row.is_some_and(|target_row| {
+            let mut used = 0u16;
+            for (row_idx, row) in old_layout.iter().enumerate().skip(old_scroll) {
+                if used >= viewport_h {
+                    break;
+                }
+                if used.saturating_add(row.height) > viewport_h && used > 0 {
+                    break;
+                }
+                if row_idx == target_row {
+                    return true;
+                }
+                used = used.saturating_add(row.height);
+            }
+            false
+        });
+        let scroll_anchor = old_layout.get(old_scroll).and_then(|row| match row.kind {
+            GridRowKind::Header(sec_idx) => {
+                let sec = self.sections.get(sec_idx)?;
+                Some(ScrollAnchor::Header {
+                    category: sec.category,
+                    is_custom_pack: sec.is_custom_pack,
+                    title: sec.title.clone(),
+                })
+            }
+            GridRowKind::Items { start, section, .. } => {
+                let chosen = self.results.get(start).and_then(|&p| self.chosen(p))?;
+                let category = section
+                    .and_then(|idx| self.sections.get(idx))
+                    .map(|sec| sec.category);
+                Some(ScrollAnchor::Item { category, chosen })
+            }
+        });
+        let reveal_header_anchor = self.reveal_header.and_then(|sec_idx| {
+            let sec = self.sections.get(sec_idx)?;
+            Some((sec.category, sec.title.clone()))
+        });
+
+        self.custom_index = custom
+            .iter()
+            .map(emoji::CustomSearchEntry::from_emoji)
+            .collect();
         self.custom = custom;
         self.custom_targets = custom_targets;
-        if self.custom.is_empty() && self.category == emoji::EmojiCategory::Custom {
-            self.category = emoji::EmojiCategory::All;
-        }
         self.refilter();
-        let found = chosen.and_then(|chosen| {
+
+        let found_in_section = chosen_item.as_ref().and_then(|chosen| {
+            let cat = chosen_category?;
+            self.sections
+                .iter()
+                .filter(|sec| sec.category == cat)
+                .find_map(|sec| {
+                    (sec.range.start..sec.range.end)
+                        .find(|&idx| self.chosen(self.results[idx]).as_ref() == Some(chosen))
+                })
+        });
+        let found = found_in_section.or_else(|| {
+            let chosen = chosen_item.as_ref()?;
             self.results
                 .iter()
-                .position(|&pick| self.chosen(pick).as_ref() == Some(&chosen))
+                .position(|&pick| self.chosen(pick).as_ref() == Some(chosen))
         });
         // One that is gone leaves the selection where it was, as far as the results go.
-        self.selected = found.unwrap_or(selected.min(self.results.len().saturating_sub(1)));
-        self.scroll = scroll;
-        self.goal = goal;
-        self.reveal = true;
+        self.selected = found.unwrap_or(old_selected.min(self.results.len().saturating_sub(1)));
+
+        let new_layout = self.grid_layout();
+        let max_scroll = self.max_scroll_for_height(&new_layout, viewport_h);
+        let restored_scroll = scroll_anchor.and_then(|anchor| match anchor {
+            ScrollAnchor::Header {
+                category,
+                is_custom_pack,
+                title,
+            } => new_layout
+                .iter()
+                .position(|row| {
+                    matches!(
+                        row.kind,
+                        GridRowKind::Header(sec_idx)
+                            if self.sections.get(sec_idx).is_some_and(|sec| {
+                                sec.category == category
+                                    && sec.is_custom_pack == is_custom_pack
+                                    && sec.title == title
+                            })
+                    )
+                })
+                .or_else(|| {
+                    new_layout.iter().position(|row| {
+                        matches!(
+                            row.kind,
+                            GridRowKind::Header(sec_idx)
+                                if self
+                                    .sections
+                                    .get(sec_idx)
+                                    .is_some_and(|sec| sec.category == category)
+                        )
+                    })
+                }),
+            ScrollAnchor::Item { category, chosen } => {
+                let in_section = category.and_then(|cat| {
+                    new_layout
+                        .iter()
+                        .position(|row| match row.kind {
+                            GridRowKind::Items {
+                                start,
+                                section: Some(sec_idx),
+                                ..
+                            } => {
+                                self.sections
+                                    .get(sec_idx)
+                                    .is_some_and(|sec| sec.category == cat)
+                                    && self
+                                        .results
+                                        .get(start)
+                                        .and_then(|&p| self.chosen(p))
+                                        .as_ref()
+                                        == Some(&chosen)
+                            }
+                            GridRowKind::Header(_) | GridRowKind::Items { section: None, .. } => {
+                                false
+                            }
+                        })
+                        .or_else(|| {
+                            new_layout.iter().position(|row| match row.kind {
+                                GridRowKind::Items {
+                                    start,
+                                    end,
+                                    section: Some(sec_idx),
+                                    ..
+                                } => {
+                                    self.sections
+                                        .get(sec_idx)
+                                        .is_some_and(|sec| sec.category == cat)
+                                        && (start..end).any(|i| {
+                                            self.chosen(self.results[i]).as_ref() == Some(&chosen)
+                                        })
+                                }
+                                GridRowKind::Header(_)
+                                | GridRowKind::Items { section: None, .. } => false,
+                            })
+                        })
+                });
+                in_section.or_else(|| {
+                    new_layout
+                        .iter()
+                        .position(|row| match row.kind {
+                            GridRowKind::Items { start, .. } => {
+                                self.results
+                                    .get(start)
+                                    .and_then(|&p| self.chosen(p))
+                                    .as_ref()
+                                    == Some(&chosen)
+                            }
+                            GridRowKind::Header(_) => false,
+                        })
+                        .or_else(|| {
+                            new_layout.iter().position(|row| match row.kind {
+                                GridRowKind::Items { start, end, .. } => (start..end).any(|i| {
+                                    self.chosen(self.results[i]).as_ref() == Some(&chosen)
+                                }),
+                                GridRowKind::Header(_) => false,
+                            })
+                        })
+                })
+            }
+        });
+        self.scroll = restored_scroll.unwrap_or(old_scroll).min(max_scroll);
+        self.goal = old_goal;
+        self.reveal = was_in_view;
+        self.reveal_header = reveal_header_anchor.and_then(|(cat, title)| {
+            self.sections
+                .iter()
+                .position(|sec| sec.category == cat && sec.title == title)
+                .or_else(|| self.sections.iter().position(|sec| sec.category == cat))
+        });
+        if was_in_view {
+            self.sync_category_from_selected();
+        } else {
+            self.sync_category_from_scroll(&new_layout);
+        }
+    }
+
+    /// Global-toggle target `(room_id, state_key, is_enabled_globally)` for a custom
+    /// emoji index into [`Self::custom`], if it belongs to a stable `m.room.image_pack`.
+    pub fn pack_target_of(&self, custom_index: usize) -> Option<(&str, &str, bool)> {
+        let (room_id, state_key, enabled) = self.custom_targets.get(custom_index)?.as_ref()?;
+        Some((room_id.as_str(), state_key.as_str(), *enabled))
     }
 
     /// The `(room_id, state_key, is_enabled_globally)` of the selected custom emoji's stable
@@ -662,14 +1078,31 @@ impl EmojiPicker {
         let Pick::Custom(at) = self.selected()? else {
             return None;
         };
-        let (room_id, state_key, enabled) = self.custom_targets.get(at)?.as_ref()?;
-        Some((room_id.as_str(), state_key.as_str(), *enabled))
+        self.pack_target_of(at)
+    }
+
+    /// The global-toggle target attached to the pack section header at `section_idx`.
+    pub fn section_global_target(&self, section_idx: usize) -> Option<(&str, &str, bool)> {
+        let target = self.sections.get(section_idx)?.pack_target.as_ref()?;
+        Some((
+            target.room_id.as_str(),
+            target.state_key.as_str(),
+            target.is_enabled_globally,
+        ))
     }
 
     pub fn set_global_enabled(&mut self, room_id: &str, state_key: &str, enabled: bool) {
         for target in self.custom_targets.iter_mut().flatten() {
             if target.0 == room_id && target.1 == state_key {
                 target.2 = enabled;
+            }
+        }
+        for sec in &mut self.sections {
+            if let Some(target) = &mut sec.pack_target
+                && target.room_id == room_id
+                && target.state_key == state_key
+            {
+                target.is_enabled_globally = enabled;
             }
         }
     }
@@ -692,12 +1125,45 @@ impl EmojiPicker {
         self.refilter();
     }
 
-    /// The results for the active category and query: typing a query switches to `All`
-    /// so every category and custom pack is searched. On `All` with an empty query, the
-    /// ten fixed quick reactions (in reaction mode) come first, then a bounded "recently
-    /// used" row (both Unicode and currently available custom emoji), then remaining
-    /// custom emoji, then the remaining Unicode emoji. On a specific category tab with an
-    /// empty query, results are restricted to that group (or custom emoji).
+    fn resolve_recent_picks(&self) -> Vec<Pick> {
+        let mut shown_unicode: Vec<&'static Emoji> = Vec::new();
+        let mut shown_custom: Vec<usize> = Vec::new();
+        let mut recent_picks: Vec<Pick> = Vec::new();
+        for entry in &self.recent {
+            if recent_picks.len() >= emoji::MAX_RECENT_ROW {
+                break;
+            }
+            match entry {
+                emoji::RecentEntry::Unicode { emoji } => {
+                    if let Some(e) = emojis::get(emoji) {
+                        let toned = emoji::apply_skin_tone(e, self.skin_tone);
+                        if !shown_unicode.contains(&toned) {
+                            shown_unicode.push(toned);
+                            recent_picks.push(Pick::Unicode(toned));
+                        }
+                    }
+                }
+                emoji::RecentEntry::Custom { shortcode, url } => {
+                    let matched = self
+                        .custom
+                        .iter()
+                        .position(|c| c.url == *url && c.shortcode == *shortcode)
+                        .or_else(|| self.custom.iter().position(|c| c.url == *url));
+                    if let Some(idx) = matched
+                        && !shown_custom.contains(&idx)
+                    {
+                        shown_custom.push(idx);
+                        recent_picks.push(Pick::Custom(idx));
+                    }
+                }
+            }
+        }
+        recent_picks
+    }
+
+    /// Rebuilds either the continuous sectioned list (empty query) or flat fuzzy-ranked
+    /// results across custom + Unicode emoji (non-empty query), reusing `self.matcher` and
+    /// `self.custom_index`.
     pub fn refilter(&mut self) {
         use emoji::EmojiCategory;
 
@@ -705,120 +1171,129 @@ impl EmojiPicker {
         {
             self.refilter_count += 1;
         }
-        self.quick_len = 0;
         self.recent_len = 0;
-        let query_empty = self.query.is_empty();
-        if !query_empty && self.category != EmojiCategory::All {
-            self.category = EmojiCategory::All;
-        }
+        self.sections.clear();
+        self.available_categories.clear();
 
-        // Order custom emoji with recently used ones first when browsing (empty query).
-        let custom_ordered = |indices: Vec<usize>| -> Vec<usize> {
-            if !query_empty || self.recent.is_empty() {
-                return indices;
-            }
-            let mut recent_custom = Vec::new();
-            let mut other_custom = Vec::new();
-            for entry in &self.recent {
-                if let emoji::RecentEntry::Custom { url, .. } = entry {
-                    for &idx in &indices {
-                        if self.custom.get(idx).is_some_and(|c| c.url == *url)
-                            && !recent_custom.contains(&idx)
-                        {
-                            recent_custom.push(idx);
-                        }
-                    }
-                }
-            }
-            for idx in indices {
-                if !recent_custom.contains(&idx) {
-                    other_custom.push(idx);
-                }
-            }
-            recent_custom.extend(other_custom);
-            recent_custom
-        };
+        let recent_picks = self.resolve_recent_picks();
+        if !recent_picks.is_empty() {
+            self.available_categories.push(EmojiCategory::Recent);
+        }
+        if !self.custom.is_empty() {
+            self.available_categories.push(EmojiCategory::Custom);
+        }
+        self.available_categories.extend(EmojiCategory::UNICODE);
 
         let mut results = Vec::new();
-        match self.category {
-            EmojiCategory::Custom => {
-                let custom = custom_ordered(emoji::search_custom(&self.query, &self.custom));
-                results.extend(custom.into_iter().map(Pick::Custom));
+        if self.query.is_empty() {
+            // 1. RECENT (items still appear in their standard category sections below).
+            if !recent_picks.is_empty() {
+                let len = recent_picks.len();
+                self.recent_len = len;
+                results.extend(recent_picks);
+                self.sections.push(EmojiSection {
+                    category: EmojiCategory::Recent,
+                    title: EmojiCategory::Recent.section_title().to_owned(),
+                    range: 0..len,
+                    is_custom_pack: false,
+                    pack_target: None,
+                });
             }
-            EmojiCategory::SmileysAndEmotion
-            | EmojiCategory::PeopleAndBody
-            | EmojiCategory::AnimalsAndNature
-            | EmojiCategory::FoodAndDrink
-            | EmojiCategory::TravelAndPlaces
-            | EmojiCategory::Activities
-            | EmojiCategory::Objects
-            | EmojiCategory::Symbols
-            | EmojiCategory::Flags => {
-                let unicode = emoji::search_in_group(&self.query, self.category.group());
-                results.extend(unicode.into_iter().map(Pick::Unicode));
-            }
-            EmojiCategory::All => {
-                let mut rest = emoji::search(&self.query);
-                let mut custom = custom_ordered(emoji::search_custom(&self.query, &self.custom));
-                results.reserve(rest.len() + custom.len());
-                if query_empty {
-                    let mut shown_unicode: Vec<&'static Emoji> = Vec::new();
-                    let mut shown_custom: Vec<usize> = Vec::new();
-                    if self.react_to.is_some() {
-                        let quick: Vec<_> = QUICK_REACTIONS
-                            .iter()
-                            .filter_map(|e| emojis::get(e))
-                            .collect();
-                        self.quick_len = quick.len();
-                        shown_unicode.extend(&quick);
-                        results.extend(quick.into_iter().map(Pick::Unicode));
-                    }
-                    let mut recent_picks: Vec<Pick> = Vec::new();
-                    for entry in &self.recent {
-                        if recent_picks.len() >= emoji::MAX_RECENT_ROW {
+
+            // 2. CUSTOM grouped by pack in catalog order, with `[● all rooms]` on each
+            //    stable `m.room.image_pack` pack header.
+            if !self.custom.is_empty() {
+                let mut at = 0usize;
+                while at < self.custom.len() {
+                    let pack_name = self.custom[at].pack_name.as_str();
+                    let target_key = self
+                        .custom_targets
+                        .get(at)
+                        .and_then(|t| t.as_ref())
+                        .map(|(r, s, _)| (r.as_str(), s.as_str()));
+                    let mut end = at + 1;
+                    while end < self.custom.len() {
+                        let same_name = self.custom[end].pack_name == pack_name;
+                        let next_key = self
+                            .custom_targets
+                            .get(end)
+                            .and_then(|t| t.as_ref())
+                            .map(|(r, s, _)| (r.as_str(), s.as_str()));
+                        if same_name && next_key == target_key {
+                            end += 1;
+                        } else {
                             break;
                         }
-                        match entry {
-                            emoji::RecentEntry::Unicode { emoji } => {
-                                if let Some(e) = emojis::get(emoji)
-                                    && !shown_unicode.contains(&e)
-                                {
-                                    shown_unicode.push(e);
-                                    recent_picks.push(Pick::Unicode(e));
-                                }
-                            }
-                            emoji::RecentEntry::Custom { shortcode, url } => {
-                                let matched = self
-                                    .custom
-                                    .iter()
-                                    .position(|c| c.url == *url && c.shortcode == *shortcode)
-                                    .or_else(|| self.custom.iter().position(|c| c.url == *url));
-                                if let Some(idx) = matched
-                                    && !shown_custom.contains(&idx)
-                                {
-                                    shown_custom.push(idx);
-                                    recent_picks.push(Pick::Custom(idx));
-                                }
-                            }
-                        }
                     }
-                    self.recent_len = recent_picks.len();
-                    results.extend(recent_picks);
-                    if !shown_custom.is_empty() {
-                        custom.retain(|idx| !shown_custom.contains(idx));
-                    }
-                    if !shown_unicode.is_empty() {
-                        rest.retain(|e| !shown_unicode.contains(e));
-                    }
+                    let start_res = results.len();
+                    results.extend((at..end).map(Pick::Custom));
+                    let clean_name = crate::text::sanitize_line(pack_name).trim().to_owned();
+                    let title = if clean_name.is_empty() {
+                        "CUSTOM".to_owned()
+                    } else {
+                        clean_name.to_uppercase()
+                    };
+                    let pack_target = self.custom_targets.get(at).and_then(|t| t.as_ref()).map(
+                        |(room_id, state_key, enabled)| EmojiPackTarget {
+                            room_id: room_id.clone(),
+                            state_key: state_key.clone(),
+                            is_enabled_globally: *enabled,
+                        },
+                    );
+                    self.sections.push(EmojiSection {
+                        category: EmojiCategory::Custom,
+                        title,
+                        range: start_res..results.len(),
+                        is_custom_pack: true,
+                        pack_target,
+                    });
+                    at = end;
                 }
-                results.extend(custom.into_iter().map(Pick::Custom));
-                results.extend(rest.into_iter().map(Pick::Unicode));
             }
+
+            // 3. All 9 Unicode category sections with live skin tone applied.
+            for cat in EmojiCategory::UNICODE {
+                let Some(group) = cat.group() else {
+                    continue;
+                };
+                let start_res = results.len();
+                for e in group.emojis() {
+                    results.push(Pick::Unicode(emoji::apply_skin_tone(e, self.skin_tone)));
+                }
+                if results.len() > start_res {
+                    self.sections.push(EmojiSection {
+                        category: cat,
+                        title: cat.section_title().to_owned(),
+                        range: start_res..results.len(),
+                        is_custom_pack: false,
+                        pack_target: None,
+                    });
+                }
+            }
+
+            self.category = self
+                .available_categories
+                .first()
+                .copied()
+                .unwrap_or(EmojiCategory::SmileysAndEmotion);
+        } else {
+            // Flat fuzzy-ranked results across custom + Unicode emoji.
+            let custom = emoji::search_custom_indexed(&self.query, &self.custom_index);
+            let unicode = emoji::search_with_matcher(&self.query, &mut self.matcher);
+            results.reserve(custom.len() + unicode.len());
+            results.extend(custom.into_iter().map(Pick::Custom));
+            results.extend(
+                unicode
+                    .into_iter()
+                    .map(|e| Pick::Unicode(emoji::apply_skin_tone(e, self.skin_tone))),
+            );
         }
+
         self.results = results;
         self.selected = 0;
         self.scroll = 0;
         self.goal = None;
+        self.reveal_header = None;
     }
 
     pub fn selected(&self) -> Option<Pick> {
@@ -833,7 +1308,127 @@ impl EmojiPicker {
         }
     }
 
-    /// Moves the selection, staying inside the results.
+    fn effective_cells(&self) -> (u16, u16, usize, usize, u16) {
+        let emoji_cell = self.emoji_cell.max(EMOJI_CELL);
+        let emoji_cols = self.columns.max(1);
+        let (custom_cell, custom_cols) = if self.kitty_custom_tiles {
+            (emoji_cell, emoji_cols)
+        } else {
+            (
+                self.custom_cell.max(CUSTOM_CELL),
+                self.custom_columns.max(1),
+            )
+        };
+        let item_h = self.cell_height.max(1);
+        (emoji_cell, custom_cell, emoji_cols, custom_cols, item_h)
+    }
+
+    fn push_item_rows(
+        &self,
+        out: &mut Vec<GridRow>,
+        range: std::ops::Range<usize>,
+        section: Option<usize>,
+    ) {
+        let (emoji_cell, custom_cell, emoji_cols, custom_cols, item_h) = self.effective_cells();
+        let mut at = range.start;
+        while at < range.end {
+            let is_custom = matches!(self.results.get(at), Some(Pick::Custom(_)));
+            let (cell, cols) = if is_custom {
+                (custom_cell, custom_cols)
+            } else {
+                (emoji_cell, emoji_cols)
+            };
+            let mut run_end = at + 1;
+            while run_end < range.end {
+                let next_custom = matches!(self.results.get(run_end), Some(Pick::Custom(_)));
+                let next_cell = if next_custom { custom_cell } else { emoji_cell };
+                if next_cell == cell {
+                    run_end += 1;
+                } else {
+                    break;
+                }
+            }
+            let mut row_start = at;
+            while row_start < run_end {
+                let row_end = (row_start + cols).min(run_end);
+                out.push(GridRow {
+                    kind: GridRowKind::Items {
+                        start: row_start,
+                        end: row_end,
+                        cell,
+                        section,
+                    },
+                    height: item_h,
+                });
+                row_start = row_end;
+            }
+            at = run_end;
+        }
+    }
+
+    /// Computes every visual row (section headers + item rows) in the current grid layout.
+    pub fn grid_layout(&self) -> Vec<GridRow> {
+        let mut out = Vec::new();
+        if self.sections.is_empty() {
+            self.push_item_rows(&mut out, 0..self.results.len(), None);
+        } else {
+            for (sec_idx, sec) in self.sections.iter().enumerate() {
+                out.push(GridRow {
+                    kind: GridRowKind::Header(sec_idx),
+                    height: 1,
+                });
+                self.push_item_rows(&mut out, sec.range.clone(), Some(sec_idx));
+            }
+        }
+        out
+    }
+
+    /// Largest valid `scroll` row index so the bottom of `layout` fills `grid_height`.
+    pub fn max_scroll_for_height(&self, layout: &[GridRow], grid_height: u16) -> usize {
+        if layout.is_empty() || grid_height == 0 {
+            return 0;
+        }
+        let mut used = 0u16;
+        let mut idx = layout.len();
+        while idx > 0 {
+            let next_h = layout[idx - 1].height;
+            if used > 0 && used.saturating_add(next_h) > grid_height {
+                break;
+            }
+            used = used.saturating_add(next_h);
+            idx -= 1;
+        }
+        idx
+    }
+
+    fn sync_category_from_scroll(&mut self, layout: &[GridRow]) {
+        if self.sections.is_empty() {
+            return;
+        }
+        let Some(row) = layout.get(self.scroll) else {
+            return;
+        };
+        let sec_idx = match row.kind {
+            GridRowKind::Header(idx) => Some(idx),
+            GridRowKind::Items { section, .. } => section,
+        };
+        if let Some(idx) = sec_idx
+            && let Some(sec) = self.sections.get(idx)
+        {
+            self.category = sec.category;
+        }
+    }
+
+    fn sync_category_from_selected(&mut self) {
+        if self.sections.is_empty() {
+            return;
+        }
+        if let Some(sec) = self.section_of_result(self.selected) {
+            self.category = sec.category;
+        }
+    }
+
+    /// Moves the selection, staying inside the results and updating scroll-spy category.
     pub fn step(&mut self, delta: isize) {
         if self.results.is_empty() {
             return;
@@ -847,129 +1442,97 @@ impl EmojiPicker {
             self.selected = target.clamp(0, last) as usize;
         }
         self.reveal = true;
+        self.reveal_header = None;
         self.goal = None;
+        self.sync_category_from_selected();
     }
 
-    /// Moves the selection `delta` rows up or down, to what is under the column it
-    /// started from (see [`EmojiPicker::goal`]), or to the last one of a shorter row.
-    /// It stops at the first and the last row.
+    /// Moves the selection `delta` item rows up or down (skipping section headers), aiming
+    /// for the column it started from ([`Self::goal`]).
     pub fn step_rows(&mut self, delta: isize) {
-        let runs = self.runs();
-        let Some((row, x, _)) = place(&runs, self.selected) else {
+        let layout = self.grid_layout();
+        let item_rows: Vec<(usize, usize, u16)> = layout
+            .iter()
+            .filter_map(|row| match row.kind {
+                GridRowKind::Items {
+                    start, end, cell, ..
+                } => Some((start, end, cell)),
+                GridRowKind::Header(_) => None,
+            })
+            .collect();
+        let Some(at_pos) = item_rows
+            .iter()
+            .position(|(start, end, _)| (*start..*end).contains(&self.selected))
+        else {
             return;
         };
-        let target = (row as isize + delta).clamp(0, row_count(&runs) as isize - 1);
+        let (cur_start, _, cur_cell) = item_rows[at_pos];
+        let x = ((self.selected - cur_start) as u16).saturating_mul(cur_cell);
         let goal = *self.goal.get_or_insert(x);
-        let items = row_items(&runs, target as usize);
-        let under = items
-            .clone()
-            .find(|&index| place(&runs, index).is_some_and(|(_, left, cell)| goal < left + cell));
-        if let Some(index) = under.or(items.end.checked_sub(1)) {
+        let target_pos = (at_pos as isize + delta).clamp(0, item_rows.len() as isize - 1) as usize;
+        let (start, end, cell) = item_rows[target_pos];
+        let under = (start..end).find(|&idx| {
+            let left = ((idx - start) as u16).saturating_mul(cell);
+            goal < left.saturating_add(cell)
+        });
+        if let Some(index) = under.or_else(|| end.checked_sub(1)) {
             self.selected = index;
             self.reveal = true;
+            self.reveal_header = None;
+            self.sync_category_from_selected();
         }
     }
 
     pub fn scroll_by(&mut self, rows: isize) {
-        let total = row_count(&self.runs());
-        let max = total.saturating_sub(self.rows) as isize;
-        self.scroll = (self.scroll as isize + rows).clamp(0, max.max(0)) as usize;
+        let layout = self.grid_layout();
+        let max = self.max_scroll_for_height(&layout, self.grid_height.max(1)) as isize;
+        self.scroll = (self.scroll as isize + rows).clamp(0, max) as usize;
+        self.reveal = false;
+        self.reveal_header = None;
+        self.sync_category_from_scroll(&layout);
     }
 
-    /// How many rows the grid has.
+    /// How many visual rows (headers + item rows) the grid has.
+    #[cfg(test)]
     pub fn grid_rows(&self) -> usize {
-        row_count(&self.runs())
+        self.grid_layout().len()
     }
 
-    /// Row, first column and width of a result's cell in the grid.
+    /// Visual row index, first column, and width of a result's cell in the grid.
+    #[cfg(test)]
     pub fn cell_of(&self, index: usize) -> Option<(usize, u16, u16)> {
-        place(&self.runs(), index)
+        let layout = self.grid_layout();
+        for (row_idx, row) in layout.iter().enumerate() {
+            if let GridRowKind::Items {
+                start, end, cell, ..
+            } = row.kind
+                && (start..end).contains(&index)
+            {
+                let col = (index - start) as u16;
+                return Some((row_idx, col.saturating_mul(cell), cell));
+            }
+        }
+        None
     }
 
-    /// The results on rows `rows` of the grid, with their row, column and width.
+    /// The results on visual rows `rows` of the grid, with their row, column and width.
+    #[cfg(test)]
     pub fn cells(&self, rows: std::ops::Range<usize>) -> Vec<(usize, usize, u16, u16)> {
-        let runs = self.runs();
+        let layout = self.grid_layout();
         let mut cells = Vec::new();
-        for row in rows.start..rows.end.min(row_count(&runs)) {
-            for index in row_items(&runs, row) {
-                if let Some((row, x, width)) = place(&runs, index) {
-                    cells.push((index, row, x, width));
+        for (row_idx, row) in layout.iter().enumerate().take(rows.end).skip(rows.start) {
+            if let GridRowKind::Items {
+                start, end, cell, ..
+            } = row.kind
+            {
+                for index in start..end {
+                    let col = (index - start) as u16;
+                    cells.push((index, row_idx, col.saturating_mul(cell), cell));
                 }
             }
         }
         cells
     }
-
-    fn runs(&self) -> Vec<Run> {
-        let mut runs: Vec<Run> = Vec::new();
-        let mut row = 0;
-        let emoji_cell = self.emoji_cell.max(EMOJI_CELL);
-        let custom_cell = self.custom_cell.max(CUSTOM_CELL);
-        for (index, pick) in self.results.iter().enumerate() {
-            let custom = matches!(pick, Pick::Custom(_));
-            let section = if index < self.quick_len {
-                0
-            } else if index < self.quick_len + self.recent_len {
-                1
-            } else {
-                2
-            };
-            let cell = if custom { custom_cell } else { emoji_cell };
-            let same = runs
-                .last()
-                .is_some_and(|run| run.cell == cell && run.section == section);
-            if let Some(run) = runs.last_mut().filter(|_| same) {
-                run.len += 1;
-                continue;
-            }
-            if let Some(run) = runs.last() {
-                row += run.len.div_ceil(run.columns);
-            }
-            let columns = if custom {
-                self.custom_columns.max(1)
-            } else {
-                self.columns.max(1)
-            };
-            runs.push(Run {
-                start: index,
-                len: 1,
-                columns,
-                cell,
-                first_row: row,
-                section,
-            });
-        }
-        runs
-    }
-}
-
-fn row_count(runs: &[Run]) -> usize {
-    runs.last()
-        .map_or(0, |run| run.first_row + run.len.div_ceil(run.columns))
-}
-
-fn place(runs: &[Run], index: usize) -> Option<(usize, u16, u16)> {
-    let run = runs
-        .iter()
-        .find(|run| (run.start..run.start + run.len).contains(&index))?;
-    let at = index - run.start;
-    let column = (at % run.columns) as u16;
-    Some((
-        run.first_row + at / run.columns,
-        column * run.cell,
-        run.cell,
-    ))
-}
-
-fn row_items(runs: &[Run], row: usize) -> std::ops::Range<usize> {
-    let Some(run) = runs
-        .iter()
-        .rfind(|run| run.first_row <= row && row < run.first_row + run.len.div_ceil(run.columns))
-    else {
-        return 0..0;
-    };
-    let start = run.start + (row - run.first_row) * run.columns;
-    start..(start + run.columns).min(run.start + run.len)
 }
 
 /// The rows of the settings menu, in display order.
@@ -985,6 +1548,8 @@ pub enum Setting {
     /// How the date beside the time of a message from an earlier day is written
     /// (`date_style`; see `crate::dates`).
     DateStyle,
+    /// Skin tone applied live to quick reactions, recent emoji, and the picker grid.
+    SkinTone,
     Mouse,
     /// Whether `Esc` in the composer, with nothing left to cancel, closes the chat.
     EscClosesChat,
@@ -1054,7 +1619,7 @@ pub enum Setting {
 }
 
 impl Setting {
-    pub const ALL: [Setting; 42] = [
+    pub const ALL: [Setting; 43] = [
         Setting::Theme,
         Setting::ThemePairing,
         Setting::ThemeDark,
@@ -1065,6 +1630,7 @@ impl Setting {
         Setting::RoomsBar,
         Setting::LinkPreviews,
         Setting::DateStyle,
+        Setting::SkinTone,
         Setting::Mouse,
         Setting::EscClosesChat,
         Setting::PhoneEnter,
@@ -1111,7 +1677,8 @@ impl Setting {
             | Setting::RoomPreviews
             | Setting::RoomsBar
             | Setting::LinkPreviews
-            | Setting::DateStyle => "Appearance",
+            | Setting::DateStyle
+            | Setting::SkinTone => "Appearance",
             Setting::Mouse
             | Setting::EscClosesChat
             | Setting::PhoneEnter
@@ -1157,6 +1724,7 @@ impl Setting {
             Setting::RoomPreviews => "Room previews",
             Setting::LinkPreviews => "Link previews",
             Setting::DateStyle => "Date style",
+            Setting::SkinTone => "Skin tone",
             Setting::Mouse => "Mouse",
             Setting::EscClosesChat => "Esc closes the chat",
             Setting::PhoneEnter => "Enter on phones",
@@ -1228,6 +1796,7 @@ impl Setting {
                 | Setting::RoomPreviews
                 | Setting::LinkPreviews
                 | Setting::DateStyle
+                | Setting::SkinTone
                 | Setting::Mouse
                 | Setting::EscClosesChat
                 | Setting::PhoneEnter
@@ -1277,6 +1846,9 @@ impl Setting {
             }
             Setting::DateStyle => {
                 "The date beside the time on messages from earlier days; today's show the time. Off: the time only."
+            }
+            Setting::SkinTone => {
+                "Skin tone applied to quick reactions, recent emoji, and the emoji picker grid."
             }
             Setting::Mouse => "Off: the terminal's own text selection works instead of clicking.",
             Setting::EscClosesChat => {
@@ -2589,6 +3161,8 @@ pub enum Modal {
     Login(LoginForm),
     Recovery(RecoveryForm),
     Emoji(EmojiPicker),
+    /// Standalone floating Quick-React Pill opened near a message (`r` / `Action::React`).
+    QuickReact(QuickReactPopup),
     Settings(SettingsMenu),
     Verify(crate::verify::VerifyPopup),
     Search(crate::app::search::SearchBar),
@@ -2705,6 +3279,7 @@ impl std::fmt::Debug for Modal {
             Self::Login(popup) => ("Login", popup),
             Self::Recovery(popup) => ("Recovery", popup),
             Self::Emoji(popup) => ("Emoji", popup),
+            Self::QuickReact(popup) => ("QuickReact", popup),
             Self::Settings(popup) => ("Settings", popup),
             Self::Verify(popup) => ("Verify", popup),
             Self::Search(popup) => ("Search", popup),
@@ -3107,11 +3682,27 @@ pub(crate) mod tests {
             text: crate::saved::SavedText::Text,
         });
 
+        let quick_react = QuickReactPopup::new(
+            crate::menu::MessageRef {
+                room_id: "!secret-room:example.org".into(),
+                thread: None,
+                id: "$secret-event:example.org".into(),
+                index: 0,
+                state: crate::model::SendState::Sent,
+                kind: crate::model::MsgKind::Text,
+                on_server: true,
+                pinned: false,
+            },
+            crate::emoji::resolve_quick_reactions(None, crate::emoji::SkinTone::Default),
+            crate::menu::Anchor::at(4, 4),
+        );
+
         let popups = [
             Modal::Saved(saved),
             Modal::Login(login),
             Modal::Recovery(recovery),
             Modal::Emoji(emoji),
+            Modal::QuickReact(quick_react),
             Modal::Settings(settings),
             Modal::Verify(verify),
             Modal::Search(search),
@@ -3213,7 +3804,7 @@ pub(crate) mod tests {
     }
 
     /// How many kinds of popup [`kind`] names.
-    const KINDS: usize = 33;
+    const KINDS: usize = 34;
 
     /// The kind of `modal`, matched without a wildcard: a new kind breaks the build here
     /// until [`every_popup`] has one of it (and [`KINDS`] counts it).
@@ -3222,6 +3813,7 @@ pub(crate) mod tests {
             Modal::Login(_) => "Login",
             Modal::Recovery(_) => "Recovery",
             Modal::Emoji(_) => "Emoji",
+            Modal::QuickReact(_) => "QuickReact",
             Modal::Settings(_) => "Settings",
             Modal::Verify(_) => "Verify",
             Modal::Search(_) => "Search",
@@ -3276,6 +3868,8 @@ pub(crate) mod tests {
         assert_eq!(picker.selected, picker.columns);
         picker.set_query("rat".into());
         assert_eq!(picker.selected, 0);
+        assert!(picker.is_searching());
+        assert!(picker.sections().is_empty());
         assert_eq!(
             picker.selected(),
             Some(Pick::Unicode(emojis::get("🐀").unwrap()))
@@ -3290,7 +3884,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_picker_offers_custom_emoji_by_name_in_rows_of_their_own() {
+    fn the_picker_offers_custom_emoji_grouped_by_pack_with_section_headers() {
         let emoji = |code: &str| CustomEmoji {
             shortcode: code.into(),
             url: format!("mxc://example.org/{code}"),
@@ -3301,69 +3895,99 @@ pub(crate) mod tests {
             packs: vec![crate::matrix::EmotePack {
                 id: "user".into(),
                 name: "Blobs".into(),
+                room_id: Some("!r:example.org".into()),
+                state_key: Some("blobs_key".into()),
+                is_enabled_globally: true,
                 emojis: ["blob", "blobcat", "partyblob", "blobwave"]
                     .map(emoji)
                     .to_vec(),
                 stickers: Vec::new(),
-                ..crate::matrix::EmotePack::default()
             }],
         };
         let mut picker = EmojiPicker::for_reaction(0, "$m".into());
         picker.set_custom(&catalog);
-        // The quick reactions, the custom emoji, then everything else.
-        assert!(matches!(picker.results[9], Pick::Unicode(_)));
-        let custom: Vec<&str> = (10..14)
+        // Pack section header comes first, then 4 custom emoji, then SMILEYS & EMOTION header.
+        let sec0 = &picker.sections()[0];
+        assert_eq!(sec0.category, crate::emoji::EmojiCategory::Custom);
+        assert_eq!(sec0.title, "BLOBS");
+        assert!(sec0.is_custom_pack);
+        assert_eq!(sec0.range, 0..4);
+        assert_eq!(
+            picker.section_global_target(0),
+            Some(("!r:example.org", "blobs_key", true))
+        );
+        let custom: Vec<&str> = (0..4)
             .map(|at| picker.custom_at(at).unwrap().shortcode.as_str())
             .collect();
         assert_eq!(custom, ["blob", "blobcat", "partyblob", "blobwave"]);
-        assert!(matches!(picker.results[14], Pick::Unicode(_)));
-
-        // Twelve emoji or three custom ones to a row; each kind starts a row.
-        assert_eq!(picker.cell_of(9), Some((0, 27, EMOJI_CELL)));
-        assert_eq!(picker.cell_of(10), Some((1, 0, CUSTOM_CELL)));
-        assert_eq!(picker.cell_of(12), Some((1, 28, CUSTOM_CELL)));
-        assert_eq!(picker.cell_of(13), Some((2, 0, CUSTOM_CELL)));
-        assert_eq!(picker.cell_of(14), Some((3, 0, EMOJI_CELL)));
-        let cells = picker.cells(1..3);
+        assert!(matches!(picker.results[4], Pick::Unicode(_)));
         assert_eq!(
-            cells.iter().map(|c| c.0).collect::<Vec<_>>(),
-            [10, 11, 12, 13]
+            picker.sections()[1].category,
+            crate::emoji::EmojiCategory::SmileysAndEmotion
         );
+        assert_eq!(picker.sections()[1].title, "SMILEYS & EMOTION");
 
-        // Up and down go to what is under the selection, or to the last of a
-        // shorter row; past the top it stays.
-        picker.selected = 9;
+        // Row 0 = BLOBS header, rows 1-2 = 3 custom + 1 custom, row 3 = SMILEYS header, row 4 = Unicode.
+        assert_eq!(picker.cell_of(0), Some((1, 0, CUSTOM_CELL)));
+        assert_eq!(picker.cell_of(2), Some((1, 28, CUSTOM_CELL)));
+        assert_eq!(picker.cell_of(3), Some((2, 0, CUSTOM_CELL)));
+        assert_eq!(picker.cell_of(4), Some((4, 0, EMOJI_CELL)));
+        let cells = picker.cells(1..3);
+        assert_eq!(cells.iter().map(|c| c.0).collect::<Vec<_>>(), [0, 1, 2, 3]);
+
+        // Down/Up skip section header rows cleanly while keeping the column goal (`2 * 14 = 28`).
+        picker.selected = 2;
         picker.step_rows(1);
-        assert_eq!(picker.selected, 11);
+        assert_eq!(picker.selected, 3);
         picker.step_rows(1);
         assert_eq!(picker.selected, 13);
         picker.step_rows(-1);
-        assert_eq!(picker.selected, 11);
+        assert_eq!(picker.selected, 3);
         picker.step_rows(-1);
-        assert_eq!(picker.selected, 9);
+        assert_eq!(picker.selected, 2);
         picker.step_rows(-1);
-        assert_eq!(picker.selected, 9);
+        assert_eq!(picker.selected, 2);
 
-        // Typed: the custom emoji named so come first, best match first.
+        // Typed: flat fuzzy-ranked search with custom emoji first.
         picker.set_query("blob".into());
+        assert!(picker.is_searching());
+        assert!(picker.sections().is_empty());
         let found: Vec<&str> = (0..4)
             .map(|at| picker.custom_at(at).unwrap().shortcode.as_str())
             .collect();
         assert_eq!(found, ["blob", "blobcat", "blobwave", "partyblob"]);
-        // The same packs again change nothing; new ones are offered at once.
+        // Clearing search returns cleanly to the continuous sectioned list.
+        picker.set_query(String::new());
+        assert!(!picker.is_searching());
+        assert!(!picker.sections().is_empty());
+        // The same packs again change nothing; toggling global updates both targets and headers.
         picker.selected = 2;
+        picker.set_global_enabled("!r:example.org", "blobs_key", false);
+        assert_eq!(
+            picker.section_global_target(0),
+            Some(("!r:example.org", "blobs_key", false))
+        );
         picker.set_custom(&catalog);
         assert_eq!(picker.selected, 2);
+        // Debug never leaks IDs, pack names, shortcodes, queries, or skin tone variants.
+        picker.set_skin_tone(crate::emoji::SkinTone::MediumDark);
+        picker.set_query("partyb".into());
+        let debug = format!("{picker:?} {:?}", Modal::Emoji(picker.clone()));
+        for secret in [
+            "example.org",
+            "blob",
+            "Blobs",
+            "blobs_key",
+            "$m",
+            "partyb",
+            "MediumDark",
+        ] {
+            assert!(!debug.contains(secret), "{secret} leaked in {debug}");
+        }
+        assert!(debug.contains("skin_tone_set: true"), "{debug}");
         picker.set_custom(&EmoteCatalog::default());
         assert!(picker.custom.is_empty());
         assert!(picker.results.iter().all(|p| matches!(p, Pick::Unicode(_))));
-        // Nothing of them in a log, nor the message reacted to, nor what was typed.
-        picker.set_custom(&catalog);
-        picker.set_query("partyb".into());
-        let debug = format!("{picker:?} {:?}", Modal::Emoji(picker.clone()));
-        for secret in ["example.org", "blob", "Blobs", "$m", "partyb"] {
-            assert!(!debug.contains(secret), "{secret} leaked in {debug}");
-        }
     }
 
     #[test]
@@ -3374,41 +3998,210 @@ pub(crate) mod tests {
             body: None,
             pack_name: "Blobs".into(),
         };
-        let pack = |codes: &[&str]| crate::matrix::EmotePack {
-            id: "user".into(),
-            name: "Blobs".into(),
-            emojis: codes.iter().map(|code| emoji(code)).collect(),
+        let pack = |id: &str, name: &str, codes: &[&str]| crate::matrix::EmotePack {
+            id: id.into(),
+            name: name.into(),
+            emojis: codes
+                .iter()
+                .map(|code| CustomEmoji {
+                    pack_name: name.into(),
+                    ..emoji(code)
+                })
+                .collect(),
             stickers: Vec::new(),
             ..crate::matrix::EmotePack::default()
         };
-        // For the draft, where custom emoji come first: scrolled down to an emoji.
         let mut picker = EmojiPicker::default();
         picker.step_rows(5);
         picker.step(3);
         picker.scroll = 4;
         let before = picker.selected();
+        let top_before = match picker.grid_layout()[picker.scroll].kind {
+            GridRowKind::Items { start, .. } => picker.results[start],
+            GridRowKind::Header(_) => panic!("expected item row"),
+        };
         picker.set_custom(&EmoteCatalog {
-            packs: vec![pack(&["blob", "blobcat", "partyblob", "blobwave"])],
+            packs: vec![pack(
+                "p1",
+                "Blobs",
+                &["blob", "blobcat", "partyblob", "blobwave"],
+            )],
         });
         assert_eq!(picker.selected(), before);
-        assert_eq!(picker.scroll, 4);
+        // Blobs inserts 3 rows above SMILEYS (header + 3 custom + 1 custom), so scroll
+        // shifts from 4 to 7 to keep the exact same top visible emoji row.
+        assert_eq!(picker.scroll, 7);
+        let top_after = match picker.grid_layout()[picker.scroll].kind {
+            GridRowKind::Items { start, .. } => picker.results[start],
+            GridRowKind::Header(_) => panic!("expected item row"),
+        };
+        assert_eq!(top_after, top_before);
 
         // A custom emoji stays selected as another pack comes in before it.
         picker.selected = 1;
         let blobcat = picker.custom_at(1).unwrap().clone();
         picker.set_custom(&EmoteCatalog {
             packs: vec![
-                pack(&["ratwave", "ratparty"]),
-                pack(&["blob", "blobcat", "partyblob", "blobwave"]),
+                pack("p0", "Rats", &["ratwave", "ratparty"]),
+                pack("p1", "Blobs", &["blob", "blobcat", "partyblob", "blobwave"]),
             ],
         });
         assert_eq!(picker.custom_at(picker.selected), Some(&blobcat));
-        assert_eq!(picker.scroll, 4);
+        // Rats inserts 2 rows (header + 2 custom) above Blobs and SMILEYS.
+        assert_eq!(picker.scroll, 9);
+        assert!(!picker.reveal);
         // One that is gone leaves the selection where it was.
         picker.set_custom(&EmoteCatalog {
-            packs: vec![pack(&["ratwave", "ratparty", "blob"])],
+            packs: vec![pack("p0", "Rats", &["ratwave", "ratparty", "blob"])],
         });
         assert_eq!(picker.selected, 3);
+    }
+
+    #[test]
+    fn set_custom_preserves_section_scroll_reveal_and_target_headers() {
+        use crate::emoji::{EmojiCategory, RecentEntry};
+        let emoji = |code: &str| CustomEmoji {
+            shortcode: code.into(),
+            url: format!("mxc://example.org/{code}"),
+            body: None,
+            pack_name: "Blobs".into(),
+        };
+        let catalog = EmoteCatalog {
+            packs: vec![crate::matrix::EmotePack {
+                id: "p1".into(),
+                name: "Blobs".into(),
+                emojis: ["blob", "blobcat", "partyblob", "blobwave"]
+                    .map(emoji)
+                    .to_vec(),
+                stickers: Vec::new(),
+                ..crate::matrix::EmotePack::default()
+            }],
+        };
+
+        // 1. Selecting a recent emoji inside PEOPLE & BODY keeps selection, tab, and
+        //    scroll inside PEOPLE & BODY (never jumping back to RECENT) when packs arrive.
+        let mut picker = EmojiPicker::open(
+            None,
+            &[RecentEntry::Unicode {
+                emoji: "👋".into()
+            }],
+            &EmoteCatalog::default(),
+            crate::emoji::SkinTone::Default,
+        );
+        let people_sec = picker
+            .sections()
+            .iter()
+            .position(|s| s.category == EmojiCategory::PeopleAndBody)
+            .unwrap();
+        let wave = emojis::get("👋").unwrap();
+        let wave_in_people = picker.sections()[people_sec]
+            .range
+            .clone()
+            .find(|&idx| picker.results[idx] == Pick::Unicode(wave))
+            .expect("👋 in PEOPLE & BODY");
+        picker.set_category(EmojiCategory::PeopleAndBody);
+        picker.selected = wave_in_people;
+        picker.reveal = true;
+        let layout_before = picker.grid_layout();
+        let wave_row = layout_before
+            .iter()
+            .position(|row| match row.kind {
+                GridRowKind::Items { start, end, .. } => (start..end).contains(&wave_in_people),
+                GridRowKind::Header(_) => false,
+            })
+            .unwrap();
+        picker.scroll = wave_row;
+        let top_before = match layout_before[picker.scroll].kind {
+            GridRowKind::Items { start, .. } => picker.results[start],
+            GridRowKind::Header(_) => panic!("expected item row"),
+        };
+
+        picker.set_custom(&catalog);
+        assert_eq!(picker.selected(), Some(Pick::Unicode(wave)));
+        assert!(!picker.is_recent(picker.selected));
+        assert_eq!(
+            picker.section_of_result(picker.selected).unwrap().category,
+            EmojiCategory::PeopleAndBody
+        );
+        assert_eq!(picker.category, EmojiCategory::PeopleAndBody);
+        assert_eq!(picker.scroll, wave_row + 3);
+        let top_after = match picker.grid_layout()[picker.scroll].kind {
+            GridRowKind::Items { start, .. } => picker.results[start],
+            GridRowKind::Header(_) => panic!("expected item row"),
+        };
+        assert_eq!(top_after, top_before);
+
+        // 2. After wheel-scrolling away while selection stays at index 0, arriving packs
+        //    do NOT set `reveal = true` or snap back to row 0.
+        let mut picker = EmojiPicker::default();
+        assert_eq!(picker.selected, 0);
+        picker.scroll_by(6);
+        assert!(!picker.reveal);
+        let old_scroll = picker.scroll;
+        let top_before = match picker.grid_layout()[old_scroll].kind {
+            GridRowKind::Items { start, .. } => picker.results[start],
+            GridRowKind::Header(_) => panic!("expected item row"),
+        };
+        picker.set_custom(&catalog);
+        assert!(!picker.reveal, "wheel-scrolled view must not snap back");
+        assert_eq!(picker.scroll, old_scroll + 3);
+        let top_after = match picker.grid_layout()[picker.scroll].kind {
+            GridRowKind::Items { start, .. } => picker.results[start],
+            GridRowKind::Header(_) => panic!("expected item row"),
+        };
+        assert_eq!(top_after, top_before);
+
+        // 3. When CUSTOM rows are inserted above SMILEYS, scroll advances by the exact
+        //    height of the inserted rows so the same top emoji stays at row 0 of viewport.
+        let mut picker = EmojiPicker::default();
+        picker.scroll_by(3);
+        let old_scroll = picker.scroll;
+        let smiley_top = match picker.grid_layout()[old_scroll].kind {
+            GridRowKind::Items { start, .. } => picker.results[start],
+            GridRowKind::Header(_) => panic!("expected SMILEYS item row"),
+        };
+        picker.set_custom(&catalog);
+        assert_eq!(picker.scroll, old_scroll + 3);
+        let new_top = match picker.grid_layout()[picker.scroll].kind {
+            GridRowKind::Items { start, .. } => picker.results[start],
+            GridRowKind::Header(_) => panic!("expected SMILEYS item row"),
+        };
+        assert_eq!(new_top, smiley_top);
+
+        // 4. When custom emojis are identical except a legacy pack becomes a stable
+        //    `m.room.image_pack`, headers refresh so `[○ all rooms]` appears; flipping
+        //    only `is_enabled_globally` updates in place without refiltering.
+        let mut picker = EmojiPicker::open(None, &[], &catalog, crate::emoji::SkinTone::Default);
+        assert_eq!(picker.section_global_target(0), None);
+        let stable = EmoteCatalog {
+            packs: vec![crate::matrix::EmotePack {
+                id: "p1".into(),
+                name: "Blobs".into(),
+                room_id: Some("!r:example.org".into()),
+                state_key: Some("blobs_key".into()),
+                is_enabled_globally: false,
+                emojis: ["blob", "blobcat", "partyblob", "blobwave"]
+                    .map(emoji)
+                    .to_vec(),
+                stickers: Vec::new(),
+            }],
+        };
+        let count_before = picker.refilter_count();
+        picker.set_custom(&stable);
+        assert_eq!(
+            picker.section_global_target(0),
+            Some(("!r:example.org", "blobs_key", false))
+        );
+        assert_eq!(picker.refilter_count(), count_before + 1);
+
+        let mut enabled = stable.clone();
+        enabled.packs[0].is_enabled_globally = true;
+        picker.set_custom(&enabled);
+        assert_eq!(
+            picker.section_global_target(0),
+            Some(("!r:example.org", "blobs_key", true))
+        );
+        assert_eq!(picker.refilter_count(), count_before + 1);
     }
 
     #[test]
@@ -3430,70 +4223,60 @@ pub(crate) mod tests {
                 ..crate::matrix::EmotePack::default()
             }],
         };
-        // Row 0: ten quick reactions; rows 1 and 2: three custom emoji and one; then
-        // twelve emoji to a row from result 14.
         let mut picker = EmojiPicker::for_reaction(0, "$m".into());
         picker.set_custom(&catalog);
         let row_of = |picker: &EmojiPicker| picker.cell_of(picker.selected).unwrap().0;
 
-        // From the tenth column down through the short row and back under it.
-        picker.selected = 9;
-        for expected in [11, 13, 14 + 9, 14 + 12 + 9] {
-            picker.step_rows(1);
-            assert_eq!(picker.selected, expected);
-        }
-        for expected in [14 + 9, 13, 11, 9] {
-            picker.step_rows(-1);
-            assert_eq!(picker.selected, expected);
-        }
-        // From a narrow cell into a wide one and back: the same narrow cell, not the
-        // one at the wide cell's left edge.
-        picker.selected = 14 + 2;
+        // From column 2 of the first custom row down through the 1-item row into Unicode.
+        picker.selected = 2;
+        picker.step_rows(1);
+        assert_eq!(picker.selected, 3);
+        picker.step_rows(1);
+        // Column x = 2 * CUSTOM_CELL = 28 -> Unicode cell at index 9 (x = 27..30).
+        assert_eq!(picker.selected, 4 + 9);
+        picker.step_rows(-1);
+        assert_eq!(picker.selected, 3);
+        picker.step_rows(-1);
+        assert_eq!(picker.selected, 2);
+        picker.step_rows(-1);
+        assert_eq!(picker.selected, 2);
+
+        // From narrow cell into wide cell and back keeps column goal.
+        picker.selected = 4 + 2;
         picker.goal = None;
         picker.step_rows(-1);
-        assert_eq!(picker.selected, 13);
+        assert_eq!(picker.selected, 3);
         picker.step_rows(1);
-        assert_eq!(picker.selected, 14 + 2);
+        assert_eq!(picker.selected, 4 + 2);
 
-        // After a step sideways, the column is where the selection is now.
+        // After sideways step, goal resets.
         picker.step(1);
         picker.step_rows(-1);
-        assert_eq!(picker.selected, 13);
-        picker.step_rows(1);
-        assert_eq!(picker.selected, 14 + 3);
-        // After typing too.
-        picker.set_query(String::new());
-        picker.selected = 14 + 2;
-        picker.step_rows(-1);
-        picker.step_rows(1);
-        assert_eq!(picker.selected, 14 + 2);
-
-        // A page that would go past either end stops at the first or the last row.
-        picker.selected = 14 + 12 + 3;
-        picker.goal = None;
-        picker.step_rows(-8);
         assert_eq!(picker.selected, 3);
-        picker.step_rows(8);
-        assert_eq!(row_of(&picker), 8);
+        picker.step_rows(1);
+        assert_eq!(picker.selected, 4 + 3);
+
+        // Clamping at first and last item rows.
+        picker.step_rows(-1_000);
+        assert_eq!(picker.selected, 0);
         picker.step_rows(1_000);
         assert_eq!(row_of(&picker), picker.grid_rows() - 1);
-        picker.step_rows(-1_000);
-        assert_eq!(picker.selected, 3);
     }
 
     #[test]
-    fn recent_row_follows_quick_reactions_and_categories_filter_cleanly() {
-        use crate::emoji::{EmojiCategory, RecentEntry};
+    fn continuous_sections_scroll_spy_skin_tone_and_pack_subsections() {
+        use crate::emoji::{EmojiCategory, RecentEntry, SkinTone};
 
         let recent = vec![
             RecentEntry::Unicode {
-                emoji: "👍".to_owned(), // overlaps QUICK_REACTIONS -> skipped in reaction recent row
+                emoji: "👍".to_owned(),
+            },
+            RecentEntry::Unicode {
+                // Same base emoji with a different tone deduplicates under active SkinTone.
+                emoji: "👍🏽".to_owned(),
             },
             RecentEntry::Unicode {
                 emoji: "🚀".to_owned(),
-            },
-            RecentEntry::Unicode {
-                emoji: "🐙".to_owned(),
             },
             RecentEntry::Custom {
                 shortcode: "partyblob".to_owned(),
@@ -3504,126 +4287,99 @@ pub(crate) mod tests {
                 url: "mxc://example.org/gone".to_owned(),
             },
         ];
-        let custom_emoji = |code: &str| CustomEmoji {
+        let custom_emoji = |code: &str, pack: &str| CustomEmoji {
             shortcode: code.into(),
             url: format!("mxc://example.org/{code}"),
             body: None,
-            pack_name: "Blobs".into(),
+            pack_name: pack.into(),
         };
         let catalog = EmoteCatalog {
-            packs: vec![crate::matrix::EmotePack {
-                id: "user".into(),
-                name: "Blobs".into(),
-                emojis: ["blob", "partyblob"].map(custom_emoji).to_vec(),
-                stickers: Vec::new(),
-                ..crate::matrix::EmotePack::default()
-            }],
+            packs: vec![
+                crate::matrix::EmotePack {
+                    id: "p1".into(),
+                    name: "Blobs".into(),
+                    room_id: Some("!r1:example.org".into()),
+                    state_key: Some("k1".into()),
+                    is_enabled_globally: true,
+                    emojis: vec![
+                        custom_emoji("blob", "Blobs"),
+                        custom_emoji("partyblob", "Blobs"),
+                    ],
+                    stickers: Vec::new(),
+                },
+                crate::matrix::EmotePack {
+                    id: "p2".into(),
+                    name: "Cats".into(),
+                    emojis: vec![custom_emoji("catjam", "Cats")],
+                    stickers: Vec::new(),
+                    ..crate::matrix::EmotePack::default()
+                },
+            ],
         };
 
-        // Without custom emoji, the Custom tab is hidden and stepping wraps around Flags -> All.
-        let mut no_custom = EmojiPicker::default();
-        assert!(!no_custom.categories().contains(&EmojiCategory::Custom));
-        no_custom.set_category(EmojiCategory::Flags);
-        no_custom.step_category(1);
-        assert_eq!(no_custom.category, EmojiCategory::All);
-        no_custom.set_category(EmojiCategory::Custom);
-        assert_eq!(no_custom.category, EmojiCategory::All);
+        // Without custom or recent, tabs are only the 9 Unicode groups (no "All").
+        let mut plain = EmojiPicker::default();
+        assert_eq!(plain.categories(), &EmojiCategory::UNICODE);
+        assert!(!plain.categories().contains(&EmojiCategory::Recent));
+        assert!(!plain.categories().contains(&EmojiCategory::Custom));
+        plain.set_category(EmojiCategory::Flags);
+        plain.step_category(1);
+        assert_eq!(plain.category, EmojiCategory::SmileysAndEmotion);
+        plain.set_category(EmojiCategory::Custom);
+        assert_eq!(plain.category, EmojiCategory::SmileysAndEmotion);
 
-        // Reaction mode: row 0 = 10 quick reactions, recent section = 🚀, 🐙, and matching
-        // custom `:partyblob:` (stale `:gone:` skipped), remaining custom = `:blob:`, then rest.
-        let mut react = EmojiPicker::for_reaction(0, "$m".into());
-        react.set_recent(&recent);
-        react.set_custom(&catalog);
-        assert!(react.categories().contains(&EmojiCategory::Custom));
-        assert_eq!(react.quick_len(), 10);
-        assert_eq!(react.recent_len(), 3);
-        assert!(!react.is_recent(9));
-        assert!(react.is_recent(10));
-        assert!(react.is_recent(11));
-        assert!(react.is_recent(12));
-        assert_eq!(react.results[10], Pick::Unicode(emojis::get("🚀").unwrap()));
-        assert_eq!(react.results[11], Pick::Unicode(emojis::get("🐙").unwrap()));
-        assert_eq!(react.custom_at(12).unwrap().shortcode, "partyblob");
-        assert_eq!(react.cell_of(9), Some((0, 27, EMOJI_CELL)));
-        assert_eq!(react.cell_of(10), Some((1, 0, EMOJI_CELL)));
-        assert_eq!(react.cell_of(11), Some((1, 3, EMOJI_CELL)));
-        // Custom recent `:partyblob:` sits on its own wide-cell sub-row in the recent section,
-        // and the remaining custom block starts after it without duplicating `:partyblob:`.
-        assert_eq!(react.cell_of(12), Some((2, 0, CUSTOM_CELL)));
-        assert_eq!(react.cell_of(13), Some((3, 0, CUSTOM_CELL)));
-        assert_eq!(react.custom_at(13).unwrap().shortcode, "blob");
-        let partyblob_count = (0..react.results.len())
+        // With recent + 2 custom packs + Medium skin tone:
+        let mut picker = EmojiPicker::open(None, &recent, &catalog, SkinTone::Medium);
+        assert_eq!(picker.categories()[0], EmojiCategory::Recent);
+        assert_eq!(picker.categories()[1], EmojiCategory::Custom);
+        // 👍 and 👍🏽 collapse into one 👍🏽 in RECENT, followed by 🚀 and :partyblob:.
+        assert_eq!(picker.recent_len(), 3);
+        assert_eq!(picker.results[0], Pick::Unicode(emojis::get("👍🏽").unwrap()));
+        assert_eq!(picker.results[1], Pick::Unicode(emojis::get("🚀").unwrap()));
+        assert_eq!(picker.custom_at(2).unwrap().shortcode, "partyblob");
+        assert!(picker.is_recent(2));
+        // Custom packs appear as separate subsections in catalog order.
+        assert_eq!(picker.sections()[0].title, "RECENT");
+        assert_eq!(picker.sections()[1].title, "BLOBS");
+        assert!(picker.sections()[1].pack_target.is_some());
+        assert_eq!(picker.sections()[2].title, "CATS");
+        assert!(picker.sections()[2].pack_target.is_none());
+        // Recent items still appear in their standard category sections below.
+        let partyblob_count = (0..picker.results.len())
             .filter(|&i| {
-                react
+                picker
                     .custom_at(i)
                     .is_some_and(|c| c.shortcode == "partyblob")
             })
             .count();
-        assert_eq!(partyblob_count, 1);
-        // No duplicates of quick or recent emoji in the rest of the list.
-        let rocket_count = react
+        assert_eq!(partyblob_count, 2);
+        let thumbs_count = picker
             .results
             .iter()
-            .filter(|&&p| p == Pick::Unicode(emojis::get("🚀").unwrap()))
+            .filter(|&&p| p == Pick::Unicode(emojis::get("👍🏽").unwrap()))
             .count();
-        assert_eq!(rocket_count, 1);
+        assert_eq!(thumbs_count, 2);
 
-        // Custom-only recents still produce a recent row when matched in the catalog.
-        let mut custom_only = EmojiPicker::default();
-        custom_only.set_recent(&[RecentEntry::Custom {
-            shortcode: "partyblob".to_owned(),
-            url: "mxc://example.org/partyblob".to_owned(),
-        }]);
-        custom_only.set_custom(&catalog);
-        assert_eq!(custom_only.recent_len(), 1);
-        assert!(custom_only.is_recent(0));
-        assert_eq!(custom_only.custom_at(0).unwrap().shortcode, "partyblob");
-
-        // Composer mode: no quick reactions, so recently used (including 👍) sits on row 0.
-        let mut compose = EmojiPicker::default();
-        compose.set_recent(&recent);
-        assert_eq!(compose.quick_len(), 0);
-        assert_eq!(compose.recent_len(), 3);
-        assert_eq!(
-            compose.results[0],
-            Pick::Unicode(emojis::get("👍").unwrap())
-        );
-        assert_eq!(
-            compose.results[1],
-            Pick::Unicode(emojis::get("🚀").unwrap())
-        );
-        assert_eq!(compose.cell_of(0), Some((0, 0, EMOJI_CELL)));
-        assert_eq!(compose.cell_of(3), Some((1, 0, EMOJI_CELL)));
-
-        // Category switching filters to that group (or Custom) and clears any query.
-        react.set_query("cat".into());
-        react.step_category(1);
-        assert_eq!(react.category, EmojiCategory::SmileysAndEmotion);
-        assert!(react.query.is_empty());
-        assert!(react.results.iter().all(|p| matches!(
-            p,
-            Pick::Unicode(e) if e.group() == emojis::Group::SmileysAndEmotion
-        )));
-        // Typing while on a specific category tab (e.g. Flags) switches to All and finds matches
-        // across every category.
-        react.set_category(EmojiCategory::Flags);
-        react.set_query("thumbs".into());
-        assert_eq!(react.category, EmojiCategory::All);
-        assert!(
-            react
-                .results
-                .iter()
-                .any(|p| *p == Pick::Unicode(emojis::get("👍").unwrap()))
-        );
-        react.set_category(EmojiCategory::Custom);
-        assert_eq!(react.results.len(), 2);
-        assert_eq!(react.custom_at(0).unwrap().shortcode, "partyblob");
-        react.step_category(1);
-        assert_eq!(react.category, EmojiCategory::All);
-        // If custom packs disappear while on Custom, the picker returns to All.
-        react.set_category(EmojiCategory::Custom);
-        react.set_custom(&EmoteCatalog::default());
-        assert_eq!(react.category, EmojiCategory::All);
+        // Tab jump selects the section's first item and scrolls its header to the top;
+        // clearing a search restores continuous sections.
+        picker.set_query("cat".into());
+        assert!(picker.is_searching());
+        picker.set_category(EmojiCategory::AnimalsAndNature);
+        assert!(!picker.is_searching());
+        assert_eq!(picker.category, EmojiCategory::AnimalsAndNature);
+        assert!(matches!(
+            picker.selected(),
+            Some(Pick::Unicode(e)) if e.group() == emojis::Group::AnimalsAndNature
+        ));
+        // Scrolling down updates active tab via scroll-spy.
+        picker.scroll_by(40);
+        assert_ne!(picker.category, EmojiCategory::Recent);
+        // Switching skin tone live updates Unicode results everywhere.
+        picker.set_skin_tone(SkinTone::Dark);
+        assert_eq!(picker.results[0], Pick::Unicode(emojis::get("👍🏿").unwrap()));
+        // If custom packs disappear, Custom tab vanishes cleanly.
+        picker.set_custom(&EmoteCatalog::default());
+        assert!(!picker.categories().contains(&EmojiCategory::Custom));
     }
 
     #[test]
@@ -3755,16 +4511,19 @@ pub(crate) mod tests {
             },
         ];
 
-        let react = EmojiPicker::open(Some((0, "$ev".into())), &recent, &catalog);
+        let react = EmojiPicker::open(
+            Some((0, "$ev".into())),
+            &recent,
+            &catalog,
+            crate::emoji::SkinTone::Default,
+        );
         assert_eq!(react.refilter_count(), 1);
-        assert_eq!(react.quick_len(), 10);
         assert_eq!(react.recent_len(), 2);
         assert_eq!(react.custom.len(), 1);
         assert_eq!(react.selected, 0);
 
-        let compose = EmojiPicker::open(None, &recent, &catalog);
+        let compose = EmojiPicker::open(None, &recent, &catalog, crate::emoji::SkinTone::Default);
         assert_eq!(compose.refilter_count(), 1);
-        assert_eq!(compose.quick_len(), 0);
         assert_eq!(compose.recent_len(), 2);
         assert_eq!(compose.custom.len(), 1);
         assert_eq!(compose.selected, 0);
@@ -3773,5 +4532,34 @@ pub(crate) mod tests {
             Pick::Unicode(emojis::get("🚀").unwrap())
         );
         assert_eq!(compose.results[1], Pick::Custom(0));
+    }
+
+    #[test]
+    fn quick_react_popup_steps_wraps_and_redacts_debug() {
+        let mut qr = QuickReactPopup::new(
+            crate::menu::MessageRef {
+                room_id: "!secret-room:example.org".into(),
+                thread: None,
+                id: "$secret-msg:example.org".into(),
+                index: 0,
+                state: crate::model::SendState::Sent,
+                kind: crate::model::MsgKind::Text,
+                on_server: true,
+                pinned: false,
+            },
+            crate::emoji::resolve_quick_reactions(None, crate::emoji::SkinTone::Default),
+            crate::menu::Anchor::at(4, 4),
+        );
+        assert_eq!(qr.more_index(), 7);
+        assert_eq!(qr.selected_emoji().map(Emoji::as_str), Some("👍"));
+        qr.step(-1);
+        assert_eq!(qr.selected, 7);
+        assert!(qr.selected_emoji().is_none());
+        qr.step(1);
+        assert_eq!(qr.selected, 0);
+        let dbg = format!("{qr:?}");
+        for secret in ["!secret-room", "$secret-msg", "👍", "❤️"] {
+            assert!(!dbg.contains(secret), "{secret} leaked in {dbg}");
+        }
     }
 }

@@ -23,12 +23,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use matrix_rat_engine::engine::{
-    App, AudioEnd, BROWSER_SEND_LIMIT, ColorScheme, HeldEvents, InputEvent, Instant, KeyEvent,
-    MAX_SYNTAX_PACK_BYTES, MatrixEvent, MatrixHandle, MissedTickBehavior, NothingHere,
-    NotificationFailure, NotificationPermission, OsRequest, PageColors, Paths, Picked, PictureKind,
-    Platform, PlayerEvent, PlayerUpdate, PushSubscribeFailure, PushSubscription, ReadyNotices,
-    RecordUpdate, SecretStoreMode, Storage, StorageEstimate, SyncStatus, TextKind, UpdateBanner,
-    VideoEvent, VideoUpdate, WorkerOptions, Zeroizing, browser_login_offered, draw,
+    App, AudioEnd, BROWSER_SEND_LIMIT, ColorScheme, HeldEvents, InputEvent, Instant, KeyCode,
+    KeyEvent, KeyModifiers, MAX_SYNTAX_PACK_BYTES, MatrixEvent, MatrixHandle, MissedTickBehavior,
+    NothingHere, NotificationFailure, NotificationPermission, OsRequest, PageColors, Paths, Picked,
+    PictureKind, Platform, PlayerEvent, PlayerUpdate, PushSubscribeFailure, PushSubscription,
+    ReadyNotices, RecordUpdate, SecretStoreMode, Storage, StorageEstimate, SyncStatus, TextKind,
+    UpdateBanner, VideoEvent, VideoUpdate, WorkerOptions, Zeroizing, browser_login_offered, draw,
     install_syntaxes, interval, set_browser_write_fenced, sleep_until, spawn_with, yield_turn,
 };
 use ratzilla::CellSized;
@@ -459,6 +459,20 @@ pub(crate) struct Shell {
     busy: Cell<bool>,
     /// An animation frame is asked for.
     frame_asked: Cell<bool>,
+    /// Handle returned by `requestAnimationFrame`, cancelled on clean stop.
+    raf_id: Cell<Option<i32>>,
+    /// Whether `window.CloseWatcher` is supported in this browser (primary Android Back
+    /// mechanism; avoids Chromium's history-manipulation intervention on nested Backs).
+    use_close_watcher: bool,
+    /// Active `CloseWatcher` instance when `use_close_watcher` is true and an overlay is open.
+    close_watcher: RefCell<Option<dom::ActiveCloseWatcher>>,
+    /// Monotonic id guarding against stale `"close"` callbacks.
+    close_watcher_seq: Cell<u64>,
+    /// Set if `new CloseWatcher()` failed while the current overlay stays open.
+    close_watcher_failed: Cell<bool>,
+    /// Single-sentinel `history.pushState` / `popstate` fallback for browsers without
+    /// `CloseWatcher`; also stores the `disabled` flag on stop/reload for both paths.
+    overlay_history: Cell<page::OverlayHistory>,
     /// The next animation frame must run a full grid draw (`Shell::draw`).
     grid_draw_needed: Cell<bool>,
     /// The next animation frame must repaint the zoomed/panned viewer canvas (coalesced to
@@ -728,6 +742,12 @@ impl Shell {
             queue: RefCell::new(VecDeque::new()),
             busy: Cell::new(false),
             frame_asked: Cell::new(false),
+            raf_id: Cell::new(None),
+            use_close_watcher: dom::has_close_watcher(),
+            close_watcher: RefCell::new(None),
+            close_watcher_seq: Cell::new(0),
+            close_watcher_failed: Cell::new(false),
+            overlay_history: Cell::new(page::OverlayHistory::default()),
             grid_draw_needed: Cell::new(false),
             viewer_repaint_pending: Cell::new(false),
             on_frame: OnceCell::new(),
@@ -2157,11 +2177,140 @@ impl Shell {
         // An update waits while something is being sent, or anything else a reload
         // would lose (also one that another tab's Reload started).
         service_worker::sending(sending);
+        self.sync_overlay_history();
         if dirty {
             self.ask_frame();
         }
         if let Some(deadline) = deadline {
             self.arm(deadline);
+        }
+    }
+
+    fn sync_overlay_history(self: &Rc<Self>) {
+        if self.stopped() || self.overlay_history.get().is_disabled() {
+            return;
+        }
+        let Ok(app) = self.app.try_borrow() else {
+            return;
+        };
+        let overlay_open = app.has_dismissible_overlay();
+        drop(app);
+        if self.use_close_watcher {
+            self.sync_close_watcher(overlay_open);
+            return;
+        }
+        let mut history = self.overlay_history.get();
+        let action = history.sync(overlay_open);
+        self.overlay_history.set(history);
+        self.apply_overlay_history_action(action);
+    }
+
+    fn sync_close_watcher(self: &Rc<Self>, overlay_open: bool) {
+        if overlay_open {
+            if self.close_watcher_failed.get() {
+                return;
+            }
+            let Ok(slot) = self.close_watcher.try_borrow() else {
+                return;
+            };
+            if slot.is_some() {
+                return;
+            }
+            drop(slot);
+            let id = self.close_watcher_seq.get().wrapping_add(1);
+            self.close_watcher_seq.set(id);
+            let weak = Rc::downgrade(self);
+            match dom::ActiveCloseWatcher::create(move || {
+                if let Some(shell) = weak.upgrade() {
+                    shell.on_close_watcher_close(id);
+                }
+            }) {
+                Some(watcher) => {
+                    if let Ok(mut slot) = self.close_watcher.try_borrow_mut() {
+                        *slot = Some(watcher);
+                    }
+                }
+                None => {
+                    self.close_watcher_failed.set(true);
+                    dom::log_kind("a close watcher could not be made");
+                }
+            }
+        } else {
+            self.close_watcher_failed.set(false);
+            if let Ok(mut slot) = self.close_watcher.try_borrow_mut() {
+                slot.take();
+            }
+        }
+    }
+
+    fn on_close_watcher_close(self: &Rc<Self>, id: u64) {
+        if self.stopped()
+            || self.overlay_history.get().is_disabled()
+            || self.close_watcher_seq.get() != id
+        {
+            return;
+        }
+        // Drop the consumed watcher before dispatching Esc so sync_overlay_history()
+        // inside run() creates a fresh CloseWatcher if another overlay remains open.
+        if let Ok(mut slot) = self.close_watcher.try_borrow_mut() {
+            slot.take();
+        }
+        self.run(Work::Input(InputEvent::Key(KeyEvent::new(
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+        ))));
+    }
+
+    fn apply_overlay_history_action(&self, action: page::HistoryAction) {
+        match action {
+            page::HistoryAction::None | page::HistoryAction::DismissOverlay => {}
+            page::HistoryAction::PushSentinel => {
+                if !dom::push_overlay_history_sentinel() {
+                    let mut history = self.overlay_history.get();
+                    history.on_push_failed();
+                    self.overlay_history.set(history);
+                }
+            }
+            page::HistoryAction::PopSentinel => {
+                if !dom::pop_overlay_history_sentinel() {
+                    let mut history = self.overlay_history.get();
+                    history.on_back_failed();
+                    self.overlay_history.set(history);
+                }
+            }
+        }
+    }
+
+    fn disable_overlay_history(&self) {
+        let mut history = self.overlay_history.get();
+        history.disable();
+        self.overlay_history.set(history);
+        self.close_watcher_failed.set(false);
+        if let Ok(mut slot) = self.close_watcher.try_borrow_mut() {
+            slot.take();
+        }
+    }
+
+    /// Handles browser `popstate` (Android Back fallback on browsers without
+    /// `CloseWatcher`): dismisses the topmost overlay via `Esc` when our single sentinel
+    /// is popped, or ignores synthetic `popstate` events from our own sentinel cleanup.
+    pub(crate) fn on_popstate(self: &Rc<Self>, is_sentinel_state: bool) {
+        if self.stopped() || self.use_close_watcher {
+            return;
+        }
+        let mut history = self.overlay_history.get();
+        let action = history.on_popstate(is_sentinel_state);
+        self.overlay_history.set(history);
+        match action {
+            page::HistoryAction::DismissOverlay => {
+                self.run(Work::Input(InputEvent::Key(KeyEvent::new(
+                    KeyCode::Esc,
+                    KeyModifiers::NONE,
+                ))));
+            }
+            page::HistoryAction::None
+            | page::HistoryAction::PushSentinel
+            | page::HistoryAction::PopSentinel => self.apply_overlay_history_action(action),
         }
     }
 
@@ -2177,8 +2326,12 @@ impl Shell {
             .map(|(on_frame, window)| {
                 window.request_animation_frame(on_frame.as_ref().unchecked_ref())
             });
-        if !matches!(asked, Some(Ok(_))) {
-            self.frame_asked.set(false);
+        match asked {
+            Some(Ok(id)) => self.raf_id.set(Some(id)),
+            _ => {
+                self.raf_id.set(None);
+                self.frame_asked.set(false);
+            }
         }
     }
 
@@ -2207,6 +2360,7 @@ impl Shell {
     /// schedule the next frame if glide is still decaying.
     fn frame(self: &Rc<Self>, now_ms: f64) {
         self.frame_asked.set(false);
+        self.raf_id.set(None);
         if self.stopped() {
             self.grid_draw_needed.set(false);
             self.viewer_repaint_pending.set(false);
@@ -2419,10 +2573,17 @@ impl Shell {
                 }
                 // A login by the browser: the page goes to the account service, which
                 // sends it back with its answer (to the page's start).
-                OsRequest::Navigate(target) => dom::navigate(&target),
+                OsRequest::Navigate(target) => {
+                    dom::navigate(&target);
+                }
                 // After a logout: the page's start deletes the stores the SDK holds open.
-                OsRequest::Reload => dom::reload(),
-                OsRequest::ApplyUpdate => service_worker::choose_update(),
+                OsRequest::Reload => {
+                    self.disable_overlay_history();
+                    dom::reload();
+                }
+                OsRequest::ApplyUpdate => {
+                    service_worker::choose_update();
+                }
                 OsRequest::RaiseWindow(_) => dom::raise(),
                 // There is no cache of icon files in the browser.
                 OsRequest::ClearNoticeIcons => {}
@@ -2946,6 +3107,18 @@ impl Shell {
             return;
         }
         dom::unregister_crash_stop();
+        if show_overlay {
+            dom::mark_clean_stopped();
+        }
+        self.disable_overlay_history();
+        if let Some(id) = self.raf_id.take()
+            && let Some(window) = dom::window()
+        {
+            let _ = window.cancel_animation_frame(id);
+        }
+        self.frame_asked.set(false);
+        self.grid_draw_needed.set(false);
+        self.viewer_repaint_pending.set(false);
         self.cancel_glide();
         self.clear_badge();
         files_dom::revoke_pending_downloads();

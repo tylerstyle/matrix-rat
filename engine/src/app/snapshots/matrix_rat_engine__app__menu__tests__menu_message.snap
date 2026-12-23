@@ -13,9 +13,9 @@ expression: text
 "│ C  carol             ││   👍 2   🎉 1                                                            │" Hidden by multi-width symbols: [(29, " "), (36, " ")]
 "│ Rooms                ││· Back-pagination also survives restarts, which is a big deal for large   │"
 "│ D  design         5  ││  rooms like this one where scrolling up used to refetch everything from  │"
-"│ N  nixos             ││  the server every single time.                                           │"
-"│ O  off-topic     12  ││───────────────────────────────── Today ───────────────────────────────── │"
-"│                      ││● carol  09:12                                                            │"
+"│ N  nixos             ││  th╭──────────────────────────╮                                          │"
+"│ O  off-topic     12  ││────│ 👍 ❤️ 😂 🎉 😮 😢 🔥 │ + │─ Today ───────────────────────────────── │" Hidden by multi-width symbols: [(32, "─"), (35, " "), (38, "─"), (41, "─"), (44, "─"), (47, "─"), (50, "─")]
+"│                      ││● ca╰──────────────────────────╯                                          │"
 "│                      ││  Mo╭────────────────────╮sync proxy still needed?                        │"
 "│                      ││    │ Reply        Enter │                                                │"
 "│                      ││● al│ Reply in thread  t │                                                │"

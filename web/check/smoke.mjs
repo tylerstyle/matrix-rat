@@ -1914,6 +1914,25 @@ if (part("demo")) {
   // Task 195 item 2 (phone): ☰ in the key bar + F1/Ctrl-P open palette/help over the viewer.
   const phoneViewer = await Page.open("demo-phone-viewer", null, 390, 844);
   try {
+    await phoneViewer.cmd("Page.addScriptToEvaluateOnNewDocument", {
+      source: `(() => {
+        const Native = window.CloseWatcher;
+        if (typeof Native !== "function") return;
+        const state = { hasNative: true, created: 0, destroyed: 0, watchers: [] };
+        window.__mrCloseWatcherSpy = state;
+        window.CloseWatcher = class extends Native {
+          constructor(opts) {
+            super(opts);
+            state.created += 1;
+            state.watchers.push(this);
+          }
+          destroy() {
+            state.destroyed += 1;
+            return super.destroy();
+          }
+        };
+      })();`,
+    });
     await phoneViewer.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, configuration: "mobile", maxTouchPoints: 2 });
     await phoneViewer.size(390, 844, true);
     await phoneViewer.navigate(demoUrl);
@@ -1964,8 +1983,161 @@ if (part("demo")) {
     ok("Task 195: phone key bar ☰ and F1 open palette/help over the picture viewer and Esc returns to viewer",
       pViewerOpen && !!menuKeyPt && pPalOpen && pPalClosed && pStillViewer1 && pHelpOpen && pHelpClosed && pStillViewer2,
       `open=${pViewerOpen} menu=${!!menuKeyPt} pal=${pPalOpen}/${pPalClosed}/${pStillViewer1} help=${pHelpOpen}/${pHelpClosed}/${pStillViewer2}`);
+
+    // Benign Chromium ResizeObserver loop notifications must never stop the page.
+    await phoneViewer.eval(`window.dispatchEvent(new ErrorEvent("error", {
+      message: "ResizeObserver loop completed with undelivered notifications.",
+      error: null,
+    }))`);
+    await sleep(100);
+    const roOverlay = await phoneViewer.overlay();
+    const roNote = await phoneViewer.eval("localStorage.getItem('mr.crash_note')");
+    ok("benign ResizeObserver loop ErrorEvent does not stop the page or record a crash note",
+      !roOverlay.shown && roNote === null,
+      `shown=${roOverlay.shown}, note=${roNote}`);
+
+    // Android Back (native CloseWatcher path on Chrome 126+):
+    // 1. Opening nested Palette over Viewer holds one CloseWatcher and never pushes history.state.mrOverlay.
+    // 2. Physical Escape closes ONLY Palette (Viewer stays open; zero double-close).
+    // 3. Re-opening Palette and calling watcher.requestClose() twice in a row (zero taps in
+    //    between) closes Palette, creates a 2nd CloseWatcher without user activation, and
+    //    closes Viewer while keeping #design open.
+    const urlBeforeBack = await phoneViewer.eval("location.href");
+    if (menuKeyPt) await phoneViewer.tap(menuKeyPt[0], menuKeyPt[1], 74);
+    const nestedPalOpen1 = await phoneViewer.waitText("Command palette", 5000);
+    const cwState1 = await phoneViewer.eval(`(() => {
+      const s = window.__mrCloseWatcherSpy;
+      return s ? { hasNative: s.hasNative, created: s.created, destroyed: s.destroyed, active: s.created - s.destroyed } : null;
+    })()`);
+    const sentinelOnCw = await phoneViewer.eval("history.state?.mrOverlay === 1");
+    await phoneViewer.key("Escape", "Escape", 27);
+    const escPalClosed = await phoneViewer.waitGone("Command palette", 5000);
+    await sleep(150);
+    const escViewerStillOpen = (await phoneViewer.text()).includes("palette.png");
+    const cwStateAfterEsc = await phoneViewer.eval(`(() => {
+      const s = window.__mrCloseWatcherSpy;
+      return s ? { created: s.created, destroyed: s.destroyed, active: s.created - s.destroyed } : null;
+    })()`);
+    if (menuKeyPt) await phoneViewer.tap(menuKeyPt[0], menuKeyPt[1], 75);
+    const nestedPalOpen2 = await phoneViewer.waitText("Command palette", 5000);
+    const cwBeforeReq1 = await phoneViewer.eval(`(() => {
+      const s = window.__mrCloseWatcherSpy;
+      return s ? { created: s.created, destroyed: s.destroyed, active: s.created - s.destroyed } : null;
+    })()`);
+    await phoneViewer.eval("window.__mrCloseWatcherSpy.watchers.at(-1).requestClose()");
+    const req1PalClosed = await phoneViewer.waitGone("Command palette", 5000);
+    const req1ViewerStillOpen = (await phoneViewer.text()).includes("palette.png");
+    let cwAfterReq1 = null;
+    for (let i = 0; i < 20; i++) {
+      cwAfterReq1 = await phoneViewer.eval(`(() => {
+        const s = window.__mrCloseWatcherSpy;
+        return s ? { created: s.created, destroyed: s.destroyed, active: s.created - s.destroyed } : null;
+      })()`);
+      if (cwAfterReq1 && cwBeforeReq1 && cwAfterReq1.created === cwBeforeReq1.created + 1 && cwAfterReq1.active === 1) break;
+      await sleep(50);
+    }
+    await phoneViewer.eval("window.__mrCloseWatcherSpy.watchers.at(-1).requestClose()");
+    const req2ViewerClosed = await phoneViewer.waitGone("palette.png", 5000);
+    const designStillHere = await phoneViewer.waitFor(
+      (t) => t.split("\n").slice(0, 2).join("\n").includes("#design"),
+      "#design visible after CloseWatcher.requestClose()",
+      5000,
+    );
+    const cwAfterReq2 = await phoneViewer.eval(`(() => {
+      const s = window.__mrCloseWatcherSpy;
+      return s ? { created: s.created, destroyed: s.destroyed, active: s.created - s.destroyed } : null;
+    })()`);
+    const backOverlay = await phoneViewer.overlay();
+    const urlAfterBack = await phoneViewer.eval("location.href");
+    const sentinelAfterCw = await phoneViewer.eval("history.state?.mrOverlay === 1");
+    ok("Android Back (CloseWatcher) prevents Escape double-close and closes nested palette + viewer on consecutive requestClose() calls",
+      !!cwState1?.hasNative && nestedPalOpen1 && cwState1.active === 1 && !sentinelOnCw &&
+      escPalClosed && escViewerStillOpen &&
+      cwStateAfterEsc?.created === cwState1.created && cwStateAfterEsc?.active === 1 &&
+      nestedPalOpen2 && cwBeforeReq1?.created === cwState1.created && cwBeforeReq1?.active === 1 &&
+      req1PalClosed && req1ViewerStillOpen &&
+      cwAfterReq1?.created === cwBeforeReq1.created + 1 && cwAfterReq1?.active === 1 &&
+      req2ViewerClosed && designStillHere &&
+      cwAfterReq2?.created === cwAfterReq1.created && cwAfterReq2?.active === 0 &&
+      !backOverlay.shown && urlAfterBack === urlBeforeBack && !sentinelAfterCw,
+      `cw1=${JSON.stringify(cwState1)} sent=${sentinelOnCw} esc=${escPalClosed}/${escViewerStillOpen}/${JSON.stringify(cwStateAfterEsc)} req1=${req1PalClosed}/${req1ViewerStillOpen}/${JSON.stringify(cwAfterReq1)} req2=${req2ViewerClosed}/${designStillHere}/${JSON.stringify(cwAfterReq2)} overlay=${backOverlay.shown} sameUrl=${urlAfterBack === urlBeforeBack} sentAfter=${sentinelAfterCw}`);
   } finally {
     await phoneViewer.close();
+  }
+
+  // Fallback OverlayHistory path when window.CloseWatcher is unavailable (Firefox / Safari).
+  const phoneFallback = await Page.open("demo-phone-fallback", null, 390, 844);
+  try {
+    await phoneFallback.cmd("Page.addScriptToEvaluateOnNewDocument", {
+      source: "delete window.CloseWatcher;",
+    });
+    await phoneFallback.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, configuration: "mobile", maxTouchPoints: 2 });
+    await phoneFallback.size(390, 844, true);
+    await phoneFallback.navigate(demoUrl);
+    await phoneFallback.waitText("Rooms");
+    await phoneFallback.waitGeometry((x) => x.rows > 25 && fits(x));
+    const noCw = await phoneFallback.eval("typeof window.CloseWatcher === 'undefined'");
+    const fbRooms = await phoneFallback.find("Rooms");
+    if (fbRooms) await phoneFallback.tap(fbRooms[0], fbRooms[1], 76);
+    await phoneFallback.waitText("1 Rooms", 5000);
+    const fbDesign = await phoneFallback.find("design");
+    if (fbDesign) await phoneFallback.tap(fbDesign[0], fbDesign[1], 77);
+    await phoneFallback.waitFor((t) => t.split("\n").slice(0, 2).join("\n").includes("#design"), "fallback #design opened", 5000);
+    const fbPic = await phoneFallback.eval(`(() => {
+      const g = ${GRID}; if (!g) return null;
+      for (const row of g.children) {
+        for (const s of row.children) {
+          if (s.textContent === '▀' || s.textContent === '▄') {
+            const r = s.getBoundingClientRect();
+            return [r.left + r.width / 2, r.top + r.height / 2];
+          }
+        }
+      }
+      return null;
+    })()`);
+    if (fbPic) await phoneFallback.tap(fbPic[0], fbPic[1], 78);
+    const fbViewerOpen = await phoneFallback.waitText("palette.png", 5000);
+    const fbMenu = await phoneFallback.eval(`(() => {
+      const g = ${GRID}; if (!g) return null;
+      for (const row of g.children) {
+        const line = [...row.children].map((s) => s.textContent || " ").join("");
+        if (!line.includes("Esc") || !line.includes("☰")) continue;
+        const i = line.indexOf("☰");
+        const r = row.children[i].getBoundingClientRect();
+        return [r.left + r.width / 2, r.top + r.height / 2];
+      }
+      return null;
+    })()`);
+    const fbUrlBefore = await phoneFallback.eval("location.href");
+    if (fbMenu) await phoneFallback.tap(fbMenu[0], fbMenu[1], 79);
+    const fbPalOpen = await phoneFallback.waitText("Command palette", 5000);
+    const fbSent1 = await phoneFallback.eval("history.state?.mrOverlay === 1");
+    await phoneFallback.eval("history.back()");
+    const fbPalClosed = await phoneFallback.waitGone("Command palette", 5000);
+    const fbViewerStillOpen = (await phoneFallback.text()).includes("palette.png");
+    let fbSent2 = false;
+    for (let i = 0; i < 20; i++) {
+      fbSent2 = await phoneFallback.eval("history.state?.mrOverlay === 1");
+      if (fbSent2) break;
+      await sleep(50);
+    }
+    await phoneFallback.eval("history.back()");
+    const fbViewerClosed = await phoneFallback.waitGone("palette.png", 5000);
+    const fbDesignHere = await phoneFallback.waitFor(
+      (t) => t.split("\n").slice(0, 2).join("\n").includes("#design"),
+      "#design visible after fallback history.back()",
+      5000,
+    );
+    const fbOverlay = await phoneFallback.overlay();
+    const fbUrlAfter = await phoneFallback.eval("location.href");
+    const fbSentAfter = await phoneFallback.eval("history.state?.mrOverlay === 1");
+    ok("Android Back (OverlayHistory fallback without CloseWatcher) closes nested palette and viewer and leaves no sentinel",
+      noCw && fbViewerOpen && !!fbMenu && fbPalOpen && fbSent1 && fbPalClosed &&
+      fbViewerStillOpen && fbSent2 && fbViewerClosed && fbDesignHere && !fbOverlay.shown &&
+      fbUrlAfter === fbUrlBefore && !fbSentAfter,
+      `noCw=${noCw} pal=${fbPalOpen}/${fbSent1}/${fbPalClosed} viewer=${fbViewerOpen}/${fbViewerStillOpen}/${fbSent2}/${fbViewerClosed} design=${fbDesignHere} overlay=${fbOverlay.shown} sameUrl=${fbUrlAfter === fbUrlBefore} sentAfter=${fbSentAfter}`);
+  } finally {
+    await phoneFallback.close();
   }
 
   // Grid cell geometry (Task 128 item 4): emoji, CJK, braille spinner, and the failed-
@@ -16873,6 +17045,40 @@ if (part("crash-note")) {
         staleHidden.actionsHidden && staleHidden.resetHidden && staleHidden.noteText === "" &&
         staleHidden.recordedAttr === null,
         JSON.stringify(staleHidden));
+
+      // Opaque #overlay backdrop prevents frozen #term text from bleeding through, and any
+      // late window error/rejection after clean takeover never flips the screen into a crash note.
+      const overlayBg = await live.eval("getComputedStyle(document.getElementById('overlay')).backgroundColor");
+      const loopBeforeErr = await live.eval("sessionStorage.getItem('mr.crash_loop')");
+      await live.eval(`(() => {
+        window.dispatchEvent(new ErrorEvent("error", {
+          message: "ResizeObserver loop completed with undelivered notifications.",
+          error: null,
+        }));
+        window.dispatchEvent(new ErrorEvent("error", {
+          message: "late error after takeover",
+          error: new Error("late error after takeover"),
+        }));
+        const rej = new Event("unhandledrejection");
+        rej.reason = new RangeError("late rejection after takeover");
+        window.dispatchEvent(rej);
+      })()`);
+      await sleep(100);
+      const afterTakeoverErr = await live.eval(`(() => ({
+        text: document.getElementById('overlay-text')?.textContent ?? '',
+        noteHidden: !!document.getElementById('overlay-note')?.hidden,
+        recordedAttr: document.getElementById('overlay')?.getAttribute('data-crash-recorded'),
+        storedNote: localStorage.getItem('mr.crash_note'),
+        storedLoop: sessionStorage.getItem('mr.crash_loop'),
+      }))()`);
+      ok("takeover: #overlay is opaque and late window errors/rejections never overwrite the takeover notice or record a crash note",
+        /^rgb\(\s*\d+,\s*\d+,\s*\d+\s*\)$/.test(overlayBg) &&
+        afterTakeoverErr.text === tookOver.text &&
+        afterTakeoverErr.noteHidden &&
+        afterTakeoverErr.recordedAttr === null &&
+        afterTakeoverErr.storedNote === null &&
+        afterTakeoverErr.storedLoop === loopBeforeErr,
+        `bg=${overlayBg} ${JSON.stringify(afterTakeoverErr)}`);
     } finally {
       if (secondTab) await secondTab.close().catch(() => {});
       if (sessionToken) {

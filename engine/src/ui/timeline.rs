@@ -1807,8 +1807,10 @@ fn renumber_hit(id: HitId, to: usize) -> HitId {
         | HitId::PollVoteBtn(_)
         | HitId::StickerRow(_)
         | HitId::StickerPackGlobal
-        | HitId::EmojiPackGlobal
+        | HitId::EmojiPackGlobal(_)
         | HitId::EmojiCategory(_)
+        | HitId::QuickReact(_)
+        | HitId::QuickReactMore
         | HitId::DetailsFlip
         | HitId::DetailsCopy
         | HitId::DoctorCopy

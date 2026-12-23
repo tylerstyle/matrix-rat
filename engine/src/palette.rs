@@ -452,6 +452,7 @@ pub struct PaletteContext {
     pub room_previews: bool,
     pub link_previews: crate::config::LinkPreviews,
     pub date_style: crate::dates::DateStyle,
+    pub skin_tone: crate::emoji::SkinTone,
     pub phone_enter: crate::config::PhoneEnter,
     pub text_size: u8,
     pub notifications: bool,
@@ -569,6 +570,10 @@ impl std::fmt::Debug for PaletteContext {
             .field("room_previews", &self.room_previews)
             .field("link_previews", &self.link_previews)
             .field("date_style", &self.date_style)
+            .field(
+                "skin_tone_set",
+                &(self.skin_tone != crate::emoji::SkinTone::Default),
+            )
             .field("phone_enter", &self.phone_enter)
             .field("text_size", &self.text_size)
             .field("notifications", &self.notifications)
@@ -2724,6 +2729,13 @@ fn collect_settings(ctx: &PaletteContext, out: &mut Vec<Entry>) {
             enabled: true,
         },
         SettingItem {
+            target: Target::Action(Action::Setting(Setting::SkinTone)),
+            title: Setting::SkinTone.label(),
+            hint: Some(ctx.skin_tone.label().to_owned()),
+            aliases: &["emoji skin tone", "emoji tone", "hand", "setting"],
+            enabled: true,
+        },
+        SettingItem {
             target: Target::Action(Action::Setting(Setting::Notifications)),
             title: Setting::Notifications.label(),
             hint: Some(
@@ -3110,6 +3122,7 @@ mod tests {
             room_previews: true,
             link_previews: crate::config::LinkPreviews::Off,
             date_style: crate::dates::DateStyle::DayMonth,
+            skin_tone: crate::emoji::SkinTone::Default,
             phone_enter: crate::config::PhoneEnter::Newline,
             text_size: crate::config::TEXT_SIZE_DEFAULT,
             notifications: true,
@@ -3220,6 +3233,7 @@ mod tests {
             active: false,
         });
         ctx.space_facts.selected = Some(("Secret Space".into(), true));
+        ctx.skin_tone = crate::emoji::SkinTone::MediumDark;
         let mut palette = Palette::open(ctx.clone());
         palette.query.set("secret");
         let forward = Palette::open_forward(
@@ -3239,9 +3253,10 @@ mod tests {
             "{ctx:?} {palette:?} {forward:?} {entries:?} {:?} {:?}",
             ctx.rooms, ctx.spaces
         );
-        for private in ["secret", "Secret", "alice", "Alice", "/home"] {
+        for private in ["secret", "Secret", "alice", "Alice", "/home", "MediumDark"] {
             assert!(!shown.contains(private), "{private} in {shown}");
         }
+        assert!(shown.contains("skin_tone_set: true"), "{shown}");
     }
 
     #[test]

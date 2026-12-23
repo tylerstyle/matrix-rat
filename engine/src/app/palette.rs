@@ -109,6 +109,7 @@ impl App {
             room_previews: self.room_previews,
             link_previews: self.link_previews,
             date_style: self.date_style,
+            skin_tone: self.skin_tone,
             notifications: self.notify_mode != crate::notify::NotifyMode::Off,
             notification_permission: self.notification_permission,
             download_dir: crate::files::display(&self.download_dir()),
@@ -494,6 +495,7 @@ impl App {
             | Setting::RoomPreviews
             | Setting::LinkPreviews
             | Setting::DateStyle
+            | Setting::SkinTone
             | Setting::PhoneEnter
             | Setting::KeepNotes
             | Setting::RecordVoice
@@ -916,11 +918,13 @@ mod tests {
         app.on_event(key(KeyCode::Esc));
         assert!(app.modal.is_none());
 
-        // React requires a selected message; when selected it opens the Emoji reaction picker.
+        // React opens the standalone Quick-React Pill; `+` morphs into the full picker.
         app.on_event(alt_up());
         app.on_event(ctrl_p());
         type_text(&mut app, "react");
         app.on_event(key(KeyCode::Enter));
+        assert!(matches!(&app.modal, Some(Modal::QuickReact(_))));
+        app.on_event(key(KeyCode::Char('+')));
         assert!(matches!(
             &app.modal,
             Some(Modal::Emoji(p)) if p.react_to.is_some()

@@ -4,17 +4,17 @@ expression: p_react
 ---
 " ‹ Rooms B ² D ⁵ O ¹²                    "
 "╭ React ──────────────────────────────╮─╮"
-"│ ⌕ type to search…                   │┃│"
-"│ All 😀  👋  🐾  🍎  🚗  ⚽  💡    › │┃│" Hidden by multi-width symbols: [(7, " "), (11, " "), (15, " "), (19, " "), (23, " "), (27, " "), (31, " ")]
+"│ ⌕ Search…                           │┃│"
+"│ 🕒  😀  👋  🐾  🍎  🚗  ⚽  💡    › │┃│" Hidden by multi-width symbols: [(3, " "), (7, " "), (11, " "), (15, " "), (19, " "), (23, " "), (27, " "), (31, " ")]
 "│                                     │┃│"
-"│  👍   ❤️   😂   🎉   😮   😢   🙏   │┃│" Hidden by multi-width symbols: [(4, " "), (9, " "), (14, " "), (19, " "), (24, " "), (29, " "), (34, " ")]
-"│                                     │││"
-"│  👀   ✅   🔥                       │││" Hidden by multi-width symbols: [(4, " "), (9, " "), (14, " ")]
-"│                                     │││"
+"│ ─────────────────────────────────── │┃│"
+"│ RECENT                             ┃│││"
 "│  🚀   🥳   🐙                       │││" Hidden by multi-width symbols: [(4, " "), (9, " "), (14, " ")]
 "│                                     │││"
+"│ SMILEYS & EMOTION                   │││"
+"│  😀   😃   😄   😁   😆   😅   🤣   │││" Hidden by multi-width symbols: [(4, " "), (9, " "), (14, " "), (19, " "), (24, " "), (29, " "), (34, " ")]
 "│                                     │││"
-"│ thumbs up  :+1:                     │││"
+"│ 🚀 rocket  :rocket: · recent        │││" Hidden by multi-width symbols: [(3, " ")]
 "╰────────────────────────── Esc close ╯─╯"
 "                                         "
 "                                         "

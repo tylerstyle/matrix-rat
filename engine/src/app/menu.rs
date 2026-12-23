@@ -20,6 +20,10 @@ impl App {
         matches!(self.modal, Some(Modal::Menu(_)))
     }
 
+    fn quick_react_open(&self) -> bool {
+        matches!(self.modal, Some(Modal::QuickReact(_)))
+    }
+
     // ----- what a menu is about ------------------------------------------------------
 
     pub(super) fn message_ref(&self, index: usize) -> Option<MessageRef> {
@@ -90,14 +94,27 @@ impl App {
         Some((index, at))
     }
 
-    /// Closes a menu about something that is no longer there or no longer what the
-    /// menu was made for: another room is shown, the message was removed, sent or
-    /// deleted, the room left the list or changed its section.
+    /// Closes a menu or standalone Quick-React Pill whose target is no longer present or
+    /// no longer matches what it was opened for.
+    #[cfg(test)]
+    pub(crate) fn menu_follow(&mut self) {
+        self.menu_follow_inner();
+    }
+
+    #[cfg(not(test))]
     pub(super) fn menu_follow(&mut self) {
-        if let Some(Modal::Menu(menu)) = &self.modal
-            && !self.menu_target_alive(&menu.target)
-        {
-            self.modal = None;
+        self.menu_follow_inner();
+    }
+
+    fn menu_follow_inner(&mut self) {
+        match &self.modal {
+            Some(Modal::Menu(menu)) if !self.menu_target_alive(&menu.target) => {
+                self.modal = None;
+            }
+            Some(Modal::QuickReact(qr)) if self.find_message(&qr.target).is_none() => {
+                self.modal = None;
+            }
+            _ => {}
         }
     }
 
@@ -171,7 +188,13 @@ impl App {
             browser: self.platform.is_browser(),
         };
         let items = menu::message_items(message, facts, &self.keymap);
+        let quick = menu::can_react(message, facts.connected).then(|| self.quick_reactions());
         self.show_menu(Target::Message(target), "", items, at);
+        if let Some(quick) = quick
+            && let Some(Modal::Menu(menu)) = &mut self.modal
+        {
+            menu.quick_react = Some(quick);
+        }
     }
 
     fn open_link_menu(&mut self, index: usize, link: usize, at: Anchor) {
@@ -348,19 +371,160 @@ impl App {
 
     // ----- input ---------------------------------------------------------------------
 
-    /// The menu's share of the mouse: right clicks open it, and while it is open a
-    /// click runs an entry or closes it. True if the event was dealt with.
+    /// Applies reaction slot `slot_idx` from the open `Modal::QuickReact` and closes.
+    pub(super) fn pick_quick_react(&mut self, slot_idx: usize) {
+        let Some(Modal::QuickReact(qr)) = self.modal.take() else {
+            return;
+        };
+        let Some(emoji) = qr.slots.get(slot_idx).copied() else {
+            return;
+        };
+        self.react_with_quick_emoji(&qr.target, emoji);
+    }
+
+    /// Morphs the open `Modal::QuickReact` directly into the full `Modal::Emoji` picker,
+    /// optionally carrying a typed character into `picker.query`.
+    pub(super) fn morph_quick_react_to_picker(&mut self, seed_query: Option<char>) {
+        let Some(Modal::QuickReact(qr)) = self.modal.take() else {
+            return;
+        };
+        let Some(index) = self.find_message(&qr.target) else {
+            self.show_toast("That message has changed or is gone");
+            return;
+        };
+        self.open_emoji_picker_for_message(index, seed_query);
+    }
+
+    /// Builds an [`crate::modal::EmojiPicker`] for `target` when a live resize leaves
+    /// `Modal::QuickReact` too narrow to draw; if `target` disappeared, shows the usual
+    /// toast and clears modal state.
+    pub(crate) fn promote_quick_react_for_draw(
+        &mut self,
+        target: &MessageRef,
+    ) -> Option<crate::modal::EmojiPicker> {
+        let Some(index) = self.find_message(target) else {
+            self.show_toast("That message has changed or is gone");
+            self.bump_modal_gen();
+            self.fs_queries.clear_modal();
+            return None;
+        };
+        let message_id = self.messages().get(index)?.id.clone();
+        self.want_emotes();
+        Some(crate::modal::EmojiPicker::open(
+            Some((index, message_id)),
+            self.recent_emoji.entries(),
+            &self.emotes.catalog,
+            self.skin_tone,
+        ))
+    }
+
+    fn react_with_quick_emoji(&mut self, target: &MessageRef, emoji: &'static emojis::Emoji) {
+        let Some(index) = self.find_message(target) else {
+            self.show_toast("That message has changed or is gone");
+            return;
+        };
+        if !self.select_for_menu(index) {
+            return;
+        }
+        self.record_recent_unicode(emoji.as_str());
+        self.toggle_reaction_named(index, emoji.as_str(), None);
+    }
+
+    pub(super) fn on_quick_react_key(&mut self, code: KeyCode, mods: KeyModifiers) {
+        let plain = !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let Some(Modal::QuickReact(qr)) = &mut self.modal else {
+            return;
+        };
+        #[expect(
+            clippy::wildcard_enum_match_arm,
+            reason = "input events stand in for the terminal's (crate::input)"
+        )]
+        match code {
+            KeyCode::Left | KeyCode::BackTab => qr.step(-1),
+            KeyCode::Right | KeyCode::Tab => qr.step(1),
+            KeyCode::Enter => {
+                let selected = qr.selected;
+                if selected < qr.slots.len() {
+                    self.pick_quick_react(selected);
+                } else {
+                    self.morph_quick_react_to_picker(None);
+                }
+            }
+            KeyCode::Char(d @ '1'..='7') if plain => {
+                let idx = (d as u8 - b'1') as usize;
+                if idx < qr.slots.len() {
+                    self.pick_quick_react(idx);
+                }
+            }
+            KeyCode::Char('+' | ' ') if plain => {
+                self.morph_quick_react_to_picker(None);
+            }
+            KeyCode::Char(ch) if plain && (ch.is_alphabetic() || ch == ':') => {
+                self.morph_quick_react_to_picker(Some(ch));
+            }
+            _ => {}
+        }
+    }
+
+    /// The menu's and standalone Quick-React Pill's share of the mouse: right clicks open
+    /// menus, and while either is open a click runs an entry / reaction or closes it.
+    /// True if the event was dealt with.
     pub(super) fn menu_mouse(&mut self, mouse: &MouseEvent, hit: Option<HitId>) -> bool {
         let open = self.menu_open();
+        let qr_open = self.quick_react_open();
         #[expect(
             clippy::wildcard_enum_match_arm,
             reason = "input events stand in for the terminal's (crate::input)"
         )]
         match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) if qr_open => {
+                self.dirty = true;
+                match hit {
+                    Some(HitId::QuickReact(idx)) => self.pick_quick_react(idx),
+                    Some(HitId::QuickReactMore) => self.morph_quick_react_to_picker(None),
+                    Some(HitId::Overlay) => {}
+                    _ => self.modal = None,
+                }
+                true
+            }
             MouseEventKind::Down(MouseButton::Left) if open => {
                 self.dirty = true;
                 match hit {
                     Some(HitId::Menu(index)) => self.run_menu_at(index),
+                    Some(HitId::QuickReact(idx)) => {
+                        let picked = self.modal.take().and_then(|modal| {
+                            if let Modal::Menu(menu) = modal {
+                                let emoji = menu.quick_react.as_ref()?.get(idx).copied()?;
+                                let Target::Message(target) = menu.target else {
+                                    return None;
+                                };
+                                Some((target, emoji))
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some((target, emoji)) = picked {
+                            self.react_with_quick_emoji(&target, emoji);
+                        }
+                    }
+                    Some(HitId::QuickReactMore) => {
+                        let target = self.modal.take().and_then(|modal| {
+                            if let Modal::Menu(menu) = modal
+                                && let Target::Message(target) = menu.target
+                            {
+                                Some(target)
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(target) = target {
+                            if let Some(index) = self.find_message(&target) {
+                                self.open_emoji_picker_for_message(index, None);
+                            } else {
+                                self.show_toast("That message has changed or is gone");
+                            }
+                        }
+                    }
                     // Its border.
                     Some(HitId::Overlay) => {}
                     // Anywhere else closes it, and does nothing more.
@@ -369,10 +533,18 @@ impl App {
                 true
             }
             MouseEventKind::Down(MouseButton::Right) => {
-                if open {
+                if open || qr_open {
                     self.modal = None;
                     self.dirty = true;
-                    if matches!(hit, Some(HitId::Menu(_) | HitId::Overlay)) {
+                    if matches!(
+                        hit,
+                        Some(
+                            HitId::Menu(_)
+                                | HitId::QuickReact(_)
+                                | HitId::QuickReactMore
+                                | HitId::Overlay
+                        )
+                    ) {
                         return true;
                     }
                 } else if self.modal.is_some()
@@ -386,7 +558,7 @@ impl App {
                 // With mouse capture switched off, a click that was still on its way
                 // is the terminal's.
                 if !self.mouse {
-                    return open;
+                    return open || qr_open;
                 }
                 self.open_menu_at(hit, Anchor::at(mouse.column, mouse.row));
                 true
@@ -408,6 +580,42 @@ impl App {
         // Keep App::binds in step with any Ctrl/Alt/F-key chord handled here.
         if self.keymap.lookup(context, key) == Some(Action::ContextMenu) {
             self.modal = None;
+            return;
+        }
+        let quick_slot = if let KeyCode::Char(d @ '1'..='7') = code
+            && plain
+        {
+            let idx = (d as u8 - b'1') as usize;
+            match &self.modal {
+                Some(Modal::Menu(menu))
+                    if menu.quick_react_shown
+                        && menu
+                            .quick_react
+                            .as_ref()
+                            .is_some_and(|slots| idx < slots.len()) =>
+                {
+                    Some(idx)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(idx) = quick_slot {
+            let picked = self.modal.take().and_then(|modal| {
+                if let Modal::Menu(menu) = modal {
+                    let emoji = menu.quick_react.as_ref()?.get(idx).copied()?;
+                    let Target::Message(target) = menu.target else {
+                        return None;
+                    };
+                    Some((target, emoji))
+                } else {
+                    None
+                }
+            });
+            if let Some((target, emoji)) = picked {
+                self.react_with_quick_emoji(&target, emoji);
+            }
             return;
         }
         let Some(Modal::Menu(menu)) = &mut self.modal else {
@@ -461,6 +669,7 @@ impl App {
                     return;
                 }
                 match run {
+                    Run::Do(Action::React) => self.open_emoji_picker_for_message(index, None),
                     Run::Do(action) => self.perform(action),
                     Run::CopyPermalink => self.copy_permalink(index),
                     Run::CopyCode(block) => self.copy_code_block(index, block),
@@ -576,6 +785,7 @@ impl App {
                 }
                 self.set_focus(Pane::Composer);
                 match run {
+                    Run::Do(Action::React) => self.open_emoji_picker_for_message(index, None),
                     Run::Do(action) => self.perform(action),
                     Run::ClearDraft => {
                         self.clear_draft();

@@ -1,25 +1,127 @@
-//! Drawing the context menu: a small box next to the pointer. Nothing is dimmed, and
-//! what lies around it stays as it is, pictures included (in the browser).
+//! Drawing the context menu and the floating Quick-React Pill. Nothing is dimmed, and
+//! what lies around them stays as it is, pictures included (in the browser).
 
 use ratatui::Frame;
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
+use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear};
 
 use super::hit::HitId;
 use crate::app::App;
-use crate::menu::Menu;
+use crate::menu::{Anchor, Menu};
 use crate::text::{truncate, width};
 use crate::theme::Role;
 
-pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, menu: &Menu) {
+/// Blanks any 2-column wide glyph immediately to the left of `rect.x` so ratatui never
+/// skips the popup's rounded left border cell.
+pub(super) fn clear_left_wide_glyph(frame: &mut Frame, area: Rect, rect: Rect) {
+    if rect.x <= area.x {
+        return;
+    }
+    let left_x = rect.x - 1;
+    let buf = frame.buffer_mut();
+    for y in rect.y..rect.bottom() {
+        if let Some(cell) = buf.cell_mut(Position::new(left_x, y))
+            && width(cell.symbol()) > 1
+        {
+            cell.set_symbol(" ");
+        }
+    }
+}
+
+/// Draws the bordered floating Quick-React Pill (`╭──────────────────────────╮`
+/// `│ 👍 ❤️ 😂 🎉 😮 😢 🔥 │ + │` `╰──────────────────────────╯`).
+/// Shared by both the above-menu pill and standalone `Modal::QuickReact`.
+/// Returns `true` when space permitted drawing the pill.
+pub(super) fn draw_quick_react_pill(
+    frame: &mut Frame,
+    app: &mut App,
+    area: Rect,
+    slots: &[&'static emojis::Emoji],
+    selected: Option<usize>,
+    anchor: Anchor,
+    menu_rect: Option<Rect>,
+) -> bool {
+    let Some(rect) = Menu::place_quick_react(area, slots.len(), anchor, menu_rect) else {
+        return false;
+    };
+    super::image::occlude_browser_overlays(frame, app, rect);
+    super::undim_backdrop(app, rect);
+    clear_left_wide_glyph(frame, area, rect);
+    let theme = &app.theme;
+    frame.render_widget(Clear, rect);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(theme.style(Role::OverlayBorder))
+        .style(theme.style(Role::Text));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    // Clicks on the border or padding do not fall through to the timeline underneath.
+    app.hits.add(rect, HitId::Overlay);
+    if inner.height == 0 || inner.width == 0 {
+        return false;
+    }
+
+    let mut x = inner.x.saturating_add(1);
+    for (idx, emoji) in slots.iter().enumerate() {
+        let cell = Rect::new(x, inner.y, 3.min(inner.right().saturating_sub(x)), 1);
+        if cell.width == 0 {
+            break;
+        }
+        let glyph = emoji.as_str();
+        crate::ui::draw_line(frame.buffer_mut(), cell, &Line::from(glyph));
+        // After drawing: rendering a wide VS16 glyph resets the style of its second column.
+        if selected == Some(idx) {
+            frame.buffer_mut().set_style(
+                cell,
+                theme
+                    .style(Role::MessageSelected)
+                    .add_modifier(Modifier::BOLD),
+            );
+        }
+        app.hits.add(cell, HitId::QuickReact(idx));
+        x = x.saturating_add(3);
+    }
+    if x < inner.right() {
+        let sep = Rect::new(x, inner.y, 1, 1);
+        frame.render_widget(Line::from(Span::styled("│", theme.style(Role::Muted))), sep);
+        let more_left = x.saturating_add(1);
+        let plus_x = x.saturating_add(2);
+        if plus_x < inner.right() {
+            let plus = Rect::new(plus_x, inner.y, 1, 1);
+            let style = if selected == Some(slots.len()) {
+                theme
+                    .style(Role::MessageSelected)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                theme.style(Role::TitleFocused)
+            };
+            frame.render_widget(Line::from(Span::styled("+", style)), plus);
+        }
+        if more_left < inner.right() {
+            let more = Rect::new(
+                more_left,
+                inner.y,
+                inner.right().saturating_sub(more_left),
+                1,
+            );
+            app.hits.add(more, HitId::QuickReactMore);
+        }
+    }
+    true
+}
+
+pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut Menu) {
     let Some((rect, first)) = menu.place(area) else {
+        menu.quick_react_shown = false;
         return;
     };
     // The pictures under the box go (their letter tiles come back); the rest stay.
     super::image::occlude_browser_overlays(frame, app, rect);
     super::undim_backdrop(app, rect);
-    let theme = &app.theme;
+    clear_left_wide_glyph(frame, area, rect);
+    let theme = app.theme.clone();
     frame.render_widget(Clear, rect);
     let mut block = Block::bordered()
         .border_type(BorderType::Rounded)
@@ -85,4 +187,12 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, menu: &Menu) {
         crate::ui::draw_line(frame.buffer_mut(), row, &line);
         app.hits.add(row, HitId::Menu(index));
     }
+
+    // Float the bordered Quick-React Pill directly above the context menu when vertical
+    // space permits; otherwise omit it and fall back to `"React…"` inside the menu.
+    menu.quick_react_shown = if let Some(slots) = &menu.quick_react {
+        draw_quick_react_pill(frame, app, area, slots, None, menu.anchor, Some(rect))
+    } else {
+        false
+    };
 }
