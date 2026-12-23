@@ -35,6 +35,16 @@ parsing = ["regex-syntax", "fnv", "dump-create", "dump-load"]
 # Enables inclusion of the default syntax packages.
 default-syntaxes = ["parsing", "dump-load"]
 
-# The sources still name the features that are gone from here (html, onig, plist, yaml).
+# Its own tests need files and crates that are not here; what it is patched for is tested in
+# engine/src/highlight.rs.
+[lib]
+test = false
+doctest = false
+bench = false
+
+# Kept as it came from upstream, so not held to our lints. The sources still name the
+# features that are gone from here (html, onig, plist, yaml).
 [lints.rust]
 unexpected_cfgs = "allow"
+[lints.clippy]
+all = { level = "allow", priority = -1 }

@@ -2,8 +2,9 @@
 
 Vendored from the crates.io release 5.3.0 (`https://github.com/trishume/syntect`, commit
 `e4670846ecf16d8832db6c43d531bec466214e27`): `src/`, `LICENSE.txt` and `assets/default_newlines.packdump`.
-It is left out of the workspace (root `Cargo.toml`, `exclude`), so it is neither linted nor tested there; what it is
-patched for is tested in `engine/src/highlight.rs` and by the fuzzers' cases (`fuzz/regressions/highlight/`).
+Its own tests and our lints are switched off in its `Cargo.toml` (as a path dependency it is a member of the
+workspace); what it is patched for is tested in `engine/src/highlight.rs` and by the fuzzers' cases
+(`fuzz/regressions/highlight/`).
 
 **Drop all of this** when a release after 5.3.0 has `ParseState::parse_line_with_timeout` (upstream #708) and the loop
 fixes (#706, #725; on upstream's main branch since December 2026): go back to the crates.io version, use upstream's
