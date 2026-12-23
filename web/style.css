@@ -400,20 +400,25 @@ body {
   pointer-events: auto;
 }
 #field.mr-field-overlay #field-text::placeholder,
+#field.mr-field-overlay #field-line::placeholder,
 #field.mr-field-overlay #field-secret::placeholder {
   color: transparent;
   opacity: 0;
 }
 #field.mr-field-overlay #field-text::selection,
+#field.mr-field-overlay #field-line::selection,
 #field.mr-field-overlay #field-secret::selection {
   color: transparent;
   background: transparent;
 }
 #field.mr-field-overlay #field-text::spelling-error,
-#field.mr-field-overlay #field-text::grammar-error {
+#field.mr-field-overlay #field-text::grammar-error,
+#field.mr-field-overlay #field-line::spelling-error,
+#field.mr-field-overlay #field-line::grammar-error {
   text-decoration: none;
 }
 #field.mr-field-overlay #field-text,
+#field.mr-field-overlay #field-line,
 #field.mr-field-overlay #field-secret {
   display: block;
   box-sizing: border-box;
@@ -442,7 +447,7 @@ body {
 }
 /* Single-line fields stay on one horizontally scrolling row inside the invisible overlay
    so tapping the right side never snaps the caret onto a wrapped line 1 boundary. */
-#field.mr-field-overlay.mr-field-line #field-text {
+#field.mr-field-overlay.mr-field-line #field-line {
   white-space: pre;
   overflow-wrap: normal;
   overflow-x: auto;
@@ -453,10 +458,12 @@ body {
 }
 #field[hidden],
 #field-text[hidden],
+#field-line[hidden],
 #field-secret[hidden] {
   display: none;
 }
 #field-text,
+#field-line,
 #field-secret {
   flex: 1;
   min-width: 0;
@@ -477,6 +484,7 @@ body {
   user-select: text;
 }
 #field-text::placeholder,
+#field-line::placeholder,
 #field-secret::placeholder {
   color: var(--mr-muted);
   opacity: 1;
@@ -487,15 +495,21 @@ body {
   overflow-x: hidden;
   overflow-y: auto;
 }
+#field-line,
 #field-secret {
   padding: 0 8px;
 }
+#field-line::-webkit-search-cancel-button {
+  display: none;
+}
 #field-text:focus,
+#field-line:focus,
 #field-secret:focus {
   border-color: var(--mr-primary);
   outline: none;
 }
 #field-text:disabled,
+#field-line:disabled,
 #field-secret:disabled {
   color: var(--mr-muted);
   border-color: var(--mr-surface-high);

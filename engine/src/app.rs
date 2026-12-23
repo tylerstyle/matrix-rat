@@ -71,7 +71,7 @@ pub(crate) use media::ViewerNav;
 #[cfg(not(target_family = "wasm"))]
 pub use notes::WavRequest;
 pub use playback::{AudioState, AudioView};
-pub use text_field::{EnterHint, TextFocus, TextKind};
+pub use text_field::{EnterHint, LineKind, SecretKind, TextFocus, TextKind};
 pub use transcode::ConvertView;
 pub use voice::{RecordingView, TakePhase};
 

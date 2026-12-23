@@ -1,10 +1,13 @@
-//! DOM side of the native HTML text field (`#field`, `#field-text`, `#field-secret`,
-//! `#field-send`) (docs/WEB-PHASE-2.md §3).
+//! DOM side of the native HTML text field (`#field`, `#field-text`, `#field-line`,
+//! `#field-secret`, `#field-send`) (docs/WEB-PHASE-2.md §3).
 //!
-//! Mirrors `App::text_focus()` into a real `<textarea>` (for messages and one-line
-//! inputs) or `<input type=password|text>` (for secrets), never writing back the shell's
-//! own `Edit` (which would break iOS autocorrect) and wiping `#field-secret` immediately
-//! whenever leaving a secret target or stopping the app.
+//! Mirrors `App::text_focus()` into a single mounted control inside `#field`:
+//! `<textarea id="field-text">` (composer), `<input id="field-line">` (single-line
+//! non-secret inputs), or `<input id="field-secret">` (passwords, passphrases, and
+//! recovery keys). Inactive controls stay detached (and `#field-secret` is wiped and
+//! neutralized before detaching) so WebKit never mistakes non-password inputs for a
+//! login form. Never writes back the shell's own `Edit` (which would break iOS
+//! autocorrect).
 
 use std::cell::Cell;
 
@@ -26,10 +29,12 @@ use crate::field::{
 pub(crate) struct TextField {
     container: Element,
     textarea: HtmlTextAreaElement,
+    line: HtmlInputElement,
     secret: HtmlInputElement,
     send: HtmlButtonElement,
     mode: FieldMode,
     presentation: Cell<FieldPresentation>,
+    mounted: Cell<Option<FieldElement>>,
     composing: Cell<bool>,
     composition_guard: Cell<CompositionGuard>,
     pending_read: Cell<PendingCompositionRead>,
@@ -48,6 +53,10 @@ impl TextField {
             .ok_or("no #field-text")?
             .dyn_into::<HtmlTextAreaElement>()
             .map_err(|_| "#field-text is not a textarea")?;
+        let line = dom::element("field-line")
+            .ok_or("no #field-line")?
+            .dyn_into::<HtmlInputElement>()
+            .map_err(|_| "#field-line is not an input")?;
         let secret = dom::element("field-secret")
             .ok_or("no #field-secret")?
             .dyn_into::<HtmlInputElement>()
@@ -57,13 +66,15 @@ impl TextField {
             .dyn_into::<HtmlButtonElement>()
             .map_err(|_| "#field-send is not a button")?;
         let mode = FieldMode::parse(dom::local_get(field::STORAGE_KEY).as_deref());
-        Ok(Self {
+        let field = Self {
             container,
             textarea,
+            line,
             secret,
             send,
             mode,
             presentation: Cell::new(FieldPresentation::Hidden),
+            mounted: Cell::new(None),
             composing: Cell::new(false),
             composition_guard: Cell::new(CompositionGuard::new(dom::is_desktop_safari())),
             pending_read: Cell::new(PendingCompositionRead::default()),
@@ -73,11 +84,26 @@ impl TextField {
             secret_dirty: Cell::new(false),
             cleared_when_none: Cell::new(false),
             last_synced: Cell::new(None),
-        })
+        };
+        // Detach all three controls immediately so no inactive input (and especially no
+        // `#field-secret`) sits in the DOM until needed.
+        field.textarea.set_disabled(true);
+        let _ = field.textarea.set_attribute("hidden", "");
+        field.textarea.remove();
+        field.line.set_disabled(true);
+        let _ = field.line.set_attribute("hidden", "");
+        field.line.remove();
+        neutralize_secret_el(&field.secret);
+        field.secret.remove();
+        Ok(field)
     }
 
     pub(crate) fn textarea(&self) -> &HtmlTextAreaElement {
         &self.textarea
+    }
+
+    pub(crate) fn line(&self) -> &HtmlInputElement {
+        &self.line
     }
 
     pub(crate) fn secret(&self) -> &HtmlInputElement {
@@ -178,7 +204,8 @@ impl TextField {
                 self.last_target.set(None);
                 self.active_kind.set(None);
                 self.cancel_composition_state();
-                self.wipe_secret();
+                self.send.set_disabled(true);
+                self.mount_only(None);
                 self.blur_active();
                 let _ = classes.remove_1("mr-field-overlay");
                 let _ = classes.remove_1("mr-field-focused");
@@ -203,9 +230,9 @@ impl TextField {
         prev.takes_layout_height() != next.takes_layout_height()
     }
 
-    /// Toggles `pointer-events` on the invisible phone overlay when `#field-text` or
-    /// `#field-secret` gains or loses DOM focus so native long-press Paste works while
-    /// focused and taps hit `#term` when unfocused.
+    /// Toggles `pointer-events` on the invisible phone overlay when `#field-text`,
+    /// `#field-line`, or `#field-secret` gains or loses DOM focus so native long-press
+    /// Paste works while focused and taps hit `#term` when unfocused.
     pub(crate) fn set_overlay_focused(&self, focused: bool) {
         let classes = self.container.class_list();
         if focused && self.is_overlay() {
@@ -236,14 +263,17 @@ impl TextField {
         }
     }
 
-    /// Whether `target` is `#field-text` or `#field-secret`.
+    /// Whether `target` is `#field-text`, `#field-line`, or `#field-secret`.
     pub(crate) fn is_field_target(&self, target: &EventTarget) -> bool {
-        target
-            .dyn_ref::<Element>()
-            .is_some_and(|el| el.id() == "field-text" || el.id() == "field-secret")
+        target.dyn_ref::<Element>().is_some_and(|el| {
+            matches!(
+                el.id().as_str(),
+                "field-text" | "field-line" | "field-secret"
+            )
+        })
     }
 
-    /// Whether `#field-text` or `#field-secret` currently has DOM focus.
+    /// Whether `#field-text`, `#field-line`, or `#field-secret` currently has DOM focus.
     pub(crate) fn is_dom_focused(&self) -> bool {
         focused_control().is_some()
     }
@@ -266,7 +296,17 @@ impl TextField {
                     .unwrap_or_else(|| field::byte_to_utf16(&value, value.len()));
                 (value, sel)
             }
-            TextKind::Composer | TextKind::Line => {
+            TextKind::Line(_) => {
+                let value = self.line.value();
+                let sel = self
+                    .line
+                    .selection_start()
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| field::byte_to_utf16(&value, value.len()));
+                (value, sel)
+            }
+            TextKind::Composer => {
                 let value = self.textarea.value();
                 let sel = self
                     .textarea
@@ -294,7 +334,12 @@ impl TextField {
                 self.secret.selection_start().ok().flatten(),
                 self.secret.selection_end().ok().flatten(),
             ),
-            TextKind::Composer | TextKind::Line => (
+            TextKind::Line(_) => (
+                self.line.value(),
+                self.line.selection_start().ok().flatten(),
+                self.line.selection_end().ok().flatten(),
+            ),
+            TextKind::Composer => (
                 self.textarea.value(),
                 self.textarea.selection_start().ok().flatten(),
                 self.textarea.selection_end().ok().flatten(),
@@ -302,6 +347,56 @@ impl TextField {
         };
         let selection = field::field_selection_state(&value, start, end)?;
         Some((kind, value, selection))
+    }
+
+    /// Enforces the single-mounted-control invariant inside `#field`: at most one of
+    /// `#field-text`, `#field-line`, or `#field-secret` is attached at any moment. Leaving
+    /// `SecretInput` wipes, neutralizes, and detaches `#field-secret`. Staying on the same
+    /// active control skips DOM detach/re-insert so focus and IME composition stay intact.
+    fn mount_only(&self, next: Option<FieldElement>) {
+        let prev = self.mounted.get();
+        let plan = field::mount_transition(prev, next);
+
+        if plan.detach_textarea {
+            if !self.textarea.value().is_empty() {
+                self.textarea.set_value("");
+            }
+            self.textarea.set_disabled(true);
+            let _ = self.textarea.set_attribute("hidden", "");
+            if self.textarea.parent_node().is_some() {
+                self.textarea.remove();
+            }
+        }
+        if plan.detach_line {
+            if !self.line.value().is_empty() {
+                self.line.set_value("");
+            }
+            self.line.set_disabled(true);
+            let _ = self.line.set_attribute("hidden", "");
+            if self.line.parent_node().is_some() {
+                self.line.remove();
+            }
+        }
+        if plan.wipe_and_neutralize_secret
+            || (next != Some(FieldElement::SecretInput) && self.secret_dirty.get())
+        {
+            neutralize_secret_el(&self.secret);
+            self.secret_dirty.set(false);
+        }
+        if plan.detach_secret && self.secret.parent_node().is_some() {
+            self.secret.remove();
+        }
+        if let Some(active) = plan.attach {
+            let node: &Element = match active {
+                FieldElement::TextArea => self.textarea.as_ref(),
+                FieldElement::LineInput => self.line.as_ref(),
+                FieldElement::SecretInput => self.secret.as_ref(),
+            };
+            if node.parent_element().as_ref() != Some(&self.container) {
+                let _ = self.container.insert_before(node, Some(self.send.as_ref()));
+            }
+        }
+        self.mounted.set(next);
     }
 
     /// Mirrors `focus` (from `App::text_focus()`) into the DOM controls.
@@ -338,6 +433,7 @@ impl TextField {
             if !matches!(focus.map(TextFocus::kind), Some(TextKind::Secret { .. })) {
                 self.wipe_secret();
             }
+            self.mount_only(None);
             return;
         }
 
@@ -352,20 +448,14 @@ impl TextField {
                 && !was_dom_focused
                 && !self.composing.get()
                 && !self.secret_dirty.get()
+                && self.mounted.get().is_none()
             {
                 return;
             }
             self.cancel_composition_state();
-            self.wipe_secret();
-            if !self.textarea.value().is_empty() {
-                self.textarea.set_value("");
-            }
             self.composing.set(false);
-            self.textarea.set_disabled(true);
-            self.secret.set_disabled(true);
             self.send.set_disabled(true);
-            let _ = self.secret.set_attribute("hidden", "");
-            let _ = self.textarea.remove_attribute("hidden");
+            self.mount_only(None);
             let _ = classes.remove_1("mr-field-line");
             // Read again, not taken from `was_dom_focused`: no control keeps the focus.
             self.blur_active();
@@ -392,7 +482,7 @@ impl TextField {
             return;
         }
 
-        if focus.kind() == TextKind::Line {
+        if matches!(focus.kind(), TextKind::Line(_)) {
             let _ = classes.add_1("mr-field-line");
         } else {
             let _ = classes.remove_1("mr-field-line");
@@ -416,21 +506,48 @@ impl TextField {
         // Known before any value is written: whether a control may get its caret now.
         let plan = field::field_focus_plan(before, after, gesture, was_dom_focused);
 
+        // Detach inactive controls (wiping & neutralizing #field-secret if leaving it) and
+        // attach the active one before applying attributes and focusing.
+        self.mount_only(Some(attrs.element));
+
         match attrs.element {
             FieldElement::SecretInput => {
                 self.secret_dirty.set(true);
-                if !self.textarea.value().is_empty() {
-                    self.textarea.set_value("");
-                }
-                self.textarea.set_disabled(true);
-                let _ = self.textarea.set_attribute("hidden", "");
 
                 if self.secret.type_() != attrs.input_type {
                     self.secret.set_type(attrs.input_type);
                 }
+                set_or_remove_attr(&self.secret, "inputmode", attrs.input_mode);
                 set_attr_if_changed(&self.secret, "placeholder", focus.label());
                 set_attr_if_changed(&self.secret, "aria-label", focus.label());
                 set_attr_if_changed(&self.secret, "enterkeyhint", attrs.enter_key_hint);
+                set_attr_if_changed(&self.secret, "autocomplete", attrs.autocomplete);
+                set_attr_if_changed(&self.secret, "autocapitalize", attrs.autocapitalize);
+                set_attr_if_changed(&self.secret, "autocorrect", attrs.autocorrect);
+                set_attr_if_changed(&self.secret, "spellcheck", attrs.spellcheck);
+                set_bool_marker_attr(
+                    &self.secret,
+                    "data-1p-ignore",
+                    attrs.suppress_password_managers,
+                );
+                set_or_remove_attr(
+                    &self.secret,
+                    "data-lpignore",
+                    if attrs.suppress_password_managers {
+                        "true"
+                    } else {
+                        ""
+                    },
+                );
+                set_or_remove_attr(
+                    &self.secret,
+                    "data-bwignore",
+                    if attrs.suppress_password_managers {
+                        "true"
+                    } else {
+                        ""
+                    },
+                );
                 let _ = self.secret.remove_attribute("hidden");
                 self.secret.set_disabled(false);
 
@@ -445,14 +562,38 @@ impl TextField {
                     sync_input_value(&self.secret, focus.text(), focus.cursor(), may_set_caret);
                 }
             }
-            FieldElement::TextArea => {
-                self.wipe_secret();
-                self.secret.set_disabled(true);
-                let _ = self.secret.set_attribute("hidden", "");
+            FieldElement::LineInput => {
+                if self.line.type_() != attrs.input_type {
+                    self.line.set_type(attrs.input_type);
+                }
+                set_or_remove_attr(&self.line, "inputmode", attrs.input_mode);
+                set_attr_if_changed(&self.line, "placeholder", focus.label());
+                set_attr_if_changed(&self.line, "aria-label", focus.label());
+                set_attr_if_changed(&self.line, "enterkeyhint", attrs.enter_key_hint);
+                set_attr_if_changed(&self.line, "autocomplete", attrs.autocomplete);
+                set_attr_if_changed(&self.line, "autocapitalize", attrs.autocapitalize);
+                set_attr_if_changed(&self.line, "autocorrect", attrs.autocorrect);
+                set_attr_if_changed(&self.line, "spellcheck", attrs.spellcheck);
+                let _ = self.line.remove_attribute("hidden");
+                self.line.set_disabled(false);
 
+                let text_diverged = force_sync && self.line.value() != focus.text();
+                if text_diverged {
+                    self.cancel_composition_state();
+                }
+                if !self.composing.get() || target_changed || text_diverged {
+                    self.composing.set(false);
+                    let may_set_caret =
+                        plan.may_set_caret(control_focused == Some(FieldElement::LineInput));
+                    sync_input_value(&self.line, focus.text(), focus.cursor(), may_set_caret);
+                }
+            }
+            FieldElement::TextArea => {
+                set_or_remove_attr(&self.textarea, "inputmode", attrs.input_mode);
                 set_attr_if_changed(&self.textarea, "placeholder", focus.label());
                 set_attr_if_changed(&self.textarea, "aria-label", focus.label());
                 set_attr_if_changed(&self.textarea, "enterkeyhint", attrs.enter_key_hint);
+                set_attr_if_changed(&self.textarea, "autocomplete", attrs.autocomplete);
                 set_attr_if_changed(&self.textarea, "autocapitalize", attrs.autocapitalize);
                 set_attr_if_changed(&self.textarea, "autocorrect", attrs.autocorrect);
                 set_attr_if_changed(&self.textarea, "spellcheck", attrs.spellcheck);
@@ -485,6 +626,11 @@ impl TextField {
                     let pos = field::byte_to_utf16(focus.text(), focus.cursor());
                     let _ = self.secret.set_selection_range(pos, pos);
                 }
+                FieldElement::LineInput => {
+                    let _ = self.line.focus();
+                    let pos = field::byte_to_utf16(focus.text(), focus.cursor());
+                    let _ = self.line.set_selection_range(pos, pos);
+                }
                 FieldElement::TextArea => {
                     let _ = self.textarea.focus();
                     let pos = field::byte_to_utf16(focus.text(), focus.cursor());
@@ -512,18 +658,14 @@ impl TextField {
         }));
     }
 
-    /// Wipes any secret value, disables controls, and blurs on `Shell::stop`.
+    /// Wipes any secret value, neutralizes and detaches inactive controls, disables
+    /// controls, and blurs on `Shell::stop`.
     pub(crate) fn clear_on_stop(&self) {
         self.composing.set(false);
         self.note_dom_changed();
         self.cancel_composition_state();
-        if !self.secret.value().is_empty() {
-            self.secret.set_value("");
-        }
-        self.secret_dirty.set(false);
-        self.textarea.set_disabled(true);
-        self.secret.set_disabled(true);
         self.send.set_disabled(true);
+        self.mount_only(None);
         self.blur_active();
         self.set_overlay_focused(false);
         let _ = self.container.class_list().remove_1("mr-field-line");
@@ -542,12 +684,45 @@ impl TextField {
     fn blur_active(&self) {
         if let Some(el) = dom::document()
             .and_then(|doc| doc.active_element())
-            .filter(|el| el.id() == "field-text" || el.id() == "field-secret")
+            .filter(|el| {
+                matches!(
+                    el.id().as_str(),
+                    "field-text" | "field-line" | "field-secret"
+                )
+            })
             && let Some(html) = el.dyn_ref::<HtmlElement>()
         {
             let _ = html.blur();
         }
     }
+}
+
+fn neutralize_secret_el(el: &HtmlInputElement) {
+    if !el.value().is_empty() {
+        el.set_value("");
+    }
+    if el.type_() != "text" {
+        el.set_type("text");
+    }
+    for attr in [
+        "placeholder",
+        "aria-label",
+        "inputmode",
+        "enterkeyhint",
+        "data-1p-ignore",
+        "data-lpignore",
+        "data-bwignore",
+    ] {
+        if el.has_attribute(attr) {
+            let _ = el.remove_attribute(attr);
+        }
+    }
+    set_attr_if_changed(el, "autocomplete", "off");
+    set_attr_if_changed(el, "autocapitalize", "off");
+    set_attr_if_changed(el, "autocorrect", "off");
+    set_attr_if_changed(el, "spellcheck", "false");
+    el.set_disabled(true);
+    let _ = el.set_attribute("hidden", "");
 }
 
 fn set_attr_if_changed(el: &Element, name: &str, value: &str) {
@@ -556,11 +731,32 @@ fn set_attr_if_changed(el: &Element, name: &str, value: &str) {
     }
 }
 
+fn set_or_remove_attr(el: &Element, name: &str, value: &str) {
+    if value.is_empty() {
+        if el.has_attribute(name) {
+            let _ = el.remove_attribute(name);
+        }
+    } else {
+        set_attr_if_changed(el, name, value);
+    }
+}
+
+fn set_bool_marker_attr(el: &Element, name: &str, present: bool) {
+    if present {
+        if el.get_attribute(name).as_deref() != Some("") {
+            let _ = el.set_attribute(name, "");
+        }
+    } else if el.has_attribute(name) {
+        let _ = el.remove_attribute(name);
+    }
+}
+
 /// Which of the field's controls has the DOM focus, if one has.
 fn focused_control() -> Option<FieldElement> {
     let active = dom::document().and_then(|doc| doc.active_element())?;
     match active.id().as_str() {
         "field-text" => Some(FieldElement::TextArea),
+        "field-line" => Some(FieldElement::LineInput),
         "field-secret" => Some(FieldElement::SecretInput),
         _ => None,
     }
@@ -590,7 +786,7 @@ fn sync_textarea_value(el: &HtmlTextAreaElement, text: &str, cursor: usize, may_
     }
 }
 
-/// As [`sync_textarea_value`], for the secret `<input>`.
+/// As [`sync_textarea_value`], for an `<input>` (`#field-line` or `#field-secret`).
 fn sync_input_value(el: &HtmlInputElement, text: &str, cursor: usize, may_set_caret: bool) {
     let current = el.value();
     let same = current == text;

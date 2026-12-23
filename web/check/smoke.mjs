@@ -413,6 +413,7 @@ class Page {
     return this.eval(`(() => {
       const f = document.getElementById('field');
       const ta = document.getElementById('field-text');
+      const line = document.getElementById('field-line');
       const sec = document.getElementById('field-secret');
       const send = document.getElementById('field-send');
       const fs = f ? getComputedStyle(f) : null;
@@ -426,23 +427,44 @@ class Page {
         height: fr ? fr.height : 0,
         rect: fr ? { left: fr.left, top: fr.top, right: fr.right, bottom: fr.bottom, width: fr.width, height: fr.height } : null,
         activeId: document.activeElement?.id ?? "",
+        mountedCount: f ? f.querySelectorAll('textarea, input').length : 0,
+        passwordCount: document.querySelectorAll('input[type="password"]').length,
         ta: ta ? {
           hidden: ta.hidden,
           disabled: ta.disabled,
           value: ta.value,
           placeholder: ta.getAttribute('placeholder'),
+          inputMode: ta.getAttribute('inputmode'),
           enterHint: ta.getAttribute('enterkeyhint'),
           fontSize: getComputedStyle(ta).fontSize,
+        } : null,
+        line: line ? {
+          hidden: line.hidden,
+          disabled: line.disabled,
+          type: line.type,
+          inputMode: line.getAttribute('inputmode'),
+          autocomplete: line.getAttribute('autocomplete'),
+          autocorrect: line.getAttribute('autocorrect'),
+          autocapitalize: line.getAttribute('autocapitalize'),
+          spellcheck: line.getAttribute('spellcheck'),
+          enterHint: line.getAttribute('enterkeyhint'),
+          value: line.value,
+          placeholder: line.getAttribute('placeholder'),
+          fontSize: getComputedStyle(line).fontSize,
         } : null,
         sec: sec ? {
           hidden: sec.hidden,
           disabled: sec.disabled,
           type: sec.type,
+          inputMode: sec.getAttribute('inputmode'),
           autocomplete: sec.getAttribute('autocomplete'),
           autocorrect: sec.getAttribute('autocorrect'),
           autocapitalize: sec.getAttribute('autocapitalize'),
           spellcheck: sec.getAttribute('spellcheck'),
           enterHint: sec.getAttribute('enterkeyhint'),
+          data1pIgnore: sec.hasAttribute('data-1p-ignore'),
+          dataLpIgnore: sec.getAttribute('data-lpignore'),
+          dataBwIgnore: sec.getAttribute('data-bwignore'),
           valueLen: sec.value.length,
           fontSize: getComputedStyle(sec).fontSize,
         } : null,
@@ -3189,8 +3211,9 @@ if (part("field")) {
   const deskDefault = await desk.fieldState();
   const deskSendBlock = await desk.sendBlockState();
   ok("desktop fine pointer hides #field and phone Send block by default",
-    deskDefault.visible === false && deskDefault.height === 0 && deskSendBlock.visible === false,
-    `visible=${deskDefault.visible}, sendBlock=${deskSendBlock.visible}`);
+    deskDefault.visible === false && deskDefault.height === 0 && deskSendBlock.visible === false &&
+    deskDefault.mountedCount === 0 && deskDefault.sec === null && deskDefault.passwordCount === 0,
+    `visible=${deskDefault.visible}, sendBlock=${deskSendBlock.visible}, mounted=${deskDefault.mountedCount}, pw=${deskDefault.passwordCount}`);
 
   await desk.eval("localStorage.setItem('mr.text_field', 'always')");
   await desk.navigate(demoUrl);
@@ -3318,8 +3341,9 @@ if (part("field")) {
     afterTap.rect.width >= g.cellW * 10;
   ok("touch tap on 3 Message synchronously focuses invisible #field-text positioned over the composer cells",
     afterTap.activeId === "field-text" && afterTap.overlayFocused === true &&
-    afterTap.pointerEvents === "auto" && overComposer,
-    `active=${afterTap.activeId || "-"}, pe=${afterTap.pointerEvents}, rect=${JSON.stringify(afterTap.rect)}`);
+    afterTap.pointerEvents === "auto" && overComposer &&
+    afterTap.mountedCount === 1 && afterTap.line === null && afterTap.sec === null && afterTap.passwordCount === 0,
+    `active=${afterTap.activeId || "-"}, pe=${afterTap.pointerEvents}, rect=${JSON.stringify(afterTap.rect)}, mounted=${afterTap.mountedCount}, pw=${afterTap.passwordCount}`);
 
   // Type plain text via CDP Input.insertText, verify IME composition shows LIVE in grid
   // while composing, then commit and verify Send lights up and grid cursor shows.
@@ -4118,7 +4142,7 @@ if (part("field")) {
   if (tapSpec.ok) {
     await phone.tap(tapSpec.x, tapSpec.y, 26);
     await sleep(120);
-    tappedCaret = await phone.eval("document.getElementById('field-text')?.selectionStart ?? -1");
+    tappedCaret = await phone.eval("document.getElementById('field-line')?.selectionStart ?? -1");
   }
   ok("Login screen (phone): focused .mr-field-line keeps pointer-events:none, opacity 1, and tap past leading ellipsis lands on exact grapheme",
     tapSpec.ok && tapSpec.pointerEvents === "none" && Number(tapSpec.opacity) === 1 &&
@@ -4136,8 +4160,8 @@ if (part("field")) {
   await sleep(80);
   // Soft-keyboard Enter (beforeinput insertLineBreak) advances from Username to Password.
   await phone.eval(`(() => {
-    const ta = document.getElementById('field-text');
-    ta.dispatchEvent(new InputEvent('beforeinput', { inputType: 'insertLineBreak', cancelable: true, bubbles: true }));
+    const line = document.getElementById('field-line');
+    line.dispatchEvent(new InputEvent('beforeinput', { inputType: 'insertLineBreak', cancelable: true, bubbles: true }));
     return true;
   })()`);
   await sleep(120);
@@ -4180,23 +4204,47 @@ if (part("field")) {
   await sleep(100);
   const passTyped = await phone.fieldState();
   await phone.screenshot("6f-field-password.png");
-  // Leave Password via Shift-Tab -> #field-secret must be cleared immediately and hidden.
+  // Keep a handle to the detached secret node to confirm it is wiped and neutralized on leave.
+  await phone.eval("window.__mrSecRef = document.getElementById('field-secret'); true");
+  // Leave Password via Shift-Tab -> #field-secret must be cleared, neutralized, and detached.
   await phone.key("Tab", "Tab", 9, 8);
   await sleep(120);
   const leftPass = await phone.fieldState();
-  ok("Login screen: key bar above composer, overlay aligned on Homeserver/Username/Password, Enter swaps to secret, leaving wipes it",
+  const secDetached = await phone.eval(`(() => {
+    const s = window.__mrSecRef;
+    delete window.__mrSecRef;
+    return s ? {
+      connected: s.isConnected,
+      value: s.value,
+      type: s.type,
+      placeholder: s.getAttribute('placeholder'),
+      ariaLabel: s.getAttribute('aria-label'),
+      autocomplete: s.getAttribute('autocomplete'),
+      disabled: s.disabled,
+    } : null;
+  })()`);
+  ok("Login screen: key bar above composer, overlay aligned on Homeserver/Username/Password, Enter swaps to secret, leaving wipes & detaches it",
     loginKb.visible && loginKb.aboveComposer && loginBoxBottom.hasBottomBorder &&
     (loginKb.paste?.label === "Pst" || loginKb.paste?.label === "Paste") && loginKb.pasteGap >= 1 &&
     homeErr < 1.5 && userErr < 1.5 && passErr < 1.5 &&
-    onUser.activeId === "field-text" && onUser.overlay === true &&
-    onPass.activeId === "field-secret" && !onPass.sec?.hidden && onPass.ta?.hidden &&
-    onPass.sec?.type === "password" && onPass.sec?.autocomplete === "off" &&
+    onHome.mountedCount === 1 && onHome.ta === null && onHome.sec === null && onHome.passwordCount === 0 &&
+    onHome.line?.type === "url" && onHome.line?.inputMode === "url" && onHome.line?.enterHint === "next" &&
+    onUser.activeId === "field-line" && onUser.overlay === true &&
+    onUser.mountedCount === 1 && onUser.ta === null && onUser.sec === null && onUser.passwordCount === 0 &&
+    onUser.line?.type === "text" && onUser.line?.autocomplete === "username" && onUser.line?.enterHint === "next" &&
+    onPass.activeId === "field-secret" && onPass.mountedCount === 1 &&
+    onPass.ta === null && onPass.line === null && !onPass.sec?.hidden &&
+    onPass.sec?.type === "password" && onPass.sec?.autocomplete === "current-password" &&
     onPass.sec?.autocorrect === "off" && onPass.sec?.autocapitalize === "off" &&
     onPass.sec?.spellcheck === "false" && onPass.sec?.fontSize === "16px" &&
+    onPass.sec?.data1pIgnore === false &&
     (passKb.paste?.label === "Pst" || passKb.paste?.label === "Paste") && passTyped.sec?.valueLen === 19 &&
-    leftPass.sec?.hidden === true && leftPass.sec?.valueLen === 0 &&
-    leftPass.activeId === "field-text",
-    `loginRow=${loginKb.row}/${loginKb.rows}, compTop=${loginBoxBottom.compTop}, hasBottom=${loginBoxBottom.hasBottomBorder}, rectErr=(H:${homeErr.toFixed(1)},U:${userErr.toFixed(1)},P:${passErr.toFixed(1)}), pass=${onPass.activeId}/${passKb.paste?.label}, typedLen=${passTyped.sec?.valueLen}, leftLen=${leftPass.sec?.valueLen}`);
+    leftPass.sec === null && leftPass.passwordCount === 0 && leftPass.mountedCount === 1 &&
+    leftPass.activeId === "field-line" &&
+    !!secDetached && !secDetached.connected && secDetached.value === "" &&
+    secDetached.type === "text" && secDetached.placeholder === null &&
+    secDetached.ariaLabel === null && secDetached.autocomplete === "off" && secDetached.disabled === true,
+    `loginRow=${loginKb.row}/${loginKb.rows}, compTop=${loginBoxBottom.compTop}, hasBottom=${loginBoxBottom.hasBottomBorder}, rectErr=(H:${homeErr.toFixed(1)},U:${userErr.toFixed(1)},P:${passErr.toFixed(1)}), home=${onHome.line?.type}/${onHome.line?.inputMode}, user=${onUser.activeId}/${onUser.line?.autocomplete}, pass=${onPass.activeId}/${onPass.sec?.autocomplete}, typedLen=${passTyped.sec?.valueLen}, left=${leftPass.activeId}/${leftPass.mountedCount}/pw=${leftPass.passwordCount}, secDetached=${JSON.stringify(secDetached)}`);
   await phone.close();
 
   // --- Candidate 4 (web3-ime): Safari post-compositionend Enter guard, 1-tick re-read &
@@ -4361,7 +4409,7 @@ if (part("field")) {
       for (const proto of [HTMLTextAreaElement.prototype, HTMLInputElement.prototype]) {
         const setSelectionRange = proto.setSelectionRange;
         proto.setSelectionRange = function (...args) {
-          if (this.id === "field-text" || this.id === "field-secret") {
+          if (this.id === "field-text" || this.id === "field-line" || this.id === "field-secret") {
             if (document.activeElement === this) {
               window.__mrSel.focused++;
             } else {
@@ -4374,7 +4422,7 @@ if (part("field")) {
       }
       return true;
     })()`);
-    const noField = (f) => f.activeId !== "field-text" && f.activeId !== "field-secret";
+    const noField = (f) => f.activeId !== "field-text" && f.activeId !== "field-line" && f.activeId !== "field-secret";
     const iTitle = await iosBar.find("3 Message");
     const iTapX = ig.term.left + ig.columns * 0.5 * ig.cellW;
     await iosBar.tap(iTapX, iTitle ? iTitle[1] + ig.cellH : ig.term.top + (ig.rows - 2.5) * ig.cellH, 31);
@@ -4402,9 +4450,11 @@ if (part("field")) {
     const iSel = JSON.parse((await iosBar.eval("JSON.stringify(window.__mrSel)")) || "null");
     ok("iOS accessory bar (Task 268): taps that keep the keyboard closed set no caret in an unfocused field and leave no field control focused",
       iOpen.activeId === "field-text" && iTyped && !!iSel && iSel.focused > 0 && iSel.unfocused === 0 &&
-      noField(iTimeline) && !!iChevron && iListed && noField(iList) && iList.ta?.value === "" &&
+      noField(iTimeline) && !!iChevron && iListed && noField(iList) &&
+      iList.line?.value === "" && iList.line?.type === "search" && iList.line?.inputMode === "search" &&
+      iList.sec === null && iList.passwordCount === 0 &&
       !!iDesign && iInDesign && noField(iRoom),
-      `open=${iOpen.activeId || "-"}, timeline=${iTimeline.activeId || "-"}, list=${iList.activeId || "-"}/${JSON.stringify(iList.ta?.value)}, room=${iRoom.activeId || "-"}, sel=${JSON.stringify(iSel)}`);
+      `open=${iOpen.activeId || "-"}, timeline=${iTimeline.activeId || "-"}, list=${iList.activeId || "-"}/${JSON.stringify(iList.line?.value)}/${iList.line?.type}, room=${iRoom.activeId || "-"}, sel=${JSON.stringify(iSel)}`);
   } finally {
     await iosBar.close();
   }
@@ -4513,9 +4563,14 @@ if (part("kb")) {
 
   // The OnePlus round (Task 178): the phone's shape there, 384 wide, 725 high and 446 with
   // the keyboard up, with Return set to send.
-  const fieldNow = () => kb.eval(`(() => { const t = document.getElementById('field-text');
-    return { value: t.value, start: t.selectionStart, end: t.selectionEnd,
-      active: document.activeElement?.id ?? '', placeholder: t.getAttribute('placeholder') }; })()`);
+  const fieldNow = () => kb.eval(`(() => { const t = document.getElementById('field-text') || document.getElementById('field-line') || document.getElementById('field-secret');
+    return { value: t?.value ?? '', start: t?.selectionStart ?? 0, end: t?.selectionEnd ?? 0,
+      id: t?.id ?? '', type: t?.type ?? '', inputMode: t?.getAttribute('inputmode') ?? '',
+      enterHint: t?.getAttribute('enterkeyhint') ?? '', autocorrect: t?.getAttribute('autocorrect') ?? '',
+      spellcheck: t?.getAttribute('spellcheck') ?? '', autocapitalize: t?.getAttribute('autocapitalize') ?? '',
+      active: document.activeElement?.id ?? '', placeholder: t?.getAttribute('placeholder') ?? '',
+      passwordCount: document.querySelectorAll('input[type="password"]').length,
+      hasSecret: document.getElementById('field-secret') !== null }; })()`);
   const tapMessage = async (id) => {
     for (const needle of ["Has anyone", "event cache", "this week", "bob"]) {
       const at = await kb.find(needle);
@@ -4592,11 +4647,13 @@ if (part("kb")) {
   const o3Tapped = await fieldNow();
   await kb.screenshot("6l-oneplus-palette-line-break.png");
   ok("OnePlus O3: Line break in the palette (the key bar's ☰) with the keyboard up goes in at the caret, and the keyboard and the field's focus stay",
-    o3Palette && o3Listed && o3During.active === "field-text" &&
+    o3Palette && o3Listed && o3During.active === "field-line" &&
+    o3During.type === "search" && o3During.inputMode === "search" &&
+    !o3During.hasSecret && o3During.passwordCount === 0 &&
     o3Closed && o3After.value === "aa\n" && o3After.start === 3 && o3After.active === "field-text" &&
     !!o3Row && o3Closed2 && o3Tapped.value === "aa\nbb\n" && o3Tapped.start === 6 &&
     o3Tapped.active === "field-text",
-    `during=${o3During.active}, typed=${JSON.stringify(o3After.value)}@${o3After.start}/${o3After.active}, tapped=${JSON.stringify(o3Tapped.value)}@${o3Tapped.start}/${o3Tapped.active}`);
+    `during=${o3During.active}/${o3During.type}/${o3During.inputMode}/sec=${o3During.hasSecret}, typed=${JSON.stringify(o3After.value)}@${o3After.start}/${o3After.active}, tapped=${JSON.stringify(o3Tapped.value)}@${o3Tapped.start}/${o3Tapped.active}`);
 
   // O4: typed text, a word selected by a long press, the keyboard closed by a tap on a
   // message, then the menu's Line break: at the caret the field had, not at the start.
@@ -4655,14 +4712,23 @@ if (part("kb")) {
     return kb.waitText(title, 5000);
   };
   const tapLabel = async (label, id) => {
-    await kb.eval("document.getElementById('field-text').blur(); true");
+    await kb.eval("document.activeElement?.blur?.(); true");
     await sleep(200);
-    const blurred = (await fieldNow()).active !== "field-text";
+    const cur = await fieldNow();
+    const blurred = cur.active !== "field-text" && cur.active !== "field-line" && cur.active !== "field-secret";
     const at = await kb.find(label);
     if (at) await kb.tap(at[0], at[1], id);
     await sleep(250);
     const now = await fieldNow();
-    return { blurred, found: !!at, active: now.active, placeholder: now.placeholder };
+    return {
+      blurred,
+      found: !!at,
+      active: now.active,
+      placeholder: now.placeholder,
+      autocorrect: now.autocorrect,
+      spellcheck: now.spellcheck,
+      autocapitalize: now.autocapitalize,
+    };
   };
   const o5Room = await openFromPalette("create a room", "Topic", 82);
   const o5Topic = await tapLabel("Topic", 83);
@@ -4675,12 +4741,13 @@ if (part("kb")) {
   await kb.screenshot("6n-oneplus-label-tap.png");
   await kb.key("Escape", "Escape", 27);
   await kb.waitGone("Question", 5000);
-  ok("OnePlus O5: a tap on a field's label (Create a room: Topic, Name; the poll: Answer 1, Question) focuses the field",
-    o5Room && o5Topic.blurred && o5Topic.active === "field-text" && o5Topic.placeholder === "Topic" &&
-    o5Name.blurred && o5Name.active === "field-text" && o5Name.placeholder === "Name" &&
-    o5Poll && o5Answer.blurred && o5Answer.active === "field-text" && o5Answer.placeholder === "Answer" &&
-    o5Question.blurred && o5Question.active === "field-text" && o5Question.placeholder === "Question",
-    `topic=${o5Topic.active}/${o5Topic.placeholder}, name=${o5Name.active}/${o5Name.placeholder}, answer=${o5Answer.active}/${o5Answer.placeholder}, question=${o5Question.active}/${o5Question.placeholder}`);
+  const isProse = (f) => f.autocorrect === "on" && f.spellcheck === "true" && f.autocapitalize === "sentences";
+  ok("OnePlus O5: a tap on a field's label (Create a room: Topic, Name; the poll: Answer 1, Question) focuses #field-line with prose attrs",
+    o5Room && o5Topic.blurred && o5Topic.active === "field-line" && o5Topic.placeholder === "Topic" && isProse(o5Topic) &&
+    o5Name.blurred && o5Name.active === "field-line" && o5Name.placeholder === "Name" && isProse(o5Name) &&
+    o5Poll && o5Answer.blurred && o5Answer.active === "field-line" && o5Answer.placeholder === "Answer" && isProse(o5Answer) &&
+    o5Question.blurred && o5Question.active === "field-line" && o5Question.placeholder === "Question" && isProse(o5Question),
+    `topic=${o5Topic.active}/${o5Topic.placeholder}/${o5Topic.autocorrect}, name=${o5Name.active}/${o5Name.placeholder}, answer=${o5Answer.active}/${o5Answer.placeholder}, question=${o5Question.active}/${o5Question.placeholder}`);
 
   // Fix 1 (Report C): at OnePlus geometry (384x725, 15px, 41 cols, 25-col composer box),
   // a full 25-char line "Select these words please" must NOT wrap onto line 2 or scroll
@@ -4805,7 +4872,7 @@ if (part("kb")) {
   // Fix 6 (Report F): Room info & "▸ Room settings" on phone viewport (384x725):
   // - Opening Room info (from Palette AND from closed keyboard) does NOT auto-focus Filter
   // - Tapping "▸ Room settings" keeps keyboard closed
-  // - Tapping "Members" filter focuses field-text; tapping "▸ Room settings" blurs it again.
+  // - Tapping "Members" filter focuses field-line (type=search, no password input); tapping "▸ Room settings" blurs it again.
   await tapMessage(117);
   await sleep(150);
   const openRoomInfoFromPalette = await openFromPalette("room info", "Room info", 118);
@@ -4823,7 +4890,8 @@ if (part("kb")) {
   const membersFilterPt = (await kb.find("type to filter")) ?? (await kb.find("Members  ⌕"));
   if (membersFilterPt) await kb.tap(membersFilterPt[0], membersFilterPt[1], 121);
   await sleep(150);
-  const afterMembersFocus = (await fieldNow()).active;
+  const afterMembersState = await fieldNow();
+  const afterMembersFocus = afterMembersState.active;
   const settingsReexpandPt = await kb.find("Room settings");
   if (settingsReexpandPt) await kb.tap(settingsReexpandPt[0], settingsReexpandPt[1], 122);
   const whoCanJoinReopened = await kb.waitText("Who can join", 5000);
@@ -4843,13 +4911,29 @@ if (part("kb")) {
   const infoFromClosedFocus = (await fieldNow()).active;
   await kb.key("Escape", "Escape", 27);
   await kb.waitGone("Room info", 5000);
-  ok("OnePlus Fix 6: Room info & Room settings never auto-focus Filter, Members filter tap focuses, and non-text row blurs",
-    openRoomInfoFromPalette && infoFromPalFocus !== "field-text" &&
-    whoCanJoinShown && afterExpandFocus !== "field-text" &&
-    whoCanJoinGone && afterMembersFocus === "field-text" &&
-    whoCanJoinReopened && afterCollapseFocus !== "field-text" &&
-    infoFromClosedOpen && infoFromClosedFocus !== "field-text",
-    `pal=${infoFromPalFocus || "-"}, expand=${afterExpandFocus || "-"}, members=${afterMembersFocus || "-"}, blurOnSettings=${afterCollapseFocus || "-"}, tapOpen=${infoFromClosedFocus || "-"}`);
+  const notFieldId = (id) => id !== "field-text" && id !== "field-line" && id !== "field-secret";
+  ok("OnePlus Fix 6: Room info & Room settings never auto-focus Filter, Members filter tap focuses search #field-line, and non-text row blurs",
+    openRoomInfoFromPalette && notFieldId(infoFromPalFocus) &&
+    whoCanJoinShown && notFieldId(afterExpandFocus) &&
+    whoCanJoinGone && afterMembersFocus === "field-line" &&
+    afterMembersState.type === "search" && afterMembersState.inputMode === "search" &&
+    !afterMembersState.hasSecret && afterMembersState.passwordCount === 0 &&
+    whoCanJoinReopened && notFieldId(afterCollapseFocus) &&
+    infoFromClosedOpen && notFieldId(infoFromClosedFocus),
+    `pal=${infoFromPalFocus || "-"}, expand=${afterExpandFocus || "-"}, members=${afterMembersFocus || "-"}/${afterMembersState.type}/${afterMembersState.inputMode}/sec=${afterMembersState.hasSecret}, blurOnSettings=${afterCollapseFocus || "-"}, tapOpen=${infoFromClosedFocus || "-"}`);
+
+  // Verify Find in room mounts #field-line with type=search, inputmode=search, enterkeyhint=search, and no password input.
+  await kb.key("f", "KeyF", 70, 2);
+  const findOpen = await kb.waitText("Find in room", 5000);
+  await sleep(100);
+  const findState = await fieldNow();
+  await kb.key("Escape", "Escape", 27);
+  await kb.waitGone("Find in room", 5000);
+  ok("mobile keyboard: Find in room mounts #field-line (type=search, inputmode=search, enterkeyhint=search) with no password input",
+    findOpen && findState.active === "field-line" &&
+    findState.type === "search" && findState.inputMode === "search" &&
+    findState.enterHint === "search" && !findState.hasSecret && findState.passwordCount === 0,
+    `state=${JSON.stringify(findState)}`);
 
   await kb.size(390, 844, true);
   await sleep(250);
@@ -4920,7 +5004,7 @@ if (part("kb")) {
     `${sizeNote(ekG)}, line=${JSON.stringify(ekKb.line)}, enter=${ekKb.enterWidth}, arrows=${JSON.stringify(ekKb.arrowWidths)}`);
 
   const rowOf = async (label) => (await ek.text()).split("\n").find((l) => l.includes(label)) ?? "";
-  const noKeyboard = (f) => f.activeId !== "field-text" && f.activeId !== "field-secret";
+  const noKeyboard = (f) => f.activeId !== "field-text" && f.activeId !== "field-line" && f.activeId !== "field-secret";
   await ek.key("F2", "F2", 113);
   await ek.waitText("Text size", 5000);
   let reached = false;
@@ -8661,6 +8745,7 @@ if (sessionUrl && part("session")) {
           );
         }
         const recKb = await recPhone.keybarState();
+        const recField = openedRecovery ? await recPhone.fieldState() : null;
         if (openedRecovery) {
           await recPhone.screenshot("6g-phone-recovery-keybar.png");
         }
@@ -8675,11 +8760,14 @@ if (sessionUrl && part("session")) {
           pastedVal = await recPhone.eval("document.getElementById('field-secret')?.value ?? ''");
           gridHasKey = (await recPhone.text()).includes("1234 ABCD EFGH");
         }
-        ok("phone Recovery key (Task 144 item 8): Paste key reads clipboard and fills Recovery key field",
+        ok("phone Recovery key (Task 144 item 8): Paste key reads clipboard and fills Recovery key field (autocomplete=off, PM-ignore attrs)",
           openedRecovery && (recKb.paste?.label === "Pst" || recKb.paste?.label === "Paste") && recKb.pasteGap >= 1 &&
           recKb.arrowWidths.every((w) => w === 3) && recKb.arrowGaps.every((g) => g >= 1) &&
+          recField?.mountedCount === 1 && recField?.sec?.type === "text" &&
+          recField?.sec?.autocomplete === "off" && recField?.sec?.data1pIgnore === true &&
+          recField?.sec?.dataLpIgnore === "true" && recField?.sec?.dataBwIgnore === "true" &&
           pastedVal === sampleKey && gridHasKey,
-          `opened=${openedRecovery}, pasteKey=${recKb.paste?.label}, gap=${recKb.pasteGap}, arrows=${JSON.stringify(recKb.arrowWidths)}/${JSON.stringify(recKb.arrowGaps)}, secretMatched=${pastedVal === sampleKey}, gridHasKey=${gridHasKey}`);
+          `opened=${openedRecovery}, pasteKey=${recKb.paste?.label}, gap=${recKb.pasteGap}, sec=${JSON.stringify(recField?.sec)}, secretMatched=${pastedVal === sampleKey}, gridHasKey=${gridHasKey}`);
         // Task 181: "Paste text" button at the bottom of the Recovery key popup runs
         // navigator.clipboard.readText() inside the tap's user activation, fills the field,
         // and keeps #field-secret focused (A3).
@@ -17103,9 +17191,16 @@ if (only === "crash-note-panic") {
   // 1. Real Wasm panic with working localStorage: overlay note === mr.crash_note,
   //    Copy and Clear work after the Wasm trap, focus moves Copy -> Reload, and console
   //    shows ONLY the sanitized location line.
-  const page = await Page.open("crash-note-panic", pageUrl, 1280, 800);
+  const page = await Page.open("crash-note-panic", null, 1280, 800);
   try {
+    await page.cmd("Page.addScriptToEvaluateOnNewDocument", {
+      source: "try { localStorage.setItem('mr.text_field', 'always'); } catch (_) {}",
+    });
+    await page.navigate(pageUrl);
     await page.waitText("Log in to Matrix", 30000);
+    await page.key("Tab", "Tab", 9);
+    await page.key("Tab", "Tab", 9);
+    await sleep(100);
     await send("Browser.grantPermissions", {
       permissions: ["clipboardReadWrite", "clipboardSanitizedWrite"],
       origin: new URL(pageUrl).origin,
@@ -17224,9 +17319,16 @@ if (only === "crash-note-panic") {
 
   // 2. Browser N4 symmetric first-note-wins (JS -> Rust): a JS trap recorded FIRST is
   //    preserved byte-for-byte when a subsequent Rust panic runs, while Rust STILL wipes #field-secret.
-  const jsFirstPage = await Page.open("crash-note-js-then-rust", pageUrl, 1280, 800);
+  const jsFirstPage = await Page.open("crash-note-js-then-rust", null, 1280, 800);
   try {
+    await jsFirstPage.cmd("Page.addScriptToEvaluateOnNewDocument", {
+      source: "try { localStorage.setItem('mr.text_field', 'always'); } catch (_) {}",
+    });
+    await jsFirstPage.navigate(pageUrl);
     await jsFirstPage.waitText("Log in to Matrix", 30000);
+    await jsFirstPage.key("Tab", "Tab", 9);
+    await jsFirstPage.key("Tab", "Tab", 9);
+    await sleep(100);
     const logsBefore = consoleLines.filter((l) => /stopped by a panic/.test(l)).length;
     const jsNote = await jsFirstPage.eval(`(() => {
       window.__mrCrashOverlay.recordTrap("js-error");
@@ -17235,8 +17337,16 @@ if (only === "crash-note-panic") {
     await sleep(1100);
     const afterRust = await jsFirstPage.eval(`(() => {
       const fld = document.getElementById('field');
-      const sec = document.getElementById('field-secret');
+      let sec = document.getElementById('field-secret');
       if (fld) fld.hidden = false;
+      // Normal stop inside recordTrap detaches #field-secret; mount one solely to exercise
+      // the Rust panic hook's own wipe path on a still-mounted secret input.
+      if (!sec && fld) {
+        sec = document.createElement('input');
+        sec.id = 'field-secret';
+        sec.type = 'password';
+        fld.appendChild(sec);
+      }
       if (sec) { sec.hidden = false; sec.value = 'CANARY_JS_THEN_RUST_SECRET'; }
       let trapped = false;
       try {
@@ -17624,10 +17734,16 @@ if (part("browser-crash-safety")) {
     let tabB = null;
     try {
       await tabA.cmd("Page.addScriptToEvaluateOnNewDocument", { source: CAPTURE_APP_AUDIO });
+      await tabA.cmd("Page.addScriptToEvaluateOnNewDocument", {
+        source: "try { localStorage.setItem('mr.text_field', 'always'); } catch (_) {}",
+      });
       await tabA.navigate(pageUrl);
       await tabA.waitText("Log in to Matrix", 30000);
       // Click once for sticky user activation so real <audio>.play() is permitted.
       await tabA.click(100, 100);
+      await tabA.key("Tab", "Tab", 9);
+      await tabA.key("Tab", "Tab", 9);
+      await sleep(100);
       const beforeLocks = await tabA.eval(`navigator.locks.query().then((s) => (s.held || []).map((l) => l.name).sort())`);
       const trapRes = await tabA.eval(`(async () => {
         const appAudio = (window.__appAudioElements || [])[0] || null;
@@ -17794,9 +17910,16 @@ if (part("browser-crash-safety")) {
   // 2. A7-8 + A7-9: Synthetic unhandledrejection (RangeError -> stack-overflow) + pure-JS
   //    #bar-reload activating a waiting SW without entering dead Wasm.
   {
-    const tab = await Page.open("h4-rej-sw", pageUrl, 1280, 800);
+    const tab = await Page.open("h4-rej-sw", null, 1280, 800);
     try {
+      await tab.cmd("Page.addScriptToEvaluateOnNewDocument", {
+        source: "try { localStorage.setItem('mr.text_field', 'always'); } catch (_) {}",
+      });
+      await tab.navigate(pageUrl);
       await tab.waitText("Log in to Matrix", 30000);
+      await tab.key("Tab", "Tab", 9);
+      await tab.key("Tab", "Tab", 9);
+      await sleep(100);
       const swCheck = await tab.eval(`(async () => {
         let activated = 0;
         let deadWasmClickCalled = false;

@@ -112,17 +112,44 @@ impl fmt::Debug for TextFocus {
     }
 }
 
+/// What kind of plain one-line text a target takes, for shells that choose a native
+/// input type, keyboard layout, autofill hint, or text correction mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LineKind {
+    /// A server or URL address (homeserver, room directory server).
+    Url,
+    /// A search, filter, or picker query.
+    Search,
+    /// A login username.
+    Username,
+    /// Natural-language text (room name, topic, display name, reason, poll, reminder).
+    Prose,
+    /// A technical identifier, address, confirmation word, keyword, or path/setting value.
+    Identifier,
+}
+
+/// What kind of secret a target takes, so shells distinguish sign-in passwords (which
+/// may allow password-manager autofill) from one-off passphrases and recovery keys (which
+/// suppress autofill).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SecretKind {
+    /// Account sign-in password (`autocomplete="current-password"`).
+    LoginPassword,
+    /// One-off secret such as a recovery key, verification password, or export passphrase.
+    OneOffSecret,
+}
+
 /// What a text target takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TextKind {
     /// The composer: a message, with line breaks (from the composer's menu on a phone).
     Composer,
     /// One line of plain text.
-    Line,
+    Line(LineKind),
     /// One line that is a password, a passphrase or the recovery key: for a field that
     /// does not suggest, correct or remember. `masked` when the popup shows it as dots
     /// (the recovery key is shown as typed).
-    Secret { masked: bool },
+    Secret { masked: bool, kind: SecretKind },
 }
 
 /// What the Enter key of an on-screen keyboard says for a target; named after the
@@ -202,6 +229,7 @@ enum Focused<'a> {
     Line {
         target: LineTarget,
         field: &'a LineEdit,
+        line_kind: LineKind,
         label: &'static str,
         submit: &'static str,
         submit_enabled: bool,
@@ -209,18 +237,28 @@ enum Focused<'a> {
     },
 }
 
+const fn secret_kind_for(target: LineTarget) -> SecretKind {
+    if matches!(target, LineTarget::Input(InputTarget::Login(2))) {
+        SecretKind::LoginPassword
+    } else {
+        SecretKind::OneOffSecret
+    }
+}
+
 fn line<'a>(
     target: InputTarget,
+    line_kind: LineKind,
     field: &'a LineEdit,
     label: &'static str,
     submit: &'static str,
     enter: EnterHint,
 ) -> Option<Focused<'a>> {
-    line_when(target, field, label, submit, true, enter)
+    line_when(target, line_kind, field, label, submit, true, enter)
 }
 
 fn line_when<'a>(
     target: InputTarget,
+    line_kind: LineKind,
     field: &'a LineEdit,
     label: &'static str,
     submit: &'static str,
@@ -230,6 +268,7 @@ fn line_when<'a>(
     Some(Focused::Line {
         target: LineTarget::Input(target),
         field,
+        line_kind,
         label,
         submit,
         submit_enabled,
@@ -266,6 +305,7 @@ impl App {
             Focused::Line {
                 target,
                 field,
+                line_kind,
                 label,
                 submit,
                 submit_enabled,
@@ -274,9 +314,10 @@ impl App {
                 kind: if field.is_secret() {
                     TextKind::Secret {
                         masked: target != LineTarget::Input(InputTarget::Recovery),
+                        kind: secret_kind_for(target),
                     }
                 } else {
-                    TextKind::Line
+                    TextKind::Line(line_kind)
                 },
                 label,
                 text: Zeroizing::new(field.as_str().to_owned()),
@@ -579,6 +620,7 @@ impl App {
     fn focused_text(&self) -> Option<Focused<'_>> {
         use EnterHint::{Done, Go, Next, Search, Send};
         use InputTarget as T;
+        use LineKind as K;
         let Some(modal) = &self.modal else {
             // The help, picture viewer, and video overlay cover the composer: nothing is
             // typed where it cannot be seen (as with a paste).
@@ -589,6 +631,7 @@ impl App {
                 Pane::Sidebar => Focused::Line {
                     target: LineTarget::RoomFilter,
                     field: &self.sidebar.filter,
+                    line_kind: K::Search,
                     label: "Filter rooms",
                     submit: "Open",
                     submit_enabled: self.cursor_room().is_some(),
@@ -608,23 +651,45 @@ impl App {
                 let slot = form.focus;
                 let field = form.field_at(slot)?;
                 match slot {
-                    0 => line(T::Login(slot), field, "Homeserver", "Next", Next),
-                    1 => line(T::Login(slot), field, "Username", "Next", Next),
-                    _ => line(T::Login(slot), field, "Password", "Log in", Go),
+                    0 => line(T::Login(slot), K::Url, field, "Homeserver", "Next", Next),
+                    1 => line(T::Login(slot), K::Username, field, "Username", "Next", Next),
+                    _ => line(
+                        T::Login(slot),
+                        K::Identifier,
+                        field,
+                        "Password",
+                        "Log in",
+                        Go,
+                    ),
                 }
             }
             Modal::Recovery(form) => {
                 if form.busy {
                     return None;
                 }
-                line(T::Recovery, &form.key, "Recovery key", "Unlock", Go)
+                line(
+                    T::Recovery,
+                    K::Identifier,
+                    &form.key,
+                    "Recovery key",
+                    "Unlock",
+                    Go,
+                )
             }
             Modal::Settings(menu) => {
                 let field = menu.editing.as_ref()?;
-                line(T::DownloadDir, field, menu.current().label(), "Save", Done)
+                line(
+                    T::DownloadDir,
+                    K::Identifier,
+                    field,
+                    menu.current().label(),
+                    "Save",
+                    Done,
+                )
             }
             Modal::Emoji(picker) => line_when(
                 T::EmojiQuery,
+                K::Search,
                 &picker.query,
                 "Find emoji",
                 "Pick",
@@ -637,20 +702,41 @@ impl App {
                 // As a room or space picker, it is called what its title says and its
                 // button does what its footer's Enter does.
                 let Some(pick) = &palette.pick else {
-                    return line_when(T::PaletteQuery, query, "Find a command", "Run", enabled, Go);
+                    return line_when(
+                        T::PaletteQuery,
+                        K::Search,
+                        query,
+                        "Find a command",
+                        "Run",
+                        enabled,
+                        Go,
+                    );
                 };
                 let (title, ..) = pick.texts();
                 match pick {
-                    Pick::Forward(_) => {
-                        line_when(T::PaletteQuery, query, title, "Forward", enabled, Send)
-                    }
-                    Pick::IntoSpace { .. } | Pick::ToSpace { .. } => {
-                        line_when(T::PaletteQuery, query, title, "Add", enabled, Done)
-                    }
+                    Pick::Forward(_) => line_when(
+                        T::PaletteQuery,
+                        K::Search,
+                        query,
+                        title,
+                        "Forward",
+                        enabled,
+                        Send,
+                    ),
+                    Pick::IntoSpace { .. } | Pick::ToSpace { .. } => line_when(
+                        T::PaletteQuery,
+                        K::Search,
+                        query,
+                        title,
+                        "Add",
+                        enabled,
+                        Done,
+                    ),
                 }
             }
             Modal::Search(bar) => line_when(
                 T::SearchQuery,
+                K::Search,
                 &bar.query,
                 "Find in room",
                 "Find",
@@ -662,6 +748,7 @@ impl App {
                 if search.hits.is_empty() {
                     line_when(
                         T::GlobalSearchQuery,
+                        K::Search,
                         &search.query,
                         label,
                         "Search",
@@ -669,7 +756,15 @@ impl App {
                         Search,
                     )
                 } else {
-                    line_when(T::GlobalSearchQuery, &search.query, label, "Open", true, Go)
+                    line_when(
+                        T::GlobalSearchQuery,
+                        K::Search,
+                        &search.query,
+                        label,
+                        "Open",
+                        true,
+                        Go,
+                    )
                 }
             }
             Modal::Verify(popup) => {
@@ -677,7 +772,14 @@ impl App {
                     return None;
                 }
                 let field = popup.password.as_ref()?;
-                line(T::VerifyPassword, field, "Password", "Set up", Go)
+                line(
+                    T::VerifyPassword,
+                    K::Identifier,
+                    field,
+                    "Password",
+                    "Set up",
+                    Go,
+                )
             }
             Modal::New(popup) => {
                 if popup.busy.is_some() {
@@ -690,18 +792,20 @@ impl App {
                     // Enter on a person picked from the search: their profile (a chat
                     // starts from there), or their ID into the field.
                     NewStage::Direct if popup.user_selected.is_some() => {
-                        line(target, field, "User ID", "Open profile", Go)
+                        line(target, K::Identifier, field, "User ID", "Open profile", Go)
                     }
                     NewStage::Invite if popup.user_selected.is_some() => {
-                        line(target, field, "User ID", "Pick", Done)
+                        line(target, K::Identifier, field, "User ID", "Pick", Done)
                     }
-                    NewStage::Direct => line(target, field, "User ID", "Start chat", Go),
-                    NewStage::Invite => line(target, field, "User ID", "Invite", Go),
+                    NewStage::Direct => {
+                        line(target, K::Identifier, field, "User ID", "Start chat", Go)
+                    }
+                    NewStage::Invite => line(target, K::Identifier, field, "User ID", "Invite", Go),
                     NewStage::Browse => {
-                        let label = if slot == NewPopup::DIR_SERVER {
-                            "Server"
+                        let (line_kind, label) = if slot == NewPopup::DIR_SERVER {
+                            (K::Url, "Server")
                         } else {
-                            "Search"
+                            (K::Search, "Search")
                         };
                         // An address: Enter shows what it names. Otherwise Enter searches
                         // until there is something to preview (and does nothing while a
@@ -711,26 +815,26 @@ impl App {
                                 crate::manage::BrowseTarget::Room { .. } => "Preview",
                                 crate::manage::BrowseTarget::Person(_) => "Open profile",
                             };
-                            line(target, field, label, submit, Go)
+                            line(target, line_kind, field, label, submit, Go)
                         } else if self.dir_search_debounce.is_some() || popup.dir_results.is_empty()
                         {
                             let enabled =
                                 self.dir_search_debounce.is_some() || !popup.dir_searching;
-                            line_when(target, field, label, "Search", enabled, Search)
+                            line_when(target, line_kind, field, label, "Search", enabled, Search)
                         } else {
-                            line_when(target, field, label, "Preview", true, Go)
+                            line_when(target, line_kind, field, label, "Preview", true, Go)
                         }
                     }
                     // Enter in these fields steps to the next slot (the knock's
                     // reason: to the first button); only a button submits.
-                    NewStage::Preview => line(target, field, "Reason", "Next", Next),
+                    NewStage::Preview => line(target, K::Prose, field, "Reason", "Next", Next),
                     NewStage::Create | NewStage::CreateSpace => {
-                        let label = match slot {
-                            NewPopup::NAME => "Name",
-                            NewPopup::TOPIC => "Topic",
-                            _ => "Address",
+                        let (line_kind, label) = match slot {
+                            NewPopup::NAME => (K::Prose, "Name"),
+                            NewPopup::TOPIC => (K::Prose, "Topic"),
+                            _ => (K::Identifier, "Address"),
                         };
-                        line(target, field, label, "Next", Next)
+                        line(target, line_kind, field, label, "Next", Next)
                     }
                     NewStage::Choose => None,
                 }
@@ -745,6 +849,7 @@ impl App {
                             confirm, focus: 0, ..
                         } => line(
                             T::RoomSettingEncrypt,
+                            K::Identifier,
                             confirm,
                             "Type ENCRYPT",
                             "Turn on",
@@ -756,6 +861,7 @@ impl App {
                         {
                             line(
                                 T::RoomSettingAvatar,
+                                K::Identifier,
                                 path,
                                 "Image path",
                                 "Set picture",
@@ -764,9 +870,14 @@ impl App {
                         }
                         SettingSubview::Addresses {
                             input, focus: 0, ..
-                        } if info.setting_editable(RoomSetting::Addresses) => {
-                            line(T::RoomSettingAlias, input, "Address", "Create local", Done)
-                        }
+                        } if info.setting_editable(RoomSetting::Addresses) => line(
+                            T::RoomSettingAlias,
+                            K::Identifier,
+                            input,
+                            "Address",
+                            "Create local",
+                            Done,
+                        ),
                         SettingSubview::EncryptConfirm { .. }
                         | SettingSubview::Picture { .. }
                         | SettingSubview::Addresses { .. }
@@ -780,17 +891,25 @@ impl App {
                     };
                 }
                 if let Some(prompt) = &info.ban_prompt {
-                    return line(T::BanReason, &prompt.reason, "Reason", "Ban", Go);
+                    return line(T::BanReason, K::Prose, &prompt.reason, "Reason", "Ban", Go);
                 }
                 // The role chooser takes its keys; none of them type.
                 if info.role_chooser.is_some() {
                     return None;
                 }
                 if let Some((row, field)) = &info.editing {
-                    return line(T::InfoEdit(*row), field, row.edit_label(), "Save", Done);
+                    return line(
+                        T::InfoEdit(*row),
+                        K::Prose,
+                        field,
+                        row.edit_label(),
+                        "Save",
+                        Done,
+                    );
                 }
                 line_when(
                     T::InfoFilter,
+                    K::Search,
                     &info.filter,
                     "Filter",
                     "Select",
@@ -803,7 +922,7 @@ impl App {
                     return None;
                 }
                 let prompt = popup.ban_prompt.as_ref()?;
-                line(T::BanReason, &prompt.reason, "Reason", "Ban", Go)
+                line(T::BanReason, K::Prose, &prompt.reason, "Reason", "Ban", Go)
             }
             Modal::OwnProfile(form) => {
                 if form.busy.is_some() {
@@ -812,6 +931,7 @@ impl App {
                 match form.focus {
                     OwnProfilePopup::NAME_INPUT => line(
                         T::OwnProfileName,
+                        K::Prose,
                         &form.display_name,
                         "Display name",
                         "Save name",
@@ -820,6 +940,7 @@ impl App {
                     // In the browser the field is the file picker's: nothing to type.
                     OwnProfilePopup::AVATAR_PATH if !self.platform.is_browser() => line(
                         T::OwnProfileAvatar,
+                        K::Identifier,
                         &form.avatar_path,
                         "Avatar file",
                         "Set avatar",
@@ -830,6 +951,7 @@ impl App {
             }
             Modal::IgnoredUsers(popup) => line_when(
                 T::IgnoredFilter,
+                K::Search,
                 &popup.filter,
                 "Filter",
                 "Unignore",
@@ -841,7 +963,14 @@ impl App {
                 if form.focus != ReportForm::REASON {
                     return None;
                 }
-                line(T::ReportReason, &form.reason, "Reason", "Report", Send)
+                line(
+                    T::ReportReason,
+                    K::Prose,
+                    &form.reason,
+                    "Reason",
+                    "Report",
+                    Send,
+                )
             }
             // Likewise.
             Modal::ReasonConfirm(popup) => {
@@ -854,20 +983,39 @@ impl App {
                     ReasonConfirmKind::Kick { .. } => "Remove",
                     ReasonConfirmKind::Unban { .. } => "Unban",
                 };
-                line(T::ReasonConfirm, &popup.reason, "Reason", submit, Go)
+                line(
+                    T::ReasonConfirm,
+                    K::Prose,
+                    &popup.reason,
+                    "Reason",
+                    submit,
+                    Go,
+                )
             }
             Modal::PollForm(form) => match form.current_slot() {
-                PollFormSlot::Question => {
-                    line(T::PollQuestion, &form.question, "Question", "Next", Next)
-                }
+                PollFormSlot::Question => line(
+                    T::PollQuestion,
+                    K::Prose,
+                    &form.question,
+                    "Question",
+                    "Next",
+                    Next,
+                ),
                 PollFormSlot::Answer(i) => {
                     let field = form.answers.get(i)?;
                     if i + 1 < form.answers.len() {
-                        line(T::PollAnswer(i), field, "Answer", "Next", Next)
+                        line(T::PollAnswer(i), K::Prose, field, "Answer", "Next", Next)
                     } else if form.editing.is_some() {
-                        line(T::PollAnswer(i), field, "Answer", "Save poll", Go)
+                        line(T::PollAnswer(i), K::Prose, field, "Answer", "Save poll", Go)
                     } else {
-                        line(T::PollAnswer(i), field, "Answer", "Create poll", Go)
+                        line(
+                            T::PollAnswer(i),
+                            K::Prose,
+                            field,
+                            "Answer",
+                            "Create poll",
+                            Go,
+                        )
                     }
                 }
                 PollFormSlot::AddAnswer
@@ -878,6 +1026,7 @@ impl App {
             },
             Modal::Stickers(picker) => line_when(
                 T::StickerFilter,
+                K::Search,
                 &picker.filter,
                 "Filter",
                 "Send",
@@ -886,6 +1035,7 @@ impl App {
             ),
             Modal::Threads(popup) => line_when(
                 T::ThreadsFilter,
+                K::Search,
                 &popup.filter,
                 "Filter",
                 "Open",
@@ -895,21 +1045,40 @@ impl App {
                         && popup.next.is_some()),
                 Go,
             ),
-            Modal::Keywords(popup) => line(T::Keyword, &popup.input, "Keyword", "Add", Done),
+            Modal::Keywords(popup) => line(
+                T::Keyword,
+                K::Identifier,
+                &popup.input,
+                "Keyword",
+                "Add",
+                Done,
+            ),
             // Typing anywhere in the reminder form types a time.
             Modal::Saved(popup) => match &popup.stage {
                 SavedStage::Remind(form) => {
-                    line(T::Reminder, &form.input, "Remind at", "Set", Done)
+                    line(T::Reminder, K::Prose, &form.input, "Remind at", "Set", Done)
                 }
                 SavedStage::List => None,
             },
             Modal::Sessions(popup) => match &popup.stage {
-                SessionStage::Rename(rename) if rename.request.is_none() => {
-                    line(T::Devices(0), &rename.name, "Name", "Rename", Done)
-                }
+                SessionStage::Rename(rename) if rename.request.is_none() => line(
+                    T::Devices(0),
+                    K::Prose,
+                    &rename.name,
+                    "Name",
+                    "Rename",
+                    Done,
+                ),
                 SessionStage::SignOut(sign_out) if sign_out.typing() => {
                     let field = sign_out.password.as_ref()?;
-                    line(T::Devices(0), field, "Password", "Sign out", Go)
+                    line(
+                        T::Devices(0),
+                        K::Identifier,
+                        field,
+                        "Password",
+                        "Sign out",
+                        Go,
+                    )
                 }
                 SessionStage::List | SessionStage::Rename(_) | SessionStage::SignOut(_) => None,
             },
@@ -918,25 +1087,51 @@ impl App {
                     let slot = form.focus;
                     let field = form.field(slot)?;
                     match slot {
-                        0 => line(T::Devices(slot), field, "File", "Next", Next),
-                        1 => line(T::Devices(slot), field, "Passphrase", "Next", Next),
-                        _ => line(T::Devices(slot), field, "Once more", "Export", Go),
+                        0 => line(T::Devices(slot), K::Identifier, field, "File", "Next", Next),
+                        1 => line(
+                            T::Devices(slot),
+                            K::Identifier,
+                            field,
+                            "Passphrase",
+                            "Next",
+                            Next,
+                        ),
+                        _ => line(
+                            T::Devices(slot),
+                            K::Identifier,
+                            field,
+                            "Once more",
+                            "Export",
+                            Go,
+                        ),
                     }
                 }
                 KeysStage::Import(form) if form.request.is_none() => {
                     let slot = form.focus;
                     let field = form.field(slot)?;
                     match slot {
-                        0 => line(T::Devices(slot), field, "File", "Next", Next),
-                        _ => line(T::Devices(slot), field, "Passphrase", "Import", Go),
+                        0 => line(T::Devices(slot), K::Identifier, field, "File", "Next", Next),
+                        _ => line(
+                            T::Devices(slot),
+                            K::Identifier,
+                            field,
+                            "Passphrase",
+                            "Import",
+                            Go,
+                        ),
                     }
                 }
-                KeysStage::SetUp(form) => {
-                    line(T::Devices(0), form.password()?, "Password", "Continue", Go)
-                }
+                KeysStage::SetUp(form) => line(
+                    T::Devices(0),
+                    K::Identifier,
+                    form.password()?,
+                    "Password",
+                    "Continue",
+                    Go,
+                ),
                 KeysStage::Key(shown) => match &shown.save {
                     Some(save) if save.request.is_none() && save.focus == 0 => {
-                        line(T::Devices(0), &save.path, "File", "Save", Go)
+                        line(T::Devices(0), K::Identifier, &save.path, "File", "Save", Go)
                     }
                     _ => None,
                 },
@@ -1550,8 +1745,23 @@ mod tests {
         }
     }
 
-    const LINE: TextKind = TextKind::Line;
-    const MASKED: TextKind = TextKind::Secret { masked: true };
+    const URL: TextKind = TextKind::Line(LineKind::Url);
+    const SEARCH: TextKind = TextKind::Line(LineKind::Search);
+    const USERNAME: TextKind = TextKind::Line(LineKind::Username);
+    const PROSE: TextKind = TextKind::Line(LineKind::Prose);
+    const IDENT: TextKind = TextKind::Line(LineKind::Identifier);
+    const LOGIN_PW: TextKind = TextKind::Secret {
+        masked: true,
+        kind: SecretKind::LoginPassword,
+    };
+    const ONEOFF_PW: TextKind = TextKind::Secret {
+        masked: true,
+        kind: SecretKind::OneOffSecret,
+    };
+    const RECOVERY: TextKind = TextKind::Secret {
+        masked: false,
+        kind: SecretKind::OneOffSecret,
+    };
 
     /// One text target: how to get it into focus, what `text_focus` says of it then, what
     /// is typed into it, and the mark its hook leaves (none before the edit, there after).
@@ -1689,7 +1899,7 @@ mod tests {
                     app.sidebar.filter.set("ru");
                     app.sidebar.cursor = 1;
                 },
-                kind: LINE,
+                kind: SEARCH,
                 label: "Filter rooms",
                 text: "ru",
                 cursor: 2,
@@ -1701,7 +1911,7 @@ mod tests {
             // The popups' fields.
             Case {
                 setup: |app| app.modal = Some(Modal::Login(login(0))),
-                kind: LINE,
+                kind: URL,
                 label: "Homeserver",
                 text: "example.org",
                 cursor: 11,
@@ -1712,7 +1922,7 @@ mod tests {
             },
             Case {
                 setup: |app| app.modal = Some(Modal::Login(login(1))),
-                kind: LINE,
+                kind: USERNAME,
                 label: "Username",
                 text: "al",
                 cursor: 2,
@@ -1723,7 +1933,7 @@ mod tests {
             },
             Case {
                 setup: |app| app.modal = Some(Modal::Login(login(2))),
-                kind: MASKED,
+                kind: LOGIN_PW,
                 label: "Password",
                 text: "pw",
                 cursor: 2,
@@ -1739,7 +1949,7 @@ mod tests {
                         ..RecoveryForm::default()
                     }));
                 },
-                kind: TextKind::Secret { masked: false },
+                kind: RECOVERY,
                 label: "Recovery key",
                 text: "EsTc",
                 cursor: 4,
@@ -1755,7 +1965,7 @@ mod tests {
                         ..SettingsMenu::default()
                     }));
                 },
-                kind: LINE,
+                kind: IDENT,
                 label: crate::modal::Setting::ALL[0].label(),
                 text: "~/Down",
                 cursor: 6,
@@ -1771,7 +1981,7 @@ mod tests {
                         "$event:example.org".into(),
                     )));
                 },
-                kind: LINE,
+                kind: SEARCH,
                 label: "Find emoji",
                 text: "",
                 cursor: 0,
@@ -1787,7 +1997,7 @@ mod tests {
             },
             Case {
                 setup: |app| app.perform(Action::OpenPalette),
-                kind: LINE,
+                kind: SEARCH,
                 label: "Find a command",
                 text: "",
                 cursor: 0,
@@ -1811,7 +2021,7 @@ mod tests {
                         RoomPick::Forward(target),
                     )));
                 },
-                kind: LINE,
+                kind: SEARCH,
                 label: "Forward to room",
                 text: "",
                 cursor: 0,
@@ -1831,7 +2041,7 @@ mod tests {
                     };
                     app.modal = Some(Modal::Palette(Palette::open_pick(&pick_items(), pick)));
                 },
-                kind: LINE,
+                kind: SEARCH,
                 label: "Add a room to the space",
                 text: "",
                 cursor: 0,
@@ -1851,7 +2061,7 @@ mod tests {
                     };
                     app.modal = Some(Modal::Palette(Palette::open_pick(&pick_items(), pick)));
                 },
-                kind: LINE,
+                kind: SEARCH,
                 label: "Add to a space",
                 text: "",
                 cursor: 0,
@@ -1868,7 +2078,7 @@ mod tests {
                     app.screen = ratatui::layout::Rect::new(0, 0, 100, 30);
                     app.perform(Action::Search);
                 },
-                kind: LINE,
+                kind: SEARCH,
                 label: "Find in room",
                 text: "",
                 cursor: 0,
@@ -1885,7 +2095,7 @@ mod tests {
                         crate::app::global_search::GlobalSearch::new(1),
                     ));
                 },
-                kind: LINE,
+                kind: SEARCH,
                 label: "Search messages",
                 text: "",
                 cursor: 0,
@@ -1901,7 +2111,7 @@ mod tests {
                     verify.field_focused = true;
                     app.modal = Some(Modal::Verify(verify));
                 },
-                kind: MASKED,
+                kind: ONEOFF_PW,
                 label: "Password",
                 text: "pw",
                 cursor: 2,
@@ -1916,7 +2126,7 @@ mod tests {
                     let popup = new_popup(app, NewStage::Browse);
                     popup.dir_query.set("#ro:example.org");
                 },
-                kind: LINE,
+                kind: SEARCH,
                 label: "Search",
                 text: "#ro:example.org",
                 cursor: 15,
@@ -1938,7 +2148,7 @@ mod tests {
                     let popup = new_popup(app, NewStage::Browse);
                     popup.dir_query.set("@bo:example.org");
                 },
-                kind: LINE,
+                kind: SEARCH,
                 label: "Search",
                 text: "@bo:example.org",
                 cursor: 15,
@@ -1958,7 +2168,7 @@ mod tests {
                 setup: |app| {
                     new_popup(app, NewStage::Direct);
                 },
-                kind: LINE,
+                kind: IDENT,
                 label: "User ID",
                 text: "",
                 cursor: 0,
@@ -1971,7 +2181,7 @@ mod tests {
                 setup: |app| {
                     new_popup(app, NewStage::Invite);
                 },
-                kind: LINE,
+                kind: IDENT,
                 label: "User ID",
                 text: "",
                 cursor: 0,
@@ -1983,7 +2193,7 @@ mod tests {
             // With a person picked from the search, Enter takes that person.
             Case {
                 setup: |app| picked_person(new_popup(app, NewStage::Direct)),
-                kind: LINE,
+                kind: IDENT,
                 label: "User ID",
                 text: "@bo",
                 cursor: 3,
@@ -1994,7 +2204,7 @@ mod tests {
             },
             Case {
                 setup: |app| picked_person(new_popup(app, NewStage::Invite)),
-                kind: LINE,
+                kind: IDENT,
                 label: "User ID",
                 text: "@bo",
                 cursor: 3,
@@ -2007,7 +2217,7 @@ mod tests {
                 setup: |app| {
                     new_popup(app, NewStage::Browse).focus = NewPopup::DIR_SEARCH;
                 },
-                kind: LINE,
+                kind: SEARCH,
                 label: "Search",
                 text: "",
                 cursor: 0,
@@ -2020,7 +2230,7 @@ mod tests {
                 setup: |app| {
                     new_popup(app, NewStage::Browse).focus = NewPopup::DIR_SERVER;
                 },
-                kind: LINE,
+                kind: URL,
                 label: "Server",
                 text: "",
                 cursor: 0,
@@ -2035,7 +2245,7 @@ mod tests {
                     popup.focus = NewPopup::TOPIC;
                     popup.error = Some("Give the room a name.".into());
                 },
-                kind: LINE,
+                kind: PROSE,
                 label: "Topic",
                 text: "",
                 cursor: 0,
@@ -2053,7 +2263,7 @@ mod tests {
                     popup.alias.set("lunch");
                     popup.error = Some("That address is taken.".into());
                 },
-                kind: LINE,
+                kind: IDENT,
                 label: "Address",
                 text: "lunch",
                 cursor: 5,
@@ -2068,7 +2278,7 @@ mod tests {
                     popup.name.set("Rats");
                     popup.error = Some("Give the space a name.".into());
                 },
-                kind: LINE,
+                kind: PROSE,
                 label: "Name",
                 text: "Rats",
                 cursor: 4,
@@ -2084,7 +2294,7 @@ mod tests {
                     assert!(popup.preview_has_reason());
                     popup.error = Some("Could not ask to join.".into());
                 },
-                kind: LINE,
+                kind: PROSE,
                 label: "Reason",
                 text: "",
                 cursor: 0,
@@ -2097,7 +2307,7 @@ mod tests {
                 setup: |app| {
                     info(app).editing = Some((InfoRow::Topic, LineEdit::from("old")));
                 },
-                kind: LINE,
+                kind: PROSE,
                 label: "Topic",
                 text: "old",
                 cursor: 3,
@@ -2108,7 +2318,7 @@ mod tests {
             },
             Case {
                 setup: |app| info(app).confirm = Some(Confirm::Leave),
-                kind: LINE,
+                kind: SEARCH,
                 label: "Filter",
                 text: "",
                 cursor: 0,
@@ -2124,7 +2334,7 @@ mod tests {
                     info(app).ban_prompt =
                         Some(BanPrompt::new("@bob:example.org".into(), "Bob".into()));
                 },
-                kind: LINE,
+                kind: PROSE,
                 label: "Reason",
                 text: "",
                 cursor: 0,
@@ -2150,7 +2360,7 @@ mod tests {
                         Some(BanPrompt::new("@bob:example.org".into(), "Bob".into()));
                     app.modal = Some(Modal::UserInfo(Box::new(popup)));
                 },
-                kind: LINE,
+                kind: PROSE,
                 label: "Reason",
                 text: "",
                 cursor: 0,
@@ -2168,7 +2378,7 @@ mod tests {
                     popup.scroll = 1;
                     app.modal = Some(Modal::IgnoredUsers(popup));
                 },
-                kind: LINE,
+                kind: SEARCH,
                 label: "Filter",
                 text: "",
                 cursor: 0,
@@ -2192,7 +2402,7 @@ mod tests {
                     form.error = Some("too long".into());
                     app.modal = Some(Modal::Report(form));
                 },
-                kind: LINE,
+                kind: PROSE,
                 label: "Reason",
                 text: "",
                 cursor: 0,
@@ -2209,7 +2419,7 @@ mod tests {
                         "Bob".into(),
                     )));
                 },
-                kind: LINE,
+                kind: PROSE,
                 label: "Reason",
                 text: "",
                 cursor: 0,
@@ -2230,7 +2440,7 @@ mod tests {
                         ..SessionsPopup::default()
                     })));
                 },
-                kind: LINE,
+                kind: PROSE,
                 label: "Name",
                 text: "laptop",
                 cursor: 6,
@@ -2257,7 +2467,7 @@ mod tests {
                         ..SessionsPopup::default()
                     })));
                 },
-                kind: MASKED,
+                kind: ONEOFF_PW,
                 label: "Password",
                 text: "",
                 cursor: 0,
@@ -2276,7 +2486,7 @@ mod tests {
                     form.error = Some("exists".into());
                     app.modal = keys(KeysStage::Export(form));
                 },
-                kind: LINE,
+                kind: IDENT,
                 label: "File",
                 text: "keys.txt",
                 cursor: 8,
@@ -2295,7 +2505,7 @@ mod tests {
                     form.error = Some("too short".into());
                     app.modal = keys(KeysStage::Export(form));
                 },
-                kind: MASKED,
+                kind: ONEOFF_PW,
                 label: "Passphrase",
                 text: "pass",
                 cursor: 4,
@@ -2313,7 +2523,7 @@ mod tests {
                     form.focus = 2;
                     app.modal = keys(KeysStage::Export(form));
                 },
-                kind: MASKED,
+                kind: ONEOFF_PW,
                 label: "Once more",
                 text: "",
                 cursor: 0,
@@ -2329,7 +2539,7 @@ mod tests {
                     form.error = Some("wrong".into());
                     app.modal = keys(KeysStage::Import(form));
                 },
-                kind: MASKED,
+                kind: ONEOFF_PW,
                 label: "Passphrase",
                 text: "",
                 cursor: 0,
@@ -2343,7 +2553,7 @@ mod tests {
             },
             Case {
                 setup: |app| own_profile(app, OwnProfilePopup::NAME_INPUT),
-                kind: LINE,
+                kind: PROSE,
                 label: "Display name",
                 text: "Me",
                 cursor: 2,
@@ -2357,7 +2567,7 @@ mod tests {
             },
             Case {
                 setup: |app| own_profile(app, OwnProfilePopup::AVATAR_PATH),
-                kind: LINE,
+                kind: IDENT,
                 label: "Avatar file",
                 text: "",
                 cursor: 0,
@@ -2377,7 +2587,7 @@ mod tests {
                         error: Some("Type ENCRYPT".into()),
                     });
                 },
-                kind: LINE,
+                kind: IDENT,
                 label: "Type ENCRYPT",
                 text: "ENC",
                 cursor: 3,
@@ -2401,7 +2611,7 @@ mod tests {
                         picked: None,
                     });
                 },
-                kind: LINE,
+                kind: IDENT,
                 label: "Image path",
                 text: "",
                 cursor: 0,
@@ -2434,7 +2644,7 @@ mod tests {
                         notice: Some("created".into()),
                     });
                 },
-                kind: LINE,
+                kind: IDENT,
                 label: "Address",
                 text: "",
                 cursor: 0,
@@ -2455,7 +2665,7 @@ mod tests {
             },
             Case {
                 setup: |app| poll_form(app, PollFormSlot::Question),
-                kind: LINE,
+                kind: PROSE,
                 label: "Question",
                 text: "Lunch?",
                 cursor: 6,
@@ -2468,7 +2678,7 @@ mod tests {
             },
             Case {
                 setup: |app| poll_form(app, PollFormSlot::Answer(1)),
-                kind: LINE,
+                kind: PROSE,
                 label: "Answer",
                 text: "",
                 cursor: 0,
@@ -2497,7 +2707,7 @@ mod tests {
                         false,
                     )));
                 },
-                kind: LINE,
+                kind: SEARCH,
                 label: "Filter",
                 text: "",
                 cursor: 0,
@@ -2520,7 +2730,7 @@ mod tests {
                     popup.selected = 1;
                     app.modal = Some(Modal::Threads(popup));
                 },
-                kind: LINE,
+                kind: SEARCH,
                 label: "Filter",
                 text: "",
                 cursor: 0,
@@ -2540,7 +2750,7 @@ mod tests {
                     popup.confirm = Some("lunch".into());
                     app.modal = Some(Modal::Keywords(popup));
                 },
-                kind: LINE,
+                kind: IDENT,
                 label: "Keyword",
                 text: "",
                 cursor: 0,
@@ -2563,7 +2773,7 @@ mod tests {
                     form.error = Some("not a time".into());
                     app.modal = Some(Modal::Saved(SavedPopup::form(form)));
                 },
-                kind: LINE,
+                kind: PROSE,
                 label: "Remind at",
                 text: "",
                 cursor: 0,
