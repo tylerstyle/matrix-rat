@@ -1281,6 +1281,28 @@ fn ways_in(app: &App, form: &LoginForm) -> Vec<LoginBtn> {
     ways
 }
 
+/// The line under a homeserver on plain http ([`LoginForm::plain_http`]), in `room`
+/// columns.
+fn plain_http_line(app: &App, form: &LoginForm, room: usize) -> Option<&'static str> {
+    if !form.plain_http() {
+        return None;
+    }
+    // The browser app's page lets no request to such a server out (its content security
+    // policy); a page that came over plain http itself may have its own server there.
+    let (long, short) = if app.platform.is_browser() && form.no_browser.is_none() {
+        (
+            "The browser app can only reach https:// servers.",
+            "Needs an https:// server.",
+        )
+    } else {
+        (
+            "http:// lets others read your password and who you write to.",
+            "Others can read your password.",
+        )
+    };
+    Some(if width(long) <= room { long } else { short })
+}
+
 fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
     if let Some(code) = &mut form.code {
         return super::qr_login::draw(frame, app, area, code);
@@ -1410,7 +1432,13 @@ fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
             .saturating_add(msg_rows)
             .saturating_add(paste_rows)
     {
-        login_short(frame, app, inner, form, wrapped_urgent, wrapped_notes);
+        let plain = plain_http_line(app, form, usize::from(inner.width));
+        let notes = plain
+            .map(|line| (line.to_owned(), Role::Error))
+            .into_iter()
+            .chain(wrapped_notes)
+            .collect();
+        login_short(frame, app, inner, form, wrapped_urgent, notes);
         return;
     }
 
@@ -1506,6 +1534,13 @@ fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
                 app.hits
                     .add(value_rect, HitId::Input(InputTarget::Login(n)));
             }
+        }
+        // In the gap under the homeserver, so that nothing moves while it is typed.
+        if let Some(line) = plain_http_line(app, form, usize::from(inner.width)) {
+            frame.render_widget(
+                Line::from(Span::styled(line, app.theme.style(Role::Error))),
+                row(inner, 2),
+            );
         }
 
         for ((label, slot, action), (at, x)) in ways.into_iter().zip(placed) {
