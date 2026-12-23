@@ -119,6 +119,7 @@ pub fn setup_picture_room(
                 mime: Some("image/jpeg".into()),
                 sticker,
                 blurhash: None,
+                animated: None,
             }),
             ..Message::default()
         };

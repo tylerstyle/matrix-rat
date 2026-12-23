@@ -41,9 +41,10 @@ use zeroize::Zeroizing;
 
 use super::crypto_handle::CryptoHandle;
 use super::dehydrated::{BeforeNewKey, CatchCmd, CatchOutcome, Catcher, Catching, Fetching};
+use super::grant::{self, GrantEnd, GrantStep, GrantSupport};
 use super::recovery::{self, RecoveryKey, RecoveryOutcome};
 use super::{MatrixEvent, WorkerOptions};
-use crate::rt::{self, JoinHandle, JoinSet};
+use crate::rt::{self, AbortHandle, JoinHandle, JoinSet};
 
 // ----- what the UI sees ---------------------------------------------------------------
 
@@ -199,6 +200,15 @@ pub enum DevicesCmd {
         name: String,
         text: Zeroizing<String>,
     },
+    /// Whether this login can add a device with a QR code.
+    GrantSupport { request: u64 },
+    /// Make a QR code that logs in another device, and see that through. One at a time:
+    /// one under way ends.
+    Grant { request: u64 },
+    /// The two digits the other device shows, as the user typed them.
+    GrantDigits { request: u64, digits: u8 },
+    /// End it. (An approval already given in the browser stands.)
+    GrantCancel { request: u64 },
     /// The hint to set up recovery was answered: not offered again on this login.
     DismissRecoveryHint,
     /// The user said the recovery key is saved (or that they have it): the next start
@@ -206,7 +216,8 @@ pub enum DevicesCmd {
     KeyConfirmed,
 }
 
-/// Never prints a password, a passphrase, a path, a name or a recovery key.
+/// Never prints a password, a passphrase, a path, a name, a recovery key or the digits
+/// that let a device in.
 impl std::fmt::Debug for DevicesCmd {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -227,6 +238,10 @@ impl std::fmt::Debug for DevicesCmd {
             }
             Self::Catch { request, command } => write!(f, "Catch({request}, {command:?})"),
             Self::SaveRecoveryKey { request, .. } => write!(f, "SaveRecoveryKey({request})"),
+            Self::GrantSupport { request } => write!(f, "GrantSupport({request})"),
+            Self::Grant { request } => write!(f, "Grant({request})"),
+            Self::GrantDigits { request, .. } => write!(f, "GrantDigits({request})"),
+            Self::GrantCancel { request } => write!(f, "GrantCancel({request})"),
             Self::DismissRecoveryHint => f.write_str("DismissRecoveryHint"),
             Self::KeyConfirmed => f.write_str("KeyConfirmed"),
         }
@@ -308,6 +323,10 @@ pub enum DevicesEvent {
         request: u64,
         result: Result<PathBuf, String>,
     },
+    /// The answer to [`DevicesCmd::GrantSupport`].
+    GrantSupport { request: u64, support: GrantSupport },
+    /// How far the [`DevicesCmd::Grant`] has come.
+    Grant { request: u64, step: GrantStep },
     /// The account has neither recovery nor a key backup, and the hint to set them up
     /// was not put away on this login: the app may offer it. At most once a session.
     RecoveryHint,
@@ -355,6 +374,10 @@ impl std::fmt::Debug for DevicesEvent {
             Self::RecoveryKeySaved { request, result } => {
                 write!(f, "RecoveryKeySaved({request}, ok: {})", result.is_ok())
             }
+            Self::GrantSupport { request, support } => {
+                write!(f, "GrantSupport({request}, {support:?})")
+            }
+            Self::Grant { request, step } => write!(f, "Grant({request}, {step:?})"),
             Self::RecoveryHint => f.write_str("RecoveryHint"),
             Self::KeyUnconfirmed => f.write_str("KeyUnconfirmed"),
         }
@@ -386,6 +409,17 @@ pub struct Devices {
     /// How long one request the popup waits on may take ([`super::requests::STEP`];
     /// shorter in tests). The browser's SDK bounds none of them.
     budget: Duration,
+    /// The device that is being added with a QR code.
+    granting: Option<Granting>,
+    /// How long its code is good for ([`grant::PATIENCE`]; shorter in tests).
+    patience: Duration,
+}
+
+/// An exchange with another device that is under way (or has ended by itself).
+struct Granting {
+    request: u64,
+    task: AbortHandle,
+    digits: UnboundedSender<u8>,
 }
 
 impl Devices {
@@ -402,6 +436,8 @@ impl Devices {
             catcher: None,
             listening: None,
             budget: super::requests::STEP,
+            granting: None,
+            patience: grant::PATIENCE,
         }
     }
 
@@ -690,6 +726,73 @@ impl Devices {
                     None,
                 );
             }
+            DevicesCmd::GrantSupport { request } => {
+                self.spawn_guarded_task(
+                    "devices::grant_support",
+                    async move {
+                        let support = grant::support(&client, budget).await;
+                        send(DevicesEvent::GrantSupport { request, support });
+                    },
+                    move || DevicesEvent::GrantSupport {
+                        request,
+                        support: GrantSupport::Unknown,
+                    },
+                    None,
+                );
+            }
+            DevicesCmd::Grant { request } => {
+                self.stop_granting();
+                let (digits, typed) = unbounded_channel();
+                let patience = self.patience;
+                let task = self.spawn_guarded_task(
+                    "devices::grant",
+                    async move {
+                        let tell = |step| send(DevicesEvent::Grant { request, step });
+                        let end = grant::run(&client, typed, budget, patience, &tell).await;
+                        if end == GrantStep::Done {
+                            tracing::info!("a device was added with a QR code");
+                            // So that the list shows the new device's keys.
+                            if let Some(user) = client.user_id() {
+                                let _ = rt::timeout(
+                                    budget,
+                                    client.encryption().request_user_identity(user),
+                                )
+                                .await;
+                            }
+                        }
+                        tell(end);
+                        refresh.notify_one();
+                    },
+                    move || DevicesEvent::Grant {
+                        request,
+                        step: GrantStep::Ended(GrantEnd::Failed),
+                    },
+                    None,
+                );
+                self.granting = Some(Granting {
+                    request,
+                    task,
+                    digits,
+                });
+            }
+            DevicesCmd::GrantDigits { request, digits } => {
+                if let Some(granting) = &self.granting
+                    && granting.request == request
+                {
+                    let _ = granting.digits.send(digits);
+                }
+            }
+            DevicesCmd::GrantCancel { request } => {
+                if self
+                    .granting
+                    .as_ref()
+                    .is_some_and(|granting| granting.request == request)
+                {
+                    self.stop_granting();
+                    // It may have come in all the same.
+                    refresh.notify_one();
+                }
+            }
             DevicesCmd::DismissRecoveryHint => {
                 self.tasks.spawn(async move {
                     recovery::dismiss_hint(&client).await;
@@ -703,6 +806,25 @@ impl Devices {
         }
     }
 
+    /// A shorter time for the code to be used in.
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(super) fn set_patience(&mut self, patience: Duration) {
+        self.patience = patience;
+    }
+
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(super) fn is_granting(&self) -> bool {
+        self.granting.is_some()
+    }
+
+    /// Drops the exchange with another device, if one is under way: the SDK's future with
+    /// it, wherever it was.
+    fn stop_granting(&mut self) {
+        if let Some(granting) = self.granting.take() {
+            granting.task.abort();
+        }
+    }
+
     /// Spawns a guarded devices request task that emits `on_panic()` (and notifies
     /// `refresh` if provided) when `work` panics (`A4-6`).
     #[cfg(not(target_family = "wasm"))]
@@ -712,7 +834,8 @@ impl Devices {
         work: F,
         on_panic: P,
         refresh_on_panic: Option<Arc<Notify>>,
-    ) where
+    ) -> AbortHandle
+    where
         F: std::future::Future<Output = ()> + Send + 'static,
         P: FnOnce() -> DevicesEvent + Send + 'static,
     {
@@ -725,7 +848,7 @@ impl Devices {
                 }
             })
             .await;
-        });
+        })
     }
 
     #[cfg(target_family = "wasm")]
@@ -735,7 +858,8 @@ impl Devices {
         work: F,
         on_panic: P,
         refresh_on_panic: Option<Arc<Notify>>,
-    ) where
+    ) -> AbortHandle
+    where
         F: std::future::Future<Output = ()> + 'static,
         P: FnOnce() -> DevicesEvent + 'static,
     {
@@ -748,7 +872,7 @@ impl Devices {
                 }
             })
             .await;
-        });
+        })
     }
 
     /// Finds out, once, whether the app may offer to set up recovery: tells it with

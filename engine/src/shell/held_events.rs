@@ -97,6 +97,8 @@ fn snapshot_of(event: &MatrixEvent) -> Option<Snapshot<'_>> {
         | MatrixEvent::Avatar { .. }
         | MatrixEvent::AvatarBytes { .. }
         | MatrixEvent::EmotePicture { .. }
+        | MatrixEvent::Animation { .. }
+        | MatrixEvent::EmoteBytes { .. }
         | MatrixEvent::UploadLimit(_)
         | MatrixEvent::FilesNotSent { .. }
         | MatrixEvent::FilesSent(_)

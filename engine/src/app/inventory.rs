@@ -23,6 +23,7 @@ use crate::details::DetailsPopup;
 use crate::devices::{
     ExportForm, ImportForm, KeysPopup, KeysStage, Rename, SessionStage, SessionsPopup, SignOut,
 };
+use crate::grant::{Grant, Modules, Refusal, Step};
 use crate::input::{
     InputEvent, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -34,8 +35,8 @@ use crate::manage::{
     Stage as NewStage,
 };
 use crate::matrix::{
-    EmoteCatalog, EmotePack, MatrixHandle, RoomMember, SpaceSummary, StickerItem, SyncStatus,
-    VerifyStage, VerifyUpdate,
+    EmoteCatalog, EmotePack, GrantEnd, MatrixHandle, RoomMember, SpaceSummary, StickerItem,
+    SyncStatus, VerifyStage, VerifyUpdate,
 };
 use crate::menu::{self, Run};
 use crate::modal::{
@@ -515,6 +516,7 @@ fn popup_state(app: &App) -> String {
                         SessionStage::List => "List",
                         SessionStage::Rename(_) => "Rename",
                         SessionStage::SignOut(_) => "SignOut",
+                        SessionStage::Grant(_) => "Grant",
                     }
                 ),
                 Modal::Keys(k) => format!(
@@ -608,6 +610,14 @@ fn user_info_base() -> UserInfoPopup {
 
 fn room_info_base() -> InfoPopup {
     InfoPopup::new("!room:example.org", "Room", RoomKind::Room)
+}
+
+/// The sessions popup while a device is added with a QR code, at `step`.
+fn add_device(app: &mut App, step: Step) {
+    app.modal = Some(Modal::Sessions(Box::new(SessionsPopup {
+        stage: SessionStage::Grant(Box::new(Grant::new(Some(1), step))),
+        ..SessionsPopup::default()
+    })));
 }
 
 fn fixtures() -> Vec<Fixture> {
@@ -1140,6 +1150,62 @@ fn fixtures() -> Vec<Fixture> {
             backdrop_ignored: false,
         },
         Fixture {
+            name: "sessions grant asking",
+            setup: |app| add_device(app, Step::Asking),
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "sessions grant refused",
+            setup: |app| add_device(app, Step::Refused(Refusal::KeysMissing)),
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "sessions grant code",
+            setup: |app| add_device(app, Step::Code(Modules::new(&[7; 118]).unwrap())),
+            has_esc_footer: true,
+            backdrop_ignored: true,
+        },
+        Fixture {
+            name: "sessions grant digits",
+            setup: |app| {
+                let mut grant = Grant::new(Some(1), Step::Making);
+                grant.ask_digits();
+                add_device(app, grant.step);
+            },
+            has_esc_footer: true,
+            backdrop_ignored: true,
+        },
+        Fixture {
+            name: "sessions grant approve",
+            setup: |app| {
+                add_device(
+                    app,
+                    Step::Approve {
+                        address: "https://account.example.org/link?code=ABCD-EFGH".into(),
+                        at_login_server: false,
+                        focus: 0,
+                        opened: false,
+                    },
+                );
+            },
+            has_esc_footer: true,
+            backdrop_ignored: true,
+        },
+        Fixture {
+            name: "sessions grant done",
+            setup: |app| add_device(app, Step::Done),
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "sessions grant ended",
+            setup: |app| add_device(app, Step::Ended(GrantEnd::WrongDigits)),
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
             name: "keys status",
             setup: |app| {
                 app.modal = Some(Modal::Keys(Box::new(KeysPopup {
@@ -1512,6 +1578,7 @@ fn fixtures() -> Vec<Fixture> {
                     mime: None,
                     sticker: false,
                     blurhash: None,
+                    animated: None,
                 });
             },
             has_esc_footer: false,
@@ -1590,10 +1657,14 @@ fn every_popup_escape_footer_tap_and_backdrop_agree_and_fit_narrow() {
             }
 
             // 2. Footer Esc tap (wide)
+            // On Browser, the emoji picker renders as the native HTML `#emoji-overlay`
+            // (with its own Done/Cancel button and backdrop scrim instead of a TUI border).
+            let has_tui_esc_footer = fixture.has_esc_footer
+                && !(fixture.name == "emoji picker" && platform.is_browser());
             let mut wide_footer = String::new();
             let mut app_footer = make();
             let term_wide = render(&mut app_footer, 100, 35);
-            if fixture.has_esc_footer {
+            if has_tui_esc_footer {
                 let rect = app_footer
                     .hits
                     .last_rect_of(HitId::PopupEscape)
@@ -1656,7 +1727,7 @@ fn every_popup_escape_footer_tap_and_backdrop_agree_and_fit_narrow() {
             );
 
             // 4. Narrow 40-column screen: the footer's Esc part is drawn and works.
-            if fixture.has_esc_footer {
+            if has_tui_esc_footer {
                 let mut app_narrow = make();
                 let term_narrow = render(&mut app_narrow, 40, 30);
                 let rect = app_narrow
@@ -1952,11 +2023,14 @@ fn every_modal_chord_is_reported_by_app_binds() {
     assert!(poll.binds(ctrl_del));
 
     // Emoji picker (`app.rs`, not `emotes.rs::on_stickers_key`) has no Ctrl-P/Ctrl-N
-    // handler, while line-edit chords like Ctrl-U edit its search query.
-    let emoji = open("emoji picker", Platform::Browser);
+    // handler, while line-edit chords like Ctrl-U edit its search query on Terminal
+    // (on Browser, `#emoji-overlay` owns search editing natively and detaches `#field`).
+    let emoji = open("emoji picker", Platform::Terminal);
     assert!(!emoji.binds(ctrl('p')));
     assert!(!emoji.binds(ctrl('n')));
     assert!(emoji.binds(ctrl('u')));
+    let web_emoji = open("emoji picker", Platform::Browser);
+    assert!(web_emoji.text_focus().is_none());
 }
 
 /// Every popup kind (all `Modal` variants + sub-states, Help, and the Picture viewer)
@@ -1998,6 +2072,13 @@ fn every_popup_draws_non_empty_at_smallest_phone_sizes() {
                 seen_variants.insert(modal_variant(modal));
             }
             let drawn = buffer_lines(&render(&mut app, w, h));
+            if fixture.name == "emoji picker" {
+                // On Browser, `#emoji-overlay` renders natively above `#backdrop`, so
+                // `#term` only emits the dimmed backdrop rather than an ASCII popup box.
+                assert!(app.browser_emoji_open());
+                assert!(!app.backdrop_dim().is_empty());
+                continue;
+            }
             let has_popup_hit = app.hits.rect_of(HitId::PopupEscape).is_some()
                 || app.hits.rect_of(HitId::Menu(0)).is_some()
                 || app
@@ -2027,22 +2108,22 @@ fn every_popup_draws_non_empty_at_smallest_phone_sizes() {
             );
         }
     }
-    // Also verify the emoji picker's touch layout (`coarse_pointer = true`) draws
-    // non-empty at the smallest phone sizes.
+    // Also verify the emoji picker's TUI touch layout (`coarse_pointer = true`) draws
+    // non-empty at the smallest phone sizes (Browser uses the native HTML `#emoji-overlay`).
     let emoji_fixture = fixtures()
         .into_iter()
         .find(|f| f.name == "emoji picker")
         .expect("emoji picker fixture");
     for (w, h) in [(100u16, 8u16), (41, 12), (36, 12)] {
         let mut base = App::demo();
-        base.set_platform(Platform::Browser);
+        base.set_platform(Platform::Terminal);
         base.set_key_bar(true);
         base.coarse_pointer = true;
         base.composer.insert(multi_line_draft);
         let base_lines = buffer_lines(&render(&mut base, w, h));
 
         let mut app = App::demo();
-        app.set_platform(Platform::Browser);
+        app.set_platform(Platform::Terminal);
         app.set_key_bar(true);
         app.coarse_pointer = true;
         app.composer.insert(multi_line_draft);

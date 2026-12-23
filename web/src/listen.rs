@@ -887,6 +887,7 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
                 // its `Blob`s go. A locked screen is no `pagehide`: there it plays on.
                 shell.stop_audio(true);
                 shell.close_video_and_notify(true);
+                shell.clear_emoji();
                 shell.cancel_recording_and_notify();
                 shell.run(Work::FlushDraft);
                 shell.field().wipe_secret();
@@ -1170,6 +1171,24 @@ fn keydown(shell: &Rc<Shell>, event: &KeyboardEvent) {
             }
             crate::video::KeyRoute::Engine => {}
         }
+    }
+    if shell.emoji_interactive() {
+        if target
+            .as_ref()
+            .is_some_and(|t| shell.emoji().is_some_and(|e| e.is_overlay_target(t)))
+        {
+            return;
+        }
+        if key == "Escape" {
+            event.prevent_default();
+            shell.run(Work::EmojiClose);
+            return;
+        }
+        // Always allow Tab to move focus back into `#emoji-overlay` if focus escaped.
+        if key == "Tab" {
+            return;
+        }
+        return;
     }
     // Step 15: keys in the native text field edit natively unless they mean more than
     // editing (Enter, Esc, Tab, Up/Down, PageUp/PageDown, F-keys, app Ctrl/Alt chords,

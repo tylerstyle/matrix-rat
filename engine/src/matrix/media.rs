@@ -24,12 +24,12 @@ use url::Url;
 use super::MatrixEvent;
 use crate::audio::{self, Fetched, TempAudio};
 use crate::files::{self, SaveTo, Saved};
-use crate::images::{
-    self, AVATAR_PIXELS, BROWSER_FULL_PIXELS, BROWSER_THUMBNAIL_PIXELS, FULL_PIXELS, MAX_DOWNLOAD,
-    THUMBNAIL_PIXELS, human_size_down, human_size_up,
-};
 #[cfg(not(target_family = "wasm"))]
-use crate::images::{Decoded, EMOTE_PIXELS};
+use crate::images::Decoded;
+use crate::images::{
+    self, AVATAR_PIXELS, BROWSER_FULL_PIXELS, BROWSER_THUMBNAIL_PIXELS, EMOTE_PIXELS, FULL_PIXELS,
+    MAX_DOWNLOAD, THUMBNAIL_PIXELS, human_size_down, human_size_up,
+};
 use crate::locks::lock_or_recover;
 use crate::model::{Attachment, MediaRef};
 use crate::rt::{self, JoinSet};
@@ -81,7 +81,6 @@ const AVATAR_DOWNLOAD: u64 = if cfg!(target_family = "wasm") {
     2 * 1024 * 1024
 };
 /// Nor is a custom emoji; its thumbnail is a few kB.
-#[cfg(not(target_family = "wasm"))]
 const EMOTE_DOWNLOAD: u64 = 1024 * 1024;
 /// Why a picture is not shown when the details are of no use to the user.
 const FAILED: &str = "could not be loaded";
@@ -256,8 +255,10 @@ pub struct Media {
     busy: Arc<Mutex<HashSet<(String, bool)>>>,
     slots: Arc<Semaphore>,
     avatar_slots: Arc<Semaphore>,
-    #[cfg(not(target_family = "wasm"))]
     emote_slots: Arc<Semaphore>,
+    /// The pictures that move have their own: a still picture never waits for frames.
+    #[cfg(not(target_family = "wasm"))]
+    animation_slots: Arc<Semaphore>,
     /// Shared inflight-byte budget across browser in-memory downloads (pictures, saves,
     /// audio, video, and cross-boundary forwards) so concurrent transfers cannot stack
     /// past the phone memory envelope. `None` on native terminals outside tests.
@@ -299,8 +300,9 @@ impl Media {
             busy: Arc::default(),
             slots: Arc::new(Semaphore::new(PARALLEL)),
             avatar_slots: Arc::new(Semaphore::new(2)),
-            #[cfg(not(target_family = "wasm"))]
             emote_slots: Arc::new(Semaphore::new(2)),
+            #[cfg(not(target_family = "wasm"))]
+            animation_slots: Arc::new(Semaphore::new(images::ANIMATIONS_AT_ONCE)),
             inflight_budget,
             save_slot: Arc::new(Semaphore::new(1)),
             fetches: Mutex::default(),
@@ -506,53 +508,99 @@ impl Media {
         });
     }
 
-    /// Fetches the picture of a custom emoji as a small thumbnail; the outcome arrives as
-    /// [`MatrixEvent::EmotePicture`]. `url` is its `mxc://` address, from a message or a
-    /// reaction: anything else is refused without a request. On the browser, custom emoji
-    /// are never decoded in Rust wasm (they render by shortcode; `ImageStore::emote_pictures`
-    /// is false), so any stray request fails cleanly without invoking `image::decode`.
-    pub fn fetch_emote(&self, url: String) {
+    /// Fetches the whole file of a picture that moves and prepares its frames; the outcome
+    /// arrives as [`MatrixEvent::Animation`], always: the app counts what is on its way.
+    /// The still picture was fetched before, on its own.
+    pub fn fetch_animation(
+        &self,
+        key: String,
+        media: MediaRef,
+        size: Option<u64>,
+        viewer: bool,
+        job: images::Job,
+    ) {
+        let answer = move |events: &crate::matrix::MatrixEventTx, key, result| {
+            let _ = events.send(MatrixEvent::Animation {
+                key,
+                viewer,
+                job,
+                result,
+            });
+        };
+        // The browser plays by its own decoder.
         #[cfg(target_family = "wasm")]
         {
+            let _ = (media, size);
+            answer(&self.events, key, Err(images::Refused::Failed));
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let client = self.client.clone();
+            let events = self.events.clone();
+            let slots = self.animation_slots.clone();
+            let mut fetches = lock_or_recover(&self.fetches);
+            while fetches.try_join_next().is_some() {}
+            let key_fail = key.clone();
+            let events_fail = events.clone();
+            fetches.spawn(async move {
+                crate::reply_guard::run_or_reply_on_panic(
+                    "media::animation",
+                    async move {
+                        let result = async {
+                            let _slot =
+                                slots.acquire().await.map_err(|_| images::Refused::Failed)?;
+                            load_animation(&client, &media, size, job).await
+                        }
+                        .await;
+                        answer(&events, key, result.map(Box::new));
+                    },
+                    move || answer(&events_fail, key_fail, Err(images::Refused::Failed)),
+                )
+                .await;
+            });
+        }
+    }
+
+    /// Fetches the picture of a custom emoji as a small thumbnail; the outcome arrives as
+    /// [`MatrixEvent::EmotePicture`] on native terminals, or [`MatrixEvent::EmoteBytes`]
+    /// on the browser (header-checked compressed bytes decoded natively by the browser's
+    /// `<img>`, never by Rust pixel decoders in wasm). `url` is its `mxc://` address, from
+    /// a message, reaction, or pack: anything else is refused without a request.
+    pub fn fetch_emote(&self, url: String) {
+        if !super::is_valid_mxc(&url) {
             let _ = self.events.send(MatrixEvent::EmotePicture {
                 url,
                 result: Err(FAILED.to_owned()),
             });
+            return;
         }
-        #[cfg(not(target_family = "wasm"))]
-        {
-            if !super::is_valid_mxc(&url) {
-                let _ = self.events.send(MatrixEvent::EmotePicture {
-                    url,
-                    result: Err(FAILED.to_owned()),
-                });
-                return;
-            }
-            let id = (format!("emote {url}"), false);
-            if !lock_or_recover(&self.busy).insert(id.clone()) {
-                return;
-            }
-            let client = self.client.clone();
-            let events = self.events.clone();
-            let busy = self.busy.clone();
-            // Their own budget, like room pictures: a screen of new emoji must not hold up
-            // the pictures in the chat or the room list.
-            let slots = self.emote_slots.clone();
-            let mut fetches = lock_or_recover(&self.fetches);
-            while fetches.try_join_next().is_some() {}
-            let url_fail = url.clone();
-            let events_fail = events.clone();
-            fetches.spawn(async move {
-                crate::reply_guard::run_or_reply_on_panic(
-                    "media::emote",
-                    async move {
-                        let busy_guard = crate::reply_guard::ReplyOnDrop::new({
-                            let busy = busy.clone();
-                            let id = id.clone();
-                            move || {
-                                lock_or_recover(&busy).remove(&id);
-                            }
-                        });
+        let id = (format!("emote {url}"), false);
+        if !lock_or_recover(&self.busy).insert(id.clone()) {
+            return;
+        }
+        let client = self.client.clone();
+        let events = self.events.clone();
+        let busy = self.busy.clone();
+        // Their own budget, like room pictures: a screen of new emoji must not hold up
+        // the pictures in the chat or the room list.
+        let slots = self.emote_slots.clone();
+        let mut fetches = lock_or_recover(&self.fetches);
+        while fetches.try_join_next().is_some() {}
+        let url_fail = url.clone();
+        let events_fail = events.clone();
+        fetches.spawn(async move {
+            crate::reply_guard::run_or_reply_on_panic(
+                "media::emote",
+                async move {
+                    let busy_guard = crate::reply_guard::ReplyOnDrop::new({
+                        let busy = busy.clone();
+                        let id = id.clone();
+                        move || {
+                            lock_or_recover(&busy).remove(&id);
+                        }
+                    });
+                    #[cfg(not(target_family = "wasm"))]
+                    let event = {
                         let result = async {
                             let _slot = slots.acquire().await.map_err(|_| FAILED.to_owned())?;
                             match rt::timeout(AVATAR_TIMEOUT, load_emote(&client, &url)).await {
@@ -561,19 +609,45 @@ impl Media {
                             }
                         }
                         .await;
-                        drop(busy_guard);
-                        let _ = events.send(MatrixEvent::EmotePicture { url, result });
-                    },
-                    move || {
-                        let _ = events_fail.send(MatrixEvent::EmotePicture {
-                            url: url_fail,
-                            result: Err(FAILED.to_owned()),
-                        });
-                    },
-                )
-                .await;
-            });
-        }
+                        MatrixEvent::EmotePicture { url, result }
+                    };
+                    #[cfg(target_family = "wasm")]
+                    let event = {
+                        let loaded = async {
+                            let _slot = slots.acquire().await.map_err(|_| FAILED.to_owned())?;
+                            match rt::timeout(AVATAR_TIMEOUT, load_emote_browser(&client, &url))
+                                .await
+                            {
+                                Ok(result) => result,
+                                Err(_) => Err(FAILED.to_owned()),
+                            }
+                        }
+                        .await;
+                        match loaded {
+                            Ok(payload) => MatrixEvent::EmoteBytes {
+                                url,
+                                bytes: payload.bytes,
+                                mime: payload.mime,
+                                original: payload.original,
+                            },
+                            Err(reason) => MatrixEvent::EmotePicture {
+                                url,
+                                result: Err(reason),
+                            },
+                        }
+                    };
+                    drop(busy_guard);
+                    let _ = events.send(event);
+                },
+                move || {
+                    let _ = events_fail.send(MatrixEvent::EmotePicture {
+                        url: url_fail,
+                        result: Err(FAILED.to_owned()),
+                    });
+                },
+            )
+            .await;
+        });
     }
 
     /// Downloads a file (decrypting it if needed) and either writes it into a folder
@@ -1514,6 +1588,47 @@ async fn load(
         })?
 }
 
+/// The frames of a picture that moves, from its whole file: a preview made by the sender
+/// or the server stands still.
+#[cfg(not(target_family = "wasm"))]
+async fn load_animation(
+    client: &Client,
+    media: &MediaRef,
+    size: Option<u64>,
+    job: images::Job,
+) -> Result<images::Animation, images::Refused> {
+    let mut deadline = TimeoutBudget::new(TIMEOUT);
+    let bytes = match get_timed_budgeted(
+        client,
+        &media.full,
+        None,
+        MAX_DOWNLOAD,
+        size,
+        MAX_DOWNLOAD,
+        None,
+        &mut deadline,
+    )
+    .await
+    {
+        TimedGet::Ok(bytes) => bytes,
+        TimedGet::Refused(Refused::TooLarge(_)) => return Err(images::Refused::TooMuch),
+        TimedGet::Refused(_) | TimedGet::TimedOut | TimedGet::Busy => {
+            return Err(images::Refused::Failed);
+        }
+    };
+    // It has a limit of its own (`images::animation`), so it ends if nobody waits.
+    deadline
+        .run(tokio::task::spawn_blocking(move || {
+            images::prepare_animation(&bytes, job)
+        }))
+        .await
+        .map_err(|()| images::Refused::Failed)?
+        .map_err(|err| {
+            tracing::warn!(why = %crate::logsafe::kind(&err), "animation decoder crashed");
+            images::Refused::Failed
+        })?
+}
+
 #[cfg(target_family = "wasm")]
 struct BrowserImagePayload {
     bytes: Vec<u8>,
@@ -1607,24 +1722,39 @@ async fn load_avatar_browser(client: &Client, url: &str) -> Result<BrowserAvatar
     validate_browser_avatar(bytes)
 }
 
+/// Downloads a custom emoji thumbnail (scaled rather than cropped so a wide one stays
+/// whole), falling back to the file itself under [`EMOTE_DOWNLOAD`] where the server has
+/// none.
+async fn download_emote_bytes(client: &Client, url: &str) -> Result<Vec<u8>, String> {
+    let source = MediaSource::Plain(<&MxcUri>::from(url).to_owned());
+    let thumb = Some(Thumb::scale(EMOTE_PIXELS));
+    match get(client, &source, thumb, EMOTE_DOWNLOAD).await {
+        Ok(bytes) => Ok(bytes),
+        Err(refused @ (Refused::TooLarge(_) | Refused::LargerThanDeclared { .. })) => {
+            Err(refused.reason())
+        }
+        Err(Refused::Failed | Refused::Busy) => get(client, &source, None, EMOTE_DOWNLOAD)
+            .await
+            .map_err(|refused| refused.reason()),
+    }
+}
+
 /// A custom emoji: a thumbnail from the server, scaled rather than cut so a wide one
 /// stays whole; the file itself (under the same limit) where the server has none.
 #[cfg(not(target_family = "wasm"))]
 async fn load_emote(client: &Client, url: &str) -> Result<Decoded, String> {
-    let source = MediaSource::Plain(<&MxcUri>::from(url).to_owned());
-    let thumb = Some(Thumb::scale(EMOTE_PIXELS));
-    let bytes = match get(client, &source, thumb, EMOTE_DOWNLOAD).await {
-        Ok(bytes) => bytes,
-        Err(refused @ (Refused::TooLarge(_) | Refused::LargerThanDeclared { .. })) => {
-            return Err(refused.reason());
-        }
-        Err(Refused::Failed | Refused::Busy) => get(client, &source, None, EMOTE_DOWNLOAD)
-            .await
-            .map_err(|refused| refused.reason())?,
-    };
+    let bytes = download_emote_bytes(client, url).await?;
     tokio::task::spawn_blocking(move || images::decode(&bytes, EMOTE_PIXELS))
         .await
         .map_err(|_| FAILED.to_owned())?
+}
+
+/// Browser custom emoji fetch: verifies only the image header (`imagesize`, no Rust pixel
+/// decode) so the browser decodes compressed bytes natively off wasm linear memory.
+#[cfg(target_family = "wasm")]
+async fn load_emote_browser(client: &Client, url: &str) -> Result<BrowserAvatarPayload, String> {
+    let bytes = download_emote_bytes(client, url).await?;
+    validate_browser_avatar(bytes)
 }
 
 /// Why a download was given up.
@@ -4893,6 +5023,89 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// The frames of a picture that moves come from its whole file, whatever preview there
+    /// is; and there is an answer to every request, as the app counts what is on its way.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn frames_are_made_from_the_whole_file_and_every_request_is_answered() {
+        use crate::images::testing::{kitty, kitty_that_plays};
+        use crate::images::{Job, Refused};
+
+        let gif = crate::images::demo::demo_animation(crate::model::DEMO_ANIMATION);
+        let client = serve_with(Arc::default(), gif).await;
+        let (events, mut answers) = crate::matrix::matrix_event_channel();
+        let media = Media::new(client, events);
+        let file = |url: &str, preview: Option<&str>| MediaRef {
+            full: MediaSource::Plain(url.into()),
+            thumbnail: preview.map(|url| (MediaSource::Plain(url.into()), None)),
+        };
+        let plays = Job {
+            id: 7,
+            size: (24, 8),
+            graphics: kitty_that_plays(),
+        };
+        let cannot = Job {
+            graphics: kitty(),
+            ..plays
+        };
+        let whole = "mxc://example.org/secret";
+        let mut asked = Vec::new();
+        for (key, media_ref, viewer, job, expected) in [
+            // The preview would stand still (and is not there).
+            (
+                "gif",
+                file(whole, Some("mxc://example.org/missing")),
+                false,
+                plays,
+                Ok(24),
+            ),
+            ("viewer", file(whole, None), true, plays, Ok(24)),
+            (
+                "missing",
+                file("mxc://example.org/missing", None),
+                false,
+                plays,
+                Err(Refused::Failed),
+            ),
+            (
+                "no picture",
+                file("mxc://example.org/small", None),
+                false,
+                plays,
+                Err(Refused::Failed),
+            ),
+            (
+                "elsewhere",
+                file(whole, None),
+                false,
+                cannot,
+                Err(Refused::Failed),
+            ),
+        ] {
+            media.fetch_animation(key.to_owned(), media_ref, None, viewer, job);
+            asked.push((key, viewer, job, expected));
+        }
+        for _ in 0..asked.len() {
+            let answer = tokio::time::timeout(Duration::from_secs(30), answers.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let MatrixEvent::Animation {
+                key,
+                viewer,
+                job,
+                result,
+            } = answer
+            else {
+                panic!("{}", answer.describe());
+            };
+            let at = asked.iter().position(|(asked, ..)| *asked == key).unwrap();
+            let (_, for_viewer, for_job, expected) = asked.remove(at);
+            assert_eq!((viewer, job), (for_viewer, for_job), "{key}");
+            let frames = result.map(|animation| animation.frame_count());
+            assert_eq!(frames, expected, "{key}");
+        }
+    }
+
     /// A panic while a lock of `Media` was held (a decoder's, say) used to make every
     /// later fetch panic on the poisoned lock: no picture, avatar or sound loaded again.
     #[tokio::test(flavor = "multi_thread")]
@@ -6288,6 +6501,7 @@ mod tests {
                 .unwrap();
             let file_name = format!("enc-original-{tag}.png");
             alice.handle.send(MatrixCmd::SendFiles {
+                metadata: crate::picture_metadata::Metadata::Keep,
                 send: 1,
                 room_id: room_id.clone(),
                 files: vec![

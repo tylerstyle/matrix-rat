@@ -3,15 +3,15 @@ source: engine/src/ui/mod.rs
 expression: speed_v
 ---
 " ╭ Settings ──────────────────────╮ "
-"╭│     ◂ 👋 Default ▸           ▲ │╮" Hidden by multi-width symbols: [(10, " ")]
-"││   Big emoji             ● on   ││"
-"││ Behaviour                      ││"
+"╭│ Behaviour                    ▲ │╮"
 "││   Esc closes the chat   ● on   ││"
 "││   Enter on phones              ││"
 "││     ◂ new line ▸               ││"
 "││   Typing notices        ● on   ││"
 "││   Read receipts         ● on   ││"
 "││   Read markers          ● on   ││"
+"││   Remove picture metadata      ││"
+"││     ○ off                      ││"
 "││   Notifications                ││"
 "││     ○ off   Allow              ││"
 "││   Notifications when closed    ││"

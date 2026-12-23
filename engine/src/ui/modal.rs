@@ -508,6 +508,7 @@ fn setting_status_text_role(
         | Setting::DateStyle
         | Setting::SkinTone
         | Setting::BigEmoji
+        | Setting::AnimatedImages
         | Setting::PhoneEnter
         | Setting::Mouse
         | Setting::EscClosesChat
@@ -515,6 +516,7 @@ fn setting_status_text_role(
         | Setting::TypingNotices
         | Setting::ReadReceipts
         | Setting::ReadMarkers
+        | Setting::RemovePictureMetadata
         | Setting::SearchHistory
         | Setting::DoNotDisturb
         | Setting::WindowTitle
@@ -558,6 +560,7 @@ fn push_setting_visuals(
         | Setting::LinkPreviews
         | Setting::DateStyle
         | Setting::SkinTone
+        | Setting::AnimatedImages
         | Setting::PhoneEnter => {
             if label_fits && 4 + width(&value) <= widths.inline_room {
                 out.push(SettingVisual::Inline { index, setting });
@@ -599,6 +602,7 @@ fn push_setting_visuals(
         | Setting::DoNotDisturb
         | Setting::WindowTitle
         | Setting::ReadMarkers
+        | Setting::RemovePictureMetadata
         | Setting::SearchHistory
         | Setting::RoomPreviews
         | Setting::BigEmoji
@@ -1040,6 +1044,7 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
                     | Setting::LinkPreviews
                     | Setting::DateStyle
                     | Setting::SkinTone
+                    | Setting::AnimatedImages
                     | Setting::PhoneEnter => {
                         spans.extend(cycle_spans(
                             app,
@@ -1076,6 +1081,7 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
                     | Setting::DoNotDisturb
                     | Setting::WindowTitle
                     | Setting::ReadMarkers
+                    | Setting::RemovePictureMetadata
                     | Setting::SearchHistory
                     | Setting::RoomPreviews
                     | Setting::BigEmoji
@@ -2056,6 +2062,27 @@ pub(crate) fn category_bar_layout(
 }
 
 fn emoji(frame: &mut Frame, app: &mut App, area: Rect, picker: &mut EmojiPicker) {
+    // On the browser, the native HTML `#emoji-overlay` replaces the ASCII box; keep the
+    // dimmed backdrop, swallow clicks outside, and request only the custom pack pictures
+    // reported as visible (or near view) by the browser DOM.
+    if app.platform.is_browser() {
+        super::dim_backdrop(frame, app, area, None);
+        app.hits.add(area, HitId::Backdrop);
+        if let Some(visible) = &picker.browser_visible_emotes {
+            app.images.request_emotes(
+                visible
+                    .iter()
+                    .take(crate::modal::MAX_BROWSER_PICKER_EMOTE_REQUESTS)
+                    .filter_map(|&idx| {
+                        let Pick::Custom(at) = picker.results.get(idx).copied()? else {
+                            return None;
+                        };
+                        Some(picker.custom.get(at)?.url.as_str())
+                    }),
+            );
+        }
+        return;
+    }
     // Sits above the composer's right end, next to the button that opens it.
     // Clean Option A top-tab TUI: keeps 55×16 cap on desktop and fits 80×24 with its hint
     // line, with underline active tabs, hairline rule, continuous sectioned grid, per-pack

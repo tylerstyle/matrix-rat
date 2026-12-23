@@ -30,15 +30,16 @@ use tokio::sync::mpsc::UnboundedSender;
 #[cfg(test)]
 use super::BROWSER_FULL_PIXELS;
 use super::blurhash::Previews;
+use super::demo::demo_still;
 use super::halfblocks::HalfblockGrid;
 use super::{
     BROWSER_MAX_DECODE_SIDE, BROWSER_THUMBNAIL_PIXELS, BlurHash, DecodeLimits, Decoded,
     EMOTE_IN_FLIGHT, Graphics, MAX_COLS, MAX_ROWS, Pixels, Protocol, Request, STICKER_MAX_CELLS,
     Slot, THUMBNAIL_PIXELS, UNKNOWN_CELLS, browser_bitmap_target, browser_skip_download_reason,
-    demo_picture, fit_cells, inline_limit,
+    fit_cells, inline_limit,
 };
 use crate::app::OsRequest;
-use crate::model::{DEMO_IMAGE, ImageInfo, ImageSource};
+use crate::model::{ImageInfo, ImageSource};
 use crate::platform::Platform;
 use crate::time::Instant;
 
@@ -86,10 +87,12 @@ const AVATAR_DIRECT_MAX_SIDE: u32 = 512;
 const AVATAR_SIZES: usize = 3;
 /// Custom emoji pictures kept natively, and the memory they may take together with what
 /// was made of them for the terminal: 128 of the largest (128x128), or all 256 of the
-/// usual smaller ones. Those on screen always stay. Custom emoji are kitty-only
-/// (`emote_pictures()` is false in the browser).
+/// usual smaller ones. Those on screen always stay.
 const EMOTE_ENTRIES: usize = 256;
 const EMOTE_BYTES: usize = 8 * 1024 * 1024;
+/// Compressed-byte budget for browser custom emoji held in wasm memory (`emote_bytes_by_id`).
+const BROWSER_EMOTE_ENTRIES: usize = 256;
+const BROWSER_EMOTE_BYTES: usize = 16 * 1024 * 1024;
 /// Sizes remembered for pictures whose message did not state one.
 const LEARNED_ENTRIES: usize = 4096;
 /// A request the worker never answered (it restarted) may be made again after this.
@@ -107,7 +110,14 @@ const BROWSER_AVATAR_RETRY_MAX: Duration = Duration::from_secs(60);
 /// supports it. Covers inline photos (typically ~50k-100k px) over SSH while leaving tiny
 /// 1-2 cell avatars/emotes uncompressed where zlib overhead is not worth it.
 #[cfg(any(not(target_family = "wasm"), test))]
-const COMPRESS_ABOVE: u32 = 16 * 1024;
+pub(super) const COMPRESS_ABOVE: u32 = 16 * 1024;
+
+mod playing;
+
+pub use playing::MotionBadge;
+use playing::Playing;
+#[cfg(not(target_family = "wasm"))]
+pub use playing::{AT_ONCE as ANIMATIONS_AT_ONCE, MOST as ANIMATIONS_MOST};
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -123,7 +133,7 @@ pub struct Encoded {
     pub size: (u16, u16),
     pub protocol: SlicedProtocol,
     /// The id the terminal knows the picture by (kitty only).
-    kitty_id: Option<u32>,
+    pub(super) kitty_id: Option<u32>,
     /// The terminal has received it. Until then the picture travels inside the first
     /// cell it is drawn into, and is lost if something else is drawn over that cell.
     pub shown: bool,
@@ -131,6 +141,49 @@ pub struct Encoded {
     /// The frame it was last drawn in. A room picture keeps one for each size it is
     /// drawn at; one drawn in the current frame or the one before stays.
     drawn: u64,
+}
+
+/// The pixels that `size` cells cover.
+#[cfg(not(target_family = "wasm"))]
+pub(super) fn pixels_of_cells(size: (u16, u16), font: (u16, u16)) -> (u32, u32) {
+    let pixels = |cells: u16, cell: u16| u32::from(cells) * u32::from(cell);
+    (pixels(size.0, font.0), pixels(size.1, font.1))
+}
+
+/// `picture` scaled to fit into `pixels`, and padded with transparency to be exactly as
+/// large.
+#[cfg(not(target_family = "wasm"))]
+pub(super) fn fit_to_pixels(picture: &DynamicImage, pixels: (u32, u32)) -> DynamicImage {
+    let side = |pixels: u32| u16::try_from(pixels).unwrap_or(u16::MAX);
+    Resize::Fit(Some(FilterType::Triangle)).resize(
+        picture,
+        FontSize::new(1, 1),
+        Size::new(side(pixels.0), side(pixels.1)),
+        None,
+    )
+}
+
+/// What kitty's protocol sends for a picture that has the shape of its cells (see
+/// [`fit_to_pixels`]): their pixels, or fewer, for the terminal to scale up.
+#[cfg(not(target_family = "wasm"))]
+pub(super) fn encode_fitted(
+    fitted: DynamicImage,
+    size: (u16, u16),
+    kitty_id: u32,
+    compress: bool,
+) -> Option<Encoded> {
+    let compress = compress && fitted.width() * fitted.height() > COMPRESS_ABOVE;
+    let bytes = fitted.as_bytes().len() / 3 * 4;
+    let cells = Size::new(size.0, size.1);
+    let kitty = Kitty::new(fitted, cells, kitty_id, false, compress, false).ok()?;
+    Some(Encoded {
+        size,
+        protocol: SlicedProtocol::Kitty(kitty),
+        kitty_id: Some(kitty_id),
+        shown: false,
+        bytes,
+        drawn: 0,
+    })
 }
 
 /// Turns pixels into what the terminal draws. `None` if pictures are off or the
@@ -142,26 +195,13 @@ fn encode(
     graphics: Graphics,
     kitty_id: u32,
 ) -> Option<Encoded> {
-    let cells = Size::new(size.0, size.1);
     match graphics.protocol? {
-        Protocol::Kitty { compress } => {
-            let font = FontSize::new(graphics.font.0, graphics.font.1);
-            // Exactly as many pixels as the cells cover, padded with transparency.
-            let fitted = Resize::Fit(Some(FilterType::Triangle)).resize(pixels, font, cells, None);
-            let compress = compress && fitted.width() * fitted.height() > COMPRESS_ABOVE;
-            let bytes = fitted.as_bytes().len() / 3 * 4;
-            let kitty = Kitty::new(fitted, cells, kitty_id, false, compress, false).ok()?;
-            Some(Encoded {
-                size,
-                protocol: SlicedProtocol::Kitty(kitty),
-                kitty_id: Some(kitty_id),
-                shown: false,
-                bytes,
-                drawn: 0,
-            })
+        Protocol::Kitty { compress, .. } => {
+            let fitted = fit_to_pixels(pixels, pixels_of_cells(size, graphics.font));
+            encode_fitted(fitted, size, kitty_id, compress)
         }
         Protocol::Halfblocks => {
-            let halfblocks = Halfblocks::new(pixels.clone(), cells).ok()?;
+            let halfblocks = Halfblocks::new(pixels.clone(), Size::new(size.0, size.1)).ok()?;
             Some(Encoded {
                 size,
                 protocol: SlicedProtocol::Halfblocks(halfblocks),
@@ -400,13 +440,22 @@ pub enum ViewerContent<'a> {
     Ready(&'a mut Encoded),
 }
 
-/// A viewer encoding finished on another thread. The terminal's alone: the browser
-/// has no thread to encode on (`App::start_images` is the terminal's).
+/// A viewer encoding (or a demo's animation) finished on another thread. The terminal's
+/// alone: the browser has no thread to encode on (`App::start_images` is the terminal's).
 #[cfg(any(not(target_family = "wasm"), test))]
-pub struct EncodeDone {
-    key: String,
-    size: (u16, u16),
-    encoded: Option<Encoded>,
+pub enum EncodeDone {
+    Viewer {
+        key: String,
+        size: (u16, u16),
+        encoded: Option<Encoded>,
+    },
+    /// The frames of one of the demo's pictures: others come from the worker.
+    Animation {
+        key: String,
+        viewer: bool,
+        job: super::Job,
+        result: Result<Box<super::Animation>, super::Refused>,
+    },
 }
 
 /// Which picture a pending transmission belongs to.
@@ -480,11 +529,12 @@ struct BrowserAvatarRetry {
 }
 
 /// Shape of an avatar picture in the browser overlay: users are circular, rooms and
-/// spaces are rounded squares.
+/// spaces are rounded squares, and custom emoji stay square with `object-fit: contain`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AvatarKind {
     User,
     Room,
+    Emote,
 }
 
 impl AvatarKind {
@@ -515,6 +565,9 @@ pub struct PicturePlacement {
     pub skip: u16,
     pub total_rows: u16,
     pub kind: PictureKind,
+    /// The picture moves, and is to play here: off, it is shown still. Set only once the
+    /// shell says that it can play pictures ([`ImageStore::set_browser_animations`]).
+    pub plays: bool,
 }
 
 #[cfg(test)]
@@ -718,6 +771,14 @@ pub struct ImageStore {
     /// Custom emoji pictures by their `mxc://` address, with a limit of their own.
     emotes: HashMap<String, Small>,
     emote_requests: Vec<String>,
+    /// Active compressed browser custom emoji bytes indexed by opaque `id` (from the same
+    /// monotonic generator as `avatar_bytes_by_id` so IDs never collide).
+    emote_bytes_by_id: HashMap<u64, BrowserAvatar>,
+    /// Running byte total across [`Self::emote_bytes_by_id`] for [`BROWSER_EMOTE_BYTES`].
+    emote_bytes_total: usize,
+    /// In-flight browser `DownscaleAvatar` requests (`id -> mxc:// url`) for oversized,
+    /// padded (`> AVATAR_REENCODE_BYTES`), or animated custom emoji.
+    pending_emote_rescales: HashMap<u64, String>,
     /// Changes when a custom emoji's picture arrives or goes: the lines it is in are
     /// laid out again, with two cells for it or with its name.
     pub emote_rev: u64,
@@ -750,6 +811,8 @@ pub struct ImageStore {
     bitmap_requests: Vec<OsRequest>,
     /// Blurred previews of pictures that are not there yet, those drawn last.
     previews: Previews,
+    /// The pictures that move.
+    playing: Playing,
 }
 
 impl std::fmt::Debug for ImageStore {
@@ -809,6 +872,9 @@ impl ImageStore {
             browser_metrics: None,
             emotes: HashMap::new(),
             emote_requests: Vec::new(),
+            emote_bytes_by_id: HashMap::new(),
+            emote_bytes_total: 0,
+            pending_emote_rescales: HashMap::new(),
             emote_rev: 0,
             emotes_painted_over: Vec::new(),
             redraw: false,
@@ -825,6 +891,7 @@ impl ImageStore {
             busy_picture_retries: HashMap::new(),
             bitmap_requests: Vec::new(),
             previews: Previews::default(),
+            playing: Playing::default(),
         }
     }
 
@@ -988,6 +1055,25 @@ impl ImageStore {
         self.avatar_bytes_total = 0;
     }
 
+    fn insert_browser_emote(&mut self, id: u64, emote: BrowserAvatar) {
+        let added = emote.bytes.len();
+        if let Some(prev) = self.emote_bytes_by_id.insert(id, emote) {
+            self.emote_bytes_total = self.emote_bytes_total.saturating_sub(prev.bytes.len());
+        }
+        self.emote_bytes_total = self.emote_bytes_total.saturating_add(added);
+    }
+
+    fn remove_browser_emote(&mut self, id: u64) {
+        if let Some(prev) = self.emote_bytes_by_id.remove(&id) {
+            self.emote_bytes_total = self.emote_bytes_total.saturating_sub(prev.bytes.len());
+        }
+    }
+
+    fn clear_browser_emotes(&mut self) {
+        self.emote_bytes_by_id.clear();
+        self.emote_bytes_total = 0;
+    }
+
     /// Limits how many inline pictures may be encoded in a single frame (`None` for
     /// unlimited, the terminal default).
     pub fn set_encode_budget(&mut self, budget: Option<usize>) {
@@ -1003,6 +1089,8 @@ impl ImageStore {
             if !platform.is_browser() {
                 self.clear_browser_avatars();
                 self.pending_avatar_rescales.clear();
+                self.clear_browser_emotes();
+                self.pending_emote_rescales.clear();
                 self.bitmap_requests
                     .retain(|req| !matches!(req, OsRequest::DownscaleAvatar { .. }));
                 self.avatar_placements.clear();
@@ -1071,6 +1159,7 @@ impl ImageStore {
     // ----- frames --------------------------------------------------------------------
 
     pub fn begin_frame(&mut self) {
+        self.settle_motions();
         self.frame += 1;
         self.animating = false;
         self.unverified.clear();
@@ -1116,7 +1205,7 @@ impl ImageStore {
                 retry_due = true;
             }
         }
-        self.animating || retry_due
+        self.animating || retry_due || self.playing.due(self.frame)
     }
 
     /// The current frame of the loading indicator; calling this means it is on screen.
@@ -1170,8 +1259,8 @@ impl ImageStore {
         }
         match &info.source {
             ImageSource::Demo => {
-                let (width, height) = info.dimensions.unwrap_or(THUMBNAIL_PIXELS);
-                let pixels = Arc::new(demo_picture(width, height));
+                let size = info.dimensions.unwrap_or(THUMBNAIL_PIXELS);
+                let pixels = Arc::new(demo_still(&info.key, size));
                 self.insert(
                     &info.key,
                     State::Ready {
@@ -1315,8 +1404,11 @@ impl ImageStore {
         self.busy_picture_retries.clear();
         self.emotes.clear();
         self.emote_requests.clear();
+        self.clear_browser_emotes();
+        self.pending_emote_rescales.clear();
         self.emotes_painted_over.clear();
         self.previews.clear();
+        self.playing.clear();
         self.layout_rev += 1;
         self.emote_rev += 1;
     }
@@ -1646,19 +1738,25 @@ impl ImageStore {
         )
     }
 
-    /// Records that the browser could not create or paint a `<canvas>` for `id`: drops it
-    /// from the current frame's placements and suppresses placement with per-picture
-    /// exponential backoff (`1 s` -> `60 s`) so the coloured initial tile stays visible
-    /// instead of blinking every second.
+    /// Records that the browser could not create or paint a `<canvas>` / `<img>` for `id`:
+    /// drops it from the current frame's placements and suppresses placement with per-picture
+    /// exponential backoff (`1 s` -> `60 s`) so the coloured initial tile or `:shortcode:`
+    /// fallback stays visible instead of blinking every second.
     pub fn on_browser_avatar_failed(&mut self, id: u64) {
         self.record_avatar_failure_at(id, Instant::now());
+        if self.emote_bytes_by_id.contains_key(&id) {
+            self.emote_rev += 1;
+        }
     }
 
-    /// Records that the browser successfully synced `<canvas>` placement(s) for `id`,
-    /// resetting any retry backoff accumulated from earlier failures.
+    /// Records that the browser successfully synced `<canvas>` / `<img>` placement(s) for
+    /// `id`, resetting any retry backoff accumulated from earlier failures.
     pub fn on_browser_avatar_succeeded(&mut self, id: u64) {
-        if !self.avatar_retries.is_empty() {
-            self.avatar_retries.remove(&id);
+        if !self.avatar_retries.is_empty()
+            && self.avatar_retries.remove(&id).is_some()
+            && self.emote_bytes_by_id.contains_key(&id)
+        {
+            self.emote_rev += 1;
         }
     }
 
@@ -1673,6 +1771,7 @@ impl ImageStore {
     /// `OsRequest::DownscaleAvatar` job (`images N1`).
     pub fn has_pending_avatar_rescale(&self, id: u64) -> bool {
         self.pending_avatar_rescales.contains_key(&id)
+            || self.pending_emote_rescales.contains_key(&id)
     }
 
     #[cfg(test)]
@@ -1783,6 +1882,7 @@ impl ImageStore {
             skip,
             total_rows: total_rows.max(area.height),
             kind: PictureKind::Inline { play_mark },
+            plays: false,
         });
         self.picture_guards.push(BrowserAvatarGuard::default());
         true
@@ -1816,6 +1916,7 @@ impl ImageStore {
             skip: 0,
             total_rows: area.height,
             kind: PictureKind::Viewer,
+            plays: false,
         });
         self.picture_guards.push(BrowserAvatarGuard::default());
         true
@@ -1921,15 +2022,20 @@ impl ImageStore {
         &self.avatar_placements
     }
 
-    /// Whether a cached browser avatar `id` is still held in the store (not evicted or cleared).
+    /// Whether a cached browser avatar or custom emoji `id` is still held in the store
+    /// (not evicted or cleared).
     pub fn has_avatar(&self, id: u64) -> bool {
-        self.avatar_bytes_by_id.contains_key(&id)
+        self.avatar_bytes_by_id.contains_key(&id) || self.emote_bytes_by_id.contains_key(&id)
     }
 
-    /// Header-verified compressed bytes and MIME type for an active browser avatar `id`,
-    /// or `None` if evicted or unknown. Zero-copy: avoids PNG re-encoding inside draw.
+    /// Header-verified compressed bytes and MIME type for an active browser avatar or
+    /// custom emoji `id`, or `None` if evicted or unknown. Zero-copy: avoids PNG
+    /// re-encoding inside draw.
     pub fn avatar_bytes(&self, id: u64) -> Option<(&[u8], &'static str)> {
-        let entry = self.avatar_bytes_by_id.get(&id)?;
+        let entry = self
+            .avatar_bytes_by_id
+            .get(&id)
+            .or_else(|| self.emote_bytes_by_id.get(&id))?;
         (!entry.bytes.is_empty()).then_some((entry.bytes.as_slice(), entry.mime))
     }
 
@@ -2001,6 +2107,7 @@ impl ImageStore {
                 bytes,
                 mime,
                 original,
+                crop: true,
             });
             return;
         }
@@ -2020,6 +2127,9 @@ impl ImageStore {
         id: u64,
         result: Result<(Vec<u8>, &'static str), AvatarScaleError>,
     ) -> bool {
+        if let Some(url) = self.pending_emote_rescales.remove(&id) {
+            return self.finish_browser_emote_scale(&url, result);
+        }
         let Some(url) = self.pending_avatar_rescales.remove(&id) else {
             return false;
         };
@@ -2113,32 +2223,70 @@ impl ImageStore {
 
     // ----- custom emoji ------------------------------------------------------------
 
-    /// Whether custom emoji are drawn as pictures at all: only with kitty's protocol.
-    /// Two cells of half blocks would be four pixels; everywhere else they keep their
-    /// names, and nothing is fetched for them.
+    /// Whether custom emoji are placed as square `<img>` tiles in the browser overlay.
+    pub fn browser_emotes(&self) -> bool {
+        self.browser_avatars()
+    }
+
+    /// Whether custom emoji are drawn as pictures at all: kitty's protocol on native
+    /// terminals, or native `<img>` tiles in the browser.
     pub fn emote_pictures(&self) -> bool {
-        self.is_kitty()
+        self.is_kitty() || self.browser_emotes()
     }
 
     /// Whether the picture of a custom emoji is there to be drawn. Lines are laid out
     /// with two cells for it then, and with its name until then.
     pub fn emote_ready(&self, url: &str) -> bool {
-        self.is_kitty()
-            && matches!(
-                self.emotes.get(url),
-                Some(Small {
-                    state: SmallState::Ready { .. },
-                    ..
-                })
+        match self.emotes.get(url).map(|small| &small.state) {
+            Some(SmallState::Ready { .. }) => self.is_kitty(),
+            Some(SmallState::BrowserReady { id }) => {
+                self.browser_emotes()
+                    && *id != 0
+                    && self.emote_bytes_by_id.contains_key(id)
+                    && !Self::is_in_cooldown(&self.avatar_retries, *id)
+            }
+            Some(
+                SmallState::Loading { .. }
+                | SmallState::Failed { .. }
+                | SmallState::RetryLater { .. },
             )
+            | None => false,
+        }
     }
 
-    /// Makes sure the pictures of the custom emoji that are on screen are in the cache
-    /// or on their way. Called on every frame with every one shown; only
-    /// [`EMOTE_IN_FLIGHT`] are fetched at a time, the others are asked for again in
+    /// Opaque id, compressed bytes, and MIME type of a browser-ready custom emoji.
+    pub fn emote_image(&self, url: &str) -> Option<(u64, &[u8], &'static str)> {
+        if !self.browser_emotes() {
+            return None;
+        }
+        let SmallState::BrowserReady { id } = self.emotes.get(url)?.state else {
+            return None;
+        };
+        let entry = self.emote_bytes_by_id.get(&id)?;
+        (!entry.bytes.is_empty()).then_some((id, entry.bytes.as_slice(), entry.mime))
+    }
+
+    /// Opaque id of a browser-ready custom emoji (for the native HTML emoji picker to fetch
+    /// bytes via `App::avatar_bytes(id)` without exposing `mxc://` URLs to the DOM layer).
+    pub(crate) fn emote_id(&self, url: &str) -> Option<u64> {
+        if !self.browser_emotes() {
+            return None;
+        }
+        let SmallState::BrowserReady { id } = self.emotes.get(url)?.state else {
+            return None;
+        };
+        (id != 0
+            && self.emote_bytes_by_id.contains_key(&id)
+            && !Self::is_in_cooldown(&self.avatar_retries, id))
+        .then_some(id)
+    }
+
+    /// Makes sure the pictures of the custom emoji that are on screen (or in the open
+    /// browser emoji picker) are in the cache or on their way. Called on every frame;
+    /// only [`EMOTE_IN_FLIGHT`] are fetched at a time, the others are asked for again in
     /// later frames.
     pub fn request_emotes<'a>(&mut self, urls: impl IntoIterator<Item = &'a str>) {
-        if !self.is_kitty() {
+        if !self.emote_pictures() {
             return;
         }
         let frame = self.frame;
@@ -2163,6 +2311,16 @@ impl ImageStore {
                 // it is drawn again.
                 if let SmallState::Failed { retry_at } = small.state
                     && Instant::now() >= retry_at
+                    && loading < EMOTE_IN_FLIGHT
+                {
+                    small.state = SmallState::Loading {
+                        since: Instant::now(),
+                    };
+                    loading += 1;
+                    self.emote_requests.push(url.to_owned());
+                }
+                if let SmallState::RetryLater { retry_at } = small.state
+                    && retry_at.is_none_or(|at| Instant::now() >= at)
                     && loading < EMOTE_IN_FLIGHT
                 {
                     small.state = SmallState::Loading {
@@ -2204,7 +2362,8 @@ impl ImageStore {
         std::mem::take(&mut self.emote_requests)
     }
 
-    /// The worker fetched (or failed to fetch) a custom emoji's picture.
+    /// The worker fetched (or failed to fetch) a custom emoji's picture (native decoded
+    /// path, or failure from either platform).
     pub fn on_emote(&mut self, url: &str, result: Result<Decoded, String>) {
         // Not asked for (any more), such as after logging out.
         let Some(small) = self.emotes.get_mut(url) else {
@@ -2215,21 +2374,180 @@ impl ImageStore {
         }
         match result {
             Ok(decoded) => {
-                // Two cells instead of the name: the lines are laid out again.
-                self.emote_rev += 1;
-                small.failures = 0;
-                small.state = SmallState::Ready {
-                    pixels: decoded.pixels,
-                    encoded: Vec::new(),
-                };
-                // It may have been asked for many frames ago. Room for it is made by
-                // dropping others: gone at once, it would only be fetched again.
-                small.used = self.frame;
-                self.evict_emotes();
+                if !self.platform.is_browser() {
+                    // Two cells instead of the name: the lines are laid out again.
+                    self.emote_rev += 1;
+                    small.failures = 0;
+                    small.state = SmallState::Ready {
+                        pixels: decoded.pixels,
+                        encoded: Vec::new(),
+                    };
+                    // It may have been asked for many frames ago. Room for it is made by
+                    // dropping others: gone at once, it would only be fetched again.
+                    small.used = self.frame;
+                    self.evict_emotes();
+                }
             }
             // The name stays where it is, and the picture is tried again later.
             Err(_) => small.fail(),
         }
+    }
+
+    /// The worker fetched header-verified compressed custom emoji bytes on the browser.
+    /// Compact static emoji (`<= 512×512`, `<= 64 KiB`, non-animated) are stored directly
+    /// for native square `<img>` `blob:` display; oversized, padded, or animated
+    /// (GIF/WebP/APNG) emoji queue an asynchronous browser-side re-encode
+    /// (`OsRequest::DownscaleAvatar`) matching `on_avatar_bytes`.
+    pub fn on_emote_bytes(
+        &mut self,
+        url: &str,
+        bytes: Vec<u8>,
+        mime: &'static str,
+        original: (u32, u32),
+    ) {
+        let Some(small) = self.emotes.get_mut(url) else {
+            return;
+        };
+        if !matches!(small.state, SmallState::Loading { .. }) {
+            return;
+        }
+        if bytes.is_empty()
+            || bytes.len() > BROWSER_EMOTE_BYTES
+            || original.0 == 0
+            || original.1 == 0
+        {
+            small.fail();
+            return;
+        }
+        if needs_browser_avatar_reencode(&bytes, mime, original) {
+            let rescale_id = self.next_bitmap_id;
+            self.next_bitmap_id = self.next_bitmap_id.wrapping_add(1).max(1);
+            small.state = SmallState::Loading {
+                since: Instant::now(),
+            };
+            self.pending_emote_rescales
+                .retain(|_, pending_url| pending_url != url);
+            self.pending_emote_rescales
+                .insert(rescale_id, url.to_owned());
+            self.bitmap_requests.push(OsRequest::DownscaleAvatar {
+                id: rescale_id,
+                bytes,
+                mime,
+                original,
+                crop: false,
+            });
+            return;
+        }
+        small.failures = 0;
+        small.timeouts = 0;
+        let id = self.next_avatar_id;
+        self.next_avatar_id = self.next_avatar_id.wrapping_add(1).max(1);
+        small.state = SmallState::BrowserReady { id };
+        small.used = self.frame;
+        self.insert_browser_emote(id, BrowserAvatar { bytes, mime });
+        self.evict_emotes();
+        self.emote_rev += 1;
+    }
+
+    fn finish_browser_emote_scale(
+        &mut self,
+        url: &str,
+        result: Result<(Vec<u8>, &'static str), AvatarScaleError>,
+    ) -> bool {
+        let Some(small) = self.emotes.get_mut(url) else {
+            return false;
+        };
+        if !matches!(small.state, SmallState::Loading { .. }) {
+            return false;
+        }
+        match result {
+            Ok((bytes, mime)) if !bytes.is_empty() && bytes.len() <= BROWSER_EMOTE_BYTES => {
+                small.failures = 0;
+                small.timeouts = 0;
+                let id = self.next_avatar_id;
+                self.next_avatar_id = self.next_avatar_id.wrapping_add(1).max(1);
+                small.state = SmallState::BrowserReady { id };
+                small.used = self.frame;
+                self.insert_browser_emote(id, BrowserAvatar { bytes, mime });
+                self.evict_emotes();
+                self.emote_rev += 1;
+                true
+            }
+            Err(AvatarScaleError::RetryLater) => {
+                small.failures = small.failures.saturating_add(1);
+                small.state = SmallState::RetryLater {
+                    retry_at: Some(Instant::now() + browser_avatar_retry_wait(small.failures)),
+                };
+                true
+            }
+            Err(AvatarScaleError::TimedOut) => {
+                small.timeouts = small.timeouts.saturating_add(1);
+                small.failures = small.failures.saturating_add(1);
+                if small.timeouts >= AVATAR_TIMEOUT_RETRIES_MAX {
+                    small.fail();
+                } else {
+                    small.state = SmallState::RetryLater {
+                        retry_at: Some(Instant::now() + browser_avatar_retry_wait(small.failures)),
+                    };
+                }
+                true
+            }
+            Ok(_) | Err(AvatarScaleError::Failed) => {
+                small.fail();
+                true
+            }
+        }
+    }
+
+    /// Records a square custom emoji placement for the current browser frame.
+    /// Returns `true` when the emote is ready, not covered, and not in retry cooldown.
+    #[cfg(test)]
+    pub fn place_emote(&mut self, url: &str, area: Rect, covered: bool) -> bool {
+        self.place_emote_clipped(url, area, 0, area.height, covered)
+    }
+
+    /// Records a custom emoji placement for the current browser frame, preserving `skip`
+    /// and `total_rows` so scrolled jumbo custom emoji clip cleanly via `#avatars` CSS.
+    pub fn place_emote_clipped(
+        &mut self,
+        url: &str,
+        area: Rect,
+        skip: u16,
+        total_rows: u16,
+        covered: bool,
+    ) -> bool {
+        if !self.browser_emotes() || area.width == 0 || area.height == 0 {
+            return false;
+        }
+        let frame = self.frame;
+        let Some(small) = self.emotes.get_mut(url) else {
+            return false;
+        };
+        small.used = frame;
+        if covered {
+            return false;
+        }
+        let SmallState::BrowserReady { id } = small.state else {
+            return false;
+        };
+        if id == 0
+            || !self.emote_bytes_by_id.contains_key(&id)
+            || Self::retry_in_cooldown(&mut self.avatar_retries, id)
+        {
+            return false;
+        }
+        self.avatar_placements.push(AvatarPlacement {
+            id,
+            x: area.x,
+            y: area.y,
+            width: area.width,
+            height: area.height,
+            skip,
+            total_rows: total_rows.max(area.height),
+            kind: AvatarKind::Emote,
+        });
+        self.avatar_guards.push(BrowserAvatarGuard::default());
+        true
     }
 
     /// A custom emoji's picture ready to draw into `cells`, if it is there: two cells in
@@ -2290,28 +2608,57 @@ impl ImageStore {
         std::mem::take(&mut self.redraw)
     }
 
-    /// Keeps the custom emoji pictures within their limits, dropping those unseen for
-    /// longest. One on its way stays, or more than [`EMOTE_IN_FLIGHT`] could be.
+    /// Keeps the custom emoji pictures within their count and memory limits (decoded pixels
+    /// plus encoded terminal output natively; compressed bytes in the browser), dropping
+    /// those unseen for longest. One on its way stays for count caps, or more than
+    /// [`EMOTE_IN_FLIGHT`] could be.
     fn evict_emotes(&mut self) {
-        while self.emotes.len() > EMOTE_ENTRIES
-            || self.emotes.values().map(Small::bytes).sum::<usize>() > EMOTE_BYTES
+        let is_browser = self.platform.is_browser();
+        let limit = if is_browser {
+            BROWSER_EMOTE_ENTRIES
+        } else {
+            EMOTE_ENTRIES
+        };
+        while self.emotes.len() > limit
+            || if is_browser {
+                self.emote_bytes_total > BROWSER_EMOTE_BYTES
+            } else {
+                self.emotes.values().map(Small::bytes).sum::<usize>() > EMOTE_BYTES
+            }
         {
+            let over_count = self.emotes.len() > limit;
             let oldest = self
                 .emotes
                 .iter()
                 .filter(|(_, small)| small.used < self.frame)
-                .filter(|(_, small)| !matches!(small.state, SmallState::Loading { .. }))
+                .filter(|(_, small)| {
+                    if over_count {
+                        !matches!(small.state, SmallState::Loading { .. })
+                    } else if is_browser {
+                        matches!(small.state, SmallState::BrowserReady { .. })
+                    } else {
+                        matches!(small.state, SmallState::Ready { .. })
+                    }
+                })
                 .min_by_key(|(_, small)| small.used)
                 .map(|(url, _)| url.clone());
             let Some(url) = oldest else { return };
-            if let Some(Small {
-                state: SmallState::Ready { encoded, .. },
-                ..
-            }) = self.emotes.remove(&url)
-            {
-                Self::discard(&mut self.garbage, encoded);
-                // Its lines show its name again.
-                self.emote_rev += 1;
+            match self.emotes.remove(&url).map(|small| small.state) {
+                Some(SmallState::Ready { encoded, .. }) => {
+                    Self::discard(&mut self.garbage, encoded);
+                    // Its lines show its name again.
+                    self.emote_rev += 1;
+                }
+                Some(SmallState::BrowserReady { id }) => {
+                    self.remove_browser_emote(id);
+                    self.avatar_retries.remove(&id);
+                    self.emote_rev += 1;
+                }
+                Some(SmallState::Loading { .. }) => {
+                    self.pending_emote_rescales
+                        .retain(|_, pending_url| pending_url != &url);
+                }
+                Some(SmallState::Failed { .. } | SmallState::RetryLater { .. }) | None => {}
             }
         }
     }
@@ -2335,6 +2682,7 @@ impl ImageStore {
         self.layout_rev += 1;
         match result {
             Ok(decoded) => {
+                self.note_moves(key, decoded.moves);
                 self.busy_picture_retries.remove(key);
                 self.learn(key, decoded.original);
                 self.insert(
@@ -2376,6 +2724,9 @@ impl ImageStore {
         });
         if let Some(old_id) = old_id {
             self.release_bitmap_id(old_id);
+        }
+        if let Ok(decoded) = &result {
+            self.note_moves(key, decoded.moves);
         }
         let Some(viewer) = self.viewer.as_mut() else {
             return;
@@ -2920,6 +3271,7 @@ impl ImageStore {
         } else {
             self.emotes_painted_over.clear();
         }
+        self.settle_motions();
     }
 
     /// After a frame: the terminal has `encoded` if its transmission was `kept`;
@@ -2978,6 +3330,7 @@ impl ImageStore {
     pub fn cleanup_sequence(&mut self, all: bool) -> String {
         if all {
             self.forget_encoded();
+            self.settle_motions();
         }
         let ids = std::mem::take(&mut self.garbage);
         if !self.is_kitty() {
@@ -3025,19 +3378,18 @@ impl ImageStore {
             ImageSource::Demo => {
                 // The demo picture is drawn at any size; natively make it worth a large
                 // window, while in the browser half-blocks need far fewer pixels.
-                let key = info.key.as_str();
-                debug_assert_eq!(key, DEMO_IMAGE);
                 #[cfg(not(target_family = "wasm"))]
-                let (w, h) = (1280, 720);
+                let size = (1280, 720);
                 #[cfg(target_family = "wasm")]
-                let (w, h) = (320, 180);
+                let size = (320, 180);
                 viewer.state = ViewerState::Ready {
-                    pixels: Some(Arc::new(demo_picture(w, h))),
+                    pixels: Some(Arc::new(demo_still(&info.key, size))),
                     bitmap_id: None,
                     bitmap_size: None,
                     sample_requested: false,
                 };
-                viewer.original = Some((1280, 720));
+                viewer.original =
+                    Some(super::demo_animation_pixels(&info.key).unwrap_or((1280, 720)));
             }
             ImageSource::Matrix(media) => self.requests.push(Request {
                 key: info.key.clone(),
@@ -3224,26 +3576,43 @@ impl ImageStore {
         }
     }
 
-    /// An encoding for the viewer arrived from its thread.
+    /// An encoding for the viewer (or a demo's animation) arrived from its thread. Returns
+    /// what [`ImageStore::on_animation`] does.
     #[cfg(any(not(target_family = "wasm"), test))]
-    pub fn on_encoded(&mut self, done: EncodeDone) {
+    pub fn on_encoded(&mut self, done: EncodeDone) -> Option<super::Refused> {
+        match done {
+            EncodeDone::Viewer { key, size, encoded } => {
+                self.on_viewer_encoded(&key, size, encoded);
+                None
+            }
+            EncodeDone::Animation {
+                key,
+                viewer,
+                job,
+                result,
+            } => self.on_animation(&key, viewer, job, result),
+        }
+    }
+
+    #[cfg(any(not(target_family = "wasm"), test))]
+    fn on_viewer_encoded(&mut self, key: &str, size: (u16, u16), made: Option<Encoded>) {
         match self.viewer.as_mut() {
-            Some(viewer) if viewer.info.key == done.key && viewer.encoding == Some(done.size) => {
+            Some(viewer) if viewer.info.key == key && viewer.encoding == Some(size) => {
                 viewer.encoding = None;
                 if std::mem::take(&mut viewer.encoding_stale) {
                     // Made before the terminal forgot its pictures; the next draw
                     // starts over.
-                    Self::discard(&mut self.garbage, done.encoded);
+                    Self::discard(&mut self.garbage, made);
                     return;
                 }
                 Self::discard(&mut self.garbage, viewer.encoded.take());
-                viewer.encoded = done.encoded;
+                viewer.encoded = made;
                 if viewer.encoded.is_none() {
                     viewer.state = ViewerState::Failed("could not be prepared".to_owned());
                 }
             }
             // For a viewer that is closed by now.
-            _ => Self::discard(&mut self.garbage, done.encoded),
+            _ => Self::discard(&mut self.garbage, made),
         }
     }
 }
@@ -3266,7 +3635,7 @@ fn spawn_viewer_encode(
                 None
             }
         };
-        let _ = sender.send(EncodeDone { key, size, encoded });
+        let _ = sender.send(EncodeDone::Viewer { key, size, encoded });
     });
 }
 
@@ -3326,7 +3695,7 @@ mod tests {
 
         // Any shape of file becomes a square of the kept size, cut from the middle.
         let mut wide = Vec::new();
-        demo_picture(400, 100)
+        crate::images::demo_picture(400, 100)
             .write_to(&mut Cursor::new(&mut wide), image::ImageFormat::Png)
             .unwrap();
         let avatar = decode_avatar(&wide).unwrap();
@@ -3334,7 +3703,7 @@ mod tests {
         assert_eq!(avatar.original, (400, 100));
         // A small one is not blown up.
         let mut small = Vec::new();
-        demo_picture(30, 40)
+        crate::images::demo_picture(30, 40)
             .write_to(&mut Cursor::new(&mut small), image::ImageFormat::Png)
             .unwrap();
         let avatar = decode_avatar(&small).unwrap();
@@ -3516,7 +3885,7 @@ mod tests {
             ));
         }
         let first = receiver.blocking_recv().unwrap();
-        assert_eq!(first.size, (20, 10));
+        assert!(matches!(&first, EncodeDone::Viewer { size: (20, 10), .. }));
         // Nothing else was started.
         std::thread::sleep(std::time::Duration::from_millis(200));
         assert!(receiver.try_recv().is_err());
@@ -3527,7 +3896,7 @@ mod tests {
             ViewerContent::Preparing
         ));
         let second = receiver.blocking_recv().unwrap();
-        assert_eq!(second.size, (39, 10));
+        assert!(matches!(&second, EncodeDone::Viewer { size: (39, 10), .. }));
         store.on_encoded(second);
         assert!(matches!(
             store.viewer_content((39, 10), false),
@@ -4239,6 +4608,7 @@ mod tests {
             mime: Some("image/png".into()),
             sticker: false,
             blurhash: None,
+            animated: None,
         };
         let photo_12mp_no_thumb = ImageInfo {
             key: "mxc://example.org/12mp".into(),
@@ -4302,6 +4672,253 @@ mod tests {
         assert_eq!(terminal.take_requests().len(), 1);
         terminal.open_viewer(&huge_no_thumb);
         assert_eq!(terminal.take_requests().len(), 1);
+    }
+
+    #[test]
+    fn browser_emotes_queue_store_rescale_backoff_and_clear() {
+        let mut store = ImageStore::new(Graphics::halfblocks());
+        store.set_platform(Platform::Browser);
+        assert!(store.browser_emotes());
+        assert!(store.emote_pictures());
+        store.begin_frame();
+        let url_static = "mxc://example.org/blob-static";
+        let url_anim = "mxc://example.org/blob-anim";
+        store.request_emotes([url_static, url_anim]);
+        let reqs = store.take_emote_requests();
+        assert_eq!(reqs, vec![url_static, url_anim]);
+        assert!(!store.emote_ready(url_static));
+
+        // Compact static PNG stores directly and exposes opaque id to both AvatarLayer and picker.
+        let png = b"\x89PNG\r\n\x1a\nstatic-emote".to_vec();
+        store.on_emote_bytes(url_static, png.clone(), "image/png", (64, 64));
+        assert!(store.emote_ready(url_static));
+        let (id, bytes, mime) = store.emote_image(url_static).expect("browser emote ready");
+        assert_eq!(bytes, png.as_slice());
+        assert_eq!(mime, "image/png");
+        assert!(store.has_avatar(id));
+        assert_eq!(store.avatar_bytes(id), Some((png.as_slice(), "image/png")));
+        assert!(store.place_emote(url_static, Rect::new(4, 2, 2, 1), false));
+        assert_eq!(store.avatar_placements().len(), 1);
+        assert_eq!(store.avatar_placements()[0].kind, AvatarKind::Emote);
+        assert_eq!(store.avatar_placements()[0].id, id);
+
+        // Covered placement omits the emote so it cannot poke over a modal.
+        store.begin_frame();
+        assert!(!store.place_emote(url_static, Rect::new(4, 2, 2, 1), true));
+        assert!(store.avatar_placements().is_empty());
+
+        // Animated GIF queues browser-side downscale instead of storing raw frames.
+        store.on_emote_bytes(url_anim, b"GIF89a-anim".to_vec(), "image/gif", (64, 64));
+        assert!(!store.emote_ready(url_anim));
+        let reqs = store.take_os_requests();
+        let rescale_id = match reqs.as_slice() {
+            [
+                OsRequest::DownscaleAvatar {
+                    id, crop: false, ..
+                },
+            ] => *id,
+            other => {
+                panic!("expected DownscaleAvatar(crop=false) for animated emote, got {other:?}")
+            }
+        };
+        assert!(store.has_pending_avatar_rescale(rescale_id));
+        assert!(store.on_browser_avatar_scaled(
+            rescale_id,
+            Ok((b"\x89PNG\r\n\x1a\nstill".to_vec(), "image/png")),
+        ));
+        assert!(store.emote_ready(url_anim));
+        assert!(!store.has_pending_avatar_rescale(rescale_id));
+
+        // Failure enters retry cooldown and hides emote_ready until cooldown passes.
+        let rev_before = store.emote_rev;
+        store.on_browser_avatar_failed(id);
+        assert!(store.emote_rev > rev_before);
+        assert!(!store.emote_ready(url_static));
+
+        // Clear wipes all browser emote bytes, requests, and placements.
+        store.clear();
+        assert!(!store.has_avatar(id));
+        assert!(!store.emote_ready(url_static));
+        assert!(!store.emote_ready(url_anim));
+        assert_eq!(store.emote_bytes_total, 0);
+        assert!(store.avatar_placements().is_empty());
+    }
+
+    #[test]
+    fn browser_late_emote_arrival_refreshes_used_before_eviction() {
+        let png = b"\x89PNG\r\n\x1a\nlate".to_vec();
+
+        // 1. Direct `on_emote_bytes` arrival path into a full BROWSER_EMOTE_BYTES cache:
+        //    without `small.used = self.frame`, `late_url` (`used = 1`) would be evicted
+        //    immediately when its bytes push total past BROWSER_EMOTE_BYTES.
+        {
+            let mut store = ImageStore::new(Graphics::halfblocks());
+            store.set_platform(Platform::Browser);
+            let late_url = "mxc://example.org/late-direct";
+            store.begin_frame();
+            store.request_emotes([late_url]);
+            assert_eq!(store.take_emote_requests(), [late_url]);
+
+            let fill = vec![0x42u8; 64 * 1024];
+            for i in 0..BROWSER_EMOTE_ENTRIES - 2 {
+                let url = format!("mxc://example.org/fill-{i}");
+                store.frame = (i as u64) + 2;
+                store.request_emotes([url.as_str()]);
+                let _ = store.take_emote_requests();
+                store.on_emote_bytes(&url, fill.clone(), "image/png", (32, 32));
+            }
+            // One 128 KiB scaled entry fills total to exactly BROWSER_EMOTE_BYTES (16 MiB)
+            // while keeping total entries at BROWSER_EMOTE_ENTRIES (256).
+            let extra_url = "mxc://example.org/fill-extra";
+            store.frame = (BROWSER_EMOTE_ENTRIES as u64) + 10;
+            store.request_emotes([extra_url]);
+            let _ = store.take_emote_requests();
+            store.on_emote_bytes(extra_url, b"GIF89a-anim".to_vec(), "image/gif", (64, 64));
+            let reqs = store.take_os_requests();
+            let [OsRequest::DownscaleAvatar { id: extra_id, .. }] = reqs.as_slice() else {
+                panic!("expected DownscaleAvatar for fill-extra");
+            };
+            assert!(
+                store.on_browser_avatar_scaled(
+                    *extra_id,
+                    Ok((vec![0x43u8; 128 * 1024], "image/png"))
+                )
+            );
+            assert_eq!(store.emotes.len(), BROWSER_EMOTE_ENTRIES);
+            assert_eq!(store.emote_bytes_total, BROWSER_EMOTE_BYTES);
+
+            // Late arrival pushes total to 16 MiB + 64 KiB, forcing byte eviction.
+            store.frame = (BROWSER_EMOTE_ENTRIES as u64) + 50;
+            store.on_emote_bytes(late_url, fill, "image/png", (32, 32));
+            assert!(
+                store.emote_ready(late_url),
+                "late direct emote must refresh used before evict_emotes()"
+            );
+            assert!(store.emotes.len() <= BROWSER_EMOTE_ENTRIES);
+            assert!(store.emote_bytes_total <= BROWSER_EMOTE_BYTES);
+        }
+
+        // 2. Async `finish_browser_emote_scale` arrival path into a full byte budget cache.
+        {
+            let mut store = ImageStore::new(Graphics::halfblocks());
+            store.set_platform(Platform::Browser);
+            let late_url = "mxc://example.org/late-scaled";
+            store.begin_frame();
+            store.request_emotes([late_url]);
+            let _ = store.take_emote_requests();
+            store.on_emote_bytes(late_url, b"GIF89a-anim".to_vec(), "image/gif", (64, 64));
+            let reqs = store.take_os_requests();
+            let [OsRequest::DownscaleAvatar { id: scale_id, .. }] = reqs.as_slice() else {
+                panic!("expected DownscaleAvatar");
+            };
+            let scale_id = *scale_id;
+
+            // Fill to BROWSER_EMOTE_BYTES with 2 MiB scaled PNGs across earlier frames
+            // (stays far below BROWSER_EMOTE_ENTRIES so eviction is purely byte-driven).
+            let chunk = vec![1u8; 2 * 1024 * 1024];
+            for i in 0..8usize {
+                let url = format!("mxc://example.org/big-{i}");
+                store.frame = (i as u64) + 2;
+                store.request_emotes([url.as_str()]);
+                let _ = store.take_emote_requests();
+                store.on_emote_bytes(&url, b"GIF89a-anim".to_vec(), "image/gif", (64, 64));
+                let reqs = store.take_os_requests();
+                let [OsRequest::DownscaleAvatar { id: cid, .. }] = reqs.as_slice() else {
+                    panic!("expected DownscaleAvatar for big-{i}");
+                };
+                assert!(store.on_browser_avatar_scaled(*cid, Ok((chunk.clone(), "image/png"))));
+            }
+            assert_eq!(store.emote_bytes_total, BROWSER_EMOTE_BYTES);
+
+            // Scaled emote arrives on frame 50: must evict an older 2 MiB entry and survive!
+            store.frame = 50;
+            assert!(store.on_browser_avatar_scaled(scale_id, Ok((png, "image/png"))));
+            assert!(
+                store.emote_ready(late_url),
+                "late scaled emote must refresh used before evict_emotes()"
+            );
+            assert!(store.emote_bytes_total <= BROWSER_EMOTE_BYTES);
+        }
+    }
+
+    #[test]
+    fn browser_picker_with_1000_custom_emoji_respects_cache_and_request_bounds() {
+        use crate::action::Action;
+        use crate::matrix::{CustomEmoji, EmoteCatalog, EmotePack};
+        use crate::modal::{MAX_BROWSER_PICKER_EMOTE_REQUESTS, Modal};
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut app = crate::app::App::demo();
+        app.set_platform(Platform::Browser);
+        let mut catalog = EmoteCatalog::default();
+        let emojis: Vec<CustomEmoji> = (0..1000)
+            .map(|i| CustomEmoji {
+                shortcode: format!("e{i}"),
+                url: format!("mxc://example.org/e{i}"),
+                body: None,
+                pack_name: "Huge".into(),
+            })
+            .collect();
+        catalog.packs.push(EmotePack {
+            id: "huge-pack".into(),
+            room_id: Some("!huge:example.org".into()),
+            state_key: Some(String::new()),
+            name: "Huge".into(),
+            is_enabled_globally: false,
+            emojis,
+            stickers: Vec::new(),
+        });
+        app.perform(Action::OpenEmoji);
+        if let Some(Modal::Emoji(picker)) = &mut app.modal {
+            picker.set_custom(&catalog);
+        }
+        let custom_indices: Vec<usize> = {
+            let Some(Modal::Emoji(picker)) = &app.modal else {
+                panic!("picker open");
+            };
+            (0..picker.results.len())
+                .filter(|&i| matches!(picker.results[i], crate::modal::Pick::Custom(_)))
+                .collect()
+        };
+        assert_eq!(custom_indices.len(), 1000);
+
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        // Before the browser reports visible tiles, zero custom emoji are requested.
+        term.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        assert!(app.images.take_emote_requests().is_empty());
+
+        // Slide a 64-tile visible window across all 1,000 custom emoji, answering every
+        // request with a 64 KiB PNG (64 MiB total across the pack > 16 MiB budget).
+        let payload = vec![0x42u8; 64 * 1024];
+        let mut seen_requests = 0usize;
+        for start in (0..1000).step_by(32) {
+            let end = (start + 64).min(1000);
+            let window = custom_indices[start..end].to_vec();
+            app.set_browser_visible_emotes(window);
+            // Pump enough frames for EMOTE_IN_FLIGHT batches to drain.
+            for _ in 0..12 {
+                term.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+                let reqs = app.images.take_emote_requests();
+                assert!(reqs.len() <= MAX_BROWSER_PICKER_EMOTE_REQUESTS);
+                if reqs.is_empty() {
+                    break;
+                }
+                seen_requests += reqs.len();
+                for url in reqs {
+                    app.images
+                        .on_emote_bytes(&url, payload.clone(), "image/png", (64, 64));
+                }
+                assert!(app.images.emote_bytes_by_id.len() <= BROWSER_EMOTE_ENTRIES);
+                assert!(app.images.emote_bytes_total <= BROWSER_EMOTE_BYTES);
+            }
+        }
+        assert!(
+            seen_requests > 100,
+            "expected sliding window to fetch emotes"
+        );
+        assert!(app.images.emote_bytes_by_id.len() <= BROWSER_EMOTE_ENTRIES);
+        assert!(app.images.emote_bytes_total <= BROWSER_EMOTE_BYTES);
     }
 
     #[test]
@@ -4533,6 +5150,7 @@ mod tests {
         let rgb_decoded = || Decoded {
             pixels: Arc::new(DynamicImage::ImageRgb8(rgb.clone())),
             original: (32, 32),
+            moves: false,
         };
         let url = "mxc://example.org/terminal-avatar";
 
@@ -4594,11 +5212,12 @@ mod tests {
             OsRequest::DownscaleAvatar {
                 id: scale_id,
                 original,
+                crop: true,
                 ..
             },
         ] = reqs.as_slice()
         else {
-            panic!("expected DownscaleAvatar, got {reqs:?}");
+            panic!("expected DownscaleAvatar(crop=true), got {reqs:?}");
         };
         assert_eq!(*original, (2048, 2048));
         let scale_id = *scale_id;
@@ -4974,6 +5593,7 @@ mod tests {
                 skip: 0,
                 total_rows: 12,
                 kind: PictureKind::Inline { play_mark: true },
+                plays: false,
             }]
         );
         assert!(store.take_os_requests().is_empty());
@@ -5134,11 +5754,13 @@ mod tests {
             bytes: vec![0xDD; 77],
             mime: "image/webp",
             original: (2048, 2048),
+            crop: true,
         };
         let scale_dbg = format!("{req_scale:?}");
         assert!(scale_dbg.contains("DownscaleAvatar"), "{scale_dbg}");
         assert!(scale_dbg.contains("bytes_len: 77"), "{scale_dbg}");
         assert!(scale_dbg.contains("image/webp"), "{scale_dbg}");
+        assert!(scale_dbg.contains("crop: true"), "{scale_dbg}");
         assert!(!scale_dbg.contains("221"), "{scale_dbg}"); // 0xDD
 
         let req_rel = OsRequest::ReleaseImages(vec![7, 8]);
@@ -5874,6 +6496,7 @@ mod tests {
             mime: Some("image/png".to_owned()),
             sticker: false,
             blurhash: None,
+            animated: None,
             source: ImageSource::Matrix(Box::new(crate::model::MediaRef {
                 full: matrix_sdk::ruma::events::room::MediaSource::Plain(
                     "mxc://example.org/busy-pic".into(),
@@ -5941,9 +6564,11 @@ mod tests {
             .await
             .expect("timed out waiting for EncodeDone")
             .expect("encoder channel closed");
-        assert_eq!(done.key, img.key);
-        assert_eq!(done.size, size);
-        assert!(done.encoded.is_none());
+        assert!(matches!(
+            &done,
+            EncodeDone::Viewer { key, size: made_for, encoded: None }
+                if *key == img.key && *made_for == size
+        ));
 
         store.on_encoded(done);
         assert!(

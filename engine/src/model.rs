@@ -762,6 +762,8 @@ pub struct ImageInfo {
     /// picture is there. On the message rather than in the image cache, so it is still
     /// here after the cache let go of the picture.
     pub blurhash: Option<BlurHash>,
+    /// Whether it moves (a GIF, an animated sticker), if its sender said so.
+    pub animated: Option<bool>,
 }
 
 /// Hand-written: its address, its name, its mime type, its preview and the caption stay
@@ -776,6 +778,7 @@ impl fmt::Debug for ImageInfo {
             .field("mime", &self.mime.is_some())
             .field("sticker", &self.sticker)
             .field("blurhash", &self.blurhash.is_some())
+            .field("animated", &self.animated)
             .finish_non_exhaustive()
     }
 }
@@ -1535,6 +1538,11 @@ impl fmt::Debug for ThreadInfo {
 pub const OWN_NAME: &str = "you";
 /// Cache key of the picture in the demo data.
 pub const DEMO_IMAGE: &str = "demo:palette";
+/// Those of its pictures that move, of the one that is so large that it plays at a lower
+/// resolution, and of the one that is too long to play.
+pub const DEMO_ANIMATION: &str = "demo:orbit";
+pub const DEMO_LARGE_ANIMATION: &str = "demo:parade";
+pub const DEMO_LONG_ANIMATION: &str = "demo:marathon";
 
 fn msg(sender: &str, day: &str, time: &str, body: &str) -> Message {
     Message {
@@ -1736,6 +1744,7 @@ pub fn demo_rooms() -> Vec<Room> {
         mime: Some("image/png".into()),
         sticker: false,
         blurhash: None,
+        animated: None,
     });
 
     let mut welcome = room(
@@ -1778,6 +1787,56 @@ pub fn demo_rooms() -> Vec<Room> {
     );
     carol.bridges = vec!["Signal".into()];
 
+    let mut off_topic = room(
+        "off-topic",
+        RoomKind::Room,
+        12,
+        vec![
+            msg(
+                "grace",
+                "Today",
+                "10:08",
+                "🖼  parade.gif\nToo much memory at its size: it plays at a lower resolution.",
+            ),
+            msg(
+                "grace",
+                "Today",
+                "10:09",
+                "🖼  marathon.gif\nToo many frames to play in a terminal.",
+            ),
+            msg("grace", "Today", "10:10", "🖼  orbit.gif\nThis one plays."),
+            msg(
+                "grace",
+                "Today",
+                "10:11",
+                "Anyone else watching the launch tonight?",
+            ),
+        ],
+    );
+    let moving = |key: &str, name: &str, caption: &str| ImageInfo {
+        key: key.into(),
+        source: ImageSource::Demo,
+        name: name.into(),
+        caption: Some(caption.into()),
+        dimensions: crate::images::demo_animation_pixels(key),
+        size: None,
+        mime: Some("image/gif".into()),
+        sticker: false,
+        blurhash: None,
+        animated: Some(true),
+    };
+    off_topic.messages[0].image = Some(moving(
+        DEMO_LARGE_ANIMATION,
+        "parade.gif",
+        "Too much memory at its size: it plays at a lower resolution.",
+    ));
+    off_topic.messages[1].image = Some(moving(
+        DEMO_LONG_ANIMATION,
+        "marathon.gif",
+        "Too many frames to play in a terminal.",
+    ));
+    off_topic.messages[2].image = Some(moving(DEMO_ANIMATION, "orbit.gif", "This one plays."));
+
     vec![
         rust,
         welcome,
@@ -1795,17 +1854,7 @@ pub fn demo_rooms() -> Vec<Room> {
                 "Unstable channel bumped the kernel again.",
             )],
         ),
-        room(
-            "off-topic",
-            RoomKind::Room,
-            12,
-            vec![msg(
-                "grace",
-                "Today",
-                "10:11",
-                "Anyone else watching the launch tonight?",
-            )],
-        ),
+        off_topic,
     ]
 }
 

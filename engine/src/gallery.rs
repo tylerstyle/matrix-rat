@@ -226,6 +226,7 @@ impl Item {
             mime: None,
             sticker: false,
             blurhash: None,
+            animated: None,
         };
         let why = (self.kind == Kind::Video).then_some("no still picture; play it to see it");
         Some((info, why))
@@ -649,6 +650,7 @@ pub(crate) mod testing {
             mime: Some("image/png".to_owned()),
             sticker: false,
             blurhash: None,
+            animated: None,
         }
     }
 

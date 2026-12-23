@@ -95,14 +95,37 @@ enum SavedAuth {
     },
 }
 
+/// Up to 1.8 a login by the browser was saved as one with a password. Its tokens cannot
+/// be renewed (the client id they need was not kept), but it can be told by them where
+/// the account service is the Matrix Authentication Service, as on matrix.org: the
+/// browser then renews the login, with the same device and store. (Let run until the
+/// service refuses to renew the tokens, it would have ended for good.)
+fn browser_login_in_disguise(session: &MatrixSession) -> bool {
+    let refresh = session.tokens.refresh_token.as_deref();
+    refresh.is_some_and(|token| token.starts_with("mar_"))
+}
+
 impl SavedAuth {
+    /// Whether this device has to log in again before its store is opened.
+    fn waits_for_a_login(&self) -> bool {
+        match self {
+            Self::Password { session } => browser_login_in_disguise(session),
+            Self::Browser { .. } => false,
+            Self::Reauth { .. } | Self::Ended { .. } => true,
+        }
+    }
+
     fn target(&self, homeserver: &str) -> ReauthTarget {
         match self {
             Self::Password { session } => ReauthTarget {
                 homeserver: homeserver.to_owned(),
                 user_id: session.meta.user_id.to_string(),
                 device_id: session.meta.device_id.to_string(),
-                kind: ReauthKind::Password,
+                kind: if browser_login_in_disguise(session) {
+                    ReauthKind::Browser
+                } else {
+                    ReauthKind::Password
+                },
                 client_id: None,
             },
             Self::Browser { client_id, session } => ReauthTarget {
@@ -1235,22 +1258,24 @@ fn mark_format(disk: &OnDisk, paths: &Paths) {
 
 fn client_auth(client: &Client) -> Result<(SavedAuth, AuthSession, ReauthTarget)> {
     let homeserver = client.homeserver().to_string();
-    if let Some(session) = client.matrix_auth().session() {
-        let auth = SavedAuth::Password {
+    // Not `matrix_auth().session()`: against its own documentation that one has an answer
+    // for a login by the browser too, whose tokens would then be renewed the way of a
+    // login with a password, which account services refuse.
+    let Some(session) = client.session() else {
+        bail!("no session to save");
+    };
+    let auth = match &session {
+        AuthSession::Matrix(session) => SavedAuth::Password {
             session: session.clone(),
-        };
-        let target = auth.target(&homeserver);
-        Ok((auth, AuthSession::Matrix(session), target))
-    } else if let Some(session) = client.oauth().full_session() {
-        let auth = SavedAuth::Browser {
+        },
+        AuthSession::OAuth(session) => SavedAuth::Browser {
             client_id: session.client_id.as_str().to_owned(),
             session: session.user.clone(),
-        };
-        let target = auth.target(&homeserver);
-        Ok((auth, AuthSession::OAuth(Box::new(session)), target))
-    } else {
-        bail!("no session to save");
-    }
+        },
+        _ => bail!("an unknown kind of login"),
+    };
+    let target = auth.target(&homeserver);
+    Ok((auth, session, target))
 }
 
 /// Saves refreshed access/refresh tokens during a running session without contacting
@@ -1519,7 +1544,7 @@ async fn restore_with_slot<K: KeyringBackend>(
         }
     }
 
-    if saved.soft_logout || matches!(saved.auth, SavedAuth::Reauth { .. }) {
+    if saved.soft_logout || saved.auth.waits_for_a_login() {
         return RestoreOutcome::NeedReauth {
             target,
             passphrase: resolved.passphrase,
@@ -2099,6 +2124,20 @@ pub(super) async fn reauth_password_tracked(
     .await
 }
 
+/// What an account service is told of this app, which waits at `redirect_uri` for the
+/// browser to come back.
+fn app_metadata(redirect_uri: &Url) -> Result<Raw<ClientMetadata>> {
+    let mut metadata = ClientMetadata::new(
+        ApplicationType::Native,
+        vec![OAuthGrantType::AuthorizationCode {
+            redirect_uris: vec![super::auth::registered_loopback(redirect_uri)],
+        }],
+        Localized::new(Url::parse(CLIENT_URI)?, []),
+    );
+    metadata.client_name = Some(Localized::new(DEVICE_NAME.to_owned(), []));
+    Ok(Raw::new(&metadata)?)
+}
+
 async fn run_oauth_login(
     client: &Client,
     events: &UnboundedSender<MatrixEvent>,
@@ -2114,15 +2153,7 @@ async fn run_oauth_login(
         .spawn()
         .await
         .context("could not start the local redirect server")?;
-    let mut metadata = ClientMetadata::new(
-        ApplicationType::Native,
-        vec![OAuthGrantType::AuthorizationCode {
-            redirect_uris: vec![redirect_uri.clone()],
-        }],
-        Localized::new(Url::parse(CLIENT_URI)?, []),
-    );
-    metadata.client_name = Some(Localized::new(DEVICE_NAME.to_owned(), []));
-    let registration = ClientRegistrationData::new(Raw::new(&metadata)?);
+    let registration = ClientRegistrationData::new(app_metadata(&redirect_uri)?);
 
     let oauth = client.oauth();
     if let Some(target) = reauth
@@ -2210,6 +2241,116 @@ mod tests {
 
     /// The tests run the disk steps in place.
     const DISK: OnDisk = OnDisk(());
+
+    /// A client that has just logged in by the browser, in memory.
+    async fn logged_in_by_the_browser(refresh_token: &str) -> Client {
+        let MatrixSession { meta, mut tokens } =
+            password_session_of("@alice:localhost", "DEVICE", "mat_access");
+        tokens.refresh_token = Some(refresh_token.to_owned());
+        let client = Client::builder()
+            .homeserver_url(OFFLINE)
+            .build()
+            .await
+            .unwrap();
+        client
+            .restore_session(OAuthSession {
+                client_id: ClientId::new("the-client".to_owned()),
+                user: UserSession { meta, tokens },
+            })
+            .await
+            .unwrap();
+        client
+    }
+
+    /// Saved as one with a password, its tokens are never renewed: on matrix.org such a
+    /// login ends after some minutes.
+    #[tokio::test]
+    async fn a_login_by_the_browser_stays_one_on_disk_and_after_a_restart() {
+        use matrix_sdk::AuthApi;
+        let paths = temp_paths("browser-login-saved");
+        let keyring = TestKeyring::default();
+        let options = WorkerOptions::agent(SecretStoreMode::File);
+        let client = logged_in_by_the_browser("mar_refresh").await;
+        let first = commit_fresh_session(&paths, client, &options, &keyring)
+            .await
+            .unwrap();
+        let by_browser = |active: &ActiveSession| {
+            assert!(matches!(active.client.auth_api(), Some(AuthApi::OAuth(_))));
+            assert_eq!(active.target.kind, ReauthKind::Browser);
+            assert_eq!(active.target.client_id.as_deref(), Some("the-client"));
+        };
+        by_browser(&first);
+        end(&paths, first).await;
+        let saved = read_saved(&DISK, &paths).unwrap();
+        assert!(matches!(saved.auth, SavedAuth::Browser { .. }));
+        let RestoreOutcome::Restored(again) = restore_with(&paths, &options, &keyring).await else {
+            panic!("the login by the browser does not open");
+        };
+        by_browser(&again);
+        end(&paths, again).await;
+        let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
+    }
+
+    /// What 1.8 and before made of a login by the browser: it is told by its token, and
+    /// the browser renews it, with the device and store it has.
+    #[tokio::test]
+    async fn a_login_by_the_browser_saved_as_one_with_a_password_is_renewed_in_the_browser() {
+        let paths = temp_paths("browser-login-disguised");
+        let keyring = TestKeyring::default();
+        let options = WorkerOptions::agent(SecretStoreMode::File);
+        let client = logged_in_by_the_browser("mar_refresh").await;
+        let first = commit_fresh_session(&paths, client, &options, &keyring)
+            .await
+            .unwrap();
+        end(&paths, first).await;
+        let as_with_a_password = |refresh: Option<&str>| {
+            let mut session = password_session_of("@alice:localhost", "DEVICE", "token");
+            session.tokens.refresh_token = refresh.map(str::to_owned);
+            let mut saved = read_saved(&DISK, &paths).unwrap();
+            saved.auth = SavedAuth::Password { session };
+            std::fs::write(paths.session_file(), serde_json::to_vec(&saved).unwrap()).unwrap();
+        };
+        as_with_a_password(Some("mar_refresh"));
+        let RestoreOutcome::NeedReauth { target, .. } =
+            restore_with(&paths, &options, &keyring).await
+        else {
+            panic!("its tokens cannot be renewed");
+        };
+        assert_eq!(target.kind, ReauthKind::Browser);
+        assert_eq!(target.device_id, "DEVICE");
+        assert_eq!(target.client_id, None);
+        assert!(paths.store_dir().exists());
+        for refresh in [
+            None,
+            Some("mcr_refresh"),
+            Some("syr_refresh"),
+            Some("refresh"),
+        ] {
+            as_with_a_password(refresh);
+            let RestoreOutcome::Restored(active) = restore_with(&paths, &options, &keyring).await
+            else {
+                panic!("a login with a password does not open: {refresh:?}");
+            };
+            assert_eq!(active.target.kind, ReauthKind::Password, "{refresh:?}");
+            end(&paths, active).await;
+        }
+        let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
+    }
+
+    /// With a port in it, Tuwunel's account service refuses to register the app: "scheme
+    /// is not permitted for this application_type".
+    #[test]
+    fn the_app_registers_its_address_on_this_machine_without_the_port() {
+        for (waits_at, registered) in [
+            ("http://127.0.0.1:20123/", "http://127.0.0.1/"),
+            ("http://[::1]:20123/", "http://[::1]/"),
+        ] {
+            let metadata = app_metadata(&Url::parse(waits_at).unwrap()).unwrap();
+            let metadata: serde_json::Value = metadata.deserialize_as_unchecked().unwrap();
+            assert_eq!(metadata["redirect_uris"], serde_json::json!([registered]));
+            assert_eq!(metadata["application_type"], "native");
+        }
+    }
 
     #[derive(Default)]
     struct TestKeyring {

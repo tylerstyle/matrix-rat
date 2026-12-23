@@ -26,6 +26,7 @@ mod drafts;
 mod emotes;
 #[cfg(any(test, feature = "fuzzing"))]
 pub(crate) mod fuzzing;
+mod grant;
 mod identity;
 mod invite;
 #[cfg(not(target_family = "wasm"))]
@@ -108,6 +109,9 @@ pub use directory::{DirectoryPage, PreviewMembership, PublicRoom, RoomPreview};
 pub use emotes::EmotePack;
 pub(crate) use emotes::clean_shortcode;
 pub use emotes::{CustomEmoji, EmoteCatalog, MAX_SHORTCODE_LEN, StickerItem, is_valid_mxc};
+#[cfg(test)]
+pub use grant::CodeData;
+pub use grant::{GrantEnd, GrantStep, GrantSupport};
 pub use identity::{IdentityCmd, IdentityEvent, Watch as IdentityWatch};
 pub use invite::{InviteFailed, LOOK as PAST_LOOK, PastMessages, PastShared};
 pub use recovery::{RecoveryKey, RecoveryOutcome};
@@ -168,6 +172,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use crate::format::Outgoing;
 use crate::model::{ItemRef, Message, PinnedMessage, RoomPower};
 use crate::paths::Paths;
+use crate::picture_metadata::Metadata;
 use crate::rt;
 
 /// Rooms shown before the user scrolls for more. Paging arrives with the timeline work.
@@ -486,6 +491,18 @@ pub enum MatrixCmd {
         /// Its `mxc://` address.
         url: String,
     },
+    /// Fetch the whole file of a picture that moves and prepare its frames for the
+    /// terminal; answered with [`MatrixEvent::Animation`]. The terminal's alone.
+    FetchAnimation {
+        /// The key it is looked up by, as for [`MatrixCmd::FetchImage`].
+        key: String,
+        media: Box<crate::model::MediaRef>,
+        /// File size as stated by the sender.
+        size: Option<u64>,
+        /// For the full-window viewer.
+        viewer: bool,
+        job: crate::images::Job,
+    },
     /// Like [`MatrixCmd::OpenRoom`], for the thread that starts at the event `root`
     /// (which may have no replies yet).
     OpenThread {
@@ -510,6 +527,9 @@ pub enum MatrixCmd {
         caption: Option<Outgoing>,
         /// Event id of the message being replied to (by the first file).
         reply_to: Option<String>,
+        /// Whether pictures among them go without their metadata, as the setting is when
+        /// they are handed over.
+        metadata: Metadata,
         /// The numbers the files are noted under as waiting their turn behind a big
         /// upload ([`BigUploadCmd::Waiting`]), in the order of `files`; empty for files
         /// that did not wait. The worker forgets each note as its file reaches the send
@@ -626,6 +646,8 @@ pub enum MatrixCmd {
     /// Uploads and sets a new account avatar picture, from disk or from memory.
     SetOwnAvatar {
         source: crate::files::Source,
+        /// Whether it goes without its metadata, as the setting is.
+        metadata: Metadata,
     },
     /// Clears the account's avatar picture.
     RemoveOwnAvatar,
@@ -794,6 +816,9 @@ impl MatrixCmd {
             Self::FetchImage { full, .. } => ("FetchImage", vec![Some(format!("full: {full}"))]),
             Self::FetchAvatar { .. } => ("FetchAvatar", vec![]),
             Self::FetchEmotePicture { .. } => ("FetchEmotePicture", vec![]),
+            Self::FetchAnimation { viewer, .. } => {
+                ("FetchAnimation", vec![Some(format!("viewer: {viewer}"))])
+            }
             // The address is from a message.
             Self::LinkPreview { .. } => ("LinkPreview", vec![]),
             Self::Verification(command) => ("Verification", vec![Some(format!("{command:?}"))]),
@@ -906,7 +931,9 @@ impl MatrixCmd {
                 vec![Some(format!("clear: {}", name.is_none()))],
             ),
             // A path or bytes: which, and how many bytes.
-            Self::SetOwnAvatar { source } => ("SetOwnAvatar", vec![Some(format!("{source:?}"))]),
+            Self::SetOwnAvatar { source, .. } => {
+                ("SetOwnAvatar", vec![Some(format!("{source:?}"))])
+            }
             Self::RemoveOwnAvatar => ("RemoveOwnAvatar", vec![]),
             Self::SearchDirectory {
                 generation, server, ..
@@ -1348,6 +1375,22 @@ pub enum MatrixEvent {
         url: String,
         result: Result<crate::images::Decoded, String>,
     },
+    /// Outcome of [`MatrixCmd::FetchAnimation`].
+    Animation {
+        key: String,
+        viewer: bool,
+        job: crate::images::Job,
+        result: Result<Box<crate::images::Animation>, crate::images::Refused>,
+    },
+    /// Outcome of [`MatrixCmd::FetchEmotePicture`] on the browser: header-verified
+    /// compressed bytes handed straight to the browser's native `<img>` decoder so no
+    /// Rust image pixel decoder ever runs on untrusted custom emoji in wasm.
+    EmoteBytes {
+        url: String,
+        bytes: Vec<u8>,
+        mime: &'static str,
+        original: (u32, u32),
+    },
     /// The largest file the server accepts, in bytes.
     UploadLimit(u64),
     /// The first file of a [`MatrixCmd::SendFiles`] could not be sent, so none was:
@@ -1753,6 +1796,21 @@ impl MatrixEvent {
                 ],
             ),
             Self::EmotePicture { result, .. } => ("EmotePicture", vec![ok(result.is_ok())]),
+            // Why not, or how many frames: numbers and our own words.
+            Self::Animation { result, .. } => ("Animation", vec![Some(format!("{result:?}"))]),
+            Self::EmoteBytes {
+                bytes,
+                mime,
+                original,
+                ..
+            } => (
+                "EmoteBytes",
+                vec![
+                    Some(format!("bytes_len: {}", bytes.len())),
+                    Some(format!("mime: {mime}")),
+                    Some(format!("original: {}x{}", original.0, original.1)),
+                ],
+            ),
             Self::LinkPreview { result, .. } => (
                 "LinkPreview",
                 vec![Some(format!("found: {}", result.is_some()))],
@@ -2182,6 +2240,10 @@ pub struct WorkerOptions {
     /// How long a running sync may go without an answer before it counts as stalled
     /// ([`SYNC_STALL`]; shorter in tests).
     pub sync_stall: Duration,
+    /// What becomes of the metadata of pictures a client of the agent channel sends: for
+    /// `serve`, whose clients have no say in it (the `remove_picture_metadata` setting).
+    /// The app says it with each of its files.
+    pub metadata: Metadata,
 }
 
 impl WorkerOptions {
@@ -2195,6 +2257,7 @@ impl WorkerOptions {
             recovery_hint: true,
             catch_messages: true,
             sync_stall: SYNC_STALL,
+            metadata: Metadata::Keep,
         }
     }
 
@@ -2209,6 +2272,16 @@ impl WorkerOptions {
             recovery_hint: false,
             catch_messages: false,
             sync_stall: SYNC_STALL,
+            metadata: Metadata::Keep,
+        }
+    }
+
+    /// [`Self::agent`] as `serve` runs it: `metadata` is what the configuration says.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn serve(secret_store: SecretStoreMode, metadata: Metadata) -> Self {
+        Self {
+            metadata,
+            ..Self::agent(secret_store)
         }
     }
 }
@@ -3119,6 +3192,7 @@ impl Worker {
                 | MatrixCmd::LinkPreview { .. }
                 | MatrixCmd::FetchAvatar { .. }
                 | MatrixCmd::FetchEmotePicture { .. }
+                | MatrixCmd::FetchAnimation { .. }
                 | MatrixCmd::OpenThread { .. }
                 | MatrixCmd::BigUpload(
                     BigUploadCmd::Cancel { .. }
@@ -3633,6 +3707,7 @@ impl Worker {
             self.events.clone(),
             ignored.clone(),
             left.clone(),
+            self.options.metadata,
         );
         let mut collector = collect::Collector::new(
             client.clone(),
@@ -4474,8 +4549,8 @@ impl Worker {
                     Some(MatrixCmd::SetOwnDisplayName { name }) => {
                         people_mgr.set_display_name(name);
                     }
-                    Some(MatrixCmd::SetOwnAvatar { source }) => {
-                        people_mgr.set_avatar(source);
+                    Some(MatrixCmd::SetOwnAvatar { source, metadata }) => {
+                        people_mgr.set_avatar(source, metadata);
                     }
                     Some(MatrixCmd::RemoveOwnAvatar) => {
                         people_mgr.remove_avatar();
@@ -5016,6 +5091,7 @@ fn refuse_command_during_restart(command: MatrixCmd, events: &crate::matrix::Mat
         | MatrixCmd::FetchImage { .. }
         | MatrixCmd::FetchAvatar { .. }
         | MatrixCmd::FetchEmotePicture { .. }
+        | MatrixCmd::FetchAnimation { .. }
         | MatrixCmd::LinkPreview { .. }
         | MatrixCmd::EnsureEmotePacks { .. }
         | MatrixCmd::FetchMembers { .. }
@@ -7386,6 +7462,7 @@ mod tests {
         })
         .unwrap();
         tx.send(MatrixCmd::SendFiles {
+            metadata: Metadata::Keep,
             send: 9,
             room_id: "!a:x".to_owned(),
             files: Vec::new(),
@@ -7747,6 +7824,31 @@ mod tests {
         for private in ["LEHV", "example.org", "cat.png"] {
             assert!(!debug.contains(private), "{debug}");
         }
+        // One that moves: neither its key nor where it is from.
+        let job = crate::images::Job {
+            id: 4_711,
+            size: (4, 3),
+            graphics: crate::images::testing::kitty_that_plays(),
+        };
+        let crate::model::ImageSource::Matrix(media) = picture.source.clone() else {
+            panic!("a picture of a room");
+        };
+        let command = MatrixCmd::FetchAnimation {
+            key: picture.key.clone(),
+            media,
+            size: Some(5),
+            viewer: true,
+            job,
+        };
+        assert_eq!(format!("{command:?}"), "FetchAnimation(viewer: true)");
+        assert_eq!(command.describe(), "FetchAnimation(viewer: true)");
+        let event = MatrixEvent::Animation {
+            key: picture.key.clone(),
+            viewer: true,
+            job,
+            result: Err(crate::images::Refused::TooMuch),
+        };
+        assert_eq!(format!("{event:?}"), "Animation(Err(TooMuch))");
         let event = MatrixEvent::Timeline {
             room_id: "!room:example.org".into(),
             generation: 2,
@@ -7912,6 +8014,7 @@ mod tests {
         // Files: how many, and how many of them are voice messages. No path, no
         // caption, and nothing of the sound.
         let mut command = MatrixCmd::SendFiles {
+            metadata: Metadata::Keep,
             send: 7,
             room_id: "!room:example.org".into(),
             files: vec![
@@ -7947,6 +8050,7 @@ mod tests {
             small: None,
         };
         let command = MatrixCmd::SendFiles {
+            metadata: Metadata::Keep,
             send: 8,
             room_id: "!room:example.org".into(),
             files: vec![secret.clone().into()],
@@ -7958,9 +8062,13 @@ mod tests {
         if let MatrixCmd::SendFiles { files, .. } = &command {
             assert_eq!(format!("{files:?}"), "[OutgoingFile(15 bytes)]");
         }
-        let command = MatrixCmd::SetOwnAvatar { source: secret };
+        let command = MatrixCmd::SetOwnAvatar {
+            metadata: Metadata::Keep,
+            source: secret,
+        };
         assert_eq!(format!("{command:?}"), "SetOwnAvatar(Bytes(15 bytes))");
         let command = MatrixCmd::SetOwnAvatar {
+            metadata: Metadata::Keep,
             source: std::path::PathBuf::from("/home/someone/secret-face.png").into(),
         };
         assert_eq!(format!("{command:?}"), "SetOwnAvatar(Path)");
@@ -7968,6 +8076,7 @@ mod tests {
         // caption, no message replied to, and no reason it failed for.
         let film = crate::files::PickedFile::from_bytes("secret-film.mp4", "video/mp4", vec![0; 9]);
         let command = MatrixCmd::BigUpload(BigUploadCmd::Start {
+            metadata: Metadata::Keep,
             upload: 4,
             attempt: 2,
             room_id: "!room:example.org".into(),
@@ -8005,6 +8114,7 @@ mod tests {
         });
         assert_eq!(format!("{command:?}"), "BigUpload(Keep(2 files))");
         let command = MatrixCmd::SetOwnAvatar {
+            metadata: Metadata::Keep,
             source: crate::files::Source::Picked(film),
         };
         assert_eq!(format!("{command:?}"), "SetOwnAvatar(Picked(9 bytes))");
@@ -8045,6 +8155,21 @@ mod tests {
         assert!(!shown.contains("private"), "{shown}");
         assert!(!shown.contains("secret-avatar"), "{shown}");
         assert!(!shown.contains("SECRET_AVATAR"), "{shown}");
+        // Browser emote bytes: length, mime, and dimensions only — never URL or raw bytes.
+        let event = MatrixEvent::EmoteBytes {
+            url: "mxc://private.example.org/secret-emote".into(),
+            bytes: b"SECRET_EMOTE_PAYLOAD".to_vec(),
+            mime: "image/png",
+            original: (64, 64),
+        };
+        let shown = format!("{event:?} {}", event.describe());
+        assert!(shown.contains("EmoteBytes"), "{shown}");
+        assert!(shown.contains("bytes_len: 20"), "{shown}");
+        assert!(shown.contains("image/png"), "{shown}");
+        assert!(shown.contains("64x64"), "{shown}");
+        assert!(!shown.contains("private"), "{shown}");
+        assert!(!shown.contains("secret-emote"), "{shown}");
+        assert!(!shown.contains("SECRET_EMOTE"), "{shown}");
         // A sound to transcribe: its number, and no reason as anything worded it.
         let event = MatrixEvent::SpeechFetched {
             id: 3,
@@ -8611,6 +8736,49 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("RecoveryKeySaved(3, ok: false)"), "{text}");
+
+        // Adding a device: neither the code, nor the digits, nor the address (which has
+        // the code to approve in it); not even in `describe`.
+        let commands = [
+            MatrixCmd::Devices(DevicesCmd::GrantSupport { request: 1 }),
+            MatrixCmd::Devices(DevicesCmd::Grant { request: 2 }),
+            MatrixCmd::Devices(DevicesCmd::GrantDigits {
+                request: 3,
+                digits: 97,
+            }),
+            MatrixCmd::Devices(DevicesCmd::GrantCancel { request: 4 }),
+        ];
+        let steps = [
+            GrantStep::Code(CodeData(b"aaaa".to_vec())),
+            GrantStep::Scanned,
+            GrantStep::Approve {
+                address: "https://account.example.org/link?code=ABCD-EFGH".into(),
+                at_login_server: false,
+            },
+            GrantStep::Keys,
+            GrantStep::Done,
+            GrantStep::Ended(GrantEnd::Expired),
+        ];
+        let mut text = String::new();
+        for command in &commands {
+            text.push_str(&format!("{command:?} {}\n", command.describe()));
+        }
+        for step in steps {
+            let event = MatrixEvent::Devices(DevicesEvent::Grant { request: 5, step });
+            text.push_str(&format!("{event:?} {}\n", event.describe()));
+        }
+        let event = MatrixEvent::Devices(DevicesEvent::GrantSupport {
+            request: 6,
+            support: GrantSupport::NotOffered,
+        });
+        text.push_str(&format!("{event:?} {}\n", event.describe()));
+        for secret in ["97", "aaaa", "[", "account", "example", "ABCD"] {
+            assert!(!text.contains(secret), "{secret} in {text}");
+        }
+        // But what happened is there to be read.
+        for said in ["GrantDigits(3)", "Expired", "NotOffered"] {
+            assert!(text.contains(said), "{said} not in {text}");
+        }
 
         // Changed identities: neither the room watched, nor the people and their names,
         // nor what went wrong; not even in `describe`.
@@ -10061,6 +10229,7 @@ mod tests {
         );
         refuse_command_during_restart(
             MatrixCmd::SendFiles {
+                metadata: Metadata::Keep,
                 send: 2,
                 room_id: "!room:localhost".into(),
                 files: vec![std::path::PathBuf::from("/nowhere/notes.txt").into()],
@@ -10129,6 +10298,7 @@ mod tests {
             reply_to: None,
         };
         let files = |send: u64| MatrixCmd::SendFiles {
+            metadata: Metadata::Keep,
             send,
             room_id: "!room:localhost".into(),
             files: vec![std::path::PathBuf::from("/nowhere/notes.txt").into()],
@@ -10175,6 +10345,7 @@ mod tests {
         handle.send(files(7));
         handle.send(in_thread(files(8)));
         handle.send(MatrixCmd::BigUpload(BigUploadCmd::Start {
+            metadata: Metadata::Keep,
             upload: 1,
             attempt: 2,
             room_id: "!room:localhost".into(),
@@ -11771,6 +11942,114 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// How `serve` runs on a configuration whose value for the metadata of pictures is not
+    /// understood, beside another such key: it removes it, and the log says so without the
+    /// values.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn serve_removes_picture_metadata_where_the_value_is_not_understood() {
+        use crate::agent::serve::worker_options;
+        use crate::config::Config;
+
+        let options = |source: &str| {
+            let config = Config::parse(source).unwrap();
+            let log = ThreadLog::start();
+            (worker_options(&config), log.text())
+        };
+        let (wrong, log) = options("remove_picture_metadata = \"yes\"\nmouse = \"maybe\"");
+        assert_eq!(
+            wrong,
+            WorkerOptions::serve(Config::default().secret_store, Metadata::Remove)
+        );
+        assert!(
+            log.contains("but `remove_picture_metadata` counts as on") && log.contains("`mouse`"),
+            "{log}"
+        );
+        assert!(!log.contains("yes") && !log.contains("maybe"), "{log}");
+        for (source, metadata) in [
+            ("remove_picture_metadata = true", Metadata::Remove),
+            ("remove_picture_metadata = false", Metadata::Keep),
+            ("", Metadata::Keep),
+        ] {
+            let (right, log) = options(source);
+            assert_eq!(right.metadata, metadata, "{source}");
+            assert!(log.is_empty(), "{log}");
+        }
+    }
+
+    /// `serve`'s worker holds the clients of the agent channel to the setting it was
+    /// started with: a picture that cannot be cleaned does not go, whatever it is called,
+    /// and the client hears why; no command of its says otherwise.
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn serve_holds_its_clients_to_the_picture_metadata_setting() {
+        use crate::picture_metadata::tests::heic;
+
+        let server = MockMatrixServer::start_with_room(false).await;
+        let root = std::env::temp_dir().join(format!("matrix-rat-metadata-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = Paths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            log_dir: root.join("log"),
+            runtime_dir: root.join("run"),
+            profile: "metadatatest".into(),
+        };
+        paths.create_dirs().unwrap();
+        let options = WorkerOptions::serve(SecretStoreMode::File, Metadata::Remove);
+        assert_eq!(
+            WorkerOptions::serve(SecretStoreMode::File, Metadata::Keep),
+            WorkerOptions::agent(SecretStoreMode::File)
+        );
+        let (handle, mut events) = spawn_with(paths.clone(), options);
+        assert!(matches!(
+            events.recv().await.unwrap(),
+            MatrixEvent::NeedLogin { .. }
+        ));
+        handle.send(MatrixCmd::LoginPassword {
+            homeserver: server.base_url.clone(),
+            username: "alice".into(),
+            password: String::from("pw").into(),
+        });
+        let refused = tokio::time::timeout(Duration::from_secs(30), async {
+            let (mut synced, mut saw_room, mut asked) = (false, false, false);
+            loop {
+                match events.recv().await.expect("worker stopped") {
+                    MatrixEvent::LoginFailed(e) | MatrixEvent::Error(e) => panic!("{e}"),
+                    MatrixEvent::Sync(SyncStatus::Synced) => synced = true,
+                    MatrixEvent::Rooms(rooms) => {
+                        saw_room |= rooms.iter().any(|room| room.id == "!room:localhost");
+                    }
+                    MatrixEvent::Agent(AgentEvent::Sent { result, .. }) => return result,
+                    _ => {}
+                }
+                if synced && saw_room && !asked {
+                    asked = true;
+                    let places = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+                    handle.send(MatrixCmd::Agent(AgentCmd::Upload {
+                        request: 1,
+                        room_id: "!room:localhost".into(),
+                        file: Box::new(agent::FileToSend {
+                            name: "notes.txt".into(),
+                            bytes: heic(),
+                            signature: None,
+                            caption: None,
+                            reply_to: None,
+                            place: places.try_acquire_owned().unwrap(),
+                        }),
+                    }));
+                }
+            }
+        })
+        .await
+        .expect("an answer");
+        handle.send(MatrixCmd::Shutdown);
+        while events.recv().await.is_some() {}
+        let _ = std::fs::remove_dir_all(&root);
+        let why = refused.unwrap_err();
+        assert!(why.contains("only without their metadata"), "{why}");
+    }
+
     /// H1: once write-fenced and paused, neither `expire_hard`, `expire_soft`, queued
     /// `SaveDraft`, nor `Abandon` may overwrite or delete the shared session file.
     #[tokio::test(flavor = "multi_thread")]
@@ -12082,6 +12361,7 @@ mod tests {
             reply_to: None,
         });
         handle.send(MatrixCmd::SendFiles {
+            metadata: Metadata::Keep,
             send: 8,
             room_id: "!none:localhost".to_owned(),
             files: vec![std::path::PathBuf::from("/nowhere/notes.txt").into()],
@@ -12427,7 +12707,13 @@ mod tests {
             let _state_guard = watch_room_state::<
                 matrix_sdk::ruma::events::room::name::SyncRoomNameEvent,
             >(&client, &manage_refresh);
-            let _agent = agent::Agent::new(client.clone(), events_tx.clone(), ignored, left);
+            let _agent = agent::Agent::new(
+                client.clone(),
+                events_tx.clone(),
+                ignored,
+                left,
+                Metadata::Keep,
+            );
 
             // Simulate an unexpected panic in the session loop — `.stop()` is never called.
             panic!("simulated mid-session unwind");

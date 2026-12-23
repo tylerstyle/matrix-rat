@@ -692,6 +692,7 @@ async fn files_can_be_sent_only_with_a_folder_to_send_from() {
                 "25 MiB",
                 "begins with a dot",
                 "the place too",
+                "unless the user has the metadata of pictures removed",
                 "\"[builder] …\"",
             ] {
                 assert!(text.contains(said), "{said} not in {text}");

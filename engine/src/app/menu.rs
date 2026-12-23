@@ -43,7 +43,7 @@ impl App {
     /// Where that message is now, if it is still among the messages shown and still
     /// what the menu was made for: one that was sent, failed or deleted meanwhile
     /// would need other entries (discarding is not deleting).
-    fn find_message(&self, wanted: &MessageRef) -> Option<usize> {
+    pub(super) fn find_message(&self, wanted: &MessageRef) -> Option<usize> {
         let index = self.locate_message(wanted)?;
         wanted.fits(self.messages().get(index)?).then_some(index)
     }
@@ -185,6 +185,10 @@ impl App {
             audio: self.audio_caps(),
             notes: self.note_caps(),
             can_keep: self.saved_key(index).is_some(),
+            picture_plays: message
+                .image
+                .as_ref()
+                .is_some_and(|image| self.images.plays_on_click(image)),
             browser: self.platform.is_browser(),
         };
         let items = menu::message_items(message, facts, &self.keymap);
@@ -418,7 +422,11 @@ impl App {
         ))
     }
 
-    fn react_with_quick_emoji(&mut self, target: &MessageRef, emoji: &'static emojis::Emoji) {
+    pub(super) fn react_with_quick_emoji(
+        &mut self,
+        target: &MessageRef,
+        emoji: &'static emojis::Emoji,
+    ) {
         let Some(index) = self.find_message(target) else {
             self.show_toast("That message has changed or is gone");
             return;

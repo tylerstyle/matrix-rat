@@ -1922,8 +1922,12 @@ pub(crate) fn timeline_open_hint(
     } else if message.is_playable() && !(in_app_audio && message.is_sound()) {
         (!app.platform.is_browser() || (message.is_video() && app.video_offered()))
             .then_some("play")
-    } else if message.image.is_some() {
-        Some("view")
+    } else if let Some(image) = &message.image {
+        Some(if app.images.plays_on_click(image) {
+            "play"
+        } else {
+            "view"
+        })
     } else {
         None
     }

@@ -59,6 +59,20 @@ doc = false
 bench = false
 
 [[bin]]
+name = "picture_metadata"
+path = "fuzz_targets/picture_metadata.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "animation"
+path = "fuzz_targets/animation.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "blurhash"
 path = "fuzz_targets/blurhash.rs"
 test = false

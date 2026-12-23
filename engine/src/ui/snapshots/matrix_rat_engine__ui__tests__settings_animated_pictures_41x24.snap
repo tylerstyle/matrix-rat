@@ -1,0 +1,28 @@
+---
+source: engine/src/ui/mod.rs
+expression: "render(&mut app, width, 24)"
+---
+" ╭ Settings ───────────────────────────╮ "
+"╭│ Appearance                          │╮"
+"││   Theme                             ││"
+"││     ◂ rat-dark ▸                    ││"
+"││   Follow dark/light     ○ off       ││"
+"││   Room list width       ◂ 24 ▸      ││"
+"││   Room previews         ○ off       ││"
+"││   Rooms bar             ● on        ││"
+"││   Link previews         ◂ off ▸     ││"
+"││   Date style            ◂ 16 Dec ▸  ││"
+"││   Skin tone                         ││"
+"││     ◂ 👋 Default ▸                  ││" Hidden by multi-width symbols: [(10, " ")]
+"││   Big emoji             ● on        ││"
+"││ › Animated pictures     ◂ auto ▸    ││"
+"││ Behaviour                           ││"
+"││   Mouse                 ● on        ││"
+"││   Esc closes the chat   ● on        ││"
+"││   Typing notices        ● on      ▼ ││"
+"││ GIFs and animated stickers: play    ││"
+"╰│ while they are on screen, or once   │╯"
+"╭│ clicked, in terminals that can      │╮"
+"││ (kitty, Ghostty 1.4).               ││"
+"╰╰────────────────────────── Esc close ╯╯"
+" ● demo data  ☰ rooms       F3 rat-dark " Hidden by multi-width symbols: [(15, " ")]

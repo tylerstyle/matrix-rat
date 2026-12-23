@@ -473,6 +473,8 @@ pub struct MessageFacts {
     pub notes: crate::palette::NoteCaps,
     /// The message can be saved for later (it has an address of its own).
     pub can_keep: bool,
+    /// The message's picture moves, and the open key plays it before it opens the viewer.
+    pub picture_plays: bool,
     /// The app runs in a browser: it has no system player to hand a sound to (opening
     /// a file downloads it, as "Download original" does).
     pub browser: bool,
@@ -683,7 +685,12 @@ pub fn message_items(message: &Message, facts: MessageFacts, keys: &Keymap) -> V
             };
             label.map(|label| (label, false))
         } else if message.image.is_some() {
-            Some(("View picture", true))
+            let label = if facts.picture_plays {
+                "Play picture"
+            } else {
+                "View picture"
+            };
+            Some((label, true))
         } else if has_link() {
             Some(("Open link", false))
         } else {
@@ -1152,6 +1159,7 @@ mod tests {
             translate_again: false,
         },
         can_keep: false,
+        picture_plays: false,
         browser: false,
     };
 
@@ -1420,10 +1428,19 @@ mod tests {
             mime: None,
             sticker: false,
             blurhash: None,
+            animated: None,
         });
         let items = message_items(&picture, CONNECTED, &keys());
         assert!(labels(&items).contains(&"View picture"));
         assert!(labels(&items).contains(&"Open in system viewer"));
+        // The open key does one thing first with a picture that moves: so does this.
+        let plays = MessageFacts {
+            picture_plays: true,
+            ..CONNECTED
+        };
+        let items = message_items(&picture, plays, &keys());
+        assert!(labels(&items).contains(&"Play picture"));
+        assert!(!labels(&items).contains(&"View picture"));
         // Pictures are not edited; the demo picture has no file to save.
         assert!(!labels(&items).contains(&"Edit"));
         assert!(!labels(&items).contains(&"Download original"));
@@ -1445,6 +1462,7 @@ mod tests {
             mime: None,
             sticker: false,
             blurhash: None,
+            animated: None,
         });
         let pic_items = message_items(&matrix_picture, CONNECTED, &keys());
         assert!(labels(&pic_items).contains(&"Download original"));

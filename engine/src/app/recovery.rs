@@ -187,7 +187,10 @@ impl App {
                 | Click::SaveKey
                 | Click::KeySaved
                 | Click::Catch
-                | Click::CatchOff => {}
+                | Click::CatchOff
+                | Click::AddDevice
+                | Click::NewCode
+                | Click::CopyAddress => {}
             },
             KeysStage::Key(shown) => match click {
                 Click::CopyKey if shown.save.is_none() => {
@@ -217,7 +220,10 @@ impl App {
                 | Click::SaveKey
                 | Click::KeySaved
                 | Click::Catch
-                | Click::CatchOff => {}
+                | Click::CatchOff
+                | Click::AddDevice
+                | Click::NewCode
+                | Click::CopyAddress => {}
             },
             KeysStage::Status
             | KeysStage::Export(_)
