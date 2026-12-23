@@ -4004,7 +4004,7 @@ impl Worker {
                     recount = own_members.finished() => {
                         let more = own_members.ensure(&rooms, left);
                         // Our membership in a room with unread messages came: what came
-                        // before it is counted now (see `OwnMembers::late_counts`).
+                        // before it is counted now (see `OwnMembers::compute_late_counts`).
                         if recount || more {
                             rooms_due.soon(crate::time::Instant::now());
                         }
