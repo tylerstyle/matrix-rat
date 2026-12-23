@@ -27,6 +27,10 @@ pub(super) fn walk(file: &mut Walk<'_>) -> Walked<Option<New>> {
         let sum: [u8; 4] = file.read(at + 8 + length)?;
         ensure(first == (kind == *b"IHDR"))?;
         first = false;
+        if kind == *b"IEND" {
+            // Always the same four bytes. Others would stay, at the very end of the file.
+            ensure(sum == crc(&[&kind, body]).to_be_bytes())?;
+        }
         let stays = match &kind {
             b"eXIf" => {
                 if exif.is_none() {
@@ -54,8 +58,6 @@ pub(super) fn walk(file: &mut Walk<'_>) -> Walked<Option<New>> {
         data |= kind == *b"IDAT";
         if kind == *b"IEND" {
             ensure(data)?;
-            // Always the same four bytes. Others would stay, at the very end of the file.
-            ensure(sum == crc(&[&kind, body]).to_be_bytes())?;
             // What follows is not looked at, and goes.
             break;
         }
