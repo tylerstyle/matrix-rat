@@ -4986,13 +4986,14 @@ if (part("kb")) {
 
   // Verify Find in room mounts #field-line with type=search, inputmode=search, enterkeyhint=search, and no password input.
   await kb.key("f", "KeyF", 70, 2);
-  const findOpen = await kb.waitText("Find in room", 5000);
+  const findOpen = await kb.waitText(" Find ", 5000);
   await sleep(100);
   const findState = await fieldNow();
   await kb.key("Escape", "Escape", 27);
-  await kb.waitGone("Find in room", 5000);
+  await kb.waitGone(" Find ", 5000);
   ok("mobile keyboard: Find in room mounts #field-line (type=search, inputmode=search, enterkeyhint=search) with no password input",
     findOpen && findState.active === "field-line" &&
+    findState.placeholder === "Find in room" &&
     findState.type === "search" && findState.inputMode === "search" &&
     findState.enterHint === "search" && !findState.hasSecret && findState.passwordCount === 0,
     `state=${JSON.stringify(findState)}`);
@@ -17819,9 +17820,17 @@ if (part("browser-crash-safety")) {
           audioPlayingBefore = !appAudio.paused;
         }
         const fld = document.getElementById('field');
-        const sec = document.getElementById('field-secret');
+        let sec = document.getElementById('field-secret');
         const vo = document.getElementById('video-overlay');
         if (fld) fld.hidden = false;
+        // Normal login keeps #field-secret detached until Password is focused; mount one
+        // here solely to exercise the trap handler's secret wipe path.
+        if (!sec && fld) {
+          sec = document.createElement('input');
+          sec.id = 'field-secret';
+          sec.type = 'password';
+          fld.appendChild(sec);
+        }
         if (sec) { sec.hidden = false; sec.value = 'CANARY_H4_SECRET'; sec.focus(); }
         if (vo) vo.hidden = false;
         window.dispatchEvent(new ErrorEvent("error", {
