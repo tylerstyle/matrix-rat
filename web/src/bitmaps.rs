@@ -1950,13 +1950,14 @@ mod tests {
         assert!(cache.contains(1) && cache.contains(3) && cache.contains(4));
         assert!(!cache.contains(9));
 
-        // Unpin entries, then byte cap evicts oldest until new entry fits.
+        // Unpin entries, then byte cap evicts oldest until new entry fits (`set_pinned`
+        // touched 1, 3, 4 in order so 1 is oldest, then 3).
         cache.set_pinned(&[]);
         assert_eq!(
             cache.insert(5, 5, 50),
             AnimInsertOutcome {
                 stored: true,
-                evicted: vec![3, 1]
+                evicted: vec![1, 3]
             }
         );
         assert_eq!((cache.len(), cache.total_bytes()), (2, 80));
