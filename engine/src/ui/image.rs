@@ -103,14 +103,22 @@ pub fn draw_inline(frame: &mut Frame, images: &mut ImageStore, theme: &Theme, in
     if play_mark {
         draw_play_mark(frame, theme, area);
     }
-    match badge {
-        Some(MotionBadge::Still) => draw_motion_badge(frame, theme, area, " GIF "),
-        Some(MotionBadge::Coming) => {
-            let text = format!(" {} GIF ", images.spinner());
-            draw_motion_badge(frame, theme, area, &text);
-        }
-        None => {}
-    }
+    let text = match badge {
+        Some(MotionBadge::Still) => " GIF ".to_owned(),
+        Some(MotionBadge::Coming) => format!(" {} GIF ", images.spinner()),
+        None => return,
+    };
+    let covered = images.rows_covered(&info.key, size).unwrap_or(size.1);
+    draw_motion_badge(frame, theme, area, badge_row(area, skip, covered), &text);
+}
+
+/// The row for a picture's badge: the last one in `area` that the picture covers
+/// completely, so that the badge does not hang over its lower edge; the last one of all if
+/// there is none. `covered`: how many rows it covers, with the `skip` ones scrolled out.
+fn badge_row(area: Rect, skip: u16, covered: u16) -> u16 {
+    let covered = covered.saturating_sub(skip).min(area.height);
+    let rows = if covered == 0 { area.height } else { covered };
+    area.y + rows.saturating_sub(1)
 }
 
 /// What a picture that can move and does not has in its corner, where there is room beside
@@ -118,12 +126,12 @@ pub fn draw_inline(frame: &mut Frame, images: &mut ImageStore, theme: &Theme, in
 /// which part of it is shown, and the others follow the one on their left, so the ones
 /// after the badge would show the wrong part. Its first cell, which may carry the
 /// picture's data, stays free as with the play mark.
-fn draw_motion_badge(frame: &mut Frame, theme: &Theme, area: Rect, text: &str) {
+fn draw_motion_badge(frame: &mut Frame, theme: &Theme, area: Rect, row: u16, text: &str) {
     let wide = u16::try_from(width(text)).unwrap_or(u16::MAX);
     if area.height >= 2 && area.width > wide {
         frame.buffer_mut().set_stringn(
             area.right() - wide,
-            area.bottom() - 1,
+            row,
             text,
             usize::from(wide),
             theme.style(Role::UnreadBadge),
@@ -958,6 +966,20 @@ mod tests {
     use crate::images::BlurHash;
     use crate::images::testing::{decoded, kitty, remote_image};
     use crate::theme::DEFAULT_THEME;
+
+    /// The badge of a picture that could play, for one that covers five of its six rows.
+    #[test]
+    fn a_badge_goes_into_a_row_that_the_picture_covers_completely() {
+        let on_screen = |skip: u16, rows: u16| badge_row(Rect::new(0, 10, 9, rows), skip, 5) - 10;
+        assert_eq!(on_screen(0, 6), 4);
+        // Cut by the edge of the chat: below, and above.
+        assert_eq!(on_screen(0, 3), 2);
+        assert_eq!(on_screen(3, 3), 1);
+        // None of those is on screen, or there is none at all: the last one there is.
+        assert_eq!(on_screen(5, 1), 0);
+        assert_eq!(badge_row(Rect::new(0, 10, 9, 2), 0, 0), 11);
+        assert_eq!(badge_row(Rect::new(0, 10, 9, 0), 0, 0), 10);
+    }
 
     /// Draws the picture at both places, then checks the frame as `verify` does.
     /// Gives the number of cells that carry a transmission.

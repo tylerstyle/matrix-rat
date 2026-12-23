@@ -50,6 +50,8 @@ struct Screen {
     window: Terminal<TestBackend>,
     terminal: KittyModel,
     size: (u16, u16),
+    /// Of the still pictures.
+    pixels: (u32, u32),
     focused: bool,
     covered: bool,
     /// Something is drawn over the first cell of each picture.
@@ -72,6 +74,7 @@ impl Screen {
             window: Terminal::new(TestBackend::new(40, 24)).unwrap(),
             terminal: KittyModel::default(),
             size: SIZE,
+            pixels: (120, 60),
             focused: true,
             covered: false,
             painted_over: false,
@@ -87,7 +90,7 @@ impl Screen {
         for info in pictures {
             images.request(info);
             if images.is_loading(&info.key) {
-                images.on_loaded(&info.key, false, Ok(decoded(120, 60)));
+                images.on_loaded(&info.key, false, Ok(decoded(self.pixels.0, self.pixels.1)));
             }
         }
         let (size, covered, painted_over) = (self.size, self.covered, self.painted_over);
@@ -160,10 +163,16 @@ impl Screen {
         }
     }
 
+    /// The end of the last row of a picture.
     fn badge(&self, row: u16) -> String {
+        self.badge_in(row, self.size.1 - 1)
+    }
+
+    /// The end of one of its rows.
+    fn badge_in(&self, row: u16, line: u16) -> String {
         let buffer = self.window.backend().buffer();
         (self.size.0 - 5..self.size.0)
-            .map(|x| buffer[(x, row * 5 + self.size.1 - 1)].symbol())
+            .map(|x| buffer[(x, row * 5 + line)].symbol())
             .collect()
     }
 
@@ -526,6 +535,26 @@ fn a_gif_that_is_too_large_plays_with_fewer_pixels_in_the_same_cells() {
     );
     // What counts is what it takes, not what it would.
     assert_eq!(screen.images.playing.bytes(), 4 * 4 * 84 * 42);
+}
+
+/// A picture seldom ends where a row of cells does.
+#[test]
+fn the_badge_is_in_the_last_row_that_the_picture_covers_completely() {
+    // Rows of twenty pixels, three of them.
+    for (height, line) in [(60, 2), (59, 1), (45, 1), (41, 1)] {
+        let mut screen = Screen::with(kitty_that_plays(), AnimatedImages::Click);
+        screen.pixels = (120, height);
+        let cat = moving("cat");
+        // Also while its frames are on their way.
+        for badge in [" GIF ", "GIF "] {
+            screen.draw(&[&cat]);
+            for other in 0..SIZE.1 {
+                let there = screen.badge_in(0, other).ends_with(badge);
+                assert_eq!(there, other == line, "{height} pixels, row {other}");
+            }
+            screen.images.start_on_click(&cat);
+        }
+    }
 }
 
 #[test]

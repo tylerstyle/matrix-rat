@@ -438,6 +438,23 @@ impl ImageStore {
         coming
     }
 
+    /// How many of its rows the picture covers completely, drawn at `size`. `None` if it is
+    /// not there.
+    pub fn rows_covered(&self, key: &str, size: (u16, u16)) -> Option<u16> {
+        match &self.entries.get(key)?.state {
+            State::Ready { pixels, .. } => {
+                let pixels = pixels.as_ref()?;
+                let pixels = (pixels.width(), pixels.height());
+                Some(crate::images::rows_covered(
+                    pixels,
+                    self.graphics.font,
+                    size,
+                ))
+            }
+            State::Loading { .. } | State::Failed(_) => None,
+        }
+    }
+
     fn ask_for_motion(&mut self, info: &ImageInfo, place: Place, size: (u16, u16)) {
         if info
             .size

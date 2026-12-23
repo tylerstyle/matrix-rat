@@ -678,6 +678,16 @@ pub fn fit_cells(pixels: (u32, u32), font: (u16, u16), max: (u16, u16)) -> (u16,
     )
 }
 
+/// How many of the rows of `size` cells a picture of `pixels` covers completely: it is
+/// scaled to fit into them, from their top left corner on. The last row is often covered
+/// in part only.
+pub fn rows_covered(pixels: (u32, u32), font: (u16, u16), size: (u16, u16)) -> u16 {
+    let (width, height) = (f64::from(pixels.0.max(1)), f64::from(pixels.1.max(1)));
+    let (row, rows) = (f64::from(font.1.max(1)), f64::from(size.1));
+    let scale = (f64::from(size.0) * f64::from(font.0) / width).min(rows * row / height);
+    ((height * scale).round() / row).floor().min(rows) as u16
+}
+
 /// The most cells a picture may take between messages in a pane this wide.
 pub fn inline_limit(width: usize) -> (u16, u16) {
     let cols = MAX_COLS
@@ -2311,5 +2321,36 @@ mod tests {
             file.extend_from_slice(&isobmff_box(b"moov", &[]));
         }
         file
+    }
+
+    /// Counted in the picture as it is sent: the rows without a transparent rest below it.
+    #[test]
+    fn the_rows_a_picture_covers_completely_are_those_it_fills() {
+        let limit = (40, 12);
+        for font in [(8, 16), (10, 20), (10, 22), (10, 24), (17, 34)] {
+            for pixels in [
+                (240, 160),
+                (320, 240),
+                (480, 270),
+                (90, 400),
+                (33, 21),
+                (5, 3),
+            ] {
+                let size = fit_cells(pixels, font, limit);
+                let picture = RgbaImage::from_pixel(pixels.0, pixels.1, Rgba([9, 9, 9, 255]));
+                let cells = store::pixels_of_cells(size, font);
+                let sent = store::fit_to_pixels(&picture.into(), cells).into_rgba8();
+                let filled = (0..size.1).take_while(|row| {
+                    let last = u32::from(row + 1) * u32::from(font.1) - 1;
+                    sent.get_pixel(0, last).0[3] == 255
+                });
+                let filled = u16::try_from(filled.count()).unwrap();
+                let case = format!("{pixels:?} in cells of {font:?}");
+                assert_eq!(rows_covered(pixels, font, size), filled, "{case}");
+            }
+        }
+        // As it was seen: 240 by 160 pixels end a quarter into their eighth row.
+        assert_eq!(rows_covered((240, 160), (10, 22), (24, 8)), 7);
+        assert_eq!(rows_covered((0, 0), (0, 0), (0, 0)), 0);
     }
 }
