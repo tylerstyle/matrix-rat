@@ -1182,6 +1182,11 @@ fn keydown(shell: &Rc<Shell>, event: &KeyboardEvent) {
         if key == "Escape" {
             event.prevent_default();
             shell.run(Work::EmojiClose);
+            return;
+        }
+        // Always allow Tab to move focus back into `#emoji-overlay` if focus escaped.
+        if key == "Tab" {
+            return;
         }
         return;
     }

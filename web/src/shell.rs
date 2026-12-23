@@ -402,10 +402,11 @@ pub(crate) enum Work {
     EmojiSelect(usize),
     EmojiPick {
         index: usize,
+        rev: u64,
         keep_open: bool,
     },
+    EmojiVisibleEmotes(Vec<usize>),
     EmojiTogglePack(usize),
-    EmojiTogglePackAtResult(usize),
     EmojiClose,
     QuickReactPick(usize),
     QuickReactMore,
@@ -1025,15 +1026,10 @@ impl Shell {
             .is_some_and(emoji_dom::EmojiOverlay::is_picker_open)
     }
 
-    pub(crate) fn emoji_can_toggle_pack_at(&self, index: usize) -> bool {
-        self.app
-            .try_borrow()
-            .ok()
-            .and_then(|app| {
-                app.browser_emoji_state()
-                    .map(|s| s.can_toggle_global_at(index))
-            })
-            .unwrap_or(false)
+    pub(crate) fn emoji_sync_visible_emotes(&self) -> Option<Vec<usize>> {
+        let emoji = self.emoji()?;
+        let app = self.app.try_borrow().ok()?;
+        emoji.sync_visible_emotes(&app, false)
     }
 
     pub(crate) fn clear_emoji(&self) {
@@ -2054,8 +2050,8 @@ impl Shell {
                 | Work::EmojiCategory(_)
                 | Work::EmojiScrollCategory(_)
                 | Work::EmojiSelect(_)
+                | Work::EmojiVisibleEmotes(_)
                 | Work::EmojiTogglePack(_)
-                | Work::EmojiTogglePackAtResult(_)
                 | Work::Recording(_)
                 | Work::StopRecording
                 | Work::CancelRecording
@@ -2169,9 +2165,13 @@ impl Shell {
                 Work::EmojiCategory(category) => app.emoji_set_category(category),
                 Work::EmojiScrollCategory(category) => app.emoji_note_scroll_category(category),
                 Work::EmojiSelect(index) => app.emoji_select(index),
-                Work::EmojiPick { index, keep_open } => app.emoji_pick(index, keep_open),
+                Work::EmojiPick {
+                    index,
+                    rev,
+                    keep_open,
+                } => app.emoji_pick_at(index, rev, keep_open),
+                Work::EmojiVisibleEmotes(indices) => app.set_browser_visible_emotes(indices),
                 Work::EmojiTogglePack(section_idx) => app.emoji_toggle_pack_global(section_idx),
-                Work::EmojiTogglePackAtResult(index) => app.emoji_toggle_pack_at_result(index),
                 Work::EmojiClose => app.emoji_close(),
                 Work::QuickReactPick(slot_idx) => app.quick_react_pick(slot_idx),
                 Work::QuickReactMore => app.quick_react_more(),
@@ -2766,6 +2766,7 @@ impl Shell {
                     bytes,
                     mime,
                     original,
+                    crop,
                 } => {
                     // Check queue capacity BEFORE allocating a JS Blob so refused overflow
                     // jobs drop wasm bytes without creating Blob garbage, and answer
@@ -2785,6 +2786,7 @@ impl Shell {
                                 id,
                                 byte_len,
                                 original,
+                                crop,
                                 is_pending,
                                 || {
                                     let raw = bytes.take()?;
@@ -3166,7 +3168,7 @@ impl Shell {
                 return;
             }
             let result = bitmaps::run_avatar_downscale_with_deadline(
-                bitmaps::downscale_avatar_blob(job.payload, job.original),
+                bitmaps::downscale_avatar_blob(job.payload, job.original, job.crop),
                 matrix_rat_engine::engine::sleep_until(
                     matrix_rat_engine::engine::Instant::now() + bitmaps::AVATAR_DOWNSCALE_TIMEOUT,
                 ),

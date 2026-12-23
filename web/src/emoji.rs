@@ -102,8 +102,16 @@ pub struct GlyphProbe {
     pub max_y: u32,
 }
 
-/// Summarizes an RGBA buffer (alpha > 16 counts as ink) for tofu baseline comparison.
-pub fn probe_from_rgba(rgba: &[u8], width: u32, height: u32) -> GlyphProbe {
+/// Summarizes a sub-rectangle `(x0, y0, rect_w, rect_h)` inside a strip RGBA buffer of
+/// width `stride_w` (alpha > 16 counts as ink) for tofu baseline comparison.
+pub fn probe_from_rgba_rect(
+    rgba: &[u8],
+    stride_w: u32,
+    x0: u32,
+    y0: u32,
+    rect_w: u32,
+    rect_h: u32,
+) -> GlyphProbe {
     const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     const FNV_PRIME: u64 = 0x0100_0000_01b3;
     let mut hash = FNV_OFFSET;
@@ -112,11 +120,11 @@ pub fn probe_from_rgba(rgba: &[u8], width: u32, height: u32) -> GlyphProbe {
     let mut max_x = 0u32;
     let mut min_y = u32::MAX;
     let mut max_y = 0u32;
-    let row_bytes = (width as usize).saturating_mul(4);
-    for y in 0..height {
-        let row_start = (y as usize).saturating_mul(row_bytes);
-        for x in 0..width {
-            let idx = row_start.saturating_add((x as usize).saturating_mul(4));
+    let row_bytes = (stride_w as usize).saturating_mul(4);
+    for y in 0..rect_h {
+        let row_start = (y0.saturating_add(y) as usize).saturating_mul(row_bytes);
+        for x in 0..rect_w {
+            let idx = row_start.saturating_add((x0.saturating_add(x) as usize).saturating_mul(4));
             let Some(px) = rgba.get(idx..idx + 4) else {
                 break;
             };
@@ -138,14 +146,29 @@ pub fn probe_from_rgba(rgba: &[u8], width: u32, height: u32) -> GlyphProbe {
         min_y = 0;
     }
     GlyphProbe {
-        width,
-        height,
+        width: rect_w,
+        height: rect_h,
         ink_pixels,
         hash,
         min_x,
         max_x,
         min_y,
         max_y,
+    }
+}
+
+/// Summarizes an RGBA buffer (alpha > 16 counts as ink) for tofu baseline comparison.
+pub fn probe_from_rgba(rgba: &[u8], width: u32, height: u32) -> GlyphProbe {
+    probe_from_rgba_rect(rgba, width, 0, 0, width, height)
+}
+
+/// Ensures the browser's selected index always refers to a rendered (non-tofu-hidden)
+/// tile, falling back to the first visible tile or `None` when no tile is visible.
+pub fn resolve_visible_selection(visible: &[usize], preferred: usize) -> Option<usize> {
+    if visible.contains(&preferred) {
+        Some(preferred)
+    } else {
+        visible.first().copied()
     }
 }
 
@@ -220,14 +243,23 @@ pub struct PillRenderKey {
     pub cell_i: (i32, i32),
 }
 
+/// Event target classification for `keydown` inside `#emoji-overlay`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickerKeyTarget {
+    Search,
+    Overlay,
+    Tile(usize),
+    Button,
+}
+
 /// Keyboard routing decision for `#emoji-overlay` and `#emoji-search`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PickerKeyAction {
     Close,
     PickSelected { keep_open: bool },
+    PickIndex { index: usize, keep_open: bool },
     MoveGrid { dx: isize, dy: isize },
     StepCategory(i32),
-    TogglePackGlobal,
     Native,
 }
 
@@ -238,11 +270,10 @@ pub struct PickerKeyCtx {
     pub alt: bool,
     pub meta: bool,
     pub shift: bool,
-    pub in_search: bool,
+    pub target: PickerKeyTarget,
     pub query_empty: bool,
     pub react_mode: bool,
     pub sheet_mode: bool,
-    pub can_toggle_pack: bool,
 }
 
 /// Routes a `keydown` event originating inside `#emoji-overlay`.
@@ -257,18 +288,22 @@ pub fn route_picker_key(key: &str, ctx: PickerKeyCtx) -> PickerKeyAction {
     if ctx.ctrl || ctx.alt || ctx.meta {
         return PickerKeyAction::Native;
     }
+    let keep_open = !ctx.react_mode && (ctx.shift || ctx.sheet_mode);
     match key {
         "Escape" => PickerKeyAction::Close,
-        "Enter" => PickerKeyAction::PickSelected {
-            keep_open: !ctx.react_mode && (ctx.shift || ctx.sheet_mode),
+        "Enter" => match ctx.target {
+            PickerKeyTarget::Button => PickerKeyAction::Native,
+            PickerKeyTarget::Tile(index) => PickerKeyAction::PickIndex { index, keep_open },
+            PickerKeyTarget::Search | PickerKeyTarget::Overlay => {
+                PickerKeyAction::PickSelected { keep_open }
+            }
         },
-        "Tab" if ctx.can_toggle_pack => PickerKeyAction::TogglePackGlobal,
         "ArrowUp" => PickerKeyAction::MoveGrid { dx: 0, dy: -1 },
         "ArrowDown" => PickerKeyAction::MoveGrid { dx: 0, dy: 1 },
-        "ArrowLeft" if !ctx.in_search || ctx.query_empty => {
+        "ArrowLeft" if ctx.target != PickerKeyTarget::Search || ctx.query_empty => {
             PickerKeyAction::MoveGrid { dx: -1, dy: 0 }
         }
-        "ArrowRight" if !ctx.in_search || ctx.query_empty => {
+        "ArrowRight" if ctx.target != PickerKeyTarget::Search || ctx.query_empty => {
             PickerKeyAction::MoveGrid { dx: 1, dy: 0 }
         }
         _ => PickerKeyAction::Native,
@@ -445,23 +480,57 @@ mod tests {
     }
 
     #[test]
-    fn route_picker_key_handles_modes_and_shift_multi_insert() {
+    fn probe_from_rgba_rect_slices_strip_cells_accurately() {
+        // 3 cells of 4×2 inside a 12×2 strip: cell 0 empty, cell 1 pixel at (1, 0),
+        // cell 2 pixels at (0..3, 1).
+        let stride_w = 12u32;
+        let height = 2u32;
+        let mut strip = solid_rgba(stride_w, height, [0, 0, 0, 0]);
+        let set_px = |buf: &mut [u8], x: u32, y: u32, px: [u8; 4]| {
+            let idx = ((y * stride_w + x) * 4) as usize;
+            buf[idx..idx + 4].copy_from_slice(&px);
+        };
+        set_px(&mut strip, 4 + 1, 0, [255, 100, 0, 255]);
+        set_px(&mut strip, 8, 1, [0, 200, 255, 255]);
+        set_px(&mut strip, 8 + 2, 1, [0, 200, 255, 255]);
+
+        let c0 = probe_from_rgba_rect(&strip, stride_w, 0, 0, 4, 2);
+        let c1 = probe_from_rgba_rect(&strip, stride_w, 4, 0, 4, 2);
+        let c2 = probe_from_rgba_rect(&strip, stride_w, 8, 0, 4, 2);
+
+        assert_eq!(c0.ink_pixels, 0);
+        assert_eq!((c0.min_x, c0.max_x, c0.min_y, c0.max_y), (0, 0, 0, 0));
+        assert_eq!(c1.ink_pixels, 1);
+        assert_eq!((c1.min_x, c1.max_x, c1.min_y, c1.max_y), (1, 1, 0, 0));
+        assert_eq!(c2.ink_pixels, 2);
+        assert_eq!((c2.min_x, c2.max_x, c2.min_y, c2.max_y), (0, 2, 1, 1));
+        assert_ne!(c1.hash, c2.hash);
+    }
+
+    #[test]
+    fn resolve_visible_selection_never_picks_hidden_index() {
+        assert_eq!(resolve_visible_selection(&[2, 5, 9], 5), Some(5));
+        assert_eq!(resolve_visible_selection(&[2, 5, 9], 0), Some(2));
+        assert_eq!(resolve_visible_selection(&[], 0), None);
+    }
+
+    #[test]
+    fn route_picker_key_handles_targets_modes_and_shift_multi_insert() {
         let base = PickerKeyCtx {
             ctrl: false,
             alt: false,
             meta: false,
             shift: false,
-            in_search: false,
+            target: PickerKeyTarget::Overlay,
             query_empty: true,
             react_mode: false,
             sheet_mode: false,
-            can_toggle_pack: false,
         };
         assert_eq!(
             route_picker_key(
                 "Escape",
                 PickerKeyCtx {
-                    in_search: true,
+                    target: PickerKeyTarget::Search,
                     query_empty: false,
                     ..base
                 }
@@ -472,7 +541,7 @@ mod tests {
             route_picker_key(
                 "Enter",
                 PickerKeyCtx {
-                    in_search: true,
+                    target: PickerKeyTarget::Search,
                     query_empty: false,
                     ..base
                 }
@@ -484,7 +553,7 @@ mod tests {
                 "Enter",
                 PickerKeyCtx {
                     shift: true,
-                    in_search: true,
+                    target: PickerKeyTarget::Search,
                     query_empty: false,
                     ..base
                 }
@@ -513,21 +582,76 @@ mod tests {
             ),
             PickerKeyAction::PickSelected { keep_open: false }
         );
+        // Focused buttons (Done/Cancel, tabs, pack toggle) keep native Enter/Space.
+        for key in ["Enter", " "] {
+            assert_eq!(
+                route_picker_key(
+                    key,
+                    PickerKeyCtx {
+                        target: PickerKeyTarget::Button,
+                        react_mode: true,
+                        ..base
+                    }
+                ),
+                PickerKeyAction::Native
+            );
+        }
+        // Focused tile picks THAT tile index (and preserves Shift+Enter multi-insert).
         assert_eq!(
             route_picker_key(
-                "Tab",
+                "Enter",
                 PickerKeyCtx {
-                    can_toggle_pack: true,
+                    target: PickerKeyTarget::Tile(42),
+                    shift: true,
                     ..base
                 }
             ),
-            PickerKeyAction::TogglePackGlobal
+            PickerKeyAction::PickIndex {
+                index: 42,
+                keep_open: true
+            }
         );
+        assert_eq!(
+            route_picker_key(
+                "Enter",
+                PickerKeyCtx {
+                    target: PickerKeyTarget::Tile(42),
+                    react_mode: true,
+                    shift: true,
+                    ..base
+                }
+            ),
+            PickerKeyAction::PickIndex {
+                index: 42,
+                keep_open: false
+            }
+        );
+        // Tab / Shift+Tab stay normal browser focus navigation everywhere.
+        for shift in [false, true] {
+            for target in [
+                PickerKeyTarget::Search,
+                PickerKeyTarget::Overlay,
+                PickerKeyTarget::Tile(7),
+                PickerKeyTarget::Button,
+            ] {
+                assert_eq!(
+                    route_picker_key(
+                        "Tab",
+                        PickerKeyCtx {
+                            shift,
+                            target,
+                            ..base
+                        }
+                    ),
+                    PickerKeyAction::Native
+                );
+            }
+        }
         assert_eq!(
             route_picker_key(
                 "ArrowLeft",
                 PickerKeyCtx {
-                    in_search: true,
+                    target: PickerKeyTarget::Search,
                     query_empty: false,
                     ..base
                 }
@@ -538,7 +662,7 @@ mod tests {
             route_picker_key(
                 "ArrowLeft",
                 PickerKeyCtx {
-                    in_search: true,
+                    target: PickerKeyTarget::Search,
                     query_empty: true,
                     ..base
                 }
@@ -550,7 +674,7 @@ mod tests {
                 "ArrowLeft",
                 PickerKeyCtx {
                     alt: true,
-                    in_search: true,
+                    target: PickerKeyTarget::Search,
                     query_empty: false,
                     ..base
                 }

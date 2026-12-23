@@ -25,19 +25,27 @@ use crate::audio_dom;
 use crate::avatars::AvatarUrlCache;
 use crate::dom;
 use crate::emoji::{
-    self, GlyphProbe, PickerKeyAction, PickerKeyCtx, PickerRenderKey, PillRenderKey,
+    self, GlyphProbe, PickerKeyAction, PickerKeyCtx, PickerKeyTarget, PickerRenderKey,
+    PillRenderKey,
 };
 use crate::shell::{Shell, Work};
 
 /// Maximum cached emote `blob:` object URLs inside `#emoji-overlay`.
-const MAX_PICKER_EMOTE_URLS: usize = 256;
+const MAX_PICKER_EMOTE_URLS: usize = 128;
 
-/// Offscreen canvas probe size for the one-time lazy tofu / unsupported glyph filter.
-/// Twice as wide as tall so uncomposed multi-glyph ZWJ fallback sequences can be measured
-/// directly from their rendered ink bounds without adding extra `web-sys` features.
-const PROBE_W: u32 = 56;
-const PROBE_H: u32 = 28;
-const PROBE_FONT: &str = "20px \"Apple Color Emoji\", \"Segoe UI Emoji\", \"Noto Color Emoji\", \"Twemoji Mozilla\", sans-serif";
+/// Maximum custom emoji slots mounted and requested in or near `#emoji-scroll`'s viewport.
+const MAX_VISIBLE_EMOTE_REQUESTS: usize = 96;
+
+/// Vertical lookahead margin (px) above and below `#emoji-scroll` for custom emoji mounting.
+const EMOTE_VIEWPORT_MARGIN_PX: f64 = 220.0;
+
+/// Offscreen strip canvas cell size for batched tofu / unsupported glyph filtering.
+/// Wide enough to measure uncomposed multi-glyph ZWJ fallback sequences from rendered ink
+/// bounds while issuing only one `getImageData` readback per [`PROBE_CHUNK`] glyphs.
+const PROBE_CELL_W: u32 = 48;
+const PROBE_CELL_H: u32 = 24;
+const PROBE_CHUNK: usize = 64;
+const PROBE_FONT: &str = "16px \"Apple Color Emoji\", \"Segoe UI Emoji\", \"Noto Color Emoji\", \"Twemoji Mozilla\", sans-serif";
 
 struct TofuProbe {
     canvas: HtmlCanvasElement,
@@ -51,8 +59,8 @@ impl TofuProbe {
     fn new() -> Option<Self> {
         let document = dom::document()?;
         let canvas: HtmlCanvasElement = document.create_element("canvas").ok()?.dyn_into().ok()?;
-        canvas.set_width(PROBE_W);
-        canvas.set_height(PROBE_H);
+        canvas.set_width(PROBE_CELL_W * PROBE_CHUNK as u32);
+        canvas.set_height(PROBE_CELL_H);
         let opts = Object::new();
         let _ = Reflect::set(
             &opts,
@@ -68,10 +76,13 @@ impl TofuProbe {
         ctx.set_font(PROBE_FONT);
         ctx.set_text_align("center");
         ctx.set_text_baseline("middle");
-        let single_em_w = render_probe(&ctx, "😀")
+        let init = render_probe_strip(&ctx, &["😀", "\u{10FFFD}"]);
+        let single_em_w = init
+            .as_ref()
+            .and_then(|v| v.first().copied())
             .filter(|p| p.ink_pixels > 0)
-            .map_or(20.0, |p| f64::from(p.max_x.saturating_sub(p.min_x) + 1));
-        let baseline = render_probe(&ctx, "\u{10FFFD}");
+            .map_or(16.0, |p| f64::from(p.max_x.saturating_sub(p.min_x) + 1));
+        let baseline = init.and_then(|v| v.get(1).copied());
         Some(Self {
             canvas,
             ctx,
@@ -81,27 +92,48 @@ impl TofuProbe {
         })
     }
 
-    fn is_hidden(&mut self, glyph: &str) -> bool {
+    fn probe_batch(&mut self, glyphs: &[&str]) {
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut missing: Vec<&str> = Vec::new();
+        for &glyph in glyphs {
+            if emoji::is_regional_indicator_flag(glyph)
+                || self.cache.contains_key(glyph)
+                || !seen.insert(glyph)
+            {
+                continue;
+            }
+            missing.push(glyph);
+        }
+        for chunk in missing.chunks(PROBE_CHUNK) {
+            let Some(probes) = render_probe_strip(&self.ctx, chunk) else {
+                for &glyph in chunk {
+                    self.cache.insert(glyph.to_owned(), false);
+                }
+                continue;
+            };
+            for (&glyph, sample) in chunk.iter().zip(probes) {
+                let rendered_w = if sample.ink_pixels > 0 {
+                    f64::from(sample.max_x.saturating_sub(sample.min_x) + 1)
+                } else {
+                    0.0
+                };
+                let hide = emoji::should_hide_glyph(
+                    glyph,
+                    self.baseline.as_ref(),
+                    Some(&sample),
+                    self.single_em_w,
+                    rendered_w,
+                );
+                self.cache.insert(glyph.to_owned(), hide);
+            }
+        }
+    }
+
+    fn is_hidden(&self, glyph: &str) -> bool {
         if emoji::is_regional_indicator_flag(glyph) {
             return false;
         }
-        if let Some(&cached) = self.cache.get(glyph) {
-            return cached;
-        }
-        let sample = render_probe(&self.ctx, glyph);
-        let rendered_w = sample
-            .as_ref()
-            .filter(|p| p.ink_pixels > 0)
-            .map_or(0.0, |p| f64::from(p.max_x.saturating_sub(p.min_x) + 1));
-        let hide = emoji::should_hide_glyph(
-            glyph,
-            self.baseline.as_ref(),
-            sample.as_ref(),
-            self.single_em_w,
-            rendered_w,
-        );
-        self.cache.insert(glyph.to_owned(), hide);
-        hide
+        self.cache.get(glyph).copied().unwrap_or(false)
     }
 
     fn keep_alive(&self) {
@@ -109,15 +141,40 @@ impl TofuProbe {
     }
 }
 
-fn render_probe(ctx: &CanvasRenderingContext2d, glyph: &str) -> Option<GlyphProbe> {
-    ctx.clear_rect(0.0, 0.0, f64::from(PROBE_W), f64::from(PROBE_H));
-    ctx.fill_text(glyph, f64::from(PROBE_W) * 0.5, f64::from(PROBE_H) * 0.5)
-        .ok()?;
+fn render_probe_strip(ctx: &CanvasRenderingContext2d, glyphs: &[&str]) -> Option<Vec<GlyphProbe>> {
+    if glyphs.is_empty() {
+        return Some(Vec::new());
+    }
+    let strip_w = (glyphs.len() as u32).saturating_mul(PROBE_CELL_W);
+    let cell_w = f64::from(PROBE_CELL_W);
+    let cell_h = f64::from(PROBE_CELL_H);
+    ctx.clear_rect(0.0, 0.0, f64::from(strip_w), cell_h);
+    for (idx, glyph) in glyphs.iter().enumerate() {
+        let x0 = f64::from((idx as u32).saturating_mul(PROBE_CELL_W));
+        ctx.save();
+        ctx.begin_path();
+        ctx.rect(x0, 0.0, cell_w, cell_h);
+        ctx.clip();
+        let _ = ctx.fill_text(glyph, x0 + cell_w * 0.5, cell_h * 0.5);
+        ctx.restore();
+    }
     let data = ctx
-        .get_image_data(0.0, 0.0, f64::from(PROBE_W), f64::from(PROBE_H))
+        .get_image_data(0.0, 0.0, f64::from(strip_w), cell_h)
         .ok()?;
     let bytes = data.data();
-    Some(emoji::probe_from_rgba(&bytes, PROBE_W, PROBE_H))
+    let mut out = Vec::with_capacity(glyphs.len());
+    for idx in 0..glyphs.len() {
+        let x0 = (idx as u32).saturating_mul(PROBE_CELL_W);
+        out.push(emoji::probe_from_rgba_rect(
+            &bytes,
+            strip_w,
+            x0,
+            0,
+            PROBE_CELL_W,
+            PROBE_CELL_H,
+        ));
+    }
+    Some(out)
 }
 
 /// Deferred focus action returned from [`EmojiOverlay::sync`] so `Shell::draw` calls
@@ -127,13 +184,16 @@ pub(crate) enum EmojiFocusAct {
     None,
     FocusSearch,
     FocusOverlay,
+    FocusPackToggle(usize),
+    FocusTab(usize),
     RestorePrev,
 }
 
 struct EmoteDomSlot {
     index: usize,
     button: HtmlButtonElement,
-    emote_id: Option<u64>,
+    desired_id: Option<u64>,
+    mounted_id: Option<u64>,
     fallback: String,
 }
 
@@ -152,6 +212,7 @@ pub(crate) struct EmojiOverlay {
     pill_open: Cell<bool>,
     last_picker_key: RefCell<Option<PickerRenderKey>>,
     last_pill_key: RefCell<Option<PillRenderKey>>,
+    last_rendered_rev: Cell<Option<u64>>,
     last_emote_rev: Cell<Option<u64>>,
     last_selected: Cell<Option<usize>>,
     last_category: Cell<Option<EmojiCategory>>,
@@ -162,6 +223,8 @@ pub(crate) struct EmojiOverlay {
     pending_jump_category: Cell<Option<EmojiCategory>>,
     last_react_mode: Cell<bool>,
     last_sheet_mode: Cell<bool>,
+    /// Last canonical custom emoji result indices reported as near/in viewport.
+    last_visible_emotes: RefCell<Vec<usize>>,
     /// Tracks section header DOM nodes paired with their `EmojiCategory` for scroll-spy.
     section_headers: RefCell<Vec<(EmojiCategory, HtmlElement)>>,
     /// Tracks rendered result buttons by engine result index for selection/preview/arrows.
@@ -207,6 +270,7 @@ impl EmojiOverlay {
             pill_open: Cell::new(false),
             last_picker_key: RefCell::new(None),
             last_pill_key: RefCell::new(None),
+            last_rendered_rev: Cell::new(None),
             last_emote_rev: Cell::new(None),
             last_selected: Cell::new(None),
             last_category: Cell::new(None),
@@ -217,6 +281,7 @@ impl EmojiOverlay {
             pending_jump_category: Cell::new(None),
             last_react_mode: Cell::new(false),
             last_sheet_mode: Cell::new(false),
+            last_visible_emotes: RefCell::new(Vec::new()),
             section_headers: RefCell::new(Vec::new()),
             item_buttons: RefCell::new(HashMap::new()),
             emote_slots: RefCell::new(Vec::new()),
@@ -299,6 +364,25 @@ impl EmojiOverlay {
             cb.forget();
         }
 
+        // Prevent mousedown on buttons/tiles inside `#emoji-panel` from stealing focus
+        // away from `#emoji-search` (keeps typing working after Shift+click and clicks).
+        {
+            let search = this.search.clone();
+            let cb = Closure::<dyn FnMut(Event)>::new(move |ev: Event| {
+                let in_search = ev
+                    .target()
+                    .and_then(|t| t.dyn_into::<Node>().ok())
+                    .is_some_and(|n| search.contains(Some(&n)));
+                if !in_search {
+                    ev.prevent_default();
+                }
+            });
+            let _ = this
+                .panel
+                .add_event_listener_with_callback("mousedown", cb.as_ref().unchecked_ref());
+            cb.forget();
+        }
+
         // Prevent pointer/wheel/touch inside panel and pill from leaking to `#term`.
         for kind in ["pointerdown", "click", "wheel"] {
             let panel_cb = Closure::<dyn FnMut(Event)>::new(|ev: Event| {
@@ -361,18 +445,39 @@ impl EmojiOverlay {
                 let Some(ke) = ev.dyn_ref::<KeyboardEvent>() else {
                     return;
                 };
+                if ke.is_composing() || ke.key_code() == 229 {
+                    ke.stop_propagation();
+                    return;
+                }
                 let Some(shell) = weak.upgrade() else {
                     return;
                 };
                 let Some(emoji) = shell.emoji() else {
                     return;
                 };
-                let in_search = ev
-                    .target()
-                    .and_then(|t| t.dyn_into::<Node>().ok())
-                    .is_some_and(|n| emoji.search.contains(Some(&n)));
-                let selected = emoji.last_selected.get().unwrap_or(0);
-                let can_toggle = shell.emoji_can_toggle_pack_at(selected);
+                let target = match ev.target() {
+                    Some(t) => {
+                        if t.dyn_ref::<Node>()
+                            .is_some_and(|n| emoji.search.contains(Some(n)))
+                        {
+                            PickerKeyTarget::Search
+                        } else if let Some(el) = t.dyn_ref::<Element>() {
+                            if let Ok(Some(cell_el)) = el.closest("[data-emoji-idx]")
+                                && let Some(raw) = cell_el.get_attribute("data-emoji-idx")
+                                && let Ok(idx) = raw.parse::<usize>()
+                            {
+                                PickerKeyTarget::Tile(idx)
+                            } else if el.closest("button").ok().flatten().is_some() {
+                                PickerKeyTarget::Button
+                            } else {
+                                PickerKeyTarget::Overlay
+                            }
+                        } else {
+                            PickerKeyTarget::Overlay
+                        }
+                    }
+                    None => PickerKeyTarget::Overlay,
+                };
                 let action = emoji::route_picker_key(
                     &ke.key(),
                     PickerKeyCtx {
@@ -380,11 +485,10 @@ impl EmojiOverlay {
                         alt: ke.alt_key(),
                         meta: ke.meta_key(),
                         shift: ke.shift_key(),
-                        in_search,
+                        target,
                         query_empty: emoji.search.value().is_empty(),
                         react_mode: emoji.last_react_mode.get(),
                         sheet_mode: emoji.last_sheet_mode.get(),
-                        can_toggle_pack: can_toggle,
                     },
                 );
                 match action {
@@ -396,15 +500,26 @@ impl EmojiOverlay {
                     PickerKeyAction::PickSelected { keep_open } => {
                         ke.prevent_default();
                         ke.stop_propagation();
-                        shell.run(Work::EmojiPick {
-                            index: selected,
-                            keep_open,
-                        });
+                        if let (Some(index), Some(rev)) =
+                            (emoji.last_selected.get(), emoji.last_rendered_rev.get())
+                        {
+                            shell.run(Work::EmojiPick {
+                                index,
+                                rev,
+                                keep_open,
+                            });
+                        }
                     }
-                    PickerKeyAction::TogglePackGlobal => {
+                    PickerKeyAction::PickIndex { index, keep_open } => {
                         ke.prevent_default();
                         ke.stop_propagation();
-                        shell.run(Work::EmojiTogglePackAtResult(selected));
+                        if let Some(rev) = emoji.last_rendered_rev.get() {
+                            shell.run(Work::EmojiPick {
+                                index,
+                                rev,
+                                keep_open,
+                            });
+                        }
                     }
                     PickerKeyAction::MoveGrid { dx, dy } => {
                         ke.prevent_default();
@@ -434,7 +549,7 @@ impl EmojiOverlay {
             cb.forget();
         }
 
-        // Scroll-spy on `#emoji-scroll`.
+        // Scroll-spy + viewport-driven custom emoji mounting on `#emoji-scroll`.
         {
             let weak = Rc::downgrade(shell);
             let cb = Closure::<dyn FnMut(Event)>::new(move |_| {
@@ -444,26 +559,33 @@ impl EmojiOverlay {
                 let Some(emoji) = shell.emoji() else {
                     return;
                 };
-                if emoji
+                let is_searching = emoji
                     .last_picker_key
                     .borrow()
                     .as_ref()
-                    .is_some_and(|k| k.is_searching)
-                {
-                    return;
+                    .is_some_and(|k| k.is_searching);
+                if !is_searching {
+                    let scroll_top = f64::from(emoji.scroll.scroll_top());
+                    let tops: Vec<(f64, EmojiCategory)> = emoji
+                        .section_headers
+                        .borrow()
+                        .iter()
+                        .map(|(cat, el)| (f64::from(el.offset_top()), *cat))
+                        .collect();
+                    if let Some(active_cat) = emoji::active_scroll_spy_section(&tops, scroll_top)
+                        && emoji.last_category.get() != Some(active_cat)
+                    {
+                        emoji.apply_active_tab(active_cat);
+                        shell.run(Work::EmojiScrollCategory(active_cat));
+                    }
                 }
-                let scroll_top = f64::from(emoji.scroll.scroll_top());
-                let tops: Vec<(f64, EmojiCategory)> = emoji
-                    .section_headers
-                    .borrow()
-                    .iter()
-                    .map(|(cat, el)| (f64::from(el.offset_top()), *cat))
-                    .collect();
-                if let Some(active_cat) = emoji::active_scroll_spy_section(&tops, scroll_top)
-                    && emoji.last_category.get() != Some(active_cat)
-                {
-                    emoji.apply_active_tab(active_cat);
-                    shell.run(Work::EmojiScrollCategory(active_cat));
+                let changed_visible = if !emoji.emote_slots.borrow().is_empty() {
+                    shell.emoji_sync_visible_emotes()
+                } else {
+                    None
+                };
+                if let Some(indices) = changed_visible {
+                    shell.run(Work::EmojiVisibleEmotes(indices));
                 }
             });
             let _ = this
@@ -505,10 +627,13 @@ impl EmojiOverlay {
                         .is_some_and(MouseEvent::shift_key);
                     let keep_open =
                         !emoji.last_react_mode.get() && (shift || emoji.last_sheet_mode.get());
-                    shell.run(Work::EmojiPick {
-                        index: idx,
-                        keep_open,
-                    });
+                    if let Some(rev) = emoji.last_rendered_rev.get() {
+                        shell.run(Work::EmojiPick {
+                            index: idx,
+                            rev,
+                            keep_open,
+                        });
+                    }
                 }
             });
             let _ = this
@@ -517,7 +642,8 @@ impl EmojiOverlay {
             cb.forget();
         }
 
-        // Hover preview on desktop (`pointerover`).
+        // Hover preview on desktop (`pointerover` / `pointerleave`) updates only the
+        // footer preview, never `last_selected`.
         {
             let weak = Rc::downgrade(shell);
             let cb = Closure::<dyn FnMut(Event)>::new(move |ev: Event| {
@@ -536,14 +662,36 @@ impl EmojiOverlay {
                 if let Ok(Some(cell_el)) = target.closest("[data-emoji-idx]")
                     && let Some(raw) = cell_el.get_attribute("data-emoji-idx")
                     && let Ok(idx) = raw.parse::<usize>()
-                    && emoji.last_selected.get() != Some(idx)
                 {
-                    emoji.apply_selection_visual(idx, false);
+                    emoji.update_footer(idx);
                 }
             });
             let _ = this
                 .scroll
                 .add_event_listener_with_callback("pointerover", cb.as_ref().unchecked_ref());
+            cb.forget();
+        }
+        {
+            let weak = Rc::downgrade(shell);
+            let cb = Closure::<dyn FnMut(Event)>::new(move |_| {
+                let Some(shell) = weak.upgrade() else {
+                    return;
+                };
+                let Some(emoji) = shell.emoji() else {
+                    return;
+                };
+                if emoji.last_sheet_mode.get() {
+                    return;
+                }
+                if let Some(sel) = emoji.last_selected.get() {
+                    emoji.update_footer(sel);
+                } else {
+                    emoji.footer.set_text_content(Some(""));
+                }
+            });
+            let _ = this
+                .scroll
+                .add_event_listener_with_callback("pointerleave", cb.as_ref().unchecked_ref());
             cb.forget();
         }
 
@@ -635,6 +783,48 @@ impl EmojiOverlay {
                 opts.set_prevent_scroll(true);
                 if self.search.focus_with_options(&opts).is_err() {
                     let _ = self.search.focus();
+                }
+            }
+            EmojiFocusAct::FocusPackToggle(sec_idx) => {
+                let selector = format!("[data-pack-section=\"{sec_idx}\"]");
+                let restored = self
+                    .scroll
+                    .query_selector(&selector)
+                    .ok()
+                    .flatten()
+                    .and_then(|el| el.dyn_into::<HtmlElement>().ok())
+                    .is_some_and(|btn| {
+                        let opts = FocusOptions::new();
+                        opts.set_prevent_scroll(true);
+                        btn.focus_with_options(&opts).is_ok() || btn.focus().is_ok()
+                    });
+                if !restored {
+                    self.apply_focus(if self.last_sheet_mode.get() {
+                        EmojiFocusAct::FocusOverlay
+                    } else {
+                        EmojiFocusAct::FocusSearch
+                    });
+                }
+            }
+            EmojiFocusAct::FocusTab(cat_idx) => {
+                let selector = format!("[data-cat-idx=\"{cat_idx}\"]");
+                let restored = self
+                    .tabs
+                    .query_selector(&selector)
+                    .ok()
+                    .flatten()
+                    .and_then(|el| el.dyn_into::<HtmlElement>().ok())
+                    .is_some_and(|btn| {
+                        let opts = FocusOptions::new();
+                        opts.set_prevent_scroll(true);
+                        btn.focus_with_options(&opts).is_ok() || btn.focus().is_ok()
+                    });
+                if !restored {
+                    self.apply_focus(if self.last_sheet_mode.get() {
+                        EmojiFocusAct::FocusOverlay
+                    } else {
+                        EmojiFocusAct::FocusSearch
+                    });
                 }
             }
             EmojiFocusAct::RestorePrev => self.restore_prev_focus(),
@@ -800,19 +990,23 @@ impl EmojiOverlay {
             newly_opened || self.last_picker_key.borrow().as_ref() != Some(&next_key);
         let needs_emote_patch = !needs_rebuild && self.last_emote_rev.get() != Some(emote_rev);
 
-        self.last_react_mode.set(react_mode);
-        self.last_sheet_mode.set(sheet);
+        let prev_react = self.last_react_mode.replace(react_mode);
+        let prev_sheet = self.last_sheet_mode.replace(sheet);
 
-        let _ = self
-            .overlay
-            .class_list()
-            .toggle_with_force("mr-ep-sheet", sheet);
-        let _ = self
-            .overlay
-            .class_list()
-            .toggle_with_force("mr-ep-react", react_mode);
-        self.close_btn
-            .set_text_content(Some(if react_mode { "Cancel" } else { "Done" }));
+        if newly_opened || prev_sheet != sheet {
+            let _ = self
+                .overlay
+                .class_list()
+                .toggle_with_force("mr-ep-sheet", sheet);
+        }
+        if newly_opened || prev_react != react_mode {
+            let _ = self
+                .overlay
+                .class_list()
+                .toggle_with_force("mr-ep-react", react_mode);
+            self.close_btn
+                .set_text_content(Some(if react_mode { "Cancel" } else { "Done" }));
+        }
 
         if *self.last_query_synced.borrow() != query_str && self.search.value() != query_str {
             self.search.set_value(&query_str);
@@ -903,7 +1097,7 @@ impl EmojiOverlay {
                     Some(BrowserEmojiEntry::Custom { emote_id, .. }) => emote_id,
                     Some(BrowserEmojiEntry::Unicode { .. }) | None => None,
                 };
-                if next_id != slot.emote_id {
+                if next_id != slot.desired_id {
                     updates.push((slot.index, next_id));
                 }
             }
@@ -913,27 +1107,46 @@ impl EmojiOverlay {
         };
         let categories_snapshot = next_key.categories.clone();
 
+        let mut focus_act = if newly_opened {
+            if sheet {
+                EmojiFocusAct::FocusOverlay
+            } else {
+                EmojiFocusAct::FocusSearch
+            }
+        } else {
+            EmojiFocusAct::None
+        };
+        let mut sync_visible = false;
+
         if let (Some(secs), Some(flat)) = (built_sections, built_flat) {
+            if !newly_opened {
+                focus_act = self.capture_rebuild_focus(sheet);
+            }
             self.rebuild_tabs(&categories_snapshot, active_cat, next_key.is_searching);
-            self.rebuild_grid(app, secs, flat, next_key.is_searching);
+            self.rebuild_grid(secs, flat, next_key.is_searching);
             *self.last_picker_key.borrow_mut() = Some(next_key.clone());
+            self.last_rendered_rev.set(Some(next_key.rev));
             self.last_emote_rev.set(Some(emote_rev));
             self.last_category.set(Some(active_cat));
-            self.apply_selection_visual(selected_idx, false);
+            self.apply_resolved_selection(selected_idx);
             if !next_key.is_searching
                 && let Some(cat) = self.pending_jump_category.take()
             {
                 self.jump_to_category(cat);
             }
+            sync_visible = true;
         } else if let Some(updates) = patched_ids {
-            self.patch_emotes(app, &updates);
+            self.update_emote_desired_ids(&updates);
             self.last_emote_rev.set(Some(emote_rev));
+            sync_visible = true;
         } else {
             if self.last_category.get() != Some(active_cat) {
                 self.apply_active_tab(active_cat);
             }
-            if self.last_selected.get() != Some(selected_idx) {
-                self.apply_selection_visual(selected_idx, false);
+            let resolved =
+                emoji::resolve_visible_selection(&self.visible_indices.borrow(), selected_idx);
+            if self.last_selected.get() != resolved {
+                self.apply_resolved_selection(selected_idx);
             }
         }
 
@@ -958,31 +1171,37 @@ impl EmojiOverlay {
             }
         }
 
-        self.overlay.set_hidden(false);
-
-        if newly_opened {
-            if sheet {
-                EmojiFocusAct::FocusOverlay
-            } else {
-                EmojiFocusAct::FocusSearch
-            }
-        } else {
-            EmojiFocusAct::None
+        if newly_opened || self.overlay.hidden() {
+            self.overlay.set_hidden(false);
         }
+
+        if sync_visible && let Some(indices) = self.sync_visible_emotes(app, true) {
+            app.set_browser_visible_emotes(indices);
+        }
+
+        focus_act
     }
 
-    fn ensure_tofu_probe<F: FnOnce(&mut TofuProbe) -> bool>(&self, f: F) -> bool {
+    fn ensure_tofu_batch(&self, glyphs: &[&str]) {
         let mut slot = self.tofu.borrow_mut();
         if slot.is_none() {
             *slot = Some(TofuProbe::new());
         }
-        match slot.as_mut().and_then(Option::as_mut) {
-            Some(probe) => {
-                probe.keep_alive();
-                f(probe)
-            }
-            None => false,
+        if let Some(probe) = slot.as_mut().and_then(Option::as_mut) {
+            probe.keep_alive();
+            probe.probe_batch(glyphs);
         }
+    }
+
+    fn is_tofu_hidden(&self, glyph: &str) -> bool {
+        if emoji::is_regional_indicator_flag(glyph) {
+            return false;
+        }
+        self.tofu
+            .borrow()
+            .as_ref()
+            .and_then(Option::as_ref)
+            .is_some_and(|probe| probe.is_hidden(glyph))
     }
 
     fn ensure_emote_url(&self, app: &App, id: u64) -> Option<String> {
@@ -1049,14 +1268,35 @@ impl EmojiOverlay {
 
     fn rebuild_grid(
         &self,
-        app: &App,
-        sections: Vec<impl SectionLike>,
-        flat_items: Vec<impl EntryLike>,
+        sections: Vec<BuiltSectionPublic>,
+        flat_items: Vec<BuiltEntryPublic>,
         is_searching: bool,
     ) {
         let Some(doc) = dom::document() else {
             return;
         };
+        // Pre-probe all uncached Unicode glyphs in strip batches before building DOM buttons.
+        {
+            let mut glyphs: Vec<&str> = Vec::new();
+            if is_searching {
+                for item in &flat_items {
+                    if let BuiltEntryPublic::Unicode { glyph, .. } = item {
+                        glyphs.push(glyph.as_str());
+                    }
+                }
+            } else {
+                for sec in &sections {
+                    for item in &sec.items {
+                        if let BuiltEntryPublic::Unicode { glyph, .. } = item {
+                            glyphs.push(glyph.as_str());
+                        }
+                    }
+                }
+            }
+            if !glyphs.is_empty() {
+                self.ensure_tofu_batch(&glyphs);
+            }
+        }
         // Detach old `<img src>` before clearing children.
         for slot in self.emote_slots.borrow_mut().drain(..) {
             detach_imgs(&slot.button);
@@ -1067,7 +1307,6 @@ impl EmojiOverlay {
         self.item_meta.borrow_mut().clear();
         self.visible_indices.borrow_mut().clear();
 
-        let mut active_ids = HashSet::new();
         let mut next_emote_slots = Vec::new();
         let mut visible = Vec::new();
         let mut buttons = HashMap::new();
@@ -1083,10 +1322,8 @@ impl EmojiOverlay {
             for item in flat_items {
                 if self.append_entry(
                     &doc,
-                    app,
                     &grid,
                     item,
-                    &mut active_ids,
                     &mut next_emote_slots,
                     &mut visible,
                     &mut buttons,
@@ -1157,10 +1394,8 @@ impl EmojiOverlay {
                 for item in sec.into_items() {
                     if self.append_entry(
                         &doc,
-                        app,
                         &grid,
                         item,
-                        &mut active_ids,
                         &mut next_emote_slots,
                         &mut visible,
                         &mut buttons,
@@ -1183,17 +1418,14 @@ impl EmojiOverlay {
         *self.emote_slots.borrow_mut() = next_emote_slots;
         *self.item_meta.borrow_mut() = meta;
         *self.visible_indices.borrow_mut() = visible;
-        self.prune_emote_urls(app, &active_ids);
     }
 
     #[expect(clippy::too_many_arguments, reason = "internal DOM builder helper")]
     fn append_entry<E: EntryLike>(
         &self,
         doc: &web_sys::Document,
-        app: &App,
         grid: &Element,
         item: E,
-        active_ids: &mut HashSet<u64>,
         emote_slots: &mut Vec<EmoteDomSlot>,
         visible: &mut Vec<usize>,
         buttons: &mut HashMap<usize, HtmlButtonElement>,
@@ -1217,7 +1449,7 @@ impl EmojiOverlay {
                 shortcode,
                 is_recent,
             } => {
-                if self.ensure_tofu_probe(|p| p.is_hidden(glyph)) {
+                if self.is_tofu_hidden(glyph) {
                     return false;
                 }
                 let _ = btn.set_attribute("aria-label", name);
@@ -1237,29 +1469,18 @@ impl EmojiOverlay {
                 let _ = btn.set_attribute("aria-label", shortcode);
                 let _ = btn.class_list().add_1("mr-ep-cell-custom");
                 let fallback = emoji::custom_fallback_label(shortcode);
-                if let Some(id) = emote_id
-                    && let Some(url) = self.ensure_emote_url(app, id)
-                    && let Ok(img) = doc
-                        .create_element("img")
-                        .and_then(|el| el.dyn_into::<HtmlImageElement>().map_err(Into::into))
-                {
-                    let _ = img.class_list().add_1("mr-ep-emote-img");
-                    let _ = img.set_attribute("alt", "");
-                    let _ = img.set_attribute("draggable", "false");
-                    img.set_src(&url);
-                    let _ = btn.append_child(&img);
-                    active_ids.insert(id);
-                } else {
-                    if let Ok(fb) = doc.create_element("span") {
-                        let _ = fb.class_list().add_1("mr-ep-custom-fb");
-                        fb.set_text_content(Some(&fallback));
-                        let _ = btn.append_child(&fb);
-                    }
+                // Always start with the lightweight 2-letter fallback; `sync_visible_emotes`
+                // mounts `<img>` only for slots in or near `#emoji-scroll`'s viewport.
+                if let Ok(fb) = doc.create_element("span") {
+                    let _ = fb.class_list().add_1("mr-ep-custom-fb");
+                    fb.set_text_content(Some(&fallback));
+                    let _ = btn.append_child(&fb);
                 }
                 emote_slots.push(EmoteDomSlot {
                     index: idx,
                     button: btn.clone(),
-                    emote_id,
+                    desired_id: emote_id,
+                    mounted_id: None,
                     fallback,
                 });
                 meta.insert(
@@ -1279,43 +1500,124 @@ impl EmojiOverlay {
         true
     }
 
-    fn patch_emotes(&self, app: &App, updates: &[(usize, Option<u64>)]) {
-        let Some(doc) = dom::document() else {
-            return;
-        };
-        let mut active_ids = HashSet::new();
+    fn update_emote_desired_ids(&self, updates: &[(usize, Option<u64>)]) {
         let mut slots = self.emote_slots.borrow_mut();
         for slot in slots.iter_mut() {
             if let Some(&(_, next_id)) = updates.iter().find(|&&(idx, _)| idx == slot.index) {
+                slot.desired_id = next_id;
+            }
+        }
+    }
+
+    /// Mounts `<img>` only on custom emoji slots within `#emoji-scroll`'s visible band
+    /// (±[`EMOTE_VIEWPORT_MARGIN_PX`], capped at [`MAX_VISIBLE_EMOTE_REQUESTS`]), reverts
+    /// off-screen slots to their 2-letter fallback, revokes off-screen `blob:` URLs, and
+    /// returns `Some(indices)` only when the canonical visible index list changed.
+    pub(crate) fn sync_visible_emotes(&self, app: &App, force_prune: bool) -> Option<Vec<usize>> {
+        let doc = dom::document()?;
+        let mut slots = self.emote_slots.borrow_mut();
+        if slots.is_empty() {
+            drop(slots);
+            if force_prune {
+                self.prune_emote_urls(app, &HashSet::new());
+            }
+            let mut prev = self.last_visible_emotes.borrow_mut();
+            if !prev.is_empty() {
+                prev.clear();
+                return Some(Vec::new());
+            }
+            return None;
+        }
+        let scroll_top = f64::from(self.scroll.scroll_top());
+        let client_h = f64::from(self.scroll.client_height());
+        let min_y = scroll_top - EMOTE_VIEWPORT_MARGIN_PX;
+        let max_y = scroll_top + client_h + EMOTE_VIEWPORT_MARGIN_PX;
+
+        let mut candidates: Vec<(usize, bool, f64)> = Vec::new();
+        for (slot_idx, slot) in slots.iter().enumerate() {
+            let h = f64::from(slot.button.offset_height());
+            let top = offset_top_in(&slot.button, &self.scroll);
+            let bottom = top + h;
+            if client_h > 0.0 && bottom >= min_y && top <= max_y {
+                let on_screen = bottom >= scroll_top && top <= scroll_top + client_h;
+                let center = scroll_top + client_h * 0.5;
+                let dist = ((top + bottom) * 0.5 - center).abs();
+                candidates.push((slot_idx, on_screen, dist));
+            }
+        }
+        // Prioritize strictly on-screen slots first, then nearest lookahead slots up to the cap.
+        candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.total_cmp(&b.2)));
+        let mut selected_slots =
+            HashSet::with_capacity(candidates.len().min(MAX_VISIBLE_EMOTE_REQUESTS));
+        for (slot_idx, _, _) in candidates.into_iter().take(MAX_VISIBLE_EMOTE_REQUESTS) {
+            selected_slots.insert(slot_idx);
+        }
+
+        let mut visible_indices = Vec::with_capacity(selected_slots.len());
+        let mut active_ids = HashSet::new();
+        let mut dom_changed = false;
+
+        for (slot_idx, slot) in slots.iter_mut().enumerate() {
+            let in_view = selected_slots.contains(&slot_idx);
+            if in_view {
+                visible_indices.push(slot.index);
+                match slot.desired_id {
+                    Some(id) => {
+                        if slot.mounted_id != Some(id) {
+                            detach_imgs(&slot.button);
+                            slot.button.set_text_content(Some(""));
+                            if let Some(url) = self.ensure_emote_url(app, id)
+                                && let Ok(img) = doc.create_element("img").and_then(|el| {
+                                    el.dyn_into::<HtmlImageElement>().map_err(Into::into)
+                                })
+                            {
+                                let _ = img.class_list().add_1("mr-ep-emote-img");
+                                let _ = img.set_attribute("alt", "");
+                                let _ = img.set_attribute("draggable", "false");
+                                img.set_src(&url);
+                                let _ = slot.button.append_child(&img);
+                                slot.mounted_id = Some(id);
+                            } else {
+                                mount_fallback(&doc, &slot.button, &slot.fallback);
+                                slot.mounted_id = None;
+                            }
+                            dom_changed = true;
+                        }
+                        if let Some(id) = slot.mounted_id {
+                            active_ids.insert(id);
+                        }
+                    }
+                    None => {
+                        if slot.mounted_id.is_some() {
+                            detach_imgs(&slot.button);
+                            slot.button.set_text_content(Some(""));
+                            mount_fallback(&doc, &slot.button, &slot.fallback);
+                            slot.mounted_id = None;
+                            dom_changed = true;
+                        }
+                    }
+                }
+            } else if slot.mounted_id.is_some() {
                 detach_imgs(&slot.button);
                 slot.button.set_text_content(Some(""));
-                if let Some(id) = next_id
-                    && let Some(url) = self.ensure_emote_url(app, id)
-                    && let Ok(img) = doc
-                        .create_element("img")
-                        .and_then(|el| el.dyn_into::<HtmlImageElement>().map_err(Into::into))
-                {
-                    let _ = img.class_list().add_1("mr-ep-emote-img");
-                    let _ = img.set_attribute("alt", "");
-                    let _ = img.set_attribute("draggable", "false");
-                    img.set_src(&url);
-                    let _ = slot.button.append_child(&img);
-                    slot.emote_id = Some(id);
-                } else {
-                    if let Ok(fb) = doc.create_element("span") {
-                        let _ = fb.class_list().add_1("mr-ep-custom-fb");
-                        fb.set_text_content(Some(&slot.fallback));
-                        let _ = slot.button.append_child(&fb);
-                    }
-                    slot.emote_id = None;
-                }
-            }
-            if let Some(id) = slot.emote_id {
-                active_ids.insert(id);
+                mount_fallback(&doc, &slot.button, &slot.fallback);
+                slot.mounted_id = None;
+                dom_changed = true;
             }
         }
         drop(slots);
-        self.prune_emote_urls(app, &active_ids);
+        if dom_changed || force_prune {
+            self.prune_emote_urls(app, &active_ids);
+        }
+        visible_indices.sort_unstable();
+        visible_indices.dedup();
+        let mut prev = self.last_visible_emotes.borrow_mut();
+        if *prev != visible_indices {
+            *prev = visible_indices.clone();
+            Some(visible_indices)
+        } else {
+            None
+        }
     }
 
     fn apply_active_tab(&self, category: EmojiCategory) {
@@ -1369,6 +1671,55 @@ impl EmojiOverlay {
         } else {
             self.pending_jump_category.set(Some(category));
         }
+    }
+
+    fn apply_resolved_selection(&self, preferred: usize) {
+        let resolved = emoji::resolve_visible_selection(&self.visible_indices.borrow(), preferred);
+        match resolved {
+            Some(idx) => self.apply_selection_visual(idx, false),
+            None => {
+                if let Some(prev_idx) = self.last_selected.replace(None)
+                    && let Some(btn) = self.item_buttons.borrow().get(&prev_idx)
+                {
+                    let _ = btn.class_list().remove_1("selected");
+                }
+                self.footer.set_text_content(Some(""));
+            }
+        }
+    }
+
+    fn capture_rebuild_focus(&self, sheet: bool) -> EmojiFocusAct {
+        let Some(active) = dom::document().and_then(|d| d.active_element()) else {
+            return EmojiFocusAct::None;
+        };
+        let node: &Node = active.as_ref();
+        if self.scroll.contains(Some(node)) {
+            if let Ok(Some(toggle_el)) = active.closest("[data-pack-section]")
+                && let Some(raw) = toggle_el.get_attribute("data-pack-section")
+                && let Ok(sec_idx) = raw.parse::<usize>()
+            {
+                return EmojiFocusAct::FocusPackToggle(sec_idx);
+            }
+            return if sheet {
+                EmojiFocusAct::FocusOverlay
+            } else {
+                EmojiFocusAct::FocusSearch
+            };
+        }
+        if self.tabs.contains(Some(node)) {
+            if let Ok(Some(tab_el)) = active.closest("[data-cat-idx]")
+                && let Some(raw) = tab_el.get_attribute("data-cat-idx")
+                && let Ok(cat_idx) = raw.parse::<usize>()
+            {
+                return EmojiFocusAct::FocusTab(cat_idx);
+            }
+            return if sheet {
+                EmojiFocusAct::FocusOverlay
+            } else {
+                EmojiFocusAct::FocusSearch
+            };
+        }
+        EmojiFocusAct::None
     }
 
     fn apply_selection_visual(&self, index: usize, scroll_into_view: bool) {
@@ -1497,11 +1848,13 @@ impl EmojiOverlay {
         self.item_meta.borrow_mut().clear();
         self.visible_indices.borrow_mut().clear();
         *self.last_picker_key.borrow_mut() = None;
+        self.last_rendered_rev.set(None);
         self.last_emote_rev.set(None);
         self.last_selected.set(None);
         self.last_category.set(None);
         self.last_anchor_pos.set(None);
         self.pending_jump_category.set(None);
+        self.last_visible_emotes.borrow_mut().clear();
         self.search.set_value("");
         self.last_query_synced.borrow_mut().clear();
         if clear_prev_focus {
@@ -1541,6 +1894,31 @@ fn detach_imgs(el: &Element) {
             break;
         }
     }
+}
+
+fn mount_fallback(doc: &web_sys::Document, btn: &Element, fallback: &str) {
+    if let Ok(fb) = doc.create_element("span") {
+        let _ = fb.class_list().add_1("mr-ep-custom-fb");
+        fb.set_text_content(Some(fallback));
+        let _ = btn.append_child(&fb);
+    }
+}
+
+fn offset_top_in(el: &HtmlElement, ancestor: &HtmlElement) -> f64 {
+    let mut top = 0.0_f64;
+    let mut cur: Option<HtmlElement> = Some(el.clone());
+    let stop: &Node = ancestor.as_ref();
+    while let Some(node) = cur {
+        let node_ref: &Node = node.as_ref();
+        if node_ref == stop {
+            break;
+        }
+        top += f64::from(node.offset_top());
+        cur = node
+            .offset_parent()
+            .and_then(|p| p.dyn_into::<HtmlElement>().ok());
+    }
+    top
 }
 
 // Local helper traits to keep `sync_picker`'s snapshot borrow decoupled from DOM mutation.
