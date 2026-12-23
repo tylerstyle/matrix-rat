@@ -330,10 +330,11 @@ impl App {
                 submit_enabled,
                 enter,
             } => TextFocus {
-                kind: match kind {
-                    // Never a plain line, should one not say what it holds.
-                    TextKind::Line(_) if field.is_secret() => TextKind::PASSPHRASE,
-                    kind => kind,
+                // Never a plain line, should one not say what it holds.
+                kind: if field.is_secret() && matches!(kind, TextKind::Line(_)) {
+                    TextKind::PASSPHRASE
+                } else {
+                    kind
                 },
                 label,
                 text: Zeroizing::new(field.as_str().to_owned()),
