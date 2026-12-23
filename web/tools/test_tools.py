@@ -1604,6 +1604,7 @@ function runScaffold({
       value: "",
       paused: false,
       blurred: false,
+      disabled: false,
       classList: {
         add(...cs) { for (const c of cs) classes.add(c); },
         remove(...cs) { for (const c of cs) classes.delete(c); },
@@ -1649,7 +1650,7 @@ function runScaffold({
   };
   const ids = [
     "bar", "bar-update", "bar-update-text", "bar-reload",
-    "field", "field-text", "field-secret",
+    "field", "field-text", "field-line", "field-secret",
     "video-overlay", "video-player",
     "overlay", "overlay-text", "overlay-note", "overlay-hint",
     "overlay-actions", "overlay-copy", "overlay-clear", "overlay-reset-cache",
@@ -2062,6 +2063,9 @@ async function checkRegisterStop() {
 
   byId("field").hidden = false;
   byId("field").classList.add("mr-field-overlay", "mr-field-focused");
+  byId("field-line").disabled = false;
+  byId("field-text").disabled = false;
+  byId("field-secret").disabled = false;
   byId("field-secret").value = "TOP_SECRET_RECOVERY_KEY";
   byId("field-secret").focus();
   byId("video-overlay").hidden = false;
@@ -2085,6 +2089,11 @@ async function checkRegisterStop() {
   assert.strictEqual(detachedPaused, 1);
   assert.strictEqual(byId("field-secret").value, "");
   assert.strictEqual(byId("field-secret").blurred, true);
+  assert.strictEqual(byId("field-secret").disabled, true);
+  assert.strictEqual(byId("field-line").blurred, true);
+  assert.strictEqual(byId("field-line").disabled, true);
+  assert.strictEqual(byId("field-text").blurred, true);
+  assert.strictEqual(byId("field-text").disabled, true);
   assert.strictEqual(byId("field").hidden, true);
   assert.strictEqual(byId("field").classList.contains("mr-field-overlay"), false);
   assert.strictEqual(byId("video-player").paused, true);
@@ -2345,7 +2354,7 @@ async function runLoaderCatch(err) {
   };
   for (const id of [
     "bar", "bar-update", "bar-update-text", "bar-reload",
-    "field", "field-secret", "video-overlay", "video-player",
+    "field", "field-line", "field-secret", "video-overlay", "video-player",
     "overlay", "overlay-text", "overlay-note", "overlay-hint",
     "overlay-actions", "overlay-copy", "overlay-clear", "overlay-reset-cache",
     "overlay-link", "overlay-button",

@@ -13,7 +13,8 @@
 //!   popping up unasked when browsing rooms or reading messages.
 
 use matrix_rat_engine::engine::{
-    EnterHint, InputEvent, KeyCode, KeyEvent, KeyModifiers, ShellCommand, TextKind, floor_grapheme,
+    EnterHint, InputEvent, KeyCode, KeyEvent, KeyModifiers, LineKind, SecretKind, ShellCommand,
+    TextKind, floor_grapheme,
 };
 use sha2::{Digest, Sha256};
 
@@ -499,22 +500,85 @@ pub fn field_selection_state(
 /// Which DOM element represents the active text target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FieldElement {
-    /// `<textarea id="field-text">` for messages and plain one-line inputs.
+    /// `<textarea id="field-text">` for multi-line messages.
     TextArea,
+    /// `<input id="field-line">` for single-line non-secret inputs.
+    LineInput,
     /// `<input id="field-secret">` for passwords, passphrases, and recovery keys.
     SecretInput,
+}
+
+/// Transition actions enforcing the single-mounted-control rule inside `#field`.
+/// When swapping between two active controls, callers attach, configure, and (if planned)
+/// focus `attach` first, then apply the detach/wipe actions in the same synchronous turn
+/// so DOM focus transfers directly `old -> new` with no unfocused gap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MountTransition {
+    pub detach_textarea: bool,
+    pub detach_line: bool,
+    pub detach_secret: bool,
+    pub wipe_and_neutralize_secret: bool,
+    /// Control to insert before `#field-send` when switching from a different control;
+    /// `None` when staying on the same control or unmounting everything.
+    pub attach: Option<FieldElement>,
+}
+
+/// Pure transition plan keeping at most one input control attached to `#field` at a time.
+/// Leaving [`FieldElement::SecretInput`] always wipes, neutralizes, and detaches it;
+/// staying on the same control is a no-op so focus and IME composition stay intact.
+pub const fn mount_transition(
+    prev: Option<FieldElement>,
+    next: Option<FieldElement>,
+) -> MountTransition {
+    let changed = !matches!(
+        (prev, next),
+        (None, None)
+            | (Some(FieldElement::TextArea), Some(FieldElement::TextArea))
+            | (Some(FieldElement::LineInput), Some(FieldElement::LineInput))
+            | (
+                Some(FieldElement::SecretInput),
+                Some(FieldElement::SecretInput)
+            )
+    );
+    if !changed {
+        return MountTransition {
+            detach_textarea: false,
+            detach_line: false,
+            detach_secret: false,
+            wipe_and_neutralize_secret: false,
+            attach: None,
+        };
+    }
+    let leaving_textarea = matches!(prev, Some(FieldElement::TextArea));
+    let leaving_line = matches!(prev, Some(FieldElement::LineInput));
+    let leaving_secret = matches!(prev, Some(FieldElement::SecretInput));
+    MountTransition {
+        detach_textarea: leaving_textarea,
+        detach_line: leaving_line,
+        detach_secret: leaving_secret,
+        wipe_and_neutralize_secret: leaving_secret,
+        attach: next,
+    }
 }
 
 /// Pure DOM attribute set derived from [`TextKind`] and [`EnterHint`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FieldAttrs {
     pub element: FieldElement,
-    /// `"password"` or `"text"` for [`FieldElement::SecretInput`]; `""` for `TextArea`.
+    /// `"search"`, `"text"`, or `"password"` for `<input>` controls; `""` for `TextArea`.
+    /// (`LineKind::Url` uses `"text"` + `inputmode="url"` so the browser never trims spaces.)
     pub input_type: &'static str,
+    /// `"text"`, `"url"`, or `"search"`; `""` when omitted (`SecretInput`).
+    pub input_mode: &'static str,
     pub enter_key_hint: &'static str,
+    /// `"off"`, `"username"`, or `"current-password"`.
+    pub autocomplete: &'static str,
     pub autocapitalize: &'static str,
     pub autocorrect: &'static str,
     pub spellcheck: &'static str,
+    /// Adds `data-1p-ignore`, `data-lpignore="true"`, and `data-bwignore="true"` for
+    /// one-off secrets so password managers leave recovery keys and passphrases alone.
+    pub suppress_password_managers: bool,
 }
 
 /// [`attrs_for_phone`] with a new line from the soft keyboard's Return.
@@ -541,29 +605,91 @@ pub const fn attrs_for_phone(
         TextKind::Composer => FieldAttrs {
             element: FieldElement::TextArea,
             input_type: "",
+            input_mode: "text",
             // Soft keyboard Enter inserts a line break in the composer unless the setting
             // "Enter on phones" says send; the Send block sends either way.
             enter_key_hint: if phone_enter_sends { "send" } else { "enter" },
+            autocomplete: "off",
             autocapitalize: "sentences",
             autocorrect: "on",
             spellcheck: "true",
+            suppress_password_managers: false,
         },
-        TextKind::Line => FieldAttrs {
-            element: FieldElement::TextArea,
-            input_type: "",
+        TextKind::Line(LineKind::Url) => FieldAttrs {
+            element: FieldElement::LineInput,
+            // Use `type="text"` + `inputmode="url"` so mobile browsers show the URL
+            // keyboard without HTML URL inputs trimming leading/trailing spaces out of
+            // `.value` (which would leave `value != text` forever and break IME composition).
+            input_type: "text",
+            input_mode: "url",
             enter_key_hint,
+            autocomplete: "off",
             autocapitalize: "off",
             autocorrect: "off",
             spellcheck: "false",
+            suppress_password_managers: false,
         },
-        TextKind::Secret { masked } => FieldAttrs {
-            element: FieldElement::SecretInput,
-            input_type: if masked { "password" } else { "text" },
+        TextKind::Line(LineKind::Search) => FieldAttrs {
+            element: FieldElement::LineInput,
+            input_type: "search",
+            input_mode: "search",
             enter_key_hint,
+            autocomplete: "off",
             autocapitalize: "off",
             autocorrect: "off",
             spellcheck: "false",
+            suppress_password_managers: false,
         },
+        TextKind::Line(LineKind::Username) => FieldAttrs {
+            element: FieldElement::LineInput,
+            input_type: "text",
+            input_mode: "text",
+            enter_key_hint,
+            autocomplete: "username",
+            autocapitalize: "off",
+            autocorrect: "off",
+            spellcheck: "false",
+            suppress_password_managers: false,
+        },
+        TextKind::Line(LineKind::Prose) => FieldAttrs {
+            element: FieldElement::LineInput,
+            input_type: "text",
+            input_mode: "text",
+            enter_key_hint,
+            autocomplete: "off",
+            autocapitalize: "sentences",
+            autocorrect: "on",
+            spellcheck: "true",
+            suppress_password_managers: false,
+        },
+        TextKind::Line(LineKind::Identifier) => FieldAttrs {
+            element: FieldElement::LineInput,
+            input_type: "text",
+            input_mode: "text",
+            enter_key_hint,
+            autocomplete: "off",
+            autocapitalize: "off",
+            autocorrect: "off",
+            spellcheck: "false",
+            suppress_password_managers: false,
+        },
+        TextKind::Secret { masked, kind } => {
+            let (autocomplete, suppress_password_managers) = match kind {
+                SecretKind::LoginPassword => ("current-password", false),
+                SecretKind::OneOffSecret => ("off", true),
+            };
+            FieldAttrs {
+                element: FieldElement::SecretInput,
+                input_type: if masked { "password" } else { "text" },
+                input_mode: "",
+                enter_key_hint,
+                autocomplete,
+                autocapitalize: "off",
+                autocorrect: "off",
+                spellcheck: "false",
+                suppress_password_managers,
+            }
+        }
     }
 }
 
@@ -784,7 +910,7 @@ pub fn route_field_key_guarded(
                     FieldKeyAction::Native
                 }
             }
-            TextKind::Line | TextKind::Secret { .. } => {
+            TextKind::Line(_) | TextKind::Secret { .. } => {
                 FieldKeyAction::Engine(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
             }
         },
@@ -922,7 +1048,7 @@ pub fn beforeinput_action_for(
                     BeforeInputAction::Allow
                 }
             }
-            TextKind::Line | TextKind::Secret { .. } => BeforeInputAction::Submit,
+            TextKind::Line(_) | TextKind::Secret { .. } => BeforeInputAction::Submit,
         };
     }
     if latch.is_active()
@@ -947,7 +1073,9 @@ pub struct FieldTarget {
 /// How the current shell work relates to a user gesture for focusing the native field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GestureFocus {
-    /// Background work (tick, matrix event, frame, focus-loss): never open the keyboard.
+    /// Background work (tick, matrix event, frame, focus-loss): never open a closed
+    /// keyboard, while keeping an open keyboard open across `<textarea>` <-> `<input>`
+    /// swaps.
     #[default]
     None,
     /// Preserve existing keyboard state (`#field-send` button, soft-keyboard submit):
@@ -983,14 +1111,19 @@ pub fn should_focus_after_gesture(
     let element_swapped =
         before.is_none_or(|b| attrs_for(b.kind, EnterHint::Done).element != after_el);
     match gesture {
-        GestureFocus::None => false,
-        GestureFocus::Preserve => was_dom_focused && element_swapped,
+        GestureFocus::None | GestureFocus::Preserve => was_dom_focused && element_swapped,
         GestureFocus::GridTap {
             tapped_text_hit: true,
         } => true,
         GestureFocus::GridTap {
             tapped_text_hit: false,
-        } => !was_dom_focused && after.auto_focus && before != Some(after),
+        } => {
+            if was_dom_focused {
+                element_swapped && !should_blur_after_gesture(before, Some(after), gesture, true)
+            } else {
+                after.auto_focus && before != Some(after)
+            }
+        }
         GestureFocus::KeyOrBar => {
             if was_dom_focused {
                 element_swapped
@@ -1395,29 +1528,145 @@ mod tests {
     fn attrs_map_composer_line_and_secrets_without_autofill_leaks() {
         let composer = attrs_for(TextKind::Composer, EnterHint::Send);
         assert_eq!(composer.element, FieldElement::TextArea);
+        assert_eq!(composer.input_type, "");
+        assert_eq!(composer.input_mode, "text");
         assert_eq!(composer.enter_key_hint, "enter");
+        assert_eq!(composer.autocomplete, "off");
         assert_eq!(composer.autocapitalize, "sentences");
+        assert_eq!(composer.autocorrect, "on");
         assert_eq!(composer.spellcheck, "true");
+        assert!(!composer.suppress_password_managers);
 
-        let line = attrs_for(TextKind::Line, EnterHint::Search);
-        assert_eq!(line.element, FieldElement::TextArea);
-        assert_eq!(line.enter_key_hint, "search");
-        assert_eq!(line.autocapitalize, "off");
-        assert_eq!(line.spellcheck, "false");
+        let url = attrs_for(TextKind::Line(LineKind::Url), EnterHint::Next);
+        assert_eq!(url.element, FieldElement::LineInput);
+        assert_eq!(url.input_type, "text");
+        assert_eq!(url.input_mode, "url");
+        assert_eq!(url.enter_key_hint, "next");
+        assert_eq!(url.autocomplete, "off");
+        assert_eq!(url.autocapitalize, "off");
+        assert_eq!(url.autocorrect, "off");
+        assert_eq!(url.spellcheck, "false");
+        assert!(!url.suppress_password_managers);
 
-        let password = attrs_for(TextKind::Secret { masked: true }, EnterHint::Go);
-        assert_eq!(password.element, FieldElement::SecretInput);
-        assert_eq!(password.input_type, "password");
-        assert_eq!(password.enter_key_hint, "go");
-        assert_eq!(password.autocapitalize, "off");
-        assert_eq!(password.autocorrect, "off");
-        assert_eq!(password.spellcheck, "false");
+        let search = attrs_for(TextKind::Line(LineKind::Search), EnterHint::Search);
+        assert_eq!(search.element, FieldElement::LineInput);
+        assert_eq!(search.input_type, "search");
+        assert_eq!(search.input_mode, "search");
+        assert_eq!(search.enter_key_hint, "search");
+        assert_eq!(search.autocomplete, "off");
+        assert_eq!(search.autocapitalize, "off");
+        assert_eq!(search.autocorrect, "off");
+        assert_eq!(search.spellcheck, "false");
+        assert!(!search.suppress_password_managers);
 
-        let recovery = attrs_for(TextKind::Secret { masked: false }, EnterHint::Go);
+        let username = attrs_for(TextKind::Line(LineKind::Username), EnterHint::Next);
+        assert_eq!(username.element, FieldElement::LineInput);
+        assert_eq!(username.input_type, "text");
+        assert_eq!(username.input_mode, "text");
+        assert_eq!(username.enter_key_hint, "next");
+        assert_eq!(username.autocomplete, "username");
+        assert_eq!(username.autocapitalize, "off");
+        assert_eq!(username.autocorrect, "off");
+        assert_eq!(username.spellcheck, "false");
+        assert!(!username.suppress_password_managers);
+
+        let prose = attrs_for(TextKind::Line(LineKind::Prose), EnterHint::Done);
+        assert_eq!(prose.element, FieldElement::LineInput);
+        assert_eq!(prose.input_type, "text");
+        assert_eq!(prose.input_mode, "text");
+        assert_eq!(prose.enter_key_hint, "done");
+        assert_eq!(prose.autocomplete, "off");
+        assert_eq!(prose.autocapitalize, "sentences");
+        assert_eq!(prose.autocorrect, "on");
+        assert_eq!(prose.spellcheck, "true");
+        assert!(!prose.suppress_password_managers);
+
+        let ident = attrs_for(TextKind::Line(LineKind::Identifier), EnterHint::Go);
+        assert_eq!(ident.element, FieldElement::LineInput);
+        assert_eq!(ident.input_type, "text");
+        assert_eq!(ident.input_mode, "text");
+        assert_eq!(ident.enter_key_hint, "go");
+        assert_eq!(ident.autocomplete, "off");
+        assert_eq!(ident.autocapitalize, "off");
+        assert_eq!(ident.autocorrect, "off");
+        assert_eq!(ident.spellcheck, "false");
+        assert!(!ident.suppress_password_managers);
+
+        let login_password = attrs_for(
+            TextKind::Secret {
+                masked: true,
+                kind: SecretKind::LoginPassword,
+            },
+            EnterHint::Go,
+        );
+        assert_eq!(login_password.element, FieldElement::SecretInput);
+        assert_eq!(login_password.input_type, "password");
+        assert_eq!(login_password.input_mode, "");
+        assert_eq!(login_password.enter_key_hint, "go");
+        assert_eq!(login_password.autocomplete, "current-password");
+        assert_eq!(login_password.autocapitalize, "off");
+        assert_eq!(login_password.autocorrect, "off");
+        assert_eq!(login_password.spellcheck, "false");
+        assert!(!login_password.suppress_password_managers);
+
+        let oneoff_masked = attrs_for(
+            TextKind::Secret {
+                masked: true,
+                kind: SecretKind::OneOffSecret,
+            },
+            EnterHint::Go,
+        );
+        assert_eq!(oneoff_masked.element, FieldElement::SecretInput);
+        assert_eq!(oneoff_masked.input_type, "password");
+        assert_eq!(oneoff_masked.input_mode, "");
+        assert_eq!(oneoff_masked.autocomplete, "off");
+        assert!(oneoff_masked.suppress_password_managers);
+
+        let recovery = attrs_for(
+            TextKind::Secret {
+                masked: false,
+                kind: SecretKind::OneOffSecret,
+            },
+            EnterHint::Go,
+        );
         assert_eq!(recovery.element, FieldElement::SecretInput);
         assert_eq!(recovery.input_type, "text");
+        assert_eq!(recovery.input_mode, "");
+        assert_eq!(recovery.autocomplete, "off");
         assert_eq!(recovery.autocorrect, "off");
         assert_eq!(recovery.spellcheck, "false");
+        assert!(recovery.suppress_password_managers);
+    }
+
+    #[test]
+    fn mount_transition_enforces_single_mounted_control_and_secret_wipe() {
+        let all = [
+            None,
+            Some(FieldElement::TextArea),
+            Some(FieldElement::LineInput),
+            Some(FieldElement::SecretInput),
+        ];
+        for prev in all {
+            for next in all {
+                let plan = mount_transition(prev, next);
+                if prev == next {
+                    assert_eq!(plan.attach, None);
+                    assert!(!plan.detach_textarea);
+                    assert!(!plan.detach_line);
+                    assert!(!plan.detach_secret);
+                    assert!(!plan.wipe_and_neutralize_secret);
+                    continue;
+                }
+                assert_eq!(plan.attach, next);
+                assert_eq!(plan.detach_textarea, prev == Some(FieldElement::TextArea));
+                assert_eq!(plan.detach_line, prev == Some(FieldElement::LineInput));
+                assert_eq!(plan.detach_secret, prev == Some(FieldElement::SecretInput));
+                assert_eq!(
+                    plan.wipe_and_neutralize_secret,
+                    prev == Some(FieldElement::SecretInput)
+                );
+            }
+        }
     }
 
     #[test]
@@ -1444,11 +1693,30 @@ mod tests {
             assert_eq!(attrs_send.autocapitalize, "off");
             assert_eq!(attrs_send.enter_key_hint, "send");
         }
-        // One-line and secret fields stay off regardless of text.
+        // Prose line fields stay on even if text starts with "/".
+        let prose = attrs_for_phone_text(
+            TextKind::Line(LineKind::Prose),
+            EnterHint::Done,
+            false,
+            "/topic",
+        );
+        assert_eq!(prose.autocorrect, "on");
+        assert_eq!(prose.spellcheck, "true");
+        assert_eq!(prose.autocapitalize, "sentences");
+        // Identifier, search, URL, username, and secret fields stay off regardless of text.
         for kind in [
-            TextKind::Line,
-            TextKind::Secret { masked: true },
-            TextKind::Secret { masked: false },
+            TextKind::Line(LineKind::Url),
+            TextKind::Line(LineKind::Search),
+            TextKind::Line(LineKind::Username),
+            TextKind::Line(LineKind::Identifier),
+            TextKind::Secret {
+                masked: true,
+                kind: SecretKind::LoginPassword,
+            },
+            TextKind::Secret {
+                masked: false,
+                kind: SecretKind::OneOffSecret,
+            },
         ] {
             let attrs = attrs_for_phone_text(kind, EnterHint::Go, false, "plain");
             assert_eq!(attrs.autocorrect, "off");
@@ -1462,7 +1730,7 @@ mod tests {
         let mut latch = ModifierLatch::default();
         let mut hw = HardwareKeyboard::default();
         let composer = TextKind::Composer;
-        let line = TextKind::Line;
+        let line = TextKind::Line(LineKind::Search);
 
         // Plain typing, navigation, and deletions stay native in the field (fine pointer).
         for ev in [
@@ -1603,7 +1871,10 @@ mod tests {
             route_field_key(
                 &down("Enter", ""),
                 &mut latch,
-                TextKind::Secret { masked: true },
+                TextKind::Secret {
+                    masked: true,
+                    kind: SecretKind::LoginPassword,
+                },
                 false,
                 false,
                 false,
@@ -1764,8 +2035,11 @@ mod tests {
         let mut latch = ModifierLatch::default();
         let mut hw = HardwareKeyboard::default();
         let composer = TextKind::Composer;
-        let line = TextKind::Line;
-        let secret = TextKind::Secret { masked: true };
+        let line = TextKind::Line(LineKind::Search);
+        let secret = TextKind::Secret {
+            masked: true,
+            kind: SecretKind::LoginPassword,
+        };
 
         let gboard_letter = KeyDown {
             key_code: 229,
@@ -2007,8 +2281,11 @@ mod tests {
     fn beforeinput_joins_latch_and_mobile_soft_enter() {
         let mut latch = ModifierLatch::default();
         let composer = TextKind::Composer;
-        let line = TextKind::Line;
-        let secret = TextKind::Secret { masked: true };
+        let line = TextKind::Line(LineKind::Search);
+        let secret = TextKind::Secret {
+            masked: true,
+            kind: SecretKind::LoginPassword,
+        };
 
         // Normal text insertion passes through.
         assert_eq!(
@@ -2128,14 +2405,37 @@ mod tests {
         };
         let composer_on = target(TextKind::Composer, "Message", true, false);
         let composer_off = target(TextKind::Composer, "Message", false, false);
-        let filter = target(TextKind::Line, "Filter rooms", true, false);
-        let palette = target(TextKind::Line, "Find a command", true, true);
-        let info_filter = target(TextKind::Line, "Filter", true, false);
-        let info_edit = target(TextKind::Line, "Room name", true, true);
-        let room_addr = target(TextKind::Line, "Address", true, false);
-        let room_encrypt = target(TextKind::Line, "Type ENCRYPT", true, false);
-        let login_user = target(TextKind::Line, "Username", true, false);
-        let login_pass = target(TextKind::Secret { masked: true }, "Password", true, false);
+        let filter = target(
+            TextKind::Line(LineKind::Search),
+            "Filter rooms",
+            true,
+            false,
+        );
+        let palette = target(
+            TextKind::Line(LineKind::Search),
+            "Find a command",
+            true,
+            true,
+        );
+        let info_filter = target(TextKind::Line(LineKind::Search), "Filter", true, false);
+        let info_edit = target(TextKind::Line(LineKind::Prose), "Room name", true, true);
+        let room_addr = target(TextKind::Line(LineKind::Identifier), "Address", true, false);
+        let room_encrypt = target(
+            TextKind::Line(LineKind::Identifier),
+            "Type ENCRYPT",
+            true,
+            false,
+        );
+        let login_user = target(TextKind::Line(LineKind::Username), "Username", true, false);
+        let login_pass = target(
+            TextKind::Secret {
+                masked: true,
+                kind: SecretKind::LoginPassword,
+            },
+            "Password",
+            true,
+            false,
+        );
 
         let tap_text = GestureFocus::GridTap {
             tapped_text_hit: true,
@@ -2144,7 +2444,7 @@ mod tests {
             tapped_text_hit: false,
         };
 
-        // Background work never focuses or blurs.
+        // Background work never opens a closed keyboard and never blurs on its own.
         assert!(!should_focus_after_gesture(
             None,
             Some(login_user),
@@ -2157,6 +2457,35 @@ mod tests {
             GestureFocus::None,
             true
         ));
+        // Background swap while a control already holds DOM focus transfers focus to
+        // keep the keyboard open; staying on the same control keeps it; closed stays closed.
+        assert_eq!(
+            field_focus_plan(
+                Some(info_filter),
+                Some(composer_on),
+                GestureFocus::None,
+                true
+            ),
+            FieldFocusPlan::Focus
+        );
+        assert_eq!(
+            field_focus_plan(
+                Some(info_filter),
+                Some(info_filter),
+                GestureFocus::None,
+                true
+            ),
+            FieldFocusPlan::Keep
+        );
+        assert_eq!(
+            field_focus_plan(
+                Some(info_filter),
+                Some(composer_on),
+                GestureFocus::None,
+                false
+            ),
+            FieldFocusPlan::StayClosed
+        );
 
         // Tapping an already-focused text hit (Login field, RoomFilter, Members filter,
         // or Composer after closing keyboard) always focuses and never blurs.
@@ -2309,13 +2638,24 @@ mod tests {
             GestureFocus::KeyOrBar,
             false
         ));
-        // Tapping "Line break" in Palette returns to Composer and keeps its focus.
+        // Tapping "Line break" in Palette returns to Composer across #field-line -> #field-text:
+        // must not blur and must synchronously focus #field-text to keep the keyboard open.
         assert!(!should_blur_after_gesture(
             Some(palette),
             Some(composer_on),
             tap_other,
             true
         ));
+        assert!(should_focus_after_gesture(
+            Some(palette),
+            Some(composer_on),
+            tap_other,
+            true
+        ));
+        assert_eq!(
+            field_focus_plan(Some(palette), Some(composer_on), tap_other, true),
+            FieldFocusPlan::Focus
+        );
 
         // Returning to "Filter rooms" from Palette via Enter/key blurs Palette keyboard.
         assert!(should_blur_after_gesture(
@@ -2350,7 +2690,13 @@ mod tests {
         assert_eq!(on.enter_key_hint, "send");
         assert_eq!(attrs_for(TextKind::Composer, EnterHint::Send), off);
         // One-line and secret fields keep the engine's hint, whatever the setting.
-        for kind in [TextKind::Line, TextKind::Secret { masked: true }] {
+        for kind in [
+            TextKind::Line(LineKind::Search),
+            TextKind::Secret {
+                masked: true,
+                kind: SecretKind::LoginPassword,
+            },
+        ] {
             assert_eq!(
                 attrs_for_phone(kind, EnterHint::Search, true),
                 attrs_for_phone(kind, EnterHint::Search, false)
@@ -2429,7 +2775,13 @@ mod tests {
             );
         }
         // One-line and secret fields: Return goes to the engine, the setting or not.
-        for kind in [TextKind::Line, TextKind::Secret { masked: true }] {
+        for kind in [
+            TextKind::Line(LineKind::Search),
+            TextKind::Secret {
+                masked: true,
+                kind: SecretKind::LoginPassword,
+            },
+        ] {
             for sends in [false, true] {
                 assert_eq!(
                     route(&enter, kind, &mut latch, true, false, &mut hw, sends),
@@ -2546,7 +2898,13 @@ mod tests {
                 assert_eq!(latch.alt, LatchState::Off);
             }
             // One-line and secret fields still submit.
-            for line in [TextKind::Line, TextKind::Secret { masked: true }] {
+            for line in [
+                TextKind::Line(LineKind::Search),
+                TextKind::Secret {
+                    masked: true,
+                    kind: SecretKind::LoginPassword,
+                },
+            ] {
                 let mut latch = ModifierLatch::default();
                 for phone in [breaks, sends] {
                     assert_eq!(
@@ -2913,13 +3271,19 @@ mod tests {
     #[test]
     fn paste_text_preserve_keeps_secret_focus_and_does_not_pop_unfocused_keyboard() {
         let password = FieldTarget {
-            kind: TextKind::Secret { masked: true },
+            kind: TextKind::Secret {
+                masked: true,
+                kind: SecretKind::LoginPassword,
+            },
             label: "Password",
             focused: true,
             auto_focus: false,
         };
         let recovery = FieldTarget {
-            kind: TextKind::Secret { masked: false },
+            kind: TextKind::Secret {
+                masked: false,
+                kind: SecretKind::OneOffSecret,
+            },
             label: "Recovery key",
             focused: true,
             auto_focus: false,
@@ -2947,7 +3311,7 @@ mod tests {
         auto_focus: false,
     };
     const ROOM_FILTER: FieldTarget = FieldTarget {
-        kind: TextKind::Line,
+        kind: TextKind::Line(LineKind::Search),
         label: "Filter rooms",
         focused: true,
         auto_focus: false,
@@ -3013,13 +3377,13 @@ mod tests {
     #[test]
     fn a_field_about_to_be_blurred_gets_no_caret_first() {
         let palette = FieldTarget {
-            kind: TextKind::Line,
+            kind: TextKind::Line(LineKind::Search),
             label: "Find a command",
             focused: true,
             auto_focus: true,
         };
         let info_filter = FieldTarget {
-            kind: TextKind::Line,
+            kind: TextKind::Line(LineKind::Search),
             label: "Filter",
             focused: true,
             auto_focus: false,
@@ -3068,13 +3432,16 @@ mod tests {
         // Login: Username -> Password with the keyboard open moves the focus to the
         // password input; the input gets no caret before it has the focus.
         let user = FieldTarget {
-            kind: TextKind::Line,
+            kind: TextKind::Line(LineKind::Username),
             label: "Username",
             focused: true,
             auto_focus: false,
         };
         let pass = FieldTarget {
-            kind: TextKind::Secret { masked: true },
+            kind: TextKind::Secret {
+                masked: true,
+                kind: SecretKind::LoginPassword,
+            },
             label: "Password",
             focused: true,
             auto_focus: false,
@@ -3171,7 +3538,10 @@ mod tests {
         ));
         // Secrets never produce a cacheable snapshot.
         let secret = FieldTarget {
-            kind: TextKind::Secret { masked: true },
+            kind: TextKind::Secret {
+                masked: true,
+                kind: SecretKind::LoginPassword,
+            },
             label: "Password",
             focused: true,
             auto_focus: false,
@@ -3189,6 +3559,59 @@ mod tests {
         );
         assert!(s.is_none());
         assert!(!can_skip_field_sync(s, s, GestureFocus::None, false));
+    }
+
+    #[test]
+    fn swap_while_dom_focused_never_returns_keep_across_gestures() {
+        let user = FieldTarget {
+            kind: TextKind::Line(LineKind::Username),
+            label: "Username",
+            focused: true,
+            auto_focus: false,
+        };
+        let pass = FieldTarget {
+            kind: TextKind::Secret {
+                masked: true,
+                kind: SecretKind::LoginPassword,
+            },
+            label: "Password",
+            focused: true,
+            auto_focus: false,
+        };
+        let info_filter = FieldTarget {
+            kind: TextKind::Line(LineKind::Search),
+            label: "Filter",
+            focused: true,
+            auto_focus: false,
+        };
+        for (before, after) in [
+            (info_filter, COMPOSER),
+            (COMPOSER, info_filter),
+            (user, pass),
+        ] {
+            for gesture in [
+                GestureFocus::None,
+                GestureFocus::Preserve,
+                GestureFocus::KeyOrBar,
+                TAP_TEXT,
+                TAP_OTHER,
+            ] {
+                let plan = field_focus_plan(Some(before), Some(after), gesture, true);
+                assert_ne!(
+                    plan,
+                    FieldFocusPlan::Keep,
+                    "{before:?}->{after:?} {gesture:?}"
+                );
+                assert!(
+                    matches!(plan, FieldFocusPlan::Focus | FieldFocusPlan::Release),
+                    "{before:?}->{after:?} {gesture:?} => {plan:?}"
+                );
+                let closed = field_focus_plan(Some(before), Some(after), gesture, false);
+                if matches!(gesture, GestureFocus::None | GestureFocus::Preserve) {
+                    assert_eq!(closed, FieldFocusPlan::StayClosed, "{gesture:?}");
+                }
+            }
+        }
     }
 
     #[test]

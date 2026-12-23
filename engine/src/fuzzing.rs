@@ -1033,6 +1033,27 @@ fn agent_lines(line: &str) {
             room(&name) && event(&event_id),
             "a download's room and event"
         ),
+        Ok(Request::Upload(upload)) => {
+            assert!(room(&upload.room), "an upload's room");
+            assert_shown(&upload.name, "an upload's name");
+            assert!(
+                !upload.name.is_empty() && !upload.name.contains('/'),
+                "an upload's name with a path"
+            );
+            assert!(
+                (1..=proto::MAX_FILE).contains(&upload.bytes),
+                "an upload's size"
+            );
+            let (signature, caption) = (upload.signature.as_deref(), upload.caption.as_deref());
+            assert!(
+                proto::check_caption(signature, caption).is_ok(),
+                "a caption that is not signed"
+            );
+            assert!(
+                upload.reply_to.as_deref().is_none_or(event),
+                "an upload's event"
+            );
+        }
         Ok(Request::Rooms) | Err(_) => {}
     }
     // What a sender calls a file and says it is, and what a reaction shows.

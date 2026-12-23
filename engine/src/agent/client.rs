@@ -1,5 +1,5 @@
-//! The client's end of the agent socket, and the commands `send`, `read`, `listen` and
-//! `download`.
+//! The client's end of the agent socket, and the commands `send`, `read`, `listen`,
+//! `download` and `send-file`.
 //!
 //! A client never opens the profile's store or its lock, and makes no folder: it
 //! connects to the socket of a running `matrix-rat serve`, or says that none runs.
@@ -19,9 +19,10 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use super::filetype;
 use super::keep::{Folder, NotKept};
 use super::proto::{
-    self, Item, LineReader, Msg, Read, Refusal, Request, RoomInfo, Standing, Trust,
+    self, Item, LineReader, Msg, Read, Refusal, Request, RoomInfo, Standing, Trust, Upload,
 };
 use super::socket;
+use super::take::{self, Folders, Taken};
 
 /// How long a client waits for the first line of an answer. `serve` answers or
 /// refuses well before (see `serve::Limits`).
@@ -33,6 +34,8 @@ const WRITE: Duration = Duration::from_secs(10);
 /// How long a download may take in all: a little longer than `serve` gives it, so that
 /// its reason is heard.
 const DOWNLOAD: Duration = Duration::from_secs(75);
+/// The same for sending a file.
+pub const UPLOAD: Duration = Duration::from_secs(135);
 
 /// What a command ends with, for the shell.
 pub mod exit {
@@ -63,6 +66,8 @@ pub enum ClientError {
     TurnedDown(String),
     /// The file came and could not be put into its folder.
     NotKept(NotKept),
+    /// `serve` had all of a file, and did not say what became of it.
+    Unsure,
     /// The other end is not what it should be, or went away.
     Protocol(&'static str),
     Io(std::io::Error),
@@ -73,7 +78,7 @@ impl ClientError {
         match self {
             Self::NotRunning => exit::NOT_RUNNING,
             Self::Refused(_) | Self::Outdated | Self::TurnedDown(_) => exit::REFUSED,
-            Self::NotKept(_) | Self::Protocol(_) | Self::Io(_) => exit::FAILED,
+            Self::NotKept(_) | Self::Unsure | Self::Protocol(_) | Self::Io(_) => exit::FAILED,
         }
     }
 
@@ -94,6 +99,9 @@ impl ClientError {
             ),
             Self::TurnedDown(why) => why.clone(),
             Self::NotKept(why) => why.message(),
+            Self::Unsure => "matrix-rat serve did not say whether the file was sent: look \
+                             into the room before you send it again"
+                .to_owned(),
             Self::Protocol(what) => (*what).to_owned(),
             Self::Io(err) => format!("the connection to matrix-rat serve failed: {err}"),
         }
@@ -179,6 +187,16 @@ impl Conn {
             {
                 Err(ClientError::Outdated)
             }
+            Some(Err(refusal)) => Err(ClientError::Refused(refusal)),
+            None => Err(ClientError::Protocol(UNREADABLE)),
+        }
+    }
+
+    /// The header of an answer that is asked for with something else than a request.
+    async fn answer(&mut self, idle: Duration) -> Result<Map<String, Value>, ClientError> {
+        let line = self.line(Some(idle)).await?;
+        match proto::parse_header(&line) {
+            Some(Ok(header)) => Ok(header),
             Some(Err(refusal)) => Err(ClientError::Refused(refusal)),
             None => Err(ClientError::Protocol(UNREADABLE)),
         }
@@ -406,12 +424,7 @@ impl Offer {
         proto::write_line(&mut self.conn.writer, &proto::fetch_line(), WRITE)
             .await
             .map_err(ClientError::Io)?;
-        let line = self.conn.line(Some(DOWNLOAD)).await?;
-        let header = match proto::parse_header(&line) {
-            Some(Ok(header)) => header,
-            Some(Err(refusal)) => return Err(ClientError::Refused(refusal)),
-            None => return Err(ClientError::Protocol(UNREADABLE)),
-        };
+        let header = self.conn.answer(DOWNLOAD).await?;
         // (What `serve` says the file is, is not asked: the bytes say it here too.)
         let count = header
             .get("bytes")
@@ -529,6 +542,85 @@ async fn save(
         .map_err(ClientError::NotKept)
 }
 
+/// What is said with a file that is sent.
+#[derive(Clone, Copy, Default)]
+pub struct With<'a> {
+    /// The signature of the agent that sends it; `None`: nobody signs.
+    pub signature: Option<&'a str>,
+    /// With a signature it begins with that.
+    pub caption: Option<&'a str>,
+    /// The message of the room that the file answers.
+    pub reply_to: Option<&'a str>,
+}
+
+/// Hand-written: what is said is private.
+impl std::fmt::Debug for With<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("With")
+            .field("signature", &self.signature.is_some())
+            .field("caption", &self.caption.is_some())
+            .field("reply_to", &self.reply_to.is_some())
+            .finish()
+    }
+}
+
+/// Sends `file` to `room`: the room's id, and that of the event it became. Dropped
+/// before it is through, the connection ends, and `serve` stops as well.
+pub async fn give(
+    socket: &Path,
+    room: &str,
+    with: With<'_>,
+    file: Taken,
+) -> Result<(String, String), ClientError> {
+    // Whether `serve` has all of it: before that nothing can have been sent.
+    let whole = AtomicBool::new(false);
+    let given = async {
+        let mut conn = Conn::open(socket).await?;
+        let request = Request::Upload(Upload {
+            room: room.to_owned(),
+            name: file.name,
+            bytes: file.bytes.len(),
+            signature: with.signature.map(str::to_owned),
+            caption: with.caption.map(str::to_owned),
+            reply_to: with.reply_to.map(str::to_owned),
+        });
+        let header = conn.ask(&request).await?;
+        let room_id = room_of(&header)?;
+        let wants = header.get("wants").and_then(Value::as_u64);
+        if wants != Some(file.bytes.len() as u64) {
+            return Err(ClientError::Protocol(UNREADABLE));
+        }
+        let wrote = proto::write_bytes(&mut conn.writer, &file.bytes, WRITE).await;
+        if wrote.is_err() {
+            // It may have said why before it closed.
+            return Err(match conn.answer(Duration::from_secs(1)).await {
+                Err(ClientError::Refused(refusal)) => ClientError::Refused(refusal),
+                _ => ClientError::Protocol(
+                    "matrix-rat serve closed the connection before it had all of the file; \
+                     nothing was sent",
+                ),
+            });
+        }
+        whole.store(true, Ordering::Relaxed);
+        let event_id = match conn.answer(UPLOAD).await {
+            Ok(header) => header
+                .get("event_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            Err(ClientError::Refused(refusal)) => return Err(ClientError::Refused(refusal)),
+            Err(_) => None,
+        };
+        Ok((room_id, event_id.ok_or(ClientError::Unsure)?))
+    };
+    match tokio::time::timeout(UPLOAD, given).await {
+        Ok(given) => given,
+        Err(_) if whole.load(Ordering::Relaxed) => Err(ClientError::Unsure),
+        Err(_) => Err(ClientError::Protocol(
+            "sending the file took too long; nothing was sent",
+        )),
+    }
+}
+
 /// A room being listened to.
 pub struct Listener {
     conn: Conn,
@@ -640,6 +732,38 @@ pub fn check_event_arg(event_id: &str) -> Result<(), String> {
     })
 }
 
+/// Checks the `--reply-to` of a `send-file`.
+pub fn check_reply_arg(event_id: &str) -> Result<(), String> {
+    proto::check_event("reply_to", event_id).map_err(|_| {
+        "--reply-to needs the id of a message, like $abc…, as `read` prints it".to_owned()
+    })
+}
+
+/// Checks the `--caption` of a `send-file`.
+pub fn check_caption_arg(caption: &str) -> Result<(), String> {
+    proto::check_caption(None, Some(caption)).map_err(|_| {
+        format!(
+            "--caption needs some text, at most {} bytes",
+            proto::MAX_TEXT
+        )
+    })
+}
+
+/// Reads the file of a `send-file`.
+pub fn file_arg(path: &Path) -> Result<Taken, String> {
+    take::file(path).map_err(|why| format!("nothing was sent: {}", why.message()))
+}
+
+/// Opens the folders of `--send-dir`, which all have to be there; `None` without one.
+pub fn send_folders_arg(dirs: &[PathBuf]) -> Result<Option<Arc<Folders>>, String> {
+    if dirs.is_empty() {
+        return Ok(None);
+    }
+    Folders::open(dirs)
+        .map(|folders| Some(Arc::new(folders)))
+        .map_err(|why| format!("--send-dir: {why}"))
+}
+
 /// Opens the folder of a `--dir` or `--media-dir`, which has to be there.
 pub fn folder_arg(option: &str, dir: &Path) -> Result<Arc<Folder>, String> {
     Folder::open(dir)
@@ -698,6 +822,20 @@ pub async fn send(
     out: &mut impl Write,
 ) -> Result<(), ClientError> {
     let event_id = Conn::open(socket).await?.send(room, text).await?;
+    let line = serde_json::json!({ "event_id": event_id }).to_string();
+    print_line(out, &line)
+}
+
+/// `matrix-rat send-file`: sends a file and prints the id of its event as a line of
+/// JSON.
+pub async fn send_file(
+    socket: &Path,
+    room: &str,
+    with: With<'_>,
+    file: Taken,
+    out: &mut impl Write,
+) -> Result<(), ClientError> {
+    let (_, event_id) = give(socket, room, with, file).await?;
     let line = serde_json::json!({ "event_id": event_id }).to_string();
     print_line(out, &line)
 }
@@ -1458,6 +1596,108 @@ mod tests {
         assert_eq!(std::fs::read(&saved.saved_path).unwrap(), b"abc");
     }
 
+    #[tokio::test]
+    async fn a_file_is_sent_as_it_is_and_the_id_of_its_event_printed() {
+        use crate::agent::testing::{ANN, Dir, ROOM, ROOM_NAME, World, message};
+        let world = World::start("up", vec![message("$1", ANN, "which?")]).await;
+        let dir = Dir::new("up-files");
+        let path = dir.path().join("a b.txt");
+        // More than a socket holds, so that it takes several turns.
+        let bytes: Vec<u8> = (0..3_000_000u32).map(|n| (n % 251) as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let mut out = Vec::new();
+        let file = file_arg(&path).unwrap();
+        send_file(&world.socket(), ROOM_NAME, With::default(), file, &mut out)
+            .await
+            .unwrap();
+        assert_eq!(out, b"{\"event_id\":\"$file-1\"}\n");
+        let with = With {
+            signature: Some("[builder] "),
+            caption: Some("[builder] this"),
+            reply_to: Some("$1"),
+        };
+        let sent = give(&world.socket(), ROOM, with, file_arg(&path).unwrap()).await;
+        assert_eq!(sent.unwrap(), (ROOM.to_owned(), "$file-2".to_owned()));
+        let files = world.sent_files();
+        assert_eq!(files.len(), 2);
+        assert!(files.iter().all(|file| file.bytes == bytes));
+        assert_eq!(files[0].name, "a b.txt");
+        assert_eq!((&files[0].signature, &files[0].caption), (&None, &None));
+        assert_eq!(files[1].caption.as_deref(), Some("[builder] this"));
+        assert_eq!(files[1].reply_to.as_deref(), Some("$1"));
+        assert_eq!(
+            format!("{with:?} {:?}", With::default()),
+            "With { signature: true, caption: true, reply_to: true } \
+             With { signature: false, caption: false, reply_to: false }"
+        );
+        world.stop().await;
+    }
+
+    /// The caller is told whether the file can be in the room: sent twice, everyone
+    /// sees it twice.
+    #[tokio::test]
+    async fn a_serve_that_goes_while_it_is_given_a_file_leaves_no_doubt_where_there_is_none() {
+        use crate::agent::testing::{Dir, ROOM};
+        let dir = Dir::new("up-odd");
+        let small = || Taken {
+            name: "a.txt".into(),
+            bytes: b"abc\n".to_vec(),
+        };
+        // More than the socket holds, so that the end is noticed while it is written.
+        let large = || Taken {
+            name: "a.txt".into(),
+            bytes: [b"\n".to_vec(), vec![b'x'; 8 * 1024 * 1024]].concat(),
+        };
+        let wants = |file: &Taken| {
+            let line = proto::wants_line(ROOM, file.bytes.len());
+            format!("{line}\n").into_bytes()
+        };
+        let give = async |answers: Vec<Vec<u8>>, file: Taken| {
+            let (socket, serve) = scripted(&dir, answers);
+            let failed = give(&socket, ROOM, With::default(), file).await;
+            let failed = failed.expect_err("it is not sent");
+            serve.abort();
+            (failed.exit_code(), failed.message("bot"))
+        };
+
+        // It had all of it, and says nothing, or nothing that can be read.
+        for last in [&b""[..], b"{}\n", b"{\"ok\":true}\n"] {
+            let file = small();
+            let (code, told) = give(vec![wants(&file), last.to_vec()], file).await;
+            assert_eq!(code, exit::FAILED);
+            assert!(told.contains("look into the room"), "{told}");
+        }
+        // It had all of it, and says what was wrong.
+        let refusal = format!("{}\n", Refusal::failed("no room for it").line()).into_bytes();
+        let file = small();
+        let (code, told) = give(vec![wants(&file), refusal.clone()], file).await;
+        assert_eq!(code, exit::REFUSED);
+        assert!(told.contains("no room for it"), "{told}");
+        // It goes before it has all of it, and may say why.
+        let file = large();
+        let (code, told) = give(vec![wants(&file), Vec::new()], file).await;
+        assert_eq!(code, exit::FAILED);
+        assert!(told.contains("nothing was sent"), "{told}");
+        let file = large();
+        let (code, told) = give(vec![wants(&file), refusal], file).await;
+        assert_eq!(code, exit::REFUSED);
+        assert!(told.contains("no room for it"), "{told}");
+        // It wants something else than it was told of: it gets nothing.
+        for odd in [
+            proto::wants_line(ROOM, 5),
+            proto::sent_line("$1"),
+            r#"{"ok":true,"room":"!r","wants":"4"}"#.to_owned(),
+        ] {
+            let (socket, serve) = scripted(&dir, vec![format!("{odd}\n").into_bytes(), vec![]]);
+            let failed = super::give(&socket, ROOM, With::default(), small()).await;
+            assert!(
+                matches!(failed, Err(ClientError::Protocol(_))),
+                "{odd}: {failed:?}"
+            );
+            assert_eq!(serve.await.unwrap().len(), 1, "{odd}");
+        }
+    }
+
     /// A `serve` from before 1.9 refuses what it does not know, and the user is told
     /// what to do about it. (It would have sent a plain message, or told the newest
     /// messages, had the new parts come with the old requests.)
@@ -1493,6 +1733,14 @@ mod tests {
         let (socket, _serve) = old();
         let users = accounts(&[ANN]);
         failed.push(fetch(&socket, ROOM, "$e", &users, &folder).await.map(drop));
+        // It gets no byte of a file that is to be sent.
+        let (socket, serve) = old();
+        let file = Taken {
+            name: "a.txt".into(),
+            bytes: b"abc\n".to_vec(),
+        };
+        failed.push(give(&socket, ROOM, With::default(), file).await.map(drop));
+        assert_eq!(serve.await.unwrap().len(), 1);
         for failed in failed {
             let failed = failed.unwrap_err();
             assert!(matches!(failed, ClientError::Outdated), "{failed:?}");
@@ -1534,6 +1782,19 @@ mod tests {
             told.starts_with("--dir: ") && !told.contains("nowhere"),
             "{told}"
         );
+        assert!(check_reply_arg("$event").is_ok());
+        assert!(check_reply_arg("event").unwrap_err().contains("--reply-to"));
+        assert!(check_caption_arg("a **chart**").is_ok());
+        for bad in [" \u{200b}", &"x".repeat(proto::MAX_TEXT + 1)] {
+            assert!(check_caption_arg(bad).unwrap_err().contains("--caption"));
+        }
+        assert!(send_folders_arg(&[]).unwrap().is_none());
+        for told in [
+            send_folders_arg(&["/nowhere/files".into()]).unwrap_err(),
+            file_arg(Path::new("/nowhere/a.txt")).unwrap_err(),
+        ] {
+            assert!(!told.contains("nowhere"), "{told}");
+        }
 
         let words =
             |words: &[&str]| -> Vec<String> { words.iter().map(|w| (*w).to_owned()).collect() };
@@ -1608,6 +1869,7 @@ mod tests {
         assert_eq!(refused.exit_code(), 4);
         assert!(refused.message("bot").contains("ambiguous"));
         assert_eq!(ClientError::Protocol("odd").exit_code(), 1);
+        assert_eq!(ClientError::Unsure.exit_code(), 1);
         assert_eq!(
             ClientError::Io(std::io::ErrorKind::BrokenPipe.into()).exit_code(),
             1

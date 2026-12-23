@@ -374,6 +374,22 @@ pub fn prepare_bytes(
     Ok(prepared(name, data.to_vec(), Some(hint), video, small))
 }
 
+/// [`prepare_bytes`] for a file whose type is known from its bytes (`mime`): its name
+/// does not make it anything else. For the files of programs (`matrix-rat serve`).
+#[cfg(not(target_family = "wasm"))]
+pub fn prepare_known(
+    name: String,
+    mime: &str,
+    data: Vec<u8>,
+    limit: Option<u64>,
+) -> Result<Prepared, String> {
+    if let Some(reason) = too_large(&name, data.len() as u64, limit) {
+        return Err(reason);
+    }
+    let kind = Kind::Known(mime);
+    Ok(prepared_as(name, data, kind, None, Small::Decode))
+}
+
 /// Whether a picture given as its bytes is decoded here for its small version. Natively
 /// yes, on a blocking thread. In the browser never: a phone's 48 MP photo would take
 /// some 150 MB of wasm memory to decode and as much again to turn upright, in a memory
@@ -381,6 +397,20 @@ pub fn prepare_bytes(
 /// itself, outside that memory ([`small_version_box`]); without one, the picture goes
 /// with its size only.
 const DECODE_HERE: bool = !cfg!(target_family = "wasm");
+
+/// How the type of a file is found.
+#[derive(Clone, Copy)]
+enum Kind<'a> {
+    /// A picture by its content, else by its name, then by the type it was given with
+    /// (`hint`), then by whether it looks like text.
+    Told { hint: Option<&'a str> },
+    /// It is known, and it is this.
+    #[cfg_attr(
+        target_family = "wasm",
+        expect(dead_code, reason = "only `serve` knows it, which the browser has not")
+    )]
+    Known(&'a str),
+}
 
 /// Where a picture's small version comes from.
 #[derive(Clone, Copy, Debug)]
@@ -595,14 +625,30 @@ fn validated_blurhash(small: &BrowserThumbnail) -> Option<BlurHash> {
 /// brand rewritten in place ([`crate::movie`]): the mautrix bridges refuse QuickTime.
 /// A video's size and length are the browser's (`video`), else read from the file; a
 /// length the browser could not tell is the file's too.
+///
+/// All else in the file stays as it is: a photo goes out with what its camera wrote into
+/// it, the place where it was taken too.
 fn prepared(
-    mut name: String,
-    mut bytes: Vec<u8>,
+    name: String,
+    bytes: Vec<u8>,
     hint: Option<&str>,
     video: Option<&VideoMeta>,
     small: Small<'_>,
 ) -> Prepared {
-    let format = image::guess_format(&bytes).ok();
+    prepared_as(name, bytes, Kind::Told { hint }, video, small)
+}
+
+fn prepared_as(
+    mut name: String,
+    mut bytes: Vec<u8>,
+    kind: Kind<'_>,
+    video: Option<&VideoMeta>,
+    small: Small<'_>,
+) -> Prepared {
+    let format = image::guess_format(&bytes).ok().filter(|_| match kind {
+        Kind::Told { .. } => true,
+        Kind::Known(mime) => mime.starts_with("image/"),
+    });
     let picture = format.and_then(|format| match small {
         Small::Decode => picture(&bytes, format, true),
         Small::Given(given) => picture(&bytes, format, false).map(|mut picture| {
@@ -617,9 +663,10 @@ fn prepared(
             picture
         }),
     });
-    let mut mime = match (&picture, format) {
-        (Some(_), Some(format)) => format.to_mime_type().to_owned(),
-        _ => mime_type(&name, &bytes, hint),
+    let mut mime = match (kind, &picture, format) {
+        (Kind::Known(mime), ..) => mime.to_owned(),
+        (Kind::Told { .. }, Some(_), Some(format)) => format.to_mime_type().to_owned(),
+        (Kind::Told { hint }, ..) => mime_type(&name, &bytes, hint),
     };
     let is_video = picture.is_none() && mime.starts_with("video/");
     let movie = is_video.then(|| Movie::read(&bytes)).flatten();
@@ -2351,6 +2398,50 @@ pub(crate) mod tests {
         turned.extend(b"\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0");
         turned.extend(&jpeg[2..]);
         turned
+    }
+
+    /// For the files of programs: the bytes say what a file is, and its name nothing.
+    #[test]
+    fn a_file_whose_type_is_known_is_that_whatever_its_name_says() {
+        let known = |name: &str, bytes: &[u8]| {
+            let mime = crate::agent::filetype::of(bytes).mime;
+            prepare_known(name.to_owned(), mime, bytes.to_vec(), None).unwrap()
+        };
+        let large = png(1200, 700);
+        let made = known("notes.txt", &large);
+        assert_eq!((made.mime.as_str(), &made.bytes), ("image/png", &large));
+        let picture = made.picture.unwrap();
+        assert_eq!((picture.width, picture.height), (1200, 700));
+        assert!(picture.thumbnail.is_some() && picture.blurhash.is_some());
+        // The app asks the name of what it cannot read as a picture; here it is not
+        // asked.
+        for name in ["a.png", "a.html", "a.svg", "a.mp4"] {
+            let made = known(name, b"<svg onload='x'/> just text");
+            assert_eq!(made.mime, "text/plain", "{name}");
+            assert!(made.picture.is_none() && made.video.is_none());
+        }
+        // One that is larger than the server takes is refused by the same words.
+        let refused = prepare_known("a.txt".into(), "text/plain", vec![b'x'; 20], Some(10));
+        assert!(refused.is_err_and(|why| why.contains("a.txt is too large")));
+    }
+
+    /// What a camera wrote into a photo goes out with it, from the app and from an
+    /// agent; the small version made here has none of it. (Said in the README and in
+    /// docs/AUTOMATION.md: to be changed there too, should this change.)
+    #[test]
+    fn a_photo_is_sent_with_what_its_camera_wrote_into_it() {
+        let photo = turned(&jpeg_of(1200, 700));
+        let holds = |bytes: &[u8]| bytes.windows(6).any(|part| part == b"Exif\0\0");
+        assert!(holds(&photo));
+        let from_app = prepared("a.jpg".to_owned(), photo.clone(), None, None, Small::Decode);
+        let from_agent =
+            prepare_known("a.jpg".to_owned(), "image/jpeg", photo.clone(), None).unwrap();
+        for made in [from_app, from_agent] {
+            assert_eq!(made.bytes, photo);
+            let picture = made.picture.unwrap();
+            assert_eq!((picture.width, picture.height), (700, 1200));
+            assert!(!holds(&picture.thumbnail.expect("a small version").bytes));
+        }
     }
 
     /// A JPEG's size is read in place, without the decoder (which copies the whole file

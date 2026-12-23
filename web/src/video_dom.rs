@@ -468,7 +468,12 @@ impl VideoOut {
             return;
         }
         // Never pop the soft keyboard on phones/tablets just because a video closed.
-        if dom::coarse_pointer() && matches!(el.id().as_str(), "field-text" | "field-secret") {
+        if dom::coarse_pointer()
+            && matches!(
+                el.id().as_str(),
+                "field-text" | "field-line" | "field-secret"
+            )
+        {
             return;
         }
         let _ = el.focus();
