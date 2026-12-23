@@ -11838,20 +11838,33 @@ if (sessionUrl && part("decode")) {
       };
     })()`);
 
-    // 1. Decode Formats Room: PNG, WebP, GIF all render as real <canvas class="mr-picture"> with zero half-blocks.
+    // 1. Decode Formats Room: PNG and WebP render as real <canvas class="mr-picture">,
+    //    and GIF plays as .mr-picture-anim img[src^="blob:"] with zero half-blocks.
     const openedFormats = await openRoomByQuickJump("Decode Formats Room", "formats");
     let formatsReady = false;
     let formatsSnap = null;
+    let formatsAnims = [];
     let lastFormatsTxt = "";
     for (let i = 0; i < 120; i++) {
       lastFormatsTxt = await decPage.text();
       formatsSnap = await scanPictures();
+      formatsAnims = await decPage.eval(`[...document.querySelectorAll("#avatars .mr-picture-anim:not(.mr-picture-viewer) img.mr-picture-anim-img")].map((img) => ({
+        src: img.getAttribute("src") ?? "",
+        complete: !!img.complete,
+        nw: img.naturalWidth,
+        nh: img.naturalHeight,
+      }))`);
       if (
         !lastFormatsTxt.includes("An event this app cannot read") &&
         !lastFormatsTxt.includes("sample.png") &&
         !lastFormatsTxt.includes("sample.webp") &&
         !lastFormatsTxt.includes("sample.gif") &&
-        formatsSnap.inlineCount === 3 &&
+        formatsSnap.inlineCount === 2 &&
+        formatsAnims.length === 1 &&
+        formatsAnims[0].src.startsWith("blob:") &&
+        formatsAnims[0].complete &&
+        formatsAnims[0].nw > 0 &&
+        formatsAnims[0].nh > 0 &&
         formatsSnap.halfblocks === 0 &&
         formatsSnap.items.every((it) => it.bw > 0 && it.bh > 0 && it.midPx?.[3] === 255 && it.gridNonSpace === 0)
       ) {
@@ -11860,9 +11873,9 @@ if (sessionUrl && part("decode")) {
       }
       await sleep(100);
     }
-    ok("decode: PNG, WebP, and GIF decode via createImageBitmap and render real <canvas class=\"mr-picture\"> (zero half-blocks)",
+    ok("decode: PNG and WebP render real <canvas class=\"mr-picture\"> and GIF plays as .mr-picture-anim (zero half-blocks)",
       syncedDec && openedFormats && formatsReady,
-      `canvases=${formatsSnap?.inlineCount ?? 0}, halfblocks=${formatsSnap?.halfblocks ?? -1}${formatsReady ? "" : " text=" + JSON.stringify(lastFormatsTxt)}`);
+      `canvases=${formatsSnap?.inlineCount ?? 0}, anims=${formatsAnims.length}, halfblocks=${formatsSnap?.halfblocks ?? -1}${formatsReady ? "" : " text=" + JSON.stringify(lastFormatsTxt)}`);
 
     // 2. Decode EXIF Room: 240x80 JPEG + Rotate90 renders as 80x240 portrait <canvas> (top red, bottom blue) + viewer canvas + Download original + tap-to-close.
     if (downloadsDir) {
