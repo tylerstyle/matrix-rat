@@ -2154,11 +2154,12 @@ async function checkRegisterStop() {
   assert.ok(!(hostileMsg.storage.get("mr.crash_note") || "").includes("CANARY_MSG_GETTER"));
 }
 
-// 4c. Clean stop (takeover/logout/quit) makes recordTrap(), window "error", and
-//     "unhandledrejection" complete no-ops: never runs teardown(), releases locks, overwrites
-//     the stopped overlay, records mr.crash_note, or bumps mr.crash_loop.
+// 4c. Clean stop (takeover/logout/quit) keeps overlay, mr.crash_note, and mr.crash_loop
+//     untouched on late traps; plain js-error/unhandledrejection do not release locks, while
+//     CRASH_LOOP_KINDS (wasm-oom-or-trap, stack-overflow) call deferLockRelease(3000) so a
+//     Wasm trap before worker_stopped() cannot hold tab locks forever.
 {
-  const { api, windowObj, byId, storage, sessionStore, consoleLogs } = runScaffold();
+  const { api, windowObj, byId, storage, sessionStore, consoleLogs, flushTimers } = runScaffold();
   let lockReleased = 0;
   let stopCalled = 0;
   api.registerLock(() => { lockReleased += 1; });
@@ -2167,18 +2168,40 @@ async function checkRegisterStop() {
   byId("overlay-text").textContent = "matrix-rat was opened in another tab or window; this page stopped. Reload to use it here.";
   api.markCleanStopped();
 
-  assert.strictEqual(api.recordTrap("wasm-oom-or-trap"), false);
+  assert.strictEqual(api.recordTrap("js-error"), false);
   windowObj.dispatchEvent("error", { error: new Error("late error after takeover") });
-  windowObj.dispatchEvent("unhandledrejection", { reason: new RangeError("late rejection") });
+  windowObj.dispatchEvent("unhandledrejection", { reason: new Error("late rejection") });
+  flushTimers();
+  assert.strictEqual(lockReleased, 0, "non-crash-loop errors after clean stop must not release locks");
+  assert.strictEqual(stopCalled, 0);
+
+  assert.strictEqual(api.recordTrap("wasm-oom-or-trap"), false);
+  assert.strictEqual(lockReleased, 0, "clean-stop wasm trap defers lock release via 3s timer");
+  flushTimers();
+  assert.strictEqual(lockReleased, 1, "clean-stop wasm trap releases deferred locks when timer fires");
 
   assert.strictEqual(stopCalled, 0);
-  assert.strictEqual(lockReleased, 0);
   assert.strictEqual(
     byId("overlay-text").textContent,
     "matrix-rat was opened in another tab or window; this page stopped. Reload to use it here.",
   );
   assert.strictEqual(byId("overlay").getAttribute("data-crash-recorded"), null);
   assert.strictEqual(byId("overlay-note").hidden, true);
+  assert.strictEqual(storage.get("mr.crash_note"), undefined);
+  assert.strictEqual(sessionStore.get("mr.crash_loop"), undefined);
+  assert.strictEqual(consoleLogs.length, 0);
+}
+{
+  const { api, windowObj, byId, storage, sessionStore, consoleLogs, flushTimers } = runScaffold();
+  let lockReleased = 0;
+  api.registerLock(() => { lockReleased += 1; });
+  byId("overlay").hidden = false;
+  api.markCleanStopped();
+  windowObj.dispatchEvent("unhandledrejection", { reason: new RangeError("late stack overflow") });
+  assert.strictEqual(lockReleased, 0);
+  flushTimers();
+  assert.strictEqual(lockReleased, 1, "clean-stop stack-overflow also releases deferred locks");
+  assert.strictEqual(byId("overlay").getAttribute("data-crash-recorded"), null);
   assert.strictEqual(storage.get("mr.crash_note"), undefined);
   assert.strictEqual(sessionStore.get("mr.crash_loop"), undefined);
   assert.strictEqual(consoleLogs.length, 0);

@@ -955,10 +955,13 @@ const crashOverlay = (() => {{
   // (anything else collapses to "unknown"), runs teardown() unconditionally, builds the note
   // internally via trapNote(kind), and displays only a fixed static overlay message.
   const recordTrap = (kind) => {{
-    if (cleanStopped) return false;
+    const safeKind = typeof kind === "string" && CRASH_TRAP_KINDS.has(kind) ? kind : "unknown";
+    if (cleanStopped) {{
+      if (CRASH_LOOP_KINDS.has(safeKind)) deferLockRelease(3000);
+      return false;
+    }}
     teardown();
     if (isCrashRecorded()) return false;
-    const safeKind = typeof kind === "string" && CRASH_TRAP_KINDS.has(kind) ? kind : "unknown";
     // L5: count only real runtime Wasm/stack crashes toward mr.crash_loop (never load failures
     // or ?demo).
     if (CRASH_LOOP_KINDS.has(safeKind) && !isDemoSearch(typeof location !== "undefined" ? location.search : "")) {{

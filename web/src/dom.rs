@@ -15,8 +15,8 @@ use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
-    Document, Element, Event, FocusOptions, HtmlElement, HtmlInputElement, HtmlMediaElement,
-    MediaStream, PageTransitionEvent, VisualViewport, Window,
+    Document, Element, Event, EventTarget, FocusOptions, HtmlElement, HtmlInputElement,
+    HtmlMediaElement, MediaStream, PageTransitionEvent, VisualViewport, Window,
 };
 
 use crate::page;
@@ -1017,6 +1017,67 @@ pub(crate) fn clean_hash() {
     });
     if cleaned.is_err() {
         log_kind("the address could not be cleaned");
+    }
+}
+
+/// Whether `window.CloseWatcher` is available at runtime (Chrome 126+).
+pub(crate) fn has_close_watcher() -> bool {
+    window()
+        .and_then(|w| Reflect::get(&w, &JsValue::from_str("CloseWatcher")).ok())
+        .is_some_and(|ctor| ctor.is_function())
+}
+
+/// Active `window.CloseWatcher` instance and its `"close"` event listener.
+/// Dropping removes the listener and calls `destroy()` (never `close()`, which emits
+/// `"close"`).
+pub(crate) struct ActiveCloseWatcher {
+    watcher: Object,
+    target: EventTarget,
+    on_close: Closure<dyn FnMut(Event)>,
+}
+
+impl ActiveCloseWatcher {
+    /// Constructs `new window.CloseWatcher()` via `Reflect::construct` and listens for
+    /// `"close"`. Returns `None` if unsupported, construction throws, or listening fails.
+    pub(crate) fn create(mut on_close: impl FnMut() + 'static) -> Option<Self> {
+        let window = window()?;
+        let ctor = Reflect::get(&window, &JsValue::from_str("CloseWatcher"))
+            .ok()?
+            .dyn_into::<Function>()
+            .ok()?;
+        let instance = Reflect::construct(&ctor, &Array::new()).ok()?;
+        let watcher: Object = instance.dyn_into().ok()?;
+        let target: EventTarget = watcher.clone().dyn_into().ok()?;
+        let closure = Closure::<dyn FnMut(Event)>::new(move |_| on_close());
+        if target
+            .add_event_listener_with_callback("close", closure.as_ref().unchecked_ref())
+            .is_err()
+        {
+            Self::call_destroy(&watcher);
+            return None;
+        }
+        Some(Self {
+            watcher,
+            target,
+            on_close: closure,
+        })
+    }
+
+    fn call_destroy(watcher: &Object) {
+        if let Ok(destroy) = Reflect::get(watcher, &JsValue::from_str("destroy"))
+            && let Ok(func) = destroy.dyn_into::<Function>()
+        {
+            let _ = func.call0(watcher);
+        }
+    }
+}
+
+impl Drop for ActiveCloseWatcher {
+    fn drop(&mut self) {
+        let _ = self
+            .target
+            .remove_event_listener_with_callback("close", self.on_close.as_ref().unchecked_ref());
+        Self::call_destroy(&self.watcher);
     }
 }
 
