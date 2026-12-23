@@ -12266,7 +12266,7 @@ if (sessionUrl && part("decode")) {
 
     // 1b. Plain GIF Room (M2): unencrypted 640x480 GIF (server-thumbnailed) plays inline via
     //     live StoreAnimBlob AND plays in the viewer (.mr-picture-anim.mr-picture-viewer).
-    const openedPlainGif = await openRoomByQuickJump("Plain GIF Room", "plain-gif");
+    const openedPlainGif = await openRoomByQuickJump("Plain GIF Room", "plain gif");
     let plainInlineOk = false;
     let plainInlineAnims = [];
     for (let i = 0; i < 150; i++) {
@@ -12281,7 +12281,8 @@ if (sessionUrl && part("decode")) {
         plainInlineAnims.length === 1 &&
         plainInlineAnims[0].src.startsWith("blob:") &&
         plainInlineAnims[0].complete &&
-        plainInlineAnims[0].nw > 0 &&
+        plainInlineAnims[0].nw === 640 &&
+        plainInlineAnims[0].nh === 480 &&
         !plainInlineAnims[0].loading
       ) {
         plainInlineOk = true;
@@ -12308,7 +12309,8 @@ if (sessionUrl && part("decode")) {
         plainViewerAnims.length === 1 &&
         plainViewerAnims[0].src.startsWith("blob:") &&
         plainViewerAnims[0].complete &&
-        plainViewerAnims[0].nw > 0 &&
+        plainViewerAnims[0].nw === 640 &&
+        plainViewerAnims[0].nh === 480 &&
         !plainViewerAnims[0].loading
       ) {
         plainViewerOk = true;

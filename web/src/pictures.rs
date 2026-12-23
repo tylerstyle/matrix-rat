@@ -784,6 +784,7 @@ pub struct PictureSlots<S> {
     last_animate_allowed: bool,
     last_anim_rev: u64,
     last_viewer_zoomed: bool,
+    force_reconcile: bool,
     last_pinned: Vec<u64>,
     slots: HashMap<PictureCanvasKey, S>,
 }
@@ -798,6 +799,7 @@ impl<S> Default for PictureSlots<S> {
             last_animate_allowed: false,
             last_anim_rev: 0,
             last_viewer_zoomed: false,
+            force_reconcile: false,
             last_pinned: Vec::new(),
             slots: HashMap::new(),
         }
@@ -816,6 +818,7 @@ impl<S> PictureSlots<S> {
         self.last_animate_allowed = false;
         self.last_anim_rev = 0;
         self.last_viewer_zoomed = false;
+        self.force_reconcile = false;
         self.last_pinned.clear();
     }
 
@@ -865,6 +868,12 @@ impl<S> PictureSlots<S> {
             }
         }
         self.last_placements.retain(|p| !ids.contains(&p.id));
+        if !self.slots.is_empty() {
+            // A retained playing slot may have been dropped from `last_placements` when
+            // its still bitmap was released (e.g. room switch); force the next sync to
+            // reconcile even if `placements` is empty.
+            self.force_reconcile = true;
+        }
     }
 
     /// Destroys only animated `<img>` slots whose `anim_id` is in `anim_ids` (e.g. after
@@ -891,6 +900,7 @@ impl<S> PictureSlots<S> {
             ops.set_pinned_anims(&self.last_pinned);
         }
         self.last_placements.clear();
+        self.force_reconcile = true;
     }
 
     /// Destroys all currently mounted animated `<img>` slots immediately (e.g. on
@@ -909,6 +919,7 @@ impl<S> PictureSlots<S> {
         }
         self.last_animate_allowed = false;
         self.last_placements.clear();
+        self.force_reconcile = true;
     }
 
     /// Whether `dpr` differs from the backing scale last synced while at least one picture
@@ -995,7 +1006,7 @@ impl<S> PictureSlots<S> {
             || self.last_anim_rev != anim.rev
             || self.last_viewer_zoomed != viewer_zoomed;
         let has_viewer = self.slots.keys().any(|k| k.is_viewer);
-        let placements_same = self.last_placements == placements;
+        let placements_same = !self.force_reconcile && self.last_placements == placements;
         if placements_same
             && !scale_changed
             && !anim_mode_changed
@@ -1117,6 +1128,7 @@ impl<S> PictureSlots<S> {
         self.last_anim_rev = anim.rev;
         self.last_viewer_zoomed = viewer_zoomed;
         self.last_placements = placed_without_failed(placements, &failed);
+        self.force_reconcile = false;
         self.update_pinned_anims(anim.has_anim, ops);
         (true, failed)
     }
@@ -1946,6 +1958,16 @@ mod tests {
         host.placements[0].id = 11;
         slots.sync_with_host(&mut host, (9.0, 18.0), 1.0, 1, ident, anim, &mut ops);
         assert_eq!((ops.creates, ops.destroys), (1, 0));
+
+        // Room switch releases bitmap 11 and next frame has empty placements: must destroy
+        // the retained playing slot and unpin anim_id 500 even though `last_placements` was
+        // emptied by `release_ids`.
+        slots.release_ids(&[11], &mut ops);
+        host.placements.clear();
+        slots.sync_with_host(&mut host, (9.0, 18.0), 1.0, 1, ident, anim, &mut ops);
+        assert_eq!(slots.len(), 0);
+        assert_eq!((ops.creates, ops.destroys), (1, 1));
+        assert_eq!(ops.pinned_calls.last(), Some(&vec![]));
     }
 
     #[test]
