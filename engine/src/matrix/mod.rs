@@ -70,7 +70,7 @@ use stores::measure_stores;
 
 pub use access::{AllowLock, RoomAllow, RoomGuestAccess};
 #[cfg(test)]
-pub use access::{AllowedSpace, SpaceRules};
+pub use access::{AllowedSpace, KnownRules};
 #[cfg(not(target_family = "wasm"))]
 pub use agent::{AgentCmd, AgentEvent, MAX_WATCHED as AGENT_MAX_WATCHED};
 pub use auth::{Hold, SecretStoreMode};

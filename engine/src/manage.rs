@@ -2044,10 +2044,14 @@ impl InfoPopup {
     pub fn join_rule_refused(&self, rule: RoomJoinRule) -> Option<&'static str> {
         let details = self.details.as_ref()?;
         if !rule.through_spaces() {
-            return None;
+            // In a version not known here it is left to the server.
+            let too_old = rule == RoomJoinRule::Knock
+                && details.join_rule != Some(rule)
+                && details.known_rules.is_some_and(|rules| !rules.knock);
+            return too_old.then_some("needs room version 7 or newer");
         }
         if details.join_rule != Some(rule) {
-            let Some(rules) = details.space_rules else {
+            let Some(rules) = details.known_rules else {
                 return Some("unknown room version");
             };
             if rule == RoomJoinRule::Restricted && !rules.restricted {
@@ -4109,19 +4113,20 @@ mod tests {
 
         let mut popup = InfoPopup::new("!r:example.org", "Rats", RoomKind::Room);
         assert_eq!(popup.join_rule_refused(RoomJoinRule::Restricted), None);
-        for (version, restricted, knock_restricted) in [
-            (Version::V1, false, false),
-            (Version::V7, false, false),
-            (Version::V8, true, false),
-            (Version::V9, true, false),
-            (Version::V10, true, true),
-            (Version::V11, true, true),
-            (Version::V12, true, true),
+        for (version, knock, restricted, knock_restricted) in [
+            (Version::V1, false, false, false),
+            (Version::V6, false, false, false),
+            (Version::V7, true, false, false),
+            (Version::V8, true, true, false),
+            (Version::V9, true, true, false),
+            (Version::V10, true, true, true),
+            (Version::V11, true, true, true),
+            (Version::V12, true, true, true),
         ] {
             let mut d = details(&[]);
             d.join_rule = Some(RoomJoinRule::Invite);
-            d.space_rules = crate::matrix::SpaceRules::of(&version);
-            assert!(d.space_rules.is_some(), "{version}");
+            d.known_rules = crate::matrix::KnownRules::of(&version);
+            assert!(d.known_rules.is_some(), "{version}");
             popup.set_details(d);
             let refused = |rule| popup.join_rule_refused(rule);
             assert_eq!(
@@ -4134,14 +4139,26 @@ mod tests {
                 (!knock_restricted).then_some("needs room version 10 or newer"),
                 "{version}"
             );
-            for rule in [
-                RoomJoinRule::Invite,
-                RoomJoinRule::Knock,
-                RoomJoinRule::Public,
-            ] {
+            assert_eq!(
+                refused(RoomJoinRule::Knock),
+                (!knock).then_some("needs room version 7 or newer"),
+                "{version}"
+            );
+            for rule in [RoomJoinRule::Invite, RoomJoinRule::Public] {
                 assert_eq!(refused(rule), None, "{version}");
             }
         }
+        // The rule a room has already was possible, whatever its version is said to know;
+        // and of a version not known here, knocking is left to the server.
+        let mut d = details(&[]);
+        d.join_rule = Some(RoomJoinRule::Knock);
+        d.known_rules = crate::matrix::KnownRules::of(&Version::V1);
+        popup.set_details(d.clone());
+        assert_eq!(popup.join_rule_refused(RoomJoinRule::Knock), None);
+        d.join_rule = Some(RoomJoinRule::Invite);
+        d.known_rules = None;
+        popup.set_details(d);
+        assert_eq!(popup.join_rule_refused(RoomJoinRule::Knock), None);
     }
 
     #[test]

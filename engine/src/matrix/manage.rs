@@ -35,7 +35,7 @@ use matrix_sdk_ui::spaces::SpaceService;
 use tokio::sync::{Notify, watch};
 
 use super::MatrixEvent;
-use super::access::{RoomAllow, RoomGuestAccess, SpaceRules};
+use super::access::{KnownRules, RoomAllow, RoomGuestAccess};
 use super::spaces::{SpaceDetails, SpaceEdit};
 use crate::model::RoomPower;
 use crate::rt::{self, JoinHandle};
@@ -911,9 +911,9 @@ pub struct RoomDetails {
     /// The spaces whose members the join rule lets in (or let in: a rule that does not
     /// use the list may keep it).
     pub allow: RoomAllow,
-    /// Which rules with spaces the room's version knows; `None` for a version that is
-    /// not known.
-    pub space_rules: Option<SpaceRules>,
+    /// Which of the later rules the room's version knows; `None` for a version that is not
+    /// known.
+    pub known_rules: Option<KnownRules>,
     pub history_visibility: Option<RoomHistory>,
     pub canonical_alias: Option<String>,
     pub alt_aliases: Vec<String>,
@@ -3073,7 +3073,7 @@ async fn head(
         low_priority: room.is_low_priority(),
         notify,
         join_rule: room.join_rule().map(RoomJoinRule::from),
-        space_rules: room.version().as_ref().and_then(SpaceRules::of),
+        known_rules: room.version().as_ref().and_then(KnownRules::of),
         history_visibility: joined.then(|| RoomHistory::from(room.history_visibility_or_default())),
         canonical_alias,
         alt_aliases,
@@ -6309,7 +6309,7 @@ pub(super) mod tests {
             })
             .await;
             assert_eq!(before.allow, RoomAllow::default());
-            assert!(before.space_rules.is_some_and(|rules| rules.restricted));
+            assert!(before.known_rules.is_some_and(|rules| rules.restricted));
             alice.manage(ManageCmd::SetJoinRule {
                 room_id: room_id.clone(),
                 rule: RoomJoinRule::Restricted,

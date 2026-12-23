@@ -79,19 +79,21 @@ impl RoomGuestAccess {
     }
 }
 
-/// Which join rules with spaces the version of a room knows, as ruma's rules for the
-/// room versions have it.
+/// Which of the later join rules the version of a room knows, as ruma's rules for the room
+/// versions have it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SpaceRules {
+pub struct KnownRules {
+    pub knock: bool,
     pub restricted: bool,
     pub knock_restricted: bool,
 }
 
-impl SpaceRules {
+impl KnownRules {
     /// `None` for a version ruma does not know.
     pub fn of(version: &RoomVersionId) -> Option<Self> {
         let rules = version.rules()?.authorization;
         Some(Self {
+            knock: rules.knocking,
             restricted: rules.restricted_join_rule,
             knock_restricted: rules.knock_restricted_join_rule,
         })
@@ -439,18 +441,20 @@ mod tests {
     }
 
     #[test]
-    fn the_join_rules_with_spaces_come_with_the_room_versions_ruma_says() {
+    fn the_later_join_rules_come_with_the_room_versions_ruma_says() {
         let of = |version: &str| {
-            let rules = SpaceRules::of(&RoomVersionId::try_from(version).unwrap())?;
-            Some((rules.restricted, rules.knock_restricted))
+            let rules = KnownRules::of(&RoomVersionId::try_from(version).unwrap())?;
+            Some((rules.knock, rules.restricted, rules.knock_restricted))
         };
-        assert_eq!(of("1"), Some((false, false)));
-        // The words "needs room version 8 or newer" and "10 or newer" depend on these.
-        assert_eq!(of("7"), Some((false, false)));
-        assert_eq!(of("8"), Some((true, false)));
-        assert_eq!(of("9"), Some((true, false)));
-        assert_eq!(of("10"), Some((true, true)));
-        assert_eq!(of("12"), Some((true, true)));
+        assert_eq!(of("1"), Some((false, false, false)));
+        // The words "needs room version 7 or newer", "8 or newer" and "10 or newer" depend
+        // on these.
+        assert_eq!(of("6"), Some((false, false, false)));
+        assert_eq!(of("7"), Some((true, false, false)));
+        assert_eq!(of("8"), Some((true, true, false)));
+        assert_eq!(of("9"), Some((true, true, false)));
+        assert_eq!(of("10"), Some((true, true, true)));
+        assert_eq!(of("12"), Some((true, true, true)));
         assert_eq!(of("org.example.custom"), None);
     }
 

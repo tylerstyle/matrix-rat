@@ -7712,7 +7712,8 @@ mod tests {
     fn open_to_change() -> RoomDetails {
         RoomDetails {
             join_rule: Some(RoomJoinRule::Invite),
-            space_rules: Some(crate::matrix::SpaceRules {
+            known_rules: Some(crate::matrix::KnownRules {
+                knock: true,
                 restricted: true,
                 knock_restricted: true,
             }),
@@ -8257,8 +8258,9 @@ mod tests {
         app.on_matrix(MatrixEvent::Spaces(vec![space(CHEESE, "Cheese", 0)]));
         let version = |rules: Option<(bool, bool)>| {
             let mut details = open_to_change();
-            details.space_rules =
-                rules.map(|(restricted, knock_restricted)| crate::matrix::SpaceRules {
+            details.known_rules =
+                rules.map(|(restricted, knock_restricted)| crate::matrix::KnownRules {
+                    knock: restricted,
                     restricted,
                     knock_restricted,
                 });
@@ -8268,6 +8270,7 @@ mod tests {
         select(&mut app, InfoRow::Setting(RoomSetting::JoinRule));
         app.on_event(key(KeyCode::Enter));
         let text = screen(&mut app, &mut terminal);
+        find(&text, "Knock to join · needs room version 7 or newer");
         find(&text, "Members of a space · needs room version 8 or newer");
         find(
             &text,
@@ -8388,7 +8391,8 @@ mod tests {
             details.join_rule = Some(RoomJoinRule::KnockRestricted);
             details.allow.spaces = vec![allowed("!theirs:example.org", None)];
             details.allow.others = 2;
-            details.space_rules = Some(crate::matrix::SpaceRules {
+            details.known_rules = Some(crate::matrix::KnownRules {
+                knock: true,
                 restricted: false,
                 knock_restricted: false,
             });
