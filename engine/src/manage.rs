@@ -1014,14 +1014,19 @@ pub fn space_choices(
 }
 
 /// Brings the choices up to date with the room's list, changed by someone else while the
-/// user chooses. What the user ticked or unticked stays so.
+/// user chooses. What the user ticked or unticked stays so, and so does a name as the room
+/// list has it; one not known until now is filled in.
 fn follow_allow(rows: &mut Vec<SpaceChoice>, allow: &RoomAllow) {
     for row in rows.iter_mut() {
-        let is = allow.spaces.iter().any(|space| space.id == row.id);
+        let theirs = allow.spaces.iter().find(|space| space.id == row.id);
+        let is = theirs.is_some();
         if row.on == row.was {
             row.on = is;
         }
         row.was = is;
+        if row.name.is_none() {
+            row.name = theirs.and_then(|space| space.name.clone());
+        }
     }
     for space in &allow.spaces {
         if !rows.iter().any(|row| row.id == space.id) {
@@ -4102,6 +4107,17 @@ mod tests {
                 row("!c", Some("C"), true, false),
                 row("!d", Some("D"), true, true),
                 row("!e", None, true, true),
+            ]
+        );
+        // The user gets into E: its name is known from now on. D is called as the room list
+        // calls it, whatever the room says.
+        allow.spaces = vec![allowed("!d", Some("Other")), allowed("!e", Some("E"))];
+        follow_allow(&mut rows, &allow);
+        assert_eq!(
+            shown(&rows)[3..],
+            [
+                row("!d", Some("D"), true, true),
+                row("!e", Some("E"), true, true),
             ]
         );
     }

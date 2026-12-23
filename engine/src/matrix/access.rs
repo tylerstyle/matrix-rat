@@ -67,15 +67,13 @@ impl RoomGuestAccess {
 
     /// From the content of the room's `m.room.guest_access`.
     fn from_content(content: &str) -> Option<Self> {
-        let content: Value = serde_json::from_str(content).ok()?;
-        Some(
-            match content.as_object()?.get("guest_access").map(Value::as_str) {
-                // An event that was redacted says nothing.
-                None | Some(Some("forbidden")) => Self::Forbidden,
-                Some(Some("can_join")) => Self::CanJoin,
-                Some(_) => Self::Custom,
-            },
-        )
+        let content = object(content).ok()?;
+        Some(match content.get("guest_access").map(Value::as_str) {
+            // An event that was redacted says nothing.
+            None | Some(Some("forbidden")) => Self::Forbidden,
+            Some(Some("can_join")) => Self::CanJoin,
+            Some(_) => Self::Custom,
+        })
     }
 }
 
@@ -621,6 +619,13 @@ mod tests {
             assert_eq!(read(odd), Some(RoomGuestAccess::Custom), "{odd}");
         }
         assert_eq!(read("[]"), None);
+        // One byte more than is looked at, and one that just fits.
+        let long = |len: usize| {
+            let (start, end) = (r#"{"guest_access":"can_join","x":""#, r#""}"#);
+            format!("{start}{}{end}", "x".repeat(len - start.len() - end.len()))
+        };
+        assert_eq!(read(&long(MAX_JSON)), Some(RoomGuestAccess::CanJoin));
+        assert_eq!(read(&long(MAX_JSON + 1)), None);
     }
 
     /// The room of a client whose server first asks `answer`.
