@@ -1,0 +1,34 @@
+---
+source: engine/src/ui/jumbo/tests.rs
+expression: watched.draw()
+---
+ ☰ B ² D ⁵ O ¹²
+╭ 2 #rust ─────╮
+│  ship it?   ││
+│             ││
+│● bob  12:00 ││
+│  🎉▒▒▒▒     ┃│
+│  ▒▒▒▒▒▒     ┃│
+│  ▒▒▒▒▒▒     ┃│
+│· 👍🏽▒▒🇩🇪▒▒   ┃│
+│  ▒▒▒▒▒▒▒▒   ┃│
+│  (edited)   ┃│
+│   👍 2      ┃│
+│             ┃│
+│● alice      ┃│
+│  👨‍👩‍👧‍👦 🦄 ❤ 🎉 ┃│
+│  🎉         ┃│
+│             ┃│
+│● you  12:00 ┃│
+│  ┃ alice: 🎉┃│
+│  🎉🎉🎉     ┃│
+│  ◌ sending  ┃│
+│             ┃│
+│● carol      ┃│
+│  🎉 is what ┃│
+│  I say      ┃│
+╰ carol is typi╯
+╭ 3 Message ───╮
+│ Type … 📎 🙂 │
+╰──────────────╯
+ ● demo data

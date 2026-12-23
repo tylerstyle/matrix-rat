@@ -7,10 +7,10 @@ use std::path::Path;
 
 use super::{Audio, Facts, Recording, Report, Summary, unbound};
 use crate::config::{Config, ImageMode};
-use crate::images::Graphics;
 use crate::keymap::Keymap;
 use crate::matrix::SecretStoreMode;
 use crate::notify::NotifyMode;
+use crate::shell::terminal::Asked;
 
 impl Audio {
     /// From the setting, with this process's `PATH`.
@@ -79,11 +79,11 @@ fn read_config(file: &Path) -> (Config, bool) {
 }
 
 /// The facts for the command line: the environment, the config, and what the terminal
-/// answered (`asked`: the keyboard protocol and pictures; `None` if it was not asked).
+/// answered (`asked`; `None` if it was not asked).
 fn command_line_facts(
     config: &Config,
     config_broken: bool,
-    asked: Option<(bool, Graphics)>,
+    asked: Option<Asked>,
     size: Option<(u16, u16)>,
     last_crash: Option<crate::crash::CrashNote>,
 ) -> Facts {
@@ -100,11 +100,12 @@ fn command_line_facts(
     .any(|name| crate::theme::Theme::builtin(name).is_none());
     Facts {
         size,
-        keyboard_enhanced: asked.map(|(keyboard, _)| keyboard),
+        keyboard_enhanced: asked.map(|asked| asked.keyboard_enhanced),
         focus_reports: None,
         mouse: config.mouse,
         image_mode: config.images,
-        graphics: asked.map(|(_, graphics)| graphics),
+        graphics: asked.map(|asked| asked.graphics),
+        text_sizing: asked.map(|asked| asked.text_sizing),
         notifications: config.notifications,
         do_not_disturb: config.do_not_disturb,
         secret_store: config.secret_store,
@@ -157,6 +158,7 @@ impl Facts {
             mouse: true,
             image_mode: ImageMode::Auto,
             graphics: None,
+            text_sizing: None,
             placeholders_broken: crate::images::placeholders_broken(),
             notifications: NotifyMode::Auto,
             do_not_disturb: false,

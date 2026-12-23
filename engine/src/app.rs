@@ -845,6 +845,8 @@ pub struct App {
     pub(crate) date_style: crate::dates::DateStyle,
     /// User-selected skin tone applied live to quick reactions, recent emoji, and the grid.
     pub(crate) skin_tone: crate::emoji::SkinTone,
+    /// The setting "Big emoji": see `ui::jumbo`.
+    pub(crate) big_emoji: bool,
     /// Optional validated `quick_reactions` override from `config.toml` (`None` = default 7).
     pub(crate) quick_reactions_config: Option<Vec<String>>,
     /// Today, as the dates and the day lines were last laid out with; looked at again
@@ -1030,6 +1032,8 @@ pub struct App {
     /// overlay (`#backdrop`), populated during [`crate::ui::draw`] on `Platform::Browser`
     /// (always empty on the terminal).
     pub(crate) backdrop_dim: Vec<crate::ui::BackdropRect>,
+    /// The big emoji of the frame (see `ui::jumbo`).
+    pub(crate) jumbo: crate::ui::jumbo::Jumbo,
     /// Strictly disjoint cell rectangles punched out of `#avatars` via CSS
     /// `clip-path: path(evenodd, ...)` around non-dimming overlays (context menu,
     /// Quick-React Pill, completion popup, timeline corner pills) on `Platform::Browser`
@@ -1111,6 +1115,7 @@ impl std::fmt::Debug for App {
                 "skin_tone_set",
                 &(self.skin_tone != crate::emoji::SkinTone::Default),
             )
+            .field("big_emoji", &self.big_emoji)
             .field(
                 "quick_reactions_custom",
                 &self.quick_reactions_config.is_some(),
@@ -1277,6 +1282,7 @@ impl App {
         app.link_previews = config.link_previews;
         app.date_style = config.date_style;
         app.skin_tone = config.skin_tone;
+        app.big_emoji = config.big_emoji;
         app.quick_reactions_config = config.quick_reactions.clone();
         app.phone_enter = config.phone_enter;
         app.text_size = config
@@ -1440,6 +1446,7 @@ impl App {
             link_previews: crate::config::LinkPreviews::Off,
             date_style: crate::dates::DateStyle::DayMonth,
             skin_tone: crate::emoji::SkinTone::Default,
+            big_emoji: true,
             quick_reactions_config: None,
             today: crate::dates::Clock::System.today(),
             date_clock: crate::dates::Clock::System,
@@ -1533,6 +1540,7 @@ impl App {
             video: Default::default(),
             video_bottom_rows: 0,
             backdrop_dim: Vec::new(),
+            jumbo: Default::default(),
             overlay_cutouts: Vec::new(),
             notes: Default::default(),
             collect: Default::default(),
@@ -1824,6 +1832,12 @@ impl App {
     /// protocol), for the doctor's report.
     pub fn set_keyboard_enhanced(&mut self, enhanced: bool) {
         self.found.keyboard_enhanced = Some(enhanced);
+    }
+
+    /// Whether the terminal draws text larger (kitty's text sizing protocol), as it
+    /// answered at start: messages of a few emoji are drawn big there (see `ui::jumbo`).
+    pub fn set_text_sizing(&mut self, sizing: bool) {
+        self.found.text_sizing = Some(sizing);
     }
 
     /// Sets the sanitized optional preview commit hash (trimmed, ASCII
@@ -2191,6 +2205,12 @@ impl App {
     /// always empty on the terminal or when no dimming overlay is open).
     pub fn backdrop_dim(&self) -> &[crate::ui::BackdropRect] {
         &self.backdrop_dim
+    }
+
+    /// The big emoji the browser's page draws over the grid, as of the last frame (empty
+    /// in the terminal).
+    pub fn jumbo_placements(&self) -> &[crate::ui::JumboPlacement] {
+        self.jumbo.placements()
     }
 
     /// Strictly disjoint grid cell rectangles cut out of `#avatars` around non-dimming
@@ -2837,6 +2857,7 @@ impl App {
             Setting::LinkPreviews => self.link_previews.label().to_owned(),
             Setting::DateStyle => self.date_style.label().to_owned(),
             Setting::SkinTone => self.skin_tone.label().to_owned(),
+            Setting::BigEmoji => switch(self.big_emoji),
             Setting::PhoneEnter => self.phone_enter.label().to_owned(),
             Setting::Mouse => switch(self.mouse),
             Setting::EscClosesChat => switch(self.esc_closes_chat),
@@ -3022,6 +3043,12 @@ impl App {
             Setting::SkinTone => {
                 self.skin_tone = self.skin_tone.step(if delta < 0 { -1 } else { 1 });
                 self.save_setting("skin_tone", self.skin_tone.name());
+            }
+            Setting::BigEmoji => {
+                self.big_emoji = !self.big_emoji;
+                // The rows are laid out with it (see `Lay::big`), so they follow by
+                // themselves.
+                self.save_setting("big_emoji", self.big_emoji);
             }
             Setting::RoomPreviews => {
                 self.room_previews = !self.room_previews;
@@ -6623,6 +6650,7 @@ impl App {
                             | Setting::LinkPreviews
                             | Setting::DateStyle
                             | Setting::SkinTone
+                            | Setting::BigEmoji
                             | Setting::PhoneEnter
                             | Setting::Mouse
                             | Setting::EscClosesChat
@@ -13635,6 +13663,16 @@ mod tests {
             assert_eq!(app.skin_tone, SkinTone::Default);
             assert_eq!(Config::load(&file).unwrap().skin_tone, SkinTone::Default);
         }
+        // Big emoji: on, off, on again.
+        app.on_event(key(KeyCode::Down));
+        assert!(app.big_emoji);
+        app.on_event(key(KeyCode::Enter));
+        assert!(!app.big_emoji);
+        assert_eq!(app.setting_value(Setting::BigEmoji), "off");
+        assert!(!Config::load(&file).unwrap().big_emoji);
+        app.on_event(key(KeyCode::Char(' ')));
+        assert!(app.big_emoji);
+        assert!(Config::load(&file).unwrap().big_emoji);
         app.on_event(key(KeyCode::Down));
         app.on_event(key(KeyCode::Enter));
         assert!(!app.mouse);
@@ -16056,6 +16094,7 @@ mod tests {
             "Hush",
             "secret_recent",
             "🐙",
+            "🦄",
             "MediumDark",
             "LEHV6nWB2yk8pyo0adR*.7kCMdnj",
         ];
@@ -16167,7 +16206,13 @@ mod tests {
                 "@bob:example.org",
                 "needle in the haystack",
             ),
+            // One that is drawn big.
+            Message {
+                html: None,
+                ..message("unicorns", "Alice Hidden", "@alice:example.org", "🦄🦄")
+            },
         ];
+        app.set_text_sizing(true);
         // A picture on its way, with the blurred preview its sender gave.
         room.messages[1].image = Some(crate::model::ImageInfo {
             name: "needle.png".into(),

@@ -891,6 +891,7 @@ impl App {
             | Setting::LinkPreviews
             | Setting::DateStyle
             | Setting::SkinTone
+            | Setting::BigEmoji
             | Setting::Mouse
             | Setting::EscClosesChat
             | Setting::PhoneEnter

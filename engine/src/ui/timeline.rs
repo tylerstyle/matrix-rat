@@ -9,11 +9,13 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState};
 
 use super::hit::{Button, HitId};
+use super::jumbo;
 use crate::action::Action;
 use crate::action::Pane;
 use crate::app::App;
 use std::collections::BTreeSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::Arc;
 
 use crate::config::LinkPreviews;
 use crate::dates::Dates;
@@ -40,6 +42,8 @@ pub struct Row {
     hits: Vec<(u16, u16, HitId)>,
     /// Set if the row is kept free for a picture.
     image: Option<ImageRow>,
+    /// Set if the row is kept free for big emoji.
+    big: Option<BigRow>,
     /// Cells of the row that custom emoji pictures are painted over.
     emotes: Vec<EmoteSpot>,
     /// What of a voice or audio message the row shows, which looks different while
@@ -88,6 +92,7 @@ impl std::fmt::Debug for Row {
             .field("source", &self.source)
             .field("hits", &self.hits)
             .field("image", &self.image)
+            .field("big", &self.big)
             .field("emotes", &self.emotes.len())
             .field("audio", &self.audio)
             .field("free", &self.free)
@@ -125,6 +130,15 @@ struct ImageRow {
     rows: u16,
 }
 
+/// One row of the space the emoji of a message drawn big take (see [`super::jumbo`]).
+#[derive(Debug, Clone)]
+#[cfg_attr(test, derive(PartialEq))]
+struct BigRow {
+    /// Which row of the block, from its top.
+    row: u16,
+    block: Arc<jumbo::Block>,
+}
+
 impl Row {
     fn plain(line: Line<'static>, msg: Option<usize>) -> Self {
         Self {
@@ -133,6 +147,7 @@ impl Row {
             source: 0,
             hits: Vec::new(),
             image: None,
+            big: None,
             emotes: Vec::new(),
             audio: None,
             free: Free::End,
@@ -399,6 +414,45 @@ fn deleted_rows(i: usize, message: &Message, repeated_shield: bool, lay: &Lay) -
     rows
 }
 
+/// The rows of a message drawn big: blank, as wide as the emoji of `block`, which are
+/// drawn over them at the end of the frame (see [`jumbo`]). What is shown after a
+/// message's text goes beside the last one, or on rows of its own.
+fn big_rows(i: usize, block: jumbo::Block, parts: Vec<(String, Role)>, lay: &Lay) -> Vec<Row> {
+    let Lay {
+        max_width,
+        body_width,
+        theme,
+        ..
+    } = *lay;
+    let block = Arc::new(block);
+    let cols = usize::from(block.cols());
+    let mut rows: Vec<Row> = (0..block.rows())
+        .map(|row| Row {
+            big: Some(BigRow {
+                row,
+                block: Arc::clone(&block),
+            }),
+            ..Row::plain(
+                Line::from(vec![Span::raw(INDENT), Span::raw(" ".repeat(cols))]),
+                Some(i),
+            )
+        })
+        .collect();
+    if parts.is_empty() {
+        return rows;
+    }
+    if INDENT.len() + cols + 1 + marker_width(&parts) <= max_width
+        && let Some(last) = rows.last_mut()
+    {
+        push_marker(&mut last.line.spans, parts, |role| theme.style(role));
+    } else {
+        for line in marker_lines(parts, body_width, |role| theme.style(role)) {
+            rows.push(Row::plain(line, Some(i)));
+        }
+    }
+    rows
+}
+
 /// What a row of the sound's message shows while it loads or plays, in `width`
 /// columns (`full`: those of a row without a read marker); `None` where the row stays
 /// as it is. A name too long for the first row goes on over the rows the first line
@@ -551,6 +605,7 @@ fn preview_rows(preview: &Preview, msg: usize, body_width: usize, theme: &Theme)
         source: msg,
         hits: Vec::new(),
         image: None,
+        big: None,
         emotes: Vec::new(),
         audio: None,
         free: Free::End,
@@ -651,6 +706,8 @@ struct Lay<'a> {
     /// are made from them and the day of each message. `None`: the worker's day labels,
     /// and no dates (tests that are not about them).
     dates: Option<Dates>,
+    /// What can be drawn big here: a message of a few emoji takes more rows then.
+    big: jumbo::Support,
 }
 
 impl<'a> Lay<'a> {
@@ -676,7 +733,13 @@ impl<'a> Lay<'a> {
             emotes,
             way_back: false,
             dates: None,
+            big: jumbo::Support::default(),
         }
+    }
+
+    /// The same, with messages of a few emoji drawn big where `big` says they can be.
+    fn with_big(self, big: jumbo::Support) -> Self {
+        Self { big, ..self }
     }
 
     /// The same, with the dates beside the times and the day lines of `dates`.
@@ -802,6 +865,7 @@ fn message_rows(i: usize, message: &Message, before: Before, lay: &Lay, out: &mu
         emotes,
         way_back,
         dates,
+        big,
     } = *lay;
     let Layout {
         rows,
@@ -973,6 +1037,7 @@ fn message_rows(i: usize, message: &Message, before: Before, lay: &Lay, out: &mu
                 source: i,
                 hits,
                 image: None,
+                big: None,
                 emotes: Vec::new(),
                 audio: None,
                 free: Free::End,
@@ -1014,6 +1079,7 @@ fn message_rows(i: usize, message: &Message, before: Before, lay: &Lay, out: &mu
                                     cols: *cols,
                                     rows: *count,
                                 }),
+                                big: None,
                                 emotes: Vec::new(),
                                 audio: None,
                                 free: Free::End,
@@ -1033,6 +1099,7 @@ fn message_rows(i: usize, message: &Message, before: Before, lay: &Lay, out: &mu
                             // Clicking tries again, through the viewer.
                             hits: vec![(start, end, HitId::Image(i))],
                             image: None,
+                            big: None,
                             emotes: Vec::new(),
                             audio: None,
                             free: Free::End,
@@ -1111,7 +1178,11 @@ fn message_rows(i: usize, message: &Message, before: Before, lay: &Lay, out: &mu
                     }
                 }
             }
-            let mut wrapped = if text_wanted {
+            let mut wrapped = if let Some(block) = jumbo::Block::of(message, &rich, big, body_width)
+            {
+                rows.extend(big_rows(i, block, marker(message, repeated_shield), lay));
+                Vec::new()
+            } else if text_wanted {
                 rich::wrap(&rich, body_width)
             } else {
                 // A picture without a caption; a marker still gets its row.
@@ -1260,6 +1331,7 @@ fn message_rows(i: usize, message: &Message, before: Before, lay: &Lay, out: &mu
                     source: i,
                     hits,
                     image: None,
+                    big: None,
                     emotes: spots,
                     audio,
                     free,
@@ -1322,6 +1394,7 @@ fn message_rows(i: usize, message: &Message, before: Before, lay: &Lay, out: &mu
                     source: i,
                     hits: std::mem::take(&mut hits),
                     image: None,
+                    big: None,
                     emotes: std::mem::take(&mut spots),
                     audio: None,
                     free: Free::End,
@@ -1365,6 +1438,7 @@ fn message_rows(i: usize, message: &Message, before: Before, lay: &Lay, out: &mu
                 source: i,
                 hits,
                 image: None,
+                big: None,
                 emotes: spots,
                 audio: None,
                 free: Free::End,
@@ -1433,6 +1507,7 @@ fn thread_row(thread: &ThreadSummary, msg: usize, body_width: usize, theme: &The
         source: msg,
         hits: vec![(start, start + used as u16, HitId::Thread(msg))],
         image: None,
+        big: None,
         emotes: Vec::new(),
         audio: None,
         free: Free::End,
@@ -1560,6 +1635,7 @@ fn push_poll_rows(
                 source: i,
                 hits,
                 image: None,
+                big: None,
                 emotes: Vec::new(),
                 audio: None,
                 free: Free::End,
@@ -1726,6 +1802,8 @@ struct RowKey {
     way_back: bool,
     /// The style of the dates beside the times, and today: changes at midnight.
     dates: Dates,
+    /// Whether messages of a few emoji are drawn big: the setting, and what can.
+    big: jumbo::Support,
 }
 
 /// Hand-written: the room's id and the theme's name stay out of logs.
@@ -1742,6 +1820,7 @@ impl std::fmt::Debug for RowKey {
             .field("notes", &self.notes)
             .field("way_back", &self.way_back)
             .field("dates", &self.dates)
+            .field("big", &self.big)
             .finish_non_exhaustive()
     }
 }
@@ -2298,6 +2377,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup: Option<Rect>) {
         notes: app.notes().rev,
         way_back: room.lineage.predecessor.is_some(),
         dates: app.dates(),
+        big: jumbo::Support::of(app),
     };
     let previous = app.row_cache.take();
     let mut cache = match previous {
@@ -2325,7 +2405,8 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup: Option<Rect>) {
                 Some(&view),
                 &emote_view,
             )
-            .with_dates(key.dates);
+            .with_dates(key.dates)
+            .with_big(key.big);
             // Transcripts and translations go under their messages.
             let notes = memo::NoteView {
                 notes: app.notes(),
@@ -2600,6 +2681,28 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup: Option<Rect>) {
             };
             super::image::draw_inline(frame, &mut app.images, theme, inline);
         }
+        n += count;
+    }
+    // Big emoji: their cells are kept here, and drawn at the end of the frame, when it is
+    // known what lies over them (see `jumbo`).
+    let mut n = top;
+    while n < last_visible {
+        let Some(big) = &rows[n].big else {
+            n += 1;
+            continue;
+        };
+        let source = rows[n].source;
+        let count = rows[n..last_visible]
+            .iter()
+            .take_while(|row| row.source == source && row.big.is_some())
+            .count();
+        let rect = Rect::new(
+            content.x + indent,
+            content.y + pad + (n - top) as u16,
+            big.block.cols().min(content.width.saturating_sub(indent)),
+            count as u16,
+        );
+        app.jumbo.put(frame.buffer_mut(), rect, big.row, &big.block);
         n += count;
     }
     // Custom emoji pictures, over the two cells kept for each. Until one can be drawn

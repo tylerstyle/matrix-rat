@@ -50,6 +50,7 @@ use crate::model::{
 };
 use crate::notes::{Note, NoteKind, NoteState, Notes};
 use crate::previews::Preview;
+use crate::ui::jumbo;
 
 /// What all messages of a room are laid out with alike: when any of it changes, no
 /// rows are kept.
@@ -67,6 +68,8 @@ struct Shared {
     /// The style of the dates beside the times, and today: at midnight a message of
     /// today's is one of yesterday's, and its day line says so (see `crate::dates`).
     dates: Option<Dates>,
+    /// Whether messages of a few emoji are drawn big.
+    big: jumbo::Support,
 }
 
 /// The notes, and which of them are of their message as it is now.
@@ -134,6 +137,7 @@ pub(super) fn lay_out(
         direct: room.kind == RoomKind::Person,
         way_back: lay.way_back,
         dates: lay.dates,
+        big: lay.big,
     };
     let (mut old, keys, mut out) = match previous {
         Some(cache) if cache.memo.shared == shared => {
@@ -403,12 +407,13 @@ fn hash_inputs(
     // here.
     let Lay {
         // In `Shared`: the width, the theme (the text style is the theme's), whether
-        // the room leads back to an older one, and the dates.
+        // the room leads back to an older one, the dates, and what is drawn big.
         max_width: _,
         theme: _,
         text_style: _,
         way_back: _,
         dates: _,
+        big: _,
         // The width less the indent: where a picture goes depends on it.
         body_width,
         revealed,
@@ -912,6 +917,8 @@ mod tests {
         read_markers: bool,
         /// The style of the dates beside the times, and today.
         dates: Option<Dates>,
+        /// What is drawn big.
+        big: jumbo::Support,
         /// The last layout.
         cache: Option<RowCache>,
     }
@@ -935,6 +942,7 @@ mod tests {
                 stale_translations: false,
                 read_markers: true,
                 dates: None,
+                big: jumbo::Support::all(),
                 cache: None,
             }
         }
@@ -972,6 +980,7 @@ mod tests {
                 &self.room,
                 &Lay {
                     dates: self.dates,
+                    big: self.big,
                     ..Lay::new(
                         self.width,
                         &self.theme,
@@ -1004,6 +1013,7 @@ mod tests {
             let (previews, emotes) = (self.preview_view(), self.emote_view());
             let lay = Lay {
                 dates: self.dates,
+                big: self.big,
                 ..Lay::new(
                     self.width,
                     &self.theme,
@@ -1086,12 +1096,13 @@ mod tests {
         let shown = |row: Option<&Row>| {
             row.map_or("(none)".to_owned(), |row| {
                 format!(
-                    "{:?} msg {:?} source {} hits {:?} image {:?} emotes {} audio {:?}",
+                    "{:?} msg {:?} source {} hits {:?} image {:?} big {:?} emotes {} audio {:?}",
                     row.line.to_string(),
                     row.msg,
                     row.source,
                     row.hits,
                     row.image,
+                    row.big,
                     row.emotes.len(),
                     row.audio
                 )
@@ -1605,6 +1616,46 @@ mod tests {
         assert_eq!(world.step("a spoiler shown"), n - 1);
     }
 
+    /// A message of a few emoji takes more rows where they are drawn big: from its text,
+    /// the setting and what can draw them, and for custom emoji from their pictures.
+    #[test]
+    fn big_emoji_lay_out_what_they_change() {
+        let custom = format!("<img data-mx-emoticon src=\"{BLOB}\" alt=\":blob:\">");
+        let mut messages = vec![message("t", "bob", "text"), message("e", "bob", "🎉")];
+        messages.push(Message {
+            html: Some(custom),
+            ..message("c", "bob", ":blob:")
+        });
+        let mut world = World::new(messages);
+        let big_rows = |world: &World| -> Vec<usize> {
+            let rows = &world.cache.as_ref().unwrap().rows;
+            (0..world.len())
+                .map(|i| {
+                    let of = |row: &&Row| row.source == i && row.big.is_some();
+                    rows.iter().filter(of).count()
+                })
+                .collect()
+        };
+        world.step("first");
+        assert_eq!(big_rows(&world), [0, 3, 0]);
+        // The picture arrives: only its message is laid out again.
+        world.emoji_arrives(BLOB);
+        assert_eq!(world.step("the picture"), 2);
+        assert_eq!(big_rows(&world), [0, 3, 3]);
+        // Edited: judged by its newest text.
+        world.at("t").body = "🎉🎉🎉".into();
+        world.at("e").body = "🎉 or not".into();
+        assert_eq!(world.step("two edits"), 1);
+        assert_eq!(big_rows(&world), [2, 0, 3]);
+        assert_eq!(world.step("the same"), 3);
+        world.big = jumbo::Support::pictures_only();
+        assert_eq!(world.step("a terminal with pictures only"), 0);
+        assert_eq!(big_rows(&world), [0, 0, 3]);
+        world.big = jumbo::Support::default();
+        world.step("the setting is off");
+        assert_eq!(big_rows(&world), [0, 0, 0]);
+    }
+
     #[test]
     fn notes_lay_out_their_messages() {
         let mut world = World::new(sample());
@@ -1693,7 +1744,7 @@ mod tests {
         let made = *made;
         let len = world.len();
         let i = dice.below(len);
-        let what = dice.below(40);
+        let what = dice.below(41);
         let message = &mut world.room.messages[i];
         let id = message.id.clone();
         match what {
@@ -1938,6 +1989,14 @@ mod tests {
                     ]),
                 });
             }
+            // Drawn big: Unicode emoji, custom ones only, or nothing.
+            39 => {
+                world.big = *dice.pick(&[
+                    jumbo::Support::all(),
+                    jumbo::Support::pictures_only(),
+                    jumbo::Support::default(),
+                ]);
+            }
             // Nothing: the same messages again.
             _ => return "nothing".to_owned(),
         }
@@ -1952,8 +2011,17 @@ mod tests {
             .messages
             .last()
             .map_or("Monday".to_owned(), |m| m.day.clone());
-        match dice.below(6) {
+        match dice.below(8) {
             0 => new.body = format!("look at https://example.org/{made}"),
+            // A few emoji and nothing else: big, where that can be.
+            6 => new.body = "🎉 ".repeat(1 + dice.below(6)),
+            7 => {
+                let emoji = format!(
+                    "<img data-mx-emoticon src=\"{}\" alt=\":e:\">",
+                    dice.pick(&[BLOB, PARTY, "mxc://example.org/wave"])
+                );
+                new.html = Some(emoji.repeat(1 + dice.below(3)));
+            }
             1 => {
                 new.html = Some(format!(
                     "an <img data-mx-emoticon src=\"{}\" alt=\":e:\"> emoji",

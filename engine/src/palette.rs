@@ -453,6 +453,7 @@ pub struct PaletteContext {
     pub link_previews: crate::config::LinkPreviews,
     pub date_style: crate::dates::DateStyle,
     pub skin_tone: crate::emoji::SkinTone,
+    pub big_emoji: bool,
     pub phone_enter: crate::config::PhoneEnter,
     pub text_size: u8,
     pub notifications: bool,
@@ -574,6 +575,7 @@ impl std::fmt::Debug for PaletteContext {
                 "skin_tone_set",
                 &(self.skin_tone != crate::emoji::SkinTone::Default),
             )
+            .field("big_emoji", &self.big_emoji)
             .field("phone_enter", &self.phone_enter)
             .field("text_size", &self.text_size)
             .field("notifications", &self.notifications)
@@ -2736,6 +2738,13 @@ fn collect_settings(ctx: &PaletteContext, out: &mut Vec<Entry>) {
             enabled: true,
         },
         SettingItem {
+            target: Target::Action(Action::Setting(Setting::BigEmoji)),
+            title: Setting::BigEmoji.label(),
+            hint: Some(switch(ctx.big_emoji)),
+            aliases: &["toggle big emoji", "jumbo emoji", "large emoji", "setting"],
+            enabled: true,
+        },
+        SettingItem {
             target: Target::Action(Action::Setting(Setting::Notifications)),
             title: Setting::Notifications.label(),
             hint: Some(
@@ -3123,6 +3132,7 @@ mod tests {
             link_previews: crate::config::LinkPreviews::Off,
             date_style: crate::dates::DateStyle::DayMonth,
             skin_tone: crate::emoji::SkinTone::Default,
+            big_emoji: true,
             phone_enter: crate::config::PhoneEnter::Newline,
             text_size: crate::config::TEXT_SIZE_DEFAULT,
             notifications: true,

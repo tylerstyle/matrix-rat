@@ -98,6 +98,9 @@ pub struct Facts {
     pub image_mode: ImageMode,
     /// How pictures are drawn; `None`: the terminal was not asked.
     pub graphics: Option<Graphics>,
+    /// The terminal draws text larger (kitty's text sizing protocol); `None`: it was not
+    /// asked, or this is the browser, where the page draws big emoji.
+    pub text_sizing: Option<bool>,
     /// A terminal whose kitty placeholders are known not to work.
     pub placeholders_broken: bool,
     pub notifications: NotifyMode,
@@ -259,6 +262,7 @@ impl Facts {
             mouse: true,
             image_mode: ImageMode::Auto,
             graphics: None,
+            text_sizing: None,
             placeholders_broken: false,
             notifications: NotifyMode::Auto,
             do_not_disturb: false,
@@ -732,6 +736,20 @@ fn terminal(facts: &Facts) -> Section {
             "Shift-Enter cannot be told from Enter here; Alt-Enter makes a new line",
         ),
         None => with("Keyboard", "not asked", Level::Note, NOT_ASKED),
+    });
+    lines.push(match facts.text_sizing {
+        Some(true) => fine("Big emoji", "drawn (kitty's text sizing)"),
+        Some(false) => with(
+            "Big emoji",
+            "not drawn",
+            Level::Note,
+            if facts.multiplexer {
+                "tmux, zellij and screen do not pass larger text on"
+            } else {
+                "this terminal does not draw text larger; emoji stay at normal size"
+            },
+        ),
+        None => with("Big emoji", "not asked", Level::Note, NOT_ASKED),
     });
     lines.push(if facts.mouse {
         fine("Mouse", "captured")
@@ -1354,6 +1372,7 @@ pub(crate) fn sample() -> Facts {
             protocol: Some(Protocol::Kitty { compress: true }),
             font: (9, 18),
         }),
+        text_sizing: Some(true),
         placeholders_broken: false,
         notifications: NotifyMode::Auto,
         do_not_disturb: false,
@@ -1791,14 +1810,44 @@ mod tests {
     }
 
     #[test]
+    fn whether_big_emoji_are_drawn_is_said_and_why_not() {
+        let mut facts = kitty_desktop();
+        facts.text_sizing = Some(true);
+        let report = Report::new(&facts);
+        assert_eq!(
+            line(&report, "Big emoji").value,
+            "drawn (kitty's text sizing)"
+        );
+        // Not in this terminal: a note, nothing is missing for it.
+        facts.text_sizing = Some(false);
+        facts.multiplexer = false;
+        let report = Report::new(&facts);
+        let sizing = line(&report, "Big emoji");
+        assert_eq!(
+            (sizing.value.as_str(), sizing.level),
+            ("not drawn", Level::Note)
+        );
+        assert!(sizing.hint.as_deref().unwrap().contains("this terminal"));
+        facts.multiplexer = true;
+        let report = Report::new(&facts);
+        let sizing = line(&report, "Big emoji");
+        assert!(sizing.hint.as_deref().unwrap().contains("tmux"));
+        // The page draws them in the browser.
+        facts.platform = Platform::Browser;
+        assert!(!has_line(&Report::new(&facts), "Big emoji"));
+    }
+
+    #[test]
     fn what_the_terminal_was_not_asked_says_so() {
         let mut facts = kitty_desktop();
         facts.size = None;
         facts.keyboard_enhanced = None;
+        facts.text_sizing = None;
         facts.graphics = None;
         facts.focus_reports = None;
         let report = Report::new(&facts);
         assert_eq!(line(&report, "Keyboard").value, "not asked");
+        assert_eq!(line(&report, "Big emoji").value, "not asked");
         assert_eq!(line(&report, "Shown as").value, "not asked");
         assert_eq!(line(&report, "Size").value, "not known");
         assert!(!has_line(&report, "Cell size"));

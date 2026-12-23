@@ -112,6 +112,9 @@ pub struct Config {
     pub date_style: crate::dates::DateStyle,
     /// User-selected skin tone applied live to quick reactions, recent emoji, and the grid.
     pub skin_tone: crate::emoji::SkinTone,
+    /// Draw a message of one to five emoji and nothing else bigger than text, where the
+    /// terminal can (kitty's text sizing), and in the browser.
+    pub big_emoji: bool,
     /// Optional custom quick-reaction list (1..=7 valid Unicode emoji or `:shortcode:`
     /// entries). `None` uses [`crate::emoji::DEFAULT_QUICK_REACTIONS`].
     #[serde(default, deserialize_with = "deserialize_quick_reactions")]
@@ -213,6 +216,7 @@ impl std::fmt::Debug for Config {
                 "skin_tone_set",
                 &(self.skin_tone != crate::emoji::SkinTone::Default),
             )
+            .field("big_emoji", &self.big_emoji)
             .field("quick_reactions_custom", &self.quick_reactions.is_some())
             .field("phone_enter", &self.phone_enter)
             .field("text_size", &self.text_size)
@@ -400,6 +404,7 @@ impl Default for Config {
             link_previews: LinkPreviews::Off,
             date_style: crate::dates::DateStyle::DayMonth,
             skin_tone: crate::emoji::SkinTone::Default,
+            big_emoji: true,
             quick_reactions: None,
             phone_enter: PhoneEnter::Newline,
             text_size: TEXT_SIZE_DEFAULT,
@@ -1213,6 +1218,17 @@ mod tests {
             assert!(!config.mouse, "{bad}");
         }
         assert!(format!("{:?}", Config::default()).contains("date_style: DayMonth"));
+    }
+
+    #[test]
+    fn big_emoji_are_on_unless_turned_off_and_a_wrong_value_is_named() {
+        assert!(Config::default().big_emoji);
+        assert!(Config::parse("mouse = false").unwrap().big_emoji);
+        assert!(!Config::parse("big_emoji = false").unwrap().big_emoji);
+        let config = Config::parse("big_emoji = \"large\"").unwrap();
+        assert!(config.big_emoji);
+        assert_eq!(config.ignored, vec!["big_emoji".to_owned()]);
+        assert!(format!("{:?}", Config::default()).contains("big_emoji: true"));
     }
 
     #[test]

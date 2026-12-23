@@ -14,14 +14,14 @@ expression: top
 "│ Rooms  │   Link previews         ◂ off ▸                            │       ┃│"
 "│ D  desi│   Date style            ◂ 16 Dec ▸                         │       ┃│"
 "│ N  nixo│   Skin tone             ◂ 👋 Default ▸                     │still …┃│" Hidden by multi-width symbols: [(38, " ")]
-"│ O  off-│ Behaviour                                                  │       ┃│"
+"│ O  off-│   Big emoji             ● on                               │       ┃│"
+"│        │ Behaviour                                                  │       ┃│"
 "│        │   Mouse                 ● on                               │       ┃│"
 "│        │   Esc closes the chat   ● on                               │       ┃│"
 "│        │   Typing notices        ● on                               │       ┃│"
 "│        │   Read receipts         ● on                               │       ┃│"
-"│        │   Read markers          ● on                               │       ┃│"
-"│        │   Search history        ● 3 months                         │ 🐀    ┃│" Hidden by multi-width symbols: [(73, " ")]
-"│        │   Notifications         ○ off                            ▼ │────────╯"
+"│        │   Read markers          ● on                               │ 🐀    ┃│" Hidden by multi-width symbols: [(73, " ")]
+"│        │   Search history        ● 3 months                       ▼ │────────╯"
 "│        │ F3 cycles this, or the active dark/light slot when paired; │────────╮"
 "│        │ themes/ files reload live.                                 │  📎 🙂 │" Hidden by multi-width symbols: [(74, " "), (77, " ")]
 "╰────────╰───────────────── ↑↓ select · ←→ change · Enter · Esc close ╯────────╯"

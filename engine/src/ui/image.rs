@@ -12,8 +12,8 @@ use ratatui_image::sliced::{SignedPosition, SlicedImage, SlicedProtocol};
 use super::hit::HitId;
 use crate::app::{App, ViewerNav};
 use crate::images::{
-    AvatarKind, BrowserAvatarGuard, Encoded, ImageStore, SavedAvatarCell, ViewerContent, fit_cells,
-    human_size,
+    AvatarKind, BrowserAvatarGuard, EMOTE_CELLS, Encoded, ImageStore, SavedAvatarCell,
+    ViewerContent, fit_cells, human_size,
 };
 use crate::model::ImageInfo;
 use crate::text::{truncate, width};
@@ -365,8 +365,9 @@ pub fn draw_avatar(
     }
 }
 
-/// Draws a custom emoji's picture over the two cells kept for it, once it is there.
-/// Until then, and wherever pictures cannot be drawn, the cells stay as they are.
+/// Draws a custom emoji's picture over the cells kept for it (two in a line of text,
+/// more for one drawn big), once it is there. Until then, and wherever pictures cannot be
+/// drawn, the cells stay as they are.
 pub fn draw_emote(
     frame: &mut Frame,
     images: &mut ImageStore,
@@ -378,7 +379,14 @@ pub fn draw_emote(
     // Where its data was painted over in the last frame, a copy does not carry it
     // again: another one does (see `ImageStore::verify`).
     let covered = covered || images.emote_painted_over(area.x, area.y);
-    let Some(encoded) = images.emote(url, covered) else {
+    // One in a line of text is always made for its two cells: where only one of them is
+    // free it is cut, not squeezed.
+    let cells = if area.height > EMOTE_CELLS.1 {
+        (area.width, area.height)
+    } else {
+        EMOTE_CELLS
+    };
+    let Some(encoded) = images.emote(url, cells, covered) else {
         return;
     };
     let pending = !encoded.shown;
@@ -397,7 +405,7 @@ pub fn draw_emote(
         .cell((area.x, area.y))
         .is_some_and(|cell| cell.symbol().starts_with('\x1b'));
     if pending && carries_data {
-        images.sent_emote(url, area.x, area.y);
+        images.sent_emote(url, cells, area.x, area.y);
     }
 }
 

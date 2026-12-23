@@ -20,6 +20,7 @@ pub mod hit;
 mod html_cells;
 mod identity;
 mod image;
+pub(crate) mod jumbo;
 mod keybar;
 mod keybinds;
 mod keywords;
@@ -43,6 +44,7 @@ mod verify;
 pub use composer::Mic;
 #[cfg(test)]
 pub use composer::SYMBOLS;
+pub use jumbo::JumboPlacement;
 pub(crate) use status::sync_status_label;
 #[cfg(test)]
 pub(crate) use status::timeline_open_hint;
@@ -629,6 +631,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             app.hits.add(pill_rect, hit_id);
         }
     }
+    jumbo::settle(frame, app);
     image::verify(frame, app);
 }
 
@@ -5540,7 +5543,7 @@ mod tests {
             // Top view: Theme and Notifications wrap cleanly and keep interactive hit targets.
             let top_menu = SettingsMenu::select_on(Setting::Notifications, false, app.platform);
             app.modal = Some(Modal::Settings(top_menu));
-            let top_v = render(&mut app, width, 38);
+            let top_v = render(&mut app, width, 39);
             assert!(
                 top_v.contains("◂ rat-dark ▸"),
                 "Theme cycle must not truncate at {width} cols:\n{top_v}"

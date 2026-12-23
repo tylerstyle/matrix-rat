@@ -46,6 +46,20 @@ const APPEARANCE_QUERY: &[u8] = b"\x1b[?u\x1b]11;?\x1b\\\x1b[c";
 /// Keyboard-only probe when both graphics and appearance probes are skipped.
 const KEYBOARD_QUERY: &[u8] = b"\x1b[?u\x1b[c";
 
+/// Whether the terminal draws text larger (kitty's text sizing protocol, `OSC 66`),
+/// asked the way its specification says: where is the cursor (`CSI 6 n`) at the start of
+/// the first row, after a blank said to be two cells wide (`w=2`), and after a blank of
+/// twice the size (`s=2`)? Nothing visible is drawn, and the row is erased afterwards.
+///
+/// The cursor is asked for only here, before the event stream exists. (An answer that
+/// came after the deadline would do no harm: crossterm knows the report and keeps it to
+/// itself.)
+const SIZING_QUERY: &[u8] = b"\x1b[H\x1b[6n\x1b]66;w=2; \x07\x1b[6n\x1b]66;s=2; \x07\x1b[6n\
+\x1b[H\x1b[2K";
+
+/// The device attributes request every question ends with.
+const LAST: &[u8] = b"\x1b[c";
+
 /// More than any terminal sends in reply; reading stops there.
 const MAX_REPLY: usize = 4096;
 
@@ -63,6 +77,10 @@ pub struct Reply {
     pub reported_scheme: Option<ColorScheme>,
     /// Colour scheme inferred from `OSC 11` background luminance.
     pub background_scheme: Option<ColorScheme>,
+    /// The terminal draws text larger (`OSC 66` with `s` and `w`): its cursor moved as
+    /// kitty's text sizing protocol says for both. A terminal that only knows the width
+    /// (foot), or reads the sequence without drawing it (Ghostty), does not.
+    pub text_sizing: bool,
     /// The terminal answered the last question, so nothing more is coming.
     pub complete: bool,
 }
@@ -191,6 +209,8 @@ pub fn parse(bytes: &[u8]) -> Reply {
         compression: text.contains("\x1b_Gi=32;OK"),
         ..Reply::default()
     };
+    // Where the cursor was, each time it was asked for.
+    let mut cursor: Vec<(u16, u16)> = Vec::new();
     for (at, _) in text.match_indices("\x1b[") {
         let Some(body) = text.get(at + 2..) else {
             continue;
@@ -226,11 +246,21 @@ pub fn parse(bytes: &[u8]) -> Reply {
             {
                 reply.keyboard_enhanced = true;
             }
+            // Cursor position: CSI row ; column R
+            Some('R') => {
+                let mut numbers = parameters.split(';').map(str::parse::<u16>);
+                if let (Some(Ok(row)), Some(Ok(column)), None) =
+                    (numbers.next(), numbers.next(), numbers.next())
+                {
+                    cursor.push((row, column));
+                }
+            }
             // Device attributes: CSI ? ... c
             Some('c') if parameters.starts_with('?') => reply.complete = true,
             _ => {}
         }
     }
+    reply.text_sizing = sizes_text(&cursor);
     for (at, _) in text.match_indices("\x1b]") {
         let Some(body) = text.get(at + 2..) else {
             continue;
@@ -251,32 +281,59 @@ pub fn parse(bytes: &[u8]) -> Reply {
     reply
 }
 
-/// Asks the terminal on stdin/stdout. `None` if they are not a terminal.
-pub fn ask(timeout: Duration) -> Option<Reply> {
-    ask_bytes(QUERY, timeout)
+/// Whether the three answers to [`SIZING_QUERY`] are those of a terminal that draws text
+/// larger: the cursor stayed in its row and moved by two cells each time. Fewer answers,
+/// or more (a key like `Shift-F3` sends the same bytes), are no answer.
+fn sizes_text(cursor: &[(u16, u16)]) -> bool {
+    let &[(row, before), (row_wide, wide), (row_large, large)] = cursor else {
+        return false;
+    };
+    row == row_wide
+        && row == row_large
+        && before.checked_add(2) == Some(wide)
+        && wide.checked_add(2) == Some(large)
+}
+
+/// Asks the terminal on stdin/stdout. `None` if they are not a terminal. `sizing`, here
+/// and below: also whether it draws text larger ([`Reply::text_sizing`]), in the same
+/// round trip.
+pub fn ask(sizing: bool, timeout: Duration) -> Option<Reply> {
+    ask_bytes(QUERY, sizing, timeout)
 }
 
 /// Asks only about kitty graphics and cell size (used when the portal already
 /// supplied the initial dark/light scheme). `None` if not a terminal.
-pub fn ask_graphics(timeout: Duration) -> Option<Reply> {
-    ask_bytes(GRAPHICS_QUERY, timeout)
+pub fn ask_graphics(sizing: bool, timeout: Duration) -> Option<Reply> {
+    ask_bytes(GRAPHICS_QUERY, sizing, timeout)
 }
 
 /// Asks only for keyboard + colour scheme / background (`CSI ? u` + `OSC 11`). `None` if not a tty.
-pub fn ask_appearance(timeout: Duration) -> Option<Reply> {
-    ask_bytes(APPEARANCE_QUERY, timeout)
+pub fn ask_appearance(sizing: bool, timeout: Duration) -> Option<Reply> {
+    ask_bytes(APPEARANCE_QUERY, sizing, timeout)
 }
 
 /// Asks only for the kitty keyboard protocol (`CSI ? u`). `None` if not a tty.
-pub fn ask_keyboard(timeout: Duration) -> Option<Reply> {
-    ask_bytes(KEYBOARD_QUERY, timeout)
+pub fn ask_keyboard(sizing: bool, timeout: Duration) -> Option<Reply> {
+    ask_bytes(KEYBOARD_QUERY, sizing, timeout)
 }
 
-fn ask_bytes(request: &[u8], timeout: Duration) -> Option<Reply> {
+/// `request` with [`SIZING_QUERY`] before its last question, whose answer says that the
+/// others have been answered.
+fn with_sizing(request: &[u8]) -> Vec<u8> {
+    let first = request.strip_suffix(LAST).unwrap_or(request);
+    [first, SIZING_QUERY, LAST].concat()
+}
+
+fn ask_bytes(request: &[u8], sizing: bool, timeout: Duration) -> Option<Reply> {
     // SAFETY: isatty only inspects the descriptor.
     let terminal =
         unsafe { libc::isatty(libc::STDIN_FILENO) == 1 && libc::isatty(libc::STDOUT_FILENO) == 1 };
-    terminal.then(|| query_bytes(libc::STDIN_FILENO, libc::STDOUT_FILENO, request, timeout))
+    let request = if sizing {
+        with_sizing(request)
+    } else {
+        request.to_vec()
+    };
+    terminal.then(|| query_bytes(libc::STDIN_FILENO, libc::STDOUT_FILENO, &request, timeout))
 }
 
 /// Writes the full question to `output` and reads the answer from `input` until it is
@@ -422,6 +479,129 @@ mod tests {
         );
     }
 
+    /// What terminals answer to the three questions for the cursor (the first is at the
+    /// start of the first row), with the last answer after them.
+    #[test]
+    fn larger_text_is_taken_only_from_a_cursor_that_moved_for_width_and_size() {
+        let sizing = |answers: &str| {
+            let reply = parse(format!("{answers}\x1b[?62;c").as_bytes());
+            assert!(reply.complete);
+            reply.text_sizing
+        };
+        // kitty: two cells for the width, two more for the size.
+        assert!(sizing("\x1b[1;1R\x1b[1;3R\x1b[1;5R"));
+        // Mixed with the other answers, and a key typed meanwhile.
+        assert!(sizing(
+            "\x1b_Gi=31;OK\x1b\\\x1b[?0u\x1b[6;34;17t\x1b[1;1Rx\x1b[1;3R\x1b[A\x1b[1;5R"
+        ));
+        // foot knows the width, and draws the larger blank as one cell or not at all.
+        assert!(!sizing("\x1b[1;1R\x1b[1;3R\x1b[1;4R"));
+        assert!(!sizing("\x1b[1;1R\x1b[1;3R\x1b[1;3R"));
+        // Ghostty reads the sequence and draws nothing; most others do not know it.
+        assert!(!sizing("\x1b[1;1R\x1b[1;1R\x1b[1;1R"));
+        // One that prints the blanks as they are.
+        assert!(!sizing("\x1b[1;1R\x1b[1;2R\x1b[1;3R"));
+        // The size, but not the width.
+        assert!(!sizing("\x1b[1;1R\x1b[1;1R\x1b[1;3R"));
+        // No answer, half an answer, and one too many (`Shift-F3` sends the same).
+        assert!(!sizing(""));
+        assert!(!sizing("\x1b[1;1R\x1b[1;3R"));
+        assert!(!sizing("\x1b[1;1R\x1b[1;3R\x1b[1;5"));
+        assert!(!sizing("\x1b[1;2R\x1b[1;1R\x1b[1;3R\x1b[1;5R"));
+        // The cursor went to another row: it wrapped, or the screen moved.
+        assert!(!sizing("\x1b[1;1R\x1b[2;3R\x1b[2;5R"));
+        assert!(!sizing("\x1b[1;1R\x1b[1;3R\x1b[2;5R"));
+        // Hostile answers: numbers that do not fit, at the end of what fits, or none.
+        assert!(!sizing("\x1b[1;65535R\x1b[1;1R\x1b[1;3R"));
+        assert!(!sizing("\x1b[1;99999R\x1b[1;100001R\x1b[1;100003R"));
+        assert!(!sizing("\x1b[R\x1b[;R\x1b[;;R"));
+        assert!(!sizing("\x1b[1;1;1R\x1b[1;3;1R\x1b[1;5;1R"));
+        assert!(!sizing("\x1b[?1;1R\x1b[?1;3R\x1b[?1;5R"));
+        assert!(!sizing(&"\x1b[1;1R\x1b[1;3R\x1b[1;5R".repeat(100)));
+    }
+
+    /// One question more, in the same write: nothing visible, nothing left behind, and
+    /// the last question still last.
+    #[test]
+    fn the_question_for_larger_text_goes_with_the_others_and_leaves_nothing() {
+        for request in [QUERY, GRAPHICS_QUERY, APPEARANCE_QUERY, KEYBOARD_QUERY] {
+            let asked = with_sizing(request);
+            assert!(asked.starts_with(request.strip_suffix(LAST).unwrap()));
+            assert!(asked.ends_with(LAST));
+            let added = &asked[request.len() - LAST.len()..asked.len() - LAST.len()];
+            assert_eq!(added, SIZING_QUERY);
+        }
+        let added = std::str::from_utf8(SIZING_QUERY).unwrap();
+        // Where the cursor is, three times, from the start of a row on; then the row is
+        // erased, and with it the blanks.
+        assert!(added.starts_with("\x1b[H\x1b[6n"));
+        assert_eq!(added.matches("\x1b[6n").count(), 3);
+        assert!(added.ends_with("\x1b[H\x1b[2K"));
+        // What is drawn is blank.
+        let drawn: Vec<&str> = added
+            .split("\x1b]66;")
+            .skip(1)
+            .map(|rest| rest.split('\x07').next().unwrap())
+            .collect();
+        assert_eq!(drawn, ["w=2; ", "s=2; "]);
+    }
+
+    #[test]
+    fn a_terminal_that_draws_larger_text_is_found_in_the_one_round_trip() {
+        let (ours, theirs) = pty();
+        let terminal = std::thread::spawn(move || {
+            let mut asked = Vec::new();
+            while !asked.ends_with(b"\x1b[c") {
+                let more = read_some(theirs, Duration::from_secs(5));
+                assert!(!more.is_empty(), "no question arrived");
+                asked.extend(more);
+            }
+            // The answers come in pieces, one of them cut.
+            write_all(theirs, b"\x1b[?0u\x1b[1;1R\x1b[1;");
+            std::thread::sleep(Duration::from_millis(50));
+            write_all(theirs, b"3R\x1b[1;5R\x1b[?62;c");
+            theirs
+        });
+        let reply = query_bytes(
+            ours,
+            ours,
+            &with_sizing(KEYBOARD_QUERY),
+            Duration::from_secs(5),
+        );
+        assert!(reply.complete && reply.keyboard_enhanced && reply.text_sizing);
+        let theirs = terminal.join().unwrap();
+        // SAFETY: both were opened by `pty`.
+        unsafe {
+            libc::close(ours);
+            libc::close(theirs);
+        }
+    }
+
+    /// The answer that comes after the deadline is not waited for, and counts as none.
+    #[test]
+    fn an_answer_that_comes_too_late_is_no_larger_text() {
+        let (ours, theirs) = pty();
+        let terminal = std::thread::spawn(move || {
+            write_all(theirs, b"\x1b[1;1R\x1b[1;3R");
+            std::thread::sleep(Duration::from_millis(700));
+            write_all(theirs, b"\x1b[1;5R\x1b[?62;c");
+            theirs
+        });
+        let reply = query_bytes(
+            ours,
+            ours,
+            &with_sizing(KEYBOARD_QUERY),
+            Duration::from_millis(200),
+        );
+        assert_eq!(reply, Reply::default());
+        let theirs = terminal.join().unwrap();
+        // SAFETY: both were opened by `pty`.
+        unsafe {
+            libc::close(ours);
+            libc::close(theirs);
+        }
+    }
+
     /// A pseudo terminal: (our side, the terminal's side).
     fn pty() -> (RawFd, RawFd) {
         let (mut ours, mut theirs) = (0, 0);
@@ -517,6 +697,7 @@ mod tests {
                 cell: Some((17, 34)),
                 reported_scheme: None,
                 background_scheme: None,
+                text_sizing: false,
                 complete: true,
             }
         );
