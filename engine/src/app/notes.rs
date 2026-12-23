@@ -911,6 +911,7 @@ impl App {
             | Setting::Profile
             | Setting::Logout
             | Setting::ReadMarkers
+            | Setting::RemovePictureMetadata
             | Setting::SearchHistory
             | Setting::ThemeDark
             | Setting::ThemeLight

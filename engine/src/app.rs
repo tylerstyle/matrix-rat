@@ -815,6 +815,9 @@ pub struct App {
     pub(crate) found: doctor::Found,
     /// Show who has read up to where (the `read_markers` setting).
     pub(crate) read_markers: bool,
+    /// Pictures are sent without their metadata (the `remove_picture_metadata` setting;
+    /// see [`App::picture_metadata`]).
+    pub(crate) remove_picture_metadata: bool,
     /// Fetch three months of history for search (the `search_history` setting).
     pub(crate) search_history: bool,
     /// How far that fetch has got, as the worker said; shown in the search box.
@@ -1260,6 +1263,7 @@ impl App {
         app.do_not_disturb = config.do_not_disturb;
         app.window_title = config.window_title;
         app.read_markers = config.read_markers;
+        app.remove_picture_metadata = config.remove_picture_metadata;
         app.search_history = config.search_history;
         app.esc_closes_chat = config.esc_closes_chat;
         app.rooms_bar = config.rooms_bar;
@@ -1431,6 +1435,7 @@ impl App {
             title_written: None,
             found: Default::default(),
             read_markers: true,
+            remove_picture_metadata: false,
             search_history: true,
             history_run: crate::matrix::HistoryRun::Off,
             mouse: true,
@@ -2865,6 +2870,7 @@ impl App {
             Setting::TypingNotices => switch(self.typing_notices),
             Setting::ReadReceipts => switch(self.read_receipts),
             Setting::ReadMarkers => switch(self.read_markers),
+            Setting::RemovePictureMetadata => switch(self.remove_picture_metadata),
             Setting::SearchHistory => if self.search_history {
                 "3 months"
             } else {
@@ -3012,6 +3018,11 @@ impl App {
                 self.save_setting("read_markers", self.read_markers);
                 // The rows are laid out afresh.
                 self.timeline_rev += 1;
+            }
+            Setting::RemovePictureMetadata => {
+                // Every command that sends a picture says it (`App::picture_metadata`).
+                self.remove_picture_metadata = !self.remove_picture_metadata;
+                self.save_setting("remove_picture_metadata", self.remove_picture_metadata);
             }
             Setting::SearchHistory => {
                 self.search_history = !self.search_history;
@@ -6669,6 +6680,7 @@ impl App {
                             | Setting::Profile
                             | Setting::Logout
                             | Setting::ReadMarkers
+                            | Setting::RemovePictureMetadata
                             | Setting::SearchHistory
                             | Setting::ThemeDark
                             | Setting::ThemeLight
@@ -9306,7 +9318,10 @@ pub(super) fn validate_avatar_path_with_hooks(
 /// A picture on disk as an avatar must be: one this app can read, within the server's
 /// limit.
 fn avatar_file_check(path: &std::path::Path, limit: Option<u64>) -> Result<(), String> {
-    let prepared = crate::upload::prepare(path, limit)?;
+    // Only looked at: the worker removes its metadata, or refuses it, when it goes.
+    let keep = crate::picture_metadata::Metadata::Keep;
+    let prepared =
+        crate::upload::prepare(path, keep, limit).map_err(crate::upload::NotReady::told)?;
     if prepared.picture.is_none() || !prepared.mime.starts_with("image/") {
         return Err(format!("{} is not a supported image", prepared.name));
     }
@@ -13513,6 +13528,41 @@ mod tests {
         app.on_event(click(col, row));
         let reaction = &app.rooms[0].messages[1].reactions[0];
         assert_eq!((reaction.count, reaction.own), (3, true));
+    }
+
+    /// The setting that removes the metadata of pictures: off until it is turned on, kept
+    /// in the configuration, and named for what it does in the menu and the palette.
+    #[test]
+    fn removing_picture_metadata_is_off_until_it_is_turned_on() {
+        let file = std::env::temp_dir().join(format!(
+            "matrix-rat-metadata-setting-{}.toml",
+            std::process::id()
+        ));
+        std::fs::write(&file, "# mine\nmouse = false\n").unwrap();
+        let started = || {
+            let config = Config::load(&file).unwrap();
+            let mut app = App::new(&config, std::path::PathBuf::new(), None);
+            app.set_config_file(&file);
+            app
+        };
+        let mut app = started();
+        let setting = Setting::RemovePictureMetadata;
+        assert_eq!(app.setting_value(setting), "off");
+        assert!(app.setting_text(setting).is_none());
+        app.perform(Action::Setting(setting));
+        assert_eq!(app.setting_value(setting), "on");
+        assert_eq!(
+            app.toast.as_ref().map(|(text, _)| text.as_str()),
+            Some("Remove picture metadata: on")
+        );
+        assert!(Config::load(&file).unwrap().remove_picture_metadata);
+        assert!(std::fs::read_to_string(&file).unwrap().contains("# mine"));
+        // The next start.
+        let mut next = started();
+        assert_eq!(next.setting_value(setting), "on");
+        next.perform(Action::Setting(setting));
+        assert!(!Config::load(&file).unwrap().remove_picture_metadata);
+        let _ = std::fs::remove_file(&file);
     }
 
     #[test]

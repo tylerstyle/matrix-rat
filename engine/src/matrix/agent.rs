@@ -44,6 +44,7 @@ use super::safety::IgnoredSet;
 use crate::agent::proto::{self, Msg};
 use crate::logsafe;
 use crate::model::Shield;
+use crate::picture_metadata::Metadata;
 use crate::rt::{self, AbortHandle, JoinHandle, JoinSet};
 use crate::time::Instant;
 
@@ -383,6 +384,8 @@ pub struct Agent {
     events: crate::matrix::MatrixEventTx,
     ignored: watch::Receiver<IgnoredSet>,
     left: super::left::LeftRooms,
+    /// What becomes of the metadata of pictures ([`super::WorkerOptions::metadata`]).
+    metadata: Metadata,
     /// By room id: the task that tells a watched room's news.
     watchers: HashMap<String, JoinHandle<()>>,
     /// Sends, reads and all else that is running.
@@ -397,12 +400,14 @@ impl Agent {
         events: crate::matrix::MatrixEventTx,
         ignored: watch::Receiver<IgnoredSet>,
         left: super::left::LeftRooms,
+        metadata: Metadata,
     ) -> Self {
         Self {
             client,
             events,
             ignored,
             left,
+            metadata,
             watchers: HashMap::new(),
             tasks: JoinSet::new(),
             files: HashMap::new(),
@@ -505,7 +510,8 @@ impl Agent {
                 room_id,
                 file,
             } => {
-                let work = async move |room: Room, _| upload::send(&room, *file).await;
+                let metadata = self.metadata;
+                let work = async move |room: Room, _| upload::send(&room, *file, metadata).await;
                 let task = self.run(request, &room_id, "upload", work, |request, result| {
                     AgentEvent::Sent { request, result }
                 });
@@ -1218,7 +1224,10 @@ mod tests {
     fn agent_of(client: Client, left: &LeftRooms) -> (Agent, crate::matrix::MatrixEventRx) {
         let (events, received) = crate::matrix::matrix_event_channel();
         let (_, ignored) = watch::channel(IgnoredSet::default());
-        (Agent::new(client, events, ignored, left.clone()), received)
+        (
+            Agent::new(client, events, ignored, left.clone(), Metadata::Keep),
+            received,
+        )
     }
 
     async fn next(events: &mut crate::matrix::MatrixEventRx) -> AgentEvent {

@@ -88,6 +88,10 @@ pub struct Config {
     pub window_title: bool,
     /// Show under messages who has read up to there.
     pub read_markers: bool,
+    /// Pictures are sent without their metadata (the place, the camera, ...), and one it
+    /// cannot be removed from is not sent ([`crate::picture_metadata`]). `serve` goes by it
+    /// too.
+    pub remove_picture_metadata: bool,
     /// Fetch about three months of every room's history in the background, so that
     /// search across all rooms finds it.
     pub search_history: bool,
@@ -201,6 +205,7 @@ impl std::fmt::Debug for Config {
             .field("do_not_disturb", &self.do_not_disturb)
             .field("window_title", &self.window_title)
             .field("read_markers", &self.read_markers)
+            .field("remove_picture_metadata", &self.remove_picture_metadata)
             .field("search_history", &self.search_history)
             .field("notifications", &self.notifications)
             .field("notification_icon", &self.notification_icon)
@@ -395,6 +400,7 @@ impl Default for Config {
             do_not_disturb: false,
             window_title: true,
             read_markers: true,
+            remove_picture_metadata: false,
             search_history: true,
             notifications: crate::notify::NotifyMode::Auto,
             notification_icon: crate::notify::AppIcon::Color,
@@ -723,6 +729,12 @@ fn encode_key_list(keys: &[String]) -> toml_edit::Value {
 }
 
 impl Config {
+    /// What becomes of the metadata of pictures that are sent (`remove_picture_metadata`).
+    #[cfg(not(target_family = "wasm"))]
+    pub fn picture_metadata(&self) -> crate::picture_metadata::Metadata {
+        crate::picture_metadata::Metadata::from_setting(self.remove_picture_metadata)
+    }
+
     /// Effective theme name for `scheme`: prefers the mode-specific slot (`theme_dark` /
     /// `theme_light`) when set and non-empty, otherwise falls back to `theme`.
     #[cfg(test)]
@@ -1218,6 +1230,23 @@ mod tests {
             assert!(!config.mouse, "{bad}");
         }
         assert!(format!("{:?}", Config::default()).contains("date_style: DayMonth"));
+    }
+
+    #[test]
+    fn picture_metadata_stays_unless_its_removal_is_turned_on_and_a_wrong_value_is_named() {
+        assert!(!Config::default().remove_picture_metadata);
+        assert!(
+            !Config::parse("mouse = false")
+                .unwrap()
+                .remove_picture_metadata
+        );
+        let on = Config::parse("remove_picture_metadata = true").unwrap();
+        assert!(on.remove_picture_metadata);
+        assert!(on.ignored.is_empty());
+        let config = Config::parse("remove_picture_metadata = \"yes\"").unwrap();
+        assert!(!config.remove_picture_metadata);
+        assert_eq!(config.ignored, vec!["remove_picture_metadata".to_owned()]);
+        assert!(format!("{on:?}").contains("remove_picture_metadata: true"));
     }
 
     #[test]

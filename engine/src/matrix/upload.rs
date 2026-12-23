@@ -22,9 +22,10 @@ use crate::files::Source;
 use crate::format::Outgoing;
 use crate::images::BlurHash;
 use crate::logsafe;
+use crate::picture_metadata::Metadata;
 use crate::rt::{self, JoinSet};
 use crate::text::{sanitize_line, truncate};
-use crate::upload::{self, Prepared};
+use crate::upload::{self, NotReady, Prepared};
 
 /// How long sending waits to learn the server's size limit before going without.
 const LIMIT_WAIT: Duration = Duration::from_secs(5);
@@ -148,8 +149,11 @@ type Ready = (String, AttachmentSource, mime::Mime, AttachmentConfig);
 /// What makes a file ready ([`prepare`]); a test puts in one that waits. A file read
 /// from this machine's disk gets how its read goes (`Progress`), by which a read from a
 /// folder that hangs is bounded.
-pub(super) type Prepare =
-    Arc<dyn Fn(OutgoingFile, Option<u64>, Option<Progress>) -> Result<Ready, String> + Send + Sync>;
+pub(super) type Prepare = Arc<
+    dyn Fn(OutgoingFile, Metadata, Option<u64>, Option<Progress>) -> Result<Ready, NotReady>
+        + Send
+        + Sync,
+>;
 
 /// How a read from this machine's disk goes ([`crate::user_fs::ReadProgress`]).
 #[cfg(not(target_family = "wasm"))]
@@ -161,16 +165,67 @@ pub(super) type Progress = ();
 /// Makes a file ready, its read bounded by `progress` if it comes from the disk.
 pub(super) fn prepare(
     file: OutgoingFile,
+    metadata: Metadata,
     limit: Option<u64>,
     progress: Option<Progress>,
-) -> Result<Ready, String> {
+) -> Result<Ready, NotReady> {
     #[cfg(not(target_family = "wasm"))]
     if let Some(progress) = progress {
-        return ready_with_progress(file, limit, &progress);
+        return ready_with_progress(file, metadata, limit, &progress);
     }
     #[cfg(target_family = "wasm")]
     let _ = progress;
-    ready(file, limit)
+    ready(file, metadata, limit)
+}
+
+/// Why one of `files`, a picture, cannot go with its metadata removed: the first there is.
+/// Looked at before the first of several is sent, as all of them are to stay in the
+/// composer then, and not only those from that one on. Each is looked at again when its
+/// turn comes; what else may be wrong with one is found then.
+async fn refused_for_metadata(files: &[OutgoingFile], limit: Option<u64>) -> Option<String> {
+    // The browser has no files on a disk, and reads none past the limit.
+    #[cfg(target_family = "wasm")]
+    let _ = limit;
+    for file in files {
+        let looked = match &file.source {
+            #[cfg(not(target_family = "wasm"))]
+            Source::Path(path) => {
+                let file = path.clone();
+                crate::user_fs::run_user_path_read_progress(
+                    path.clone(),
+                    crate::user_fs::ReadBounds::for_upload(),
+                    move |progress| {
+                        upload::can_be_cleaned(
+                            &file,
+                            limit,
+                            || progress.opened(),
+                            |n| progress.bytes(n),
+                        )
+                    },
+                )
+                .await
+                .unwrap_or(Ok(()))
+            }
+            #[cfg(not(target_family = "wasm"))]
+            Source::Bytes { .. } => {
+                let source = file.source.clone();
+                tokio::task::spawn_blocking(move || upload::bytes_can_be_cleaned(&source))
+                    .await
+                    .unwrap_or(Ok(()))
+            }
+            // The browser has the page's thread only: the work is done in place.
+            #[cfg(target_family = "wasm")]
+            Source::Path(_) => Ok(()),
+            #[cfg(target_family = "wasm")]
+            Source::Bytes { .. } => upload::bytes_can_be_cleaned(&file.source),
+            // Never among them: sent in slices (`super::big_upload`).
+            Source::Picked(_) => Ok(()),
+        };
+        if let Err(why) = looked {
+            return Some(why.told());
+        }
+    }
+    None
 }
 
 pub struct Uploads {
@@ -269,12 +324,18 @@ impl Uploads {
     /// after the first is in the send queue, the files not reached yet are answered as
     /// not sent ([`MatrixEvent::FilesPartlySent`]). The note of a file that waited its
     /// turn (`noted`, [`SentNotes`]) goes as the file reaches the send queue or is
-    /// refused, and those left go with the answer.
+    /// refused, and those left go with the answer. With [`Metadata::Remove`] none is sent
+    /// if any of them is a picture whose metadata cannot be removed.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "what the command holds, taken apart"
+    )]
     pub fn send(
         &mut self,
         send: u64,
         timeline: Arc<Timeline>,
         files: Vec<OutgoingFile>,
+        metadata: Metadata,
         caption: Option<Outgoing>,
         reply_to: Option<OwnedEventId>,
         noted: Option<SentNotes>,
@@ -301,6 +362,17 @@ impl Uploads {
             answer,
             move |mut answer| async move {
                 let limit = server_limit(&client).await;
+                if metadata == Metadata::Remove
+                    && count > 1
+                    && let Some(reason) = refused_for_metadata(&files, limit).await
+                {
+                    tracing::warn!("a picture's metadata could not be removed; nothing was sent");
+                    answer.give(MatrixEvent::FilesNotSent { send, reason });
+                    if let Some(noted) = &noted {
+                        noted.forget_all().await;
+                    }
+                    return;
+                }
                 let (mut caption, mut caption_mentions) =
                     caption.map(caption_content).unwrap_or((None, None));
                 let mut reply_to = reply_to;
@@ -313,14 +385,14 @@ impl Uploads {
                             crate::user_fs::run_user_path_read_progress(
                                 path,
                                 crate::user_fs::ReadBounds::for_upload(),
-                                move |progress| prepare(file, limit, Some(progress)),
+                                move |progress| prepare(file, metadata, limit, Some(progress)),
                             )
                             .await
                             .map_err(|err| err.user_message().to_owned())
                         }
                         Source::Bytes { .. } | Source::Picked(_) => {
                             let prepare = Arc::clone(&prepare);
-                            tokio::task::spawn_blocking(move || prepare(file, limit, None))
+                            tokio::task::spawn_blocking(move || prepare(file, metadata, limit, None))
                                 .await
                                 .map_err(|err| {
                                     tracing::warn!(why = %logsafe::kind(&err), "preparing a file for sending failed");
@@ -330,7 +402,7 @@ impl Uploads {
                     };
                     // The browser has the page's thread only: the work is done in place.
                     #[cfg(target_family = "wasm")]
-                    let ready = Ok::<_, String>(prepare(file, limit, None));
+                    let ready = Ok::<_, String>(prepare(file, metadata, limit, None));
                     let outcome = match ready {
                         Ok(Ok((told, source, mime, mut config))) => {
                             // Only ever with the first file.
@@ -347,9 +419,15 @@ impl Uploads {
                                 })
                         }
                         // The reason names the file; the path stays out of the log.
-                        Ok(Err(reason)) => {
+                        Ok(Err(NotReady::Reason(reason))) => {
                             tracing::warn!("a file could not be prepared for sending");
                             Err(short(&reason))
+                        }
+                        // Its words are ours, and what to do about it comes last in them:
+                        // bounded already, and not to be cut.
+                        Ok(Err(why @ NotReady::Metadata(_))) => {
+                            tracing::warn!("a picture's metadata could not be removed; it was not sent");
+                            Err(why.told())
                         }
                         Err(reason) => Err(reason),
                     };
@@ -444,14 +522,16 @@ pub(super) fn caption_content(
 #[cfg(not(target_family = "wasm"))]
 fn ready_with_progress(
     file: OutgoingFile,
+    metadata: Metadata,
     limit: Option<u64>,
     progress: &crate::user_fs::ReadProgress,
-) -> Result<Ready, String> {
+) -> Result<Ready, NotReady> {
     let prepared = match file.voice {
         // The file of a recording has a name of this app's making.
         Some(_) => upload::prepare_source_as_with_progress(
             &file.source,
             VOICE_TOLD.to_owned(),
+            metadata,
             limit,
             || progress.opened(),
             |n| progress.bytes(n),
@@ -459,6 +539,7 @@ fn ready_with_progress(
         )?,
         None => upload::prepare_source_with_progress(
             &file.source,
+            metadata,
             limit,
             || progress.opened(),
             |n| progress.bytes(n),
@@ -473,11 +554,15 @@ fn ready_with_progress(
     Ok((told, source, mime, config))
 }
 
-pub(super) fn ready(file: OutgoingFile, limit: Option<u64>) -> Result<Ready, String> {
+pub(super) fn ready(
+    file: OutgoingFile,
+    metadata: Metadata,
+    limit: Option<u64>,
+) -> Result<Ready, NotReady> {
     let prepared = match file.voice {
         // The file of a recording has a name of this app's making.
-        Some(_) => upload::prepare_source_as(&file.source, VOICE_TOLD.to_owned(), limit)?,
-        None => upload::prepare_source(&file.source, limit)?,
+        Some(_) => upload::prepare_source_as(&file.source, VOICE_TOLD.to_owned(), metadata, limit)?,
+        None => upload::prepare_source(&file.source, metadata, limit)?,
     };
     let told = match file.voice {
         Some(_) => VOICE_TOLD_WITHIN.to_owned(),
@@ -493,9 +578,10 @@ pub(super) fn ready_known(
     name: String,
     mime: &str,
     bytes: Vec<u8>,
+    metadata: Metadata,
     limit: Option<u64>,
-) -> Result<Ready, String> {
-    let prepared = upload::prepare_known(name, mime, bytes, limit)?;
+) -> Result<Ready, NotReady> {
+    let prepared = upload::prepare_known(name, mime, bytes, metadata, limit)?;
     let told = prepared.name.clone();
     let (source, mime, config) = attachment(prepared, None)?;
     Ok((told, source, mime, config))
@@ -960,7 +1046,7 @@ mod tests {
             small: None,
         }
         .into();
-        let (told, source, mime, config) = ready(with_poster, None).unwrap();
+        let (told, source, mime, config) = ready(with_poster, Metadata::Keep, None).unwrap();
         assert_eq!(told, "clip.webm");
         assert_eq!(mime, "video/webm");
         assert!(matches!(
@@ -992,7 +1078,7 @@ mod tests {
             small: None,
         }
         .into();
-        let (told, _, mime, config) = ready(fail_open, None).unwrap();
+        let (told, _, mime, config) = ready(fail_open, Metadata::Keep, None).unwrap();
         assert_eq!(told, "corrupt.mp4");
         assert_eq!(mime, "video/mp4");
         let Some(AttachmentInfo::Video(info)) = config.info else {
@@ -1149,7 +1235,7 @@ mod tests {
         ];
         let ready: Vec<_> = files
             .into_iter()
-            .map(|file| ready(file, None).unwrap())
+            .map(|file| ready(file, Metadata::Keep, None).unwrap())
             .collect();
         let [
             (first_told, first_source, _, first),
@@ -1188,9 +1274,9 @@ mod tests {
                 source: Source::Path(path.to_owned()),
                 voice: Some(voice.clone()),
             };
-            match super::ready(file, limit) {
+            match super::ready(file, Metadata::Keep, limit) {
                 Ok(_) => panic!("it would have been sent"),
-                Err(reason) => reason,
+                Err(reason) => reason.told(),
             }
         };
         std::fs::remove_file(&recording).unwrap();
@@ -1220,8 +1306,12 @@ mod tests {
             .into()
         };
         let png = crate::upload::tests::png(1200, 700);
-        let (told, source, mime, config) =
-            ready(bytes("photos/../cat.png", "image/png", png.clone()), None).unwrap();
+        let (told, source, mime, config) = ready(
+            bytes("photos/../cat.png", "image/png", png.clone()),
+            Metadata::Keep,
+            None,
+        )
+        .unwrap();
         assert_eq!(told, "cat.png");
         assert_eq!(mime, mime::IMAGE_PNG);
         assert!(matches!(
@@ -1234,16 +1324,24 @@ mod tests {
         assert_eq!((info.width, info.height), (UInt::new(1200), UInt::new(700)));
         assert!(config.thumbnail.is_some());
 
-        let (told, _, mime, config) =
-            ready(bytes("notes.txt", "", b"some notes".to_vec()), None).unwrap();
+        let (told, _, mime, config) = ready(
+            bytes("notes.txt", "", b"some notes".to_vec()),
+            Metadata::Keep,
+            None,
+        )
+        .unwrap();
         assert_eq!(
             (told.as_str(), mime.essence_str()),
             ("notes.txt", "text/plain")
         );
         assert!(matches!(config.info, Some(AttachmentInfo::File(_))));
         // The server's limit.
-        let refused = ready(bytes("notes.txt", "", b"some notes".to_vec()), Some(4));
-        assert!(refused.is_err_and(|reason| reason.starts_with("notes.txt is too large")));
+        let refused = ready(
+            bytes("notes.txt", "", b"some notes".to_vec()),
+            Metadata::Keep,
+            Some(4),
+        );
+        assert!(refused.is_err_and(|why| why.told().starts_with("notes.txt is too large")));
 
         // With voice details: a voice message, never called by the name it came with.
         let mut voice = bytes("my-secret-recording.ogg", "audio/ogg", ogg(40));
@@ -1252,7 +1350,7 @@ mod tests {
             waveform: vec![512; 4],
         });
         assert_eq!(format!("{voice:?}"), "OutgoingFile(40 bytes, voice)");
-        let (told, source, _, config) = ready(voice, None).unwrap();
+        let (told, source, _, config) = ready(voice, Metadata::Keep, None).unwrap();
         assert_eq!(told, "the voice message");
         assert!(matches!(
             source,
@@ -1391,6 +1489,7 @@ mod tests {
                             // First a batch whose first file is gone: the caption was
                             // meant for that one, so the second file must not go either.
                             handle.send(MatrixCmd::SendFiles {
+                                metadata: Metadata::Keep,
                                 send: 0,
                                 room_id: room.id.clone(),
                                 files: vec![root.join("gone.txt").into(), text_path.clone().into()],
@@ -1399,6 +1498,7 @@ mod tests {
                                 noted: Vec::new(),
                             });
                             let command = MatrixCmd::SendFiles {
+                                metadata: Metadata::Keep,
                                 send: 0,
                                 room_id: room.id.clone(),
                                 files: vec![text_path.clone().into(), picture_path.clone().into()],
@@ -1581,6 +1681,7 @@ mod tests {
                             let files = files.take().unwrap();
                             let listed = format!("{files:?}");
                             let command = MatrixCmd::SendFiles {
+                                metadata: Metadata::Keep,
                                 send: 0,
                                 room_id: room.id.clone(),
                                 files,
@@ -1721,6 +1822,7 @@ mod tests {
                                 generation: 1,
                             });
                             let command = MatrixCmd::SendFiles {
+                                metadata: Metadata::Keep,
                                 send: 1,
                                 room_id: room.id.clone(),
                                 files: vec![OutgoingFile {

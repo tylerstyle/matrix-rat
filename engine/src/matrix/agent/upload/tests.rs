@@ -126,7 +126,7 @@ async fn a_picture_is_sent_as_the_app_sends_one_whatever_it_is_called() {
     let (mut picture, places) = file("notes.txt", &crate::upload::tests::png(1200, 700));
     picture.signature = Some("[builder] ".into());
     picture.reply_to = Some("$1".into());
-    assert_eq!(send(&room, picture).await.unwrap(), "$sent");
+    assert_eq!(send(&room, picture, Metadata::Keep).await.unwrap(), "$sent");
     assert_eq!(places.available_permits(), 1);
     assert_eq!(
         uploads(&server).len(),
@@ -162,10 +162,10 @@ async fn a_text_that_is_called_a_picture_is_sent_as_a_file() {
     let (mut text, _places) = file("chart.png", b"no picture at all");
     text.signature = Some("[builder] ".into());
     text.caption = Some("[builder] the **list**".into());
-    send(&room, text).await.unwrap();
+    send(&room, text, Metadata::Keep).await.unwrap();
     // Nobody signs, and nothing is said with it.
     let (text, _places) = file("a.html", b"<script>alert(1)</script>");
-    send(&room, text).await.unwrap();
+    send(&room, text, Metadata::Keep).await.unwrap();
     assert_eq!(
         uploads(&server),
         ["no picture at all", "<script>alert(1)</script>"]
@@ -194,10 +194,10 @@ async fn a_file_that_cannot_be_sent_is_not_uploaded() {
     let room = room_of(&server).await;
     let (mut lost, _places) = file("a.txt", b"short");
     lost.reply_to = Some("$2".into());
-    let told = why(send(&room, lost).await);
+    let told = why(send(&room, lost, Metadata::Keep).await);
     assert!(told.contains("no such message"), "{told}");
     let (large, places) = file("a.txt", b"longer than ten bytes");
-    let told = why(send(&room, large).await);
+    let told = why(send(&room, large, Metadata::Keep).await);
     assert!(told.contains("a.txt is too large"), "{told}");
     assert_eq!(places.available_permits(), 1);
     assert!(uploads(&server).is_empty());
@@ -210,7 +210,7 @@ async fn a_file_that_cannot_be_sent_is_not_uploaded() {
     let server = self::server(false, 100, full).await;
     let room = room_of(&server).await;
     let (small, _places) = file("a.txt", b"short");
-    let told = why(send(&room, small).await);
+    let told = why(send(&room, small, Metadata::Keep).await);
     assert!(told.starts_with("could not send the file"), "{told}");
     assert!(sent(&server, "m.room.message").is_empty());
 }
@@ -222,7 +222,7 @@ async fn a_file_that_is_given_up_leaves_nothing_in_the_room() {
     let server = server(false, 100, || fake::Reply::Never).await;
     let room = room_of(&server).await;
     let (small, places) = file("a.txt", b"short");
-    let sending = tokio::spawn(async move { send(&room, small).await });
+    let sending = tokio::spawn(async move { send(&room, small, Metadata::Keep).await });
     let begun = async {
         while uploads(&server).is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -246,7 +246,7 @@ async fn in_an_encrypted_room_the_server_sees_nothing_of_a_file() {
     let secret = "the needle in the haystack";
     let (mut text, _places) = file("needle.txt", secret.as_bytes());
     text.caption = Some("a needle".into());
-    send(&room, text).await.unwrap();
+    send(&room, text, Metadata::Keep).await.unwrap();
     assert_eq!(uploads(&server).len(), 1);
     assert_eq!(sent(&server, "m.room.encrypted").len(), 1);
     assert!(sent(&server, "m.room.message").is_empty());
@@ -254,6 +254,61 @@ async fn in_an_encrypted_room_the_server_sees_nothing_of_a_file() {
         assert!(!request.body.contains("needle"), "{}", request.path);
         assert!(!request.query.contains("needle"), "{}", request.path);
     }
+}
+
+/// With the setting on an agent's picture goes without its metadata, and what the event
+/// says of it is of what went; with it off it goes as it is.
+#[tokio::test]
+async fn a_picture_of_an_agent_goes_without_its_metadata() {
+    use crate::picture_metadata::tests::{full, tells};
+
+    let photo = full(image::ImageFormat::Jpeg, 6);
+    let clean = crate::picture_metadata::clean("a", None, photo.clone()).unwrap();
+    for (metadata, expected) in [(Metadata::Remove, &clean), (Metadata::Keep, &photo)] {
+        let server = server(false, 1 << 24, stored).await;
+        let room = room_of(&server).await;
+        let (picture, _places) = file("notes.txt", &photo);
+        send(&room, picture, metadata).await.unwrap();
+        let taken = uploads(&server);
+        // (The fake server keeps what it is given as text.)
+        assert_eq!(taken, [String::from_utf8_lossy(expected)]);
+        assert_eq!(tells(taken[0].as_bytes()), metadata == Metadata::Keep);
+        let sent = sent(&server, "m.room.message");
+        assert_eq!(sent[0]["msgtype"], "m.image");
+        assert_eq!(sent[0]["info"]["mimetype"], "image/jpeg");
+        assert_eq!(sent[0]["info"]["size"], expected.len());
+    }
+}
+
+/// One that cannot be cleaned does not go, not as a plain file either: nothing is
+/// uploaded, and the agent hears what it can send, not how the user turns the setting off.
+#[tokio::test]
+async fn a_picture_of_an_agent_that_cannot_be_cleaned_is_not_uploaded() {
+    let server = server(false, 1 << 24, stored).await;
+    let room = room_of(&server).await;
+    for (name, _, bytes) in crate::upload::tests::uncleanable() {
+        // What a file is given as an agent cannot say: its bytes and its name do.
+        if name == "by its type" {
+            continue;
+        }
+        let (picture, places) = file(name, &bytes);
+        let told = why(send(&room, picture, Metadata::Remove).await);
+        assert_eq!(
+            told,
+            format!(
+                "{name} was not sent: the user has pictures sent only without their metadata, \
+                 and it could not be removed from this one. A JPEG, PNG, WebP, GIF or BMP \
+                 picture that is not damaged can be sent"
+            )
+        );
+        assert_eq!(places.available_permits(), 1);
+    }
+    let (picture, _places) = file(&"x".repeat(500), &crate::picture_metadata::tests::heic());
+    let told = why(send(&room, picture, Metadata::Remove).await);
+    // It is cut there.
+    assert!(told.chars().count() <= 300, "{told}");
+    assert!(uploads(&server).is_empty());
+    assert!(sent(&server, "m.room.message").is_empty());
 }
 
 // ----- against a real homeserver -----------------------------------------------------------

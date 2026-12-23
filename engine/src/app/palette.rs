@@ -106,6 +106,7 @@ impl App {
             do_not_disturb: self.do_not_disturb,
             window_title: self.window_title,
             read_markers: self.read_markers,
+            remove_picture_metadata: self.remove_picture_metadata,
             room_previews: self.room_previews,
             link_previews: self.link_previews,
             date_style: self.date_style,
@@ -492,6 +493,7 @@ impl App {
             | Setting::DoNotDisturb
             | Setting::WindowTitle
             | Setting::ReadMarkers
+            | Setting::RemovePictureMetadata
             | Setting::SearchHistory
             | Setting::RoomPreviews
             | Setting::LinkPreviews

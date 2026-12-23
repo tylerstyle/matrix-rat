@@ -41,6 +41,7 @@ use crate::matrix::{
     RoomCategory, RoomSummary, SecretStoreMode, WorkerOptions,
 };
 use crate::paths::Paths;
+use crate::picture_metadata::Metadata;
 
 /// Requests held until the account's rooms are known.
 const MAX_WAITING: usize = 64;
@@ -2188,13 +2189,19 @@ impl Signals {
 
 /// `matrix-rat serve`, from the start of the worker to its end. The profile's lock is
 /// held and logging is running. Says one line on stderr when the socket is open.
-pub async fn run(paths: &Paths, secret_store: SecretStoreMode) -> anyhow::Result<()> {
+/// `metadata` is the setting `remove_picture_metadata`: for as long as it runs, and
+/// nothing a client can say changes it.
+pub async fn run(
+    paths: &Paths,
+    secret_store: SecretStoreMode,
+    metadata: Metadata,
+) -> anyhow::Result<()> {
     let mut signals = Signals::new()?;
     let limits = Limits::default();
     // No back-pagination queue, so no search history and no backfills of every room:
     // `serve` reads, waits and sends in the rooms it is bound to, and never searches.
-    let (matrix, events) =
-        crate::matrix::spawn_with(paths.clone(), WorkerOptions::agent(secret_store));
+    let options = WorkerOptions::serve(secret_store, metadata);
+    let (matrix, events) = crate::matrix::spawn_with(paths.clone(), options);
     let socket = paths.agent_socket();
     let starting = Served::begin(matrix.clone(), events, &socket, limits);
     let started = tokio::select! {

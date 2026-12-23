@@ -5543,7 +5543,7 @@ mod tests {
             // Top view: Theme and Notifications wrap cleanly and keep interactive hit targets.
             let top_menu = SettingsMenu::select_on(Setting::Notifications, false, app.platform);
             app.modal = Some(Modal::Settings(top_menu));
-            let top_v = render(&mut app, width, 39);
+            let top_v = render(&mut app, width, 41);
             assert!(
                 top_v.contains("◂ rat-dark ▸"),
                 "Theme cycle must not truncate at {width} cols:\n{top_v}"
@@ -5568,9 +5568,9 @@ mod tests {
                 .position(|&s| s == Setting::Notifications)
                 .unwrap();
             let has_theme_arrow = (0..width)
-                .any(|x| (0..36).any(|y| app.hits.at(x, y) == Some(HitId::Setting(theme_idx, 1))));
+                .any(|x| (0..41).any(|y| app.hits.at(x, y) == Some(HitId::Setting(theme_idx, 1))));
             let has_allow_hit = (0..width)
-                .any(|x| (0..36).any(|y| app.hits.at(x, y) == Some(HitId::Setting(notif_idx, 1))));
+                .any(|x| (0..41).any(|y| app.hits.at(x, y) == Some(HitId::Setting(notif_idx, 1))));
             assert!(
                 has_theme_arrow && has_allow_hit,
                 "wrapped Settings rows must keep interactive hit targets at {width} cols"

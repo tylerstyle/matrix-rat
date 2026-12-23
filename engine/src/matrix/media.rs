@@ -6288,6 +6288,7 @@ mod tests {
                 .unwrap();
             let file_name = format!("enc-original-{tag}.png");
             alice.handle.send(MatrixCmd::SendFiles {
+                metadata: crate::picture_metadata::Metadata::Keep,
                 send: 1,
                 room_id: room_id.clone(),
                 files: vec![

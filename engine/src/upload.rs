@@ -15,7 +15,7 @@ mod disk;
 mod disk {
     use std::path::{Path, PathBuf};
 
-    use super::{Chosen, Completion, Prepared};
+    use super::{Chosen, Completion, Metadata, NotReady, Prepared};
 
     const NO_DISK: &str = "There are no files on a disk here.";
 
@@ -42,8 +42,12 @@ mod disk {
         None
     }
 
-    pub fn prepare(_path: &Path, _limit: Option<u64>) -> Result<Prepared, String> {
-        Err(NO_DISK.to_owned())
+    pub fn prepare(
+        _path: &Path,
+        _metadata: Metadata,
+        _limit: Option<u64>,
+    ) -> Result<Prepared, NotReady> {
+        Err(NO_DISK.to_owned().into())
     }
 
     pub fn avatar_header_check(
@@ -57,9 +61,10 @@ mod disk {
     pub fn prepare_as(
         _path: &Path,
         _name: String,
+        _metadata: Metadata,
         _limit: Option<u64>,
-    ) -> Result<Prepared, String> {
-        Err(NO_DISK.to_owned())
+    ) -> Result<Prepared, NotReady> {
+        Err(NO_DISK.to_owned().into())
     }
 }
 
@@ -73,7 +78,8 @@ pub use crate::files::Source;
 use crate::files::{BrowserThumbnail, LARGE_FILE, VideoMeta};
 use crate::images::{BlurHash, MAX_DECODE_ALLOC, MAX_DECODE_SIDE, human_size_down, human_size_up};
 use crate::movie::Movie;
-use crate::text::sanitize_line;
+use crate::picture_metadata::{self, Metadata};
+use crate::text::{sanitize_line, truncate};
 
 pub use disk::{
     avatar_header_check, check, command_files_with_hook, complete, dropped_files_with_hook,
@@ -81,7 +87,7 @@ pub use disk::{
 };
 #[cfg(not(target_family = "wasm"))]
 pub use disk::{
-    candidate_command_paths, candidate_complete_dir, candidate_dropped_paths,
+    can_be_cleaned, candidate_command_paths, candidate_complete_dir, candidate_dropped_paths,
     prepare_as_with_progress, prepare_with_progress,
 };
 
@@ -318,6 +324,66 @@ impl std::fmt::Debug for Completion {
 
 // ----- getting a file ready ----------------------------------------------------------
 
+/// Why a file is not sent.
+#[derive(Clone, PartialEq, Eq)]
+pub enum NotReady {
+    /// Why, as a sentence for the user (without its full stop, as all of them here).
+    Reason(String),
+    /// It is a picture, called this, whose metadata was to be removed
+    /// ([`Metadata::Remove`]), and it cannot be. Told apart from the rest: nothing of a
+    /// send goes then, and an agent hears it in other words than the user, who can turn
+    /// the setting off.
+    Metadata(String),
+}
+
+impl From<String> for NotReady {
+    fn from(reason: String) -> Self {
+        Self::Reason(reason)
+    }
+}
+
+/// Hand-written: a reason names the file.
+impl std::fmt::Debug for NotReady {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Reason(_) => "NotReady::Reason",
+            Self::Metadata(_) => "NotReady::Metadata",
+        })
+    }
+}
+
+impl NotReady {
+    /// As a sentence for the user.
+    pub fn told(self) -> String {
+        match self {
+            Self::Reason(reason) => reason,
+            Self::Metadata(name) => picture_not_sent(&name, METADATA_STAYS),
+        }
+    }
+}
+
+/// Why a picture is not sent while the metadata of pictures is to be removed (the setting
+/// `remove_picture_metadata`): it cannot be removed from this one. After the picture's
+/// name, or where that is said already.
+pub const METADATA_STAYS: &str = "its metadata could not be removed. Turn off Remove picture \
+                                  metadata to send it as it is";
+
+/// [`METADATA_STAYS`] for a picture that the browser never holds whole
+/// ([`crate::files::BIG_FILE`]).
+pub fn too_large_to_clean() -> String {
+    format!(
+        "the browser removes the metadata of pictures of up to {} only. Turn off Remove picture \
+         metadata to send it as it is",
+        human_size_down(crate::files::BIG_FILE)
+    )
+}
+
+/// The picture `name` was not sent, and `why`: what to do about it comes last in that, and
+/// is not to be cut off for a long name.
+pub fn picture_not_sent(name: &str, why: &str) -> String {
+    format!("{} was not sent: {why}", truncate(name, 40))
+}
+
 /// A file read into memory, with what the message about it will say.
 pub struct Prepared {
     pub name: String,
@@ -365,13 +431,14 @@ pub fn prepare_bytes(
     data: &[u8],
     video: Option<&VideoMeta>,
     small: Option<&BrowserThumbnail>,
+    metadata: Metadata,
     limit: Option<u64>,
-) -> Result<Prepared, String> {
+) -> Result<Prepared, NotReady> {
     if let Some(reason) = too_large(&name, data.len() as u64, limit) {
-        return Err(reason);
+        return Err(reason.into());
     }
     let small = Small::for_bytes(small, DECODE_HERE);
-    Ok(prepared(name, data.to_vec(), Some(hint), video, small))
+    prepared(name, data.to_vec(), Some(hint), video, small, metadata)
 }
 
 /// [`prepare_bytes`] for a file whose type is known from its bytes (`mime`): its name
@@ -381,13 +448,14 @@ pub fn prepare_known(
     name: String,
     mime: &str,
     data: Vec<u8>,
+    metadata: Metadata,
     limit: Option<u64>,
-) -> Result<Prepared, String> {
+) -> Result<Prepared, NotReady> {
     if let Some(reason) = too_large(&name, data.len() as u64, limit) {
-        return Err(reason);
+        return Err(reason.into());
     }
     let kind = Kind::Known(mime);
-    Ok(prepared_as(name, data, kind, None, Small::Decode))
+    prepared_as(name, data, kind, None, Small::Decode, metadata)
 }
 
 /// Whether a picture given as its bytes is decoded here for its small version. Natively
@@ -435,9 +503,13 @@ impl<'a> Small<'a> {
 
 /// [`prepare`] or [`prepare_bytes`], whichever `source` needs: under the name the file
 /// is shown with.
-pub fn prepare_source(source: &Source, limit: Option<u64>) -> Result<Prepared, String> {
+pub fn prepare_source(
+    source: &Source,
+    metadata: Metadata,
+    limit: Option<u64>,
+) -> Result<Prepared, NotReady> {
     match source {
-        Source::Path(path) => prepare(path, limit),
+        Source::Path(path) => prepare(path, metadata, limit),
         Source::Bytes {
             name,
             mime,
@@ -450,9 +522,10 @@ pub fn prepare_source(source: &Source, limit: Option<u64>) -> Result<Prepared, S
             data,
             video.as_ref(),
             small.as_ref(),
+            metadata,
             limit,
         ),
-        Source::Picked(file) => Err(sent_in_slices(&bytes_name(file.name()))),
+        Source::Picked(file) => Err(sent_in_slices(&bytes_name(file.name())).into()),
     }
 }
 
@@ -461,16 +534,17 @@ pub fn prepare_source(source: &Source, limit: Option<u64>) -> Result<Prepared, S
 #[cfg(not(target_family = "wasm"))]
 pub fn prepare_source_with_progress(
     source: &Source,
+    metadata: Metadata,
     limit: Option<u64>,
     on_opened: impl FnMut() -> bool,
     on_progress: impl FnMut(usize) -> bool,
     on_decoding: impl FnMut() -> bool,
-) -> Result<Prepared, String> {
+) -> Result<Prepared, NotReady> {
     match source {
         Source::Path(path) => {
-            prepare_with_progress(path, limit, on_opened, on_progress, on_decoding)
+            prepare_with_progress(path, metadata, limit, on_opened, on_progress, on_decoding)
         }
-        Source::Bytes { .. } | Source::Picked(_) => prepare_source(source, limit),
+        Source::Bytes { .. } | Source::Picked(_) => prepare_source(source, metadata, limit),
     }
 }
 
@@ -480,16 +554,25 @@ pub fn prepare_source_with_progress(
 pub fn prepare_source_as_with_progress(
     source: &Source,
     name: String,
+    metadata: Metadata,
     limit: Option<u64>,
     on_opened: impl FnMut() -> bool,
     on_progress: impl FnMut(usize) -> bool,
     on_decoding: impl FnMut() -> bool,
-) -> Result<Prepared, String> {
+) -> Result<Prepared, NotReady> {
     match source {
-        Source::Path(path) => {
-            prepare_as_with_progress(path, name, limit, on_opened, on_progress, on_decoding)
+        Source::Path(path) => prepare_as_with_progress(
+            path,
+            name,
+            metadata,
+            limit,
+            on_opened,
+            on_progress,
+            on_decoding,
+        ),
+        Source::Bytes { .. } | Source::Picked(_) => {
+            prepare_source_as(source, name, metadata, limit)
         }
-        Source::Bytes { .. } | Source::Picked(_) => prepare_source_as(source, name, limit),
     }
 }
 
@@ -509,18 +592,27 @@ pub fn too_large_for_a_picture(file: &crate::files::PickedFile) -> String {
 pub fn prepare_source_as(
     source: &Source,
     name: String,
+    metadata: Metadata,
     limit: Option<u64>,
-) -> Result<Prepared, String> {
+) -> Result<Prepared, NotReady> {
     match source {
-        Source::Path(path) => prepare_as(path, name, limit),
+        Source::Path(path) => prepare_as(path, name, metadata, limit),
         Source::Bytes {
             mime,
             data,
             video,
             small,
             ..
-        } => prepare_bytes(name, mime, data, video.as_ref(), small.as_ref(), limit),
-        Source::Picked(_) => Err(sent_in_slices(&name)),
+        } => prepare_bytes(
+            name,
+            mime,
+            data,
+            video.as_ref(),
+            small.as_ref(),
+            metadata,
+            limit,
+        ),
+        Source::Picked(_) => Err(sent_in_slices(&name).into()),
     }
 }
 
@@ -626,16 +718,20 @@ fn validated_blurhash(small: &BrowserThumbnail) -> Option<BlurHash> {
 /// A video's size and length are the browser's (`video`), else read from the file; a
 /// length the browser could not tell is the file's too.
 ///
-/// All else in the file stays as it is: a photo goes out with what its camera wrote into
-/// it, the place where it was taken too.
+/// With [`Metadata::Remove`] a picture goes without what its camera or an editor wrote
+/// into it, the place where it was taken too ([`crate::picture_metadata`]), or it does not
+/// go: its bytes are cleaned before anything else is made of them, and what cannot be
+/// cleaned is refused here, before a type nobody can read makes it a plain file. Else, and
+/// for every file that is no picture, all in it stays as it is.
 fn prepared(
     name: String,
     bytes: Vec<u8>,
     hint: Option<&str>,
     video: Option<&VideoMeta>,
     small: Small<'_>,
-) -> Prepared {
-    prepared_as(name, bytes, Kind::Told { hint }, video, small)
+    metadata: Metadata,
+) -> Result<Prepared, NotReady> {
+    prepared_as(name, bytes, Kind::Told { hint }, video, small, metadata)
 }
 
 fn prepared_as(
@@ -644,7 +740,18 @@ fn prepared_as(
     kind: Kind<'_>,
     video: Option<&VideoMeta>,
     small: Small<'_>,
-) -> Prepared {
+    metadata: Metadata,
+) -> Result<Prepared, NotReady> {
+    if metadata == Metadata::Remove {
+        let hint = match kind {
+            Kind::Told { hint } => hint,
+            Kind::Known(mime) => Some(mime),
+        };
+        match picture_metadata::clean(&name, hint, bytes) {
+            Ok(clean) => bytes = clean,
+            Err(picture_metadata::CannotClean) => return Err(NotReady::Metadata(name)),
+        }
+    }
     let format = image::guess_format(&bytes).ok().filter(|_| match kind {
         Kind::Told { .. } => true,
         Kind::Known(mime) => mime.starts_with("image/"),
@@ -674,13 +781,13 @@ fn prepared_as(
         mime = mp4.to_owned();
     }
     let video = is_video.then(|| video_details(video, movie)).flatten();
-    Prepared {
+    Ok(Prepared {
         name,
         bytes,
         mime,
         picture,
         video,
-    }
+    })
 }
 
 /// A QuickTime video whose tracks an MP4 holds (an iPhone's .mov), as [`Movie`] read
@@ -803,6 +910,19 @@ pub fn picture_type(bytes: &[u8]) -> Option<&'static str> {
     let format = image::guess_format(bytes).ok()?;
     picture(bytes, format, false)?;
     Some(format.to_mime_type()).filter(|mime| mime.starts_with("image/"))
+}
+
+/// Whether `source`, bytes in memory, can be sent with its metadata removed
+/// ([`Metadata::Remove`]), or is no picture: [`can_be_cleaned`] for the browser's files.
+pub fn bytes_can_be_cleaned(source: &Source) -> Result<(), NotReady> {
+    let Source::Bytes {
+        name, mime, data, ..
+    } = source
+    else {
+        return Ok(());
+    };
+    picture_metadata::check(name, Some(mime), data)
+        .map_err(|picture_metadata::CannotClean| NotReady::Metadata(bytes_name(name)))
 }
 
 /// Whether bytes called `name` can be an avatar, as a path is checked for one
@@ -1391,7 +1511,10 @@ pub(crate) mod tests {
         assert_eq!(chosen.source, Source::Picked(file));
         assert_eq!(format!("{chosen:?}"), "Chosen(100 bytes)");
         assert_eq!(format!("{:?}", chosen.source), "Picked(100 bytes)");
-        let refused = prepare_source(&chosen.source, None).err().unwrap();
+        let refused = prepare_source(&chosen.source, Metadata::Keep, None)
+            .err()
+            .unwrap()
+            .told();
         assert_eq!(refused, "holiday.mov is too large to be read at once");
     }
 
@@ -1581,7 +1704,16 @@ pub(crate) mod tests {
         let scratch = Scratch::new("bytes");
         // A picture: its type and size by its content, and a small version.
         let picture = png(1600, 900);
-        let prepared = prepare_bytes("large.dat".into(), "", &picture, None, None, None).unwrap();
+        let prepared = prepare_bytes(
+            "large.dat".into(),
+            "",
+            &picture,
+            None,
+            None,
+            Metadata::Keep,
+            None,
+        )
+        .unwrap();
         assert_eq!(prepared.mime, "image/png");
         assert_eq!(prepared.bytes, picture);
         let size = prepared.picture.as_ref().unwrap();
@@ -1589,7 +1721,8 @@ pub(crate) mod tests {
         let small = size.thumbnail.as_ref().unwrap();
         assert_eq!((small.width, small.height), (800, 450));
         // Read from disk, the same file comes out the same.
-        let from_disk = prepare(&scratch.file("large.dat", &picture), None).unwrap();
+        let from_disk =
+            prepare(&scratch.file("large.dat", &picture), Metadata::Keep, None).unwrap();
         assert_eq!(from_disk.mime, prepared.mime);
         assert_eq!(
             from_disk.picture.unwrap().thumbnail.unwrap().bytes,
@@ -1597,7 +1730,9 @@ pub(crate) mod tests {
         );
 
         let mime = |name: &str, hint: &str, content: &[u8]| {
-            let prepared = prepare_bytes(name.into(), hint, content, None, None, None).unwrap();
+            let prepared =
+                prepare_bytes(name.into(), hint, content, None, None, Metadata::Keep, None)
+                    .unwrap();
             assert!(prepared.picture.is_none());
             prepared.mime
         };
@@ -1650,25 +1785,51 @@ pub(crate) mod tests {
 
         // The server's limit, as for a file on disk.
         assert_eq!(
-            prepare_bytes("big.bin".into(), "", &[0; 2000], None, None, Some(1999))
-                .err()
-                .unwrap(),
+            prepare_bytes(
+                "big.bin".into(),
+                "",
+                &[0; 2000],
+                None,
+                None,
+                Metadata::Keep,
+                Some(1999)
+            )
+            .err()
+            .unwrap()
+            .told(),
             "big.bin is too large: 2.0 kB, the server takes up to 1.9 kB"
         );
-        assert!(prepare_bytes("big.bin".into(), "", &[0; 2000], None, None, Some(2000)).is_ok());
+        assert!(
+            prepare_bytes(
+                "big.bin".into(),
+                "",
+                &[0; 2000],
+                None,
+                None,
+                Metadata::Keep,
+                Some(2000)
+            )
+            .is_ok()
+        );
 
         // Either source, under the name it is shown with; or another.
         let source = bytes("dir/song.ogg", "audio/ogg", b"OggS....");
-        assert_eq!(prepare_source(&source, None).unwrap().name, "song.ogg");
         assert_eq!(
-            prepare_source_as(&source, "The voice message".into(), Some(3))
+            prepare_source(&source, Metadata::Keep, None).unwrap().name,
+            "song.ogg"
+        );
+        assert_eq!(
+            prepare_source_as(&source, "The voice message".into(), Metadata::Keep, Some(3))
                 .err()
-                .unwrap(),
+                .unwrap()
+                .told(),
             "The voice message is too large: 8 B, the server takes up to 3 B"
         );
         let path = scratch.file("x.txt", b"x");
         assert_eq!(
-            prepare_source(&Source::Path(path), None).unwrap().name,
+            prepare_source(&Source::Path(path), Metadata::Keep, None)
+                .unwrap()
+                .name,
             "x.txt"
         );
     }
@@ -1799,7 +1960,7 @@ pub(crate) mod tests {
         assert!(!meta_dbg.contains("255"), "{meta_dbg}");
         assert!(!meta_dbg.contains("LEHV"), "{meta_dbg}");
 
-        let prep = prepare_source(&src, None).unwrap();
+        let prep = prepare_source(&src, Metadata::Keep, None).unwrap();
         assert_eq!(prep.mime, "video/mp4");
         let vid = prep.video.expect("validated video metadata");
         assert_eq!((vid.width, vid.height), (1920, 1080));
@@ -1824,7 +1985,12 @@ pub(crate) mod tests {
                 }),
                 small: None,
             };
-            assert!(prepare_source(&bad, None).unwrap().video.is_none());
+            assert!(
+                prepare_source(&bad, Metadata::Keep, None)
+                    .unwrap()
+                    .video
+                    .is_none()
+            );
         }
 
         // Oversized thumbnail dims/bytes or non-JPEG magic drops only the thumbnail;
@@ -1847,7 +2013,7 @@ pub(crate) mod tests {
             }),
             small: None,
         };
-        let prep = prepare_source(&bad_thumb, None).unwrap();
+        let prep = prepare_source(&bad_thumb, Metadata::Keep, None).unwrap();
         let vid = prep.video.expect("video dims still kept");
         assert_eq!(vid.duration, None);
         assert!(vid.thumbnail.is_none());
@@ -1870,7 +2036,7 @@ pub(crate) mod tests {
             }),
             small: None,
         };
-        let prep = prepare_source(&bad_magic, None).unwrap();
+        let prep = prepare_source(&bad_magic, Metadata::Keep, None).unwrap();
         let vid = prep.video.expect("video dims still kept");
         assert_eq!(vid.duration, None);
         assert!(vid.thumbnail.is_none());
@@ -1883,7 +2049,7 @@ pub(crate) mod tests {
             video: Some(valid),
             small: None,
         };
-        let prep = prepare_source(&spoofed, None).unwrap();
+        let prep = prepare_source(&spoofed, Metadata::Keep, None).unwrap();
         assert_eq!(prep.mime, "image/png");
         assert!(prep.picture.is_some());
         assert!(prep.video.is_none());
@@ -1904,7 +2070,7 @@ pub(crate) mod tests {
             video: None,
             small: None,
         };
-        let prep = prepare_source(&picked, None).unwrap();
+        let prep = prepare_source(&picked, Metadata::Keep, None).unwrap();
         assert_eq!(prep.mime, "video/mp4");
         assert_eq!(prep.name, "IMG_0042.mp4");
         assert_eq!(prep.bytes.len(), original.len());
@@ -1929,7 +2095,7 @@ pub(crate) mod tests {
             }),
             small: None,
         };
-        let prep = prepare_source(&with_meta, None).unwrap();
+        let prep = prepare_source(&with_meta, Metadata::Keep, None).unwrap();
         assert_eq!(prep.name, "clip.mp4");
         let video = prep.video.unwrap();
         assert_eq!(
@@ -1945,7 +2111,7 @@ pub(crate) mod tests {
             video: None,
             small: None,
         };
-        let prep = prepare_source(&prores, None).unwrap();
+        let prep = prepare_source(&prores, Metadata::Keep, None).unwrap();
         assert_eq!(
             (prep.mime.as_str(), prep.name.as_str()),
             ("video/quicktime", "master.mov")
@@ -1961,7 +2127,7 @@ pub(crate) mod tests {
             video: None,
             small: None,
         };
-        let prep = prepare_source(&camera, None).unwrap();
+        let prep = prepare_source(&camera, Metadata::Keep, None).unwrap();
         assert_eq!(
             (prep.mime.as_str(), prep.name.as_str()),
             ("video/quicktime", "camera.mov")
@@ -1977,7 +2143,7 @@ pub(crate) mod tests {
             video: None,
             small: None,
         };
-        let prep = prepare_source(&fake, None).unwrap();
+        let prep = prepare_source(&fake, Metadata::Keep, None).unwrap();
         assert_eq!(
             (prep.mime.as_str(), prep.name.as_str()),
             ("video/quicktime", "notes.mov")
@@ -2013,14 +2179,14 @@ pub(crate) mod tests {
         // From the terminal, by its path: an MP4 made of it, or QuickTime as it is.
         let scratch = Scratch::new("upload-qt");
         let h264 = scratch.file("clip.qt", &iphone_mov(b"avc1", false));
-        let prep = prepare_source(&Source::Path(h264), None).unwrap();
+        let prep = prepare_source(&Source::Path(h264), Metadata::Keep, None).unwrap();
         assert_eq!(
             (prep.mime.as_str(), prep.name.as_str()),
             ("video/mp4", "clip.mp4")
         );
         assert_eq!(&prep.bytes[8..12], b"mp42");
         let prores = scratch.file("master.qt", &iphone_mov(b"apcn", false));
-        let prep = prepare_source(&Source::Path(prores), None).unwrap();
+        let prep = prepare_source(&Source::Path(prores), Metadata::Keep, None).unwrap();
         assert_eq!(
             (prep.mime.as_str(), prep.name.as_str()),
             ("video/quicktime", "master.qt")
@@ -2037,7 +2203,7 @@ pub(crate) mod tests {
         assert_eq!(mime_type("CLIP.M4V", b"", None), "video/mp4");
         let scratch = Scratch::new("upload-m4v");
         let h264 = scratch.file("clip.m4v", &iphone_mov(b"avc1", false));
-        let prep = prepare_source(&Source::Path(h264), None).unwrap();
+        let prep = prepare_source(&Source::Path(h264), Metadata::Keep, None).unwrap();
         assert_eq!(
             (prep.mime.as_str(), prep.name.as_str()),
             ("video/mp4", "clip.m4v")
@@ -2051,7 +2217,7 @@ pub(crate) mod tests {
             video: None,
             small: None,
         };
-        let prep = prepare_source(&picked, None).unwrap();
+        let prep = prepare_source(&picked, Metadata::Keep, None).unwrap();
         assert_eq!(prep.mime, "video/mp4");
         assert!(prep.video.is_some());
     }
@@ -2084,7 +2250,12 @@ pub(crate) mod tests {
             small: None,
         };
         // The browser's size and small picture, the file's length (7.5 s).
-        let prep = prepare_source(&picked(iphone_mov(b"hvc1", true), None), None).unwrap();
+        let prep = prepare_source(
+            &picked(iphone_mov(b"hvc1", true), None),
+            Metadata::Keep,
+            None,
+        )
+        .unwrap();
         let video = prep.video.unwrap();
         assert_eq!(
             (video.width, video.height, video.duration),
@@ -2096,10 +2267,16 @@ pub(crate) mod tests {
         );
         // A length the browser told wins.
         let told = Some(Duration::from_secs(9));
-        let prep = prepare_source(&picked(iphone_mov(b"hvc1", true), told), None).unwrap();
+        let prep = prepare_source(
+            &picked(iphone_mov(b"hvc1", true), told),
+            Metadata::Keep,
+            None,
+        )
+        .unwrap();
         assert_eq!(prep.video.unwrap().duration, told);
         // A file whose length is not to be read: none.
-        let prep = prepare_source(&picked(b"not a movie".to_vec(), None), None).unwrap();
+        let prep =
+            prepare_source(&picked(b"not a movie".to_vec(), None), Metadata::Keep, None).unwrap();
         let video = prep.video.unwrap();
         assert_eq!((video.width, video.duration), (720, None));
     }
@@ -2164,9 +2341,17 @@ pub(crate) mod tests {
     #[test]
     fn a_picture_made_smaller_to_send_gets_a_blurred_preview() {
         let made = |bytes: Vec<u8>| {
-            prepared("a.png".to_owned(), bytes, None, None, Small::Decode)
-                .picture
-                .unwrap()
+            prepared(
+                "a.png".to_owned(),
+                bytes,
+                None,
+                None,
+                Small::Decode,
+                Metadata::Keep,
+            )
+            .unwrap()
+            .picture
+            .unwrap()
         };
         let shape = |picture: &Picture| {
             let hash = picture.blurhash.as_ref()?;
@@ -2203,7 +2388,15 @@ pub(crate) mod tests {
 
         let large = png(1200, 700);
         // Natively: decoded here, a small version made.
-        let made = prepared("a.png".to_owned(), large.clone(), None, None, Small::Decode);
+        let made = prepared(
+            "a.png".to_owned(),
+            large.clone(),
+            None,
+            None,
+            Small::Decode,
+            Metadata::Keep,
+        )
+        .unwrap();
         let picture = made.picture.unwrap();
         assert_eq!((picture.width, picture.height), (1200, 700));
         assert!(picture.thumbnail.is_some());
@@ -2215,7 +2408,9 @@ pub(crate) mod tests {
             None,
             None,
             Small::Given(None),
-        );
+            Metadata::Keep,
+        )
+        .unwrap();
         assert_eq!(header_only.mime, "image/png");
         let picture = header_only.picture.unwrap();
         assert_eq!((picture.width, picture.height), (1200, 700));
@@ -2228,7 +2423,9 @@ pub(crate) mod tests {
             None,
             None,
             Small::Given(Some(&given)),
-        );
+            Metadata::Keep,
+        )
+        .unwrap();
         let picture = with_small.picture.unwrap();
         assert_eq!(picture.blurhash, given.blurhash);
         let small = picture.thumbnail.unwrap();
@@ -2250,7 +2447,9 @@ pub(crate) mod tests {
                 None,
                 None,
                 Small::Given(Some(small)),
+                Metadata::Keep,
             )
+            .unwrap()
             .picture
             .map(|picture| {
                 // Its blurred preview counts where it is one of the kind, worth sending
@@ -2290,7 +2489,9 @@ pub(crate) mod tests {
             None,
             None,
             Small::Given(Some(&browser_jpeg(400, 300, 100))),
-        );
+            Metadata::Keep,
+        )
+        .unwrap();
         let fits = fits.picture.unwrap();
         assert!(fits.thumbnail.is_none() && fits.blurhash.is_none());
         // Through the source the browser hands over.
@@ -2301,7 +2502,7 @@ pub(crate) mod tests {
             video: None,
             small: Some(browser_jpeg(800, 466, 2_000)),
         };
-        let small = prepare_source(&source, None)
+        let small = prepare_source(&source, Metadata::Keep, None)
             .unwrap()
             .picture
             .unwrap()
@@ -2410,7 +2611,7 @@ pub(crate) mod tests {
     fn a_file_whose_type_is_known_is_that_whatever_its_name_says() {
         let known = |name: &str, bytes: &[u8]| {
             let mime = crate::agent::filetype::of(bytes).mime;
-            prepare_known(name.to_owned(), mime, bytes.to_vec(), None).unwrap()
+            prepare_known(name.to_owned(), mime, bytes.to_vec(), Metadata::Keep, None).unwrap()
         };
         let large = png(1200, 700);
         let made = known("notes.txt", &large);
@@ -2426,8 +2627,14 @@ pub(crate) mod tests {
             assert!(made.picture.is_none() && made.video.is_none());
         }
         // One that is larger than the server takes is refused by the same words.
-        let refused = prepare_known("a.txt".into(), "text/plain", vec![b'x'; 20], Some(10));
-        assert!(refused.is_err_and(|why| why.contains("a.txt is too large")));
+        let refused = prepare_known(
+            "a.txt".into(),
+            "text/plain",
+            vec![b'x'; 20],
+            Metadata::Keep,
+            Some(10),
+        );
+        assert!(refused.is_err_and(|why| why.told().contains("a.txt is too large")));
     }
 
     /// What a camera wrote into a photo goes out with it, from the app and from an
@@ -2438,9 +2645,23 @@ pub(crate) mod tests {
         let photo = turned(&jpeg_of(1200, 700));
         let holds = |bytes: &[u8]| bytes.windows(6).any(|part| part == b"Exif\0\0");
         assert!(holds(&photo));
-        let from_app = prepared("a.jpg".to_owned(), photo.clone(), None, None, Small::Decode);
-        let from_agent =
-            prepare_known("a.jpg".to_owned(), "image/jpeg", photo.clone(), None).unwrap();
+        let from_app = prepared(
+            "a.jpg".to_owned(),
+            photo.clone(),
+            None,
+            None,
+            Small::Decode,
+            Metadata::Keep,
+        )
+        .unwrap();
+        let from_agent = prepare_known(
+            "a.jpg".to_owned(),
+            "image/jpeg",
+            photo.clone(),
+            Metadata::Keep,
+            None,
+        )
+        .unwrap();
         for made in [from_app, from_agent] {
             assert_eq!(made.bytes, photo);
             let picture = made.picture.unwrap();
@@ -2663,6 +2884,255 @@ pub(crate) mod tests {
         assert_eq!(
             probe_small_version_box(&bomb, 1_000_000),
             SmallVersionProbe::Unsupported
+        );
+    }
+
+    // ----- the metadata of pictures (`remove_picture_metadata`) -----------------------
+
+    use image::ImageFormat;
+
+    use crate::picture_metadata::tests::{full, heic, tells};
+
+    const CLEANABLE: [ImageFormat; 5] = [
+        ImageFormat::Jpeg,
+        ImageFormat::Png,
+        ImageFormat::WebP,
+        ImageFormat::Gif,
+        ImageFormat::Bmp,
+    ];
+
+    fn in_memory(name: &str, mime: &str, data: &[u8]) -> Source {
+        Source::Bytes {
+            name: name.to_owned(),
+            mime: mime.to_owned(),
+            data: data.into(),
+            video: None,
+            small: None,
+        }
+    }
+
+    /// Pictures whose metadata cannot be removed, by their bytes, their name or their type
+    /// alone: each of them would go out as a plain file if nobody looked.
+    pub(crate) fn uncleanable() -> Vec<(&'static str, &'static str, Vec<u8>)> {
+        let damaged = full(ImageFormat::Jpeg, 6);
+        let damaged = damaged[..damaged.len() / 2].to_vec();
+        vec![
+            ("IMG_1.heic", "image/heic", heic()),
+            ("nothing says so", "", heic()),
+            ("IMG_2.avif", "", b"\0\0\0\x14ftypavif\0\0\0\0avif".to_vec()),
+            ("scan.tif", "image/tiff", b"II*\0\x08\0\0\0 SECRET".to_vec()),
+            ("IMG_3.DNG", "", b"MM\0*\0\0\0\x08 SECRET".to_vec()),
+            ("raw", "", b"II*\0\x08\0\0\0 SECRET".to_vec()),
+            ("new.jxl", "", b"\xff\x0a SECRET".to_vec()),
+            (
+                "drawing.svg",
+                "image/svg+xml",
+                b"<svg><!-- SECRET --></svg>".to_vec(),
+            ),
+            ("drawing", "", b"<?xml version=\"1.0\"?><svg/>".to_vec()),
+            (
+                "by its name.nef",
+                "application/octet-stream",
+                b"SECRET".to_vec(),
+            ),
+            ("by its type", "image/x-new", b"SECRET".to_vec()),
+            ("damaged.jpg", "image/jpeg", damaged),
+        ]
+    }
+
+    /// With the setting off not one byte of any file changes, whatever way it comes, and
+    /// what cannot be cleaned goes as it always did.
+    #[test]
+    fn with_picture_metadata_kept_every_file_goes_as_it_is() {
+        let scratch = Scratch::new("metadata-kept");
+        let mut files: Vec<(String, String, Vec<u8>)> = CLEANABLE
+            .iter()
+            .map(|format| {
+                let ending = format.extensions_str()[0];
+                let mime = format.to_mime_type().to_owned();
+                (format!("photo.{ending}"), mime, full(*format, 6))
+            })
+            .collect();
+        for (name, mime, bytes) in uncleanable() {
+            files.push((name.to_owned(), mime.to_owned(), bytes));
+        }
+        files.push((
+            "notes.txt".into(),
+            "text/plain".into(),
+            b"GPS notes".to_vec(),
+        ));
+        for (name, mime, bytes) in files {
+            let source = in_memory(&name, &mime, &bytes);
+            let sent = prepare_source(&source, Metadata::Keep, None).unwrap();
+            assert_eq!(sent.bytes, bytes, "{name}");
+            let sent = prepare(&scratch.file(&name, &bytes), Metadata::Keep, None).unwrap();
+            assert_eq!(sent.bytes, bytes, "{name}");
+            let sent =
+                prepare_known(name.clone(), "a/b", bytes.clone(), Metadata::Keep, None).unwrap();
+            assert_eq!(sent.bytes, bytes, "{name}");
+        }
+    }
+
+    /// With the setting on a picture goes without them, by every way it can come, and all
+    /// that is said of it is of the clean file: its type, its size as it is shown.
+    #[test]
+    fn with_picture_metadata_removed_a_picture_goes_clean_by_every_way() {
+        let scratch = Scratch::new("metadata-removed");
+        for format in CLEANABLE {
+            let bytes = full(format, 6);
+            assert!(tells(&bytes));
+            let name = format!("photo.{}", format.extensions_str()[0]);
+            let clean = picture_metadata::clean(&name, None, bytes.clone()).unwrap();
+            let kept = prepare_source(&in_memory(&name, "", &bytes), Metadata::Keep, None).unwrap();
+            let path = scratch.file(&name, &bytes);
+            let ways = [
+                prepare_source(&in_memory(&name, "", &bytes), Metadata::Remove, None),
+                // A name or a type that says otherwise changes nothing.
+                prepare_source(
+                    &in_memory("notes.txt", "text/plain", &bytes),
+                    Metadata::Remove,
+                    None,
+                ),
+                prepare_source(&path.clone().into(), Metadata::Remove, None),
+                prepare(&path, Metadata::Remove, None),
+                prepare_with_progress(&path, Metadata::Remove, None, || true, |_| true, || true),
+                prepare_known(
+                    name.clone(),
+                    format.to_mime_type(),
+                    bytes.clone(),
+                    Metadata::Remove,
+                    None,
+                ),
+            ];
+            for sent in ways {
+                let sent = sent.unwrap();
+                assert!(!tells(&sent.bytes), "{format:?}");
+                assert_eq!(sent.bytes, clean, "{format:?}");
+                assert_eq!(sent.mime, format.to_mime_type());
+                let size = |sent: &Prepared| sent.picture.as_ref().map(|p| (p.width, p.height));
+                assert!(size(&sent).is_some());
+                assert_eq!(size(&sent), size(&kept), "{format:?}");
+            }
+        }
+    }
+
+    /// What cannot be cleaned is refused before it can become a plain file, by every way,
+    /// and the words say what to do; other files are not looked into.
+    #[test]
+    fn with_picture_metadata_removed_no_picture_goes_uncleaned() {
+        let scratch = Scratch::new("metadata-refused");
+        for (name, mime, bytes) in uncleanable() {
+            let source = in_memory(name, mime, &bytes);
+            let mut ways = vec![
+                prepare_source(&source, Metadata::Remove, None),
+                prepare_source_with_progress(
+                    &source,
+                    Metadata::Remove,
+                    None,
+                    || true,
+                    |_| true,
+                    || true,
+                ),
+                prepare_known(name.to_owned(), mime, bytes.clone(), Metadata::Remove, None),
+            ];
+            // A file on the disk has no type but what its name says.
+            if name != "by its type" {
+                let path = scratch.file(name, &bytes);
+                ways.push(prepare(&path, Metadata::Remove, None));
+                let looked = can_be_cleaned(&path, None, || true, |_| true);
+                assert_eq!(looked, Err(NotReady::Metadata(name.to_owned())));
+            }
+            for refused in ways {
+                let refused = refused.err().expect(name);
+                assert_eq!(refused, NotReady::Metadata(name.to_owned()));
+                assert_eq!(
+                    refused.told(),
+                    format!(
+                        "{name} was not sent: its metadata could not be removed. Turn off \
+                         Remove picture metadata to send it as it is"
+                    )
+                );
+            }
+            assert_eq!(
+                bytes_can_be_cleaned(&source),
+                Err(NotReady::Metadata(name.to_owned()))
+            );
+        }
+        // A video holds the place it was taken at too: it is no picture, and goes as it is.
+        for (name, mime, bytes) in [
+            (
+                "notes.txt",
+                "text/plain",
+                &b"BM is no picture, nor is GPS"[..],
+            ),
+            (
+                "clip.mp4",
+                "video/mp4",
+                b"\0\0\0\x14ftypisom\0\0\0\0isom GPS",
+            ),
+        ] {
+            let source = in_memory(name, mime, bytes);
+            let sent = prepare_source(&source, Metadata::Remove, None).unwrap();
+            assert_eq!(sent.bytes, bytes);
+            assert_eq!(bytes_can_be_cleaned(&source), Ok(()));
+        }
+    }
+
+    /// The blurred preview and the small version are of the picture that goes: turned as
+    /// it is shown, and not larger than it.
+    #[test]
+    fn the_small_version_of_a_cleaned_picture_is_turned_as_the_picture_is() {
+        let mut photo = Vec::new();
+        crate::images::demo_picture(1200, 900)
+            .write_to(&mut Cursor::new(&mut photo), ImageFormat::Jpeg)
+            .unwrap();
+        // The camera's block, from a picture that has one: it is turned by a quarter.
+        let turned = full(ImageFormat::Jpeg, 6);
+        let at = turned
+            .windows(6)
+            .position(|part| part == b"Exif\0\0")
+            .unwrap()
+            - 4;
+        let length = usize::from(u16::from_be_bytes([turned[at + 2], turned[at + 3]]));
+        photo.splice(2..2, turned[at..at + 2 + length].iter().copied());
+        let sent = prepare_bytes(
+            "photo.jpg".into(),
+            "image/jpeg",
+            &photo,
+            None,
+            None,
+            Metadata::Remove,
+            None,
+        )
+        .unwrap();
+        assert!(tells(&photo) && !tells(&sent.bytes));
+        assert!(sent.bytes.len() < photo.len());
+        let picture = sent.picture.unwrap();
+        assert_eq!((picture.width, picture.height), (900, 1200));
+        let small = picture.thumbnail.unwrap();
+        assert!(small.width < small.height);
+        assert!(!tells(&small.bytes));
+        assert!(picture.blurhash.is_some());
+    }
+
+    /// A long name does not push what to do about it out of the words, and neither they
+    /// nor the name get into a log.
+    #[test]
+    fn a_refused_picture_is_named_in_short_and_never_in_a_log() {
+        let name = format!("{}.heic", "secret-place ".repeat(30));
+        let refused = NotReady::Metadata(name.clone());
+        assert_eq!(format!("{refused:?}"), "NotReady::Metadata");
+        assert_eq!(
+            format!("{:?}", NotReady::from(format!("{name} is too large"))),
+            "NotReady::Reason"
+        );
+        let told = refused.told();
+        assert!(crate::text::width(&told) < 160, "{told}");
+        assert!(told.ends_with("Turn off Remove picture metadata to send it as it is"));
+        assert_eq!(
+            picture_not_sent("huge.png", &too_large_to_clean()),
+            "huge.png was not sent: the browser removes the metadata of pictures of up to 20 MB \
+             only. Turn off Remove picture metadata to send it as it is"
         );
     }
 }

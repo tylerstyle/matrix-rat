@@ -39,6 +39,7 @@ use super::access::{KnownRules, RoomAllow, RoomGuestAccess};
 use super::invite::{InviteFailed, PastMessages, PastShared};
 use super::spaces::{SpaceDetails, SpaceEdit};
 use crate::model::RoomPower;
+use crate::picture_metadata::Metadata;
 use crate::rt::{self, JoinHandle};
 use crate::text::{sanitize, sanitize_line, truncate};
 use crate::time::Instant;
@@ -231,6 +232,8 @@ pub enum ManageCmd {
     SetRoomAvatar {
         room_id: String,
         source: crate::files::Source,
+        /// Whether it goes without its metadata, as the setting is.
+        metadata: Metadata,
     },
     /// Remove the room's avatar picture.
     RemoveRoomAvatar {
@@ -1770,13 +1773,17 @@ impl Manager {
                     },
                 );
             }
-            ManageCmd::SetRoomAvatar { room_id, source } => {
+            ManageCmd::SetRoomAvatar {
+                room_id,
+                source,
+                metadata,
+            } => {
                 self.spawn_setting(
                     room_id,
                     Change::RoomAvatar,
                     move |client, room| async move {
                         let (mime, bytes) =
-                            super::people::prepare_avatar_upload(&client, source).await?;
+                            super::people::prepare_avatar_upload(&client, source, metadata).await?;
                         rt::timeout(
                             Duration::from_secs(60),
                             room.upload_avatar(&mime, bytes, None),
@@ -5613,10 +5620,12 @@ pub(super) mod tests {
                 room_id: "!secret_r:example.org".into(),
             },
             ManageCmd::SetRoomAvatar {
+                metadata: Metadata::Keep,
                 room_id: "!secret_r:example.org".into(),
                 source: std::path::PathBuf::from("/tmp/secret-room-avatar.png").into(),
             },
             ManageCmd::SetRoomAvatar {
+                metadata: Metadata::Keep,
                 room_id: "!secret_r:example.org".into(),
                 source: crate::files::Source::Bytes {
                     name: "secret-room-avatar.png".into(),
@@ -6032,6 +6041,7 @@ pub(super) mod tests {
 
             // Called a picture, typed as one by the browser, and none: refused.
             alice.manage(ManageCmd::SetRoomAvatar {
+                metadata: Metadata::Keep,
                 room_id: room_id.clone(),
                 source: bytes("crest.png", b"no picture at all"),
             });
@@ -6052,6 +6062,7 @@ pub(super) mod tests {
                 .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
                 .unwrap();
             alice.manage(ManageCmd::SetRoomAvatar {
+                metadata: Metadata::Keep,
                 room_id: room_id.clone(),
                 source: bytes("Pictures/crest.png", &png),
             });

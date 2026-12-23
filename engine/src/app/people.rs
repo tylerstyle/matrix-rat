@@ -1424,7 +1424,10 @@ impl App {
                 form.busy = Some("Uploading avatar…");
                 form.pending = Some(OwnProfileAction::Avatar);
             }
-            self.send_matrix(MatrixCmd::SetOwnAvatar { source });
+            self.send_matrix(MatrixCmd::SetOwnAvatar {
+                source,
+                metadata: self.picture_metadata(),
+            });
             return;
         }
         if raw.is_empty() {
@@ -1486,6 +1489,7 @@ impl App {
         form.pending = Some(OwnProfileAction::Avatar);
         self.send_matrix(MatrixCmd::SetOwnAvatar {
             source: Source::Path(path),
+            metadata: self.picture_metadata(),
         });
     }
 
@@ -2289,7 +2293,7 @@ mod tests {
         app.on_event(key(KeyCode::Enter));
         assert!(matches!(
             drain_cmds(&mut commands).as_slice(),
-            [MatrixCmd::SetOwnAvatar { source: Source::Path(path) }] if path == &img
+            [MatrixCmd::SetOwnAvatar { source: Source::Path(path), .. }] if path == &img
         ));
         app.on_matrix(MatrixEvent::OwnProfileResult {
             what: OwnProfileAction::Avatar,

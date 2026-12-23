@@ -30,6 +30,7 @@ use super::manage::{
 };
 use super::safety;
 use crate::files::Source;
+use crate::picture_metadata::{self, Metadata};
 use crate::rt::{self, JoinSet};
 use crate::text::{is_blank, sanitize_line};
 use crate::time::Instant;
@@ -905,7 +906,7 @@ impl People {
         ));
     }
 
-    pub fn set_avatar(&mut self, source: Source) {
+    pub fn set_avatar(&mut self, source: Source, metadata: Metadata) {
         self.reap();
         let client = self.client.clone();
         let events = self.events.clone();
@@ -916,7 +917,7 @@ impl People {
             "Could not update your profile picture.",
             events,
             async move {
-                let result = set_avatar(&client, source).await;
+                let result = set_avatar(&client, source, metadata).await;
                 if result.is_ok() {
                     poke.notify_one();
                 }
@@ -1835,6 +1836,7 @@ pub(super) async fn set_display_name(client: &Client, name: Option<String>) -> R
 pub(super) async fn prepare_avatar_upload(
     client: &Client,
     source: Source,
+    metadata: Metadata,
 ) -> Result<(mime::Mime, Vec<u8>), String> {
     let limit = rt::timeout(
         Duration::from_secs(5),
@@ -1853,7 +1855,12 @@ pub(super) async fn prepare_avatar_upload(
             let mime = upload::avatar_type(&name, &data, limit)?
                 .parse()
                 .map_err(|_| format!("{name} has an unsupported image type"))?;
-            return Ok((mime, data.to_vec()));
+            let bytes = data.to_vec();
+            let bytes = match metadata {
+                Metadata::Keep => bytes,
+                Metadata::Remove => cleaned_avatar(name, bytes).await?,
+            };
+            return Ok((mime, bytes));
         }
         Source::Picked(file) => return Err(upload::too_large_for_a_picture(&file)),
     };
@@ -1864,6 +1871,7 @@ pub(super) async fn prepare_avatar_upload(
         move |progress| {
             upload::prepare_with_progress(
                 &owned_path,
+                metadata,
                 limit,
                 || progress.opened(),
                 |n| progress.bytes(n),
@@ -1872,10 +1880,11 @@ pub(super) async fn prepare_avatar_upload(
         },
     )
     .await
-    .map_err(|err| err.picture_message().to_owned())??;
+    .map_err(|err| err.picture_message().to_owned())?
+    .map_err(upload::NotReady::told)?;
     // The browser has the page's thread only: the work is done in place.
     #[cfg(target_family = "wasm")]
-    let prepared = upload::prepare(&owned_path, limit)?;
+    let prepared = upload::prepare(&owned_path, metadata, limit).map_err(upload::NotReady::told)?;
     if prepared.picture.is_none() {
         return Err(format!("{} is not a readable image", prepared.name));
     }
@@ -1889,8 +1898,31 @@ pub(super) async fn prepare_avatar_upload(
     Ok((mime, prepared.bytes))
 }
 
-pub(super) async fn set_avatar(client: &Client, source: Source) -> Result<(), String> {
-    let (mime, bytes) = prepare_avatar_upload(client, source).await?;
+/// The picture `bytes`, called `name`, without its metadata; or why it cannot be sent, as a
+/// sentence for the user. Natively on a thread that may take its time; the browser has the
+/// page's only.
+async fn cleaned_avatar(name: String, bytes: Vec<u8>) -> Result<Vec<u8>, String> {
+    #[cfg(not(target_family = "wasm"))]
+    let (name, cleaned) = tokio::task::spawn_blocking(move || {
+        let cleaned = picture_metadata::clean(&name, None, bytes);
+        (name, cleaned)
+    })
+    .await
+    .map_err(|err| {
+        tracing::warn!(why = %crate::logsafe::kind(&err), "preparing an avatar failed");
+        "Could not read the picture".to_owned()
+    })?;
+    #[cfg(target_family = "wasm")]
+    let cleaned = picture_metadata::clean(&name, None, bytes);
+    cleaned.map_err(|picture_metadata::CannotClean| upload::NotReady::Metadata(name).told())
+}
+
+pub(super) async fn set_avatar(
+    client: &Client,
+    source: Source,
+    metadata: Metadata,
+) -> Result<(), String> {
+    let (mime, bytes) = prepare_avatar_upload(client, source, metadata).await?;
     let mxc = rt::timeout(UPLOAD_TIMEOUT, client.account().upload_avatar(&mime, bytes))
         .await
         .map_err(|_| "Uploading the avatar took too long.".to_owned())?
@@ -3346,6 +3378,70 @@ mod tests {
         );
     }
 
+    /// Your picture and a room's are made ready by the same code: with the setting on they
+    /// go without their metadata, from memory as from the disk, and one that cannot be
+    /// cleaned does not go; with it off they go as they are.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_avatar_goes_without_its_metadata_or_not_at_all() {
+        use image::ImageFormat;
+
+        use crate::matrix::spaces::fake;
+        use crate::picture_metadata::tests::{full, tells};
+
+        let server = fake::Server::start(serde_json::json!({ "join": {} })).await;
+        let client = fake::client(&server).await;
+        let scratch = crate::upload::tests::Scratch::new("avatar-metadata");
+        let in_memory = |name: &str, bytes: &[u8]| Source::Bytes {
+            name: name.to_owned(),
+            mime: String::new(),
+            data: bytes.into(),
+            video: None,
+            small: None,
+        };
+        for format in [
+            ImageFormat::Jpeg,
+            ImageFormat::Png,
+            ImageFormat::WebP,
+            ImageFormat::Gif,
+            ImageFormat::Bmp,
+        ] {
+            let face = full(format, 6);
+            let path = scratch.file("face", &face);
+            for source in [in_memory("face", &face), Source::Path(path)] {
+                let ready = |metadata| prepare_avatar_upload(&client, source.clone(), metadata);
+                let (mime, bytes) = ready(Metadata::Keep).await.unwrap();
+                assert_eq!(mime.essence_str(), format.to_mime_type());
+                assert!(bytes == face, "{format:?}");
+                let (mime, bytes) = ready(Metadata::Remove).await.unwrap();
+                assert_eq!(mime.essence_str(), format.to_mime_type());
+                assert!(!tells(&bytes), "{format:?}");
+                let clean = picture_metadata::clean("face", None, face.clone()).unwrap();
+                assert!(bytes == clean, "{format:?}");
+            }
+        }
+        // Read as a picture by its header, and damaged behind it.
+        let mut damaged = full(ImageFormat::Png, 6);
+        damaged.truncate(damaged.len() / 2);
+        let path = scratch.file("damaged.png", &damaged);
+        for source in [in_memory("damaged.png", &damaged), Source::Path(path)] {
+            let ready = |metadata| prepare_avatar_upload(&client, source.clone(), metadata);
+            assert!(ready(Metadata::Keep).await.unwrap().1 == damaged);
+            assert_eq!(
+                ready(Metadata::Remove).await.unwrap_err(),
+                "damaged.png was not sent: its metadata could not be removed. Turn off Remove \
+                 picture metadata to send it as it is"
+            );
+        }
+        // A picture of a kind that is no avatar either way.
+        for (name, _, bytes) in crate::upload::tests::uncleanable() {
+            let path = scratch.file(name, &bytes);
+            for source in [in_memory(name, &bytes), Source::Path(path)] {
+                let refused = prepare_avatar_upload(&client, source, Metadata::Remove).await;
+                assert!(refused.is_err(), "{name}");
+            }
+        }
+    }
+
     /// Your avatar from bytes in memory (the browser's, web phase 2 step 8): bytes
     /// that are no picture are refused by the worker too; a picture is set, the server
     /// holds what was given, and it is removed again.
@@ -3430,6 +3526,7 @@ mod tests {
 
         // Called a picture, typed as one by the browser, and none: refused.
         handle.send(MatrixCmd::SetOwnAvatar {
+            metadata: Metadata::Keep,
             source: bytes("me.png", b"no picture at all"),
         });
         let MatrixEvent::OwnProfileResult { result, .. } =
@@ -3444,6 +3541,7 @@ mod tests {
             .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
             .unwrap();
         handle.send(MatrixCmd::SetOwnAvatar {
+            metadata: Metadata::Keep,
             source: bytes("Pictures/me.png", &png),
         });
         let MatrixEvent::OwnProfileResult { result, .. } =
@@ -3638,6 +3736,7 @@ mod tests {
             let avatar_path = root.join("avatar.png");
             std::fs::write(&avatar_path, &png_bytes).unwrap();
             handle.send(MatrixCmd::SetOwnAvatar {
+                metadata: Metadata::Keep,
                 source: Source::Path(avatar_path),
             });
             recv_until(&mut events, "set avatar result", |e| match e {
