@@ -427,6 +427,7 @@ fn modal_variant(modal: &Modal) -> &'static str {
         Modal::Login(_) => "Login",
         Modal::Recovery(_) => "Recovery",
         Modal::Emoji(_) => "Emoji",
+        Modal::QuickReact(_) => "QuickReact",
         Modal::Settings(_) => "Settings",
         Modal::Verify(_) => "Verify",
         Modal::Palette(_) => "Palette",
@@ -538,6 +539,7 @@ fn popup_state(app: &App) -> String {
                 Modal::Palette(p) => format!("pick={}", p.pick.is_some()),
                 Modal::Verify(v) => format!("kind={:?}", v.kind),
                 Modal::Emoji(_)
+                | Modal::QuickReact(_)
                 | Modal::Search(_)
                 | Modal::GlobalSearch(_)
                 | Modal::Menu(_)

@@ -211,13 +211,19 @@ pub struct Menu {
     pub items: Vec<Item>,
     pub selected: usize,
     pub anchor: Anchor,
-    /// The entry that was chosen once and asks to be chosen again.
+    /// Whether the entry that was chosen once and asks to be chosen again.
     pub armed: Option<usize>,
+    /// Optional floating Quick-React Pill shown directly above a message context menu
+    /// (skin-tone-applied slots). `None` for non-message menus or unreactable messages.
+    pub quick_react: Option<Vec<&'static emojis::Emoji>>,
+    /// Set by `ui::menu::draw` when the above-menu Quick-React Pill actually fit on screen
+    /// so `1`–`7` shortcuts only fire when the pill is visible.
+    pub quick_react_shown: bool,
 }
 
 /// Hand-written: the title can be a room's or a person's name, and the entries of
 /// "Read by" are people. Of the target only its kind is shown, as `Target` shows
-/// everything in tests.
+/// everything in tests. Emoji slots stay out of logs (only count is shown).
 impl std::fmt::Debug for Menu {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let target = match &self.target {
@@ -233,6 +239,8 @@ impl std::fmt::Debug for Menu {
             .field("selected", &self.selected)
             .field("anchor", &self.anchor)
             .field("armed", &self.armed)
+            .field("quick_react_len", &self.quick_react.as_ref().map(Vec::len))
+            .field("quick_react_shown", &self.quick_react_shown)
             .finish_non_exhaustive()
     }
 }
@@ -277,7 +285,58 @@ impl Menu {
             selected: 0,
             anchor,
             armed: None,
+            quick_react: None,
+            quick_react_shown: false,
         })
+    }
+
+    /// Outer width of a bordered Quick-React Pill holding `slot_count` emoji slots plus `| +`.
+    pub fn quick_react_width(slot_count: usize) -> u16 {
+        // Borders (2) + left pad (1) + 3 cols/slot + "│ " (2) + "+" (1) + right pad (1)
+        (7 + slot_count.saturating_mul(3)).min(usize::from(u16::MAX)) as u16
+    }
+
+    /// Places a bordered 3-row Quick-React Pill on `screen`. When `menu_rect` is `Some`,
+    /// the pill sits directly above the context menu only when at least 3 rows remain above
+    /// it; otherwise it is omitted so the menu falls back to its `"React…"` entry.
+    pub fn place_quick_react(
+        screen: Rect,
+        slot_count: usize,
+        anchor: Anchor,
+        menu_rect: Option<Rect>,
+    ) -> Option<Rect> {
+        const PILL_H: u16 = 3;
+        if slot_count == 0 {
+            return None;
+        }
+        let pill_w = Self::quick_react_width(slot_count);
+        if screen.width < pill_w || screen.height < PILL_H {
+            return None;
+        }
+        if let Some(menu) = menu_rect {
+            if menu.y < screen.y.saturating_add(PILL_H) {
+                return None;
+            }
+            let x = menu
+                .x
+                .clamp(screen.x, screen.right().saturating_sub(pill_w));
+            return Some(Rect::new(x, menu.y - PILL_H, pill_w, PILL_H));
+        }
+        let last_row = screen.bottom() - 1;
+        let column = anchor
+            .column
+            .clamp(screen.x, screen.right().saturating_sub(1));
+        let bottom = anchor.bottom.clamp(screen.y, last_row);
+        let top = anchor.top.clamp(screen.y, bottom);
+        let x = column.min(screen.right().saturating_sub(pill_w));
+        let y = if top >= screen.y.saturating_add(PILL_H) {
+            top - PILL_H
+        } else if bottom.saturating_add(PILL_H) <= last_row {
+            bottom + 1
+        } else {
+            screen.y
+        };
+        Some(Rect::new(x, y, pill_w, PILL_H))
     }
 
     /// Selects an entry. Moving away from an armed one takes its question back.
@@ -419,6 +478,22 @@ pub struct MessageFacts {
     pub browser: bool,
 }
 
+/// Whether `message` currently accepts reactions (shared by the context menu entry,
+/// above-menu Quick-React Pill, and standalone `Action::React`).
+pub fn can_react(message: &Message, connected: bool) -> bool {
+    if message.local.is_some() {
+        return false;
+    }
+    let on_server = matches!(message.item, Some(ItemRef::Event(_)));
+    let addressable = on_server || !connected;
+    let sent = message.state == SendState::Sent;
+    let readable = matches!(
+        message.kind,
+        MsgKind::Text | MsgKind::Emote | MsgKind::Notice
+    );
+    sent && addressable && readable
+}
+
 /// The entries for a message. Empty for lines that are not messages.
 pub fn message_items(message: &Message, facts: MessageFacts, keys: &Keymap) -> Vec<Item> {
     use Context::Timeline;
@@ -495,7 +570,7 @@ pub fn message_items(message: &Message, facts: MessageFacts, keys: &Keymap) -> V
             Action::JumpToReply,
         ));
     }
-    if sent && addressable && readable {
+    if can_react(message, facts.connected) {
         items.push(Item::action(keys, "React…", Timeline, Action::React));
     }
     if sent && addressable && readable && message.editable() {

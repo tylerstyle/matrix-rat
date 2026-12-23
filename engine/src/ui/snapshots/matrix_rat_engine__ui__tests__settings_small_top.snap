@@ -13,15 +13,15 @@ expression: top
 "│ C  caro│   Rooms bar             ● on                               │ded?   ┃│"
 "│ Rooms  │   Link previews         ◂ off ▸                            │       ┃│"
 "│ D  desi│   Date style            ◂ 16 Dec ▸                         │       ┃│"
-"│ N  nixo│ Behaviour                                                  │still …┃│"
-"│ O  off-│   Mouse                 ● on                               │       ┃│"
+"│ N  nixo│   Skin tone             ◂ 👋 Default ▸                     │still …┃│" Hidden by multi-width symbols: [(38, " ")]
+"│ O  off-│ Behaviour                                                  │       ┃│"
+"│        │   Mouse                 ● on                               │       ┃│"
 "│        │   Esc closes the chat   ● on                               │       ┃│"
 "│        │   Typing notices        ● on                               │       ┃│"
 "│        │   Read receipts         ● on                               │       ┃│"
 "│        │   Read markers          ● on                               │       ┃│"
-"│        │   Search history        ● 3 months                         │       ┃│"
-"│        │   Notifications         ○ off                              │ 🐀    ┃│" Hidden by multi-width symbols: [(73, " ")]
-"│        │   Do not disturb        ○ off                            ▼ │────────╯"
+"│        │   Search history        ● 3 months                         │ 🐀    ┃│" Hidden by multi-width symbols: [(73, " ")]
+"│        │   Notifications         ○ off                            ▼ │────────╯"
 "│        │ F3 cycles this, or the active dark/light slot when paired; │────────╮"
 "│        │ themes/ files reload live.                                 │  📎 🙂 │" Hidden by multi-width symbols: [(74, " "), (77, " ")]
 "╰────────╰───────────────── ↑↓ select · ←→ change · Enter · Esc close ╯────────╯"

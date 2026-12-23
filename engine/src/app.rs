@@ -843,6 +843,10 @@ pub struct App {
     pub(crate) link_previews: crate::config::LinkPreviews,
     /// How the date beside the time of a message from an earlier day is written.
     pub(crate) date_style: crate::dates::DateStyle,
+    /// User-selected skin tone applied live to quick reactions, recent emoji, and the grid.
+    pub(crate) skin_tone: crate::emoji::SkinTone,
+    /// Optional validated `quick_reactions` override from `config.toml` (`None` = default 7).
+    pub(crate) quick_reactions_config: Option<Vec<String>>,
     /// Today, as the dates and the day lines were last laid out with; looked at again
     /// on every tick, so that they change at midnight (see `crate::dates`).
     pub(crate) today: jiff::civil::Date,
@@ -1098,6 +1102,11 @@ impl std::fmt::Debug for App {
             .field("pending_notices", &self.pending_notices.len())
             .field("link_previews", &self.link_previews)
             .field("date_style", &self.date_style)
+            .field("skin_tone", &self.skin_tone)
+            .field(
+                "quick_reactions_custom",
+                &self.quick_reactions_config.is_some(),
+            )
             .field("phone_enter", &self.phone_enter)
             .field("text_size", &self.text_size)
             .field("doctor_generation", &self.doctor_generation)
@@ -1258,6 +1267,8 @@ impl App {
         app.room_previews = config.room_previews;
         app.link_previews = config.link_previews;
         app.date_style = config.date_style;
+        app.skin_tone = config.skin_tone;
+        app.quick_reactions_config = config.quick_reactions.clone();
         app.phone_enter = config.phone_enter;
         app.text_size = config
             .text_size
@@ -1419,6 +1430,8 @@ impl App {
             room_previews: false,
             link_previews: crate::config::LinkPreviews::Off,
             date_style: crate::dates::DateStyle::DayMonth,
+            skin_tone: crate::emoji::SkinTone::Default,
+            quick_reactions_config: None,
             today: crate::dates::Clock::System.today(),
             date_clock: crate::dates::Clock::System,
             phone_enter: crate::config::PhoneEnter::Newline,
@@ -2767,6 +2780,14 @@ impl App {
         }
     }
 
+    /// Quick-reaction slots resolved with the current [`Self::skin_tone`] applied live.
+    pub(crate) fn quick_reactions(&self) -> Vec<&'static emojis::Emoji> {
+        crate::emoji::resolve_quick_reactions(
+            self.quick_reactions_config.as_deref(),
+            self.skin_tone,
+        )
+    }
+
     /// What the settings menu shows next to a row.
     pub(crate) fn setting_value(&self, setting: Setting) -> String {
         let switch = |on: bool| if on { "on" } else { "off" }.to_owned();
@@ -2783,6 +2804,7 @@ impl App {
             Setting::RoomPreviews => switch(self.room_previews),
             Setting::LinkPreviews => self.link_previews.label().to_owned(),
             Setting::DateStyle => self.date_style.label().to_owned(),
+            Setting::SkinTone => self.skin_tone.label().to_owned(),
             Setting::PhoneEnter => self.phone_enter.label().to_owned(),
             Setting::Mouse => switch(self.mouse),
             Setting::EscClosesChat => switch(self.esc_closes_chat),
@@ -2964,6 +2986,10 @@ impl App {
                 self.save_setting("date_style", self.date_style.name());
                 // Nothing else to do: the style is part of what the rows are laid out
                 // with (`App::dates`), so they are laid out afresh with it.
+            }
+            Setting::SkinTone => {
+                self.skin_tone = self.skin_tone.step(if delta < 0 { -1 } else { 1 });
+                self.save_setting("skin_tone", self.skin_tone.name());
             }
             Setting::RoomPreviews => {
                 self.room_previews = !self.room_previews;
@@ -3776,6 +3802,7 @@ impl App {
                     }
                 }
                 Modal::Emoji(_)
+                | Modal::QuickReact(_)
                 | Modal::Settings(_)
                 | Modal::Verify(_)
                 | Modal::Palette(_)
@@ -3988,6 +4015,7 @@ impl App {
                     | Modal::PollVote(_)
                     | Modal::Stickers(_)
                     | Modal::Emoji(_)
+                    | Modal::QuickReact(_)
                     | Modal::Details(_)
                     | Modal::Threads(_)
                     | Modal::Keywords(_)
@@ -5796,16 +5824,18 @@ impl App {
                 if let Some(i) = self.timeline.selected
                     && self.modal.is_none()
                     && let Some(message) = self.messages().get(i)
+                    && crate::menu::can_react(message, !self.is_demo())
                 {
-                    let message_id = message.id.clone();
-                    // Custom emoji and recently used emoji too; packs load now if needed.
+                    // Warm up custom emoji packs now so morphing into the full picker is instant.
                     self.want_emotes();
-                    let picker = EmojiPicker::open(
-                        Some((i, message_id)),
-                        self.recent_emoji.entries(),
-                        &self.emotes.catalog,
-                    );
-                    self.open_modal(Modal::Emoji(picker));
+                    let Some(target) = self.message_ref(i) else {
+                        return;
+                    };
+                    let anchor = self.message_anchor(i);
+                    let slots = self.quick_reactions();
+                    self.open_modal(Modal::QuickReact(crate::modal::QuickReactPopup::new(
+                        target, slots, anchor,
+                    )));
                 }
             }
             Action::Delete => {
@@ -5910,8 +5940,12 @@ impl App {
                 if self.modal.is_none() {
                     self.set_focus(Pane::Composer);
                     self.want_emotes();
-                    let picker =
-                        EmojiPicker::open(None, self.recent_emoji.entries(), &self.emotes.catalog);
+                    let picker = EmojiPicker::open(
+                        None,
+                        self.recent_emoji.entries(),
+                        &self.emotes.catalog,
+                        self.skin_tone,
+                    );
                     self.open_modal(Modal::Emoji(picker));
                 }
             }
@@ -6252,6 +6286,7 @@ impl App {
             }
             Some(
                 Modal::Emoji(_)
+                | Modal::QuickReact(_)
                 | Modal::Settings(_)
                 | Modal::Keybinds(_)
                 | Modal::IgnoredUsers(_)
@@ -6294,8 +6329,43 @@ impl App {
         self.prune_pending_pastes();
     }
 
-    /// Result `at` of the picker was chosen: react with it, or put it in the draft.
-    fn pick_emoji(&mut self, at: usize) {
+    /// Opens the full emoji picker directly for message `index` (used by context menu
+    /// `"React…"` and when morphing out of `Modal::QuickReact`).
+    pub(super) fn open_emoji_picker_for_message(&mut self, index: usize, seed_query: Option<char>) {
+        let Some(message) = self.messages().get(index) else {
+            return;
+        };
+        let message_id = message.id.clone();
+        self.want_emotes();
+        let mut picker = EmojiPicker::open(
+            Some((index, message_id)),
+            self.recent_emoji.entries(),
+            &self.emotes.catalog,
+            self.skin_tone,
+        );
+        if let Some(ch) = seed_query {
+            picker.query.set(ch.to_string());
+            picker.refilter();
+        }
+        self.open_modal(Modal::Emoji(picker));
+    }
+
+    /// Records a chosen Unicode emoji in `recent_emoji` and persists it when stored.
+    fn record_recent_unicode(&mut self, glyph: &str) {
+        if self.recent_emoji.owner().is_none()
+            && let Some(uid) = &self.user_id
+        {
+            self.recent_emoji.set_owner(uid.as_str());
+        }
+        self.recent_emoji.record_unicode(glyph);
+        if self.bookmarks.stored {
+            self.recent_emoji.save(self.storage.as_ref());
+        }
+    }
+
+    /// Result `at` of the picker was chosen: react with it (always closes), or put it in
+    /// the draft (stays open during compose bursts when `keep_open` is `true`).
+    fn pick_emoji(&mut self, at: usize, keep_open: bool) {
         let Some(Modal::Emoji(picker)) = &self.modal else {
             return;
         };
@@ -6303,8 +6373,15 @@ impl App {
             return;
         };
         let custom = picker.custom_at(at).cloned();
-        let Some(Modal::Emoji(picker)) = self.modal.take() else {
-            return;
+        let is_react = picker.react_to.is_some();
+        let staying_open = !is_react && keep_open;
+        let react_to = if staying_open {
+            None
+        } else {
+            let Some(Modal::Emoji(picker)) = self.modal.take() else {
+                return;
+            };
+            picker.react_to
         };
         if self.recent_emoji.owner().is_none()
             && let Some(uid) = &self.user_id
@@ -6327,7 +6404,7 @@ impl App {
             }
             (Pick::Custom(_), None) => {}
         }
-        let Some((index, id)) = picker.react_to else {
+        let Some((index, id)) = react_to else {
             self.set_focus(Pane::Composer);
             match (pick, custom) {
                 (Pick::Custom(_), Some(custom)) => self.insert_custom_emoji(&custom),
@@ -6439,8 +6516,9 @@ impl App {
                 )]
                 match code {
                     KeyCode::Enter => {
+                        let keep_open = mods.contains(KeyModifiers::SHIFT);
                         let selected = picker.selected;
-                        self.pick_emoji(selected);
+                        self.pick_emoji(selected, keep_open);
                     }
                     KeyCode::Tab if plain => self.toggle_selected_emoji_pack_global(),
                     KeyCode::Left if mods == KeyModifiers::ALT || mods == KeyModifiers::SHIFT => {
@@ -6468,6 +6546,7 @@ impl App {
                     }
                 }
             }
+            Some(Modal::QuickReact(_)) => self.on_quick_react_key(code, mods),
             Some(Modal::Settings(menu)) if menu.editing.is_some() =>
             {
                 #[expect(
@@ -6493,6 +6572,7 @@ impl App {
                             | Setting::RoomPreviews
                             | Setting::LinkPreviews
                             | Setting::DateStyle
+                            | Setting::SkinTone
                             | Setting::PhoneEnter
                             | Setting::Mouse
                             | Setting::EscClosesChat
@@ -7755,6 +7835,7 @@ impl App {
                 Modal::Emoji(_) => {
                     mods == KeyModifiers::ALT && matches!(code, KeyCode::Left | KeyCode::Right)
                 }
+                Modal::QuickReact(_) => false,
                 Modal::Login(_)
                 | Modal::Recovery(_)
                 | Modal::Verify(_)
@@ -8207,8 +8288,8 @@ impl App {
             Some(Modal::New(_) | Modal::RoomInfo(_)) => {
                 return self.on_manage_paste(&text, first_line);
             }
-            // A paste is not an answer to a menu.
-            Some(Modal::Menu(_)) => return,
+            // A paste is not an answer to a menu or quick-react pill.
+            Some(Modal::Menu(_) | Modal::QuickReact(_)) => return,
             Some(Modal::Keybinds(_)) => return,
             Some(Modal::IgnoredUsers(_)) => return self.on_ignored_users_paste(first_line),
             Some(Modal::Report(_)) => return self.on_report_paste(first_line),
@@ -8354,8 +8435,15 @@ impl App {
                     }
                     // The label of a field: the field is focused, its caret stays.
                     Some(HitId::InputLabel(target)) => self.click_input(target, None),
-                    Some(HitId::Emoji(index)) => self.pick_emoji(index),
-                    Some(HitId::EmojiPackGlobal) => self.toggle_selected_emoji_pack_global(),
+                    Some(HitId::Emoji(index)) => {
+                        let keep_open = mouse.modifiers.contains(KeyModifiers::SHIFT);
+                        self.pick_emoji(index, keep_open);
+                    }
+                    Some(HitId::EmojiPackGlobal(sec_idx)) => {
+                        self.toggle_emoji_pack_at_section(sec_idx);
+                    }
+                    // Handled above in `menu_mouse` while a menu or QuickReact is open.
+                    Some(HitId::QuickReact(_) | HitId::QuickReactMore) => {}
                     Some(HitId::EmojiCategory(idx)) => {
                         if let Some(Modal::Emoji(picker)) = &mut self.modal
                             && let Some(cat) = crate::emoji::EmojiCategory::ALL.get(idx).copied()
@@ -9362,32 +9450,32 @@ mod tests {
         let shift_left = InputEvent::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT));
         let shift_right = InputEvent::Key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
 
-        // Composer flow (no custom packs -> Custom hidden, wraps Flags <-> All).
+        // Composer flow (no custom packs, no recent yet -> starts at SmileysAndEmotion, wraps Flags <-> Smileys).
         app.rooms = demo_rooms();
         app.perform(Action::OpenEmoji);
         assert!(matches!(
             &app.modal,
-            Some(Modal::Emoji(p)) if p.react_to.is_none() && p.category == EmojiCategory::All
+            Some(Modal::Emoji(p)) if p.react_to.is_none() && p.category == EmojiCategory::SmileysAndEmotion
         ));
         app.on_event(alt_right.clone());
         assert!(matches!(
             &app.modal,
-            Some(Modal::Emoji(p)) if p.category == EmojiCategory::SmileysAndEmotion
+            Some(Modal::Emoji(p)) if p.category == EmojiCategory::PeopleAndBody
         ));
         app.on_event(shift_right.clone());
         assert!(matches!(
             &app.modal,
-            Some(Modal::Emoji(p)) if p.category == EmojiCategory::PeopleAndBody
+            Some(Modal::Emoji(p)) if p.category == EmojiCategory::AnimalsAndNature
         ));
         app.on_event(shift_left.clone());
         assert!(matches!(
             &app.modal,
-            Some(Modal::Emoji(p)) if p.category == EmojiCategory::SmileysAndEmotion
+            Some(Modal::Emoji(p)) if p.category == EmojiCategory::PeopleAndBody
         ));
         app.on_event(alt_left.clone());
         assert!(matches!(
             &app.modal,
-            Some(Modal::Emoji(p)) if p.category == EmojiCategory::All
+            Some(Modal::Emoji(p)) if p.category == EmojiCategory::SmileysAndEmotion
         ));
         app.on_event(alt_left.clone());
         assert!(matches!(
@@ -9404,13 +9492,15 @@ mod tests {
                 .is_empty()
         );
 
-        // Reaction flow: Alt-←/→ and Shift-←/→ also cycle categories.
+        // Reaction flow: `r` opens QuickReact; `+` morphs into full picker (with Recent first).
         app.perform(Action::Focus(Pane::Timeline));
         app.timeline.selected = Some(0);
         app.perform(Action::React);
+        assert!(matches!(&app.modal, Some(Modal::QuickReact(_))));
+        app.on_event(key(KeyCode::Char('+')));
         assert!(matches!(
             &app.modal,
-            Some(Modal::Emoji(p)) if p.react_to.is_some() && p.category == EmojiCategory::All
+            Some(Modal::Emoji(p)) if p.react_to.is_some() && p.category == EmojiCategory::Recent
         ));
         app.on_event(shift_right);
         assert!(matches!(
@@ -9420,7 +9510,7 @@ mod tests {
         app.on_event(alt_left);
         assert!(matches!(
             &app.modal,
-            Some(Modal::Emoji(p)) if p.category == EmojiCategory::All
+            Some(Modal::Emoji(p)) if p.category == EmojiCategory::Recent
         ));
         app.on_event(shift_left);
         assert!(matches!(
@@ -9430,7 +9520,7 @@ mod tests {
         app.on_event(alt_right);
         assert!(matches!(
             &app.modal,
-            Some(Modal::Emoji(p)) if p.category == EmojiCategory::All
+            Some(Modal::Emoji(p)) if p.category == EmojiCategory::Recent
         ));
     }
 
@@ -10100,10 +10190,10 @@ mod tests {
         let edited = app.rooms[0].messages.last().unwrap();
         assert_eq!((edited.body.as_str(), edited.edited), ("congrats!", true));
 
-        // React, then un-react.
+        // React via standalone QuickReact pill, then un-react.
         app.on_event(alt_up());
         app.on_event(key(KeyCode::Char('r')));
-        assert!(matches!(&app.modal, Some(Modal::Emoji(p)) if p.react_to.is_some()));
+        assert!(matches!(&app.modal, Some(Modal::QuickReact(_))));
         app.on_event(key(KeyCode::Enter));
         assert!(app.modal.is_none());
         assert_eq!(app.focus, Pane::Timeline);
@@ -10113,9 +10203,12 @@ mod tests {
         app.on_event(key(KeyCode::Char('r')));
         app.on_event(key(KeyCode::Enter));
         assert!(app.rooms[0].messages.last().unwrap().reactions.is_empty());
-        // Any emoji can be searched for; Esc reacts with nothing.
+        // Typing any letter morphs QuickReact into full EmojiPicker carrying the query.
         app.on_event(key(KeyCode::Char('r')));
         type_text(&mut app, "rat");
+        assert!(
+            matches!(&app.modal, Some(Modal::Emoji(p)) if p.react_to.is_some() && p.query == "rat")
+        );
         app.on_event(key(KeyCode::Enter));
         assert_eq!(app.rooms[0].messages.last().unwrap().reactions[0].key, "🐀");
         app.on_event(key(KeyCode::Char('r')));
@@ -10994,8 +11087,8 @@ mod tests {
         assert_eq!(app.composer.text(), "a👍b");
         assert_eq!(app.focus, Pane::Composer);
 
-        // Arrow keys move through the grid: row 0 is now the recently used row (`👍`),
-        // so Down enters the main grid before Right/Down/Left picks row 1 col 0 of main.
+        // Arrow keys move through the grid: RECENT has 👍, so Down enters SMILEYS & EMOTION
+        // (skipping section headers) before Right/Down/Left picks row 1 col 0 of Smileys.
         app.on_event(alt('e'));
         redraw(&mut app, &mut terminal);
         let columns = match &app.modal {
@@ -11010,7 +11103,11 @@ mod tests {
         app.on_event(key(KeyCode::Down));
         app.on_event(key(KeyCode::Left));
         app.on_event(key(KeyCode::Enter));
-        let expected = crate::emoji::search("")[columns].as_str();
+        let expected = emojis::Group::SmileysAndEmotion
+            .emojis()
+            .nth(columns)
+            .unwrap()
+            .as_str();
         assert_eq!(app.composer.text(), format!("a👍{expected}b"));
 
         // Esc closes without inserting.
@@ -13472,6 +13569,20 @@ mod tests {
             assert_eq!(Config::load(&file).unwrap().date_style, DateStyle::Off);
             app.on_event(key(KeyCode::Right));
             assert_eq!(Config::load(&file).unwrap().date_style, DateStyle::DayMonth);
+        }
+        // Skin tone sits right under Date style in Appearance and saves live.
+        {
+            use crate::emoji::SkinTone;
+            app.on_event(key(KeyCode::Down));
+            assert_eq!(app.skin_tone, SkinTone::Default);
+            assert_eq!(app.setting_value(Setting::SkinTone), "👋 Default");
+            app.on_event(key(KeyCode::Enter));
+            assert_eq!(app.skin_tone, SkinTone::Light);
+            assert_eq!(app.setting_value(Setting::SkinTone), "👋🏻 Light");
+            assert_eq!(Config::load(&file).unwrap().skin_tone, SkinTone::Light);
+            app.on_event(key(KeyCode::Left));
+            assert_eq!(app.skin_tone, SkinTone::Default);
+            assert_eq!(Config::load(&file).unwrap().skin_tone, SkinTone::Default);
         }
         app.on_event(key(KeyCode::Down));
         app.on_event(key(KeyCode::Enter));

@@ -6,11 +6,11 @@ expression: text
 "│ Filter rooms…        ││                                                                          │"
 "│ ○ Unread  ○ People   ││─────────────────────────────── Yesterday ─────────────────────────────── │"
 "│ Favourites           ││● alice  21:40                                                            │"
-"│▌R  rust              ││  Has anyone tried the new event cache yet?                               │"
-"│ M  matrix-rat        ││                                                                          │"
-"│ People               ││● bob  21:44                                                              │"
+"│▌R  rust              ││  Ha╭──────────────────────────╮ cache yet?                               │"
+"│ M  matrix-rat        ││    │ 👍 ❤️ 😂 🎉 😮 😢 🔥 │ + │                                          │" Hidden by multi-width symbols: [(32, " "), (35, " "), (38, " "), (41, " "), (44, " "), (47, " "), (50, " ")]
+"│ People               ││● bo╰──────────────────────────╯                                          │"
 "│ B  bob            2  ││  Ye╭───────────────────────╮w. Room previews come straight from disk.    │"
-"│ C  carol             ││   👍 Reply           Enter │                                             │" Hidden by multi-width symbols: [(29, " ")]
+"│ C  carol             ││    │ Reply           Enter │                                             │"
 "│ Rooms                ││· Ba│ Reply in thread     t │es restarts, which is a big deal for large   │"
 "│ D  design         5  ││  ro│ React…              r │crolling up used to refetch everything from  │"
 "│ N  nixos             ││  th│ Edit                e │e.                                           │"

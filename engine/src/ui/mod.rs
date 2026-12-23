@@ -324,11 +324,14 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
     let overlay_open =
         app.modal.is_some() || app.help_open || app.images.viewer_open() || app.video_open();
-    // Anchored context menus (`Modal::Menu`) point at a fixed screen coordinate (e.g. a
-    // long-pressed message or composer cell): shrinking the composer would shift the
-    // timeline underneath the anchor and point the menu at another message.
-    let shrinks_composer =
-        overlay_open && !matches!(&app.modal, Some(crate::modal::Modal::Menu(_)));
+    // Anchored context menus (`Modal::Menu`) and standalone Quick-React Pill
+    // (`Modal::QuickReact`) point at a fixed screen coordinate: shrinking the composer
+    // would shift the timeline underneath the anchor.
+    let shrinks_composer = overlay_open
+        && !matches!(
+            &app.modal,
+            Some(crate::modal::Modal::Menu(_) | crate::modal::Modal::QuickReact(_))
+        );
     let narrow = one_pane(app, area.width);
     let chat_visible = !app.chat_closed() && (!narrow || app.focus != Pane::Sidebar);
     let status_h = status::height(app, area.width, area.height);
@@ -538,7 +541,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             || app.help_open
             || matches!(
                 &app.modal,
-                Some(modal) if !matches!(modal, crate::modal::Modal::Menu(_))
+                Some(modal) if !matches!(
+                    modal,
+                    crate::modal::Modal::Menu(_) | crate::modal::Modal::QuickReact(_)
+                )
             );
         let dims_backdrop = app.images.viewer_open()
             || app.video_open()
@@ -547,7 +553,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 &app.modal,
                 Some(modal) if !matches!(
                     modal,
-                    crate::modal::Modal::Menu(_) | crate::modal::Modal::Search(_)
+                    crate::modal::Modal::Menu(_)
+                        | crate::modal::Modal::QuickReact(_)
+                        | crate::modal::Modal::Search(_)
                 )
             );
         let below = Rect::new(
@@ -1458,17 +1466,16 @@ mod tests {
                 ..EmotePack::default()
             }],
         };
-        // On an 80x24 terminal, reacting to a message: the quick reactions, then the
-        // custom emoji by name, then the rest.
+        // On an 80x24 terminal, reacting to a message via the full picker: custom pack
+        // header, then custom emoji by name, then Unicode sections.
         render(&mut app, 80, 24);
         app.timeline.selected = Some(1);
         app.perform(Action::React);
+        app.on_event(key(KeyCode::Char('+')));
         // Drawn once, so that the arrows know the grid: down to the second row of
         // custom emoji.
         render(&mut app, 80, 24);
-        for _ in 0..2 {
-            app.on_event(key(KeyCode::Down));
-        }
+        app.on_event(key(KeyCode::Down));
         insta::assert_snapshot!(render(&mut app, 80, 24));
     }
 
@@ -5425,7 +5432,7 @@ mod tests {
             // Top view: Theme and Notifications wrap cleanly and keep interactive hit targets.
             let top_menu = SettingsMenu::select_on(Setting::Notifications, false, app.platform);
             app.modal = Some(Modal::Settings(top_menu));
-            let top_v = render(&mut app, width, 36);
+            let top_v = render(&mut app, width, 38);
             assert!(
                 top_v.contains("◂ rat-dark ▸"),
                 "Theme cycle must not truncate at {width} cols:\n{top_v}"
@@ -7089,12 +7096,19 @@ mod tests {
             app
         };
 
-        // 1. Reaction flow across 80x24, 120x40, 200x60: quick reactions on row 0, recent row
-        //    right after, category bar visible, popup grows with viewport.
+        // 1. Reaction flow across 80x24, 120x40, 200x60: `r` opens standalone Quick-React
+        //    Pill; `+` morphs into the Option A sectioned picker.
         let mut react_app = make_app(&storage, Platform::Terminal, false, true);
         react_app.perform(Action::Focus(Pane::Timeline));
         react_app.timeline.selected = Some(0);
         react_app.perform(Action::React);
+        assert!(matches!(react_app.modal, Some(Modal::QuickReact(_))));
+        let qr80 = render(&mut react_app, 80, 24);
+        assert!(qr80.contains("╭") && qr80.contains("│ + │"), "{qr80}");
+        react_app.on_event(InputEvent::Key(KeyEvent::new(
+            KeyCode::Char('+'),
+            KeyModifiers::NONE,
+        )));
         assert!(matches!(react_app.modal, Some(Modal::Emoji(_))));
         let s80 = render(&mut react_app, 80, 24);
         assert!(s80.contains("Esc close"), "hint line kept at 80x24:\n{s80}");
@@ -7104,7 +7118,7 @@ mod tests {
         let s200 = render(&mut react_app, 200, 60);
         insta::assert_snapshot!("emoji_picker_react_200x60", s200);
 
-        // Verify Alt-Right / click switches categories in reaction flow.
+        // Verify Alt-Right / click jumps to sections in reaction flow.
         react_app.on_event(InputEvent::Key(KeyEvent::new(
             KeyCode::Right,
             KeyModifiers::ALT,
@@ -7133,7 +7147,7 @@ mod tests {
             Some(Modal::Emoji(p)) if p.category == EmojiCategory::AnimalsAndNature
         ));
 
-        // 2. Composer flow at 80x24 (recent row first, category bar, Enter inserts).
+        // 2. Composer flow at 80x24 (RECENT section first, category bar, Enter inserts).
         let mut comp_app = make_app(&storage, Platform::Terminal, false, true);
         comp_app.perform(Action::OpenEmoji);
         assert!(matches!(
@@ -7143,12 +7157,16 @@ mod tests {
         let comp80 = render(&mut comp_app, 80, 24);
         insta::assert_snapshot!("emoji_picker_composer_80x24", comp80);
 
-        // 3. Phone touch grid (41x23): larger 5x2 touch cells AND 2-row category pills for
+        // 3. Phone touch grid (41x23): larger 5x2 touch cells AND 2-row category tabs for
         //    both reaction and composer flows.
         let mut phone_react = make_app(&storage, Platform::Browser, true, true);
         phone_react.perform(Action::Focus(Pane::Timeline));
         phone_react.timeline.selected = Some(0);
         phone_react.perform(Action::React);
+        phone_react.on_event(InputEvent::Key(KeyEvent::new(
+            KeyCode::Char('+'),
+            KeyModifiers::NONE,
+        )));
         let p_react = render(&mut phone_react, 41, 23);
         let cell0 = phone_react
             .hits
@@ -7159,8 +7177,8 @@ mod tests {
         let cat0 = phone_react
             .hits
             .rect_of(HitId::EmojiCategory(0))
-            .expect("category 0 pill hit rect on phone");
-        assert!(cat0.width >= 3, "touch category pill width {}", cat0.width);
+            .expect("category 0 tab hit rect on phone");
+        assert!(cat0.width >= 3, "touch category tab width {}", cat0.width);
         assert_eq!(cat0.height, crate::modal::EMOJI_ROW_HEIGHT_TOUCH);
         insta::assert_snapshot!("emoji_picker_react_phone", p_react);
 
@@ -7175,7 +7193,8 @@ mod tests {
         assert_eq!(c_cell0.height, crate::modal::EMOJI_ROW_HEIGHT_TOUCH);
         insta::assert_snapshot!("emoji_picker_composer_phone", p_comp);
 
-        // 4. Narrow viewport with scrolled category bar: active Flags tab stays visible.
+        // 4. Narrow viewport (24x20): without Recent/Custom, all 9 Unicode tabs fit cleanly
+        //    with zero overflow; with Recent seeded (10 tabs > 18 cols), bar scrolls to Flags.
         let mut narrow = make_app(&storage, Platform::Terminal, false, false);
         narrow.perform(Action::OpenEmoji);
         if let Some(Modal::Emoji(p)) = &mut narrow.modal {
@@ -7191,13 +7210,29 @@ mod tests {
                 .hits
                 .rect_of(HitId::EmojiCategory(flags_idx))
                 .is_some(),
-            "Flags tab must remain scrolled into view at 24x20:\n{s24}"
+            "Flags tab must remain visible at 24x20:\n{s24}"
         );
         assert!(
-            s24.contains('‹') && s24.contains('🏁'),
-            "narrow bar:\n{s24}"
+            !s24.contains('‹') && s24.contains('🏁'),
+            "all 9 Unicode tabs fit cleanly at 24x20:\n{s24}"
         );
         insta::assert_snapshot!("emoji_picker_narrow_flags", s24);
+
+        let mut narrow_overflow = make_app(&storage, Platform::Terminal, false, true);
+        narrow_overflow.perform(Action::OpenEmoji);
+        if let Some(Modal::Emoji(p)) = &mut narrow_overflow.modal {
+            p.set_category(EmojiCategory::Flags);
+        }
+        let s24_overflow = render(&mut narrow_overflow, 24, 20);
+        assert!(
+            narrow_overflow
+                .hits
+                .rect_of(HitId::EmojiCategory(flags_idx))
+                .is_some()
+                && s24_overflow.contains('‹')
+                && s24_overflow.contains('🏁'),
+            "overflow bar must scroll Flags into view:\n{s24_overflow}"
+        );
 
         // 5. Starting from empty storage, pressing Enter persists the picked emoji at the
         //    front of Key::RecentEmoji for the logged-in owner.
@@ -7256,7 +7291,7 @@ mod tests {
         }
 
         // Category bar layout always keeps the active tab visible and within `0..width`.
-        let cats = &EmojiCategory::WITHOUT_CUSTOM;
+        let cats = &EmojiCategory::UNICODE;
         for (width, touch) in [
             (44u16, false),
             (22, false),
@@ -7329,6 +7364,7 @@ mod tests {
             for (w, h) in [(210u16, 60u16), (151, 42)] {
                 let mut app = App::demo();
                 app.set_platform(platform);
+                app.recent_emoji.record_unicode("🚀");
                 app.emotes.catalog = EmoteCatalog {
                     packs: vec![EmotePack {
                         id: "p".into(),
@@ -7349,6 +7385,8 @@ mod tests {
                     panic!("expected emoji picker");
                 };
                 assert_eq!(picker.emoji_cell, EMOJI_CELL, "desktop spacing kept");
+                // At 55×16 desktop cap: inner.width=51 (17 cols), inner.height=14 minus
+                // search, tabs, hairline rule, footer = 10 grid rows (170 cells max).
                 let per_page = picker.columns * picker.rows;
                 assert!(
                     (140..=200).contains(&per_page),
@@ -7356,9 +7394,8 @@ mod tests {
                     picker.columns,
                     picker.rows
                 );
-                // All 11 category pills (including Custom) plus every active category label
-                // (including the longest "Smileys & Emotion") must fit with zero overflow,
-                // with the label actually rendered at the right end of the category bar row.
+                // All 11 category tabs (Recent, Custom, 9 Unicode groups) plus every active
+                // category label (including the longest "Smileys & Emotion") must fit.
                 let (outer_w, _) =
                     super::modal::emoji_popup_size(Rect::new(0, 0, w, h), false).unwrap();
                 let inner_w = outer_w - 4;
@@ -7381,8 +7418,8 @@ mod tests {
                         .expect("emoji popup overlay rect");
                     let cat_y = app
                         .hits
-                        .rect_of(super::hit::HitId::EmojiCategory(0))
-                        .expect("category 0 pill rect")
+                        .rect_of(super::hit::HitId::EmojiCategory(1))
+                        .expect("category 1 (Custom) tab rect")
                         .y;
                     let cat_right = overlay.right() - 2;
                     let label = cat.label();
@@ -7409,6 +7446,326 @@ mod tests {
             super::modal::emoji_popup_size(Rect::new(0, 0, 41, 23), true),
             Some((39, 22))
         );
+    }
+
+    #[test]
+    fn quick_react_pill_keys_morph_lifecycle_and_bordered_vs16_cut() {
+        use super::hit::HitId;
+        use crate::action::Action;
+        use crate::input::{
+            InputEvent, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+        };
+        use crate::modal::Modal;
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        use ratatui::layout::Rect;
+        use ratatui::style::Modifier;
+        use ratatui::text::Line;
+
+        // 1. Bordered Quick-React Pill clears a wide VS16 emoji right underneath its left border.
+        let mut pill_app = App::demo();
+        let slots = pill_app.quick_reactions();
+        assert_eq!(slots.len(), 7);
+        let mut term = Terminal::new(TestBackend::new(60, 10)).unwrap();
+        term.draw(|frame| {
+            let area = frame.area();
+            frame.render_widget(Line::from("❤️"), Rect::new(9, 4, 2, 1));
+            let ok = super::menu::draw_quick_react_pill(
+                frame,
+                &mut pill_app,
+                area,
+                &slots,
+                Some(0),
+                crate::menu::Anchor::at(10, 6),
+                None,
+            );
+            assert!(ok);
+        })
+        .unwrap();
+        let buf = term.backend().buffer();
+        assert_eq!(buf[(9, 4)].symbol(), " ");
+        assert_eq!(buf[(10, 4)].symbol(), "│");
+        assert_eq!(buf[(10, 3)].symbol(), "╭");
+        assert_eq!(buf[(10, 5)].symbol(), "╰");
+
+        // 2. Standalone `r` does NOT dim the chat; `1`–`7` reacts immediately and closes;
+        //    `←/→`/`Tab` + `Enter` moves across slots and `+`.
+        let mut app = App::demo();
+        app.perform(Action::Focus(Pane::Timeline));
+        app.timeline.selected = Some(0);
+        let _ = render(&mut app, 80, 24);
+        app.on_event(InputEvent::Key(KeyEvent::new(
+            KeyCode::Char('r'),
+            KeyModifiers::NONE,
+        )));
+        assert!(matches!(app.modal, Some(Modal::QuickReact(_))));
+        let mut undim_term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        undim_term.draw(|f| super::draw(f, &mut app)).unwrap();
+        let has_dim = undim_term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .any(|cell| cell.modifier.contains(Modifier::DIM));
+        assert!(!has_dim, "standalone QuickReact must not dim the chat");
+
+        // Press `3` -> reacts with slot 2 (😂) immediately and closes.
+        app.on_event(InputEvent::Key(KeyEvent::new(
+            KeyCode::Char('3'),
+            KeyModifiers::NONE,
+        )));
+        assert!(app.modal.is_none());
+        assert_eq!(app.rooms[0].messages[0].reactions[0].key, "😂");
+
+        // Re-open, step with `→` and `Tab`, then `Enter` on `+` morphs into full picker.
+        app.perform(Action::React);
+        for _ in 0..7 {
+            app.on_event(InputEvent::Key(KeyEvent::new(
+                KeyCode::Right,
+                KeyModifiers::NONE,
+            )));
+        }
+        assert!(matches!(&app.modal, Some(Modal::QuickReact(q)) if q.selected == 7));
+        app.on_event(InputEvent::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        assert!(
+            matches!(&app.modal, Some(Modal::Emoji(p)) if p.react_to.is_some() && p.query.is_empty())
+        );
+        app.on_event(InputEvent::Key(KeyEvent::new(
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+        )));
+
+        // Typing `'c'`, `'h'`, `'l'`, `:` morphs straight into EmojiPicker query (`h`/`l` not hijacked).
+        for ch in ['c', 'h', 'l', ':'] {
+            app.perform(Action::React);
+            app.on_event(InputEvent::Key(KeyEvent::new(
+                KeyCode::Char(ch),
+                KeyModifiers::NONE,
+            )));
+            assert!(
+                matches!(&app.modal, Some(Modal::Emoji(p)) if p.react_to.is_some() && p.query == ch.to_string()),
+                "expected morph carrying {ch:?}"
+            );
+            app.on_event(InputEvent::Key(KeyEvent::new(
+                KeyCode::Esc,
+                KeyModifiers::NONE,
+            )));
+        }
+        // Space morphs with empty query.
+        app.perform(Action::React);
+        app.on_event(InputEvent::Key(KeyEvent::new(
+            KeyCode::Char(' '),
+            KeyModifiers::NONE,
+        )));
+        assert!(
+            matches!(&app.modal, Some(Modal::Emoji(p)) if p.react_to.is_some() && p.query.is_empty())
+        );
+        app.on_event(InputEvent::Key(KeyEvent::new(
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+        )));
+
+        // Click outside closes QuickReact cleanly.
+        app.perform(Action::React);
+        let _ = render(&mut app, 80, 24);
+        app.on_event(InputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(app.modal.is_none());
+
+        // Right-click message context menu shows pill above menu when space permits,
+        // reacts via `2` key, clicks `+` to open full picker, and falls back in tight viewports.
+        app.timeline.scroll = 0;
+        app.timeline.selected = Some(6);
+        let _ = render(&mut app, 80, 24);
+        let msg_rect = app.hits.rect_of(HitId::Message(6)).unwrap();
+        app.on_event(InputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: msg_rect.x + 2,
+            row: msg_rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        let menu_screen = render(&mut app, 80, 24);
+        assert!(
+            menu_screen.contains("│ + │"),
+            "pill above menu:\n{menu_screen}"
+        );
+        assert!(app.hits.rect_of(HitId::QuickReact(0)).is_some());
+        assert!(app.hits.rect_of(HitId::QuickReactMore).is_some());
+        // Click `+` opens full EmojiPicker directly.
+        let more = app.hits.rect_of(HitId::QuickReactMore).unwrap();
+        app.on_event(InputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: more.x,
+            row: more.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(matches!(&app.modal, Some(Modal::Emoji(p)) if p.react_to.is_some()));
+        app.on_event(InputEvent::Key(KeyEvent::new(
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+        )));
+        // Tight height (e.g. 80x12 where menu starts at row 0..3): pill omitted, `"React…"` remains.
+        app.on_event(InputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: 5,
+            row: 1,
+            modifiers: KeyModifiers::NONE,
+        }));
+        let _ = render(&mut app, 80, 12);
+        // Even when menu is tight, `"React…"` stays accessible inside the menu.
+        if let Some(Modal::Menu(menu)) = &app.modal {
+            assert!(menu.items.iter().any(|i| i.label == "React…"));
+        }
+        app.on_event(InputEvent::Key(KeyEvent::new(
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+        )));
+
+        // Keys `1`–`7` work while the message context menu with Quick-React Pill is open.
+        app.timeline.scroll = 0;
+        app.timeline.selected = Some(6);
+        let _ = render(&mut app, 80, 24);
+        let msg_rect = app.hits.rect_of(HitId::Message(6)).unwrap();
+        app.on_event(InputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: msg_rect.x + 2,
+            row: msg_rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        let _ = render(&mut app, 80, 24);
+        app.on_event(InputEvent::Key(KeyEvent::new(
+            KeyCode::Char('2'),
+            KeyModifiers::NONE,
+        )));
+        assert!(app.modal.is_none());
+        assert_eq!(app.rooms[0].messages[6].reactions[0].key, "❤️");
+
+        // Target removal / room change closes standalone QuickReact cleanly via `menu_follow`.
+        app.timeline.selected = Some(6);
+        app.perform(Action::React);
+        assert!(matches!(app.modal, Some(Modal::QuickReact(_))));
+        app.rooms[0].messages[6].kind = crate::model::MsgKind::Redacted;
+        app.menu_follow();
+        assert!(app.modal.is_none());
+
+        // Active category tab in Option A uses UNDERLINED (not Role::Pill background fill).
+        app.perform(Action::OpenEmoji);
+        let active_cat = match &app.modal {
+            Some(Modal::Emoji(p)) => p.category,
+            _ => panic!("expected Emoji picker"),
+        };
+        let mut opt_a_term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        opt_a_term.draw(|f| super::draw(f, &mut app)).unwrap();
+        let tab_rect = app
+            .hits
+            .rect_of(HitId::EmojiCategory(
+                crate::emoji::EmojiCategory::ALL
+                    .iter()
+                    .position(|c| *c == active_cat)
+                    .unwrap(),
+            ))
+            .unwrap();
+        let tab_cell = &opt_a_term.backend().buffer()[(tab_rect.x, tab_rect.y)];
+        assert!(tab_cell.modifier.contains(Modifier::UNDERLINED));
+        assert_ne!(
+            tab_cell.bg,
+            app.theme
+                .style(crate::theme::Role::Pill)
+                .bg
+                .unwrap_or_default()
+        );
+    }
+
+    #[test]
+    fn compose_shift_enter_and_shift_click_keep_picker_open_and_react_always_closes() {
+        use super::hit::HitId;
+        use crate::action::Action;
+        use crate::input::{
+            InputEvent, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+        };
+        use crate::modal::Modal;
+
+        let mut app = App::demo();
+        app.perform(Action::OpenEmoji);
+        let _ = render(&mut app, 80, 24);
+        // Shift+Enter inserts and stays open.
+        app.on_event(InputEvent::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::SHIFT,
+        )));
+        assert!(matches!(app.modal, Some(Modal::Emoji(_))));
+        assert_eq!(app.composer.text(), "😀");
+        // Shift+click inserts a second emoji and stays open.
+        let cell1 = app.hits.rect_of(HitId::Emoji(1)).unwrap();
+        app.on_event(InputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: cell1.x,
+            row: cell1.y,
+            modifiers: KeyModifiers::SHIFT,
+        }));
+        assert!(matches!(app.modal, Some(Modal::Emoji(_))));
+        assert_eq!(app.composer.text(), "😀😃");
+        // Plain Enter inserts and closes.
+        app.on_event(InputEvent::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        assert!(app.modal.is_none());
+        assert_eq!(app.composer.text(), "😀😃😀");
+        assert_eq!(app.recent_emoji.entries().len(), 2);
+
+        // React mode ignores Shift+Enter and always closes.
+        app.perform(Action::Focus(Pane::Timeline));
+        app.timeline.selected = Some(0);
+        app.perform(Action::React);
+        app.on_event(InputEvent::Key(KeyEvent::new(
+            KeyCode::Char('+'),
+            KeyModifiers::NONE,
+        )));
+        app.on_event(InputEvent::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::SHIFT,
+        )));
+        assert!(app.modal.is_none());
+    }
+
+    #[test]
+    fn settings_skin_tone_shows_live_preview_and_updates_quick_react_and_picker() {
+        use crate::action::Action;
+        use crate::config::Config;
+        use crate::emoji::SkinTone;
+        use crate::modal::{Modal, Setting};
+
+        let dir =
+            std::env::temp_dir().join(format!("matrix-rat-ui-skintone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config.toml");
+        std::fs::write(&file, "# skin tone test\n").unwrap();
+
+        let mut app = App::new(&Config::load(&file).unwrap(), file.clone(), None);
+        app.set_config_file(&file);
+        app.set_platform(crate::platform::Platform::Terminal);
+        assert_eq!(app.skin_tone, SkinTone::Default);
+        assert_eq!(app.setting_value(Setting::SkinTone), "👋 Default");
+        app.perform(Action::Setting(Setting::SkinTone));
+        assert_eq!(app.skin_tone, SkinTone::Light);
+        assert_eq!(app.setting_value(Setting::SkinTone), "👋🏻 Light");
+        assert_eq!(app.quick_reactions()[0].as_str(), "👍🏻");
+        assert_eq!(Config::load(&file).unwrap().skin_tone, SkinTone::Light);
+        app.perform(Action::OpenEmoji);
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::Emoji(p)) if p.skin_tone() == SkinTone::Light
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

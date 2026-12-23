@@ -242,7 +242,7 @@ impl App {
         });
     }
 
-    pub(super) fn toggle_selected_emoji_pack_global(&mut self) {
+    fn toggle_emoji_pack_target(&mut self, target: Option<(String, String, bool)>) {
         if self.is_demo() {
             self.show_toast(super::rooms::NO_ACCOUNT);
             return;
@@ -254,11 +254,9 @@ impl App {
         let Some(Modal::Emoji(picker)) = &mut self.modal else {
             return;
         };
-        let Some((room_id, state_key, enabled)) = picker.selected_global_target() else {
+        let Some((room_id, state_key, enabled)) = target else {
             return;
         };
-        let room_id = room_id.to_owned();
-        let state_key = state_key.to_owned();
         let next = !enabled;
         picker.set_global_enabled(&room_id, &state_key, next);
         self.send_matrix(MatrixCmd::SetImagePackEnabledGlobally {
@@ -266,6 +264,26 @@ impl App {
             state_key,
             enabled: next,
         });
+    }
+
+    pub(super) fn toggle_selected_emoji_pack_global(&mut self) {
+        let target = match &self.modal {
+            Some(Modal::Emoji(picker)) => picker
+                .selected_global_target()
+                .map(|(r, s, e)| (r.to_owned(), s.to_owned(), e)),
+            _ => return,
+        };
+        self.toggle_emoji_pack_target(target);
+    }
+
+    pub(super) fn toggle_emoji_pack_at_section(&mut self, section_idx: usize) {
+        let target = match &self.modal {
+            Some(Modal::Emoji(picker)) => picker
+                .section_global_target(section_idx)
+                .map(|(r, s, e)| (r.to_owned(), s.to_owned(), e)),
+            _ => return,
+        };
+        self.toggle_emoji_pack_target(target);
     }
 
     pub(super) fn on_image_pack_global_result(
@@ -583,6 +601,9 @@ mod tests {
         if react {
             app.timeline.selected = Some(0);
             app.perform(Action::React);
+            assert!(matches!(app.modal, Some(Modal::QuickReact(_))));
+            // Morph into the full picker (or typing carries the query directly).
+            app.on_event(key(KeyCode::Char('+')));
         } else {
             app.perform(Action::OpenEmoji);
         }
@@ -653,6 +674,7 @@ mod tests {
             pack_name: "Rats".into(),
         });
         app.on_matrix(packs(ROOM, shared));
+        // Typing on QuickReact morphs directly into EmojiPicker carrying the query.
         typed(&mut app, "kitty");
         app.on_event(key(KeyCode::Enter));
         let sent_now = reactions(&mut commands);
@@ -889,29 +911,32 @@ mod tests {
         app.on_matrix(packs(ROOM, stable_catalog(false)));
         let _ = sent(&mut commands);
 
-        // Draw once so grid geometry is populated, then move Up to `:legacy_blob:` (not stable).
-        let _ = draw_frame(&mut app, 80, 24);
-        app.on_event(key(KeyCode::Up));
+        // Draw once so pack headers and grid geometry are populated.
+        // Section 0 is the legacy pack (no `[○ all rooms]` toggle on its header);
+        // Section 1 is Stable Rats (has `[○ all rooms]` on its header right away).
+        // `set_custom` kept selection on `😀` when packs arrived; move Up twice to `:legacy_blob:`.
         let screen = draw_frame(&mut app, 80, 24);
-        assert!(!screen.contains("all rooms"), "{screen}");
+        assert!(screen.contains("[○ all rooms]"), "{screen}");
         assert!(
             app.hits
-                .rect_of(crate::ui::hit::HitId::EmojiPackGlobal)
+                .rect_of(crate::ui::hit::HitId::EmojiPackGlobal(0))
                 .is_none()
         );
+        assert!(
+            app.hits
+                .rect_of(crate::ui::hit::HitId::EmojiPackGlobal(1))
+                .is_some()
+        );
+        app.on_event(key(KeyCode::Up));
+        app.on_event(key(KeyCode::Up));
+        // With legacy_blob selected, Tab does nothing.
         app.on_event(key(KeyCode::Tab));
         assert!(sent(&mut commands).is_empty());
 
-        // Move right to `stable_rat` (from Stable Rats): pill appears, Tab & click toggle.
-        app.on_event(key(KeyCode::Right));
+        // Move down to `stable_rat` (section 1): footer hints Tab all rooms.
+        app.on_event(key(KeyCode::Down));
         let screen = draw_frame(&mut app, 80, 24);
-        assert!(screen.contains("○ all rooms"), "{screen}");
         assert!(screen.contains("Tab all rooms"), "{screen}");
-        assert!(
-            app.hits
-                .rect_of(crate::ui::hit::HitId::EmojiPackGlobal)
-                .is_some()
-        );
 
         if let Some(Modal::Emoji(picker)) = &app.modal {
             let dbg = format!("{picker:?}");
@@ -920,7 +945,8 @@ mod tests {
             }
         }
 
-        click_hit(&mut app, crate::ui::hit::HitId::EmojiPackGlobal);
+        // Clicking Stable Rats' header toggle enables it globally.
+        click_hit(&mut app, crate::ui::hit::HitId::EmojiPackGlobal(1));
         assert!(matches!(
             sent(&mut commands).as_slice(),
             [MatrixCmd::SetImagePackEnabledGlobally {
@@ -930,7 +956,7 @@ mod tests {
             }] if room_id == ROOM && state_key == "stable_key"
         ));
         let screen = draw_frame(&mut app, 80, 24);
-        assert!(screen.contains("● all rooms"), "{screen}");
+        assert!(screen.contains("[● all rooms]"), "{screen}");
 
         app.on_matrix(MatrixEvent::ImagePackGlobalResult {
             room_id: ROOM.into(),

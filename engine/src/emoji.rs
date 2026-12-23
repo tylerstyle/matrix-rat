@@ -19,11 +19,147 @@ pub const MAX_RECENT_ROW: usize = 10;
 pub const MAX_RECENT_FILE_BYTES: u64 = 16 * 1024;
 const RECENT_FILE_VERSION: u32 = 1;
 
+/// Maximum number of quick-reaction slots in the Quick-React Pill.
+pub const MAX_QUICK_REACTIONS: usize = 7;
+/// Maximum UTF-8 byte length of a configured `quick_reactions` entry.
+pub const MAX_QUICK_REACTION_LEN: usize = 64;
+/// Default fixed quick reactions shared across terminal and browser.
+pub const DEFAULT_QUICK_REACTIONS: [&str; MAX_QUICK_REACTIONS] =
+    ["👍", "❤️", "😂", "🎉", "😮", "😢", "🔥"];
+
+/// User-selected skin tone preference (`Settings → Appearance → Skin tone`, persisted as
+/// `skin_tone` in `config.toml` / browser `localStorage`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SkinTone {
+    #[default]
+    Default,
+    Light,
+    MediumLight,
+    Medium,
+    MediumDark,
+    Dark,
+}
+
+impl SkinTone {
+    pub const ALL: [Self; 6] = [
+        Self::Default,
+        Self::Light,
+        Self::MediumLight,
+        Self::Medium,
+        Self::MediumDark,
+        Self::Dark,
+    ];
+
+    /// The value stored in `config.toml`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Light => "light",
+            Self::MediumLight => "medium-light",
+            Self::Medium => "medium",
+            Self::MediumDark => "medium-dark",
+            Self::Dark => "dark",
+        }
+    }
+
+    /// Live preview label shown in `Settings → Appearance → Skin tone`.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "👋 Default",
+            Self::Light => "👋🏻 Light",
+            Self::MediumLight => "👋🏼 Medium-Light",
+            Self::Medium => "👋🏽 Medium",
+            Self::MediumDark => "👋🏾 Medium-Dark",
+            Self::Dark => "👋🏿 Dark",
+        }
+    }
+
+    /// Steps forward or backward round [`Self::ALL`].
+    pub fn step(self, delta: isize) -> Self {
+        let at = Self::ALL.iter().position(|tone| *tone == self).unwrap_or(0) as isize;
+        Self::ALL[(at + delta).rem_euclid(Self::ALL.len() as isize) as usize]
+    }
+
+    fn to_crate(self) -> emojis::SkinTone {
+        match self {
+            Self::Default => emojis::SkinTone::Default,
+            Self::Light => emojis::SkinTone::Light,
+            Self::MediumLight => emojis::SkinTone::MediumLight,
+            Self::Medium => emojis::SkinTone::Medium,
+            Self::MediumDark => emojis::SkinTone::MediumDark,
+            Self::Dark => emojis::SkinTone::Dark,
+        }
+    }
+}
+
+/// Applies `tone` to `emoji` via the `emojis` crate's skin-tone API. Both base and
+/// already-toned modifiable emoji switch cleanly (including back to [`SkinTone::Default`]);
+/// non-modifiable emoji stay untouched.
+pub fn apply_skin_tone(emoji: &'static Emoji, tone: SkinTone) -> &'static Emoji {
+    emoji.with_skin_tone(tone.to_crate()).unwrap_or(emoji)
+}
+
+/// Validates and resolves one configured `quick_reactions` entry as either a Unicode emoji
+/// (`emojis::get`) or a `:shortcode:` / `shortcode` (`emojis::get_by_shortcode`).
+pub fn resolve_quick_reaction(raw: &str) -> Option<&'static Emoji> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_QUICK_REACTION_LEN {
+        return None;
+    }
+    if let Some(found) = emojis::get(trimmed) {
+        return Some(found);
+    }
+    let code = trimmed.trim_matches(':');
+    if code.is_empty() || code.chars().any(char::is_whitespace) {
+        return None;
+    }
+    emojis::get_by_shortcode(code)
+}
+
+/// Resolves quick-reaction slots from optional user configuration, applying `tone` live.
+/// Falls back to [`DEFAULT_QUICK_REACTIONS`] when `configured` is `None` or empty.
+pub fn resolve_quick_reactions(
+    configured: Option<&[String]>,
+    tone: SkinTone,
+) -> Vec<&'static Emoji> {
+    let custom = configured.filter(|entries| !entries.is_empty());
+    let mut out = Vec::with_capacity(MAX_QUICK_REACTIONS);
+    match custom {
+        Some(entries) => {
+            for raw in entries.iter().take(MAX_QUICK_REACTIONS) {
+                if let Some(emoji) = resolve_quick_reaction(raw) {
+                    let toned = apply_skin_tone(emoji, tone);
+                    if !out.contains(&toned) {
+                        out.push(toned);
+                    }
+                }
+            }
+        }
+        None => {
+            for raw in DEFAULT_QUICK_REACTIONS {
+                if let Some(emoji) = emojis::get(raw) {
+                    out.push(apply_skin_tone(emoji, tone));
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        for raw in DEFAULT_QUICK_REACTIONS {
+            if let Some(emoji) = emojis::get(raw) {
+                out.push(apply_skin_tone(emoji, tone));
+            }
+        }
+    }
+    out
+}
+
 /// Tabs on the emoji picker's category bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EmojiCategory {
+    Recent,
+    Custom,
     #[default]
-    All,
     SmileysAndEmotion,
     PeopleAndBody,
     AnimalsAndNature,
@@ -33,12 +169,10 @@ pub enum EmojiCategory {
     Objects,
     Symbols,
     Flags,
-    Custom,
 }
 
 impl EmojiCategory {
-    pub const WITHOUT_CUSTOM: [Self; 10] = [
-        Self::All,
+    pub const UNICODE: [Self; 9] = [
         Self::SmileysAndEmotion,
         Self::PeopleAndBody,
         Self::AnimalsAndNature,
@@ -51,7 +185,8 @@ impl EmojiCategory {
     ];
 
     pub const ALL: [Self; 11] = [
-        Self::All,
+        Self::Recent,
+        Self::Custom,
         Self::SmileysAndEmotion,
         Self::PeopleAndBody,
         Self::AnimalsAndNature,
@@ -61,13 +196,13 @@ impl EmojiCategory {
         Self::Objects,
         Self::Symbols,
         Self::Flags,
-        Self::Custom,
     ];
 
-    /// Compact icon/text shown on the category bar.
+    /// Compact icon shown on the category bar.
     pub fn icon(self) -> &'static str {
         match self {
-            Self::All => "All",
+            Self::Recent => "🕒",
+            Self::Custom => "★",
             Self::SmileysAndEmotion => "😀",
             Self::PeopleAndBody => "👋",
             Self::AnimalsAndNature => "🐾",
@@ -77,14 +212,14 @@ impl EmojiCategory {
             Self::Objects => "💡",
             Self::Symbols => "🔣",
             Self::Flags => "🏁",
-            Self::Custom => "★",
         }
     }
 
     /// Human-readable category name shown beside the bar when width permits.
     pub fn label(self) -> &'static str {
         match self {
-            Self::All => "All",
+            Self::Recent => "Recent",
+            Self::Custom => "Custom",
             Self::SmileysAndEmotion => "Smileys & Emotion",
             Self::PeopleAndBody => "People & Body",
             Self::AnimalsAndNature => "Animals & Nature",
@@ -94,11 +229,27 @@ impl EmojiCategory {
             Self::Objects => "Objects",
             Self::Symbols => "Symbols",
             Self::Flags => "Flags",
-            Self::Custom => "Custom",
         }
     }
 
-    /// Corresponding Unicode group, or `None` for `All` and `Custom`.
+    /// Uppercase section header title rendered inside the continuous grid.
+    pub fn section_title(self) -> &'static str {
+        match self {
+            Self::Recent => "RECENT",
+            Self::Custom => "CUSTOM",
+            Self::SmileysAndEmotion => "SMILEYS & EMOTION",
+            Self::PeopleAndBody => "PEOPLE & BODY",
+            Self::AnimalsAndNature => "ANIMALS & NATURE",
+            Self::FoodAndDrink => "FOOD & DRINK",
+            Self::TravelAndPlaces => "TRAVEL & PLACES",
+            Self::Activities => "ACTIVITIES",
+            Self::Objects => "OBJECTS",
+            Self::Symbols => "SYMBOLS",
+            Self::Flags => "FLAGS",
+        }
+    }
+
+    /// Corresponding Unicode group, or `None` for `Recent` and `Custom`.
     pub fn group(self) -> Option<Group> {
         match self {
             Self::SmileysAndEmotion => Some(Group::SmileysAndEmotion),
@@ -110,14 +261,14 @@ impl EmojiCategory {
             Self::Objects => Some(Group::Objects),
             Self::Symbols => Some(Group::Symbols),
             Self::Flags => Some(Group::Flags),
-            Self::All | Self::Custom => None,
+            Self::Recent | Self::Custom => None,
         }
     }
 
-    /// Steps forward or backward round `categories` (empty falls back to `Self::All`).
+    /// Steps forward or backward round `categories` (empty falls back to `SmileysAndEmotion`).
     pub fn step_in(self, categories: &[Self], delta: isize) -> Self {
         if categories.is_empty() {
-            return Self::All;
+            return Self::SmileysAndEmotion;
         }
         let at = categories.iter().position(|c| *c == self).unwrap_or(0) as isize;
         categories[(at + delta).rem_euclid(categories.len() as isize) as usize]
@@ -349,6 +500,7 @@ impl RecentEmoji {
 
 /// All emoji in their standard order for an empty query (optionally restricted to `group`),
 /// otherwise the fuzzy matches on name and shortcodes (`:thumbsup:` style), best first.
+#[cfg(test)]
 pub fn search_in_group(query: &str, group: Option<Group>) -> Vec<&'static Emoji> {
     let trimmed = query.trim().trim_matches(':');
     if trimmed.is_empty() {
@@ -364,14 +516,50 @@ pub fn search_in_group(query: &str, group: Option<Group>) -> Vec<&'static Emoji>
     results
 }
 
+/// Creates a reusable `nucleo_matcher::Matcher` for emoji search.
+pub fn new_matcher() -> Matcher {
+    Matcher::new(Config::DEFAULT)
+}
+
+/// Pre-lowercased custom emoji fields so typing does zero per-item `.to_lowercase()`
+/// allocations.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CustomSearchEntry {
+    shortcode_lower: String,
+    body_lower: String,
+    pack_lower: String,
+}
+
+/// Hand-written: shortcodes, descriptions and pack names stay out of logs.
+impl fmt::Debug for CustomSearchEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CustomSearchEntry").finish_non_exhaustive()
+    }
+}
+
+impl CustomSearchEntry {
+    pub fn from_emoji(emoji: &CustomEmoji) -> Self {
+        Self {
+            shortcode_lower: emoji.shortcode.to_lowercase(),
+            body_lower: emoji.body.as_deref().unwrap_or_default().to_lowercase(),
+            pack_lower: emoji.pack_name.to_lowercase(),
+        }
+    }
+}
+
 /// All emoji in their standard order for an empty query, otherwise the fuzzy matches on
 /// name and shortcodes (`:thumbsup:` style), best first.
 pub fn search(query: &str) -> Vec<&'static Emoji> {
+    let mut matcher = new_matcher();
+    search_with_matcher(query, &mut matcher)
+}
+
+/// Same as [`search`], reusing the caller's [`Matcher`] across keystrokes.
+pub fn search_with_matcher(query: &str, matcher: &mut Matcher) -> Vec<&'static Emoji> {
     let query = query.trim().trim_matches(':');
     if query.is_empty() {
         return emojis::iter().collect();
     }
-    let mut matcher = Matcher::new(Config::DEFAULT);
     let pattern = Pattern::parse(query, CaseMatching::Ignore, Normalization::Smart);
     let mut buffer = Vec::new();
     let lowered = query.to_lowercase();
@@ -382,7 +570,7 @@ pub fn search(query: &str) -> Vec<&'static Emoji> {
     const PREFIX: u32 = 20_000;
     const CONTAINS: u32 = 10_000;
     let mut score = |text: &str| -> Option<u32> {
-        let fuzzy = pattern.score(Utf32Str::new(text, &mut buffer), &mut matcher)?;
+        let fuzzy = pattern.score(Utf32Str::new(text, &mut buffer), matcher)?;
         let text = text.to_lowercase();
         let shorter_is_better = 1_000u32.saturating_sub(text.len() as u32);
         Some(if text == lowered {
@@ -415,22 +603,22 @@ pub fn search(query: &str) -> Vec<&'static Emoji> {
     scored.into_iter().map(|(_, emoji)| emoji).collect()
 }
 
-/// The custom emoji (indices into `custom`) that match `query`, best first: the name
+/// The custom emoji (indices into `index`) that match `query`, best first: the name
 /// itself, names starting with it, names containing it, then those whose description or
 /// pack has it. Every word typed has to be found somewhere. All of them, in their
 /// order, for an empty query.
-pub fn search_custom(query: &str, custom: &[CustomEmoji]) -> Vec<usize> {
+pub fn search_custom_indexed(query: &str, index: &[CustomSearchEntry]) -> Vec<usize> {
     let query = query.trim().trim_matches(':').to_lowercase();
     if query.is_empty() {
-        return (0..custom.len()).collect();
+        return (0..index.len()).collect();
     }
-    let mut scored: Vec<(u8, usize)> = custom
+    let mut scored: Vec<(u8, usize)> = index
         .iter()
         .enumerate()
-        .filter_map(|(at, emoji)| {
-            let code = emoji.shortcode.to_lowercase();
-            let body = emoji.body.as_deref().unwrap_or_default().to_lowercase();
-            let pack = emoji.pack_name.to_lowercase();
+        .filter_map(|(at, entry)| {
+            let code = entry.shortcode_lower.as_str();
+            let body = entry.body_lower.as_str();
+            let pack = entry.pack_lower.as_str();
             let score = if code == query {
                 4
             } else if code.starts_with(&query) {
@@ -453,6 +641,16 @@ pub fn search_custom(query: &str, custom: &[CustomEmoji]) -> Vec<usize> {
     // Stable: equal scores keep the packs' order.
     scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
     scored.into_iter().map(|(_, at)| at).collect()
+}
+
+/// The custom emoji (indices into `custom`) that match `query`, best first: the name
+/// itself, names starting with it, names containing it, then those whose description or
+/// pack has it. Every word typed has to be found somewhere. All of them, in their
+/// order, for an empty query.
+#[cfg(test)]
+pub fn search_custom(query: &str, custom: &[CustomEmoji]) -> Vec<usize> {
+    let index: Vec<CustomSearchEntry> = custom.iter().map(CustomSearchEntry::from_emoji).collect();
+    search_custom_indexed(query, &index)
 }
 
 #[cfg(test)]
@@ -481,6 +679,101 @@ mod tests {
         assert_eq!(search_custom("dances", &custom), [2]);
         assert_eq!(search_custom("cats jam", &custom), [2]);
         assert!(search_custom("zzz", &custom).is_empty());
+
+        // Pre-lowercased index matches identically and leaks nothing in Debug.
+        let index: Vec<CustomSearchEntry> =
+            custom.iter().map(CustomSearchEntry::from_emoji).collect();
+        assert_eq!(search_custom_indexed(":blob:", &index), [1, 3, 0]);
+        assert_eq!(search_custom_indexed("dances", &index), [2]);
+        assert_eq!(search_custom_indexed("cats jam", &index), [2]);
+        let dbg = format!("{index:?}");
+        for secret in ["partyblob", "dances", "Blobs", "Cats", "catjam"] {
+            assert!(!dbg.contains(secret), "{secret} leaked in {dbg}");
+        }
+    }
+
+    #[test]
+    fn skin_tone_applies_switches_back_and_leaves_non_modifiable_untouched() {
+        let wave = emojis::get("👋").unwrap();
+        let expected = [
+            (SkinTone::Default, "👋"),
+            (SkinTone::Light, "👋🏻"),
+            (SkinTone::MediumLight, "👋🏼"),
+            (SkinTone::Medium, "👋🏽"),
+            (SkinTone::MediumDark, "👋🏾"),
+            (SkinTone::Dark, "👋🏿"),
+        ];
+        for (tone, glyph) in expected {
+            assert_eq!(apply_skin_tone(wave, tone).as_str(), glyph);
+            // Already-toned emoji switches cleanly (including back to Default).
+            let already = emojis::get("👋🏽").unwrap();
+            assert_eq!(apply_skin_tone(already, tone).as_str(), glyph);
+        }
+        // Non-modifiable emoji stays untouched across all tones.
+        let rocket = emojis::get("🚀").unwrap();
+        for tone in SkinTone::ALL {
+            assert_eq!(apply_skin_tone(rocket, tone).as_str(), "🚀");
+        }
+        // Serde strings & cycle wrap.
+        let mut tone = SkinTone::Default;
+        for (expected_tone, name, label) in [
+            (SkinTone::Default, "default", "👋 Default"),
+            (SkinTone::Light, "light", "👋🏻 Light"),
+            (SkinTone::MediumLight, "medium-light", "👋🏼 Medium-Light"),
+            (SkinTone::Medium, "medium", "👋🏽 Medium"),
+            (SkinTone::MediumDark, "medium-dark", "👋🏾 Medium-Dark"),
+            (SkinTone::Dark, "dark", "👋🏿 Dark"),
+        ] {
+            assert_eq!(tone, expected_tone);
+            assert_eq!(tone.name(), name);
+            assert_eq!(tone.label(), label);
+            let encoded = serde_json::to_string(&tone).unwrap();
+            assert_eq!(encoded, format!("\"{name}\""));
+            assert_eq!(serde_json::from_str::<SkinTone>(&encoded).unwrap(), tone);
+            tone = tone.step(1);
+        }
+        assert_eq!(tone, SkinTone::Default);
+        assert_eq!(SkinTone::Default.step(-1), SkinTone::Dark);
+    }
+
+    #[test]
+    fn quick_reactions_resolve_defaults_overrides_and_skin_tone() {
+        let defaults: Vec<_> = resolve_quick_reactions(None, SkinTone::Default)
+            .into_iter()
+            .map(Emoji::as_str)
+            .collect();
+        assert_eq!(defaults, DEFAULT_QUICK_REACTIONS);
+        assert_eq!(defaults.len(), 7);
+
+        let toned = resolve_quick_reactions(None, SkinTone::MediumDark);
+        assert_eq!(toned[0].as_str(), "👍🏾");
+        assert_eq!(toned[1].as_str(), "❤️");
+
+        let custom = vec![
+            ":thumbsup:".to_owned(),
+            "rocket".to_owned(),
+            "🔥".to_owned(),
+        ];
+        let resolved: Vec<_> = resolve_quick_reactions(Some(&custom), SkinTone::Light)
+            .into_iter()
+            .map(Emoji::as_str)
+            .collect();
+        assert_eq!(resolved, ["👍🏻", "🚀", "🔥"]);
+
+        assert!(resolve_quick_reaction("").is_none());
+        assert!(resolve_quick_reaction("two words").is_none());
+        assert!(resolve_quick_reaction(&"a".repeat(MAX_QUICK_REACTION_LEN + 1)).is_none());
+        assert!(resolve_quick_reaction("not_a_real_shortcode_xyz").is_none());
+    }
+
+    #[test]
+    fn reused_matcher_matches_one_shot_search() {
+        let mut matcher = new_matcher();
+        for query in ["", "thumbsup", "thmbsup", ":rat:", "heart", "cat", "zzz"] {
+            let one_shot = search(query);
+            let reused = search_with_matcher(query, &mut matcher);
+            assert_eq!(reused, one_shot, "query={query}");
+        }
     }
 
     #[test]

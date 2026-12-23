@@ -181,10 +181,14 @@ pub enum HitId {
     StickerRow(usize),
     /// "Use this pack in all rooms" toggle in the sticker picker.
     StickerPackGlobal,
-    /// "all rooms" toggle pill in the emoji picker.
-    EmojiPackGlobal,
+    /// "all rooms" toggle pill on a custom pack header in the emoji picker (section index).
+    EmojiPackGlobal(usize),
     /// A category tab on the emoji picker's category bar (index into `EmojiCategory::ALL`).
     EmojiCategory(usize),
+    /// A slot in the floating Quick-React Pill (index into `slots`).
+    QuickReact(usize),
+    /// The `+` button in the floating Quick-React Pill (morphs into full emoji picker).
+    QuickReactMore,
     /// "View source" / "Back to details" in the message details popup.
     DetailsFlip,
     /// "Copy event ID" / "Copy JSON" in the message details popup.
