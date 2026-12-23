@@ -165,6 +165,35 @@ impl Screen {
             .map(|x| buffer[(x, row * 5 + self.size.1 - 1)].symbol())
             .collect()
     }
+
+    /// The frames for a picture are being made: it was last on screen in the frame `seen`.
+    fn makes_frames(&mut self, info: &ImageInfo, viewer: bool, seen: u64) -> Job {
+        let place = Place {
+            key: info.key.clone(),
+            viewer,
+        };
+        let id = self.images.fresh_id();
+        let since = Instant::now();
+        let loading = Known::Loading { since, id, seen };
+        self.images.playing.known.insert(place, loading);
+        Job {
+            id,
+            size: self.size,
+            graphics: self.images.graphics,
+        }
+    }
+
+    /// They are ready: three of them.
+    fn comes(&mut self, info: &ImageInfo, viewer: bool, job: Job) {
+        let result = prepare_animation(&gif(3), job).map(Box::new);
+        self.images.on_animation(&info.key, viewer, job, result);
+    }
+
+    /// Whose frames there are.
+    fn kept(&self) -> Vec<&str> {
+        let motions = self.images.playing.motions.iter();
+        motions.map(|motion| motion.place.key.as_str()).collect()
+    }
 }
 
 /// The whole way: the still picture at once, the frames after it, one by one, and then
@@ -392,6 +421,76 @@ fn gifs_that_would_take_too_much_memory_together_stay_still() {
     screen.play(&all[..1], &gif(3));
     assert!(screen.terminal.playing().is_empty());
     assert_eq!(screen.badge(0), " GIF ");
+}
+
+/// The picture went (evicted, or its viewer was closed) while its frames were made. Others
+/// keep theirs: they would have gone for nothing.
+#[test]
+fn frames_for_a_picture_that_is_gone_take_nobodys_room() {
+    let (cat, dog) = (moving("cat"), moving("dog"));
+    for viewer in [false, true] {
+        let mut screen = Screen::new();
+        screen.images.playing.most_bytes = 3 * FRAME;
+        screen.play(&[&cat], &gif(3));
+        // Off screen, so that it could go.
+        screen.draw(&[]);
+        let job = screen.makes_frames(&dog, viewer, screen.images.frame);
+        screen.comes(&dog, viewer, job);
+        assert_eq!(screen.kept(), [&cat.key], "viewer: {viewer}");
+        assert_eq!(screen.draw(&[&cat]), ["play 2"]);
+        // It is asked for again if it comes back.
+        assert!(
+            !screen
+                .images
+                .playing
+                .known
+                .keys()
+                .any(|place| place.key == dog.key)
+        );
+    }
+}
+
+/// Somebody scrolled on while the frames were made: such a picture is the first to go, not
+/// one that counts as looked at.
+#[test]
+fn frames_for_a_picture_off_screen_give_way_to_one_that_is_seen() {
+    let (cat, dog) = (moving("cat"), moving("dog"));
+    for cat_first in [true, false] {
+        let mut screen = Screen::new();
+        screen.images.playing.most_bytes = 3 * FRAME;
+        screen.draw(&[&cat]);
+        screen.draw(&[&cat]);
+        let for_cat = screen.images.take_animation_requests()[0].job;
+        screen.draw(&[&dog]);
+        screen.draw(&[&dog]);
+        let for_dog = screen.images.take_animation_requests()[0].job;
+        if cat_first {
+            screen.comes(&cat, false, for_cat);
+            assert_eq!(screen.kept(), [&cat.key]);
+            screen.comes(&dog, false, for_dog);
+        } else {
+            screen.comes(&dog, false, for_dog);
+            screen.comes(&cat, false, for_cat);
+        }
+        assert_eq!(screen.kept(), [&dog.key], "the cat first: {cat_first}");
+        screen.draw(&[&dog]);
+        screen.send();
+        assert_eq!(screen.terminal.playing(), [for_dog.id]);
+        // The cat is made anew when it is on screen again.
+        screen.play(&[&cat], &gif(3));
+        assert_eq!(screen.kept(), [&cat.key]);
+    }
+
+    // Nor does it take the room of one that was seen after it.
+    let mut screen = Screen::new();
+    screen.images.playing.most_bytes = 3 * FRAME;
+    screen.draw(&[&dog]);
+    let long_ago = screen.images.frame;
+    screen.play(&[&cat], &gif(3));
+    screen.draw(&[]);
+    let job = screen.makes_frames(&dog, false, long_ago);
+    screen.comes(&dog, false, job);
+    assert_eq!(screen.kept(), [&cat.key]);
 }
 
 #[test]

@@ -52,23 +52,17 @@ struct Place {
 #[derive(Clone, Copy)]
 enum Known {
     /// On screen since then, last seen in that frame. Not asked for yet.
-    Seen {
-        since: Instant,
-        frame: u64,
-    },
+    Seen { since: Instant, frame: u64 },
     Loading {
         since: Instant,
         id: u32,
+        /// The frame it was last on screen in.
+        seen: u64,
     },
     /// Over the limits at this size.
-    TooMuch {
-        size: (u16, u16),
-    },
+    TooMuch { size: (u16, u16) },
     /// The others take the memory it needs.
-    NoRoom {
-        size: (u16, u16),
-        need: usize,
-    },
+    NoRoom { size: (u16, u16), need: usize },
     Failed {
         /// When it is tried again.
         again: Instant,
@@ -207,6 +201,15 @@ fn encoded_at<'a>(
         State::Ready { encoded, .. } => encoded.as_ref(),
         State::Loading { .. } | State::Failed(_) => None,
     }
+}
+
+/// Whether the picture that a place shows is still kept: what is made for it can be shown.
+fn is_there(entries: &HashMap<String, Entry>, viewer: Option<&Viewer>, place: &Place) -> bool {
+    if place.viewer {
+        return viewer.is_some_and(|viewer| viewer.info.key == place.key);
+    }
+    let state = entries.get(&place.key).map(|entry| &entry.state);
+    matches!(state, Some(State::Ready { .. }))
 }
 
 impl ImageStore {
@@ -391,6 +394,9 @@ impl ImageStore {
         if !self.wanted(info, viewer) {
             return badge(MotionBadge::Still);
         }
+        if let Some(Known::Loading { seen, .. }) = self.playing.known.get_mut(&place) {
+            *seen = frame;
+        }
         let known = self.playing.known.get(&place).copied();
         let since = match known {
             Some(Known::TooMuch { size: at }) if at == size => return badge(MotionBadge::Still),
@@ -446,6 +452,7 @@ impl ImageStore {
             Known::Loading {
                 since: Instant::now(),
                 id,
+                seen: self.frame,
             },
         );
         let job = Job {
@@ -519,16 +526,21 @@ impl ImageStore {
         };
         // Not asked for any more (another account, another setting), or asked for again.
         // Nothing of it was sent.
-        if !matches!(
-            self.playing.known.get(&place),
-            Some(Known::Loading { id: asked, .. }) if *asked == id
-        ) {
-            return None;
-        }
+        let seen = match self.playing.known.get(&place) {
+            Some(Known::Loading {
+                id: asked, seen, ..
+            }) if *asked == id => *seen,
+            _ => return None,
+        };
         let refused = match result {
+            Ok(_) if !is_there(&self.entries, self.viewer.as_ref(), &place) => {
+                // The picture went while its frames were made: no other has to go for them.
+                self.playing.known.remove(&place);
+                return None;
+            }
             Ok(animation) => {
                 let need = animation.bytes;
-                if self.make_room(need, viewer) {
+                if self.make_room(need, viewer, seen) {
                     self.playing.known.remove(&place);
                     self.playing.motions.push(Motion {
                         place,
@@ -539,7 +551,7 @@ impl ImageStore {
                         first: Some(animation.first),
                         frames: animation.frames,
                         arrived: false,
-                        drawn: self.frame,
+                        drawn: seen,
                         looked_at: false,
                         playing: false,
                     });
@@ -578,12 +590,12 @@ impl ImageStore {
             && staying.map(|motion| motion.bytes).sum::<usize>() + need <= self.playing.most_bytes
     }
 
-    /// Drops animations until `need` more bytes fit: those not on screen, the one unseen
-    /// for longest first. For the viewer also those behind it. False if that is not
-    /// enough; nothing is dropped then.
-    fn make_room(&mut self, need: usize, viewer: bool) -> bool {
-        let frame = self.frame;
-        let may_go = |motion: &Motion| motion.drawn < frame || viewer && !motion.place.viewer;
+    /// Drops animations until `need` more bytes fit, for a picture last on screen in the
+    /// frame `seen`: those unseen for longer than that, the one unseen for longest first.
+    /// For the viewer also those behind it. False if that is not enough; nothing is dropped
+    /// then.
+    fn make_room(&mut self, need: usize, viewer: bool, seen: u64) -> bool {
+        let may_go = |motion: &Motion| motion.drawn < seen || viewer && !motion.place.viewer;
         let staying = self.playing.motions.iter().filter(|motion| !may_go(motion));
         if staying.clone().count() >= MOST
             || staying.map(|motion| motion.bytes).sum::<usize>() + need > self.playing.most_bytes
@@ -644,11 +656,7 @@ impl ImageStore {
         motions.retain_mut(|motion| {
             if motion.first.is_some() {
                 // Nothing was sent. It waits for its place to be drawn.
-                return if motion.place.viewer {
-                    viewer.is_some_and(|viewer| viewer.info.key == motion.place.key)
-                } else {
-                    entries.contains_key(&motion.place.key)
-                };
+                return is_there(entries, viewer, &motion.place);
             }
             let encoded = encoded_at(entries, viewer, &motion.place)
                 .filter(|encoded| encoded.kitty_id == Some(motion.id));
