@@ -1846,6 +1846,7 @@ mod tests {
         app.set_platform(Platform::Browser);
 
         // A popup that dims what lies behind it still hides them all and adds no cutouts.
+        app.modal = None;
         app.perform(Action::OpenSettings);
         assert!(background_covered(&app));
         draw(&mut app);

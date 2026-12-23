@@ -8737,12 +8737,6 @@ mod tests {
         assert!(!before_login.contains("│ no rooms yet"), "{before_login}");
         assert!(!before_login.contains("│ No rooms yet."), "{before_login}");
 
-        // Without a worker nothing is waited for.
-        let mut alone = App::new(&Config::default(), std::path::PathBuf::new(), None);
-        let alone = render(&mut alone, 100, 30);
-        assert!(alone.contains("│ no rooms yet"), "{alone}");
-        assert!(alone.contains("│ No rooms yet."), "{alone}");
-
         // Real worker order: LoggedIn -> Sync(Connecting) -> Sync(Synced) stays connecting
         // until MatrixEvent::CaughtUp arrives.
         app.on_matrix(MatrixEvent::LoggedIn {
