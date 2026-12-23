@@ -299,9 +299,9 @@ impl EventDedup {
     /// live sync batch can be replayed on top of `event_cache.events()`, leaving a block
     /// of events in the timeline twice while later updates target the trailing copy.
     /// Fixed in 0.20.0 (matrix-rust-sdk PR #7284, and #7468 for updates sent out of
-    /// order); kept as a safety net, since a timeline that falls behind its updates
-    /// (`RecvError::Lagged`) reloads its events but keeps the old receiver and can still
-    /// apply them twice (matrix-rust-sdk issue #7533, not named as fixed in 0.20.0).
+    /// order). A timeline that fell behind its updates (`RecvError::Lagged`) could still
+    /// apply them twice (matrix-rust-sdk issue #7533) until 0.21.0 (PR #7570). Kept as
+    /// a safety net, for one pass over the messages.
     pub(super) fn dedup(&mut self, messages: &mut Vec<Message>) {
         if messages.len() < 2 {
             return;

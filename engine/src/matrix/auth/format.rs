@@ -13,10 +13,12 @@
 
 use serde::Deserialize;
 
-/// The form this build keeps a profile in.
-pub(crate) const FORMAT: u32 = 1;
+/// The form this build keeps a profile in. 1: matrix-rat 1.8 (matrix-sdk 0.20). 2: since
+/// 1.9 (matrix-sdk 0.21), whose state store saves an invitation without a time, which
+/// 0.20 cannot read back: one such room and its store does not open.
+pub(crate) const FORMAT: u32 = 2;
 /// The first matrix-rat that keeps it so: what an older one tells the user to use.
-const FORMAT_SINCE: &str = "1.8.0";
+const FORMAT_SINCE: &str = "1.9.0";
 /// A mark longer than this is not ours.
 pub(crate) const MOST: usize = 256;
 

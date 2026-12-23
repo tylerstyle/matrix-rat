@@ -77,8 +77,8 @@ const LOOK_AGAIN: Duration = Duration::from_secs(1);
 /// Loads up to `count` older events into `timeline` (the SDK's `paginate_backwards`, which
 /// nothing else calls): whether the room's start was reached.
 ///
-/// matrix-sdk 0.19.1 and 0.20.0 can panic in there (matrix-rust-sdk #5416, still open
-/// and not named as fixed in 0.20.0): when a page from the server holds events the
+/// matrix-sdk 0.19.1 to 0.21.0 can panic in there (matrix-rust-sdk #5416, still open;
+/// the code that panics is the same in 0.21.0): when a page from the server holds events the
 /// room's event cache has already stored, it drops the stored copies, and fails with
 /// "The chunk is not found" (its order tracker does not know where they are) or "failed
 /// to remove an event". The panic ended the task that asked, and with it what waited for
@@ -148,7 +148,7 @@ pub(super) async fn forwards_with(
 /// Clears all rooms' event caches after a panic: the room's events in memory and in the
 /// store disagree, and stay so (later pages panic too, the room's new events are refused
 /// by the store), so they are cleared and loaded anew, as the SDK itself does when the
-/// ignore list changes (0.19.1 and 0.20.0 have no public way to clear one room). Open
+/// ignore list changes (0.19.1 to 0.21.0 have no public way to clear one room). Open
 /// rooms then page again. Whether they were cleared: not if the client has no event
 /// cache (see [`super::cache`]) or the clear failed.
 ///

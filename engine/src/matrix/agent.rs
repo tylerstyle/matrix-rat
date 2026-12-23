@@ -761,7 +761,7 @@ pub(super) fn messages(
 /// The events among `items`, each once: where its first copy stands, as its last copy
 /// has it, unless that one is still locked and another was decrypted. When a batch of
 /// events reaches a timeline while matrix-sdk-ui 0.19 builds it (fixed in 0.20.0), or
-/// one that fell behind its updates (still possible in 0.20.0, see
+/// one that fell behind its updates (fixed in 0.21.0; kept as a safety net, see
 /// `collect::without_repeats`), the timeline can show the batch twice, and what happens
 /// to those events later (an edit, a deletion) reaches only the trailing copy, while a
 /// decryption reaches the copy the SDK finds first; the app keeps them the same way
