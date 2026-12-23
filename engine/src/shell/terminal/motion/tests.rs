@@ -33,6 +33,8 @@ struct Run {
     written: Written,
     terminal: KittyModel,
     pace: Pace,
+    /// What the panic hook knows.
+    crash: &'static ForCrash,
 }
 
 impl Run {
@@ -46,8 +48,10 @@ impl Run {
             .unwrap();
         app.rooms.swap(0, room);
         let written = Written::default();
+        // Not the app's own: other tests draw at the same time.
+        let crash: &'static ForCrash = Box::leak(Box::new(ForCrash::new()));
         let window = Terminal::with_options(
-            TermBackend::new(written.clone()),
+            TermBackend::with_crash_notes(written.clone(), crash),
             TerminalOptions {
                 viewport: Viewport::Fixed(Rect::new(0, 0, 100, 40)),
             },
@@ -60,6 +64,7 @@ impl Run {
             terminal: KittyModel::default(),
             // Over SSH: little at a time, so that there is a middle to look at.
             pace: Pace::new(true),
+            crash,
         }
     }
 
@@ -92,14 +97,19 @@ impl Run {
         self.read()
     }
 
+    /// The app crashes here: the panic hook writes what it knows to be needed.
+    fn crash(&mut self) {
+        self.terminal.take(self.crash.take_down().as_bytes());
+    }
+
     fn has_more(&self) -> bool {
         self.pace
             .due(self.window.backend(), &self.app.images)
             .is_some()
     }
 
-    /// Up to the first bytes of the first frame.
-    fn until_frames_go_out(&mut self) {
+    /// Up to where the first frame waits to be sent.
+    fn until_there_are_frames(&mut self) {
         let start = Instant::now();
         while !self.has_more() {
             assert!(start.elapsed() < Duration::from_secs(30), "no frame came");
@@ -108,6 +118,11 @@ impl Run {
             self.draw();
         }
         assert!(self.terminal.playing().is_empty());
+    }
+
+    /// Up to the first bytes of the first frame.
+    fn until_frames_go_out(&mut self) {
+        self.until_there_are_frames();
         assert!(!self.turn(true).is_empty());
         assert!(self.terminal.is_open());
     }
@@ -214,6 +229,34 @@ fn a_terminal_that_takes_nothing_is_written_nothing() {
     assert!(!run.turn(true).is_empty());
 }
 
+/// A frame is taken when it can be sent, not before: until then somebody may look at
+/// something else.
+#[test]
+fn no_frame_is_begun_while_the_terminal_takes_nothing() {
+    let mut run = Run::new();
+    run.until_there_are_frames();
+    for _ in 0..3 {
+        assert_eq!(run.turn(false), "");
+        assert!(!run.window.backend().frame_open());
+    }
+    run.app.perform(crate::action::Action::RoomNext);
+    run.draw();
+    assert!(!run.has_more());
+    assert_eq!(run.turn(true), "");
+    assert!(!run.terminal.is_open());
+
+    // Back again: all of them are still to come.
+    run.app.perform(crate::action::Action::RoomPrev);
+    run.draw();
+    while run.has_more() {
+        run.turn(true);
+    }
+    let [playing] = run.terminal.playing()[..] else {
+        panic!("one of the two plays");
+    };
+    assert_eq!(run.terminal.pictures[&playing].gaps, [50; 24]);
+}
+
 #[test]
 fn the_pause_between_two_turns_follows_the_line() {
     let milliseconds = Duration::from_millis;
@@ -244,24 +287,79 @@ fn the_pause_between_two_turns_follows_the_line() {
 /// takes every picture with frames down.
 #[test]
 fn a_crash_leaves_no_picture_playing() {
-    let slots = [const { AtomicU32::new(0) }; 4];
-    let mut run = Run::new();
-    run.until_frames_go_out();
-    remember_in(&slots, run.app.images.ids_in_motion());
-    let out = take_down_from(&slots);
-    let ids: Vec<u32> = run.app.images.ids_in_motion().collect();
-    assert_eq!(ids.len(), 1);
-    run.terminal.take(out.as_bytes());
-    assert!(!run.terminal.is_open());
-    assert!(!run.terminal.pictures.contains_key(&ids[0]));
-    // Once.
-    assert_eq!(take_down_from(&slots), "");
+    for playing in [false, true] {
+        let mut run = Run::new();
+        if playing {
+            run.until_it_plays();
+            run.draw();
+        } else {
+            run.until_frames_go_out();
+        }
+        let ids: Vec<u32> = run.app.images.ids_in_motion().collect();
+        assert_eq!(ids.len(), 1);
+        assert!(run.terminal.pictures.contains_key(&ids[0]));
+        run.crash();
+        assert!(!run.terminal.is_open());
+        assert!(!run.terminal.pictures.contains_key(&ids[0]));
+        // Once.
+        assert_eq!(run.crash.take_down(), "");
+    }
+}
 
-    // More than there is room for are not more than are kept, and old ones are forgotten.
-    remember_in(&slots, 1..100);
-    remember_in(&slots, [8, 9]);
-    assert_eq!(
-        take_down_from(&slots),
-        "\x1b_Ga=f,q=2,m=0;\x1b\\\x1b_Ga=d,d=I,q=2,i=8\x1b\\\x1b_Ga=d,d=I,q=2,i=9\x1b\\"
-    );
+/// A frame is half sent when its picture is dropped: that it is to be deleted waits for the
+/// end of the frame. A crash before that ends the frame and deletes the picture.
+#[test]
+fn a_crash_takes_down_a_picture_that_was_just_dropped() {
+    for sent in [false, true] {
+        let mut run = Run::new();
+        // What else is in the other room is there already.
+        run.app.perform(crate::action::Action::RoomNext);
+        run.draw();
+        run.app.perform(crate::action::Action::RoomPrev);
+        run.draw();
+        run.until_frames_go_out();
+        let ids: Vec<u32> = run.app.images.ids_in_motion().collect();
+        run.app.perform(crate::action::Action::RoomNext);
+        run.app
+            .images
+            .set_animated_images(crate::config::AnimatedImages::Off);
+        run.draw();
+        assert_eq!(run.app.images.ids_in_motion().count(), 0);
+        assert!(run.terminal.is_open());
+        assert!(run.terminal.pictures.contains_key(&ids[0]));
+        if sent {
+            while run.has_more() {
+                run.turn(true);
+            }
+            run.draw();
+            assert_eq!(run.crash.take_down(), "");
+        } else {
+            run.crash();
+        }
+        assert!(!run.terminal.is_open());
+        assert!(!run.terminal.pictures.contains_key(&ids[0]));
+    }
+}
+
+#[test]
+fn the_panic_hook_forgets_a_picture_once_the_terminal_was_told_to_delete_it() {
+    let crash = ForCrash::new();
+    let deletes = |ids: &[u32]| -> String {
+        let one = |id| format!("\x1b_Ga=d,d=I,q=2,i={id}\x1b\\");
+        ids.iter().map(one).collect()
+    };
+    crash.remember([5, 6, 7], &[]);
+    // The first two are dropped, one of them only after a frame; and one is new.
+    crash.remember([7, 9], &[6, 100]);
+    crash.remember([7, 9], &[6, 100]);
+    assert_eq!(crash.take_down(), deletes(&[7, 9, 6]));
+    crash.remember([7], &[]);
+    crash.remember([], &[]);
+    assert_eq!(crash.take_down(), "");
+    // More than there is room for are not more than are kept.
+    crash.remember(1..1000, &[]);
+    crash.remember([8, 9], &[]);
+    crash.frame_open(true);
+    let end = "\x1b_Ga=f,q=2,m=0;\x1b\\";
+    assert_eq!(crash.take_down(), format!("{end}{}", deletes(&[8, 9])));
 }

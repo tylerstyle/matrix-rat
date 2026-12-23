@@ -24,6 +24,8 @@ use ratatui::backend::{Backend, ClearType, CrosstermBackend, WindowSize};
 use ratatui::buffer::{Cell, CellWidth};
 use ratatui::layout::{Position, Size};
 
+use super::motion::{FOR_CRASH, ForCrash};
+
 /// The backend of the app's terminal: see the module's text.
 pub struct TermBackend<W: Write> {
     inner: CrosstermBackend<W>,
@@ -33,14 +35,40 @@ pub struct TermBackend<W: Write> {
     /// the frame finished first.
     frame: Vec<u8>,
     written: usize,
+    /// The pictures the terminal is told to delete at the end of `frame`, until that is out.
+    deletes: Vec<u32>,
+    /// What the panic hook knows of all this.
+    crash: &'static ForCrash,
 }
 
 impl<W: Write> TermBackend<W> {
     pub fn new(out: W) -> Self {
+        Self::with_crash_notes(out, &FOR_CRASH)
+    }
+
+    /// `crash`: what the panic hook is told, one of its own for a test.
+    pub(super) fn with_crash_notes(out: W, crash: &'static ForCrash) -> Self {
         Self {
             inner: CrosstermBackend::new(out),
             frame: Vec::new(),
             written: 0,
+            deletes: Vec::new(),
+            crash,
+        }
+    }
+
+    /// Keeps for the panic hook which pictures the terminal has frames of: `ids`, and those
+    /// it was told to delete, but only after a frame that is not all out yet.
+    pub fn remember(&self, ids: impl IntoIterator<Item = u32>) {
+        self.crash.remember(ids, &self.deletes);
+    }
+
+    /// All that was written so far has left the app. Not before that is a frame closed, or a
+    /// picture deleted: what is still held back is thrown away in a crash.
+    fn all_out(&mut self) {
+        if !self.frame_open() {
+            self.deletes.clear();
+            self.crash.frame_open(false);
         }
     }
 
@@ -51,6 +79,7 @@ impl<W: Write> TermBackend<W> {
 
     /// Takes the escape sequences of a picture's frame, to go out piece by piece.
     pub fn open_frame(&mut self, sequences: Vec<u8>) {
+        self.crash.frame_open(true);
         if self.frame_open() {
             self.frame.extend(sequences);
         } else {
@@ -73,7 +102,7 @@ impl<W: Write> TermBackend<W> {
             self.frame = Vec::new();
             self.written = 0;
         }
-        Write::flush(&mut self.inner)?;
+        Write::flush(self)?;
         Ok(end)
     }
 
@@ -89,6 +118,7 @@ impl<W: Write> TermBackend<W> {
     pub fn send_graphics(&mut self, commands: &str) -> io::Result<()> {
         if self.frame_open() {
             self.frame.extend_from_slice(commands.as_bytes());
+            self.deletes.extend(deleted_by(commands));
             Ok(())
         } else {
             self.inner.write_all(commands.as_bytes())
@@ -109,6 +139,15 @@ impl<W: Write> TermBackend<W> {
     }
 }
 
+/// The pictures that `commands` delete.
+fn deleted_by(commands: &str) -> impl Iterator<Item = u32> + '_ {
+    commands.split("\x1b_G").filter_map(|command| {
+        let keys = command.strip_prefix("a=d,")?.split_once('\x1b')?.0;
+        let id = keys.split(',').find_map(|key| key.strip_prefix("i="))?;
+        id.parse().ok()
+    })
+}
+
 /// What is written between frames (titles, pictures) goes to the same place.
 impl<W: Write> Write for TermBackend<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
@@ -116,7 +155,9 @@ impl<W: Write> Write for TermBackend<W> {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        Write::flush(&mut self.inner)
+        Write::flush(&mut self.inner)?;
+        self.all_out();
+        Ok(())
     }
 }
 
@@ -178,7 +219,9 @@ impl<W: Write> Backend for TermBackend<W> {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        Backend::flush(&mut self.inner)
+        Backend::flush(&mut self.inner)?;
+        self.all_out();
+        Ok(())
     }
 }
 
@@ -273,6 +316,40 @@ mod tests {
     use unicode_segmentation::UnicodeSegmentation;
 
     use super::*;
+
+    /// What was written may still be held back, and a crash throws that away.
+    #[test]
+    fn a_frame_is_over_for_the_panic_hook_when_its_end_has_left_the_app() {
+        let known_after = |steps: usize| {
+            let crash: &'static ForCrash = Box::leak(Box::new(ForCrash::new()));
+            let mut backend = TermBackend::with_crash_notes(Vec::new(), crash);
+            backend.remember([4]);
+            let frame = b"\x1b_Ga=f,q=2,i=4,m=1;AA\x1b\\\x1b_Ga=f,q=2,m=0;AA\x1b\\";
+            backend.open_frame(frame.to_vec());
+            if steps > 0 {
+                backend.send_piece().unwrap();
+            }
+            if steps > 1 {
+                let delete = "\x1b_Ga=a,q=2,i=4,s=1\x1b\\\x1b_Ga=d,d=I,i=4,q=2\x1b\\";
+                backend.send_graphics(delete).unwrap();
+                backend.remember([]);
+            }
+            if steps > 2 {
+                backend.finish_frame().unwrap();
+                backend.remember([]);
+            }
+            if steps > 3 {
+                Backend::flush(&mut backend).unwrap();
+                backend.remember([]);
+            }
+            crash.take_down()
+        };
+        let open = "\x1b_Ga=f,q=2,m=0;\x1b\\\x1b_Ga=d,d=I,q=2,i=4\x1b\\";
+        for steps in 0..4 {
+            assert_eq!(known_after(steps), open, "{steps}");
+        }
+        assert_eq!(known_after(4), "");
+    }
 
     /// Man vampire (joined, ends in U+FE0F), kiss mark, unicorn: the message of the report.
     const REPORTED: &str = "🧛\u{200D}♂\u{FE0F}💋🦄";

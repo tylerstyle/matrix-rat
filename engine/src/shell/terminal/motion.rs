@@ -9,7 +9,7 @@
 //! network, so there the frames go out at a steady rate that a usual line has room for.
 
 use std::io::{self, Write};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use super::backend::TermBackend;
@@ -47,7 +47,8 @@ impl Pace {
     }
 
     /// Writes the next pieces: of the frame that is under way, then of the next one that is
-    /// wanted. `writable`: whether the terminal takes something without a wait.
+    /// wanted. `writable`: whether the terminal takes something without a wait. While it does
+    /// not, no frame is begun: the picture may be out of sight before it does.
     pub fn turn<W: Write>(
         &mut self,
         backend: &mut TermBackend<W>,
@@ -60,15 +61,15 @@ impl Pace {
         let mut busy = false;
         // One piece at least, however busy the machine is: each turn gets on.
         while sent == 0 || sent < most && begun.elapsed() < TURN_TIME {
+            if !writable() {
+                busy = true;
+                break;
+            }
             if !backend.frame_open() {
                 let Some(frame) = images.next_frame_of_motion() else {
                     break;
                 };
                 backend.open_frame(frame);
-            }
-            if !writable() {
-                busy = true;
-                break;
             }
             sent += backend.send_piece()?;
         }
@@ -102,41 +103,61 @@ pub fn writable() -> bool {
     ready > 0
 }
 
-/// The pictures the terminal has frames of, for the panic hook: it cannot ask the app.
-static IDS: [AtomicU32; ANIMATIONS_MOST] = [const { AtomicU32::new(0) }; ANIMATIONS_MOST];
+/// What the panic hook has to know about the pictures that play: it cannot ask the app.
+pub static FOR_CRASH: ForCrash = ForCrash::new();
 
-/// Keeps the ids of the pictures the terminal has frames of.
-pub fn remember(ids: impl IntoIterator<Item = u32>) {
-    remember_in(&IDS, ids);
+/// The pictures that play, and those the terminal is still to be told to delete.
+const REMEMBERED: usize = 2 * ANIMATIONS_MOST;
+
+/// See [`FOR_CRASH`]. [`TermBackend`] keeps it up to date.
+pub struct ForCrash {
+    /// The pictures the terminal has frames of.
+    ids: [AtomicU32; REMEMBERED],
+    /// The terminal may be in the middle of a frame.
+    frame_open: AtomicBool,
 }
 
-/// What takes the pictures down that play, for the panic hook. Once: they are gone then.
-pub fn take_down() -> String {
-    take_down_from(&IDS)
-}
-
-fn remember_in(slots: &[AtomicU32], ids: impl IntoIterator<Item = u32>) {
-    let mut ids = ids.into_iter();
-    for slot in slots {
-        slot.store(ids.next().unwrap_or(0), Ordering::SeqCst);
-    }
-}
-
-fn take_down_from(slots: &[AtomicU32]) -> String {
-    use std::fmt::Write;
-    let mut out = String::new();
-    for slot in slots {
-        let id = slot.swap(0, Ordering::SeqCst);
-        if id != 0 {
-            let _ = write!(out, "\x1b_Ga=d,d=I,q=2,i={id}\x1b\\");
+impl ForCrash {
+    pub const fn new() -> Self {
+        Self {
+            ids: [const { AtomicU32::new(0) }; REMEMBERED],
+            frame_open: AtomicBool::new(false),
         }
     }
-    if !out.is_empty() {
-        // The crash may have come in the middle of a frame, and no other command may come
-        // before the end of that. Without one this says nothing to the terminal.
-        out.insert_str(0, "\x1b_Ga=f,q=2,m=0;\x1b\\");
+
+    /// Said before the first piece of a frame is written, and after the last one is out.
+    pub fn frame_open(&self, open: bool) {
+        self.frame_open.store(open, Ordering::SeqCst);
     }
-    out
+
+    /// Keeps the ids of the pictures the terminal has frames of. Of those that were kept so
+    /// far, the ones in `waiting` stay too: the terminal was not told yet to delete them.
+    pub fn remember(&self, ids: impl IntoIterator<Item = u32>, waiting: &[u32]) {
+        let kept = self.ids.iter().map(|slot| slot.load(Ordering::SeqCst));
+        let kept: Vec<u32> = kept.filter(|id| waiting.contains(id)).collect();
+        let mut ids = ids.into_iter().chain(kept);
+        for slot in &self.ids {
+            slot.store(ids.next().unwrap_or(0), Ordering::SeqCst);
+        }
+    }
+
+    /// What takes the pictures down, for the panic hook. Once: they are gone then.
+    pub fn take_down(&self) -> String {
+        use std::fmt::Write;
+        let mut out = String::new();
+        if self.frame_open.swap(false, Ordering::SeqCst) {
+            // No other command may come before the end of a frame. Where none is open after
+            // all, this says nothing to the terminal.
+            out.push_str("\x1b_Ga=f,q=2,m=0;\x1b\\");
+        }
+        for slot in &self.ids {
+            let id = slot.swap(0, Ordering::SeqCst);
+            if id != 0 {
+                let _ = write!(out, "\x1b_Ga=d,d=I,q=2,i={id}\x1b\\");
+            }
+        }
+        out
+    }
 }
 
 #[cfg(test)]

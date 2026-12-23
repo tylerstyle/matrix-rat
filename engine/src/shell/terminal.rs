@@ -468,8 +468,8 @@ impl Drop for TerminalGuard {
 
 /// Emits mode-teardown escape sequences when leaving an active alternate screen.
 /// When `kitty_graphics` is true, deletes Kitty graphics right before `LeaveAlternateScreen`:
-/// first the pictures that play (`playing`, see [`motion::take_down`]), which "delete all"
-/// leaves alone as they are placed by text.
+/// first the pictures that play (`playing`, see [`motion::ForCrash::take_down`]), which
+/// "delete all" leaves alone as they are placed by text.
 fn restore_modes_to<W: Write>(
     out: &mut W,
     keyboard_pushed: bool,
@@ -501,7 +501,7 @@ pub fn restore() {
     if ACTIVE.swap(false, Ordering::SeqCst) {
         let keyboard_pushed = KEYBOARD_PUSHED.swap(false, Ordering::SeqCst);
         let kitty_graphics = KITTY_GRAPHICS.load(Ordering::SeqCst);
-        let playing = motion::take_down();
+        let playing = motion::FOR_CRASH.take_down();
         restore_modes_to(&mut out, keyboard_pushed, kitty_graphics, &playing);
     }
     if TITLE_PUSHED.swap(false, Ordering::SeqCst) {
@@ -621,7 +621,7 @@ fn flush_images<W: Write>(app: &mut App, backend: &mut TermBackend<W>) {
         .finish_frame()
         .and_then(|()| backend.send_graphics(&sequence))
         .and_then(|()| Write::flush(backend));
-    motion::remember([]);
+    backend.remember([]);
 }
 
 /// Waits up to `grace` for `tasks` to end on their own. Returns `false` if any task
@@ -656,7 +656,7 @@ fn draw_frame<W: Write>(terminal: &mut Terminal<TermBackend<W>>, app: &mut App) 
         title.as_deref(),
         title_active,
     )?;
-    motion::remember(app.images.ids_in_motion());
+    terminal.backend_mut().remember(app.images.ids_in_motion());
     Ok(())
 }
 
