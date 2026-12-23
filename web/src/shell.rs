@@ -23,8 +23,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use matrix_rat_engine::engine::{
-    App, AudioEnd, BROWSER_SEND_LIMIT, ColorScheme, HeldEvents, InputEvent, Instant, KeyCode,
-    KeyEvent, KeyModifiers, LineKind, MAX_SYNTAX_PACK_BYTES, MatrixEvent, MatrixHandle,
+    App, AudioEnd, BROWSER_SEND_LIMIT, ColorScheme, EmojiCategory, HeldEvents, InputEvent, Instant,
+    KeyCode, KeyEvent, KeyModifiers, LineKind, MAX_SYNTAX_PACK_BYTES, MatrixEvent, MatrixHandle,
     MissedTickBehavior, NothingHere, NotificationFailure, NotificationPermission, OsRequest,
     PageColors, Paths, Picked, PictureKind, Platform, PlayerEvent, PlayerUpdate,
     PushSubscribeFailure, PushSubscription, ReadyNotices, RecordUpdate, SecretStoreMode, Storage,
@@ -291,7 +291,8 @@ use crate::keys::KeyDown;
 use crate::notify::{DeliveryState, FallbackNote, NoticeClick};
 use crate::storage::{BrowserStorage, LocalStore, MemoryStore};
 use crate::{
-    audio_dom, avatars_dom, backdrop_dom, bitmaps, dom, field_dom, files_dom, jumbo_dom, listen,
+    audio_dom, avatars_dom, backdrop_dom, bitmaps, dom, emoji_dom, field_dom, files_dom, jumbo_dom,
+    listen,
     notify, notify_dom, page, pictures_dom, pointer, push, push_dom, service_worker, video_dom,
     viewport, voice_dom,
 };
@@ -395,6 +396,20 @@ pub(crate) enum Work {
     /// The page is hiding (`pagehide` / bfcache): close the engine's video state after
     /// the DOM `<video>` overlay and `blob:` URLs were already torn down synchronously.
     CloseVideo,
+    /// Native HTML `#emoji-overlay` and `#quick-react-pill` actions.
+    EmojiQuery(String),
+    EmojiCategory(EmojiCategory),
+    EmojiScrollCategory(EmojiCategory),
+    EmojiSelect(usize),
+    EmojiPick {
+        index: usize,
+        keep_open: bool,
+    },
+    EmojiTogglePack(usize),
+    EmojiTogglePackAtResult(usize),
+    EmojiClose,
+    QuickReactPick(usize),
+    QuickReactMore,
     /// The browser voice recorder reported progress, completion, or failure: `App::on_recording`.
     Recording(RecordUpdate),
     /// The tab became hidden (`visibilitychange`): stop and keep any active voice recording.
@@ -568,6 +583,8 @@ pub(crate) struct Shell {
     video: Option<video_dom::VideoOut>,
     /// Last `App::video_interactive()` state mirrored for DOM listeners.
     video_interactive: Cell<bool>,
+    /// Static native HTML `#emoji-overlay` and `#quick-react-pill` handles.
+    emoji: Option<emoji_dom::EmojiOverlay>,
     /// Opt-in browser voice message recorder (requests mic only when the user records).
     voice: voice_dom::VoiceRecorder,
     /// Lazy-loaded `syntect` syntax pack fetch state (`syntaxes-<hash>.packdump`).
@@ -736,6 +753,7 @@ impl Shell {
             Some(out) => app.set_video_formats(out.formats()),
             None => dom::log_kind("no video element in this page: videos are not played"),
         }
+        let emoji = emoji_dom::EmojiOverlay::new();
         // Feature probe only: never calls `getUserMedia`.
         app.set_voice_recording_supported(voice_dom::is_supported());
         let shell = Rc::new(Self {
@@ -796,6 +814,7 @@ impl Shell {
             audio: RefCell::new(audio.map(Rc::new)),
             video,
             video_interactive: Cell::new(false),
+            emoji,
             voice: voice_dom::VoiceRecorder::default(),
             syntaxes_state: Cell::new(page::SyntaxFetchState::Idle),
         });
@@ -829,6 +848,7 @@ impl Shell {
         }
         audio_dom::AudioOut::install(&shell);
         video_dom::VideoOut::install(&shell);
+        emoji_dom::EmojiOverlay::install(&shell);
         if shell.audio().is_some() || shell.video().is_some() {
             shell.install_media_session();
         }
@@ -994,6 +1014,33 @@ impl Shell {
 
     pub(crate) fn video(&self) -> Option<&video_dom::VideoOut> {
         self.video.as_ref()
+    }
+
+    pub(crate) fn emoji(&self) -> Option<&emoji_dom::EmojiOverlay> {
+        self.emoji.as_ref()
+    }
+
+    pub(crate) fn emoji_interactive(&self) -> bool {
+        self.emoji
+            .as_ref()
+            .is_some_and(emoji_dom::EmojiOverlay::is_picker_open)
+    }
+
+    pub(crate) fn emoji_can_toggle_pack_at(&self, index: usize) -> bool {
+        self.app
+            .try_borrow()
+            .ok()
+            .and_then(|app| {
+                app.browser_emoji_state()
+                    .map(|s| s.can_toggle_global_at(index))
+            })
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn clear_emoji(&self) {
+        if let Some(out) = self.emoji() {
+            out.clear();
+        }
     }
 
     pub(crate) fn video_active(&self) -> bool {
@@ -1814,6 +1861,7 @@ impl Shell {
         // Sound, video, and any active recording belonged to the session.
         self.stop_audio(false);
         self.close_video(false);
+        self.clear_emoji();
         self.cancel_recording();
         self.cancel_composition_state();
         self.clear_badge();
@@ -2003,6 +2051,12 @@ impl Shell {
                 | Work::Video(_)
                 | Work::VideoDownload
                 | Work::CloseVideo
+                | Work::EmojiQuery(_)
+                | Work::EmojiCategory(_)
+                | Work::EmojiScrollCategory(_)
+                | Work::EmojiSelect(_)
+                | Work::EmojiTogglePack(_)
+                | Work::EmojiTogglePackAtResult(_)
                 | Work::Recording(_)
                 | Work::StopRecording
                 | Work::CancelRecording
@@ -2112,6 +2166,16 @@ impl Shell {
                 Work::Video(update) => app.on_video(update),
                 Work::VideoDownload => app.save_video_original(),
                 Work::CloseVideo => app.close_video(),
+                Work::EmojiQuery(query) => app.emoji_set_query(query),
+                Work::EmojiCategory(category) => app.emoji_set_category(category),
+                Work::EmojiScrollCategory(category) => app.emoji_note_scroll_category(category),
+                Work::EmojiSelect(index) => app.emoji_select(index),
+                Work::EmojiPick { index, keep_open } => app.emoji_pick(index, keep_open),
+                Work::EmojiTogglePack(section_idx) => app.emoji_toggle_pack_global(section_idx),
+                Work::EmojiTogglePackAtResult(index) => app.emoji_toggle_pack_at_result(index),
+                Work::EmojiClose => app.emoji_close(),
+                Work::QuickReactPick(slot_idx) => app.quick_react_pick(slot_idx),
+                Work::QuickReactMore => app.quick_react_more(),
                 Work::Recording(update) => app.on_recording(update),
                 Work::StopRecording => app.stop_browser_recording(),
                 Work::CancelRecording => app.cancel_browser_recording(),
@@ -2516,6 +2580,14 @@ impl Shell {
             let bottom_px = f64::from(app.video_bottom_rows()) * f64::from(cell_size.1);
             out.sync(video_overlay.as_ref(), video_interactive, bottom_px);
         }
+        let emoji_focus = self.emoji().map_or(emoji_dom::EmojiFocusAct::None, |out| {
+            out.sync(
+                &mut app,
+                cell_size,
+                viewport_px,
+                self.pointer_modality.get().effective_touch(),
+            )
+        });
         self.sync_overlay_rect_for(
             app.text_focus_rect(),
             cell_size,
@@ -2527,6 +2599,10 @@ impl Shell {
         app.after_draw();
         let mut effects = self.take_effects(&mut app);
         effects.title = self.title(&mut app);
+        drop(app);
+        if let Some(out) = self.emoji() {
+            out.apply_focus(emoji_focus);
+        }
         effects
     }
 
@@ -3192,6 +3268,7 @@ impl Shell {
             drop(out);
         }
         self.close_video(true);
+        self.clear_emoji();
         self.field.clear_on_stop();
         if let Ok(mut app) = self.app.try_borrow_mut() {
             app.set_key_bar_latch(ModifierLatch::default());

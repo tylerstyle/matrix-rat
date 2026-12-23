@@ -178,11 +178,13 @@ pub const fn clip_edge(skip: u16, area_rows: u16, total_rows: u16) -> ClipEdge {
     }
 }
 
-/// CSS class for the avatar's shape: circular for users, rounded square for rooms/spaces.
+/// CSS class for the avatar's shape: circular for users, rounded square for rooms/spaces,
+/// and unclipped square for custom emoji.
 pub const fn kind_class(kind: AvatarKind) -> &'static str {
     match kind {
         AvatarKind::User => "mr-avatar-user",
         AvatarKind::Room => "mr-avatar-room",
+        AvatarKind::Emote => "mr-avatar-emote",
     }
 }
 
@@ -841,6 +843,7 @@ mod tests {
     fn kind_classes_distinguish_users_and_rooms() {
         assert_eq!(kind_class(AvatarKind::User), "mr-avatar-user");
         assert_eq!(kind_class(AvatarKind::Room), "mr-avatar-room");
+        assert_eq!(kind_class(AvatarKind::Emote), "mr-avatar-emote");
     }
 
     #[test]
