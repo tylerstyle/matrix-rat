@@ -362,11 +362,15 @@ fn restore_cleared_cells(buffer: &mut ratatui::buffer::Buffer, restored: Vec<Sav
 /// Whether the open popup hides every picture behind it. The message menu and standalone
 /// Quick-React Pill do not in the browser: they dim nothing and punch CSS `clip-path`
 /// cutouts out of `#avatars` (`add_overlay_cutout`, as for the completion popup and
-/// timeline corner pills). In the terminal a picture sent where something is drawn over
-/// it never arrives, so there they, like every popup, keep untransmitted images back.
+/// timeline corner pills). Nor does the emoji picker there: it is an element of the page
+/// above the pictures and their dimming, and draws nothing into the grid. In the terminal a
+/// picture sent where something is drawn over it never arrives, so there they, like every
+/// popup, keep untransmitted images back.
 fn modal_hides_pictures(app: &App) -> bool {
+    use crate::modal::Modal;
+
     match &app.modal {
-        Some(crate::modal::Modal::Menu(_) | crate::modal::Modal::QuickReact(_)) => {
+        Some(Modal::Menu(_) | Modal::QuickReact(_) | Modal::Emoji(_)) => {
             !app.platform().is_browser()
         }
         Some(_) => true,
@@ -439,7 +443,17 @@ pub fn draw_emote(
     covered: bool,
 ) {
     if images.browser_emotes() {
-        draw_emote_clipped(frame, images, theme, url, area, 0, area.height, covered);
+        draw_emote_clipped(
+            frame,
+            images,
+            theme,
+            url,
+            area,
+            0,
+            area.height,
+            None,
+            covered,
+        );
         return;
     }
     // Where its data was painted over in the last frame, a copy does not carry it
@@ -478,7 +492,7 @@ pub fn draw_emote(
 
 /// Places a browser custom emoji tile with vertical scroll clipping (`skip` and
 /// `total_rows`), clearing the cells underneath so transparent pixels expose the row
-/// background cleanly.
+/// background cleanly: that of `surface`, or of the cell beside it.
 #[expect(clippy::too_many_arguments, reason = "internal frame drawing helper")]
 pub(super) fn draw_emote_clipped(
     frame: &mut Frame,
@@ -488,10 +502,11 @@ pub(super) fn draw_emote_clipped(
     area: Rect,
     skip: u16,
     total_rows: u16,
+    surface: Option<Style>,
     covered: bool,
 ) {
     if images.place_emote_clipped(url, area, skip, total_rows, covered) {
-        let guard = clear_browser_cells(frame, theme, area, true, None);
+        let guard = clear_browser_cells(frame, theme, area, true, surface);
         images.set_last_avatar_guard(guard);
     }
 }
@@ -1819,7 +1834,19 @@ mod tests {
         assert!(app.overlay_cutouts().is_empty());
         assert_eq!(app.avatar_placements().len(), before.len());
 
+        // The emoji picker is an element of the page over the pictures: they stay, dimmed
+        // with everything else and standing still. In the terminal it is drawn over them.
+        app.modal = Some(Modal::Emoji(crate::modal::EmojiPicker::default()));
+        assert!(!background_covered(&app));
+        draw(&mut app);
+        assert_eq!(app.avatar_placements().len(), before.len());
+        assert!(!app.pictures_may_move());
+        app.set_platform(Platform::Terminal);
+        assert!(background_covered(&app));
+        app.set_platform(Platform::Browser);
+
         // A popup that dims what lies behind it still hides them all and adds no cutouts.
+        app.modal = None;
         app.perform(Action::OpenSettings);
         assert!(background_covered(&app));
         draw(&mut app);
@@ -2766,6 +2793,73 @@ mod tests {
             app.take_os_requests().as_slice(),
             [crate::app::OsRequest::SampleBitmapRgba { id: sid, .. }] if *sid == id
         ));
+    }
+
+    /// On a phone the viewer dims the message field below the key bar. That must not stop a
+    /// GIF in the viewer (the OnePlus round of 1.9: none ever played there).
+    #[test]
+    fn on_a_phone_a_gif_in_the_viewer_may_move_although_the_message_field_is_dimmed() {
+        use crate::action::Action;
+        use crate::matrix::MatrixEvent;
+        use crate::platform::Platform;
+
+        for (width, height, key_bar) in [(41, 45, true), (41, 23, true), (100, 30, false)] {
+            let at = format!("{width}x{height}");
+            let mut app = App::demo();
+            app.set_platform(Platform::Browser);
+            app.set_browser_metrics(9.0, 18.0, 2.0, (400.0, 800.0));
+            app.set_key_bar(key_bar);
+            app.images.set_browser_animations(true);
+            let mut info = remote_image("mxc://example.org/moves", Some((360, 270)));
+            info.animated = Some(true);
+            app.images.open_viewer(&info);
+            let _ = app.images.take_requests();
+            app.on_matrix(MatrixEvent::ImageBytes {
+                key: info.key.clone(),
+                full: true,
+                bytes: vec![1, 2, 3],
+                mime: "image/gif",
+                original: (360, 270),
+                target: (360, 270),
+                moves: true,
+                from_full: true,
+            });
+            let requests = app.take_os_requests();
+            let [
+                crate::app::OsRequest::DecodeImage {
+                    id,
+                    anim_id: Some(anim),
+                    ..
+                },
+            ] = requests.as_slice()
+            else {
+                panic!("{at}: expected one DecodeImage of a moving picture");
+            };
+            app.on_browser_image_decoded(*id, Ok((360, 270)));
+            app.on_browser_anim_stored(*anim);
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let mut draw = |app: &mut App| {
+                terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
+            };
+            draw(&mut app);
+            assert_eq!(app.backdrop_dim().is_empty(), !key_bar, "{at}");
+            assert_eq!(app.picture_placements().len(), 1, "{at}");
+            assert!(app.picture_placements()[0].plays, "{at}");
+            assert!(app.pictures_may_move(), "{at}");
+
+            // Not under something that covers the viewer, nor in a chat that is dimmed.
+            app.perform(Action::OpenPalette);
+            draw(&mut app);
+            assert!(!app.pictures_may_move(), "{at}");
+            let mut chat = App::demo();
+            chat.set_platform(Platform::Browser);
+            chat.set_key_bar(key_bar);
+            draw(&mut chat);
+            assert!(chat.pictures_may_move(), "{at}");
+            chat.perform(Action::OpenSettings);
+            draw(&mut chat);
+            assert!(!chat.pictures_may_move(), "{at}");
+        }
     }
 
     #[test]

@@ -67,6 +67,8 @@ impl std::fmt::Debug for BrowserEmojiSection {
 pub enum BrowserEmojiEntry<'a> {
     Unicode {
         glyph: &'a str,
+        /// Canonical untoned base glyph (for tofu filtering when a skin tone is set).
+        base_glyph: &'a str,
         name: &'a str,
         shortcode: Option<&'a str>,
         is_recent: bool,
@@ -125,6 +127,9 @@ impl<'a> BrowserEmojiState<'a> {
         match *pick {
             Pick::Unicode(emoji) => Some(BrowserEmojiEntry::Unicode {
                 glyph: emoji.as_str(),
+                base_glyph: emoji
+                    .with_skin_tone(emojis::SkinTone::Default)
+                    .map_or(emoji.as_str(), emojis::Emoji::as_str),
                 name: emoji.name(),
                 shortcode: emoji.shortcode(),
                 is_recent,
@@ -469,5 +474,31 @@ mod tests {
         app.emoji_pick_at(0, rev_after, false);
         assert!(!app.browser_emoji_open());
         assert_ne!(app.composer_text(), before_text);
+    }
+
+    #[test]
+    fn browser_emoji_unicode_reports_canonical_untoned_base_glyph() {
+        let mut app = App::demo();
+        app.set_platform(Platform::Browser);
+        app.perform(Action::OpenEmoji);
+        if let Some(Modal::Emoji(picker)) = &mut app.modal {
+            picker.set_skin_tone(SkinTone::Light);
+        }
+        let state = app.browser_emoji_state().expect("emoji state");
+        let find = |target: &str| {
+            (0..state.item_len()).find_map(|idx| match state.item_at(idx) {
+                Some(BrowserEmojiEntry::Unicode {
+                    glyph, base_glyph, ..
+                }) if glyph == target => Some((glyph, base_glyph)),
+                _ => None,
+            })
+        };
+
+        assert_eq!(
+            find("\u{1FAF9}\u{1F3FB}"),
+            Some(("\u{1FAF9}\u{1F3FB}", "\u{1FAF9}"))
+        );
+        assert_eq!(find("\u{261D}\u{1F3FB}"), Some(("\u{261D}\u{1F3FB}", "☝️")));
+        assert_eq!(find("🐀"), Some(("🐀", "🐀")));
     }
 }

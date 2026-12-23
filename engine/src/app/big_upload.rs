@@ -1830,7 +1830,7 @@ mod tests {
         };
         let sent = commands(&mut receiver);
         assert_eq!(started(&sent), Some((1, Metadata::Remove)));
-        let reason = crate::upload::METADATA_STAYS.to_owned();
+        let reason = crate::upload::picture_stays(crate::upload::METADATA_STAYS);
         app.on_matrix(update(1, 1, BigUploadState::Failed(reason)));
         let of_send = |sent: &[MatrixCmd]| {
             sent.iter().find_map(|command| match command {

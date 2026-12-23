@@ -504,8 +504,28 @@ pub enum FieldElement {
     TextArea,
     /// `<input id="field-line">` for single-line non-secret inputs.
     LineInput,
-    /// `<input id="field-secret">` for passwords, passphrases, and recovery keys.
+    /// `<input id="field-secret">` for passwords and passphrases, shown as dots.
     SecretInput,
+    /// A second `<input id="field-secret">`, for a secret that is shown as typed (the
+    /// recovery key). It is never `type="password"`: Chrome remembers for good that an
+    /// element once was, and offers to save what is typed into it later as a password.
+    ShownSecretInput,
+}
+
+impl FieldElement {
+    /// Whether what it holds has to be wiped when it is left.
+    pub const fn is_secret(self) -> bool {
+        matches!(self, Self::SecretInput | Self::ShownSecretInput)
+    }
+
+    /// The control of a secret, `masked` when it is shown as dots.
+    pub const fn for_secret(masked: bool) -> Self {
+        if masked {
+            Self::SecretInput
+        } else {
+            Self::ShownSecretInput
+        }
+    }
 }
 
 /// Transition actions enforcing the single-mounted-control rule inside `#field`.
@@ -516,15 +536,15 @@ pub enum FieldElement {
 pub struct MountTransition {
     pub detach_textarea: bool,
     pub detach_line: bool,
-    pub detach_secret: bool,
-    pub wipe_and_neutralize_secret: bool,
+    /// The secret control to wipe, neutralize and detach.
+    pub leave_secret: Option<FieldElement>,
     /// Control to insert before `#field-send` when switching from a different control;
     /// `None` when staying on the same control or unmounting everything.
     pub attach: Option<FieldElement>,
 }
 
 /// Pure transition plan keeping at most one input control attached to `#field` at a time.
-/// Leaving [`FieldElement::SecretInput`] always wipes, neutralizes, and detaches it;
+/// Leaving a secret's control always wipes, neutralizes, and detaches it;
 /// staying on the same control is a no-op so focus and IME composition stay intact.
 pub const fn mount_transition(
     prev: Option<FieldElement>,
@@ -539,24 +559,28 @@ pub const fn mount_transition(
                 Some(FieldElement::SecretInput),
                 Some(FieldElement::SecretInput)
             )
+            | (
+                Some(FieldElement::ShownSecretInput),
+                Some(FieldElement::ShownSecretInput)
+            )
     );
     if !changed {
         return MountTransition {
             detach_textarea: false,
             detach_line: false,
-            detach_secret: false,
-            wipe_and_neutralize_secret: false,
+            leave_secret: None,
             attach: None,
         };
     }
     let leaving_textarea = matches!(prev, Some(FieldElement::TextArea));
     let leaving_line = matches!(prev, Some(FieldElement::LineInput));
-    let leaving_secret = matches!(prev, Some(FieldElement::SecretInput));
     MountTransition {
         detach_textarea: leaving_textarea,
         detach_line: leaving_line,
-        detach_secret: leaving_secret,
-        wipe_and_neutralize_secret: leaving_secret,
+        leave_secret: match prev {
+            Some(element) if element.is_secret() => prev,
+            _ => None,
+        },
         attach: next,
     }
 }
@@ -679,7 +703,7 @@ pub const fn attrs_for_phone(
                 SecretKind::OneOffSecret => ("off", true),
             };
             FieldAttrs {
-                element: FieldElement::SecretInput,
+                element: FieldElement::for_secret(masked),
                 input_type: if masked { "password" } else { "text" },
                 input_mode: "",
                 enter_key_hint,
@@ -1629,7 +1653,7 @@ mod tests {
             },
             EnterHint::Go,
         );
-        assert_eq!(recovery.element, FieldElement::SecretInput);
+        assert_eq!(recovery.element, FieldElement::ShownSecretInput);
         assert_eq!(recovery.input_type, "text");
         assert_eq!(recovery.input_mode, "");
         assert_eq!(recovery.autocomplete, "off");
@@ -1645,6 +1669,7 @@ mod tests {
             Some(FieldElement::TextArea),
             Some(FieldElement::LineInput),
             Some(FieldElement::SecretInput),
+            Some(FieldElement::ShownSecretInput),
         ];
         for prev in all {
             for next in all {
@@ -1653,19 +1678,42 @@ mod tests {
                     assert_eq!(plan.attach, None);
                     assert!(!plan.detach_textarea);
                     assert!(!plan.detach_line);
-                    assert!(!plan.detach_secret);
-                    assert!(!plan.wipe_and_neutralize_secret);
+                    assert_eq!(plan.leave_secret, None);
                     continue;
                 }
                 assert_eq!(plan.attach, next);
                 assert_eq!(plan.detach_textarea, prev == Some(FieldElement::TextArea));
                 assert_eq!(plan.detach_line, prev == Some(FieldElement::LineInput));
-                assert_eq!(plan.detach_secret, prev == Some(FieldElement::SecretInput));
+                assert_eq!(plan.leave_secret, prev.filter(|p| p.is_secret()));
+            }
+        }
+    }
+
+    /// A browser offers to save what is typed into an element that was a password field
+    /// once, so a control either always is one or never.
+    #[test]
+    fn a_control_is_always_or_never_a_password_field() {
+        for kind in [SecretKind::LoginPassword, SecretKind::OneOffSecret] {
+            for masked in [true, false] {
+                let attrs = attrs_for(TextKind::Secret { masked, kind }, EnterHint::Go);
+                assert!(attrs.element.is_secret());
                 assert_eq!(
-                    plan.wipe_and_neutralize_secret,
-                    prev == Some(FieldElement::SecretInput)
+                    attrs.element == FieldElement::SecretInput,
+                    attrs.input_type == "password",
+                    "{kind:?}, masked {masked}"
                 );
             }
+        }
+        for kind in [
+            LineKind::Url,
+            LineKind::Search,
+            LineKind::Username,
+            LineKind::Prose,
+            LineKind::Identifier,
+        ] {
+            let attrs = attrs_for(TextKind::Line(kind), EnterHint::Go);
+            assert!(!attrs.element.is_secret());
+            assert_ne!(attrs.input_type, "password", "{kind:?}");
         }
     }
 
@@ -2678,6 +2726,99 @@ mod tests {
             tap_text,
             true
         ));
+    }
+
+    #[test]
+    fn active_room_filter_keeps_focus_while_passive_still_blurs() {
+        let target = |kind, label, focused, auto_focus| FieldTarget {
+            kind,
+            label,
+            focused,
+            auto_focus,
+        };
+        let composer = target(TextKind::Composer, "Message", true, false);
+        let palette = target(
+            TextKind::Line(LineKind::Search),
+            "Find a command",
+            true,
+            true,
+        );
+        let search = target(TextKind::Line(LineKind::Search), "Find in room", true, true);
+        let filter_active = target(TextKind::Line(LineKind::Search), "Filter rooms", true, true);
+        let filter_passive = target(
+            TextKind::Line(LineKind::Search),
+            "Filter rooms",
+            true,
+            false,
+        );
+        let info_filter = target(TextKind::Line(LineKind::Search), "Filter", true, false);
+        let tap_other = GestureFocus::GridTap {
+            tapped_text_hit: false,
+        };
+
+        // Palette -> active RoomFilter under Preserve (Gboard Go), KeyOrBar (↵ / Esc),
+        // and GridTap (tapping the palette row) keeps #field-line focused without blurring.
+        for gesture in [GestureFocus::Preserve, GestureFocus::KeyOrBar, tap_other] {
+            assert!(!should_blur_after_gesture(
+                Some(palette),
+                Some(filter_active),
+                gesture,
+                true
+            ));
+            assert_eq!(
+                field_focus_plan(Some(palette), Some(filter_active), gesture, true),
+                FieldFocusPlan::Keep,
+                "gesture={gesture:?}"
+            );
+        }
+
+        // Search -> active RoomFilter under KeyOrBar (Esc) keeps #field-line focused.
+        assert!(!should_blur_after_gesture(
+            Some(search),
+            Some(filter_active),
+            GestureFocus::KeyOrBar,
+            true
+        ));
+        assert_eq!(
+            field_focus_plan(
+                Some(search),
+                Some(filter_active),
+                GestureFocus::KeyOrBar,
+                true
+            ),
+            FieldFocusPlan::Keep
+        );
+
+        // Composer or passive RoomFilter -> active RoomFilter under KeyOrBar (Ctrl-K)
+        // focuses #field-line even when DOM focus started closed.
+        for before in [composer, filter_passive] {
+            assert_eq!(
+                field_focus_plan(
+                    Some(before),
+                    Some(filter_active),
+                    GestureFocus::KeyOrBar,
+                    false
+                ),
+                FieldFocusPlan::Focus,
+                "before={before:?}"
+            );
+        }
+
+        // Passive RoomFilter ("Close chat" / after blur) and Room info "Filter" from
+        // Palette STILL blur.
+        for passive in [filter_passive, info_filter] {
+            for gesture in [GestureFocus::Preserve, GestureFocus::KeyOrBar, tap_other] {
+                assert!(
+                    should_blur_after_gesture(Some(palette), Some(passive), gesture, true),
+                    "passive={passive:?}, gesture={gesture:?}"
+                );
+                assert_eq!(
+                    field_focus_plan(Some(palette), Some(passive), gesture, true),
+                    FieldFocusPlan::Release,
+                    "passive={passive:?}, gesture={gesture:?}"
+                );
+            }
+        }
     }
 
     // --- Phase 3, D5: "Enter on phones" ------------------------------------------------

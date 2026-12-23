@@ -587,6 +587,13 @@ pub struct SidebarState {
     /// Position of the keyboard cursor among the visible rooms.
     pub cursor: usize,
     pub filter: LineEdit,
+    /// Whether the room filter was explicitly activated for typing (via
+    /// `Action::FocusRoomFilter` / `"Find a room"`, tapping `HitId::RoomFilter`,
+    /// typing/pasting/editing into the filter, or DOM focus arriving on `RoomFilter`).
+    /// Stays `false` when passively landing on the room list to browse (`< Rooms`,
+    /// `CloseChat`, `set_focus`, empty sidebar tap, session reset, or when the shell's
+    /// native field loses DOM focus).
+    pub filter_active: bool,
     /// Session-only quick filter: only show unread rooms (plus the open room).
     pub unread_only: bool,
     /// Session-only quick filter: only show direct chats (plus the open room).
@@ -2450,6 +2457,20 @@ impl App {
         &self.backdrop_dim
     }
 
+    /// Whether animated pictures may move in the browser, as of the last frame: not while
+    /// the screen behind a popup is dimmed. The viewer's own picture stays bright while the
+    /// viewer dims what is below it (on a phone the message field under the key bar), and
+    /// nothing else is shown beside it then.
+    pub fn pictures_may_move(&self) -> bool {
+        self.backdrop_dim.is_empty()
+            || self.picture_placements().iter().any(|picture| {
+                matches!(picture.kind, crate::images::PictureKind::Viewer)
+                    && !self.backdrop_dim.iter().any(|dim| {
+                        dim.overlaps(picture.x, picture.y, picture.width, picture.height)
+                    })
+            })
+    }
+
     /// The big emoji the browser's page draws over the grid, as of the last frame (empty
     /// in the terminal).
     pub fn jumbo_placements(&self) -> &[crate::ui::JumboPlacement] {
@@ -2711,12 +2732,13 @@ impl App {
         self.logged_out
     }
 
-    /// Whether a logged-in account with no rooms yet is still waiting for the worker's
-    /// first server answer (`MatrixEvent::CaughtUp`).
+    /// Whether an account with no rooms yet is still waiting for the worker's first server
+    /// answer (`MatrixEvent::CaughtUp`). Also before it is known whether there is a login
+    /// at all: at every start the worker first opens the saved one.
     pub(crate) fn initial_sync_pending(&self) -> bool {
         self.rooms.is_empty()
             && !self.is_logged_out()
-            && self.user_id.is_some()
+            && (self.user_id.is_some() || self.matrix.is_some())
             && !self.caught_up
             && !matches!(
                 self.sync,
@@ -2897,7 +2919,8 @@ impl App {
         )
     }
 
-    /// Monotonic revision of the active theme: increments whenever the theme changes.
+    /// Monotonic revision of the theme: increments whenever the active theme or the
+    /// dark/light pair changes.
     pub fn theme_rev(&self) -> u64 {
         self.theme_rev
     }
@@ -2905,6 +2928,24 @@ impl App {
     /// Palette colours of the active theme, for a browser shell's HTML chrome around the grid.
     pub fn page_colors(&self) -> crate::theme::PageColors {
         self.theme.page_colors()
+    }
+
+    /// [`Self::page_colors`] of the theme the app would start with in `scheme`: a browser
+    /// shell keeps them for its page's next start, which is painted before the app runs.
+    /// `None` when that theme cannot be read.
+    pub fn page_colors_in(&self, scheme: ColorScheme) -> Option<crate::theme::PageColors> {
+        let name = desired_theme_for(
+            scheme,
+            self.theme_dark.as_deref(),
+            self.theme_light.as_deref(),
+            &self.base_theme,
+        );
+        if name == self.wanted_theme {
+            return Some(self.page_colors());
+        }
+        let mut theme = Theme::load(&name, self.storage.as_ref()).ok()?;
+        only_shown_colors(&mut theme, self.truecolor, self.no_color);
+        Some(theme.page_colors())
     }
 
     /// Switches to the theme paired with `scheme` if a dark/light pair is configured.
@@ -2941,12 +2982,7 @@ impl App {
         if problems > 0 {
             self.show_toast(format!("Theme {name}: {problems} problem(s), see the log"));
         }
-        if !self.truecolor {
-            self.theme.downgrade_to_256();
-        }
-        if self.no_color {
-            self.theme.strip_colors();
-        }
+        only_shown_colors(&mut self.theme, self.truecolor, self.no_color);
         self.theme_rev += 1;
     }
 
@@ -3008,6 +3044,14 @@ impl App {
             Some(name) => self.save_setting(key, name),
             None => self.remove_setting(key),
         }
+        self.theme_pair_changed();
+    }
+
+    /// Follows a changed dark/light pair. The other scheme's theme may be all that changed,
+    /// and what is kept for it ([`Self::page_colors_in`]) has to follow too: so
+    /// [`Self::theme_rev`] moves in any case.
+    fn theme_pair_changed(&mut self) {
+        self.theme_rev += 1;
         let desired = self.desired_theme();
         if desired != self.wanted_theme {
             self.set_theme(&desired);
@@ -3024,10 +3068,7 @@ impl App {
             self.config_theme_light = None;
             self.remove_setting("theme_dark");
             self.remove_setting("theme_light");
-            let desired = self.desired_theme();
-            if desired != self.wanted_theme {
-                self.set_theme(&desired);
-            }
+            self.theme_pair_changed();
             if let Some(Modal::Settings(menu)) = &mut self.modal {
                 menu.show_theme_pair = false;
             }
@@ -4282,6 +4323,7 @@ impl App {
         self.space = None;
         self.space_at = None;
         self.space_rooms.clear();
+        self.sidebar.filter_active = false;
         self.sidebar.unread_only = false;
         self.sidebar.people_only = false;
         self.session_started = None;
@@ -4390,6 +4432,7 @@ impl App {
     }
 
     fn set_focus(&mut self, pane: Pane) {
+        self.sidebar.filter_active = false;
         if self.chat_closed {
             // No chat is open: there are no messages and no composer to go to, and
             // the list's cursor stays where the user has it.
@@ -5970,6 +6013,7 @@ impl App {
             },
             Action::FocusRoomFilter => {
                 self.set_focus(Pane::Sidebar);
+                self.sidebar.filter_active = true;
                 self.sidebar.filter.clear();
                 self.sidebar.cursor = 0;
             }
@@ -8497,6 +8541,7 @@ impl App {
                     self.cancel_pending_jump();
                 }
                 if outcome.changed() {
+                    self.sidebar.filter_active = true;
                     self.sidebar.cursor = 0;
                     self.sidebar.reveal_cursor = true;
                 }
@@ -8783,6 +8828,7 @@ impl App {
         match self.focus {
             Pane::Sidebar => {
                 if self.sidebar.filter.paste(first_line).changed() {
+                    self.sidebar.filter_active = true;
                     self.sidebar.cursor = 0;
                     self.sidebar.reveal_cursor = true;
                 }
@@ -8926,6 +8972,7 @@ impl App {
                     Some(HitId::RoomFilter) => {
                         self.cancel_pending_jump();
                         self.set_focus(Pane::Sidebar);
+                        self.sidebar.filter_active = true;
                         if let Some((rect, _)) = hit_rect {
                             let rel_col =
                                 mouse.column.saturating_sub(rect.x.saturating_add(3)) as usize;
@@ -9722,6 +9769,17 @@ fn desired_theme_for(
         (scheme == ColorScheme::Light && light.is_none() && base == DEFAULT_THEME)
             .then_some(DEFAULT_LIGHT_THEME);
     paired.or(default_light_partner).unwrap_or(base).to_owned()
+}
+
+/// Leaves `theme` the colours that can be shown: all of them with `truecolor`, none with
+/// `no_color`.
+fn only_shown_colors(theme: &mut Theme, truecolor: bool, no_color: bool) {
+    if !truecolor {
+        theme.downgrade_to_256();
+    }
+    if no_color {
+        theme.strip_colors();
+    }
 }
 
 /// A message of ours as it is typed to be sent again: an action as `/me`, a notice as
@@ -13778,6 +13836,21 @@ mod tests {
         app.on_color_scheme(ColorScheme::Light);
         assert_eq!(app.theme.name, updated_light);
 
+        // The theme of the other scheme, or the pair alone, changes: what a browser's page
+        // keeps for its next start follows, so the revision moves with the theme in use
+        // staying.
+        let (rev, kept) = (app.theme_rev(), app.page_colors_in(ColorScheme::Dark));
+        app.step_slot_theme(ColorScheme::Dark, 1);
+        assert_eq!(app.theme.name, updated_light);
+        assert_ne!(app.page_colors_in(ColorScheme::Dark), kept);
+        assert!(app.theme_rev() > rev);
+        let rev = app.theme_rev();
+        app.base_theme = updated_light.clone();
+        app.toggle_theme_pairing();
+        assert!(!app.has_theme_pair());
+        assert_eq!(app.theme.name, updated_light);
+        assert!(app.theme_rev() > rev);
+
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -13811,6 +13884,33 @@ mod tests {
         assert_eq!(term_app.color_scheme, ColorScheme::Light);
         assert_eq!(term_app.theme.name, "terminal");
         assert_eq!(term_app.wanted_theme, "terminal");
+
+        // What a browser's page keeps for its next start: the theme on screen for the
+        // scheme it is in, for the other one the theme that would take over.
+        let colors = |name: &str| Theme::builtin(name).unwrap().page_colors();
+        let mut page_app = App::new_in_scheme(
+            &Config::default(),
+            themes_in(themes_dir.clone()),
+            test_probes(),
+            None,
+            ColorScheme::Dark,
+        );
+        for scheme in [ColorScheme::Dark, ColorScheme::Light, ColorScheme::Dark] {
+            page_app.on_color_scheme(scheme);
+            let kept = |scheme| page_app.page_colors_in(scheme);
+            assert_eq!(kept(ColorScheme::Dark), Some(colors(DEFAULT_THEME)));
+            assert_eq!(kept(ColorScheme::Light), Some(colors(DEFAULT_LIGHT_THEME)));
+            assert_eq!(kept(scheme), Some(page_app.page_colors()));
+        }
+        // One theme for both, and one that cannot be read.
+        page_app.base_theme = DEFAULT_LIGHT_THEME.to_owned();
+        page_app.set_theme(DEFAULT_LIGHT_THEME);
+        for scheme in [ColorScheme::Dark, ColorScheme::Light] {
+            let kept = page_app.page_colors_in(scheme);
+            assert_eq!(kept, Some(colors(DEFAULT_LIGHT_THEME)));
+        }
+        page_app.theme_light = Some("not there".to_owned());
+        assert_eq!(page_app.page_colors_in(ColorScheme::Light), None);
 
         // A generator theme name that has not been written yet keeps waiting across scheme switches
         // and still writes to `theme` when cycled while unpaired.

@@ -36,6 +36,20 @@ let expectSriRetry = false;
 // the addresses of all its requests, to look for secrets in.
 const networkLines = [];
 const networkUrls = [];
+// The rooms the test's own calls have taken an account out of. A page that is still open
+// there may have a request under way (a read receipt), which the server then refuses.
+const leftRooms = new Set();
+const roomOf = (pathname) => {
+  const m = /^\/_matrix\/client\/v3\/rooms\/([^/]+)\//.exec(pathname);
+  return m ? decodeURIComponent(m[1]) : null;
+};
+const plainFetch = globalThis.fetch;
+globalThis.fetch = (input, init) => {
+  const pathname = new URL(typeof input === "string" || input instanceof URL ? input : input.url).pathname;
+  const room = /\/(?:leave|kick|ban)$/.test(pathname) ? roomOf(pathname) : null;
+  if (room !== null) leftRooms.add(room);
+  return plainFetch(input, init);
+};
 // What must never appear on the console (`secrets`), nor in an address asked for
 // (`hidden`, secrets other than account/device IDs which Matrix API paths name).
 const secrets = [];
@@ -202,7 +216,11 @@ ws.onmessage = (message) => {
       // Matrix API paths carry user, room, alias, event, session, device and media IDs: redact them.
       const shown = sanitizeNetworkPath(pathname);
       const media = sessionOrigin && pathname && new URL(url).origin === sessionOrigin ? mediaOf(pathname) : null;
-      networkLines.push({ level: entry.level, text: entry.text, path: shown, offline: cut, media });
+      // Rooms are only compared here, at once, and never kept or printed.
+      const room = roomOf(pathname);
+      const left = room !== null && leftRooms.has(room);
+      const after = results.at(-1)?.step ?? "the start";
+      networkLines.push({ level: entry.level, text: entry.text, path: shown, offline: cut, media, left, after });
       consoleLines.push(`${mark}[network ${entry.level}] ${entry.text} (${shown})`);
     } else {
       consoleLines.push(`${mark}[browser ${entry.level}] ${entry.text}${pathname ? ` (${pathname})` : ""}`);
@@ -3172,6 +3190,28 @@ if (part("demo")) {
       settingsOpen && good(covered) && covered.length < 4 && good(back) && back.length === 4,
       `covered=${covered?.length}, back=${back?.length}`);
 
+    // A menu is cut out of the layer they are in: they stay big beside it and under its edge.
+    const spot = back?.[1];
+    if (spot) {
+      const at = await jumboPage.eval(`(() => {
+        const r = [...document.querySelectorAll('#avatars .mr-jumbo')].filter((el) => !el.hidden)[1].getBoundingClientRect();
+        return [r.left + r.width / 2, r.top + r.height / 2];
+      })()`);
+      await jumboPage.cmd("Input.dispatchMouseEvent", { type: "mousePressed", x: at[0], y: at[1], button: "right", clickCount: 1 });
+      await jumboPage.cmd("Input.dispatchMouseEvent", { type: "mouseReleased", x: at[0], y: at[1], button: "right", clickCount: 1 });
+    }
+    const menuOpen = await jumboPage.waitText("Copy text", 5000);
+    await sleep(100);
+    const beside = await jumbo();
+    const clip = await jumboPage.eval(`getComputedStyle(document.getElementById('avatars')).clipPath`);
+    await jumboPage.screenshot("3-jumbo-menu.png");
+    await jumboPage.key("Escape", "Escape", 27);
+    await jumboPage.waitGone("Copy text", 5000);
+    ok("big emoji: those beside a menu, and one that it covers in part, stay big, and the menu is cut out of their layer",
+      menuOpen && Array.isArray(beside) && beside.length >= 2 && beside.every((e) => e.off < 1.5 && e.fits)
+      && beside.some((e) => !e.blank) && String(clip).startsWith("path("),
+      `before=${back?.length}, beside=${JSON.stringify(beside)}, clip=${String(clip).slice(0, 60)}`);
+
     // Scrolled in steps of three rows: cut at the timeline's edges, never over anything else.
     for (let i = 0; i < 8; i++) await say(i % 2 ? "🎉" : "🦄🦄🦄");
     let cut = 0;
@@ -3208,10 +3248,44 @@ if (part("demo")) {
     const openState = await phoneEmoji.eval(`(() => {
       const ov = document.getElementById('emoji-overlay');
       const s = document.getElementById('emoji-search');
+      const cell = ov?.querySelector('.mr-ep-cell');
+      const secHead = ov?.querySelector('.mr-ep-sec-head');
+      const tabs = document.getElementById('emoji-tabs');
+      const tabBtns = tabs ? [...tabs.querySelectorAll('.mr-ep-tab')] : [];
+      const lastTab = tabBtns.at(-1);
+      const tabsRect = tabs?.getBoundingClientRect();
+      const lastTabRect = lastTab?.getBoundingClientRect();
       return {
         open: !!ov && !ov.hidden,
         sheet: !!ov && ov.classList.contains('mr-ep-sheet'),
         searchFocused: document.activeElement === s,
+        cellUserSelect: cell ? getComputedStyle(cell).userSelect : null,
+        secHeadUserSelect: secHead ? getComputedStyle(secHead).userSelect : null,
+        searchUserSelect: s ? getComputedStyle(s).userSelect : null,
+        tabsCount: tabBtns.length,
+        tabsScrollW: tabs ? tabs.scrollWidth : -1,
+        tabsClientW: tabs ? tabs.clientWidth : -1,
+        lastTabFits: !!tabsRect && !!lastTabRect && lastTabRect.right <= tabsRect.right + 0.5,
+      };
+    })()`);
+    // Resize open bottom sheet to landscape (844x390, mobile: true) and verify responsive
+    // column count, compact cell size, and >= 2 visible rows in #emoji-scroll.
+    await phoneEmoji.cmd("Emulation.setDeviceMetricsOverride", {
+      width: 844, height: 390, deviceScaleFactor: 2, mobile: true,
+    });
+    await sleep(150);
+    const landscapeState = await phoneEmoji.eval(`(() => {
+      const grid = document.querySelector('#emoji-overlay .mr-ep-grid');
+      const sc = document.getElementById('emoji-scroll');
+      const cells = grid ? [...grid.querySelectorAll('.mr-ep-cell')] : [];
+      if (!grid || !sc || cells.length === 0) return { cols: 0, cellW: 0, cellH: 0, scrollH: 0 };
+      const firstRect = cells[0].getBoundingClientRect();
+      const cols = cells.filter((c) => Math.abs(c.getBoundingClientRect().top - firstRect.top) < 2).length;
+      return {
+        cols,
+        cellW: firstRect.width,
+        cellH: firstRect.height,
+        scrollH: sc.clientHeight,
       };
     })()`);
     await phoneEmoji.eval(`(() => {
@@ -3221,12 +3295,78 @@ if (part("demo")) {
     })()`);
     await sleep(120);
     const stayedOpen = await phoneEmoji.eval(`!document.getElementById('emoji-overlay').hidden`);
+    // Scroll down via a later category tab, close, reopen, and verify scrollTop resets to 0
+    // with the first tab active (F12a), and verify hover rules are gated by (hover: hover) (F12b).
+    const scrolledTab = await phoneEmoji.eval(`(() => {
+      const tabs = [...document.querySelectorAll('#emoji-tabs .mr-ep-tab')];
+      const target = tabs.find((b) => (b.getAttribute('aria-label') || '').includes('Animals')) || tabs[3];
+      if (!target) return { clicked: false, scrollTop: 0 };
+      target.click();
+      return { clicked: true, label: target.getAttribute('aria-label') || '', scrollTop: 0 };
+    })()`);
+    await sleep(150);
+    scrolledTab.scrollTop = await phoneEmoji.eval(`document.getElementById('emoji-scroll')?.scrollTop ?? -1`);
     await phoneEmoji.eval(`document.getElementById('emoji-close')?.click()`);
     await sleep(120);
     const closedByDone = await phoneEmoji.eval(`document.getElementById('emoji-overlay').hidden === true`);
-    ok("phone emoji sheet: opens unfocused (.mr-ep-sheet), compose tap stays open for multi-insert, Done closes",
-      openState.open && openState.sheet && !openState.searchFocused && stayedOpen && closedByDone,
-      JSON.stringify({ openState, stayedOpen, closedByDone }));
+    await phoneEmoji.key("e", "KeyE", 69, 1);
+    await sleep(150);
+    const reopenState = await phoneEmoji.eval(`(() => {
+      const ov = document.getElementById('emoji-overlay');
+      const sc = document.getElementById('emoji-scroll');
+      const tabs = [...document.querySelectorAll('#emoji-tabs .mr-ep-tab')];
+      const first = tabs[0];
+      const hoverAudit = { tabInHover: 0, tabOutside: 0, cellInHover: 0, cellOutside: 0 };
+      const walk = (rules, inHover) => {
+        for (const r of rules) {
+          if (r.type === CSSRule.MEDIA_RULE) {
+            const cond = r.conditionText || r.media?.mediaText || '';
+            walk(r.cssRules, inHover || /\\(\\s*hover\\s*:\\s*hover\\s*\\)/.test(cond));
+          } else if (r.type === CSSRule.STYLE_RULE) {
+            const sel = r.selectorText || '';
+            if (sel.includes('.mr-ep-tab:hover')) {
+              if (inHover) hoverAudit.tabInHover++;
+              else hoverAudit.tabOutside++;
+            }
+            if (sel.includes('.mr-ep-cell:hover')) {
+              if (inHover) hoverAudit.cellInHover++;
+              else hoverAudit.cellOutside++;
+            }
+          }
+        }
+      };
+      for (const sheet of document.styleSheets) {
+        try { walk(sheet.cssRules, false); } catch {}
+      }
+      return {
+        open: !!ov && !ov.hidden,
+        scrollTop: sc ? sc.scrollTop : -1,
+        firstActive: !!first && first.classList.contains('active') && first.getAttribute('aria-selected') === 'true',
+        hoverAudit,
+      };
+    })()`);
+    await phoneEmoji.eval(`document.getElementById('emoji-close')?.click()`);
+    await sleep(120);
+    const closedAgain = await phoneEmoji.eval(`document.getElementById('emoji-overlay').hidden === true`);
+    ok("phone emoji sheet: opens unfocused (.mr-ep-sheet), portrait tabs fit, disables grid selection, scales in landscape, compose tap stays open, Done closes, reopen resets scrollTop, touch hover gated",
+      openState.open && openState.sheet && !openState.searchFocused
+        && openState.cellUserSelect === "none"
+        && openState.secHeadUserSelect === "none"
+        && openState.searchUserSelect === "text"
+        && openState.tabsCount > 0
+        && openState.tabsScrollW <= openState.tabsClientW + 1
+        && openState.lastTabFits
+        && landscapeState.cols >= 10
+        && landscapeState.cellW > 0 && landscapeState.cellW <= 64
+        && landscapeState.cellH > 0 && landscapeState.cellH <= 64
+        && landscapeState.scrollH >= landscapeState.cellH * 1.9
+        && stayedOpen && closedByDone
+        && scrolledTab.clicked && scrolledTab.scrollTop > 0
+        && reopenState.open && reopenState.scrollTop === 0 && reopenState.firstActive
+        && reopenState.hoverAudit.tabInHover > 0 && reopenState.hoverAudit.tabOutside === 0
+        && reopenState.hoverAudit.cellInHover > 0 && reopenState.hoverAudit.cellOutside === 0
+        && closedAgain,
+      JSON.stringify({ openState, landscapeState, stayedOpen, scrolledTab, closedByDone, reopenState, closedAgain }));
   } finally {
     await phoneEmoji.close();
   }
@@ -3445,6 +3585,36 @@ if (part("gif-browser")) {
       }));
   } finally {
     await gifPage.close();
+  }
+
+  // 5b. On a phone the viewer dims the message field below the key bar: that must not stop
+  // the GIF in it (the desktop has no key bar and dims nothing there).
+  const gifPhone = await Page.open("gif-phone", null, 390, 844);
+  try {
+    await gifPhone.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, configuration: "mobile", maxTouchPoints: 2 });
+    await gifPhone.size(390, 844, true);
+    await gifPhone.navigate(demoUrl);
+    await gifPhone.waitText("Rooms");
+    await gifPhone.waitGeometry((x) => x.rows > 25 && fits(x));
+    const toRooms = await gifPhone.find("Rooms");
+    if (toRooms) await gifPhone.tap(toRooms[0], toRooms[1], 90);
+    await gifPhone.waitText("1 Rooms", 5000);
+    const offTopic = await gifPhone.find("off-topic");
+    if (offTopic) await gifPhone.tap(offTopic[0], offTopic[1], 91);
+    await gifPhone.waitText("This one plays.", 8000);
+    const plays = (a) => a.src.startsWith("blob:") && a.complete && a.naturalWidth > 0;
+    const inChat = await waitAnim(gifPhone, (s) => s.anims.some((a) => !a.viewer && plays(a)), "plays in the chat");
+    const box = inChat.anims.find((a) => !a.viewer)?.rect;
+    if (box) await gifPhone.tap(box.x + box.w * 0.5, box.y + box.h * 0.5, 92);
+    const inViewer = await waitAnim(gifPhone, (s) => s.anims.some((a) => a.viewer && plays(a)), "plays in the viewer");
+    const dimmed = await gifPhone.eval(
+      `[...document.querySelectorAll("#backdrop .mr-backdrop-rect")].filter((el) => !el.hidden).length`);
+    ok("gif-browser: on a phone a tap opens the viewer and the GIF plays there, with the message field dimmed",
+      !!box && inViewer.anims.some((a) => a.viewer && plays(a)) && dimmed > 0,
+      JSON.stringify({ box, dimmed, inViewer }));
+    await gifPhone.screenshot("gif-phone-viewer.png");
+  } finally {
+    await gifPhone.close();
   }
 
   // 6. prefers-reduced-motion: reduce pauses Auto to still canvas and resumes live when cleared.
@@ -5906,6 +6076,93 @@ if (part("kb")) {
     findState.enterHint === "search" && !findState.hasSecret && findState.passwordCount === 0,
     `state=${JSON.stringify(findState)}`);
 
+  // Phone Round 1 F2: "Find a room" from focused composer keeps #field-line focused
+  // (Gboard Go / beforeinput insertLineBreak, key bar ↵, and tapping the palette row),
+  // typing filters rooms without an extra tap, Palette -> Esc and Palette -> Find in room
+  // -> Esc preserve #field-line focus, and blurring #field-line keeps Palette -> Esc blurred.
+  const isFilterRooms = (s) => s.active === "field-line" && s.placeholder === "Filter rooms" &&
+    s.type === "search" && s.inputMode === "search" && !s.hasSecret && s.passwordCount === 0;
+  const openFindARoomPalette = async (id) => {
+    await kb.pressBar("palette", id);
+    await kb.waitText("Command palette", 5000);
+    await kb.cmd("Input.insertText", { text: "find a room" });
+    await kb.waitText("Find a room", 5000);
+    await sleep(100);
+  };
+  await tapComposer(125);
+  await openFindARoomPalette(126);
+  await kb.eval(`(() => {
+    const el = document.getElementById('field-line');
+    el.dispatchEvent(new InputEvent('beforeinput', { inputType: 'insertLineBreak', cancelable: true, bubbles: true }));
+    return true;
+  })()`);
+  await kb.waitGone("Command palette", 5000);
+  await sleep(150);
+  const f2GoState = await fieldNow();
+  await kb.cmd("Input.insertText", { text: "design" });
+  await kb.waitGone("off-topic", 5000);
+  const f2FilteredVal = (await fieldNow()).value;
+  await kb.key("Escape", "Escape", 27); // clear filter
+  await sleep(100);
+  await kb.key("Escape", "Escape", 27); // back to open room composer
+  await kb.waitText("3 Message", 5000);
+  await tapComposer(127);
+
+  await openFindARoomPalette(128);
+  await kb.pressBar("enter", 129);
+  await kb.waitGone("Command palette", 5000);
+  await sleep(150);
+  const f2BarState = await fieldNow();
+  await kb.key("Escape", "Escape", 27);
+  await kb.waitText("3 Message", 5000);
+  await tapComposer(130);
+
+  await openFindARoomPalette(131);
+  const f2RowPt = await kb.find("Find a room");
+  if (f2RowPt) await kb.tap(f2RowPt[0], f2RowPt[1], 132);
+  await kb.waitGone("Command palette", 5000);
+  await sleep(150);
+  const f2TapState = await fieldNow();
+
+  // From focused rooms filter -> Palette -> Esc preserves #field-line focus.
+  await kb.pressBar("palette", 133);
+  await kb.waitText("Command palette", 5000);
+  await kb.key("Escape", "Escape", 27);
+  await kb.waitGone("Command palette", 5000);
+  await sleep(150);
+  const f2PalEscState = await fieldNow();
+
+  // From focused rooms filter -> Palette -> "Find in this room" -> Esc preserves #field-line focus.
+  const f2FindOpen = await openFromPalette("find in this room", " Find ", 134);
+  await sleep(100);
+  const f2FindState = await fieldNow();
+  await kb.key("Escape", "Escape", 27);
+  await kb.waitGone(" Find ", 5000);
+  await sleep(150);
+  const f2FindEscState = await fieldNow();
+
+  // After explicit blur on #field-line (hiding Gboard), Palette -> Esc stays blurred.
+  await kb.eval("document.getElementById('field-line').blur(); true");
+  await sleep(150);
+  await kb.pressBar("palette", 135);
+  await kb.waitText("Command palette", 5000);
+  await kb.key("Escape", "Escape", 27);
+  await kb.waitGone("Command palette", 5000);
+  await sleep(150);
+  const f2BlurEscState = await fieldNow();
+  // Return to the open room with composer focused for subsequent checks.
+  await kb.key("Escape", "Escape", 27);
+  await kb.waitText("3 Message", 5000);
+  await tapComposer(136);
+  ok("Phone Round 1 F2: Find a room keeps #field-line focused (Go, key bar ↵, tap), Palette/Search Esc preserve focus, and blur stays closed",
+    isFilterRooms(f2GoState) && f2FilteredVal === "design" &&
+    isFilterRooms(f2BarState) && !!f2RowPt && isFilterRooms(f2TapState) &&
+    isFilterRooms(f2PalEscState) &&
+    f2FindOpen && f2FindState.active === "field-line" && f2FindState.placeholder === "Find in room" &&
+    isFilterRooms(f2FindEscState) &&
+    notFieldId(f2BlurEscState.active),
+    `go=${JSON.stringify(f2GoState)}, val=${JSON.stringify(f2FilteredVal)}, bar=${f2BarState.active}/${f2BarState.placeholder}, tap=${f2TapState.active}/${f2TapState.placeholder}, palEsc=${f2PalEscState.active}/${f2PalEscState.placeholder}, find=${f2FindState.active}/${f2FindState.placeholder}, findEsc=${f2FindEscState.active}/${f2FindEscState.placeholder}, blurEsc=${f2BlurEscState.active || "-"}`);
+
   await kb.size(390, 844, true);
   await sleep(250);
   await tapComposer(88);
@@ -6479,7 +6736,9 @@ if (part("scheme")) {
   // The settings come from the browser's storage (mr.config): a theme for a light system.
   const page = await Page.open("scheme", null, 1280, 800, "dark");
   await page.navigate(pageUrl);
-  await page.eval(`localStorage.setItem('mr.config', 'theme_light = "solarized-light"\\n')`);
+  // The app's own page, loaded for that, keeps its colours: gone before the demo starts.
+  await page.eval(`localStorage.setItem('mr.config', 'theme_light = "solarized-light"\\n');
+    localStorage.removeItem('mr.page_colors.dark'); localStorage.removeItem('mr.page_colors.light')`);
   await page.navigate(demoUrl);
   await page.waitText("Rooms");
   const dark = await page.background();
@@ -6503,6 +6762,58 @@ if (part("scheme")) {
   const backChrome = await page.eval(chromeColors);
   ok("and back to dark", again === dark && backChrome.bar === "rgb(31, 31, 40)",
     `${again}, bar=${backChrome.bar}`);
+  const demoKept = await page.eval("Object.keys(localStorage).filter((k) => k.startsWith('mr.page_colors'))");
+  ok("the demo keeps no colours for the next start", demoKept.length === 0, demoKept.join(","));
+  await page.close();
+
+  // A light theme on a dark system: from the second start on the page has its colours
+  // before the app runs, not only after it (web/early.js). Seen before the first script of
+  // the app, then with the stylesheet there, while the splash screen is up.
+  const splash = await Page.open("scheme-splash", null, 390, 844, "dark");
+  await splash.navigate(pageUrl);
+  await splash.eval(`localStorage.setItem('mr.config', 'theme = "rat-light"\\n')`);
+  await splash.cmd("Page.addScriptToEvaluateOnNewDocument", { source: `
+    window.__mrEarly = {};
+    const metas = () => ['theme-color-dark', 'theme-color-light']
+      .map((id) => document.getElementById(id)?.getAttribute('content') ?? '-').join(' ');
+    document.addEventListener('readystatechange', () => {
+      if (document.readyState !== 'interactive') return;
+      const style = document.documentElement.style;
+      window.__mrEarly.parsed = [style.getPropertyValue('--mr-bg'), style.getPropertyValue('--mr-fg'),
+        style.getPropertyValue('color-scheme'), metas()].join(' ');
+    });
+    document.addEventListener('DOMContentLoaded', () => {
+      const splash = document.getElementById('splash');
+      window.__mrEarly.styled = [getComputedStyle(document.body).backgroundColor,
+        splash && !splash.hidden ? getComputedStyle(splash).backgroundColor : 'no splash'].join(' ');
+    });` });
+  const early = async () => {
+    await splash.navigate(pageUrl);
+    await splash.waitText("Log in to Matrix", 60000);
+    let grid = null;
+    for (let i = 0; i < 50 && grid !== "rgb(244, 241, 234)"; i++) {
+      await sleep(100);
+      grid = await splash.eval("getComputedStyle(document.body).backgroundColor");
+    }
+    return { ...(await splash.eval("window.__mrEarly")), then: grid };
+  };
+  const first = await early();
+  const kept = await splash.eval("[localStorage.getItem('mr.page_colors.dark'), localStorage.getItem('mr.page_colors.light')]");
+  const second = await early();
+  ok("a light theme on a dark system: the page keeps its colours for the next start",
+    first.then === "rgb(244, 241, 234)" && kept.every((k) => k?.startsWith("light #f4f1ea ")),
+    `${first.then}, kept=${JSON.stringify(kept)}`);
+  ok("and the next start is light from its first paint, splash screen and browser bars too",
+    second.parsed === "#f4f1ea #000000 light #f4f1ea #f4f1ea" &&
+    second.styled === "rgb(244, 241, 234) rgb(244, 241, 234)",
+    JSON.stringify({ first, second }));
+  // Not what it keeps, but something else: nothing of it is used.
+  await splash.eval("localStorage.setItem('mr.page_colors.dark', 'light url(https://example.org) - - - - - - - -')");
+  const planted = await early();
+  ok("anything else in the place of the colours is not used",
+    planted.parsed.trim() === "#16161d #f4f1ea" && planted.styled.startsWith("rgb(22, 22, 29)"),
+    JSON.stringify(planted));
+  await splash.close();
 }
 
 // --- 5. The session: login, reload, soft logout, logout ------------------------------
@@ -9689,6 +10000,13 @@ if (sessionUrl && part("session")) {
       await recPhone.type("bob");
       await recPhone.key("Tab", "Tab", 9);
       await recPhone.type("bobpass");
+      // Marks the element the password was typed into, for the check of the key's below.
+      const passwordMarked = await recPhone.eval(`(() => {
+        const s = document.getElementById('field-secret');
+        if (s?.type !== 'password') return false;
+        s.__mrWasPassword = true;
+        return true;
+      })()`);
       await recPhone.key("Enter", "Enter", 13);
       const bobReady = await recPhone.waitFor(
         (t) => t.includes("Unlock encrypted history") || isSyncedScreen(t, false),
@@ -9717,6 +10035,15 @@ if (sessionUrl && part("session")) {
         }
         const recKb = await recPhone.keybarState();
         const recField = openedRecovery ? await recPhone.fieldState() : null;
+        // Chrome offers to save as a password what is typed into an element that once was a
+        // password field, whatever its type is now.
+        const keyInFresh = await recPhone.eval(`(() => {
+          const s = document.getElementById('field-secret');
+          return s ? { type: s.type, wasPassword: s.__mrWasPassword === true } : null;
+        })()`);
+        ok("phone Recovery key: its field was never a password field (a browser would offer to save the key)",
+          passwordMarked && openedRecovery && keyInFresh?.type === "text" && !keyInFresh.wasPassword,
+          JSON.stringify({ passwordMarked, openedRecovery, keyInFresh }));
         if (openedRecovery) {
           await recPhone.screenshot("6g-phone-recovery-keybar.png");
         }
@@ -12594,6 +12921,25 @@ if (sessionUrl && part("decode")) {
       afterMenuClip.clipPath === "none" && afterMenuClip.clipVar === "" && afterMenuClip.inlineCount === 3,
       `open=${JSON.stringify(menuClipCheck)}, closed=${JSON.stringify(afterMenuClip)}`);
 
+    // The emoji picker is an element of the page above the pictures: they stay sharp behind
+    // it, and are dimmed with the rest.
+    await decPage.key("e", "KeyE", 69, 1); // Alt-E
+    let pickerOpen = false;
+    for (let i = 0; i < 50 && !pickerOpen; i++) {
+      await sleep(100);
+      pickerOpen = await decPage.eval("document.getElementById('emoji-overlay')?.hidden === false");
+    }
+    await sleep(200);
+    const behindPicker = await scanPictures();
+    const dimsBehind = await decPage.eval("document.getElementById('backdrop')?.hidden === false");
+    await decPage.key("Escape", "Escape", 27);
+    await sleep(200);
+    const afterPicker = await scanPictures();
+    ok("realpics: the pictures stay sharp behind the emoji picker",
+      pickerOpen && dimsBehind && behindPicker.inlineCount === 3 && behindPicker.halfblocks === 0 &&
+      behindPicker.items.every((it) => it.bw > 0) && afterPicker.inlineCount === 3,
+      `open=${pickerOpen} dims=${dimsBehind} behind=${behindPicker.inlineCount}/${behindPicker.halfblocks} after=${afterPicker.inlineCount}`);
+
     // 2c. Timeline picture viewer (pictures only, Left=older, Right=newer,
     // ‹/› click, 1x touch swipe vs zoomed pan, Esc back to chat) + flipped gallery viewer.
     const openedSteps = await openRoomByQuickJump("Viewer Steps Room", "viewer steps");
@@ -14875,7 +15221,7 @@ if (sessionUrl && part("picture-metadata")) {
     const heicPicked = emptied && (await pick(HEIC));
     if (heicPicked) await page.key("Enter", "Enter", 13);
     const refused = heicPicked && (await page.waitFor(
-      (t) => t.includes(`${HEIC} was not sent: its metadata could not be removed`),
+      (t) => t.includes(`Not sent, its metadata could not be removed: ${HEIC}`),
       "the refusal",
       15000,
     ));
@@ -16134,7 +16480,11 @@ if (sessionUrl && part("emoji-web")) {
       const toggle = ov.querySelector('.mr-ep-pack-toggle');
       const img = ov.querySelector('.mr-ep-emote-img');
       if (!toggle || !img || !img.complete || img.naturalWidth <= 0) return false;
-      return img.src.startsWith('blob:') && getComputedStyle(img).objectFit === 'contain';
+      const r = img.getBoundingClientRect();
+      return img.src.startsWith('blob:')
+        && getComputedStyle(img).objectFit === 'contain'
+        && r.width > 0 && r.width <= 36
+        && r.height > 0 && r.height <= 36;
     })()`), 20000);
     // Scroll into "Big Smoke Pack" (first to the section header, then mid-pack after a
     // frame) and check DOM <img> bound + fallbacks.
@@ -16222,11 +16572,37 @@ if (sessionUrl && part("emoji-web")) {
       return window.__ewScrollCount ?? -1;
     })()`);
     const distinctSrcs = betaState.srcs.every((src) => src.startsWith("blob:") && !alphaState.srcs.includes(src));
+    await emotePage.cmd("Emulation.setDeviceMetricsOverride", {
+      width: 844, height: 390, deviceScaleFactor: 2, mobile: true,
+    });
+    await emotePage.cmd("Emulation.setTouchEmulationEnabled", {
+      enabled: true, configuration: "mobile", maxTouchPoints: 2,
+    });
+    const landscapeEmote = await pollEval(() => emotePage.eval(`(() => {
+      const ov = document.getElementById('emoji-overlay');
+      const img = ov?.querySelector('img.mr-ep-emote-img');
+      if (!ov || ov.hidden || !ov.classList.contains('mr-ep-sheet') || !img || !img.complete) return false;
+      const r = img.getBoundingClientRect();
+      return r.width > 0 && r.width <= 36 && r.height > 0 && r.height <= 36;
+    })()`), 5000);
+    const landscapeEmoteInfo = await emotePage.eval(`(() => {
+      const ov = document.getElementById('emoji-overlay');
+      const img = ov?.querySelector('img.mr-ep-emote-img');
+      const r = img?.getBoundingClientRect();
+      return {
+        sheet: !!ov && ov.classList.contains('mr-ep-sheet'),
+        w: r ? r.width : 0,
+        h: r ? r.height : 0,
+      };
+    })()`);
     await emotePage.key("Escape", "Escape", 27);
 
     ok("emoji-web: custom emoji renders as square blob: <img> in timeline and #emoji-overlay",
       !!timelineEmote && !!pickerEmote,
       `timeline=${!!timelineEmote}, picker=${!!pickerEmote}`);
+    ok("emoji-web: custom emoji image stays capped (<= 36px) in landscape phone sheet",
+      !!landscapeEmote,
+      JSON.stringify(landscapeEmoteInfo));
     ok("emoji-web: large 260-emoji pack bounds mounted <img> tiles to <= 128 with fallbacks",
       !!midPackBound && boundCounts.imgs > 0 && boundCounts.imgs <= 128 && boundCounts.fbs > 0,
       JSON.stringify(boundCounts));
@@ -20734,7 +21110,17 @@ if (mediaAsked.length > 0 && sessionUrl) {
 // (refused), or no such file (404).
 const pushOfferAsked = (line) =>
   line.path === "/.well-known/matrix/client" && /ERR_CONNECTION_REFUSED|status of 404/.test(line.text);
+// Continuwuity 26.11.1 crashes on a sync that comes while an event is being stored ("pdu
+// should have a shortstatehash") and answers 500; the app asks again, and the checks above
+// show that it went on. A few in a run, that is: more would be something else.
+const SYNC_CRASHES_MOST = 6;
+const syncCrashes = networkLines.filter((line) =>
+  line.path.endsWith("/org.matrix.simplified_msc3575/sync") && line.text.includes("status of 500"));
+const crashesKnown = syncCrashes.length <= SYNC_CRASHES_MOST;
+if (syncCrashes.length > 0) info(`the server answered ${syncCrashes.length} sync request(s) with 500`);
 const unexpected = networkLines.filter((line) => line.level === "error" &&
+  !(line.left && line.text.includes("status of 403")) &&
+  !(crashesKnown && syncCrashes.includes(line)) &&
   !(line.text.includes("status of 404") && line.path.startsWith("/_matrix/client/")) &&
   !(line.media && notThere(line) && mediaMissing.has(line.media)) &&
   !pushOfferAsked(line) &&
@@ -20744,6 +21130,7 @@ ok("failed requests: only the Matrix API's 404s and media the server does not ha
   `${networkLines.length} line(s) of the browser's, ${unexpected.length} unexpected; ` +
   `${mediaMissing.size} of ${mediaAsked.length} failed media not on the server` +
   (mediaUnasked ? `, ${mediaUnasked} not asked about` : ""));
+for (const line of unexpected.slice(0, 20)) info(`unexpected: ${line.text} (${line.path}), after "${line.after}"`);
 const leaked = secrets.filter((value) => value && consoleLines.some((line) => line.includes(value)));
 ok("the console names no password, token, passphrase, store, account or device",
   leaked.length === 0, `${secrets.filter(Boolean).length} values looked for`);

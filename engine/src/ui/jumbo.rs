@@ -14,7 +14,9 @@
 //! timeline's pills) goes over the marks like over anything else. At the very end
 //! [`settle`] looks at what is left of them: a block that is all there gets its big
 //! emoji; one that is cut by the timeline's edge or partly covered gets them at normal
-//! size, in one of its rows. So nothing has to know in advance what covers what.
+//! size, in one of its rows. So nothing has to know in advance what covers what. The
+//! browser's page can show a part of one: it cuts them at the edge, and around a menu or
+//! a pill (`App::overlay_cutouts`) as it does with photos, so there they stay big.
 //!
 //! In a terminal a big emoji is one thing over all of its cells: writing to any cell of
 //! its first row removes all of it, and what is written to one of its lower rows lands
@@ -299,8 +301,8 @@ pub(super) fn settle(frame: &mut Frame, app: &mut App) {
         let untouched = area
             .positions()
             .all(|at| is_marked(frame.buffer_mut(), at.x, at.y));
-        if app.platform.is_browser() && untouched {
-            // The page cuts them at the timeline's edges by itself.
+        if app.platform.is_browser() && (untouched || only_cut_out(frame, app, area)) {
+            // The page cuts them at the timeline's edges and around menus by itself.
             place(frame, app, area, skip, &block);
         } else if whole && untouched {
             draw_big(frame, app, area, &block);
@@ -329,15 +331,35 @@ fn is_marked(buffer: &Buffer, x: u16, y: u16) -> bool {
         .is_some_and(|cell| cell.symbol() == MARK)
 }
 
-/// For the browser: Unicode big emoji go to `#jumbo` via `JumboPlacement`, while custom
-/// emoji go to `#avatars` as clipped `AvatarKind::Emote` tiles.
+/// Whether everything that was drawn over `area` is something the page cuts out of the
+/// layer the big emoji are in (a menu, a pill).
+fn only_cut_out(frame: &mut Frame, app: &App, area: Rect) -> bool {
+    area.positions().all(|at| {
+        is_marked(frame.buffer_mut(), at.x, at.y)
+            || app
+                .overlay_cutouts
+                .iter()
+                .any(|cut| cut.contains(at.x, at.y))
+    })
+}
+
+/// For the browser: Unicode big emoji go to `#avatars` via `JumboPlacement`, custom ones
+/// as clipped `AvatarKind::Emote` tiles. What was drawn over them stays in the cells; one
+/// that is under it completely is left out.
 fn place(frame: &mut Frame, app: &mut App, area: Rect, skip: u16, block: &Block) {
     let cols = block.scale * 2;
     for (emoji, x) in block.emoji.iter().zip((area.x..).step_by(cols.into())) {
         let width = cols.min(area.right().saturating_sub(x));
-        if width == 0 {
+        let cells = Rect::new(x, area.y, width, area.height);
+        let buffer = frame.buffer_mut();
+        let Some(free) = cells
+            .positions()
+            .find(|at| is_marked(buffer, at.x, at.y))
+            .and_then(|at| buffer.cell(at))
+            .map(|cell| cell.style())
+        else {
             continue;
-        }
+        };
         match emoji {
             Emoji::Unicode(emoji) => app.jumbo.placements.push(JumboPlacement {
                 emoji,
@@ -349,17 +371,28 @@ fn place(frame: &mut Frame, app: &mut App, area: Rect, skip: u16, block: &Block)
                 total_rows: block.scale,
             }),
             Emoji::Custom(url) => {
-                let rect = Rect::new(x, area.y, width, area.height);
+                let over: Vec<_> = cells
+                    .positions()
+                    .filter(|at| !is_marked(buffer, at.x, at.y))
+                    .filter_map(|at| Some((at, buffer.cell(at)?.clone())))
+                    .collect();
                 super::image::draw_emote_clipped(
                     frame,
                     &mut app.images,
                     &app.theme,
                     url,
-                    rect,
+                    cells,
                     skip,
                     block.scale,
+                    // The cell beside it can be the menu's.
+                    (!over.is_empty()).then_some(free),
                     false,
                 );
+                for (at, was) in over {
+                    if let Some(cell) = frame.buffer_mut().cell_mut(at) {
+                        *cell = was;
+                    }
+                }
             }
         }
     }

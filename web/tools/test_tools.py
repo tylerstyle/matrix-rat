@@ -112,6 +112,7 @@ def make_fake_repo(
         encoding="utf-8",
     )
     (root / "web" / "sw.js").write_text(SW_TEMPLATE, encoding="utf-8")
+    shutil.copy2(REPO_ROOT / "web" / "early.js", root / "web" / "early.js")
     (root / "fake-syntaxes.packdump").write_bytes(FAKE_SYNTAXES)
 
 
@@ -622,6 +623,112 @@ class PostBuildAndCheckDistTests(unittest.TestCase):
             joined = "\n".join(errors)
             self.assertIn(f"<script src=/matrix-rat/{loader_file.name}> SRI mismatch", joined)
             self.assertIn("<link href=/matrix-rat/style-abcdef01.css> SRI mismatch", joined)
+
+    def test_early_script_comes_first_blocks_and_is_served_offline(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            stage = self._make_built_stage(Path(td))
+            ok, errors, _ = check_dist.check_dist(stage, require_sums=False)
+            self.assertTrue(ok, msg="\n".join(errors))
+            index = stage / "index.html"
+            html = index.read_text(encoding="utf-8")
+            early = next(stage.glob("early-*.js"))
+            self.assertEqual(early.read_bytes(), (REPO_ROOT / "web" / "early.js").read_bytes())
+            tag = re.search(r"<script [^>]*early-[^>]*></script>\n    ", html).group(0)
+            self.assertIn(f'src="/matrix-rat/{early.name}"', tag)
+            self.assertIn(post_build.sri(early.read_bytes()), tag)
+            self.assertLess(html.index(tag), html.index("stylesheet"))
+            self.assertIn(early.name, (stage / "sw.js").read_text(encoding="utf-8"))
+
+            late = html.replace(tag, "").replace("</head>", f"{tag}</head>")
+            index.write_text(late, encoding="utf-8")
+            ok, errors, _ = check_dist.check_dist(stage, require_sums=False)
+            self.assertFalse(ok)
+            self.assertIn("is not the first script, ahead of the stylesheet", "\n".join(errors))
+
+            for word in ("defer", "async", 'type="module"'):
+                index.write_text(html.replace("<script src=", f"<script {word} src=", 1), encoding="utf-8")
+                ok, errors, _ = check_dist.check_dist(stage, require_sums=False)
+                self.assertFalse(ok, word)
+                self.assertIn("must be a plain script that blocks", "\n".join(errors), word)
+
+    def test_early_script_sets_only_colours_it_kept(self) -> None:
+        """web/early.js: the theme's colours before the first paint, whatever is stored."""
+        node = shutil.which("node")
+        self.assertIsNotNone(node, "node must be on PATH")
+        harness = r"""
+const assert = require("assert");
+const vm = require("vm");
+
+const run = ({ kept = {}, light = false, storage } = {}) => {
+  const props = {};
+  const metas = { "theme-color-dark": "#16161d", "theme-color-light": "#f4f1ea" };
+  const localStorage = { getItem: (key) => (Object.hasOwn(kept, key) ? kept[key] : null) };
+  const context = {
+    matchMedia: (query) => {
+      assert.strictEqual(query, "(prefers-color-scheme: light)");
+      return { matches: light };
+    },
+    document: {
+      documentElement: { style: { setProperty: (name, value) => { props[name] = value; } } },
+      getElementById: (id) => (id in metas
+        ? { setAttribute: (name, value) => { assert.strictEqual(name, "content"); metas[id] = value; } }
+        : null),
+    },
+  };
+  if (storage === "refused") {
+    Object.defineProperty(context, "localStorage", { get() { throw new Error("SecurityError"); } });
+  } else {
+    context.localStorage = localStorage;
+  }
+  vm.runInNewContext(process.env.EARLY_JS, context);
+  return { props, bars: Object.values(metas).join(" ") };
+};
+const LIGHT = "light #f4f1ea #e9e5da #dcd6c6 #000000 #6b665b - #24476b #f4f1ea #7d5f0e";
+const DARK = "dark #16161d #1f1f28 #2a2a37 #dcd7ba #727169 #54546d #7fb4ca #16161d #e6c384";
+const both = { "mr.page_colors.dark": LIGHT, "mr.page_colors.light": DARK };
+
+// Each system's own line, all but what the theme leaves to the page.
+let page = run({ kept: both });
+assert.deepStrictEqual(page.props, {
+  "--mr-bg": "#f4f1ea", "--mr-surface": "#e9e5da", "--mr-surface-high": "#dcd6c6",
+  "--mr-fg": "#000000", "--mr-muted": "#6b665b", "--mr-primary": "#24476b",
+  "--mr-on-primary": "#f4f1ea", "--mr-accent": "#7d5f0e", "color-scheme": "light",
+});
+assert.strictEqual(page.bars, "#f4f1ea #f4f1ea");
+page = run({ kept: both, light: true });
+assert.strictEqual(page.props["--mr-bg"], "#16161d");
+assert.strictEqual(page.props["--mr-outline"], "#54546d");
+assert.strictEqual(page.props["color-scheme"], "dark");
+assert.strictEqual(page.bars, "#16161d #16161d");
+
+// The browser's bars without a background take the surface, and without both stay.
+page = run({ kept: { "mr.page_colors.dark": "- - #1f1f28 - - - - - - -" } });
+assert.deepStrictEqual(page.props, { "--mr-surface": "#1f1f28" });
+assert.strictEqual(page.bars, "#1f1f28 #1f1f28");
+const untouched = { props: {}, bars: "#16161d #f4f1ea" };
+assert.deepStrictEqual(run({ kept: { "mr.page_colors.dark": "- - - - - - - - - -" } }), untouched);
+
+// Nothing kept, nothing allowed, and anything that is not such a line.
+assert.deepStrictEqual(run(), untouched);
+assert.deepStrictEqual(run({ storage: "refused" }), untouched);
+for (const wrong of [
+  "", "light", LIGHT + " #000000", LIGHT + "\n", "\n" + LIGHT, LIGHT.replace("light", "blue"),
+  LIGHT.replace("#f4f1ea", "red"), LIGHT.replace("#f4f1ea", "#F4F1EA"),
+  LIGHT.replace("#f4f1ea", "#fff"), LIGHT.replace("#f4f1ea", "url(https://example.org)"),
+  LIGHT.replaceAll(" ", "  "), LIGHT.replace("-", "var(--mr-bg)"),
+]) {
+  assert.deepStrictEqual(run({ kept: { "mr.page_colors.dark": wrong } }), untouched, JSON.stringify(wrong));
+}
+"""
+        early = (REPO_ROOT / "web" / "early.js").read_text(encoding="utf-8")
+        res = subprocess.run(
+            [node, "-e", harness],
+            capture_output=True,
+            text=True,
+            env=dict(os.environ, EARLY_JS=early),
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, msg=f"stdout={res.stdout}\nstderr={res.stderr}")
 
     def test_check_dist_rejects_parent_traversal_and_absolute_manifest_icon(self) -> None:
         with tempfile.TemporaryDirectory() as td:

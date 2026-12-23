@@ -3428,7 +3428,7 @@ mod tests {
             assert!(ready(Metadata::Keep).await.unwrap().1 == damaged);
             assert_eq!(
                 ready(Metadata::Remove).await.unwrap_err(),
-                "damaged.png was not sent: its metadata could not be removed. Turn off Remove \
+                "Not sent, its metadata could not be removed: damaged.png. Turn off Remove \
                  picture metadata to send it as it is"
             );
         }
