@@ -96,6 +96,9 @@ pub struct ActiveSession {
     /// is not the profile's own (a store set aside and moved back by hand): what saves
     /// of the session name, without reading the session file again.
     pub keyring_profile: Option<String>,
+    /// The way to the crypto store of `client`, which holds it open no longer than the
+    /// client does.
+    pub crypto: super::crypto_handle::CryptoHandle,
     pub target: ReauthTarget,
 }
 

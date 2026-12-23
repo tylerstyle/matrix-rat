@@ -16,6 +16,7 @@ mod chaos;
 mod collect;
 pub use channel::{MatrixEventRx, MatrixEventTx, matrix_event_channel};
 mod convert;
+pub(crate) mod crypto_handle;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod dehydrated_sdk;
 mod devices;
@@ -6621,6 +6622,7 @@ mod tests {
             passphrase: String::new(),
             in_keyring: false,
             keyring_profile: None,
+            crypto: Default::default(),
             target: ReauthTarget {
                 homeserver: String::new(),
                 user_id: String::new(),
@@ -12502,6 +12504,7 @@ mod tests {
             passphrase: String::new(),
             in_keyring: false,
             keyring_profile: None,
+            crypto: Default::default(),
         };
         let left = left::LeftRooms::default();
 
@@ -12664,6 +12667,7 @@ mod tests {
             passphrase: String::new(),
             in_keyring: false,
             keyring_profile: None,
+            crypto: Default::default(),
         };
         let left = left::LeftRooms::default();
         let err = worker
@@ -12861,6 +12865,7 @@ mod tests {
             passphrase: String::new(),
             in_keyring: false,
             keyring_profile: None,
+            crypto: Default::default(),
         };
         let mut pending = None;
         let keep_running = worker
@@ -12964,6 +12969,7 @@ mod tests {
             passphrase: "a passphrase".to_owned(),
             in_keyring: false,
             keyring_profile: None,
+            crypto: Default::default(),
         };
         (server, paths, active)
     }
@@ -13091,7 +13097,7 @@ mod tests {
         paths.create_dirs().unwrap();
         let slot = ActiveClientSlot::default();
         assert!(!slot.is_alive());
-        let client = session::offline_client_tracked(
+        let (client, crypto) = session::offline_client_tracked(
             &paths,
             "http://127.0.0.1:1",
             "test-secret",
@@ -13104,8 +13110,13 @@ mod tests {
             slot.is_alive(),
             "offline_client_tracked must register Client immediately after build"
         );
+        assert!(crypto.is_open());
         drop(client);
         assert!(!slot.is_alive());
+        assert!(
+            !crypto.is_open(),
+            "the way to the crypto store held it open"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

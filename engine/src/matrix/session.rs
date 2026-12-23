@@ -27,6 +27,7 @@ pub use super::auth::{
     ActiveSession, Blocked, Hold, ReauthDecision, ReauthKind, ReauthOutcome, ReauthTarget,
     RestoreOutcome, verify_reauth_identity,
 };
+use super::crypto_handle::CryptoHandle;
 use super::keyring::{
     KeyringBackend, KeyringKey, PassphraseFileStore, ResolvePassphraseError, SecretServiceKeyring,
     SecretStoreMode, prepare_passphrase_for_save, resolve_passphrase, write_and_verify_keyring,
@@ -229,7 +230,9 @@ pub(super) async fn offline_client(
     passphrase: &str,
     back_pagination: bool,
 ) -> Result<Client> {
-    offline_client_tracked(paths, homeserver, passphrase, back_pagination, None).await
+    offline_client_tracked(paths, homeserver, passphrase, back_pagination, None)
+        .await
+        .map(|(client, _)| client)
 }
 
 /// Opens the profile's SQLite/crypto-store `Client` and immediately registers it in
@@ -245,13 +248,16 @@ pub(super) async fn offline_client(
 /// failed open (the caches set aside, [`open_store`]) waits for the store's files to
 /// be closed ([`open_in`]), which only sees a database once it is open. Those that
 /// opened are closed before a failed open returns ([`close_opened`]).
+///
+/// The crypto store goes to the client whole, as the builder would make it; what comes
+/// back with the client is a weak way to it ([`CryptoHandle`]), which holds nothing open.
 pub(super) async fn offline_client_tracked(
     paths: &Paths,
     homeserver: &str,
     passphrase: &str,
     back_pagination: bool,
     slot: Option<&super::ActiveClientSlot>,
-) -> Result<Client> {
+) -> Result<(Client, CryptoHandle)> {
     let config = sqlite_store_config(paths, passphrase);
     let (state, events, media, crypto) = futures::join!(
         matrix_sdk::SqliteStateStore::open_with_config(&config),
@@ -259,14 +265,18 @@ pub(super) async fn offline_client_tracked(
         matrix_sdk::SqliteMediaStore::open_with_config(&config),
         matrix_sdk::SqliteCryptoStore::open_with_config(&config),
     );
-    let stores = match (state, events, media, crypto) {
-        (Ok(state), Ok(events), Ok(media), Ok(crypto)) => matrix_sdk::config::StoreConfig::new(
-            matrix_sdk_base::cross_process_lock::CrossProcessLockConfig::SingleProcess,
-        )
-        .state_store(state)
-        .event_cache_store(events)
-        .media_store(media)
-        .crypto_store(crypto),
+    let (stores, crypto) = match (state, events, media, crypto) {
+        (Ok(state), Ok(events), Ok(media), Ok(crypto)) => {
+            let (crypto, handle) = CryptoHandle::share(crypto);
+            let stores = matrix_sdk::config::StoreConfig::new(
+                matrix_sdk_base::cross_process_lock::CrossProcessLockConfig::SingleProcess,
+            )
+            .state_store(state)
+            .event_cache_store(events)
+            .media_store(media)
+            .crypto_store(crypto);
+            (stores, handle)
+        }
         (state, events, media, crypto) => {
             close_opened(&state, &events, &media, &crypto).await;
             let failed = [state.err(), events.err(), media.err(), crypto.err()];
@@ -304,7 +314,7 @@ pub(super) async fn offline_client_tracked(
     if let Some(slot) = slot {
         slot.set(&client);
     }
-    Ok(client)
+    Ok((client, crypto))
 }
 
 /// Closes those of the stores that opened when another did not ([`offline_client_tracked`]),
@@ -668,10 +678,10 @@ async fn open_store(
     passphrase: &str,
     back_pagination: bool,
     slot: Option<&super::ActiveClientSlot>,
-) -> Result<(Client, bool)> {
+) -> Result<((Client, CryptoHandle), bool)> {
     let err =
         match offline_client_tracked(paths, homeserver, passphrase, back_pagination, slot).await {
-            Ok(client) => return Ok((client, false)),
+            Ok(opened) => return Ok((opened, false)),
             Err(err) => err,
         };
     // What the first try opened closes after it failed; the caches move once it has
@@ -688,12 +698,12 @@ async fn open_store(
         return Err(err);
     };
     match offline_client_tracked(paths, homeserver, passphrase, back_pagination, slot).await {
-        Ok(client) => {
+        Ok(opened) => {
             tracing::warn!(
                 why = %crate::logsafe::kind_any(&err),
                 "the store's caches would not open: set aside, the store opened without them"
             );
-            Ok((client, true))
+            Ok((opened, true))
         }
         Err(_) => {
             // As above, for what the second try opened: the caches go back where it
@@ -1474,7 +1484,7 @@ async fn restore_with_slot<K: KeyringBackend>(
         };
     }
 
-    let (client, caches_set_aside) = match open_store(
+    let ((client, crypto), caches_set_aside) = match open_store(
         paths,
         &saved.homeserver,
         &resolved.passphrase,
@@ -1518,6 +1528,7 @@ async fn restore_with_slot<K: KeyringBackend>(
         passphrase: resolved.passphrase,
         in_keyring: resolved.in_keyring,
         keyring_profile: saved.keyring_profile.filter(|_| resolved.in_keyring),
+        crypto,
         target,
     };
     if caches_set_aside {
@@ -1712,7 +1723,7 @@ async fn commit_fresh_session_tracked<K: KeyringBackend>(
     }
 
     let result: Result<ActiveSession> = async {
-        let client = offline_client_tracked(
+        let (client, crypto) = offline_client_tracked(
             paths,
             &homeserver,
             &new_passphrase,
@@ -1747,6 +1758,7 @@ async fn commit_fresh_session_tracked<K: KeyringBackend>(
             passphrase: new_passphrase,
             in_keyring,
             keyring_profile: None,
+            crypto,
             target,
         })
     }
@@ -1809,7 +1821,7 @@ async fn commit_preserved_reauth<K: KeyringBackend>(
     let in_keyring = file_passphrase.is_none();
 
     // A damaged cache is set aside here too (the login again has its own words).
-    let (client, _) = open_store(
+    let ((client, crypto), _) = open_store(
         paths,
         &homeserver,
         existing_passphrase,
@@ -1850,6 +1862,7 @@ async fn commit_preserved_reauth<K: KeyringBackend>(
         passphrase: existing_passphrase.to_owned(),
         in_keyring,
         keyring_profile: kept_profile.filter(|_| in_keyring),
+        crypto,
         target,
     })
 }
@@ -3627,6 +3640,7 @@ mod tests {
             passphrase: "a passphrase".to_owned(),
             in_keyring: false,
             keyring_profile: None,
+            crypto: Default::default(),
             target: logged_in_target("FAKE"),
         };
         close_for_good(&paths, active).await;
@@ -4102,6 +4116,147 @@ mod tests {
         let cache = crate::matrix::cache::of(&client).expect("an event cache");
         assert!(cache.back_pagination_queue().is_some());
         assert!(close_stores(client, &paths.store_dir()).await);
+        let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
+    }
+
+    /// A client on the stores of `paths` as matrix-rat 1.8 and main before
+    /// [`CryptoHandle`] built it: the crypto store handed over as it was opened, with
+    /// nothing kept of it.
+    async fn offline_client_of_before(paths: &Paths, passphrase: &str) -> Client {
+        let config = sqlite_store_config(paths, passphrase);
+        let stores = matrix_sdk::config::StoreConfig::new(
+            matrix_sdk_base::cross_process_lock::CrossProcessLockConfig::SingleProcess,
+        )
+        .state_store(
+            matrix_sdk::SqliteStateStore::open_with_config(&config)
+                .await
+                .unwrap(),
+        )
+        .event_cache_store(
+            matrix_sdk::SqliteEventCacheStore::open_with_config(&config)
+                .await
+                .unwrap(),
+        )
+        .media_store(
+            matrix_sdk::SqliteMediaStore::open_with_config(&config)
+                .await
+                .unwrap(),
+        )
+        .crypto_store(
+            matrix_sdk::SqliteCryptoStore::open_with_config(&config)
+                .await
+                .unwrap(),
+        );
+        Client::builder()
+            .homeserver_url(OFFLINE)
+            .store_config(stores)
+            .cross_process_store_config(
+                matrix_sdk_base::cross_process_lock::CrossProcessLockConfig::SingleProcess,
+            )
+            .with_encryption_settings(encryption_settings())
+            .build()
+            .await
+            .unwrap()
+    }
+
+    /// The identity key a client has on its stores once the session is restored.
+    async fn identity_key(client: &Client) -> String {
+        client
+            .restore_session(AuthSession::Matrix(password_session_of(
+                "@alice:localhost",
+                "DEV1",
+                "tok_secret",
+            )))
+            .await
+            .unwrap();
+        client.encryption().ed25519_key().await.unwrap()
+    }
+
+    /// The crypto store is shared with a weak hold now ([`CryptoHandle`]): the same
+    /// files, opened the same way, in both directions. And the key of the device that
+    /// catches messages while logged out lies in the SDK's own slot, where the SDK
+    /// finds it.
+    #[tokio::test]
+    async fn a_profile_opens_the_same_with_the_crypto_store_shared_and_as_it_was_before() {
+        use matrix_sdk_base::crypto::store::types::{Changes, DehydratedDeviceKey};
+        let paths = temp_paths("crypto-store-shared");
+        let secret = "unit-test-secret";
+        let before = offline_client_of_before(&paths, secret).await;
+        let identity = identity_key(&before).await;
+        assert!(close_stores(before, &paths.store_dir()).await);
+
+        let (client, crypto) = offline_client_tracked(&paths, OFFLINE, secret, false, None)
+            .await
+            .unwrap();
+        assert_eq!(identity_key(&client).await, identity);
+        let key = DehydratedDeviceKey::new();
+        {
+            let store = crypto.open(&client).expect("the crypto store is open");
+            store
+                .save_changes(Changes {
+                    dehydrated_device_pickle_key: Some(key.clone()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+        }
+        assert!(close_stores(client, &paths.store_dir()).await);
+        // The SDK's own tasks may hold the client a moment longer, its files closed.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while crypto.is_open() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the store goes with the client");
+
+        let before = offline_client_of_before(&paths, secret).await;
+        assert_eq!(identity_key(&before).await, identity);
+        assert!(close_stores(before, &paths.store_dir()).await);
+
+        let (client, crypto) = offline_client_tracked(&paths, OFFLINE, secret, false, None)
+            .await
+            .unwrap();
+        let kept = crypto
+            .open(&client)
+            .expect("the crypto store is open")
+            .load_dehydrated_device_pickle_key()
+            .await
+            .unwrap()
+            .expect("the key is still there");
+        assert!(kept.to_base64() == key.to_base64());
+        assert!(close_stores(client, &paths.store_dir()).await);
+        let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
+    }
+
+    /// The weak way to the crypto store is still there when a session ends, and was
+    /// used in it: the store's files close all the same, at a logout as when a login
+    /// fails half way or a client is replaced ([`close_stores`] is the end of them all).
+    #[tokio::test]
+    async fn the_shared_crypto_store_is_closed_with_the_client_though_the_way_to_it_is_kept() {
+        let paths = temp_paths("crypto-store-closed");
+        let slot = super::super::ActiveClientSlot::default();
+        let (client, crypto) =
+            offline_client_tracked(&paths, OFFLINE, "unit-test-secret", false, Some(&slot))
+                .await
+                .unwrap();
+        let also = crypto.clone();
+        assert!(
+            crypto
+                .open(&client)
+                .unwrap()
+                .load_dehydrated_device_pickle_key()
+                .await
+                .unwrap()
+                .is_none()
+        );
+        if store_open(&paths).await.is_none() {
+            return no_proc();
+        }
+        assert!(close_stores(client, &paths.store_dir()).await);
+        assert_eq!(store_open(&paths).await, Some(false), "a file stayed open");
+        assert!(!slot.is_alive());
+        assert!(!crypto.is_open() && !also.is_open());
         let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
     }
 
