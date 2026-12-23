@@ -4644,6 +4644,9 @@ mod tests {
         StateStore::close(&state).await.unwrap();
         CryptoStore::close(&crypto).await.unwrap();
         drop((state, crypto));
+        // SQLite puts its journal into the database and deletes it with the last
+        // connection, which closes on a thread of its own.
+        assert!(until_closed(&paths.store_dir()).await);
         let on_disk: Vec<u8> = std::fs::read_dir(paths.store_dir())
             .unwrap()
             .map(|entry| entry.unwrap().path())
