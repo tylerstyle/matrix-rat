@@ -325,6 +325,49 @@ async fn a_stop_at_a_keyring_that_hangs_while_a_login_is_saved_comes_too_late() 
     remove(&paths);
 }
 
+/// A store put aside by hand names the keyring entry the login takes over, and gets an
+/// entry of its own first: that is the first change then.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_while_the_key_of_a_store_set_aside_is_kept_comes_too_late() {
+    let keyring = Hangs::default();
+    let paths = profile_with_a_session("stop-aside", KEYRING, &keyring).await;
+    let passphrase = keyring.entries().into_values().next().unwrap();
+    let aside = paths.data_dir.join("store.previous.1");
+    std::fs::create_dir(&aside).unwrap();
+    std::fs::rename(paths.store_dir(), aside.join("store")).unwrap();
+    std::fs::rename(paths.session_file(), set_aside(&paths)).unwrap();
+    keyring.next(Call::Write);
+    let (options, saving) = (WorkerOptions::agent(KEYRING), Saving::default());
+    let login = commit_fresh_session_tracked(
+        &paths,
+        logged_in("OLD").await,
+        &options,
+        &keyring,
+        None,
+        &saving,
+    );
+    let through = beside(login, &saving, LONG, async |commands, events| {
+        keyring.hangs.notified().await;
+        commands.send(MatrixCmd::CancelLogin).unwrap();
+        too_late(events).await;
+        keyring.go.notify_one();
+    })
+    .await;
+    let Through::Ended(Ok(active)) = through else {
+        panic!("the login was not finished");
+    };
+    end(&paths, active).await;
+    // The store set aside names an entry of its own, with its passphrase.
+    let files = Paths {
+        data_dir: aside,
+        ..paths.clone()
+    };
+    let key = saved_key(&read_saved(&DISK, &files).unwrap(), &paths.profile);
+    assert_ne!(key.profile, paths.profile);
+    assert_eq!(keyring.entries().get(&key), Some(&passphrase));
+    remove(&paths);
+}
+
 /// The session the server ended, whose passphrase moves into the keyring with the login
 /// again: a stop in the middle comes too late there as well.
 #[tokio::test(flavor = "multi_thread")]
