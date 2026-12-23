@@ -72,7 +72,9 @@ pub use access::{AllowLock, RoomAllow, RoomGuestAccess};
 #[cfg(test)]
 pub use access::{AllowedSpace, KnownRules};
 #[cfg(not(target_family = "wasm"))]
-pub use agent::{AgentCmd, AgentEvent, Found, HeldFile, MAX_WATCHED as AGENT_MAX_WATCHED};
+pub use agent::{
+    AgentCmd, AgentEvent, FileToSend, Found, HeldFile, MAX_WATCHED as AGENT_MAX_WATCHED,
+};
 pub use auth::{Hold, SecretStoreMode};
 // For the app's tests: the longest note the login screen gets after a logout.
 #[cfg(test)]
@@ -2798,7 +2800,12 @@ impl Worker {
         self.client_slot.set(&active.client);
         // Rooms left in this session, which a late sync answer must not bring back.
         let left = left::LeftRooms::default();
-        let outcome = self.run_session(&active, post_notice, &left).await;
+        let token_writes = TokenWrites::default();
+        let outcome = self
+            .run_session(&active, post_notice, &left, &token_writes)
+            .await;
+        // Before the session file is marked, forgotten, deleted or read again below.
+        token_writes.end().await;
         match outcome {
             Ok(SessionEnd::Shutdown) => {
                 let joined = search::joined_room_ids(&active.client, &left);
@@ -3323,6 +3330,7 @@ impl Worker {
         active: &session::ActiveSession,
         post_notice: Option<String>,
         left: &left::LeftRooms,
+        token_writes: &TokenWrites,
     ) -> Result<SessionEnd> {
         let client = &active.client;
         let passphrase = active.passphrase.as_str();
@@ -3353,6 +3361,7 @@ impl Worker {
                 passphrase: zeroize::Zeroizing::new(passphrase.to_owned()),
                 in_keyring,
                 keyring_profile: keyring_profile.map(str::to_owned),
+                writes: token_writes.clone(),
             };
             let fenced = std::sync::Arc::clone(&self.fenced);
             let events = self.events.clone();
@@ -4541,8 +4550,8 @@ impl Worker {
             let _ = rt::timeout(Duration::from_secs(2), stop_sync(&sync, &sync_started)).await;
         }
         sync_guard.disarm();
-        // Waited for: a save that is running must not write the session file again
-        // after the session was forgotten.
+        // It begins no save after this. One whose file is being written goes on: what is
+        // next done with the session file waits for it ([`TokenWrites`]).
         token_saver.shutdown().await;
         // Once more on the way out, in case a refresh happened during the shutdown
         // (never on `Abandoned` or while fenced).
@@ -4552,6 +4561,7 @@ impl Worker {
             passphrase: zeroize::Zeroizing::new(passphrase.to_owned()),
             in_keyring,
             keyring_profile: keyring_profile.map(str::to_owned),
+            writes: token_writes.clone(),
         };
         if matches!(end, SessionEnd::Shutdown)
             && !self.is_fenced()
@@ -4851,7 +4861,8 @@ fn refuse_command_during_restart(command: MatrixCmd, events: &crate::matrix::Mat
         MatrixCmd::Agent(agent_cmd) => match agent_cmd {
             AgentCmd::Send { request, .. }
             | AgentCmd::Reply { request, .. }
-            | AgentCmd::Edit { request, .. } => {
+            | AgentCmd::Edit { request, .. }
+            | AgentCmd::Upload { request, .. } => {
                 let _ = events.send(MatrixEvent::Agent(AgentEvent::Sent {
                     request,
                     result: Err("reconnecting to the server".to_owned()),
@@ -5365,20 +5376,54 @@ struct TokenSave {
     passphrase: zeroize::Zeroizing<String>,
     in_keyring: bool,
     keyring_profile: Option<String>,
+    writes: TokenWrites,
 }
 
 impl TokenSave {
     /// Natively the session file is written whole and flushed to the disk, on the
     /// blocking threads (`session::save_tokens`).
     async fn save(self) -> Result<()> {
+        let Some(turn) = self.writes.turn().await else {
+            return Ok(());
+        };
         session::save_tokens(
             &self.paths,
             &self.client,
             &self.passphrase,
             self.in_keyring,
             self.keyring_profile.as_deref(),
+            turn,
         )
         .await
+    }
+}
+
+/// The writes of one session's tokens, one at a time.
+///
+/// A write is a step on the blocking threads, which goes on when the task that waits for
+/// it is stopped. Were it not waited for at the end of a session, it could put the
+/// session as it was into the file after that was marked as ended softly (the next start
+/// would take it for a running one), forgotten or deleted.
+#[derive(Clone)]
+struct TokenWrites(std::sync::Arc<tokio::sync::Semaphore>);
+
+impl Default for TokenWrites {
+    fn default() -> Self {
+        Self(std::sync::Arc::new(tokio::sync::Semaphore::new(1)))
+    }
+}
+
+impl TokenWrites {
+    /// For one write, to be held until the file is written; `None` once the session has
+    /// [ended](Self::end).
+    async fn turn(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.0.clone().acquire_owned().await.ok()
+    }
+
+    /// Waits for the write that is under way. None begins after this.
+    async fn end(&self) {
+        let _turn = self.turn().await;
+        self.0.close();
     }
 }
 
@@ -6581,7 +6626,8 @@ mod tests {
             },
         };
         let left = left::LeftRooms::default();
-        let session = worker.run_session(&active, None, &left);
+        let writes = TokenWrites::default();
+        let session = worker.run_session(&active, None, &left, &writes);
         let size = std::mem::size_of_val(&session);
         drop(session);
         assert!(
@@ -8023,6 +8069,24 @@ mod tests {
             text: "[builder of example.org] the secret plan".into(),
         });
         assert_eq!(format!("{command:?}"), "Agent(Edit(request 5))");
+        let place = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let command = MatrixCmd::Agent(AgentCmd::Upload {
+            request: 6,
+            room_id: "!room:example.org".into(),
+            file: Box::new(FileToSend {
+                name: "secret-plan.pdf".into(),
+                bytes: b"the secret plan".to_vec(),
+                signature: Some("[builder of example.org] ".into()),
+                caption: Some("[builder of example.org] the secret plan".into()),
+                reply_to: Some("$event:example.org".into()),
+                place: place.try_acquire_owned().unwrap(),
+            }),
+        });
+        assert_eq!(format!("{command:?}"), "Agent(Upload(request 6, 15 bytes))");
+        assert_eq!(
+            command.describe(),
+            "Agent(Upload(request 6, !room:example.org, 15 bytes))"
+        );
         // Collecting a room's text: no room, no event, no name, no folder.
         let command = MatrixCmd::Collect(CollectCmd::Archive {
             request: 6,
@@ -9228,6 +9292,9 @@ mod tests {
         /// Logins get a refresh token too, and every refresh is answered as one with a
         /// token used before: 403 `M_FORBIDDEN`.
         refuse_refresh: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        /// Before [`Self::refuse_refresh`] does so, one refresh is answered with new
+        /// tokens, which run out like the first ones.
+        refresh_once: std::sync::Arc<std::sync::atomic::AtomicBool>,
         task: tokio::task::JoinHandle<()>,
     }
 
@@ -9268,6 +9335,7 @@ mod tests {
             let fresh_syncs = Arc::new(AtomicUsize::new(0));
             let pos_failures = Arc::new(AtomicUsize::new(0));
             let refuse_refresh = Arc::new(AtomicBool::new(false));
+            let refresh_once = Arc::new(AtomicBool::new(false));
 
             let es = expire_soft.clone();
             let eh = expire_hard.clone();
@@ -9282,6 +9350,7 @@ mod tests {
             let fresh = fresh_syncs.clone();
             let pos_failed = pos_failures.clone();
             let used_refresh = refuse_refresh.clone();
+            let good_refresh = refresh_once.clone();
             let task = tokio::spawn(async move {
                 loop {
                     let Ok((mut stream, _)) = listener.accept().await else {
@@ -9302,6 +9371,7 @@ mod tests {
                     let fresh = fresh.clone();
                     let pos_failed = pos_failed.clone();
                     let used_refresh = used_refresh.clone();
+                    let good_refresh = good_refresh.clone();
                     tokio::spawn(async move {
                         let mut buf = vec![0u8; 8192];
                         let n = stream.read(&mut buf).await.unwrap_or(0);
@@ -9360,6 +9430,13 @@ mod tests {
                                 ),
                             )
                         } else if path == "/_matrix/client/v3/refresh"
+                            && good_refresh.swap(false, Ordering::SeqCst)
+                        {
+                            (
+                                "200 OK",
+                                r#"{"access_token":"tok_1_again","refresh_token":"ref_1_again","expires_in_ms":60000}"#.to_owned(),
+                            )
+                        } else if path == "/_matrix/client/v3/refresh"
                             && used_refresh.load(Ordering::SeqCst)
                         {
                             (
@@ -9381,7 +9458,8 @@ mod tests {
                             if !from_pos && pos_failed.load(Ordering::SeqCst) > 0 {
                                 fresh.fetch_add(1, Ordering::SeqCst);
                             }
-                            let is_tok1 = auth_tok.as_deref() == Some("tok_1");
+                            let is_tok1 =
+                                matches!(auth_tok.as_deref(), Some("tok_1" | "tok_1_again"));
                             if from_pos && failing_pos.load(Ordering::SeqCst) {
                                 pos_failed.fetch_add(1, Ordering::SeqCst);
                                 (
@@ -9454,6 +9532,7 @@ mod tests {
                 fail_pos,
                 fresh_syncs,
                 refuse_refresh,
+                refresh_once,
                 task,
             }
         }
@@ -10611,6 +10690,97 @@ mod tests {
         handle.send(MatrixCmd::Shutdown);
         while events.recv().await.is_some() {}
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The server gives new tokens and takes them back at once, while the disk is slow to
+    /// take them: the session's end waits for that write. It came after the mark of the
+    /// soft logout and wrote over it, so that the next start took the session for a
+    /// running one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tokens_still_being_written_do_not_undo_the_mark_of_a_soft_logout() {
+        use std::sync::atomic::Ordering;
+
+        let server = MockMatrixServer::start(false).await;
+        server.refuse_refresh.store(true, Ordering::SeqCst);
+        let root =
+            std::env::temp_dir().join(format!("matrix-rat-late-tokens-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = Paths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            log_dir: root.join("log"),
+            runtime_dir: root.join("run"),
+            profile: "latetokens".into(),
+        };
+        paths.create_dirs().unwrap();
+        let (handle, mut events) =
+            spawn_with(paths.clone(), WorkerOptions::agent(SecretStoreMode::File));
+        handle.send(MatrixCmd::LoginPassword {
+            homeserver: server.base_url.clone(),
+            username: "alice".into(),
+            password: String::from("pw").into(),
+        });
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                match events.recv().await.expect("worker stopped") {
+                    MatrixEvent::LoginFailed(e) | MatrixEvent::Error(e) => panic!("{e}"),
+                    MatrixEvent::Sync(SyncStatus::Synced) => return,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("no sync");
+
+        let slow = session::slow_disk::hold(&paths.session_file());
+        server.refresh_once.store(true, Ordering::SeqCst);
+        server.expire_soft.store(true, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(15), slow.begun)
+            .await
+            .expect("the new tokens are saved")
+            .unwrap();
+        let mut asked = Box::pin(async {
+            loop {
+                match events.recv().await.expect("worker stopped") {
+                    MatrixEvent::NeedReauth { .. } => return,
+                    MatrixEvent::NeedLogin { reason } => {
+                        panic!("the device must be kept: {reason:?}")
+                    }
+                    _ => {}
+                }
+            }
+        });
+        // It does not come before the write is through; if it does, that writes last.
+        let early = tokio::time::timeout(Duration::from_secs(2), &mut asked).await;
+        slow.release.send(()).unwrap();
+        let _ = slow.done.await;
+        if early.is_err() {
+            tokio::time::timeout(Duration::from_secs(15), &mut asked)
+                .await
+                .expect("no login was asked for");
+        }
+        drop(asked);
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(paths.session_file()).unwrap()).unwrap();
+        assert_eq!(saved["soft_logout"], true, "the mark is gone");
+        assert!(!saved.to_string().contains("tok_1"), "old tokens are kept");
+
+        handle.send(MatrixCmd::Shutdown);
+        while events.recv().await.is_some() {}
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The end of a session waits for a write that is under way, and none begins after.
+    #[tokio::test]
+    async fn no_write_of_tokens_outlasts_its_session() {
+        let writes = TokenWrites::default();
+        let turn = writes.turn().await.unwrap();
+        let mut end = Box::pin(writes.end());
+        let waits = tokio::time::timeout(Duration::from_millis(50), &mut end).await;
+        assert!(waits.is_err());
+        drop(turn);
+        end.await;
+        assert!(writes.turn().await.is_none());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -12332,7 +12502,9 @@ mod tests {
         let left = left::LeftRooms::default();
 
         let handle = rt::spawn(async move {
-            let _ = worker.run_session(&active, None, &left).await;
+            let _ = worker
+                .run_session(&active, None, &left, &TokenWrites::default())
+                .await;
             drop(active);
             drop(worker);
         });
@@ -12490,7 +12662,9 @@ mod tests {
             keyring_profile: None,
         };
         let left = left::LeftRooms::default();
-        let err = worker.run_session(&active, None, &left).await;
+        let err = worker
+            .run_session(&active, None, &left, &TokenWrites::default())
+            .await;
         assert!(err.is_err(), "failing session setup must return Err");
         while let Ok(ev) = events_rx.try_recv() {
             assert!(

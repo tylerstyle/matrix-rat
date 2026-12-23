@@ -517,6 +517,7 @@ pub struct PicturePlacement {
     pub kind: PictureKind,
 }
 
+#[cfg(test)]
 impl PicturePlacement {
     /// The visible cell rectangle as a ratatui [`Rect`].
     pub(crate) const fn rect(self) -> Rect {
@@ -556,6 +557,7 @@ pub struct AvatarPlacement {
     pub kind: AvatarKind,
 }
 
+#[cfg(test)]
 impl AvatarPlacement {
     /// The visible cell rectangle as a ratatui [`Rect`].
     pub(crate) const fn rect(self) -> Rect {
@@ -1554,34 +1556,11 @@ impl ImageStore {
         }
     }
 
-    /// Drops placements in `placements`/`guards` intersecting `rect` and returns their saved
-    /// pre-clear cells so the caller can restore any cells still holding the sentinel.
-    fn occlude_list_restoring<T>(
-        placements: &mut Vec<T>,
-        guards: &mut Vec<BrowserAvatarGuard>,
-        rect: Rect,
-        get_rect: impl Fn(&T) -> Rect,
-    ) -> Vec<SavedAvatarCell> {
-        let mut restore = Vec::new();
-        let mut kept_placements = Vec::with_capacity(placements.len());
-        let mut kept_guards = Vec::with_capacity(guards.len());
-        for (placement, guard) in placements.drain(..).zip(guards.drain(..)) {
-            if get_rect(&placement).intersects(rect) {
-                restore.extend(guard.cells);
-            } else {
-                kept_placements.push(placement);
-                kept_guards.push(guard);
-            }
-        }
-        *placements = kept_placements;
-        *guards = kept_guards;
-        restore
-    }
-
     fn verify_list<T>(
         placements: &mut Vec<T>,
         guards: &mut Vec<BrowserAvatarGuard>,
         intact: &impl Fn(u16, u16, Color, Color, Modifier) -> bool,
+        is_cutout: &impl Fn(u16, u16) -> bool,
     ) -> Vec<SavedAvatarCell> {
         if placements.is_empty() {
             return Vec::new();
@@ -1590,16 +1569,25 @@ impl ImageStore {
         let mut kept_placements = Vec::with_capacity(placements.len());
         let mut kept_guards = Vec::with_capacity(guards.len());
         for (placement, guard) in placements.drain(..).zip(guards.drain(..)) {
-            let still_clear = guard.cells.iter().all(|cell| {
-                intact(
+            let mut uncovered_count = 0usize;
+            let mut still_clear = true;
+            for cell in &guard.cells {
+                if is_cutout(cell.x, cell.y) {
+                    continue;
+                }
+                uncovered_count += 1;
+                if !intact(
                     cell.x,
                     cell.y,
                     cell.expected_fg,
                     cell.expected_bg,
                     cell.expected_modifier,
-                )
-            });
-            if still_clear {
+                ) {
+                    still_clear = false;
+                    break;
+                }
+            }
+            if uncovered_count > 0 && still_clear {
                 kept_placements.push(placement);
                 kept_guards.push(guard);
             } else {
@@ -1621,60 +1609,40 @@ impl ImageStore {
         restore
     }
 
-    /// Drops browser avatar placements intersecting `rect` and returns their saved
-    /// pre-clear tile cells so the caller can restore any cells that still hold the
-    /// cleared sentinel before painting the overlay (e.g. a completion popup).
-    pub(crate) fn occlude_avatars_restoring(&mut self, rect: Rect) -> Vec<SavedAvatarCell> {
-        Self::occlude_list_restoring(
-            &mut self.avatar_placements,
-            &mut self.avatar_guards,
-            rect,
-            |p| p.rect(),
-        )
-    }
-
-    /// Drops both browser avatar and picture placements intersecting `rect` and returns
-    /// their saved pre-clear cells so the caller can restore untouched sentinel cells
-    /// before painting an overlay.
-    pub(crate) fn occlude_overlays_restoring(&mut self, rect: Rect) -> Vec<SavedAvatarCell> {
-        let mut restore = self.occlude_avatars_restoring(rect);
-        restore.extend(Self::occlude_list_restoring(
-            &mut self.picture_placements,
-            &mut self.picture_guards,
-            rect,
-            |p| p.rect(),
-        ));
-        restore
-    }
-
     /// End-of-frame verification for browser avatar placements (mirroring kitty's
-    /// [`Self::verify`]): drops any placement whose cleared cells were overwritten by
-    /// something drawn later in the frame so overlays outside `app.modal` cannot have
-    /// avatar canvases poke through, returning any still-cleared cells of dropped
-    /// placements so the caller restores their initial tiles without clobbering the
-    /// overwritten cells.
+    /// [`Self::verify`]): cells inside `is_cutout` are legitimately covered by a clipped
+    /// non-dimming overlay, so placements stay mounted when at least one cell lies outside
+    /// all cutouts and every uncovered cell still holds its sentinel. Placements that are
+    /// 100% inside cutouts or overwritten outside cutouts are dropped, returning any
+    /// still-cleared cells so the caller restores their initial tiles without clobbering
+    /// the overwritten cells.
     pub(crate) fn verify_browser_avatars(
         &mut self,
         intact: impl Fn(u16, u16, Color, Color, Modifier) -> bool,
+        is_cutout: impl Fn(u16, u16) -> bool,
     ) -> Vec<SavedAvatarCell> {
         Self::verify_list(
             &mut self.avatar_placements,
             &mut self.avatar_guards,
             &intact,
+            &is_cutout,
         )
     }
 
-    /// End-of-frame verification for browser picture placements: drops any placement whose
-    /// cleared cells were overwritten by something drawn later in the frame (popup, menu,
-    /// toast, pill, completion) and returns any still-cleared cells to restore.
+    /// End-of-frame verification for browser picture placements: cells inside `is_cutout`
+    /// are legitimately covered by a clipped non-dimming overlay; placements 100% inside
+    /// cutouts or overwritten outside cutouts are dropped and any still-cleared cells are
+    /// returned to restore.
     pub(crate) fn verify_browser_pictures(
         &mut self,
         intact: impl Fn(u16, u16, Color, Color, Modifier) -> bool,
+        is_cutout: impl Fn(u16, u16) -> bool,
     ) -> Vec<SavedAvatarCell> {
         Self::verify_list(
             &mut self.picture_placements,
             &mut self.picture_guards,
             &intact,
+            &is_cutout,
         )
     }
 
@@ -4444,25 +4412,30 @@ mod tests {
         assert!(store.has_avatar(p_room.id));
         assert!(store.avatar_bytes(p_room.id).is_some());
 
-        // Occluding a rectangle drops only intersecting placements.
+        // Verifying against a cutout drops wholly covered placements while keeping uncovered ones.
+        let guard_for = |rect: Rect| BrowserAvatarGuard {
+            cells: rect
+                .positions()
+                .map(|pos| SavedAvatarCell {
+                    x: pos.x,
+                    y: pos.y,
+                    saved: Cell::default(),
+                    expected_fg: Color::Reset,
+                    expected_bg: Color::Reset,
+                    expected_modifier: Modifier::empty(),
+                })
+                .collect(),
+        };
         store.begin_frame();
-        assert!(store.place_avatar(
-            room_url,
-            Rect::new(2, 3, 2, 1),
-            0,
-            1,
-            AvatarKind::Room,
-            false,
-        ));
-        assert!(store.place_avatar(
-            user_url,
-            Rect::new(2, 5, 2, 1),
-            0,
-            1,
-            AvatarKind::User,
-            false,
-        ));
-        let _ = store.occlude_avatars_restoring(Rect::new(0, 2, 10, 2));
+        let room_rect = Rect::new(2, 3, 2, 1);
+        assert!(store.place_avatar(room_url, room_rect, 0, 1, AvatarKind::Room, false));
+        store.set_last_avatar_guard(guard_for(room_rect));
+        let user_rect = Rect::new(2, 5, 2, 1);
+        assert!(store.place_avatar(user_url, user_rect, 0, 1, AvatarKind::User, false));
+        store.set_last_avatar_guard(guard_for(user_rect));
+        let cutout = Rect::new(0, 2, 10, 2);
+        let _ = store
+            .verify_browser_avatars(|_, _, _, _, _| true, |x, y| cutout.contains((x, y).into()));
         assert_eq!(store.avatar_placements(), &[p_user]);
 
         // Eviction uses the tighter 128-entry browser cap and drops old entries from

@@ -71,7 +71,7 @@ pub(crate) use media::ViewerNav;
 #[cfg(not(target_family = "wasm"))]
 pub use notes::WavRequest;
 pub use playback::{AudioState, AudioView};
-pub use text_field::{EnterHint, TextFocus, TextKind};
+pub use text_field::{EnterHint, LineKind, SecretKind, TextFocus, TextKind};
 pub use transcode::ConvertView;
 pub use voice::{RecordingView, TakePhase};
 
@@ -1034,6 +1034,11 @@ pub struct App {
     pub(crate) backdrop_dim: Vec<crate::ui::BackdropRect>,
     /// The big emoji of the frame (see `ui::jumbo`).
     pub(crate) jumbo: crate::ui::jumbo::Jumbo,
+    /// Strictly disjoint cell rectangles punched out of `#avatars` via CSS
+    /// `clip-path: path(evenodd, ...)` around non-dimming overlays (context menu,
+    /// Quick-React Pill, completion popup, timeline corner pills) on `Platform::Browser`
+    /// (always empty on the terminal or when `background_covered` is true).
+    pub(crate) overlay_cutouts: Vec<crate::ui::BackdropRect>,
     /// Transcripts and translations under messages, and the programs that make them.
     notes: notes::NotesState,
     /// Archiving a room and catching up on it: the requests, and the summary command.
@@ -1135,6 +1140,7 @@ impl std::fmt::Debug for App {
             .field("screen", &self.screen)
             .field("editor_request", &self.editor_request.is_some())
             .field("images", &self.images)
+            .field("overlay_cutouts", &self.overlay_cutouts.len())
             .field("threads", &self.threads)
             .field("attach", &self.attach)
             .field("big_uploads", &self.big_uploads)
@@ -1535,6 +1541,7 @@ impl App {
             video_bottom_rows: 0,
             backdrop_dim: Vec::new(),
             jumbo: Default::default(),
+            overlay_cutouts: Vec::new(),
             notes: Default::default(),
             collect: Default::default(),
             gallery_behind: None,
@@ -2204,6 +2211,13 @@ impl App {
     /// in the terminal).
     pub fn jumbo_placements(&self) -> &[crate::ui::JumboPlacement] {
         self.jumbo.placements()
+    }
+
+    /// Strictly disjoint grid cell rectangles cut out of `#avatars` around non-dimming
+    /// browser overlays on the last [`draw`](crate::ui::draw) frame (browser only; always
+    /// empty on the terminal or when a dimming overlay hides the background).
+    pub fn overlay_cutouts(&self) -> &[crate::ui::BackdropRect] {
+        &self.overlay_cutouts
     }
 
     /// Decoded `ImageBitmap` dimensions `(width, height)` for an active browser picture

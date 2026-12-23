@@ -39,7 +39,7 @@ notifications and themes that follow your desktop are all there.
 | 📐 **Fits any window** | Below 60 columns the room list steps aside and one pane fills the window: the chat while you read and write, the room list when you go to it (`Alt-1`, `Alt-←`, or `Ctrl-K`). Popups scroll and keep their hints on small terminals, so it stays usable in a narrow split or a phone-sized SSH session. `Ctrl-B` puts the room list away the same way in a window of any size. While the list is out of sight, a **rooms bar** above the chat leads back to it and shows the rooms with new notifications (see Good to know). |
 | 🎨 **Yours to shape** | Thirteen built-in themes, dark/light pairing, live theme files for Noctalia, matugen, wallust and pywal, and every key rebindable. |
 | 🔔 **Notifications** | Desktop notifications with the chat's picture (click one to open its room), terminal fallback over SSH, browser notifications & app icon badges while open, and optional Web Push when closed (with your server's push gateway). Keywords of your own count like a mention. See [docs/NOTIFICATIONS.md](docs/NOTIFICATIONS.md). |
-| 🤖 **A channel for agents** | `matrix-rat serve` runs without the screen on a bot account; scripts send and read with `matrix-rat send`, `read` and `listen`, and a coding agent asks you a question, waits for your answer and downloads the pictures and files you send it through `matrix-rat mcp`. See [docs/AUTOMATION.md](docs/AUTOMATION.md). |
+| 🤖 **A channel for agents** | `matrix-rat serve` runs without the screen on a bot account; scripts send and read with `matrix-rat send`, `read` and `listen`, and a coding agent asks you a question, waits for your answer, downloads the pictures and files you send it and sends you its own through `matrix-rat mcp`. See [docs/AUTOMATION.md](docs/AUTOMATION.md). |
 
 <div align="center">
 
@@ -1277,7 +1277,8 @@ stays connected (`matrix-rat serve`); small commands talk to it over a private s
 | `matrix-rat read --room R [--limit N] [--from @user:server]…` | Prints recent messages as JSON lines (with `--from`, only verified messages from your account(s)). |
 | `matrix-rat listen --room R [--from @user:server]…` | Streams incoming messages and updates as JSON lines. |
 | `matrix-rat download --room R --from @user:server… --dir DIR EVENT_ID` | Saves the picture or file of one of your verified, encrypted messages in a folder, as a new file (25 MiB at most). |
-| `matrix-rat mcp --room R [--name N] [--from @user:server]… [--media-dir DIR]` | An MCP server scoped to one room, requiring verified, encrypted messages for `--from`. Its tools: `send_message` (also as a reply), `edit_message` (the agent's own), `react`, `read_messages`, `wait_for_message` and, with `--media-dir`, `download_media` (your files only). |
+| `matrix-rat send-file --room R [--caption TEXT] [--reply-to EVENT_ID] FILE` | Sends one picture or file (25 MiB at most, no link, nothing hidden) and prints `{"event_id":"$…"}`. A photo keeps the place its camera wrote into it. |
+| `matrix-rat mcp --room R [--name N] [--from @user:server]… [--media-dir DIR] [--send-dir DIR]…` | An MCP server scoped to one room, requiring verified, encrypted messages for `--from`. Its tools: `send_message` (also as a reply), `edit_message` (the agent's own), `react`, `read_messages`, `wait_for_message`, with `--media-dir` `download_media` (your files only), and with `--send-dir` `send_media` (only files from that folder, and everyone in the room can see them). |
 
 Full setup, systemd user service, `.mcp.json` configuration, JSON schema, exit codes, and
 strict sender-verification rules are in **[docs/AUTOMATION.md](docs/AUTOMATION.md)**.

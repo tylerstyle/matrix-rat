@@ -67,7 +67,8 @@ enum Command {
     Doctor,
     /// Run without the screen, for agents and scripts: stay in sync on a profile
     /// that is already logged in, and serve `rooms`, `send`, `read`, `listen`,
-    /// `download` and `mcp` over a private socket. Accepts no invitation and never asks for a login.
+    /// `download`, `send-file` and `mcp` over a private socket. Accepts no invitation and
+    /// never asks for a login.
     /// Ends on SIGTERM, SIGHUP or Ctrl-C.
     Serve,
     /// Print the rooms the account is in (id, name, encrypted, direct), one JSON
@@ -146,10 +147,27 @@ enum Command {
         #[arg(value_name = "EVENT_ID")]
         event_id: String,
     },
+    /// Send a picture or a file through a running `matrix-rat serve`. It goes as it is:
+    /// a photo keeps what the camera wrote into it, the place too. Only a plain file of
+    /// at most 25 MiB is sent; no link, and nothing hidden (a name in the path that
+    /// begins with a dot). Exit codes as for `send`.
+    SendFile {
+        /// The room: its id, its exact name, or its address.
+        #[arg(long)]
+        room: String,
+        /// What is said with it (Markdown).
+        #[arg(long, value_name = "TEXT")]
+        caption: Option<String>,
+        /// The id of the message it answers (`event_id`, as `read` prints it).
+        #[arg(long, value_name = "EVENT_ID")]
+        reply_to: Option<String>,
+        #[arg(value_name = "FILE")]
+        file: PathBuf,
+    },
     /// An MCP server on standard input and output for one agent, bound to one room,
     /// through a running `matrix-rat serve`: tools to send, answer, edit and react, to
-    /// read, to wait for a message, and to download the user's files. No tool can
-    /// reach another room.
+    /// read, to wait for a message, to download the user's files, and to send files. No
+    /// tool can reach another room.
     Mcp {
         /// The one room: its id (best), its exact name, or its address.
         #[arg(long)]
@@ -177,6 +195,12 @@ enum Command {
         /// `--allow-unverified` too. Without this the agent can download nothing.
         #[arg(long, value_name = "DIR", requires = "from")]
         media_dir: Option<PathBuf>,
+        /// Let the agent send files from this folder and the folders in it, which has to
+        /// be there; everyone in the room can see and keep them. Give it again for each
+        /// other folder. Nothing hidden (a name that begins with a dot) and no link is
+        /// sent. Without this the agent can send no file.
+        #[arg(long, value_name = "DIR")]
+        send_dir: Vec<PathBuf>,
     },
     /// A Matrix push gateway for the browser app's notifications while it is closed,
     /// for those who run a homeserver (see docs/PUSH-GATEWAY.md): it takes the homeserver's
@@ -227,6 +251,7 @@ impl fmt::Debug for Command {
             Self::Read { .. } => "Read",
             Self::Listen { .. } => "Listen",
             Self::Download { .. } => "Download",
+            Self::SendFile { .. } => "SendFile",
             Self::Mcp { .. } => "Mcp",
             Self::PushGateway(GatewayCommand::Keygen { .. }) => "PushGateway(Keygen)",
             Self::PushGateway(GatewayCommand::PublicKey { .. }) => "PushGateway(PublicKey)",
@@ -301,6 +326,7 @@ fn main() -> Result<std::process::ExitCode> {
                 | Command::Read { .. }
                 | Command::Listen { .. }
                 | Command::Download { .. }
+                | Command::SendFile { .. }
                 | Command::Doctor
                 | Command::Serve
                 | Command::PushGateway(_) => crash::CrashPart::Cli,
@@ -421,10 +447,10 @@ fn push_gateway(command: GatewayCommand) -> Result<std::process::ExitCode> {
     Ok(std::process::ExitCode::SUCCESS)
 }
 
-/// Runs `send`, `read`, `listen`, `download` or `mcp` against the profile's `serve` and returns
-/// the exit code. What is wrong is said on standard error, where it is the user's (or
-/// the agent's) to read; nothing is logged. `env_name` is the agent's name from the
-/// environment, which only `mcp` looks at.
+/// Runs `send`, `read`, `listen`, `download`, `send-file` or `mcp` against the profile's
+/// `serve` and returns the exit code. What is wrong is said on standard error, where it
+/// is the user's (or the agent's) to read; nothing is logged. `env_name` is the agent's
+/// name from the environment, which only `mcp` looks at.
 #[expect(
     clippy::disallowed_methods,
     reason = "a command-line client: its one thread runs the request to its end"
@@ -444,7 +470,7 @@ fn client_command(
     // The arguments are checked before anything is connected.
     let (room, from) = match &command {
         Command::Rooms => (None, &[][..]),
-        Command::Send { room, .. } => (Some(room), &[][..]),
+        Command::Send { room, .. } | Command::SendFile { room, .. } => (Some(room), &[][..]),
         Command::Read { room, from, .. }
         | Command::Listen { room, from, .. }
         | Command::Download { room, from, .. }
@@ -529,24 +555,51 @@ fn client_command(
                 &socket, &room, &event_id, &from, &folder, &mut out,
             ))
         }
+        Command::SendFile {
+            room,
+            caption,
+            reply_to,
+            file,
+        } => {
+            let checked = caption
+                .as_deref()
+                .map_or(Ok(()), client::check_caption_arg)
+                .and_then(|()| reply_to.as_deref().map_or(Ok(()), client::check_reply_arg))
+                .and_then(|()| client::file_arg(&file));
+            let file = match checked {
+                Ok(file) => file,
+                Err(what) => return usage(what),
+            };
+            let with = client::With {
+                signature: None,
+                caption: caption.as_deref(),
+                reply_to: reply_to.as_deref(),
+            };
+            runtime.block_on(client::send_file(&socket, &room, with, file, &mut out))
+        }
         Command::Mcp {
             room,
             name,
             from,
             allow_unverified,
             media_dir,
+            send_dir,
         } => {
             let name = match agent::mcp::agent_name(name.as_deref(), env_name) {
                 Ok(name) => name,
                 Err(what) => return usage(what),
             };
-            // The folder is opened here, once: whatever its path leads to later, the
-            // agent's files go into the one the user named.
+            // The folders are opened here, once: whatever their paths lead to later, the
+            // agent's files go into the one the user named, and come from those.
             let media = match media_dir
                 .map(|dir| client::folder_arg("--media-dir", &dir))
                 .transpose()
             {
                 Ok(media) => media,
+                Err(what) => return usage(what),
+            };
+            let send = match client::send_folders_arg(&send_dir) {
+                Ok(send) => send,
                 Err(what) => return usage(what),
             };
             // Speaks until its input ends. What goes wrong with `serve` meanwhile is
@@ -559,6 +612,7 @@ fn client_command(
                 from,
                 trust: trust(allow_unverified),
                 media,
+                send,
             }));
             // Standard input and output are read and written on threads of the
             // runtime that cannot be stopped. One still in a read (the input is open
@@ -712,6 +766,7 @@ mod tests {
                 from: Vec::new(),
                 allow_unverified: false,
                 media_dir: None,
+                send_dir: Vec::new(),
             })
         );
         // A folder for the user's files, and the command that takes one of them.
@@ -732,6 +787,48 @@ mod tests {
                 from: vec!["@ann:example.org".into()],
                 allow_unverified: false,
                 media_dir: Some("/srv/files".into()),
+                send_dir: Vec::new(),
+            })
+        );
+        // Folders to send files from (for them it takes no user), and the command that
+        // sends one.
+        assert_eq!(
+            parse(&[
+                "mcp",
+                "--room",
+                "Agents",
+                "--send-dir",
+                "/srv/out",
+                "--send-dir",
+                "charts"
+            ])
+            .command,
+            Some(Command::Mcp {
+                room: "Agents".into(),
+                name: None,
+                from: Vec::new(),
+                allow_unverified: false,
+                media_dir: None,
+                send_dir: vec!["/srv/out".into(), "charts".into()],
+            })
+        );
+        assert_eq!(
+            parse(&[
+                "send-file",
+                "--room",
+                "Agents",
+                "--caption",
+                "the chart",
+                "--reply-to",
+                "$event",
+                "chart.png"
+            ])
+            .command,
+            Some(Command::SendFile {
+                room: "Agents".into(),
+                caption: Some("the chart".into()),
+                reply_to: Some("$event".into()),
+                file: "chart.png".into(),
             })
         );
         assert_eq!(
@@ -773,6 +870,7 @@ mod tests {
                 from: vec!["@ann:example.org".into()],
                 allow_unverified: true,
                 media_dir: None,
+                send_dir: Vec::new(),
             })
         );
         assert!(matches!(
@@ -841,6 +939,10 @@ mod tests {
                 "/srv/files",
                 "$event",
             ],
+            // One file, in a room that is named.
+            &["send-file", "--room", "R"],
+            &["send-file", "a.txt"],
+            &["send-file", "--room", "R", "a.txt", "b.txt"],
             // There is no way to take one that is not verified.
             &[
                 "download",
@@ -887,6 +989,18 @@ mod tests {
                 "@alice:example.org",
                 "--media-dir",
                 "/home/alice/hidden",
+                "--send-dir",
+                "/home/alice/hidden",
+            ],
+            &[
+                "send-file",
+                "--room",
+                "Secret Garden",
+                "--caption",
+                "the launch codes",
+                "--reply-to",
+                "$launch",
+                "/home/alice/hidden/launch.txt",
             ],
             &[
                 "download",
@@ -916,6 +1030,7 @@ mod tests {
                 from: Vec::new(),
                 allow_unverified: false,
                 media_dir: None,
+                send_dir: Vec::new(),
             })
         );
     }
@@ -1207,6 +1322,35 @@ mod tests {
                 "/",
                 "event",
             ],
+            &[
+                "mcp",
+                "--room",
+                "Agents",
+                "--name",
+                "builder",
+                "--send-dir",
+                "/nowhere/files",
+            ],
+            &["send-file", "--room", "Agents", "/nowhere/a.txt"],
+            &["send-file", "--room", "Agents", "/"],
+            &["send-file", "--room", "Agents", "/dev/null"],
+            &["send-file", "--room", " ", "Cargo.toml"],
+            &[
+                "send-file",
+                "--room",
+                "Agents",
+                "--caption",
+                " ",
+                "Cargo.toml",
+            ],
+            &[
+                "send-file",
+                "--room",
+                "Agents",
+                "--reply-to",
+                "event",
+                "Cargo.toml",
+            ],
         ] {
             let command = parse(words).command.unwrap();
             assert_eq!(client_command(command, &paths, None), 2, "{words:?}");
@@ -1256,6 +1400,18 @@ mod tests {
         };
         assert_eq!(client_command(command, &paths, None), 3);
         assert_eq!(std::fs::read_dir(&files).unwrap().count(), 0);
+        // And `send-file` once it has read its file.
+        std::fs::write(files.join("a.txt"), b"a").unwrap();
+        std::fs::write(files.join(".env"), b"a").unwrap();
+        for (name, code) in [("a.txt", 3), (".env", 2)] {
+            let command = Command::SendFile {
+                room: "Agents".into(),
+                caption: None,
+                reply_to: None,
+                file: files.join(name),
+            };
+            assert_eq!(client_command(command, &paths, None), code, "{name}");
+        }
         let _ = std::fs::remove_dir_all(&files);
     }
 }

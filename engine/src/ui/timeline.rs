@@ -2631,9 +2631,18 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup: Option<Rect>) {
     // shows around them.
     let covered = super::image::background_covered(app);
     let pills = corner_pills(app, content, scroll);
+    let browser = app.platform().is_browser();
+    if browser && !covered {
+        let bounds = frame.area();
+        for (pill_rect, ..) in &pills {
+            super::push_overlay_cutout(&mut app.overlay_cutouts, bounds, *pill_rect);
+        }
+    }
     let overlays: Vec<Rect> = pills.iter().map(|pill| pill.0).chain(popup).collect();
-    // Check the whole picture/emote rectangle against overlays so a canvas never floats
-    // over a corner pill or completion list even if its top-left cell is uncovered.
+    // Check the whole picture/emote rectangle against overlays so an untransmitted Kitty
+    // image (or emote) never loses its data under a corner pill or completion list even
+    // if its top-left cell is uncovered. In the browser, `#avatars` clips around
+    // `overlay_cutouts` instead of dropping partially covered inline pictures.
     let rect_under_overlay = |area: Rect| overlays.iter().any(|overlay| overlay.intersects(area));
     let indent = INDENT.len() as u16;
     let last_visible = (top + height).min(rows.len());
@@ -2664,7 +2673,11 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup: Option<Rect>) {
                 skip: slot.row,
                 size: (slot.cols, slot.rows),
                 play_mark: msg.is_playable() && msg.state != SendState::Failed,
-                covered: covered || rect_under_overlay(pic_rect),
+                covered: if browser {
+                    covered
+                } else {
+                    covered || rect_under_overlay(pic_rect)
+                },
             };
             super::image::draw_inline(frame, &mut app.images, theme, inline);
         }

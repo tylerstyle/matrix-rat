@@ -1,0 +1,1 @@
+{"op": "upload", "room": "!r:example.org", "name": "chart.png", "bytes": 48213, "signature": "[builder] ", "caption": "[builder] the chart", "reply_to": "$e"}

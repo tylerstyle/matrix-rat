@@ -24,12 +24,13 @@ use std::time::Duration;
 
 use matrix_rat_engine::engine::{
     App, AudioEnd, BROWSER_SEND_LIMIT, ColorScheme, HeldEvents, InputEvent, Instant, KeyCode,
-    KeyEvent, KeyModifiers, MAX_SYNTAX_PACK_BYTES, MatrixEvent, MatrixHandle, MissedTickBehavior,
-    NothingHere, NotificationFailure, NotificationPermission, OsRequest, PageColors, Paths, Picked,
-    PictureKind, Platform, PlayerEvent, PlayerUpdate, PushSubscribeFailure, PushSubscription,
-    ReadyNotices, RecordUpdate, SecretStoreMode, Storage, StorageEstimate, SyncStatus, TextKind,
-    UpdateBanner, VideoEvent, VideoUpdate, WorkerOptions, Zeroizing, browser_login_offered, draw,
-    install_syntaxes, interval, set_browser_write_fenced, sleep_until, spawn_with, yield_turn,
+    KeyEvent, KeyModifiers, LineKind, MAX_SYNTAX_PACK_BYTES, MatrixEvent, MatrixHandle,
+    MissedTickBehavior, NothingHere, NotificationFailure, NotificationPermission, OsRequest,
+    PageColors, Paths, Picked, PictureKind, Platform, PlayerEvent, PlayerUpdate,
+    PushSubscribeFailure, PushSubscription, ReadyNotices, RecordUpdate, SecretStoreMode, Storage,
+    StorageEstimate, SyncStatus, TextKind, UpdateBanner, VideoEvent, VideoUpdate, WorkerOptions,
+    Zeroizing, browser_login_offered, draw, install_syntaxes, interval, set_browser_write_fenced,
+    sleep_until, spawn_with, yield_turn,
 };
 use ratzilla::CellSized;
 use ratzilla::DomBackend;
@@ -519,7 +520,7 @@ pub(crate) struct Shell {
     last_open_room: RefCell<Option<String>>,
     /// Active room ID tracked across ticks/events so room switches cancel pending IME re-reads.
     last_room_id: RefCell<Option<String>>,
-    /// Native HTML text field (`#field-text`, `#field-secret`) and Send button (`#field-send`).
+    /// Native HTML text field (`#field-text`, `#field-line`, `#field-secret`) and Send button (`#field-send`).
     field: field_dom::TextField,
     /// Browser picture avatar `<img>` overlay layer (`#avatars`).
     avatars: RefCell<avatars_dom::AvatarLayer>,
@@ -1549,7 +1550,7 @@ impl Shell {
         self.field.cancel_composition_state();
     }
 
-    /// Routes a `keydown` inside `#field-text` or `#field-secret` using the active text
+    /// Routes a `keydown` inside `#field-text`, `#field-line`, or `#field-secret` using the active text
     /// kind, composition state, post-`compositionend` Enter guard, key-bar latch, effective
     /// pointer modality, and hardware-keyboard tracker. Returns `(action, had_bar_modifier)`.
     pub(crate) fn route_field_key(
@@ -1559,7 +1560,10 @@ impl Shell {
     ) -> (FieldKeyAction, bool) {
         let mut latch = self.latch();
         let had_bar_modifier = latch.is_active();
-        let kind = self.field.active_kind().unwrap_or(TextKind::Line);
+        let kind = self
+            .field
+            .active_kind()
+            .unwrap_or(TextKind::Line(LineKind::Identifier));
         let (completion_open, phone_enter_sends) =
             self.app.try_borrow().map_or((false, false), |app| {
                 (app.completion_open(), app.phone_enter_sends())
@@ -1582,7 +1586,7 @@ impl Shell {
         (action, had_bar_modifier)
     }
 
-    /// Handles a `beforeinput` event inside `#field-text` or `#field-secret`: joins
+    /// Handles a `beforeinput` event inside `#field-text`, `#field-line`, or `#field-secret`: joins
     /// step 14's Ctrl/Alt latch and turns soft-keyboard line breaks into `Submit` on
     /// single-line / secret fields (or `Enter` to accept an open completion popup).
     /// Returns `(action, had_bar_modifier)`.
@@ -1593,7 +1597,10 @@ impl Shell {
     ) -> (BeforeInputAction, bool) {
         let mut latch = self.latch();
         let had_bar_modifier = latch.is_active();
-        let kind = self.field.active_kind().unwrap_or(TextKind::Line);
+        let kind = self
+            .field
+            .active_kind()
+            .unwrap_or(TextKind::Line(LineKind::Identifier));
         let (completion_open, phone_enter_sends) =
             self.app.try_borrow().map_or((false, false), |app| {
                 (app.completion_open(), app.phone_enter_sends())
@@ -2449,7 +2456,12 @@ impl Shell {
             &mut self.cursor_el.borrow_mut(),
             terminal.backend().visible_cursor_element(),
         );
-        self.avatars.borrow_mut().sync(&mut app);
+        {
+            let mut avatars = self.avatars.borrow_mut();
+            avatars.sync(&mut app);
+            let screen = self.told.get().map_or((0, 0), |s| (s.width, s.height));
+            avatars.sync_clip(app.overlay_cutouts(), screen, cell_size, viewport_px);
+        }
         self.backdrop.borrow_mut().sync(app.backdrop_dim());
         self.jumbo.borrow_mut().sync(app.jumbo_placements());
         let viewer_open = app.viewer_open();
@@ -3265,7 +3277,7 @@ impl Shell {
         }
     }
 
-    /// After `#field-text` or `#field-secret` lost the focus: the keyboard goes away, and
+    /// After `#field-text`, `#field-line`, or `#field-secret` lost the focus: the keyboard goes away, and
     /// the pin is checked again once it has settled ([`viewport::SETTLE_AFTER_BLUR_MS`])
     /// rather than at the next beat only. Each timer holds the shell weakly, runs once and
     /// does nothing after the shell stopped.

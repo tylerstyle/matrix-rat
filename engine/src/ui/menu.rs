@@ -46,7 +46,7 @@ pub(super) fn draw_quick_react_pill(
     let Some(rect) = Menu::place_quick_react(area, slots.len(), anchor, menu_rect) else {
         return false;
     };
-    super::image::occlude_browser_overlays(frame, app, rect);
+    super::add_overlay_cutout(frame, app, rect);
     super::undim_backdrop(app, rect);
     clear_left_wide_glyph(frame, area, rect);
     let theme = &app.theme;
@@ -117,8 +117,9 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut Menu) {
         menu.quick_react_shown = false;
         return;
     };
-    // The pictures under the box go (their letter tiles come back); the rest stay.
-    super::image::occlude_browser_overlays(frame, app, rect);
+    // In the browser, `#avatars` clips around the box instead of dropping partially covered
+    // pictures; in the terminal `background_covered` already holds untransmitted images back.
+    super::add_overlay_cutout(frame, app, rect);
     super::undim_backdrop(app, rect);
     clear_left_wide_glyph(frame, area, rect);
     let theme = app.theme.clone();
