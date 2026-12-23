@@ -5916,18 +5916,30 @@ fn token_rejected(err: &matrix_sdk_ui::sync_service::Error) -> Option<bool> {
     // server turns the refresh down too, the sync ends with the refresh's error. What
     // counts as turned down is the SDK's own rule (`RefreshTokenError::session_rejection`,
     // which also picks the data it tells as the session change): a 401 "unknown token"
-    // says soft or not as a sync's would, an OAuth `invalid_grant` is a hard one. A
-    // refresh that just failed (a 502, no network, another OAuth error) is none.
+    // says soft or not as a sync's would, an OAuth `invalid_grant` is a hard one. One
+    // more is ours, below: a 403 "forbidden". A refresh that just failed (a 502, no
+    // network, another OAuth error) is none.
     if let matrix_sdk::Error::Http(http) = err
         && let HttpError::RefreshToken(refresh) = http.as_ref()
     {
         return match refresh {
             RefreshTokenError::MatrixAuth(refused) => {
                 let answer = refused.as_client_api_error()?;
-                let ErrorKind::UnknownToken(data) = refused.client_api_error_kind()? else {
-                    return None;
-                };
-                (answer.status_code.as_u16() == 401).then_some(data.soft_logout)
+                match (
+                    answer.status_code.as_u16(),
+                    refused.client_api_error_kind()?,
+                ) {
+                    (401, ErrorKind::UnknownToken(data)) => Some(data.soft_logout),
+                    // What Synapse and Tuwunel say of a refresh token that was used
+                    // before (a profile put back from an older copy, or a program killed
+                    // before it had the new one) or that expired. The SDK takes it for a
+                    // refresh that failed and tells no session change, so the sync was
+                    // tried again for ever, "offline", with no way to log in. The server
+                    // does not say that the device is gone: soft, so that the device and
+                    // its store stay.
+                    (403, ErrorKind::Forbidden) => Some(true),
+                    _ => None,
+                }
             }
             RefreshTokenError::OAuth(refused) => matches!(
                 refused.as_ref(),
@@ -6627,6 +6639,29 @@ mod tests {
             )))),
             None,
             "a 401 only, as the SDK has it"
+        );
+        // A refresh token used before, as Synapse and Tuwunel answer it: soft, the device
+        // may still be there. A 403 of something in between (a proxy) is not Matrix's.
+        assert_eq!(
+            token_rejected(&rooms(refresh(refused(
+                StatusCode::FORBIDDEN,
+                ErrorKind::Forbidden
+            )))),
+            Some(true)
+        );
+        assert_eq!(
+            token_rejected(&keys(refresh(refused(
+                StatusCode::FORBIDDEN,
+                ErrorKind::Forbidden
+            )))),
+            Some(true)
+        );
+        assert_eq!(
+            token_rejected(&rooms(refresh(refused(
+                StatusCode::FORBIDDEN,
+                ErrorKind::Unknown
+            )))),
+            None
         );
         // An OAuth refresh the server turned down (`invalid_grant`) is a hard logout, as
         // the SDK tells it; any other OAuth failure is none.
@@ -9067,6 +9102,9 @@ mod tests {
         /// Syncs asked from no position (a fresh start of a sync session) once the server
         /// has failed on a position.
         fresh_syncs: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        /// Logins get a refresh token too, and every refresh is answered as one with a
+        /// token used before: 403 `M_FORBIDDEN`.
+        refuse_refresh: std::sync::Arc<std::sync::atomic::AtomicBool>,
         task: tokio::task::JoinHandle<()>,
     }
 
@@ -9106,6 +9144,7 @@ mod tests {
             let fail_pos = Arc::new(AtomicBool::new(false));
             let fresh_syncs = Arc::new(AtomicUsize::new(0));
             let pos_failures = Arc::new(AtomicUsize::new(0));
+            let refuse_refresh = Arc::new(AtomicBool::new(false));
 
             let es = expire_soft.clone();
             let eh = expire_hard.clone();
@@ -9119,6 +9158,7 @@ mod tests {
             let failing_pos = fail_pos.clone();
             let fresh = fresh_syncs.clone();
             let pos_failed = pos_failures.clone();
+            let used_refresh = refuse_refresh.clone();
             let task = tokio::spawn(async move {
                 loop {
                     let Ok((mut stream, _)) = listener.accept().await else {
@@ -9138,6 +9178,7 @@ mod tests {
                     let failing_pos = failing_pos.clone();
                     let fresh = fresh.clone();
                     let pos_failed = pos_failed.clone();
+                    let used_refresh = used_refresh.clone();
                     tokio::spawn(async move {
                         let mut buf = vec![0u8; 8192];
                         let n = stream.read(&mut buf).await.unwrap_or(0);
@@ -9184,11 +9225,23 @@ mod tests {
                             } else {
                                 "SOFTDEV1"
                             };
+                            let refresh = if used_refresh.load(Ordering::SeqCst) {
+                                format!(r#","refresh_token":"ref_{count}","expires_in_ms":60000"#)
+                            } else {
+                                String::new()
+                            };
                             (
                                 "200 OK",
                                 format!(
-                                    r#"{{"user_id":"@alice:localhost","device_id":"{dev}","access_token":"tok_{count}"}}"#
+                                    r#"{{"user_id":"@alice:localhost","device_id":"{dev}","access_token":"tok_{count}"{refresh}}}"#
                                 ),
+                            )
+                        } else if path == "/_matrix/client/v3/refresh"
+                            && used_refresh.load(Ordering::SeqCst)
+                        {
+                            (
+                                "403 Forbidden",
+                                r#"{"errcode":"M_FORBIDDEN","error":"refresh token isn't valid anymore"}"#.to_owned(),
                             )
                         } else if path.contains("sync") {
                             counted.fetch_add(1, Ordering::SeqCst);
@@ -9277,6 +9330,7 @@ mod tests {
                 fail_sends,
                 fail_pos,
                 fresh_syncs,
+                refuse_refresh,
                 task,
             }
         }
@@ -10357,6 +10411,82 @@ mod tests {
 
         handle.send(MatrixCmd::Shutdown);
         let _ = tokio::time::timeout(Duration::from_secs(10), drain).await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The server turns the refresh token down as used before (403 `M_FORBIDDEN`, as
+    /// Synapse and Tuwunel say it; seen with a profile put back from an older copy,
+    /// GitHub issue 8): the login form comes, for this device and with its store kept,
+    /// and a login goes on with both. It stayed "offline" for ever.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refresh_token_used_before_asks_to_log_in_again_on_this_device() {
+        use std::sync::atomic::Ordering;
+
+        let server = MockMatrixServer::start(false).await;
+        server.refuse_refresh.store(true, Ordering::SeqCst);
+        let root =
+            std::env::temp_dir().join(format!("matrix-rat-used-refresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = Paths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            log_dir: root.join("log"),
+            runtime_dir: root.join("run"),
+            profile: "usedrefresh".into(),
+        };
+        paths.create_dirs().unwrap();
+        let (handle, mut events) =
+            spawn_with(paths.clone(), WorkerOptions::agent(SecretStoreMode::File));
+        assert!(matches!(
+            events.recv().await.unwrap(),
+            MatrixEvent::NeedLogin { .. }
+        ));
+        handle.send(MatrixCmd::LoginPassword {
+            homeserver: server.base_url.clone(),
+            username: "alice".into(),
+            password: String::from("pw").into(),
+        });
+        let synced = async |events: &mut crate::matrix::MatrixEventRx| {
+            tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    match events.recv().await.expect("worker stopped") {
+                        MatrixEvent::LoginFailed(e) | MatrixEvent::Error(e) => panic!("{e}"),
+                        MatrixEvent::Sync(SyncStatus::Synced) => return,
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("no sync");
+        };
+        synced(&mut events).await;
+
+        // The access token runs out; the refresh after it is refused.
+        server.expire_soft.store(true, Ordering::SeqCst);
+        let target = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                match events.recv().await.expect("worker stopped") {
+                    MatrixEvent::NeedReauth { target, .. } => return target,
+                    MatrixEvent::NeedLogin { reason } => {
+                        panic!("the device must be kept: {reason:?}")
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("no login was asked for");
+        assert_eq!(target.device_id, "SOFTDEV1");
+        assert!(paths.store_dir().exists());
+
+        handle.send(MatrixCmd::ReauthPassword {
+            password: String::from("pw").into(),
+        });
+        synced(&mut events).await;
+        assert!(!paths.data_dir.join("store.previous.1").exists());
+
+        handle.send(MatrixCmd::Shutdown);
+        while events.recv().await.is_some() {}
         let _ = std::fs::remove_dir_all(&root);
     }
 
