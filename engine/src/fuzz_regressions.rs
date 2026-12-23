@@ -206,8 +206,8 @@ fn a_wide_syllable_beside_a_letter_without_a_width_is_one_row() {
     replay_case("rich_plain", "hangul-four-cells-beside-none");
 }
 
-/// Found by the fuzzer: syntect never came back from one line of 34 characters (vendored
-/// and patched since, engine/vendor/syntect).
+/// Found by the fuzzer: syntect never came back from one short line (vendored and
+/// patched since, engine/vendor/syntect).
 #[test]
 fn a_scala_line_that_sent_the_grammar_in_circles_is_coloured_in_time() {
     replay_case("highlight", "scala-grammar-in-circles");

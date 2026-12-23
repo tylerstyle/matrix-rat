@@ -15,8 +15,8 @@ function in `highlight.rs`, and point `web/tools/post_build.py` at the registry 
 - **What:** After 250 matches in a row that did not move the parser on, it goes on by one character, as it already did
   for a push followed by a pop. `parse_line_until` asks a closure after every match whether time is up, and returns
   `ParsingError::TimeLimitExceeded`; `parse_line` is the same without a limit.
-- **Why:** A line of about 35 characters in a `scala` code block kept `parse_line` going forever, and with it the
-  thread that draws the app: anyone in a room could freeze it with one message.
+- **Why:** The line `:m@?` in a `scala` code block kept `parse_line` going forever, and with it the thread that
+  draws the app: anyone in a room could freeze it with one message.
 
 ## 2. Less in the package
 - **Files:** `Cargo.toml`, `src/dumps.rs`, `assets/`

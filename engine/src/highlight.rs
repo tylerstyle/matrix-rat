@@ -909,8 +909,7 @@ mod tests {
     #[test]
     fn a_grammar_that_goes_in_circles_moves_on() {
         let syntaxes = loaded_syntaxes().expect("the built-in grammars");
-        let circles = "'\u{f}exp,!c \u{3},vm2 fdt:bm@\0\0\0??????";
-        let lines = [circles.to_owned(), "// a comment".to_owned()];
+        let lines = [":m@?".to_owned(), "// a comment".to_owned()];
         let asked = std::cell::Cell::new(0usize);
         let mut state = ParseState::new(syntax_for(syntaxes, "scala").expect("scala"));
         for line in &lines {
