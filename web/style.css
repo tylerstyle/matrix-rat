@@ -733,7 +733,7 @@ body {
   justify-content: safe center;
   padding: 16px;
   text-align: center;
-  background: color-mix(in srgb, var(--mr-bg) 94%, transparent);
+  background: var(--mr-bg);
 }
 #overlay[hidden] {
   display: none;
