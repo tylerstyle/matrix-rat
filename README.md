@@ -217,6 +217,8 @@ You need an existing Matrix account; matrix-rat does not register new ones.
 
 1. **Start it:** `matrix-rat` (or open the browser app). Enter your homeserver (for example `matrix.org`), then log in
    with your password, or choose **Log in with browser** for servers with single sign-on.
+   With another device at hand that is logged in, **Log in with a QR code** needs neither
+   a password nor a recovery key (see below).
 2. **Unlock your history:** if you use encryption elsewhere, matrix-rat asks for your
    **recovery key** (or recovery passphrase), at the first pause in your typing, so that
    nothing you type ends up in it. Entering it also verifies this device. No key
@@ -226,6 +228,22 @@ You need an existing Matrix account; matrix-rat does not register new ones.
    offered one once, after login ("Not now" puts the offer away for that login; it is
    in **Settings → Key backup** any time).
 3. **Chat:** pick a room with the mouse or `Ctrl-K`, type, press `Enter`.
+
+**Log in with a QR code** (the terminal app; the browser app does not have it yet): enter
+your homeserver and choose it, and matrix-rat shows a QR code. Scan it with a device that
+is logged in and verified (in Element X: "Link new device" in its settings). That device
+shows two digits: type them into matrix-rat. Then approve the login on the other device;
+if its page shows a code to compare, or asks for one, matrix-rat shows it as well. After that
+matrix-rat is logged in as a new, verified device with all your keys, so there is no
+second step, and older messages come from your key backup. It needs a server with a login
+service (OAuth) that lets a device show such a code before it is logged in; matrix-rat asks
+the server when you choose it and says if it does not. A code works for a few minutes. On
+a server that counts requests (Continuwuity by default takes 30 a minute) have the other
+device ready before you make the code. `Esc` stops it at any step: nothing is left behind,
+and a device the server had let in already is logged out again. Where that could not be
+done, matrix-rat says that a new device may be left, which you can sign out in the list of
+sessions on the other device. An earlier login in the same profile stays as it is until
+the new one is complete.
 
 `F1` shows every key, `F2` opens the settings, `Ctrl-P` finds any command by name.
 
@@ -502,7 +520,9 @@ The palette (`Ctrl-P`) offers the same while a room warns.
   because nobody was there to get the keys. Turned on, your homeserver holds a stored
   device that receives them, locked with a key only your recovery key opens. Log in
   again, enter your recovery key, and matrix-rat fetches what waited; messages in rooms
-  that are open already turn readable without a restart. Turning it on asks for your
+  that are open already turn readable without a restart. (A device that logged in with a
+  QR code, or was verified by emoji, never had the recovery key: enter it here, under
+  **Catch messages**, to fetch what waited.) Turning it on asks for your
   recovery key once (right after you made a new one it is offered without typing). It
   holds for your account, on every device: any app that knows it takes part, and it is
   turned off for all of them in the same place. It needs recovery to be set up, a
@@ -745,6 +765,10 @@ There is no command that lists or removes profiles; a profile is its two folders
   part (its `session.json` names it; with `secret_store = "file"`, or `"auto"` while
   it keeps the key in the file, no entry is taken over, and the old one stays as it
   is).
+  While a login with a QR code is under way, its store is in `store.login` beside
+  `store`: it takes that place once the login is complete, and is deleted if it is not.
+  One that was left (matrix-rat was killed in the middle) is never opened; the next login
+  with a QR code or a logout deletes it.
   The browser app keeps them too, in the page's storage (`localStorage`): up to 20, as
   `mr.previous.<n>.session` (the session, without its tokens) and
   `mr.previous.<n>.passphrase` (the key of its stores in IndexedDB), though it has no
@@ -1302,6 +1326,14 @@ There is no command that lists or removes profiles; a profile is its two folders
   `https` ones and warns if it is not at the server you log in at. The code is black on white
   whatever the theme (without colours: the terminal's own two, reversed as needed).
   Neither code, digits nor address go into the log.
+- **The QR code on matrix-rat's own login screen decides whose account you get:** whoever
+  scans it logs this app in to *their* account. Let only a device of your own scan it. The
+  digits you type tie the login to the device in your hand; if they do not fit, nothing is
+  logged in, and matrix-rat says that somebody else may have scanned the code. The other
+  device also names the server to log in at: matrix-rat takes only `https` addresses (plain
+  `http` only for a server on this machine that you typed yourself). Your keys come over a
+  channel that only the two devices can read, and go straight into this app's encrypted
+  store. Neither code, digits nor the code to compare go into the log.
 - **What "Share past messages" sends:** the keys this device has, or finds in the key backup,
   for messages that were written while the room's history was open to new members, in an
   encrypted file that only the person's own verified devices can open (someone without
