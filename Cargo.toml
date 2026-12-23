@@ -29,7 +29,9 @@ members = [".", "engine", "web"]
 default-members = [".", "engine"]
 # The fuzzers (fuzz/, cargo-fuzz) are a workspace of their own with their own Cargo.lock:
 # libFuzzer and its build are not in this lock, `cargo deny` or the gate.
-exclude = ["fuzz"]
+# syntect is a patched copy of a release (engine/vendor/syntect/PATCHES.md), kept as it came:
+# not held to our lints.
+exclude = ["fuzz", "engine/vendor/syntect"]
 resolver = "3"
 
 # One version for every crate: the engine reports its own (`doctor`, `mcp`), which must

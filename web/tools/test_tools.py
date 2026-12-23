@@ -2566,9 +2566,7 @@ async function runLoaderCatch(err) {
             self.assertIn("syntaxes meta SRI mismatch", joined)
             self.assertIn("sw.js ON_DEMAND SRI mismatch", joined)
 
-    def test_resolve_syntaxes_packdump_finds_real_locked_syntect_asset(self) -> None:
-        if shutil.which("cargo") is None:
-            self.skipTest("cargo not in PATH")
+    def test_resolve_syntaxes_packdump_finds_the_vendored_grammars(self) -> None:
         data = post_build.resolve_syntaxes_packdump(REPO_ROOT, {})
         self.assertGreater(len(data), 200_000)
 

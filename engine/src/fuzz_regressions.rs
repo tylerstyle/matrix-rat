@@ -199,6 +199,20 @@ fn a_body_of_64k_geo_candidates_is_read_in_time() {
     replay_case("rich_plain", "geo-semicolons-64k");
 }
 
+/// Found by the fuzzer: the check counted a letter without a width beside one of four
+/// cells, which cannot be split, as a second one (fuzzing.rs).
+#[test]
+fn a_wide_syllable_beside_a_letter_without_a_width_is_one_row() {
+    replay_case("rich_plain", "hangul-four-cells-beside-none");
+}
+
+/// Found by the fuzzer: syntect never came back from one line of 34 characters (vendored
+/// and patched since, engine/vendor/syntect).
+#[test]
+fn a_scala_line_that_sent_the_grammar_in_circles_is_coloured_in_time() {
+    replay_case("highlight", "scala-grammar-in-circles");
+}
+
 /// C2-3: our width was not the one ratatui draws in (text.rs).
 #[test]
 fn arabic_lam_alef_takes_the_cells_ratatui_draws() {
