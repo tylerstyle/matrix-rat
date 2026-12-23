@@ -437,6 +437,9 @@ pub(crate) enum Work {
     SyntaxesLoaded,
 }
 
+/// The open room's ID in `sessionStorage`: this tab's alone, gone with it.
+const OPEN_ROOM_KEY: &str = "mr.open_room";
+
 /// What the app asked for during a piece of work, carried out once it is no longer
 /// borrowed.
 #[derive(Default)]
@@ -695,6 +698,9 @@ impl Shell {
             app.add_demo_space();
         } else {
             app.set_config_stored(true);
+            if let Some(room_id) = dom::session_get(OPEN_ROOM_KEY) {
+                app.set_reopen_room(room_id);
+            }
             // Read when a session is up: whose list it is must be known first.
             app.set_saved_stored(true);
             let (crash_note, remove_corrupt) = page::classify_stored_crash_note(dom::local_get(
@@ -2004,6 +2010,10 @@ impl Shell {
 
     /// Tears down session-owned DOM and media resources when a session ends at `event`.
     fn on_session_ended(self: &Rc<Self>, event: &MatrixEvent) {
+        if matches!(event, MatrixEvent::LoggedOut) {
+            // Also where no room was open since the page was loaded.
+            dom::session_remove(OPEN_ROOM_KEY);
+        }
         // What was being written, unless the worker stopped the page.
         crate::written::on_session_end(event);
         // Sound, video, and any active recording belonged to the session.
@@ -3172,20 +3182,27 @@ impl Shell {
         if let Some(ready) = effects.notices {
             notify_dom::deliver(self, ready);
         }
-        let opened_now = self
-            .last_open_room
-            .try_borrow_mut()
-            .ok()
-            .and_then(|mut prev| {
-                if *prev != effects.open_room {
-                    *prev = effects.open_room.clone();
-                    effects.open_room
-                } else {
-                    None
+        let changed = self.last_open_room.try_borrow_mut().is_ok_and(|mut prev| {
+            let changed = *prev != effects.open_room;
+            if changed {
+                prev.clone_from(&effects.open_room);
+            }
+            changed
+        });
+        if changed {
+            // A reload opens it again. No room any more (the chat closed, logged out):
+            // forgotten. Before the first list there is no change, so it stays.
+            if !self.demo {
+                match &effects.open_room {
+                    Some(room_id) => {
+                        dom::session_set(OPEN_ROOM_KEY, room_id);
+                    }
+                    None => dom::session_remove(OPEN_ROOM_KEY),
                 }
-            });
-        if let Some(room_id) = opened_now {
-            notify_dom::close_room_notifications(self, &room_id);
+            }
+            if let Some(room_id) = effects.open_room {
+                notify_dom::close_room_notifications(self, &room_id);
+            }
         }
         if let Some(text) = effects.copy {
             let weak = Rc::downgrade(self);
