@@ -771,6 +771,9 @@ impl App {
                         | SettingSubview::Picture { .. }
                         | SettingSubview::Addresses { .. }
                         | SettingSubview::JoinRule { .. }
+                        | SettingSubview::JoinSpaces { .. }
+                        | SettingSubview::GuestAccess { .. }
+                        | SettingSubview::ListConfirm { .. }
                         | SettingSubview::History { .. }
                         | SettingSubview::Permissions { .. }
                         | SettingSubview::UpgradeConfirm { .. } => None,

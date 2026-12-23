@@ -35,6 +35,7 @@ use matrix_sdk_ui::spaces::SpaceService;
 use tokio::sync::{Notify, watch};
 
 use super::MatrixEvent;
+use super::access::{KnownRules, RoomAllow, RoomGuestAccess};
 use super::spaces::{SpaceDetails, SpaceEdit};
 use crate::model::RoomPower;
 use crate::rt::{self, JoinHandle};
@@ -181,10 +182,29 @@ pub enum ManageCmd {
         user_id: String,
         reason: Option<String>,
     },
-    /// Change `m.room.join_rules`.
+    /// Change `m.room.join_rules`. Of its list of spaces, only what the user added and
+    /// removed: the rest is the room's as the server has it.
     SetJoinRule {
         room_id: String,
         rule: RoomJoinRule,
+        add: Vec<String>,
+        remove: Vec<String>,
+    },
+    /// Change `m.room.guest_access`.
+    SetGuestAccess {
+        room_id: String,
+        access: RoomGuestAccess,
+    },
+    /// List the room in the homeserver's public directory, or take it out.
+    SetListed {
+        room_id: String,
+        listed: bool,
+    },
+    /// Ask the server for what the sync does not bring: whether the room is in the public
+    /// directory, and guest access. Answered with [`ManageEvent::Access`].
+    Access {
+        request: u64,
+        room_id: String,
     },
     /// Change `m.room.history_visibility`.
     SetHistoryVisibility {
@@ -297,6 +317,9 @@ impl ManageCmd {
             Self::DeclineKnock { .. } => "DeclineKnock",
             Self::BanKnock { .. } => "BanKnock",
             Self::SetJoinRule { .. } => "SetJoinRule",
+            Self::SetGuestAccess { .. } => "SetGuestAccess",
+            Self::SetListed { .. } => "SetListed",
+            Self::Access { .. } => "Access",
             Self::SetHistoryVisibility { .. } => "SetHistoryVisibility",
             Self::EnableEncryption { .. } => "EnableEncryption",
             Self::SetRoomAvatar { .. } => "SetRoomAvatar",
@@ -373,7 +396,21 @@ impl ManageCmd {
                 Some(format!("via {} servers", via.len())),
                 reason(r),
             ],
-            Self::SetJoinRule { room_id, rule } => vec![room(room_id), Some(format!("{rule:?}"))],
+            Self::SetJoinRule {
+                room_id,
+                rule,
+                add,
+                remove,
+            } => vec![
+                room(room_id),
+                Some(format!("{rule:?}")),
+                Some(format!("add: {}", add.len())),
+                Some(format!("remove: {}", remove.len())),
+            ],
+            Self::SetGuestAccess { room_id, access } => {
+                vec![room(room_id), Some(format!("{access:?}"))]
+            }
+            Self::SetListed { room_id, listed } => vec![room(room_id), Some(listed.to_string())],
             Self::SetHistoryVisibility {
                 room_id,
                 visibility,
@@ -403,7 +440,9 @@ impl ManageCmd {
                 room(child_id),
                 Some(format!("{edit:?}")),
             ],
-            Self::FollowTombstone { request, room_id } | Self::Upgrade { request, room_id } => {
+            Self::FollowTombstone { request, room_id }
+            | Self::Upgrade { request, room_id }
+            | Self::Access { request, room_id } => {
                 vec![Some(format!("request {request}")), room(room_id)]
             }
         };
@@ -430,6 +469,9 @@ pub enum Change {
     Notify,
     JoinRule,
     HistoryVisibility,
+    GuestAccess(RoomGuestAccess),
+    /// Listed in the public directory, or no longer.
+    Listed(bool),
     EnableEncryption,
     RoomAvatar,
     RemoveRoomAvatar,
@@ -464,6 +506,14 @@ pub enum ManageEvent {
     },
     /// The room whose info is watched is one we are no longer in: left, or removed.
     Gone { room_id: String },
+    /// Whether the room is in the public directory, and guest access, or for each why
+    /// that is not known.
+    Access {
+        request: u64,
+        room_id: String,
+        listed: Result<bool, String>,
+        guests: Result<RoomGuestAccess, String>,
+    },
     Preview {
         request: u64,
         result: Result<Box<super::directory::RoomPreview>, String>,
@@ -503,6 +553,17 @@ impl std::fmt::Debug for ManageEvent {
                 Err(_) => f.write_str("Info(failed)"),
             },
             Self::Gone { .. } => f.write_str("Gone"),
+            Self::Access {
+                request,
+                listed,
+                guests,
+                ..
+            } => write!(
+                f,
+                "Access(request {request}, listed ok: {}, guests ok: {})",
+                listed.is_ok(),
+                guests.is_ok()
+            ),
             Self::Preview { request, result } => {
                 write!(f, "Preview(request {request}, ok: {})", result.is_ok())
             }
@@ -613,27 +674,41 @@ pub enum RoomJoinRule {
 }
 
 impl RoomJoinRule {
-    pub const EDITABLE: [Self; 3] = [Self::Invite, Self::Knock, Self::Public];
+    pub const EDITABLE: [Self; 5] = [
+        Self::Invite,
+        Self::Knock,
+        Self::Public,
+        Self::Restricted,
+        Self::KnockRestricted,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Invite => "Invite only",
             Self::Knock => "Knock to join",
             Self::Public => "Anyone (public)",
-            Self::Restricted => "Restricted",
-            Self::KnockRestricted => "Knock (restricted)",
+            Self::Restricted => "Members of a space",
+            Self::KnockRestricted => "Space members or knock",
             Self::Private => "Private",
             Self::Custom => "Custom",
         }
     }
 
-    pub fn to_ruma(self) -> Option<JoinRule> {
+    /// Its name in `m.room.join_rules`; `None` for one that is not set here.
+    pub(super) fn name(self) -> Option<&'static str> {
         match self {
-            Self::Invite => Some(JoinRule::Invite),
-            Self::Knock => Some(JoinRule::Knock),
-            Self::Public => Some(JoinRule::Public),
-            Self::Restricted | Self::KnockRestricted | Self::Private | Self::Custom => None,
+            Self::Invite => Some("invite"),
+            Self::Knock => Some("knock"),
+            Self::Public => Some("public"),
+            Self::Restricted => Some("restricted"),
+            Self::KnockRestricted => Some("knock_restricted"),
+            Self::Private | Self::Custom => None,
         }
+    }
+
+    /// Whether the members of some spaces may join, which the rule then has to name.
+    pub fn through_spaces(self) -> bool {
+        matches!(self, Self::Restricted | Self::KnockRestricted)
     }
 }
 
@@ -708,6 +783,7 @@ impl From<HistoryVisibility> for RoomHistory {
 pub struct RoomSettingsPower {
     pub can_join_rule: bool,
     pub can_history: bool,
+    pub can_guests: bool,
     pub can_encrypt: bool,
     pub can_avatar: bool,
     pub can_aliases: bool,
@@ -722,6 +798,7 @@ impl RoomSettingsPower {
         Self {
             can_join_rule: can(StateEventType::RoomJoinRules),
             can_history: can(StateEventType::RoomHistoryVisibility),
+            can_guests: can(StateEventType::RoomGuestAccess),
             can_encrypt: can(StateEventType::RoomEncryption),
             can_avatar: can(StateEventType::RoomAvatar),
             can_aliases: can(StateEventType::RoomCanonicalAlias),
@@ -831,6 +908,12 @@ pub struct RoomDetails {
     /// `None` for rooms we are not in.
     pub notify: Option<NotifyLevel>,
     pub join_rule: Option<RoomJoinRule>,
+    /// The spaces whose members the join rule lets in (or let in: a rule that does not
+    /// use the list may keep it).
+    pub allow: RoomAllow,
+    /// Which of the later rules the room's version knows; `None` for a version that is not
+    /// known.
+    pub known_rules: Option<KnownRules>,
     pub history_visibility: Option<RoomHistory>,
     pub canonical_alias: Option<String>,
     pub alt_aliases: Vec<String>,
@@ -880,11 +963,12 @@ impl std::fmt::Debug for RoomDetails {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "RoomDetails({} members, {} knocks, {} local_aliases, {} spaces, {} image_packs, retention: {:?}, avatar: {}, loading: {}, space: {:?})",
+            "RoomDetails({} members, {} knocks, {} local_aliases, {} spaces, {:?}, {} image_packs, retention: {:?}, avatar: {}, loading: {}, space: {:?})",
             self.members.len(),
             self.knock_requests.len(),
             self.local_aliases.len(),
             self.in_spaces.len(),
+            self.allow,
             self.image_packs.len(),
             self.retention,
             self.avatar_url.is_some(),
@@ -1575,16 +1659,42 @@ impl Manager {
                     },
                 );
             }
-            ManageCmd::SetJoinRule { room_id, rule } => {
-                self.spawn_setting(room_id, Change::JoinRule, move |_, room| async move {
-                    let target = rule
-                        .to_ruma()
-                        .ok_or_else(|| "That join rule cannot be edited here.".to_owned())?;
-                    room.privacy_settings()
-                        .update_join_rule(target)
-                        .await
-                        .map_err(|err| failed("update who can join", &err))
+            ManageCmd::SetJoinRule {
+                room_id,
+                rule,
+                add,
+                remove,
+            } => {
+                self.spawn_setting(room_id, Change::JoinRule, move |client, room| async move {
+                    super::access::set_join_rule(&client, &room, rule, &add, &remove).await
                 });
+            }
+            ManageCmd::SetGuestAccess { room_id, access } => {
+                self.spawn_setting(
+                    room_id,
+                    Change::GuestAccess(access),
+                    move |_, room| async move {
+                        super::access::set_guest_access(&room, access).await
+                    },
+                );
+            }
+            ManageCmd::SetListed { room_id, listed } => {
+                self.spawn_setting(room_id, Change::Listed(listed), move |_, room| async move {
+                    super::access::set_listed(&room, listed).await
+                });
+            }
+            ManageCmd::Access { request, room_id } => {
+                let room_fail = room_id.clone();
+                self.spawn_guarded_task(
+                    "manage::access",
+                    super::access::answer(client, self.events.clone(), request, room_id),
+                    ManageEvent::Access {
+                        request,
+                        room_id: room_fail,
+                        listed: Err("Could not look this up in the public directory.".to_owned()),
+                        guests: Err("Could not read guest access.".to_owned()),
+                    },
+                );
             }
             ManageCmd::SetHistoryVisibility {
                 room_id,
@@ -2150,6 +2260,8 @@ fn too_slow(mut fallback: ManageEvent) -> ManageEvent {
         | ManageEvent::SpaceEdited { result, .. } => result.as_mut().err(),
         ManageEvent::Info { result, .. } => result.as_mut().err(),
         ManageEvent::Preview { result, .. } => result.as_mut().err(),
+        // Its requests have limits of their own, far shorter than the budget.
+        ManageEvent::Access { .. } => None,
         ManageEvent::NoDirectChat { .. } | ManageEvent::Gone { .. } => None,
     };
     if let Some(text) = text {
@@ -2961,6 +3073,7 @@ async fn head(
         low_priority: room.is_low_priority(),
         notify,
         join_rule: room.join_rule().map(RoomJoinRule::from),
+        known_rules: room.version().as_ref().and_then(KnownRules::of),
         history_visibility: joined.then(|| RoomHistory::from(room.history_visibility_or_default())),
         canonical_alias,
         alt_aliases,
@@ -3315,6 +3428,7 @@ async fn watch(
         current.local_aliases = local_aliases.clone();
         current.local_aliases_error = local_aliases_error.clone();
         if joined {
+            current.allow = super::access::allowed(&client, &room, &left).await;
             current.in_spaces =
                 joined_ancestor_space_names(&client, &space_service, room.room_id(), &left).await;
             current.image_packs = rt::timeout(
@@ -5304,9 +5418,7 @@ pub(super) mod tests {
         assert_eq!(RoomJoinRule::from(JoinRule::Invite), RoomJoinRule::Invite);
         assert_eq!(RoomJoinRule::from(JoinRule::Knock), RoomJoinRule::Knock);
         assert_eq!(RoomJoinRule::from(JoinRule::Public), RoomJoinRule::Public);
-        assert!(RoomJoinRule::Restricted.to_ruma().is_none());
-        assert!(RoomJoinRule::KnockRestricted.to_ruma().is_none());
-        assert!(RoomJoinRule::Private.to_ruma().is_none());
+        assert_eq!(RoomJoinRule::from(JoinRule::Private), RoomJoinRule::Private);
         let restricted =
             JoinRule::Restricted(matrix_sdk::ruma::events::room::join_rules::Restricted::new(
                 vec![AllowRule::room_membership(
@@ -5358,6 +5470,26 @@ pub(super) mod tests {
             ManageCmd::SetJoinRule {
                 room_id: "!secret_r:example.org".into(),
                 rule: RoomJoinRule::Knock,
+                add: Vec::new(),
+                remove: Vec::new(),
+            },
+            ManageCmd::SetJoinRule {
+                room_id: "!secret_r:example.org".into(),
+                rule: RoomJoinRule::Restricted,
+                add: vec!["!secret_added:example.org".into()],
+                remove: vec!["!secret_removed:example.org".into()],
+            },
+            ManageCmd::SetGuestAccess {
+                room_id: "!secret_r:example.org".into(),
+                access: RoomGuestAccess::CanJoin,
+            },
+            ManageCmd::SetListed {
+                room_id: "!secret_r:example.org".into(),
+                listed: true,
+            },
+            ManageCmd::Access {
+                request: 1,
+                room_id: "!secret_r:example.org".into(),
             },
             ManageCmd::SetHistoryVisibility {
                 room_id: "!secret_r:example.org".into(),
@@ -5417,6 +5549,14 @@ pub(super) mod tests {
                 "SecretParentSpace".into(),
                 "!secret_space:example.org".into(),
             ],
+            allow: RoomAllow {
+                spaces: vec![super::super::access::AllowedSpace {
+                    id: "!secret_allowed:example.org".into(),
+                    name: Some("SecretAllowedSpace".into()),
+                }],
+                others: 2,
+                locked: None,
+            },
             retention: Some(RoomRetention {
                 min_lifetime: Some(Duration::from_secs(3600)),
                 max_lifetime: Some(Duration::from_secs(86400)),
@@ -5430,6 +5570,9 @@ pub(super) mod tests {
             "secret-main",
             "secret-alt",
             "secret-local",
+            "secret_r",
+            "secret_added",
+            "secret_removed",
         ] {
             assert!(!cmds_dbg.contains(secret), "{secret} leaked in {cmds_dbg}");
         }
@@ -5444,6 +5587,8 @@ pub(super) mod tests {
             "secret-hs",
             "SecretParentSpace",
             "!secret_space:example.org",
+            "secret_allowed",
+            "SecretAllowedSpace",
         ] {
             assert!(
                 !details_dbg.contains(secret),
@@ -5451,6 +5596,10 @@ pub(super) mod tests {
             );
         }
         assert!(details_dbg.contains("2 spaces"), "{details_dbg}");
+        assert!(
+            details_dbg.contains("RoomAllow(1 spaces, 2 others, locked: None)"),
+            "{details_dbg}"
+        );
         assert!(details_dbg.contains("retention: Some("), "{details_dbg}");
         assert!(
             RoomRetention {
@@ -5643,6 +5792,8 @@ pub(super) mod tests {
             alice.manage(ManageCmd::SetJoinRule {
                 room_id: room_id.clone(),
                 rule: RoomJoinRule::Knock,
+                add: Vec::new(),
+                remove: Vec::new(),
             });
             done(&mut alice.events, Change::JoinRule).await;
 
@@ -5901,6 +6052,8 @@ pub(super) mod tests {
             alice.manage(ManageCmd::SetJoinRule {
                 room_id: room_id.clone(),
                 rule: RoomJoinRule::Knock,
+                add: Vec::new(),
+                remove: Vec::new(),
             });
             done(&mut alice.events, Change::JoinRule).await;
             info(&mut bob.events, &room_id, |d| {
@@ -5912,6 +6065,8 @@ pub(super) mod tests {
             alice.manage(ManageCmd::SetJoinRule {
                 room_id: room_id.clone(),
                 rule: RoomJoinRule::Public,
+                add: Vec::new(),
+                remove: Vec::new(),
             });
             done(&mut alice.events, Change::JoinRule).await;
             info(&mut bob.events, &room_id, |d| {
@@ -5934,6 +6089,266 @@ pub(super) mod tests {
         .catch_unwind()
         .await;
 
+        bob.cleanup(&cleanup_rooms).await;
+        alice.cleanup(&cleanup_rooms).await;
+        if let Err(payload) = outcome {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    /// What the server says of the room's access, asked with `request`.
+    async fn access(
+        worker: &mut ServerWorker,
+        request: u64,
+        room_id: &str,
+    ) -> (bool, RoomGuestAccess) {
+        worker.manage(ManageCmd::Access {
+            request,
+            room_id: room_id.to_owned(),
+        });
+        loop {
+            if let ManageEvent::Access {
+                request: about,
+                room_id: room,
+                listed,
+                guests,
+            } = next_manage(&mut worker.events).await
+                && about == request
+            {
+                assert_eq!(room, room_id);
+                return (listed.unwrap(), guests.unwrap());
+            }
+        }
+    }
+
+    /// End-to-end check against a local homeserver (`MATRIX_RAT_TEST_USER` +
+    /// `MATRIX_RAT_TEST_PASSWORD`): guest access is changed, and read back from the
+    /// server, which the sync does not tell of.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver"]
+    async fn guest_access_is_changed_and_read_back() {
+        use std::panic::AssertUnwindSafe;
+
+        use futures::FutureExt;
+
+        let (hs, alice_user, alice_pass, ..) = test_server_and_accounts();
+        let mut alice = ServerWorker::login("guests", &hs, &alice_user, &alice_pass).await;
+        let mut cleanup_rooms = Vec::new();
+        let outcome = AssertUnwindSafe(async {
+            alice.manage(ManageCmd::Create {
+                request: 1,
+                name: format!("matrix-rat guests {}", std::process::id()),
+                topic: None,
+                alias: None,
+                encrypted: false,
+            });
+            let room_id = opened(&mut alice.events).await.unwrap();
+            cleanup_rooms.push(room_id.clone());
+            // A new room says something of its own: only the changes are looked at.
+            for (request, guests) in [
+                (2, RoomGuestAccess::Forbidden),
+                (3, RoomGuestAccess::CanJoin),
+                (4, RoomGuestAccess::Forbidden),
+            ] {
+                alice.manage(ManageCmd::SetGuestAccess {
+                    room_id: room_id.clone(),
+                    access: guests,
+                });
+                done(&mut alice.events, Change::GuestAccess(guests)).await;
+                assert_eq!(access(&mut alice, request, &room_id).await.1, guests);
+            }
+        })
+        .catch_unwind()
+        .await;
+        alice.cleanup(&cleanup_rooms).await;
+        if let Err(payload) = outcome {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    /// End-to-end check against a local homeserver (`MATRIX_RAT_TEST_USER` +
+    /// `MATRIX_RAT_TEST_PASSWORD`): a room is put into the server's public directory,
+    /// where another account finds it, and taken out again.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver"]
+    async fn a_room_is_listed_in_the_public_directory_and_taken_off() {
+        use std::panic::AssertUnwindSafe;
+
+        use futures::FutureExt;
+
+        let (hs, alice_user, alice_pass, bob_user, bob_pass) = test_server_and_accounts();
+        let mut alice = ServerWorker::login("listed-alice", &hs, &alice_user, &alice_pass).await;
+        let mut bob = ServerWorker::login("listed-bob", &hs, &bob_user, &bob_pass).await;
+        let mut cleanup_rooms = Vec::new();
+        let outcome = AssertUnwindSafe(async {
+            let name = format!("matrix-rat listing {}", std::process::id());
+            alice.manage(ManageCmd::Create {
+                request: 1,
+                name: name.clone(),
+                topic: None,
+                alias: None,
+                encrypted: false,
+            });
+            let room_id = opened(&mut alice.events).await.unwrap();
+            cleanup_rooms.push(room_id.clone());
+            assert!(!access(&mut alice, 2, &room_id).await.0);
+            for (request, listed) in [(3, true), (4, false)] {
+                alice.manage(ManageCmd::SetListed {
+                    room_id: room_id.clone(),
+                    listed,
+                });
+                done(&mut alice.events, Change::Listed(listed)).await;
+                assert_eq!(access(&mut alice, request, &room_id).await.0, listed);
+                // As someone else on the server finds it, or does not: the server's search
+                // may take a moment to follow.
+                let mut generation = request * 1000;
+                tokio::time::timeout(Duration::from_secs(60), async {
+                    loop {
+                        generation += 1;
+                        bob.handle.send(MatrixCmd::SearchDirectory {
+                            generation,
+                            query: name.clone(),
+                            server: None,
+                        });
+                        let found = loop {
+                            match bob.events.recv().await.expect("worker stopped") {
+                                MatrixEvent::DirectoryResults(page)
+                                    if page.generation == generation =>
+                                {
+                                    break page.rooms.iter().any(|room| room.room_id == room_id);
+                                }
+                                MatrixEvent::DirectoryError {
+                                    generation: about,
+                                    message,
+                                } if about == generation => panic!("{message}"),
+                                _ => {}
+                            }
+                        };
+                        if found == listed {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                    }
+                })
+                .await
+                .expect("the directory did not follow");
+            }
+        })
+        .catch_unwind()
+        .await;
+        bob.cleanup(&[]).await;
+        alice.cleanup(&cleanup_rooms).await;
+        if let Err(payload) = outcome {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    /// End-to-end check against a local homeserver (`MATRIX_RAT_TEST_USER` +
+    /// `MATRIX_RAT_TEST_PASSWORD`): a room that lets the members of a space in is
+    /// joined by one of them without an invitation, which was refused before; and the
+    /// space is taken out of the rule again.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver"]
+    async fn a_member_of_a_space_joins_a_room_that_lets_them_in() {
+        use std::panic::AssertUnwindSafe;
+
+        use futures::FutureExt;
+
+        let (hs, alice_user, alice_pass, bob_user, bob_pass) = test_server_and_accounts();
+        let mut alice = ServerWorker::login("spaces-alice", &hs, &alice_user, &alice_pass).await;
+        let mut bob = ServerWorker::login("spaces-bob", &hs, &bob_user, &bob_pass).await;
+        let mut cleanup_rooms = Vec::new();
+        let bob_id = bob.user_id.clone();
+        let outcome = AssertUnwindSafe(async {
+            let tag = std::process::id();
+            alice.manage(ManageCmd::CreateSpace {
+                request: 1,
+                name: format!("matrix-rat members {tag}"),
+                topic: None,
+                alias: None,
+            });
+            let space_id = loop {
+                if let ManageEvent::SpaceCreated { result, .. } =
+                    next_manage(&mut alice.events).await
+                {
+                    break result.unwrap();
+                }
+            };
+            cleanup_rooms.push(space_id.clone());
+            alice.manage(ManageCmd::Create {
+                request: 2,
+                name: format!("matrix-rat for members {tag}"),
+                topic: None,
+                alias: None,
+                encrypted: false,
+            });
+            let room_id = opened(&mut alice.events).await.unwrap();
+            cleanup_rooms.push(room_id.clone());
+
+            alice.manage(ManageCmd::Invite {
+                room_id: space_id.clone(),
+                user_id: bob_id,
+            });
+            done(&mut alice.events, Change::Invite).await;
+            let join = |request, target: &str| ManageCmd::Join {
+                request,
+                target: target.to_owned(),
+                via: Vec::new(),
+            };
+            bob.manage(join(3, &space_id));
+            assert_eq!(opened(&mut bob.events).await.as_ref(), Ok(&space_id));
+            // In the space, and still not let into the room.
+            bob.manage(join(4, &room_id));
+            assert!(opened(&mut bob.events).await.is_err());
+
+            alice.manage(ManageCmd::Info {
+                room_id: room_id.clone(),
+            });
+            let before = info(&mut alice.events, &room_id, |d| {
+                d.join_rule == Some(RoomJoinRule::Invite)
+            })
+            .await;
+            assert_eq!(before.allow, RoomAllow::default());
+            assert!(before.known_rules.is_some_and(|rules| rules.restricted));
+            alice.manage(ManageCmd::SetJoinRule {
+                room_id: room_id.clone(),
+                rule: RoomJoinRule::Restricted,
+                add: vec![space_id.clone()],
+                remove: Vec::new(),
+            });
+            done(&mut alice.events, Change::JoinRule).await;
+            let after = info(&mut alice.events, &room_id, |d| {
+                d.join_rule == Some(RoomJoinRule::Restricted)
+            })
+            .await;
+            assert_eq!(after.allow.spaces.len(), 1);
+            assert_eq!(after.allow.spaces[0].id, space_id);
+            assert!(after.allow.spaces[0].name.is_some());
+
+            bob.manage(join(5, &room_id));
+            assert_eq!(opened(&mut bob.events).await.as_ref(), Ok(&room_id));
+
+            // Without the space the rule would name nobody.
+            alice.manage(ManageCmd::SetJoinRule {
+                room_id: room_id.clone(),
+                rule: RoomJoinRule::Restricted,
+                add: Vec::new(),
+                remove: vec![space_id.clone()],
+            });
+            loop {
+                if let ManageEvent::Done {
+                    change: Change::JoinRule,
+                    result,
+                    ..
+                } = next_manage(&mut alice.events).await
+                {
+                    assert_eq!(result, Err(crate::manage::NO_SPACE_CHOSEN.to_owned()));
+                    break;
+                }
+            }
+        })
+        .catch_unwind()
+        .await;
         bob.cleanup(&cleanup_rooms).await;
         alice.cleanup(&cleanup_rooms).await;
         if let Err(payload) = outcome {
@@ -6207,6 +6622,8 @@ pub(super) mod tests {
             alice.manage(ManageCmd::SetJoinRule {
                 room_id: old.clone(),
                 rule: RoomJoinRule::Public,
+                add: Vec::new(),
+                remove: Vec::new(),
             });
             done(&mut alice.events, Change::JoinRule).await;
             let server = alice

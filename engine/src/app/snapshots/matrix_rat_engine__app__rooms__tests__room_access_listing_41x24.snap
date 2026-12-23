@@ -1,0 +1,28 @@
+---
+source: engine/src/app/rooms.rs
+expression: text
+---
+" ☰ Rooms                                " Hidden by multi-width symbols: [(2, " ")]
+"╭╭ Room info ──────────────────────────╮╮"
+"│╭ Public directory ───────────────────╮│"
+"││ This makes the room public in the   ││"
+"││ directory of example.org.           ││"
+"││                                     ││"
+"││ Anyone on the server can then find  ││"
+"││ the room's name, topic and picture  ││"
+"││ there, and how many people are in   ││"
+"││ it. Some servers show their         ││"
+"││ directory to everyone.              ││"
+"││                                     ││"
+"││ Who can join stays as it is.        ││"
+"││                                     ││"
+"││ The messages stay encrypted; the    ││"
+"││ name, the topic and the picture are ││"
+"││ not.                                ││"
+"││                                     ││"
+"││ [List room]  [Cancel]               ││"
+"╰│                                     │╯"
+"╭│ It can be taken off again later.    │╮"
+"│╰───────────────────────── Esc cancel ╯│"
+"╰╰────── ↑↓ select · Enter · Esc close ╯╯"
+" ◌ connecting…  ☰ rooms     F3 rat-dark " Hidden by multi-width symbols: [(17, " ")]

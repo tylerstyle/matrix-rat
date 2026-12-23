@@ -14,12 +14,12 @@ use crate::action::Action;
 use crate::app::App;
 use crate::manage::{
     BanPrompt, BrowseTarget, Click, Confirm, InfoPopup, InfoRow, NewPopup, PermAction, RoleChooser,
-    RoomSetting, SettingSubview, Stage, address_entries, confirm_keys, notify_label,
-    validate_permissions_draft,
+    RoomSetting, SettingSubview, SpaceChoice, Stage, UNKNOWN_SPACE, address_entries, confirm_keys,
+    notify_label, validate_permissions_draft,
 };
 use crate::matrix::{
-    PreviewMembership, RoomHistory, RoomJoinRule, RoomKnockRequest, RoomMember, RoomRetention,
-    SpaceChild,
+    PreviewMembership, RoomAllow, RoomGuestAccess, RoomHistory, RoomJoinRule, RoomKnockRequest,
+    RoomMember, RoomRetention, SpaceChild,
 };
 use crate::text::{sanitize_line, truncate, width, wrap, wrap_at_spaces};
 use crate::theme::{Role, Theme};
@@ -2080,19 +2080,36 @@ fn status_text(info: &InfoPopup, current: Option<InfoRow>, joined: Option<bool>)
             let editable = info.setting_editable(setting);
             match setting {
                 RoomSetting::JoinRule => {
-                    let restricted = info
-                        .details
-                        .as_ref()
-                        .and_then(|d| d.join_rule)
-                        .is_some_and(|r| r.to_ruma().is_none());
-                    if restricted {
-                        "This room uses a restricted or custom join rule (read-only here)."
+                    if let Some(why) = info.join_rule_locked() {
+                        why
                     } else if editable {
-                        "Enter to choose who can join (invite, knock, or public)."
+                        "Enter to choose who can join, also through a space."
                     } else {
                         "Read-only: you do not have permission to change who can join."
                     }
                 }
+                RoomSetting::GuestAccess => match info.guests.value() {
+                    Some(Err(why)) => return (why.clone(), Role::Muted),
+                    Some(Ok(_)) | None if editable => {
+                        "Enter to choose whether guests, who have no account of their own, may join."
+                    }
+                    Some(Ok(_)) | None => {
+                        "Read-only: you do not have permission to change guest access."
+                    }
+                },
+                RoomSetting::Directory => match info.listed.value() {
+                    None => "Asking the server whether it lists this in its public directory…",
+                    Some(Err(why)) => {
+                        return (format!("{why} · Enter to ask again"), Role::Muted);
+                    }
+                    Some(Ok(true)) => {
+                        "Enter or Space to take this off your homeserver's public directory."
+                    }
+                    Some(Ok(false)) if info.listing_doubtful() => {
+                        "Enter to list this in the public directory. The server may refuse: most ask for a moderator."
+                    }
+                    Some(Ok(false)) => "Enter to list this in your homeserver's public directory.",
+                },
                 RoomSetting::History => {
                     if editable {
                         "Enter to choose who can read future message history."
@@ -2437,6 +2454,8 @@ fn info_row(
         InfoRow::Setting(setting) => (
             match setting {
                 RoomSetting::JoinRule => "  Who can join",
+                RoomSetting::GuestAccess => "  Guest access",
+                RoomSetting::Directory => "  Room directory",
                 RoomSetting::History => "  History",
                 RoomSetting::Encryption => "  Encryption",
                 RoomSetting::Picture => "  Room picture",
@@ -2502,13 +2521,46 @@ fn info_row(
                 let editable = info.setting_editable(setting);
                 let (value, role) = match setting {
                     RoomSetting::JoinRule => {
-                        let base = details.join_rule.map_or("unknown", |r| r.label());
-                        if editable {
+                        let mut base = details
+                            .join_rule
+                            .map_or("unknown", |r| r.label())
+                            .to_owned();
+                        let mut tail = String::new();
+                        if details.join_rule.is_some_and(RoomJoinRule::through_spaces)
+                            && let Some((spaces, more)) = allowed_spaces(&details.allow)
+                        {
+                            base = format!("{base} · {spaces}");
+                            tail = more;
+                        }
+                        if !editable {
+                            tail.push_str(" (read-only)");
+                        }
+                        // The names give way, not how many more there are, nor that it
+                        // can't be changed.
+                        let base = truncate(&base, space.saturating_sub(width(&tail)));
+                        let role = if editable { Role::Text } else { Role::Muted };
+                        (format!("{base}{tail}"), role)
+                    }
+                    RoomSetting::GuestAccess => {
+                        let base = match info.guests.value() {
+                            None => "checking…",
+                            Some(Err(_)) => "could not be read",
+                            Some(Ok(access)) => access.label(),
+                        };
+                        if !editable {
+                            (format!("{base} (read-only)"), Role::Muted)
+                        } else if info.guests.known().is_some() {
                             (base.to_owned(), Role::Text)
                         } else {
-                            (format!("{base} (read-only)"), Role::Muted)
+                            (base.to_owned(), Role::Muted)
                         }
                     }
+                    RoomSetting::Directory => match info.listed.value() {
+                        None => ("checking…".to_owned(), Role::Muted),
+                        Some(Err(_)) => ("could not be read".to_owned(), Role::Muted),
+                        Some(Ok(true)) => ("● listed".to_owned(), Role::StatusOk),
+                        Some(Ok(false)) => ("○ not listed".to_owned(), Role::Muted),
+                    },
                     RoomSetting::History => {
                         let base = details.history_visibility.map_or("unknown", |h| h.label());
                         if editable {
@@ -3135,6 +3187,41 @@ pub(super) fn draw_role_chooser(
     }
 }
 
+/// The spaces a join rule lets the members of in, for one line: the first two by name,
+/// and apart from them how many more there are.
+fn allowed_spaces(allow: &RoomAllow) -> Option<(String, String)> {
+    let alone = |text: &str| Some((text.to_owned(), String::new()));
+    match allow.locked {
+        Some(crate::matrix::AllowLock::TooLong) => return alone("too many to show"),
+        Some(crate::matrix::AllowLock::Unreadable) => return alone("can't be read"),
+        None => {}
+    }
+    let mut names: Vec<&str> = allow
+        .spaces
+        .iter()
+        .take(2)
+        .map(|space| space.name.as_deref().unwrap_or(UNKNOWN_SPACE))
+        .collect();
+    // Two that read the same are one name, and one more.
+    names.dedup();
+    let more = allow.spaces.len() - names.len() + allow.others;
+    match (names.is_empty(), more) {
+        (true, 0) => None,
+        (true, _) => alone(&other_conditions(allow.others)),
+        (false, 0) => alone(&names.join(", ")),
+        (false, more) => Some((names.join(", "), format!(" (+{more})"))),
+    }
+}
+
+/// How many conditions of a join rule are none this client knows.
+fn other_conditions(others: usize) -> String {
+    if others == 1 {
+        "1 other condition".to_owned()
+    } else {
+        format!("{others} other conditions")
+    }
+}
+
 fn draw_setting_subview(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPopup) {
     let Some(mut subview) = info.setting_view.take() else {
         return;
@@ -3155,9 +3242,52 @@ fn draw_setting_subview(frame: &mut Frame, app: &mut App, area: Rect, info: &mut
                 *selected,
                 |r| Some(*r) == current,
                 |r| r.label(),
+                |r| info.join_rule_refused(*r),
                 "Anyone can join a Public room; Knock lets people ask to join.",
                 false,
             );
+        }
+        SettingSubview::JoinSpaces {
+            rule,
+            rows,
+            selected,
+            focus,
+            error,
+        } => {
+            draw_spaces_subview(
+                frame,
+                app,
+                &theme,
+                area,
+                info,
+                *rule,
+                rows,
+                *selected,
+                *focus,
+                error.as_deref(),
+            );
+        }
+        SettingSubview::GuestAccess { selected } => {
+            let current = info.guests.known().copied();
+            draw_setting_picker(
+                frame,
+                app,
+                &theme,
+                area,
+                info,
+                "Guest access",
+                "↑↓ choose · Enter apply · Esc back",
+                &RoomGuestAccess::ALL,
+                *selected,
+                |g| Some(*g) == current,
+                |g| g.label(),
+                |_| None,
+                "Guests are people without an account of their own. Who can join holds for them too.",
+                false,
+            );
+        }
+        SettingSubview::ListConfirm { focus, scroll } => {
+            draw_list_subview(frame, app, &theme, area, info, *focus, scroll);
         }
         SettingSubview::History { selected } => {
             let current = info.details.as_ref().and_then(|d| d.history_visibility);
@@ -3173,6 +3303,7 @@ fn draw_setting_subview(frame: &mut Frame, app: &mut App, area: Rect, info: &mut
                 *selected,
                 |h| Some(*h) == current,
                 |h| h.label(),
+                |_| None,
                 "WARNING: Changing history visibility only affects future messages.",
                 true,
             );
@@ -3283,9 +3414,15 @@ fn draw_setting_picker<T>(
     selected: usize,
     is_current: impl Fn(&T) -> bool,
     label_of: impl Fn(&T) -> &'static str,
+    refused: impl Fn(&T) -> Option<&'static str>,
     note: &str,
     warning_bold: bool,
 ) {
+    let body_of = |opt: &T| {
+        let cur = if is_current(opt) { " (current)" } else { "" };
+        let why = refused(opt).map_or_else(String::new, |why| format!(" · {why}"));
+        format!("{}{cur}{why}", label_of(opt))
+    };
     let est_room = 66u16
         .min(area.width.saturating_sub(2))
         .saturating_sub(4)
@@ -3293,10 +3430,7 @@ fn draw_setting_picker<T>(
     let est_note = wrap(note, est_room).len().min(3);
     let est_opts: usize = options
         .iter()
-        .map(|opt| {
-            let cur = if is_current(opt) { " (current)" } else { "" };
-            super::wrap_choice("▸ ", &format!("{}{cur}", label_of(opt)), est_room).len()
-        })
+        .map(|opt| super::wrap_choice("▸ ", &body_of(opt), est_room).len())
         .sum();
     let desired_h = ((est_note + 1 + est_opts + 1 + 2) as u16).max(13);
     let Some(rect) = centered(area, 66, desired_h) else {
@@ -3323,35 +3457,35 @@ fn draw_setting_picker<T>(
     y += 1;
     let busy = info.busy.is_some();
     let status_row = inner.height - 1;
+    let mut lines = Vec::new();
     for (idx, opt) in options.iter().enumerate() {
-        if y >= status_row {
-            break;
-        }
         let active = idx == selected;
-        let hit_id = hit(Click::SettingChoice(idx));
-        let style = if active {
-            theme.style(Role::Pill)
+        let style = theme.style(if active {
+            Role::Pill
+        } else if refused(opt).is_some() {
+            Role::Muted
         } else {
-            theme.style(Role::Text)
-        };
+            Role::Text
+        });
         let prefix = if active { "▸ " } else { "  " };
-        let cur = if is_current(opt) { " (current)" } else { "" };
-        let body = format!("{}{cur}", label_of(opt));
-        for (line_prefix, part) in super::wrap_choice(prefix, &body, room) {
-            if y >= status_row {
-                break;
-            }
-            let r = row(inner, y);
-            frame.buffer_mut().set_style(r, style);
-            frame.render_widget(
-                Line::from(Span::styled(format!("{line_prefix}{part}"), style)),
-                r,
-            );
-            if !busy {
-                app.hits.add(r, hit_id);
-            }
-            y += 1;
+        for (line_prefix, part) in super::wrap_choice(prefix, &body_of(opt), room) {
+            lines.push((idx, style, format!("{line_prefix}{part}")));
         }
+    }
+    // Where they do not all fit, those down to the selected one are left out above.
+    let shown = usize::from(status_row.saturating_sub(y));
+    let end = lines
+        .iter()
+        .rposition(|(idx, ..)| *idx == selected)
+        .map_or(0, |at| at + 1);
+    for (idx, style, line) in lines.iter().skip(end.saturating_sub(shown)).take(shown) {
+        let r = row(inner, y);
+        frame.buffer_mut().set_style(r, *style);
+        frame.render_widget(Line::from(Span::styled(line.as_str(), *style)), r);
+        if !busy {
+            app.hits.add(r, hit(Click::SettingChoice(*idx)));
+        }
+        y += 1;
     }
     draw_subview_status(
         frame,
@@ -3446,11 +3580,8 @@ fn draw_encrypt_subview(
     }
 }
 
-/// What upgrading the room does, said before it is done (a new room, the old one
-/// closed, the members following by themselves), then its buttons and a status line.
-/// The popup is as high as its text needs, up to the window's height; lower than that
-/// (a short terminal) the text scrolls (↑↓, Page Up/Down, the wheel) and the buttons,
-/// the status line and the hint stay where they are.
+/// What upgrading the room does, said before it is done: a new room, the old one closed,
+/// the members following by themselves.
 #[expect(clippy::too_many_arguments)]
 fn draw_upgrade_subview(
     frame: &mut Frame,
@@ -3488,6 +3619,100 @@ fn draw_upgrade_subview(
             theme.style(Role::Text),
         ),
     ];
+    let text = ConfirmText {
+        title: "Upgrade room",
+        paragraphs: &paragraphs,
+        go: "[Upgrade room]",
+        hint: "The new room opens when ready.",
+    };
+    draw_confirm_text(frame, app, theme, area, info, &text, focus, error, scroll);
+}
+
+/// What the public directory shows of a room, said before the room is listed there.
+fn draw_list_subview(
+    frame: &mut Frame,
+    app: &mut App,
+    theme: &Theme,
+    area: Rect,
+    info: &InfoPopup,
+    focus: usize,
+    scroll: &mut usize,
+) {
+    let details = info.details.as_ref();
+    let server = details
+        .and_then(|details| details.own_homeserver.as_deref())
+        .map_or_else(
+            || "your homeserver".to_owned(),
+            |server| truncate(&sanitize_line(server), 60),
+        );
+    let what = if info.space { "space" } else { "room" };
+    let plain = theme.style(Role::Text);
+    let mut paragraphs = vec![
+        (
+            format!("This makes the {what} public in the directory of {server}."),
+            plain.add_modifier(Modifier::BOLD),
+        ),
+        (
+            format!(
+                "Anyone on the server can then find the {what}'s name, topic and picture \
+                 there, and how many people are in it. Some servers show their directory \
+                 to everyone."
+            ),
+            plain,
+        ),
+        ("Who can join stays as it is.".to_owned(), plain),
+    ];
+    if details.and_then(|details| details.encrypted) == Some(true) {
+        paragraphs.push((
+            "The messages stay encrypted; the name, the topic and the picture are not.".to_owned(),
+            plain,
+        ));
+    }
+    let text = ConfirmText {
+        title: "Public directory",
+        paragraphs: &paragraphs,
+        go: if info.space {
+            "[List space]"
+        } else {
+            "[List room]"
+        },
+        hint: "It can be taken off again later.",
+    };
+    draw_confirm_text(frame, app, theme, area, info, &text, focus, None, scroll);
+}
+
+/// A question that takes some explaining: what is drawn by [`draw_confirm_text`].
+struct ConfirmText<'a> {
+    title: &'a str,
+    paragraphs: &'a [(String, ratatui::style::Style)],
+    /// The button that does it; the other one cancels.
+    go: &'a str,
+    /// The status line while there is nothing else to say.
+    hint: &'a str,
+}
+
+/// What something does, said before it is done, then its buttons and a status line.
+/// The popup is as high as its text needs, up to the window's height; lower than that
+/// (a short terminal) the text scrolls (↑↓, Page Up/Down, the wheel) and the buttons,
+/// the status line and the hint stay where they are.
+#[expect(clippy::too_many_arguments)]
+fn draw_confirm_text(
+    frame: &mut Frame,
+    app: &mut App,
+    theme: &Theme,
+    area: Rect,
+    info: &InfoPopup,
+    text: &ConfirmText<'_>,
+    focus: usize,
+    error: Option<&str>,
+    scroll: &mut usize,
+) {
+    let ConfirmText {
+        title,
+        paragraphs,
+        go,
+        hint,
+    } = *text;
     let lines = |room: usize| {
         let mut out = Vec::new();
         for (n, (text, style)) in paragraphs.iter().enumerate() {
@@ -3500,7 +3725,7 @@ fn draw_upgrade_subview(
     };
     // The border and the padding take four columns, and two rows; under the text an
     // empty row, the buttons, an empty row and the status line take four more.
-    let width = UPGRADE_WIDTH.min(area.width.saturating_sub(2));
+    let width = CONFIRM_WIDTH.min(area.width.saturating_sub(2));
     let room = usize::from(width.saturating_sub(4)).max(1);
     let mut text = lines(room);
     let wanted = u16::try_from(text.len())
@@ -3520,7 +3745,7 @@ fn draw_upgrade_subview(
         app,
         area,
         rect,
-        "Upgrade room",
+        title,
         if scrolls {
             "↑↓ scroll · Tab switch · Enter confirm · Esc cancel"
         } else {
@@ -3560,7 +3785,7 @@ fn draw_upgrade_subview(
         row(inner, buttons_at),
         focus,
         busy,
-        &[(1, "[Upgrade room]"), (2, "[Cancel]")],
+        &[(1, go), (2, "[Cancel]")],
     );
     draw_subview_status(
         frame,
@@ -3569,12 +3794,168 @@ fn draw_upgrade_subview(
         info.busy,
         error.or(info.error.as_deref()),
         None,
-        "The new room opens when ready.",
+        hint,
     );
 }
 
-/// The widest the upgrade's confirmation gets.
-const UPGRADE_WIDTH: u16 = 66;
+/// The widest a confirmation gets.
+const CONFIRM_WIDTH: u16 = 66;
+
+/// The spaces whose members may join, to be ticked, then the buttons and a status line.
+/// The list scrolls with its selection where the window is too low for it.
+#[expect(clippy::too_many_arguments)]
+fn draw_spaces_subview(
+    frame: &mut Frame,
+    app: &mut App,
+    theme: &Theme,
+    area: Rect,
+    info: &InfoPopup,
+    rule: RoomJoinRule,
+    spaces: &[SpaceChoice],
+    selected: usize,
+    focus: usize,
+    error: Option<&str>,
+) {
+    let note = if rule == RoomJoinRule::KnockRestricted {
+        "Members of the ticked spaces can join by themselves. Everyone else can ask to join."
+    } else {
+        "Members of the ticked spaces can join by themselves. Everyone else needs an invitation."
+    };
+    let others = info
+        .details
+        .as_ref()
+        .map_or(0, |details| details.allow.others);
+    let kept = match others {
+        0 => None,
+        1 => Some("1 other condition stays as it is.".to_owned()),
+        n => Some(format!("{n} other conditions stay as is.")),
+    };
+    let width = CONFIRM_WIDTH.min(area.width.saturating_sub(2));
+    let note = wrap(note, usize::from(width.saturating_sub(4)).max(1));
+    // Border, note, an empty row, the list, what is kept, an empty row, the buttons, an
+    // empty row and the status line.
+    let around = 2 + note.len() + 1 + usize::from(kept.is_some()) + 4;
+    let wanted = u16::try_from(around + spaces.len().max(1)).unwrap_or(u16::MAX);
+    let Some(rect) = centered(area, width, wanted) else {
+        return;
+    };
+    let inner = popup(
+        frame,
+        app,
+        area,
+        rect,
+        "Spaces whose members may join",
+        "↑↓ choose · Space tick · Enter save · Esc back",
+    );
+    if inner.width < 14 || inner.height < 6 {
+        return;
+    }
+    let busy = info.busy.is_some();
+    let status_row = inner.height - 1;
+    let buttons_at = inner.height - 3;
+    // In a low window the note gives way to the list.
+    let list_end = buttons_at - 1;
+    let mut y = 0;
+    let need = 3.min(spaces.len().max(1) as u16) + u16::from(kept.is_some());
+    if note.len() as u16 + 1 + need <= list_end {
+        for line in &note {
+            frame.render_widget(
+                Line::from(Span::styled(line.as_str(), theme.style(Role::Muted))),
+                row(inner, y),
+            );
+            y += 1;
+        }
+        y += 1;
+    }
+    let list_end = match kept {
+        Some(kept) if y + 1 < list_end => {
+            frame.render_widget(
+                Line::from(Span::styled(
+                    fit(&kept, inner.width as usize),
+                    theme.style(Role::Muted),
+                )),
+                row(inner, list_end - 1),
+            );
+            list_end - 1
+        }
+        _ => list_end,
+    };
+    let shown = usize::from(list_end.saturating_sub(y));
+    if spaces.is_empty() && shown > 0 {
+        frame.render_widget(
+            Line::from(Span::styled(
+                fit("You are not in any space yet.", inner.width as usize),
+                theme.style(Role::Muted),
+            )),
+            row(inner, y),
+        );
+    }
+    let skip = (selected + 1).saturating_sub(shown);
+    for (idx, space) in spaces.iter().enumerate().skip(skip).take(shown) {
+        let r = row(inner, y);
+        let active = idx == selected && focus == 0;
+        let name = space.name.as_deref().unwrap_or(UNKNOWN_SPACE);
+        let style = theme.style(if active {
+            Role::Pill
+        } else if space.name.is_none() {
+            Role::Muted
+        } else {
+            Role::Text
+        });
+        let marker = if idx == selected { "▸ " } else { "  " };
+        let mark = if space.on { "● " } else { "○ " };
+        frame.buffer_mut().set_style(r, style);
+        // One column stays free for the marks that say there is more.
+        let name = truncate(name, (r.width as usize).saturating_sub(5));
+        crate::ui::draw_line(
+            frame.buffer_mut(),
+            r,
+            &Line::from(vec![
+                Span::styled(marker, style),
+                Span::styled(
+                    mark,
+                    if active || !space.on {
+                        style
+                    } else {
+                        theme.style(Role::StatusOk)
+                    },
+                ),
+                Span::styled(name, style),
+            ]),
+        );
+        let more = (idx == skip && skip > 0)
+            .then_some("▲")
+            .or_else(|| (idx + 1 == skip + shown && idx + 1 < spaces.len()).then_some("▼"));
+        if let Some(more) = more {
+            frame.render_widget(
+                Line::from(Span::styled(more, theme.style(Role::Muted))),
+                Rect::new(r.right().saturating_sub(1), r.y, 1, 1),
+            );
+        }
+        if !busy {
+            app.hits.add(r, hit(Click::SettingChoice(idx)));
+        }
+        y += 1;
+    }
+    draw_slot_buttons(
+        frame,
+        app,
+        theme,
+        row(inner, buttons_at),
+        focus,
+        busy,
+        &[(1, "[Save]"), (2, "[Back]")],
+    );
+    draw_subview_status(
+        frame,
+        theme,
+        row(inner, status_row),
+        info.busy,
+        error.or(info.error.as_deref()),
+        None,
+        "At least one space is needed.",
+    );
+}
 
 #[expect(clippy::too_many_arguments)]
 fn draw_picture_subview(
@@ -4124,6 +4505,42 @@ mod tests {
     use super::*;
     use crate::matrix::RoomDetails;
     use crate::modal::Modal;
+
+    /// Two names at most, and every other condition counted.
+    #[test]
+    fn the_spaces_of_a_join_rule_fit_one_line_and_none_is_left_out_unsaid() {
+        let line = |names: &[Option<&str>], others| {
+            allowed_spaces(&RoomAllow {
+                spaces: names
+                    .iter()
+                    .enumerate()
+                    .map(|(n, name)| crate::matrix::AllowedSpace {
+                        id: format!("!hidden{n}:example.org"),
+                        name: name.map(str::to_owned),
+                    })
+                    .collect(),
+                others,
+                locked: None,
+            })
+            .map(|(names, more)| format!("{names}{more}"))
+        };
+        assert_eq!(line(&[], 0), None);
+        assert_eq!(line(&[], 1).as_deref(), Some("1 other condition"));
+        assert_eq!(line(&[], 3).as_deref(), Some("3 other conditions"));
+        assert_eq!(line(&[Some("A")], 0).as_deref(), Some("A"));
+        assert_eq!(
+            line(&[Some("A"), None], 0).as_deref(),
+            Some("A, a space you are not in")
+        );
+        assert_eq!(
+            line(&[None, None], 0).as_deref(),
+            Some("a space you are not in (+1)")
+        );
+        assert_eq!(
+            line(&[Some("A"), Some("B"), Some("C")], 2).as_deref(),
+            Some("A, B (+3)")
+        );
+    }
 
     #[test]
     fn retention_duration_formats_units_and_composites() {

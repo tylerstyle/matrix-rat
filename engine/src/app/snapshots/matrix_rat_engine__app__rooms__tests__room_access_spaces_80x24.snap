@@ -1,0 +1,28 @@
+---
+source: engine/src/app/rooms.rs
+expression: "screen(&mut app, &mut terminal)"
+---
+"╭ 1 Roo╭ Spaces whose members may join ─────────────────────────────────╮──────╮"
+"│ F╭ Ro│ Members of the ticked spaces can join by themselves. Everyone  │───╮  │"
+"│ ○│ Ro│ else can ask to join.                                          │   │  │"
+"│ ◂│ En│                                                                │   │  │"
+"│ P│ Me│ ▸ ● a space you are not in                                     │   │  │"
+"│  │   │   ○ Space number 1 with quite a long name to it, 猫 and all    │   │  │" Hidden by multi-width symbols: [(59, "─")]
+"│  │   │   ○ Space number 2 with quite a long name to it, 猫 and all    │   │  │" Hidden by multi-width symbols: [(59, "s")]
+"│ R│   │   ○ Space number 3 with quite a long name to it, 猫 and all    │   │  │" Hidden by multi-width symbols: [(59, " ")]
+"│▌ │   │   ○ Space number 4 with quite a long name to it, 猫 and all    │   │  │" Hidden by multi-width symbols: [(59, " ")]
+"│▌ │   │   ○ Space number 5 with quite a long name to it, 猫 and all    │   │  │" Hidden by multi-width symbols: [(59, " ")]
+"│  │   │   ○ Space number 6 with quite a long name to it, 猫 and all    │   │  │" Hidden by multi-width symbols: [(59, " ")]
+"│  │   │   ○ Space number 7 with quite a long name to it, 猫 and all    │   │  │" Hidden by multi-width symbols: [(59, "e")]
+"│  │   │   ○ Space number 8 with quite a long name to it, 猫 and all    │   │  │" Hidden by multi-width symbols: [(59, " ")]
+"│  │   │   ○ Space number 9 with quite a long name to it, 猫 and all    │   │  │" Hidden by multi-width symbols: [(59, " ")]
+"│  │   │   ○ Space number 10 with quite a long name to it, 猫 and all   │   │  │" Hidden by multi-width symbols: [(60, " ")]
+"│  │   │   ○ Space number 11 with quite a long name to it, 猫 and all   │   │  │" Hidden by multi-width symbols: [(60, " ")]
+"│  │   │   ○ Space number 12 with quite a long name to it, 猫 and all ▼ │   │  │" Hidden by multi-width symbols: [(60, " ")]
+"│  │   │ 2 other conditions stay as is.                                 │   │  │"
+"│  │ › │                                                                │2) │  │"
+"│  │   │ [Save]  [Back]                                                 │   │──╯"
+"│  │   │                                                                │   │ ─╮"
+"│  │ En│ At least one space is needed.                                  │re │  │"
+"╰──╰───╰──────────────── ↑↓ choose · Space tick · Enter save · Esc back ╯se ╯──╯"
+" ◌ connecting…  Enter send    Ctrl-P palette  F1 help  F2 settings  F3 rat-dark "

@@ -488,11 +488,12 @@ fn popup_state(app: &App) -> String {
                         })
                     );
                     format!(
-                        "editing={},ban={},role={},setting_view={},addr_confirm={},confirm={},filter_empty={}",
+                        "editing={},ban={},role={},setting_view={},join_spaces={},addr_confirm={},confirm={},filter_empty={}",
                         i.editing.is_some(),
                         i.ban_prompt.is_some(),
                         i.role_chooser.is_some(),
                         i.setting_view.is_some(),
+                        matches!(i.setting_view, Some(SettingSubview::JoinSpaces { .. })),
                         addr_confirm,
                         i.confirm.is_some(),
                         i.filter.is_empty()
@@ -807,6 +808,35 @@ fn fixtures() -> Vec<Fixture> {
                     confirm: LineEdit::new(),
                     focus: 0,
                     error: None,
+                });
+                app.modal = Some(Modal::RoomInfo(Box::new(info)));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "room info spaces of a join rule",
+            setup: |app| {
+                let mut info = room_info_base();
+                info.setting_view = Some(SettingSubview::JoinSpaces {
+                    rule: crate::matrix::RoomJoinRule::Restricted,
+                    rows: Vec::new(),
+                    selected: 0,
+                    focus: 0,
+                    error: None,
+                });
+                app.modal = Some(Modal::RoomInfo(Box::new(info)));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "room info listing question",
+            setup: |app| {
+                let mut info = room_info_base();
+                info.setting_view = Some(SettingSubview::ListConfirm {
+                    focus: 2,
+                    scroll: 0,
                 });
                 app.modal = Some(Modal::RoomInfo(Box::new(info)));
             },

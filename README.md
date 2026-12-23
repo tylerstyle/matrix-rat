@@ -243,7 +243,7 @@ You need an existing Matrix account; matrix-rat does not register new ones.
 | `Alt-U` | jump to the first unread message (the "new" line) |
 | `Ctrl-K` · `Ctrl-F` · `Ctrl-G` · `Ctrl-P` | find a room · find in this room · search all rooms · command palette |
 | `Ctrl-N` | join a room (search public rooms, or an address or a link), start a chat (search people by name or ID), create a room or a space (`info` or `Enter` for User info) |
-| `F4` | room details, Room settings (join rule, history, encryption, picture, addresses, direct chat, permissions, upgrade), join requests, members (`Enter` on a member for User info) |
+| `F4` | room details, Room settings (join rule, guest access, room directory, history, encryption, picture, addresses, direct chat, permissions, upgrade), join requests, members (`Enter` on a member for User info) |
 | `Alt-S` | step through your spaces (header shows unread counts; or pick a space in `Ctrl-P`); right-click the header for the space's info and its rooms (see Spaces below) |
 | `Alt-O` · `Alt-D` | filter the room list to unread rooms · direct chats (`Esc` clears filters) |
 | `Alt-E` / `Alt-A` | emoji picker / attach a file |
@@ -407,9 +407,15 @@ uses the same preview. In Room info (`F4`), see which spaces the room belongs to
 message retention policy when advertised (`Retention`), and any room image packs (with
 **"Use this pack in all rooms"** on stable packs); moderators can accept, decline, or ban
 incoming join requests, and expand **Room settings** above Members to inspect or (where
-allowed) change who can join, read future history, turn encryption on, set the room
-picture, manage main/alternate/local addresses, mark direct chats, or adjust action
-permissions. **Upgrade room…** there moves the room to a new room of the server's current
+allowed) change who can join, whether guests (people without an account) may, whether the room
+is listed in your homeserver's public directory, read future history, turn encryption on, set
+the room picture, manage main/alternate/local addresses, mark direct chats, or adjust action
+permissions. **Who can join** also has "Members of a space" (from room version 8) and "Space
+members or knock" (from version 10): tick with `Space` or a click the spaces whose members may
+join without an invitation, then **Save**; conditions matrix-rat does not know stay in the rule
+as they are. Listing a room in the public directory asks first, since anyone on the server can
+then find its name, topic and picture there; taking it off does not, and the server may refuse
+either. **Upgrade room…** there moves the room to a new room of the server's current
 version (after a confirmation: the old room is closed for good, members follow by themselves);
 it is greyed with the reason for those without the power to close the room, and in bridged
 rooms ("A bridged room can't be upgraded here."). A room that was replaced shows a banner
