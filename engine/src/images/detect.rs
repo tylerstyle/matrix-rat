@@ -46,7 +46,12 @@ impl Graphics {
                 }
             };
             let reply = if probe_appearance {
-                let reply = termquery::ask_appearance(sizing, QUERY_TIMEOUT);
+                let order = if in_screen() {
+                    termquery::Order::ColourMayBeLast
+                } else {
+                    termquery::Order::AsAsked
+                };
+                let reply = termquery::ask_appearance(sizing, order, QUERY_TIMEOUT);
                 if let Some(reply) = reply {
                     tracing::info!(?reply, "appearance: terminal queried");
                 }
@@ -114,9 +119,55 @@ pub(crate) fn in_multiplexer() -> bool {
         || std::env::var("TERM_PROGRAM").is_ok_and(|program| program == "tmux")
 }
 
+/// Whether this may be GNU screen, which gives its answers out of order
+/// (see [`termquery::Order`]).
+fn in_screen() -> bool {
+    may_be_screen(|name| std::env::var(name).ok().filter(|value| !value.is_empty()))
+}
+
+/// [`in_screen`], for an environment in which `get` says what is there. Over SSH only
+/// `TERM` comes along, and some have tmux say `screen` there: then it is waited for the
+/// same way, which costs nothing where the colour is answered.
+fn may_be_screen(get: impl Fn(&str) -> Option<String>) -> bool {
+    // The one inside the other: the inner one sets its own TERM.
+    let term = get("TERM").unwrap_or_default();
+    if term.starts_with("tmux") {
+        return false;
+    }
+    term.starts_with("screen") || get("STY").is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screen_is_known_by_its_variable_or_by_its_term() {
+        let known = |set: &[(&str, &str)]| {
+            may_be_screen(|name| {
+                let (_, value) = set.iter().find(|(is, _)| *is == name)?;
+                Some((*value).to_owned())
+            })
+        };
+        assert!(known(&[
+            ("STY", "123.pts-0.host"),
+            ("TERM", "screen.xterm-256color")
+        ]));
+        // Told to call itself something else, and over SSH, where only TERM comes along.
+        assert!(known(&[
+            ("STY", "123.pts-0.host"),
+            ("TERM", "xterm-256color")
+        ]));
+        assert!(known(&[("TERM", "screen-256color")]));
+        // tmux, also when it was started from within screen.
+        assert!(!known(&[("TMUX", "/tmp/s,1,0"), ("TERM", "tmux-256color")]));
+        assert!(!known(&[
+            ("STY", "123.pts-0.host"),
+            ("TERM", "tmux-256color")
+        ]));
+        assert!(!known(&[("ZELLIJ", "0"), ("TERM", "xterm-kitty")]));
+        assert!(!known(&[]));
+    }
 
     #[test]
     fn terminal_answers_decide_how_pictures_are_drawn() {
