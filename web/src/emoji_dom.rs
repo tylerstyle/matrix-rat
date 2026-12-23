@@ -11,6 +11,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+use js_sys::{Object, Reflect};
 use matrix_rat_engine::engine::{App, BrowserEmojiEntry, BrowserQuickReact, EmojiCategory};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
@@ -52,11 +53,18 @@ impl TofuProbe {
         let canvas: HtmlCanvasElement = document.create_element("canvas").ok()?.dyn_into().ok()?;
         canvas.set_width(PROBE_W);
         canvas.set_height(PROBE_H);
-        let ctx: CanvasRenderingContext2d = canvas
-            .get_context("2d")
-            .ok()??
-            .dyn_into::<CanvasRenderingContext2d>()
-            .ok()?;
+        let opts = Object::new();
+        let _ = Reflect::set(
+            &opts,
+            &JsValue::from_str("willReadFrequently"),
+            &JsValue::TRUE,
+        );
+        let ctx_obj = canvas
+            .get_context_with_context_options("2d", &opts)
+            .ok()
+            .flatten()
+            .or_else(|| canvas.get_context("2d").ok().flatten())?;
+        let ctx: CanvasRenderingContext2d = ctx_obj.dyn_into::<CanvasRenderingContext2d>().ok()?;
         ctx.set_font(PROBE_FONT);
         ctx.set_text_align("center");
         ctx.set_text_baseline("middle");
@@ -150,6 +158,8 @@ pub(crate) struct EmojiOverlay {
     last_query_synced: RefCell<String>,
     last_anchor_pos: Cell<Option<(i32, i32)>>,
     last_pill_pos: Cell<Option<(i32, i32)>>,
+    last_pill_size: Cell<Option<(f64, f64)>>,
+    pending_jump_category: Cell<Option<EmojiCategory>>,
     last_react_mode: Cell<bool>,
     last_sheet_mode: Cell<bool>,
     /// Tracks section header DOM nodes paired with their `EmojiCategory` for scroll-spy.
@@ -203,6 +213,8 @@ impl EmojiOverlay {
             last_query_synced: RefCell::new(String::new()),
             last_anchor_pos: Cell::new(None),
             last_pill_pos: Cell::new(None),
+            last_pill_size: Cell::new(None),
+            pending_jump_category: Cell::new(None),
             last_react_mode: Cell::new(false),
             last_sheet_mode: Cell::new(false),
             section_headers: RefCell::new(Vec::new()),
@@ -401,6 +413,14 @@ impl EmojiOverlay {
                         if let Some(next_idx) = next {
                             emoji.apply_selection_visual(next_idx, true);
                             shell.run(Work::EmojiSelect(next_idx));
+                        }
+                    }
+                    PickerKeyAction::StepCategory(delta) => {
+                        ke.prevent_default();
+                        ke.stop_propagation();
+                        if let Some(next_cat) = emoji.step_category(delta) {
+                            emoji.jump_to_category(next_cat);
+                            shell.run(Work::EmojiCategory(next_cat));
                         }
                     }
                     PickerKeyAction::Native => {
@@ -633,6 +653,7 @@ impl EmojiOverlay {
                 self.pill.set_text_content(Some(""));
                 *self.last_pill_key.borrow_mut() = None;
                 self.last_pill_pos.set(None);
+                self.last_pill_size.set(None);
             }
             return;
         };
@@ -707,19 +728,27 @@ impl EmojiOverlay {
             }
         }
         self.pill.set_hidden(false);
-        let pill_rect = self.pill.get_bounding_client_rect();
-        let pill_size = (
-            if pill_rect.width() > 0.0 {
-                pill_rect.width()
-            } else {
-                f64::from(state.slots.len() as u16) * 38.0 + 48.0
-            },
-            if pill_rect.height() > 0.0 {
-                pill_rect.height()
-            } else {
-                44.0
-            },
-        );
+        let pill_size = if needs_rebuild || self.last_pill_size.get().is_none() {
+            let pill_rect = self.pill.get_bounding_client_rect();
+            let measured = (
+                if pill_rect.width() > 0.0 {
+                    pill_rect.width()
+                } else {
+                    f64::from(state.slots.len() as u16) * 38.0 + 48.0
+                },
+                if pill_rect.height() > 0.0 {
+                    pill_rect.height()
+                } else {
+                    44.0
+                },
+            );
+            self.last_pill_size.set(Some(measured));
+            measured
+        } else {
+            self.last_pill_size
+                .get()
+                .unwrap_or((f64::from(state.slots.len() as u16) * 38.0 + 48.0, 44.0))
+        };
         let (left, top) = emoji::clamp_pill_pos(state.rect, cell_size, viewport_px, pill_size);
         let pos_i = (left.round() as i32, top.round() as i32);
         if self.last_pill_pos.replace(Some(pos_i)) != Some(pos_i) {
@@ -887,10 +916,15 @@ impl EmojiOverlay {
         if let (Some(secs), Some(flat)) = (built_sections, built_flat) {
             self.rebuild_tabs(&categories_snapshot, active_cat, next_key.is_searching);
             self.rebuild_grid(app, secs, flat, next_key.is_searching);
-            *self.last_picker_key.borrow_mut() = Some(next_key);
+            *self.last_picker_key.borrow_mut() = Some(next_key.clone());
             self.last_emote_rev.set(Some(emote_rev));
             self.last_category.set(Some(active_cat));
             self.apply_selection_visual(selected_idx, false);
+            if !next_key.is_searching
+                && let Some(cat) = self.pending_jump_category.take()
+            {
+                self.jump_to_category(cat);
+            }
         } else if let Some(updates) = patched_ids {
             self.patch_emotes(app, &updates);
             self.last_emote_rev.set(Some(emote_rev));
@@ -1301,15 +1335,39 @@ impl EmojiOverlay {
         }
     }
 
+    fn step_category(&self, delta: i32) -> Option<EmojiCategory> {
+        let key = self.last_picker_key.borrow();
+        let cats = &key.as_ref()?.categories;
+        if cats.is_empty() {
+            return None;
+        }
+        let current = self.last_category.get().unwrap_or(cats[0]);
+        let idx = cats.iter().position(|&c| c == current).unwrap_or(0) as isize;
+        let next_idx = (idx + delta as isize).rem_euclid(cats.len() as isize) as usize;
+        cats.get(next_idx).copied()
+    }
+
     fn jump_to_category(&self, category: EmojiCategory) {
         self.apply_active_tab(category);
+        let is_searching = self
+            .last_picker_key
+            .borrow()
+            .as_ref()
+            .is_some_and(|k| k.is_searching);
+        if is_searching {
+            self.pending_jump_category.set(Some(category));
+            return;
+        }
         if let Some((_, sec_el)) = self
             .section_headers
             .borrow()
             .iter()
             .find(|(cat, _)| *cat == category)
         {
+            self.pending_jump_category.set(None);
             self.scroll.set_scroll_top(sec_el.offset_top().max(0));
+        } else {
+            self.pending_jump_category.set(Some(category));
         }
     }
 
@@ -1443,6 +1501,9 @@ impl EmojiOverlay {
         self.last_selected.set(None);
         self.last_category.set(None);
         self.last_anchor_pos.set(None);
+        self.pending_jump_category.set(None);
+        self.search.set_value("");
+        self.last_query_synced.borrow_mut().clear();
         if clear_prev_focus {
             self.prev_focus.borrow_mut().take();
             if let Some(active) = dom::document().and_then(|d| d.active_element())
@@ -1463,6 +1524,7 @@ impl EmojiOverlay {
         self.pill.set_text_content(Some(""));
         *self.last_pill_key.borrow_mut() = None;
         self.last_pill_pos.set(None);
+        self.last_pill_size.set(None);
         self.close_dom(true);
         self.emote_urls.borrow_mut().clear(|url| {
             let _ = Url::revoke_object_url(&url);

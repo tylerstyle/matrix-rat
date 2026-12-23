@@ -226,6 +226,7 @@ pub enum PickerKeyAction {
     Close,
     PickSelected { keep_open: bool },
     MoveGrid { dx: isize, dy: isize },
+    StepCategory(i32),
     TogglePackGlobal,
     Native,
 }
@@ -246,6 +247,13 @@ pub struct PickerKeyCtx {
 
 /// Routes a `keydown` event originating inside `#emoji-overlay`.
 pub fn route_picker_key(key: &str, ctx: PickerKeyCtx) -> PickerKeyAction {
+    if ctx.alt && !ctx.ctrl && !ctx.meta {
+        match key {
+            "ArrowLeft" => return PickerKeyAction::StepCategory(-1),
+            "ArrowRight" => return PickerKeyAction::StepCategory(1),
+            _ => {}
+        }
+    }
     if ctx.ctrl || ctx.alt || ctx.meta {
         return PickerKeyAction::Native;
     }
@@ -536,6 +544,33 @@ mod tests {
                 }
             ),
             PickerKeyAction::MoveGrid { dx: -1, dy: 0 }
+        );
+        assert_eq!(
+            route_picker_key(
+                "ArrowLeft",
+                PickerKeyCtx {
+                    alt: true,
+                    in_search: true,
+                    query_empty: false,
+                    ..base
+                }
+            ),
+            PickerKeyAction::StepCategory(-1)
+        );
+        assert_eq!(
+            route_picker_key("ArrowRight", PickerKeyCtx { alt: true, ..base }),
+            PickerKeyAction::StepCategory(1)
+        );
+        assert_eq!(
+            route_picker_key(
+                "ArrowLeft",
+                PickerKeyCtx {
+                    alt: true,
+                    ctrl: true,
+                    ..base
+                }
+            ),
+            PickerKeyAction::Native
         );
     }
 

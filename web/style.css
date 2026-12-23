@@ -684,6 +684,7 @@ body {
   inset: 0;
   z-index: 5;
   box-sizing: border-box;
+  background: transparent;
   outline: none;
   touch-action: manipulation;
   overscroll-behavior: contain;
