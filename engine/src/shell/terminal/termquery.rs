@@ -775,6 +775,7 @@ mod tests {
             ours,
             ours,
             &with_sizing(KEYBOARD_QUERY),
+            Order::AsAsked,
             Duration::from_secs(5),
         );
         assert!(reply.complete && reply.keyboard_enhanced && reply.text_sizing);
@@ -800,6 +801,7 @@ mod tests {
             ours,
             ours,
             &with_sizing(KEYBOARD_QUERY),
+            Order::AsAsked,
             Duration::from_millis(200),
         );
         assert_eq!(reply, Reply::default());
