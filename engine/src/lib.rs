@@ -51,6 +51,7 @@ mod fuzz_regressions;
 #[doc(hidden)]
 pub mod fuzzing;
 mod gallery;
+mod grant;
 mod highlight;
 mod identity;
 mod images;

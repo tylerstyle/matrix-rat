@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 
 use crate::lineedit::LineEdit;
 use crate::matrix::{
-    BackupStatus, BackupUpload, DeviceTrust, RecoveryStatus, Security, ServerBackup, Session,
-    SessionList, SessionTrust,
+    BackupStatus, BackupUpload, DeviceTrust, GrantSupport, RecoveryStatus, Security, ServerBackup,
+    Session, SessionList, SessionTrust,
 };
 use crate::model::UtdWhy;
 use crate::text::sanitize_line;
@@ -26,7 +26,8 @@ pub enum Click {
     Confirm,
     /// Step back to the list (or status), or close the popup from there.
     Cancel,
-    /// Open the account's web page for ending a session.
+    /// Open the account's web page for ending a session, or for approving the login of a
+    /// device that is being added.
     OpenWeb,
     /// Enter the recovery key.
     RecoveryKey,
@@ -43,6 +44,12 @@ pub enum Click {
     SaveKey,
     /// "I've saved it": the only way out of the page that shows the recovery key.
     KeySaved,
+    /// Add a device with a QR code. From anywhere, it opens the sessions popup there.
+    AddDevice,
+    /// Start that again with a new code.
+    NewCode,
+    /// The address that approves the new device's login: to the clipboard.
+    CopyAddress,
 }
 
 /// What the app keeps for both popups. The list and the backup's state are only kept
@@ -84,6 +91,13 @@ pub struct DevicesState {
     /// The user chose to leave anyway: nothing holds it up any more (not the browser's
     /// question on closing the page either).
     pub leaving_anyway: bool,
+    /// Whether the server lets this login add a device with a QR code, as it last
+    /// answered.
+    pub grant_support: Option<GrantSupport>,
+    /// The question is under way: its request.
+    pub grant_asked: Option<u64>,
+    /// A device is being added: the request the worker is busy with.
+    pub grant: Option<u64>,
 }
 
 /// Session ids, event ids and the reasons of failures stay out of a log: counts and
@@ -108,6 +122,8 @@ impl std::fmt::Debug for DevicesState {
             .field("pending_dismiss_hint", &self.pending_dismiss_hint)
             .field("leave_asked", &self.leave_asked.map(|(how, _)| how))
             .field("leaving_anyway", &self.leaving_anyway)
+            .field("grant_support", &self.grant_support)
+            .field("grant", &self.grant)
             .finish_non_exhaustive()
     }
 }
@@ -295,6 +311,8 @@ pub enum SessionStage {
     List,
     Rename(Rename),
     SignOut(SignOut),
+    /// Adding a device with a QR code.
+    Grant(Box<crate::grant::Grant>),
 }
 
 #[derive(Clone, Default)]

@@ -56,6 +56,9 @@ toml_edit = "0.25.21"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 # The first frame of a GIF, read without its pixels: browsers grow a GIF to it (the size check).
 gif = { version = "0.14", default-features = false, features = ["std"] }
+# The QR code that logs in a new device (`crate::grant`). The version the SDK's verification
+# brings on the terminal (it has no dependencies); its re-export is missing in the browser.
+qrcode = { version = "0.15", default-features = false }
 imagesize = { version = "0.15", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "heif"] }
 jpeg-decoder = { version = "0.3.2", default-features = false }
 # Grammar parsing & dump-load on both targets; built-in default syntaxes only natively
@@ -68,7 +71,7 @@ syntect = { path = "vendor/syntect", default-features = false, features = ["pars
 # crate here has the same version and features as before the browser build existed.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 # Matrix (pinned exactly in the workspace), with the default features.
-matrix-sdk = { workspace = true, default-features = true, features = ["bundled-sqlite", "sso-login", "socks", "qrcode", "experimental-search", "experimental-send-custom-to-device"] }
+matrix-sdk = { workspace = true, default-features = true, features = ["bundled-sqlite", "sso-login", "socks", "qrcode", "experimental-search", "experimental-send-custom-to-device", "unstable-msc4388"] }
 matrix-sdk-ui = { workspace = true, default-features = true }
 
 # TUI: ratatui with its default features, crossterm among them.
@@ -121,7 +124,7 @@ getrandom = "0.4.4"
 [target.'cfg(target_family = "wasm")'.dependencies]
 # The SDK without SQLite, the local login server, the search index and rustls with aws-lc
 # (C code): the browser's fetch, IndexedDB for the stores (phase 2) and the JS glue.
-matrix-sdk = { workspace = true, features = ["e2e-encryption", "automatic-room-key-forwarding", "experimental-send-custom-to-device", "js", "indexeddb"] }
+matrix-sdk = { workspace = true, features = ["e2e-encryption", "automatic-room-key-forwarding", "experimental-send-custom-to-device", "unstable-msc4388", "js", "indexeddb"] }
 matrix-sdk-ui = { workspace = true, features = ["js"] }
 # The same stores `indexeddb` opens, opened here: our media store goes in front of
 # theirs (matrix/media_store.rs). Already in the tree, with these features.

@@ -27,6 +27,16 @@ mod page;
 #[cfg(any(target_family = "wasm", test))]
 mod record;
 
+fn is_loopback(host: &str) -> bool {
+    matches!(host, "localhost" | "127.0.0.1" | "[::1]")
+}
+
+/// The homeserver gets the access token, and the page that approves a login the
+/// password: https, or http only on this machine.
+pub(crate) fn https_or_loopback(url: &url::Url) -> bool {
+    url.scheme() == "https" || (url.scheme() == "http" && url.host_str().is_some_and(is_loopback))
+}
+
 /// Said by the login screen after a logout the server did not hear of.
 pub(crate) const LOGGED_OUT_UNTOLD: &str = "Logged out here. The server could not be told, so \
      the session may still be listed on your account.";

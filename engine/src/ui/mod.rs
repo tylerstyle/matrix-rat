@@ -11,6 +11,7 @@ mod devices;
 mod doctor;
 mod gallery;
 mod global_search;
+mod grant;
 #[cfg(test)]
 pub(crate) mod help;
 #[cfg(not(test))]

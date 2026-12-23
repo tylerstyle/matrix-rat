@@ -34,31 +34,31 @@ fn tone_role(tone: Tone) -> Role {
 }
 
 /// One text field of a dialog.
-struct FieldSpec<'a> {
-    label: &'static str,
-    value: &'a mut LineEdit,
-    masked: bool,
-    focused: bool,
-    slot: usize,
+pub(super) struct FieldSpec<'a> {
+    pub label: &'static str,
+    pub value: &'a mut LineEdit,
+    pub masked: bool,
+    pub focused: bool,
+    pub slot: usize,
 }
 
 /// A popup made of some text, fields, a row of buttons and a note below them.
-struct Dialog<'a> {
-    title: &'a str,
-    footer: &'a str,
-    body: Vec<(String, Role)>,
-    fields: Vec<FieldSpec<'a>>,
+pub(super) struct Dialog<'a> {
+    pub title: &'a str,
+    pub footer: &'a str,
+    pub body: Vec<(String, Role)>,
+    pub fields: Vec<FieldSpec<'a>>,
     /// Label, what it does, and whether it has the keyboard focus.
-    buttons: Vec<(&'static str, Click, bool)>,
+    pub buttons: Vec<(&'static str, Click, bool)>,
     /// Buttons kept visible but drawn greyed out.
-    disabled: &'a [Click],
-    note: Option<(String, Role)>,
-    paste_text: bool,
+    pub disabled: &'a [Click],
+    pub note: Option<(String, Role)>,
+    pub paste_text: bool,
 }
 
 /// Where the screen is short (a phone), the words give way: its fields, buttons and
 /// note always show, and the buttons take as many rows as they need.
-fn draw_dialog(frame: &mut Frame, app: &mut App, area: Rect, dialog: Dialog) {
+pub(super) fn draw_dialog(frame: &mut Frame, app: &mut App, area: Rect, dialog: Dialog) {
     let inner_width = DIALOG_WIDTH
         .min(area.width.saturating_sub(2))
         .saturating_sub(4) as usize;
@@ -196,6 +196,7 @@ fn fit_lines(mut lines: Vec<(String, Role)>, room: usize, width: usize) -> Vec<(
 pub fn draw_sessions(frame: &mut Frame, app: &mut App, area: Rect, state: &mut SessionsPopup) {
     match &mut state.stage {
         SessionStage::List => sessions_list(frame, app, area, state),
+        SessionStage::Grant(grant) => super::grant::draw(frame, app, area, grant),
         SessionStage::Rename(rename) => {
             let busy = rename.request.is_some();
             let body = vec![(
@@ -360,7 +361,7 @@ fn sessions_list(frame: &mut Frame, app: &mut App, area: Rect, state: &mut Sessi
     let vouched = matches!(&list, Some(Ok(list)) if list.vouched);
     let per = if state.show_addresses { 2 } else { 1 };
     let wanted = (sessions.len().clamp(2, 10) * per) as u16;
-    let Some(rect) = centered(area, LIST_WIDTH, head.len() as u16 + wanted + 5) else {
+    let Some(rect) = centered(area, LIST_WIDTH, head.len() as u16 + wanted + 6) else {
         return;
     };
     let inner = popup(
@@ -369,7 +370,7 @@ fn sessions_list(frame: &mut Frame, app: &mut App, area: Rect, state: &mut Sessi
         area,
         rect,
         "Sessions",
-        "r rename · v verify · Del sign out · a addresses · Esc close",
+        "r rename · v verify · Del sign out · a addresses · n add · Esc close",
     );
     let mut y = 0u16;
     for line in head {
@@ -377,8 +378,8 @@ fn sessions_list(frame: &mut Frame, app: &mut App, area: Rect, state: &mut Sessi
         y += 1;
     }
     y += 1;
-    // The list, with the last two rows kept for the buttons.
-    let rows = (inner.height.saturating_sub(y + 2) as usize) / per;
+    // The list, with the last three rows kept for the buttons.
+    let rows = (inner.height.saturating_sub(y + 3) as usize) / per;
     state.page = rows;
     let selected = state.selected_index(sessions);
     if state.reveal {
@@ -453,8 +454,36 @@ fn sessions_list(frame: &mut Frame, app: &mut App, area: Rect, state: &mut Sessi
             app.hits.add(below, click);
         }
     }
-    // Buttons for the selected session.
+    // Below the buttons for the selected session: a new one, or why not.
     let at = row(inner, inner.height.saturating_sub(1));
+    let (offered, why) = super::grant::entry(app);
+    const ADD: &str = " Add a device with a QR code ";
+    let rect = Rect::new(at.x, at.y, (width(ADD) as u16).min(at.width), at.height);
+    if offered {
+        button(frame, &theme, rect, ADD, false);
+    } else {
+        frame.render_widget(
+            Line::from(Span::styled(ADD, theme.style(Role::Muted))),
+            rect,
+        );
+    }
+    app.hits
+        .add(rect, HitId::Do(Action::Devices(Click::AddDevice)));
+    let beside = Rect::new(
+        rect.right() + 1,
+        at.y,
+        at.width.saturating_sub(rect.width + 1),
+        at.height,
+    );
+    frame.render_widget(
+        Line::from(Span::styled(
+            truncate(why, beside.width as usize),
+            theme.style(Role::Muted),
+        )),
+        beside,
+    );
+    // Buttons for the selected session.
+    let at = row(inner, inner.height.saturating_sub(2));
     let mut x = at.x;
     let addresses = if state.show_addresses {
         " Hide addresses "

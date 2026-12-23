@@ -502,6 +502,9 @@ pub struct PaletteContext {
     /// words; `None` where it can.
     pub recovery_set_up_refused: Option<&'static str>,
     pub recovery_reset_refused: Option<&'static str>,
+    /// Why no device can be added with a QR code from here, in a few words; `None` where
+    /// it can, or where the server has yet to be asked.
+    pub add_device_refused: Option<&'static str>,
     pub ignored_users: usize,
     pub wanted_theme: String,
     pub theme_dark: Option<String>,
@@ -591,6 +594,7 @@ impl std::fmt::Debug for PaletteContext {
             .field("backup_status", &self.backup_status)
             .field("recovery_set_up_refused", &self.recovery_set_up_refused)
             .field("recovery_reset_refused", &self.recovery_reset_refused)
+            .field("add_device_refused", &self.add_device_refused)
             .field("ignored_users", &self.ignored_users)
             .field("themes", &self.themes.len())
             .field("filter_unread", &self.filter_unread)
@@ -2906,6 +2910,19 @@ fn collect_settings(ctx: &PaletteContext, out: &mut Vec<Entry>) {
             enabled: ctx.connected,
         },
         SettingItem {
+            target: Target::Action(Action::Devices(crate::devices::Click::AddDevice)),
+            title: "Add a device with a QR code…",
+            hint: ctx.add_device_refused.map(str::to_owned),
+            aliases: &[
+                "log in a phone",
+                "link a device",
+                "new session",
+                "qr login",
+                "sessions",
+            ],
+            enabled: ctx.connected && ctx.add_device_refused.is_none(),
+        },
+        SettingItem {
             target: Target::Action(Action::Setting(Setting::KeyBackup)),
             title: "Key backup and recovery",
             hint: Some(ctx.backup_status.to_owned()),
@@ -3161,6 +3178,7 @@ mod tests {
             backup_status: "unknown",
             recovery_set_up_refused: Some("status not known yet"),
             recovery_reset_refused: Some("status not known yet"),
+            add_device_refused: None,
             ignored_users: 0,
             target: Some(("rust".to_owned(), crate::model::RoomKind::Room)),
             update_offer: false,
