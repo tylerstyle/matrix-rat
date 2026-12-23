@@ -359,7 +359,9 @@ impl VerifyPopup {
                 Some(VerifyStage::Compare { .. }) if self.compare_shown => &[B::Match, B::Mismatch],
                 Some(VerifyStage::Compare { .. }) => &[B::Cancel],
                 Some(VerifyStage::Waiting) => &[B::Retry, B::Cancel],
-                Some(VerifyStage::Starting | VerifyStage::Confirmed) => &[B::Cancel],
+                Some(VerifyStage::Invited | VerifyStage::Starting | VerifyStage::Confirmed) => {
+                    &[B::Cancel]
+                }
                 // It goes on without the popup.
                 Some(VerifyStage::Saving | VerifyStage::Done | VerifyStage::Cancelled { .. }) => {
                     &[B::Close]

@@ -2437,6 +2437,8 @@ async fn direct_chat(
         .create_dm(&user)
         .await
         .map_err(|err| failed("start the chat", &err))?;
+    // Or the first messages could go out without a key for them.
+    super::verify::know_member(&created, &user).await;
     Ok(Some(created.room_id().to_string()))
 }
 
@@ -4034,6 +4036,45 @@ pub(super) mod tests {
         // made, were it asked for).
         left.mark(chat);
         assert_eq!(direct_chat(&client, &left, BOB, false).await, Ok(None));
+    }
+
+    /// The server tells of a new chat before the other person is invited, and the members
+    /// fetched in that moment are taken for all: what is said there is for Bob too.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_first_message_in_a_new_chat_can_be_read_there() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use crate::matrix::invite::tests as inviting;
+        use crate::matrix::spaces::fake::Reply;
+
+        let made = Arc::new(AtomicBool::new(false));
+        let bob = inviting::keys_of(BOB, "BOBDEVICE").await;
+        let (server, client, room) = inviting::alice_in(vec![inviting::encryption()], Some(bob), {
+            let made = made.clone();
+            move |request| {
+                if request.path.ends_with("/createRoom") {
+                    made.store(true, Ordering::SeqCst);
+                    let room = serde_json::json!({ "room_id": inviting::ROOM });
+                    return Some(Reply::Json(room.to_string()));
+                }
+                (inviting::is_members(request) && made.load(Ordering::SeqCst)).then(|| {
+                    let people = [("@alice:localhost", "join"), (BOB, "invite")];
+                    Reply::Json(inviting::member_list(&people).to_string())
+                })
+            }
+        })
+        .await;
+        // The room is there already, with Alice alone in it.
+        room.sync_members().await.unwrap();
+        assert!(room.are_members_synced());
+        let left = LeftRooms::default();
+        assert_eq!(
+            direct_chat(&client, &left, BOB, true).await,
+            Ok(Some(inviting::ROOM.to_owned()))
+        );
+        inviting::say(&room, "hello Bob").await;
+        assert_eq!(inviting::count(&server, inviting::is_to_device), 1);
     }
 
     #[tokio::test]
