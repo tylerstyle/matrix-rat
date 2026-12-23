@@ -649,6 +649,7 @@ body.mr-kbd-open {
   touch-action: manipulation;
   -webkit-user-select: none;
   user-select: none;
+  -webkit-touch-callout: none;
 }
 #quick-react-pill[hidden] {
   display: none;
@@ -723,6 +724,9 @@ body.mr-kbd-open {
   outline: none;
   touch-action: manipulation;
   overscroll-behavior: contain;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
 }
 #emoji-overlay[hidden] {
   display: none;
@@ -780,6 +784,9 @@ body.mr-kbd-open {
   outline: none;
   -webkit-appearance: none;
   appearance: none;
+  -webkit-user-select: text;
+  user-select: text;
+  -webkit-touch-callout: default;
 }
 #emoji-search:focus {
   border-color: var(--mr-primary);
@@ -799,6 +806,9 @@ body.mr-kbd-open {
   font-weight: 700;
   cursor: pointer;
   touch-action: manipulation;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
 }
 #emoji-tabs {
   order: 2;
@@ -830,6 +840,9 @@ body.mr-kbd-open {
   cursor: pointer;
   border-radius: 6px 6px 0 0;
   touch-action: manipulation;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
 }
 .mr-ep-tab:hover {
   background: var(--mr-surface-high);
@@ -870,6 +883,9 @@ body.mr-kbd-open {
   font-weight: 700;
   letter-spacing: 0.06em;
   text-transform: uppercase;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
 }
 .mr-ep-pack-toggle {
   display: inline-flex;
@@ -886,6 +902,9 @@ body.mr-kbd-open {
   letter-spacing: 0;
   text-transform: none;
   cursor: pointer;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
 }
 .mr-ep-pack-toggle.on {
   border-color: var(--mr-primary);
@@ -921,6 +940,9 @@ body.mr-kbd-open {
   font-family: "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla", sans-serif;
   cursor: pointer;
   touch-action: manipulation;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
 }
 .mr-ep-cell:hover {
   background: var(--mr-surface-high);
@@ -932,6 +954,8 @@ body.mr-kbd-open {
 .mr-ep-emote-img {
   width: 78%;
   height: 78%;
+  max-width: 30px;
+  max-height: 30px;
   display: block;
   object-fit: contain;
   pointer-events: none;
@@ -1003,12 +1027,16 @@ body.mr-kbd-open {
   order: 4;
   border-bottom: 0;
   border-top: 1px solid var(--mr-outline);
+  gap: 0;
   /* body owns env(safe-area-inset-bottom) when the soft keyboard is closed. */
-  padding: 5px 6px 6px;
+  padding: 5px 4px 6px;
 }
 #emoji-overlay.mr-ep-sheet .mr-ep-tab {
+  flex: 1 1 0;
+  min-width: 28px;
   min-height: 40px;
-  font-size: 19px;
+  padding: 5px 2px 6px;
+  font-size: 17px;
   border-bottom: 0;
   border-top: 2px solid transparent;
   border-radius: 0 0 6px 6px;
@@ -1020,16 +1048,37 @@ body.mr-kbd-open {
   display: none;
 }
 #emoji-overlay.mr-ep-sheet .mr-ep-grid {
-  grid-template-columns: repeat(7, 1fr);
+  grid-template-columns: repeat(auto-fill, minmax(46px, 1fr));
   gap: 5px;
 }
 #emoji-overlay.mr-ep-sheet .mr-ep-cell {
   font-size: 26px;
   min-height: 42px;
 }
+#emoji-overlay.mr-ep-sheet .mr-ep-emote-img {
+  max-width: 34px;
+  max-height: 34px;
+}
 #emoji-overlay.mr-ep-sheet #emoji-close {
   min-height: 38px;
   padding: 0 14px;
+}
+@media (max-height: 500px) {
+  #emoji-overlay.mr-ep-sheet #emoji-panel {
+    height: min(86%, 560px);
+  }
+  #emoji-overlay.mr-ep-sheet .mr-ep-handle {
+    padding: 5px 0 1px;
+  }
+  #emoji-overlay.mr-ep-sheet #emoji-head {
+    padding: 6px 10px;
+  }
+  #emoji-overlay.mr-ep-sheet #emoji-tabs {
+    padding: 3px 4px 4px;
+  }
+  #emoji-overlay.mr-ep-sheet .mr-ep-tab {
+    min-height: 36px;
+  }
 }
 
 /* Browser video overlay over #term/#avatars (z-index: 6, below #overlay at 10). Bottom

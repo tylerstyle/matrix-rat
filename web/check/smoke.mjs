@@ -3208,10 +3208,44 @@ if (part("demo")) {
     const openState = await phoneEmoji.eval(`(() => {
       const ov = document.getElementById('emoji-overlay');
       const s = document.getElementById('emoji-search');
+      const cell = ov?.querySelector('.mr-ep-cell');
+      const secHead = ov?.querySelector('.mr-ep-sec-head');
+      const tabs = document.getElementById('emoji-tabs');
+      const tabBtns = tabs ? [...tabs.querySelectorAll('.mr-ep-tab')] : [];
+      const lastTab = tabBtns.at(-1);
+      const tabsRect = tabs?.getBoundingClientRect();
+      const lastTabRect = lastTab?.getBoundingClientRect();
       return {
         open: !!ov && !ov.hidden,
         sheet: !!ov && ov.classList.contains('mr-ep-sheet'),
         searchFocused: document.activeElement === s,
+        cellUserSelect: cell ? getComputedStyle(cell).userSelect : null,
+        secHeadUserSelect: secHead ? getComputedStyle(secHead).userSelect : null,
+        searchUserSelect: s ? getComputedStyle(s).userSelect : null,
+        tabsCount: tabBtns.length,
+        tabsScrollW: tabs ? tabs.scrollWidth : -1,
+        tabsClientW: tabs ? tabs.clientWidth : -1,
+        lastTabFits: !!tabsRect && !!lastTabRect && lastTabRect.right <= tabsRect.right + 0.5,
+      };
+    })()`);
+    // Resize open bottom sheet to landscape (844x390, mobile: true) and verify responsive
+    // column count, compact cell size, and >= 2 visible rows in #emoji-scroll.
+    await phoneEmoji.cmd("Emulation.setDeviceMetricsOverride", {
+      width: 844, height: 390, deviceScaleFactor: 2, mobile: true,
+    });
+    await sleep(150);
+    const landscapeState = await phoneEmoji.eval(`(() => {
+      const grid = document.querySelector('#emoji-overlay .mr-ep-grid');
+      const sc = document.getElementById('emoji-scroll');
+      const cells = grid ? [...grid.querySelectorAll('.mr-ep-cell')] : [];
+      if (!grid || !sc || cells.length === 0) return { cols: 0, cellW: 0, cellH: 0, scrollH: 0 };
+      const firstRect = cells[0].getBoundingClientRect();
+      const cols = cells.filter((c) => Math.abs(c.getBoundingClientRect().top - firstRect.top) < 2).length;
+      return {
+        cols,
+        cellW: firstRect.width,
+        cellH: firstRect.height,
+        scrollH: sc.clientHeight,
       };
     })()`);
     await phoneEmoji.eval(`(() => {
@@ -3224,9 +3258,20 @@ if (part("demo")) {
     await phoneEmoji.eval(`document.getElementById('emoji-close')?.click()`);
     await sleep(120);
     const closedByDone = await phoneEmoji.eval(`document.getElementById('emoji-overlay').hidden === true`);
-    ok("phone emoji sheet: opens unfocused (.mr-ep-sheet), compose tap stays open for multi-insert, Done closes",
-      openState.open && openState.sheet && !openState.searchFocused && stayedOpen && closedByDone,
-      JSON.stringify({ openState, stayedOpen, closedByDone }));
+    ok("phone emoji sheet: opens unfocused (.mr-ep-sheet), portrait tabs fit, disables grid selection, scales in landscape, compose tap stays open, Done closes",
+      openState.open && openState.sheet && !openState.searchFocused
+        && openState.cellUserSelect === "none"
+        && openState.secHeadUserSelect === "none"
+        && openState.searchUserSelect === "text"
+        && openState.tabsCount > 0
+        && openState.tabsScrollW <= openState.tabsClientW + 1
+        && openState.lastTabFits
+        && landscapeState.cols >= 10
+        && landscapeState.cellW > 0 && landscapeState.cellW <= 64
+        && landscapeState.cellH > 0 && landscapeState.cellH <= 64
+        && landscapeState.scrollH >= landscapeState.cellH * 1.9
+        && stayedOpen && closedByDone,
+      JSON.stringify({ openState, landscapeState, stayedOpen, closedByDone }));
   } finally {
     await phoneEmoji.close();
   }
@@ -16221,7 +16266,11 @@ if (sessionUrl && part("emoji-web")) {
       const toggle = ov.querySelector('.mr-ep-pack-toggle');
       const img = ov.querySelector('.mr-ep-emote-img');
       if (!toggle || !img || !img.complete || img.naturalWidth <= 0) return false;
-      return img.src.startsWith('blob:') && getComputedStyle(img).objectFit === 'contain';
+      const r = img.getBoundingClientRect();
+      return img.src.startsWith('blob:')
+        && getComputedStyle(img).objectFit === 'contain'
+        && r.width > 0 && r.width <= 36
+        && r.height > 0 && r.height <= 36;
     })()`), 20000);
     // Scroll into "Big Smoke Pack" (first to the section header, then mid-pack after a
     // frame) and check DOM <img> bound + fallbacks.
@@ -16309,11 +16358,37 @@ if (sessionUrl && part("emoji-web")) {
       return window.__ewScrollCount ?? -1;
     })()`);
     const distinctSrcs = betaState.srcs.every((src) => src.startsWith("blob:") && !alphaState.srcs.includes(src));
+    await emotePage.cmd("Emulation.setDeviceMetricsOverride", {
+      width: 844, height: 390, deviceScaleFactor: 2, mobile: true,
+    });
+    await emotePage.cmd("Emulation.setTouchEmulationEnabled", {
+      enabled: true, configuration: "mobile", maxTouchPoints: 2,
+    });
+    const landscapeEmote = await pollEval(() => emotePage.eval(`(() => {
+      const ov = document.getElementById('emoji-overlay');
+      const img = ov?.querySelector('img.mr-ep-emote-img');
+      if (!ov || ov.hidden || !ov.classList.contains('mr-ep-sheet') || !img || !img.complete) return false;
+      const r = img.getBoundingClientRect();
+      return r.width > 0 && r.width <= 36 && r.height > 0 && r.height <= 36;
+    })()`), 5000);
+    const landscapeEmoteInfo = await emotePage.eval(`(() => {
+      const ov = document.getElementById('emoji-overlay');
+      const img = ov?.querySelector('img.mr-ep-emote-img');
+      const r = img?.getBoundingClientRect();
+      return {
+        sheet: !!ov && ov.classList.contains('mr-ep-sheet'),
+        w: r ? r.width : 0,
+        h: r ? r.height : 0,
+      };
+    })()`);
     await emotePage.key("Escape", "Escape", 27);
 
     ok("emoji-web: custom emoji renders as square blob: <img> in timeline and #emoji-overlay",
       !!timelineEmote && !!pickerEmote,
       `timeline=${!!timelineEmote}, picker=${!!pickerEmote}`);
+    ok("emoji-web: custom emoji image stays capped (<= 36px) in landscape phone sheet",
+      !!landscapeEmote,
+      JSON.stringify(landscapeEmoteInfo));
     ok("emoji-web: large 260-emoji pack bounds mounted <img> tiles to <= 128 with fallbacks",
       !!midPackBound && boundCounts.imgs > 0 && boundCounts.imgs <= 128 && boundCounts.fbs > 0,
       JSON.stringify(boundCounts));
