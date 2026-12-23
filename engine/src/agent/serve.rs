@@ -8,7 +8,8 @@
 //!   news of watched rooms to the listeners. It asks the worker for nothing but these:
 //!   send a text (also as an answer), read a room (its end, or what stands before a
 //!   message), watch a room and stop watching it, change a signed message of the
-//!   account's own, add a reaction, and find and fetch the file of a message.
+//!   account's own, add a reaction, find and fetch the file of a message, and send a
+//!   file whose bytes the client gave.
 //! - A **connection** ([`connection`]) reads request lines and writes answers; it
 //!   knows the hub only through [`HubHandle`].
 //! - The **accept loop** ([`accept`]) lets in this user's programs, a bounded number
@@ -16,8 +17,8 @@
 //!
 //! Everything waits with a limit and keeps a bounded amount: a line, a queue of
 //! requests, the messages held for a listener (one that does not read fast enough is
-//! dropped, not buffered for), and two files at a time on their way to a client (they
-//! are held in memory; `serve` writes none to the disk).
+//! dropped, not buffered for), and two files at a time on their way to or from a client
+//! (they are held in memory; `serve` writes none to the disk and reads none from it).
 
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
@@ -32,11 +33,11 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 
 use super::filetype;
-use super::proto::{self, Code, LineReader, Msg, Read, Refusal, Request, RoomInfo, Trust};
+use super::proto::{self, Code, LineReader, Msg, Read, Refusal, Request, RoomInfo, Trust, Upload};
 use super::socket::{self, BindError, SocketFile};
 use crate::logsafe;
 use crate::matrix::{
-    AgentCmd, AgentEvent, Found, HeldFile, Hold, MatrixCmd, MatrixEvent, MatrixHandle,
+    AgentCmd, AgentEvent, FileToSend, Found, HeldFile, Hold, MatrixCmd, MatrixEvent, MatrixHandle,
     RoomCategory, RoomSummary, SecretStoreMode, WorkerOptions,
 };
 use crate::paths::Paths;
@@ -45,7 +46,7 @@ use crate::paths::Paths;
 const MAX_WAITING: usize = 64;
 /// Requests the worker is busy with at once.
 const MAX_PENDING: usize = 64;
-/// Files fetched and handed over at once.
+/// Files fetched and handed over, or taken and sent, at once.
 const MAX_TRANSFERS: usize = 2;
 /// Rooms watched at once (the worker's own limit).
 const MAX_WATCHED: usize = crate::matrix::AGENT_MAX_WATCHED;
@@ -71,6 +72,8 @@ pub struct Limits {
     pub sync: Duration,
     /// How long a `download` may take in all, from its request to its last byte.
     pub transfer: Duration,
+    /// How long an `upload` may take in all, from its request to its answer.
+    pub upload: Duration,
     /// How long the worker gets to stop.
     pub stop: Duration,
     /// How long, on stopping, the connections get to write down that it is over.
@@ -91,6 +94,7 @@ impl Default for Limits {
             ready: Duration::from_secs(20),
             sync: Duration::from_secs(30),
             transfer: Duration::from_secs(60),
+            upload: Duration::from_secs(120),
             stop: Duration::from_secs(5),
             grace: Duration::from_secs(2),
             backlog: 64,
@@ -170,6 +174,19 @@ pub enum HubRequest {
         place: OwnedSemaphorePermit,
         reply: Reply<Transfer>,
     },
+    /// Which room this is: its id.
+    Room {
+        room: String,
+        reply: Reply<String>,
+    },
+    /// Send a file, all of whose bytes are there.
+    Upload {
+        room_id: String,
+        file: Box<FileToSend>,
+        reply: Reply<String>,
+    },
+    /// Somebody who waited for an answer has gone: what was asked need not go on.
+    GivenUp,
     /// Whether the account has something unread in a room, as the worker told last.
     #[cfg(test)]
     Unread {
@@ -184,9 +201,14 @@ impl HubRequest {
             Self::Rooms { reply } => {
                 let _ = reply.send(Err(refusal));
             }
-            Self::Send { reply, .. } | Self::Answer { reply, .. } | Self::Edit { reply, .. } => {
+            Self::Send { reply, .. }
+            | Self::Answer { reply, .. }
+            | Self::Edit { reply, .. }
+            | Self::Room { reply, .. }
+            | Self::Upload { reply, .. } => {
                 let _ = reply.send(Err(refusal));
             }
+            Self::GivenUp => {}
             Self::Read { reply, .. } | Self::Page { reply, .. } => {
                 let _ = reply.send(Err(refusal));
             }
@@ -520,6 +542,8 @@ pub struct Hub {
     finds: HashMap<u64, (String, FindReply)>,
     /// Files that are being fetched, each with the place it takes.
     fetches: HashMap<u64, (Reply<Transfer>, OwnedSemaphorePermit)>,
+    /// Files that are being sent. The worker has the place of each.
+    uploads: HashMap<u64, Reply<String>>,
     /// By room id.
     watched: HashMap<String, Watch>,
 }
@@ -538,6 +562,7 @@ impl std::fmt::Debug for Hub {
             .field("reactions", &self.reactions.len())
             .field("finds", &self.finds.len())
             .field("fetches", &self.fetches.len())
+            .field("uploads", &self.uploads.len())
             .field("watched", &self.watched.len())
             .field(
                 "listeners",
@@ -577,6 +602,7 @@ impl Hub {
             reactions: HashMap::new(),
             finds: HashMap::new(),
             fetches: HashMap::new(),
+            uploads: HashMap::new(),
             watched: HashMap::new(),
         };
         (
@@ -801,7 +827,7 @@ impl Hub {
 
     /// Everyone who waits for an answer of the worker is told `refusal` instead.
     fn refuse_all(&mut self, refusal: &Refusal) {
-        for (_, reply) in self.sends.drain() {
+        for (_, reply) in self.sends.drain().chain(self.uploads.drain()) {
             let _ = reply.send(Err(refusal.clone()));
         }
         for (_, (_, reply)) in self.reads.drain() {
@@ -889,7 +915,8 @@ impl Hub {
     fn on_agent(&mut self, event: AgentEvent) {
         match event {
             AgentEvent::Sent { request, result } => {
-                if let Some(reply) = self.sends.remove(&request) {
+                let sent = self.sends.remove(&request);
+                if let Some(reply) = sent.or_else(|| self.uploads.remove(&request)) {
                     let sent = match result {
                         Ok(event_id) => proto::clean_id(&event_id).ok_or_else(|| {
                             Refusal::new(
@@ -1140,6 +1167,28 @@ impl Hub {
                     let _ = reply.send(Err(refusal));
                 }
             },
+            HubRequest::Room { room, reply } => {
+                let _ = reply.send(self.resolve(&room));
+            }
+            // (Asked for again: the account may have left the room while the bytes came.)
+            HubRequest::Upload {
+                room_id,
+                file,
+                reply,
+            } => match self.begin(&room_id) {
+                Ok((room_id, request)) => {
+                    self.matrix.send(MatrixCmd::Agent(AgentCmd::Upload {
+                        request,
+                        room_id,
+                        file,
+                    }));
+                    self.uploads.insert(request, reply);
+                }
+                Err(refusal) => {
+                    let _ = reply.send(Err(refusal));
+                }
+            },
+            HubRequest::GivenUp => self.give_up(),
             #[cfg(test)]
             HubRequest::Unread { room_id, reply } => {
                 let unread = self
@@ -1192,7 +1241,8 @@ impl Hub {
             + self.edits.len()
             + self.reactions.len()
             + self.finds.len()
-            + self.fetches.len();
+            + self.fetches.len()
+            + self.uploads.len();
         if pending >= MAX_PENDING {
             return Err(busy());
         }
@@ -1254,18 +1304,7 @@ impl Hub {
         self.reads.retain(|_, (_, reply)| !reply.is_closed());
         self.edits.retain(|_, (_, reply)| !reply.is_closed());
         self.reactions.retain(|_, (_, reply)| !reply.is_closed());
-        // Nobody waits for these any more: the worker need not go on, and the place of
-        // a file is free again.
-        let finds = self.finds.extract_if(|_, (_, reply)| reply.is_closed());
-        let fetches = self.fetches.extract_if(|_, (reply, _)| reply.is_closed());
-        let given_up: Vec<u64> = finds
-            .map(|(request, _)| request)
-            .chain(fetches.map(|(request, _)| request))
-            .collect();
-        for request in given_up {
-            self.matrix
-                .send(MatrixCmd::Agent(AgentCmd::GiveUp { request }));
-        }
+        self.give_up();
         let sync = self.limits.sync;
         let mut idle = Vec::new();
         for (room_id, watch) in &mut self.watched {
@@ -1291,6 +1330,23 @@ impl Hub {
             self.watched.remove(&room_id);
             self.matrix
                 .send(MatrixCmd::Agent(AgentCmd::Unwatch { room_id }));
+        }
+    }
+
+    /// Stops what has to do with files and nobody waits for any more: the worker need
+    /// not go on, and the place of a file is free again.
+    fn give_up(&mut self) {
+        let finds = self.finds.extract_if(|_, (_, reply)| reply.is_closed());
+        let fetches = self.fetches.extract_if(|_, (reply, _)| reply.is_closed());
+        let uploads = self.uploads.extract_if(|_, reply| reply.is_closed());
+        let given_up: Vec<u64> = finds
+            .map(|(request, _)| request)
+            .chain(fetches.map(|(request, _)| request))
+            .chain(uploads.map(|(request, _)| request))
+            .collect();
+        for request in given_up {
+            self.matrix
+                .send(MatrixCmd::Agent(AgentCmd::GiveUp { request }));
         }
     }
 }
@@ -1445,15 +1501,56 @@ impl HubHandle {
     /// The bytes of a file that was found, as soon as one of the [`MAX_TRANSFERS`]
     /// places is free.
     pub async fn fetch(&self, file: HeldFile, until: Instant) -> Result<Transfer, Refusal> {
-        let place = self.transfers.clone().acquire_owned();
-        let place = match tokio::time::timeout_at(until, place).await {
-            Ok(Ok(place)) => place,
-            Ok(Err(_)) => return Err(Refusal::stopping()),
-            Err(_) => return Err(busy()),
-        };
+        let place = self.place(until).await?;
         let limit = until.saturating_duration_since(Instant::now());
         self.ask(limit, |reply| HubRequest::Fetch { file, place, reply })
             .await
+    }
+
+    /// One of the [`MAX_TRANSFERS`] places, as soon as it is free.
+    async fn place(&self, until: Instant) -> Result<OwnedSemaphorePermit, Refusal> {
+        let place = self.transfers.clone().acquire_owned();
+        match tokio::time::timeout_at(until, place).await {
+            Ok(Ok(place)) => Ok(place),
+            Ok(Err(_)) => Err(Refusal::stopping()),
+            Err(_) => Err(busy()),
+        }
+    }
+
+    /// The id of the room that an `upload` names, and a place for its file.
+    async fn make_room(
+        &self,
+        room: String,
+        until: Instant,
+    ) -> Result<(String, OwnedSemaphorePermit), Refusal> {
+        let limit = until.saturating_duration_since(Instant::now());
+        let room_id = self
+            .ask(limit, |reply| HubRequest::Room { room, reply })
+            .await?;
+        Ok((room_id, self.place(until).await?))
+    }
+
+    /// Sends a file; the id of its event. Dropped, or out of time, it has to be
+    /// [given up](Self::give_up).
+    async fn upload(
+        &self,
+        room_id: String,
+        file: Box<FileToSend>,
+        until: Instant,
+    ) -> Result<String, Refusal> {
+        let limit = until.saturating_duration_since(Instant::now());
+        self.ask(limit, |reply| HubRequest::Upload {
+            room_id,
+            file,
+            reply,
+        })
+        .await
+    }
+
+    /// Has the hub stop what this connection asked for and does not wait for any more:
+    /// now, and not when it tidies up the next time.
+    async fn give_up(&self) {
+        let _ = self.requests.send(HubRequest::GivenUp).await;
     }
 
     #[cfg(test)]
@@ -1593,6 +1690,7 @@ where
             Ok(Request::Download { room, event_id }) => {
                 download(&mut lines, &mut writer, &hub, room, event_id).await
             }
+            Ok(Request::Upload(about)) => upload(&mut lines, &mut writer, &hub, about).await,
         };
         if !going {
             return;
@@ -1719,6 +1817,104 @@ where
     };
     drop(place);
     handed
+}
+
+/// An `upload`: finds the room and a place for the file, says that its bytes are
+/// wanted, takes exactly as many as were stated, and has them sent. `false` if this was
+/// the connection's last word: the client is gone, does not read, or sent something else
+/// than it said it would. Then nothing is sent, as long as the file's message is not
+/// with the server already. A refusal before the bytes were taken is the last word too:
+/// if they come all the same, they must not be read as requests.
+async fn upload<R, W>(
+    lines: &mut LineReader<R>,
+    writer: &mut W,
+    hub: &HubHandle,
+    about: Upload,
+) -> bool
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let limits = &hub.limits;
+    let until = Instant::now() + limits.upload;
+    let Upload {
+        room,
+        name,
+        bytes: count,
+        signature,
+        caption,
+        reply_to,
+    } = about;
+    let mut closed = hub.closed.clone();
+    let taken = async {
+        // Until the bytes are wanted the client has nothing to say; one that is gone
+        // needs no place.
+        let early = || Refusal::bad("something came before the file was wanted");
+        let (room_id, place) = tokio::select! {
+            made = hub.make_room(room, until) => made?,
+            () = lines.stirs() => return Err(early()),
+        };
+        if lines.has_stirred().await {
+            return Err(early());
+        }
+        if !say(writer, &proto::wants_line(&room_id, count), limits).await {
+            return Err(Refusal::new(Code::Timeout, "the answer was not read"));
+        }
+        let bytes = tokio::select! {
+            bytes = tokio::time::timeout_at(until, lines.bytes(count, limits.write)) => {
+                bytes.unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
+            }
+            () = closing(&mut closed) => return Err(Refusal::stopping()),
+        };
+        match bytes {
+            Ok(_) if lines.has_stirred().await => {
+                Err(Refusal::bad("more came than the bytes that were stated"))
+            }
+            Ok(bytes) => Ok((room_id, place, bytes)),
+            Err(err) if err.kind() == std::io::ErrorKind::TimedOut => Err(Refusal::new(
+                Code::Timeout,
+                "the bytes of the file did not come in time",
+            )),
+            Err(_) => Err(Refusal::bad("fewer bytes came than were stated")),
+        }
+    };
+    let (room_id, place, bytes) = match taken.await {
+        Ok(taken) => taken,
+        Err(mut refusal) => {
+            refusal.message.push_str("; nothing was sent");
+            say(writer, &refusal.line(), limits).await;
+            return false;
+        }
+    };
+    let file = Box::new(FileToSend {
+        name,
+        bytes,
+        signature,
+        caption: caption.as_deref().map(proto::clean_outgoing),
+        reply_to,
+        place,
+    });
+    // The client waits for the answer and has nothing to say until then. Whatever comes
+    // from it, its end above all, stops the sending.
+    let sent = tokio::select! {
+        sent = hub.upload(room_id, file, until) => sent,
+        () = lines.stirs() => {
+            hub.give_up().await;
+            return false;
+        }
+    };
+    match sent {
+        Ok(event_id) => say(writer, &proto::sent_line(&event_id), limits).await,
+        Err(mut refusal) => {
+            if matches!(refusal.code, Code::Timeout | Code::Stopping) {
+                hub.give_up().await;
+                refusal
+                    .message
+                    .push_str("; the file may or may not have been sent");
+            }
+            refuse(writer, &refusal, limits).await
+        }
+    }
 }
 
 /// Waits until `serve` is stopping (or whoever would say so is gone).

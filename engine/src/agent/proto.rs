@@ -14,6 +14,7 @@
 //! | `{"op":"edit","room":R,"event_id":E,"signature":S,"text":T}` | `{"ok":true,"room":"!…","event_id":E}`: the account's own message `E`, which begins with `S`, says `T` now, which begins with `S` too |
 //! | `{"op":"react","room":R,"event_id":E,"key":K}` | `{"ok":true,"room":"!…","event_id":E,"already":B}`: `B` says that the account's reaction `K` was there before |
 //! | `{"op":"download","room":R,"event_id":E}` | `{"ok":true,"room":"!…","message":{…},"name":"…"}`, then see below |
+//! | `{"op":"upload","room":R,"name":F,"bytes":N}`, and what there is of `"signature":S`, `"caption":C`, `"reply_to":E` | `{"ok":true,"room":"!…","wants":N}`, then see below |
 //!
 //! `R` is a room id, or the exact name or the main address of a joined room. Several
 //! requests may follow each other on one connection, except after `listen`.
@@ -25,6 +26,15 @@
 //! lines again. Anything the client sends while the bytes are fetched or sent ends the
 //! connection. `serve` never opens a path for a client: the bytes go through the
 //! socket, and only the client knows where they are kept.
+//!
+//! An `upload` is one as well. The client says what it has: a file that is called `F`
+//! and has `N` bytes. `serve` checks all that was said, waits until it has room for the
+//! file, and says that it wants it. Then come exactly `N` raw bytes from the client, and
+//! when the server has the file and its message, `{"ok":true,"event_id":"$…"}`. A byte
+//! that comes before it is wanted, one that is missing for too long, and one too many
+//! end the connection, and nothing is sent; so does a refusal before the bytes are there.
+//! With `S` the file is an agent's: its caption `C` begins with `S`, and without a caption
+//! it gets one that says `S` and its name. `serve` gets a name and never a path.
 //!
 //! What came after the first four requests has an `op` of its own, also where a part
 //! more in an old one would have done: an older `serve` leaves out the parts it does
@@ -65,8 +75,8 @@ pub const MAX_NAME: usize = 256;
 pub const MAX_ID: usize = 255;
 /// The longest reason of a refusal, in characters.
 pub const MAX_REASON: usize = 300;
-/// The largest file a `download` hands over: as the message states it, and as it
-/// comes in.
+/// The largest file a `download` hands over (as the message states it, and as it
+/// comes in), and the largest one an `upload` takes.
 pub const MAX_FILE: usize = 25 * 1024 * 1024;
 /// The longest type of a file handed out (`image/png`), in bytes.
 pub const MAX_MIME: usize = 100;
@@ -82,6 +92,8 @@ pub const MAX_AGENT_NAME: usize = 40;
 /// since its first version, and that is how a client tells that the `serve` it talks
 /// to is older than what it asks for.
 pub const UNKNOWN_OP: &str = "unknown \"op\"";
+/// The longest name of a file in an `upload`, in bytes. What is kept of it is less.
+const MAX_FILE_NAME: usize = 1024;
 /// What a client sends to have the file of the message it was told.
 const FETCH: &str = "fetch";
 
@@ -471,6 +483,33 @@ pub enum Request {
         room: String,
         event_id: String,
     },
+    /// Send a file, whose bytes follow when `serve` says that it wants them.
+    Upload(Upload),
+}
+
+/// What an `upload` says of its file, all of it checked.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Upload {
+    pub room: String,
+    /// A name without a path (see [`file_name`]).
+    pub name: String,
+    /// How many bytes follow: 1 to [`MAX_FILE`].
+    pub bytes: usize,
+    /// The signature of the agent whose file it is (see [`signature`]). `None`: nobody
+    /// signs, as with a `send`.
+    pub signature: Option<String>,
+    /// With a signature it begins with that.
+    pub caption: Option<String>,
+    /// The message of the room that the file answers.
+    pub reply_to: Option<String>,
+}
+
+/// Hand-written: which room, what the file is called and what is said with it stay out
+/// of logs.
+impl std::fmt::Debug for Upload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Upload({} bytes)", self.bytes)
+    }
 }
 
 /// Hand-written: which room, and the text, stay out of logs.
@@ -486,6 +525,7 @@ impl std::fmt::Debug for Request {
             Self::Edit { text, .. } => write!(f, "Edit({} bytes)", text.len()),
             Self::React { .. } => f.write_str("React"),
             Self::Download { .. } => f.write_str("Download"),
+            Self::Upload(upload) => write!(f, "{upload:?}"),
         }
     }
 }
@@ -526,6 +566,12 @@ impl Request {
             let id = text(name)?;
             check_event(name, &id)?;
             Ok(id)
+        };
+        let optional = |name: &str| -> Result<Option<String>, Refusal> {
+            match object.get(name) {
+                None | Some(Value::Null) => Ok(None),
+                Some(_) => text(name).map(Some),
+            }
         };
         match text("op")?.as_str() {
             "rooms" => Ok(Self::Rooms),
@@ -583,9 +629,39 @@ impl Request {
                 room: room()?,
                 event_id: event("event_id")?,
             }),
+            "upload" => {
+                let (room, name) = (room()?, text("name")?);
+                if name.len() > MAX_FILE_NAME {
+                    return Err(Refusal::bad(format!(
+                        "\"name\" is longer than {MAX_FILE_NAME} bytes"
+                    )));
+                }
+                let bytes = object
+                    .get("bytes")
+                    .and_then(Value::as_u64)
+                    .and_then(|bytes| usize::try_from(bytes).ok())
+                    .filter(|bytes| (1..=MAX_FILE).contains(bytes))
+                    .ok_or_else(|| {
+                        Refusal::bad(format!("\"bytes\" must be a number from 1 to {MAX_FILE}"))
+                    })?;
+                let (signature, caption) = (optional("signature")?, optional("caption")?);
+                check_caption(signature.as_deref(), caption.as_deref())?;
+                let reply_to = optional("reply_to")?;
+                if let Some(id) = &reply_to {
+                    check_event("reply_to", id)?;
+                }
+                Ok(Self::Upload(Upload {
+                    room,
+                    name: file_name(&name),
+                    bytes,
+                    signature,
+                    caption,
+                    reply_to,
+                }))
+            }
             _ => Err(Refusal::bad(format!(
-                "{UNKNOWN_OP}: use rooms, send, read, listen, reply, page, edit, react or \
-                 download"
+                "{UNKNOWN_OP}: use rooms, send, read, listen, reply, page, edit, react, \
+                 download or upload"
             ))),
         }
     }
@@ -626,6 +702,24 @@ impl Request {
             Self::Download { room, event_id } => {
                 json!({ "op": "download", "room": room, "event_id": event_id })
             }
+            Self::Upload(upload) => {
+                let mut line = json!({
+                    "op": "upload",
+                    "room": upload.room,
+                    "name": upload.name,
+                    "bytes": upload.bytes,
+                });
+                for (name, value) in [
+                    ("signature", &upload.signature),
+                    ("caption", &upload.caption),
+                    ("reply_to", &upload.reply_to),
+                ] {
+                    if let Some(value) = value {
+                        line[name] = value.as_str().into();
+                    }
+                }
+                line
+            }
         }
         .to_string()
     }
@@ -657,13 +751,18 @@ pub fn check_room(room: &str) -> Result<(), Refusal> {
 
 /// A text to send says something and is not longer than [`MAX_TEXT`].
 pub fn check_text(text: &str) -> Result<(), Refusal> {
+    check_words("text", text)
+}
+
+/// The same for the part `name` of a request.
+fn check_words(name: &str, text: &str) -> Result<(), Refusal> {
     if text.len() > MAX_TEXT {
         return Err(Refusal::bad(format!(
-            "\"text\" is longer than {MAX_TEXT} bytes"
+            "\"{name}\" is longer than {MAX_TEXT} bytes"
         )));
     }
     if crate::text::is_blank(&clean_outgoing(text)) {
-        return Err(Refusal::bad("\"text\" is empty"));
+        return Err(Refusal::bad(format!("\"{name}\" is empty")));
     }
     Ok(())
 }
@@ -706,20 +805,46 @@ pub fn is_agent_name(name: &str) -> bool {
 /// An `edit` names a whole signature, so that it cannot ask for less than an agent's
 /// own messages, and its text begins with that signature and says something after it.
 pub fn check_signed(signature: &str, text: &str) -> Result<(), Refusal> {
+    check_signed_words(signature, "text", text)
+}
+
+/// The same for the part `name` of a request.
+fn check_signed_words(signature: &str, name: &str, text: &str) -> Result<(), Refusal> {
+    check_signature(signature)?;
+    check_words(name, text)?;
+    match clean_outgoing(text).strip_prefix(signature) {
+        None => Err(Refusal::bad(format!(
+            "\"{name}\" does not begin with the signature"
+        ))),
+        Some(said) if crate::text::is_blank(said) => {
+            Err(Refusal::bad(format!("\"{name}\" is empty")))
+        }
+        Some(_) => Ok(()),
+    }
+}
+
+fn check_signature(signature: &str) -> Result<(), Refusal> {
     let whole = signature
         .strip_prefix('[')
         .and_then(|rest| rest.strip_suffix("] "))
         .is_some_and(is_agent_name);
-    if !whole {
-        return Err(Refusal::bad(
+    if whole {
+        Ok(())
+    } else {
+        Err(Refusal::bad(
             "\"signature\" must be an agent's name in brackets and a space",
-        ));
+        ))
     }
-    check_text(text)?;
-    match clean_outgoing(text).strip_prefix(signature) {
-        None => Err(Refusal::bad("\"text\" does not begin with the signature")),
-        Some(said) if crate::text::is_blank(said) => Err(Refusal::bad("\"text\" is empty")),
-        Some(_) => Ok(()),
+}
+
+/// What is said with a file: nothing (what an agent sends gets its signature and the
+/// file's name then), or a text, which begins with the signature if there is one.
+pub fn check_caption(signature: Option<&str>, caption: Option<&str>) -> Result<(), Refusal> {
+    match (signature, caption) {
+        (Some(signature), Some(caption)) => check_signed_words(signature, "caption", caption),
+        (Some(signature), None) => check_signature(signature),
+        (None, Some(caption)) => check_words("caption", caption),
+        (None, None) => Ok(()),
     }
 }
 
@@ -777,6 +902,12 @@ pub fn clean_file_name(name: &str) -> Option<String> {
         .map_or(0, |(at, _)| at);
     let name = name.get(from..).unwrap_or_default();
     (!crate::text::is_blank(name)).then(|| crate::files::safe_name(name))
+}
+
+/// What a file that is sent is called: as [`clean_file_name`], with a word for a name
+/// that shows nothing.
+pub fn file_name(name: &str) -> String {
+    clean_file_name(name).unwrap_or_else(|| "attachment".to_owned())
 }
 
 /// The reactions to a message as they are handed out, of `all` with how many people
@@ -894,6 +1025,11 @@ pub fn found_line(room_id: &str, message: &Msg, name: Option<&str>) -> String {
 /// The line before the bytes of a file: how many follow, and what they are.
 pub fn file_line(bytes: usize, mime: &str) -> String {
     json!({ "ok": true, "bytes": bytes, "mime": mime }).to_string()
+}
+
+/// `serve` wants the bytes of a file that is to be sent to this room.
+pub fn wants_line(room_id: &str, bytes: usize) -> String {
+    json!({ "ok": true, "room": room_id, "wants": bytes }).to_string()
 }
 
 /// A message that was there before, told again by a `listen` because it changed. The
@@ -1102,6 +1238,28 @@ impl<R: AsyncRead + Unpin> LineReader<R> {
             bytes.extend_from_slice(&chunk[..read]);
         }
         Ok(bytes)
+    }
+
+    /// Waits until the other side does anything: sends a byte (which stays to be read,
+    /// as part of a line or not), closes, or breaks off. For when it has nothing to say.
+    /// May be dropped at any time.
+    pub async fn stirs(&mut self) {
+        if !self.buffer.is_empty() {
+            return;
+        }
+        let mut chunk = [0u8; 64];
+        if let Ok(read @ 1..) = self.reader.read(&mut chunk).await {
+            self.began = Some(Instant::now());
+            self.buffer.extend_from_slice(&chunk[..read]);
+        }
+    }
+
+    /// Whether the other side has [stirred](Self::stirs) already, as far as that is
+    /// known without waiting.
+    pub async fn has_stirred(&mut self) -> bool {
+        tokio::time::timeout(Duration::ZERO, self.stirs())
+            .await
+            .is_ok()
     }
 
     /// Bytes held that are not a whole line yet.
@@ -1462,6 +1620,22 @@ mod tests {
                 room: "Agents".into(),
                 event_id: "$one".into(),
             },
+            Request::Upload(Upload {
+                room: "Agents".into(),
+                name: "a \"chart\".png".into(),
+                bytes: MAX_FILE,
+                signature: Some("[builder 2] ".into()),
+                caption: Some("[builder 2] two\nlines".into()),
+                reply_to: Some("$one".into()),
+            }),
+            Request::Upload(Upload {
+                room: "Agents".into(),
+                name: "notes.txt".into(),
+                bytes: 1,
+                signature: None,
+                caption: None,
+                reply_to: None,
+            }),
         ] {
             let line = request.line();
             assert!(!line.contains('\n'), "{line}");
@@ -1521,6 +1695,27 @@ mod tests {
             r#"{"op":"download","room":"R","event_id":"$"}"#,
             r#"{"op":"download","room":"R","event_id":7}"#,
             r#"{"op":"download","event_id":"$e"}"#,
+            r#"{"op":"upload","room":"R","name":"a.txt"}"#,
+            r#"{"op":"upload","room":"R","bytes":5}"#,
+            r#"{"op":"upload","name":"a.txt","bytes":5}"#,
+            r#"{"op":"upload","room":"R","name":7,"bytes":5}"#,
+            r#"{"op":"upload","room":"R","name":"a.txt","bytes":0}"#,
+            r#"{"op":"upload","room":"R","name":"a.txt","bytes":-5}"#,
+            r#"{"op":"upload","room":"R","name":"a.txt","bytes":5.5}"#,
+            r#"{"op":"upload","room":"R","name":"a.txt","bytes":"5"}"#,
+            r#"{"op":"upload","room":"R","name":"a.txt","bytes":26214401}"#,
+            r#"{"op":"upload","room":"R","name":"a.txt","bytes":99999999999999999999}"#,
+            r#"{"op":"upload","room":"R","name":"a.txt","bytes":5,"caption":" "}"#,
+            r#"{"op":"upload","room":"R","name":"a.txt","bytes":5,"caption":["x"]}"#,
+            r#"{"op":"upload","room":"R","name":"a.txt","bytes":5,"signature":"a"}"#,
+            r#"{"op":"upload","room":"R","name":"a.txt","bytes":5,"signature":"[a] ","caption":"x"}"#,
+            r#"{"op":"upload","room":"R","name":"a.txt","bytes":5,"signature":"[a] ","caption":"[a] "}"#,
+            r#"{"op":"upload","room":"R","name":"a.txt","bytes":5,"signature":"[a] ","caption":"[b] x"}"#,
+            r#"{"op":"upload","room":"R","name":"a.txt","bytes":5,"reply_to":"e"}"#,
+            &format!(r#"{{"op":"upload","room":"R","name":"{long_text}","bytes":5}}"#),
+            &format!(
+                r#"{{"op":"upload","room":"R","name":"a","bytes":5,"caption":"{long_text}"}}"#
+            ),
             // Said only when it is asked for: no request of its own.
             r#"{"op":"fetch"}"#,
             &format!(r#"{{"op":"listen","room":"{long_room}"}}"#),
@@ -1613,6 +1808,29 @@ mod tests {
         }
         let long = format!("[a] {}", "x".repeat(MAX_TEXT));
         assert!(check_signed("[a] ", &long).is_err());
+    }
+
+    /// Whatever a client calls its file: what is kept is a name, and none that hides,
+    /// leads anywhere or does something to a terminal.
+    #[test]
+    fn a_file_that_is_sent_has_a_name_and_no_path() {
+        for (said, kept) in [
+            ("chart.png", "chart.png"),
+            ("/home/ann/private/chart.png", "chart.png"),
+            ("..\\\\..\\\\chart.png", "chart.png"),
+            ("../..", "attachment"),
+            (".env", "env"),
+            ("a\\u001b[31m\\nb.txt", "a[31m b.txt"),
+            ("\\u202egnp.exe", "gnp.exe"),
+            ("", "attachment"),
+            ("\\u200b", "attachment"),
+        ] {
+            let line = format!(r#"{{"op":"upload","room":"R","name":"{said}","bytes":5}}"#);
+            let Ok(Request::Upload(upload)) = Request::parse(&line) else {
+                panic!("{line}");
+            };
+            assert_eq!(upload.name, kept, "{line}");
+        }
     }
 
     #[test]
@@ -1800,6 +2018,28 @@ mod tests {
         assert_eq!(wrote.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
     }
 
+    /// One who has nothing to say and says something all the same is noticed, line or
+    /// not, and what it said is not lost.
+    #[tokio::test]
+    async fn a_peer_that_stirs_is_noticed_at_the_first_byte() {
+        let (mut client, server) = tokio::io::duplex(100);
+        let mut lines = LineReader::new(server, 1024);
+        assert!(!lines.has_stirred().await);
+        let waited = tokio::time::timeout(Duration::from_millis(50), lines.stirs()).await;
+        assert!(waited.is_err(), "nothing came");
+        client.write_all(b"x").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), lines.stirs())
+            .await
+            .expect("a byte came");
+        assert!(lines.has_stirred().await && lines.held() == 1);
+        client.write_all(b"yz").await.unwrap();
+        let bytes = lines.bytes(3, Duration::from_secs(5)).await.unwrap();
+        assert_eq!(bytes, b"xyz");
+        assert!(!lines.has_stirred().await);
+        drop(client);
+        assert!(lines.has_stirred().await, "gone");
+    }
+
     #[test]
     fn messages_rooms_and_refusals_survive_the_trip() {
         let sent = message();
@@ -1940,7 +2180,15 @@ mod tests {
         );
         let (room, event_id) = ("Secret Garden".to_owned(), "$one".to_owned());
         let shown = format!(
-            "{shown} {:?} {:?} {:?} {:?} {:?} {:?}",
+            "{shown} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
+            Request::Upload(Upload {
+                room: room.clone(),
+                name: "launch codes.pdf".into(),
+                bytes: 7,
+                signature: Some("[Ann] ".into()),
+                caption: Some("[Ann] the launch codes".into()),
+                reply_to: Some(event_id.clone()),
+            }),
             Msg {
                 reply_to: Some("$one".into()),
                 media: Some(MediaHint {

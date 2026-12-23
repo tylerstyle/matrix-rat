@@ -72,7 +72,9 @@ pub use access::{AllowLock, RoomAllow, RoomGuestAccess};
 #[cfg(test)]
 pub use access::{AllowedSpace, KnownRules};
 #[cfg(not(target_family = "wasm"))]
-pub use agent::{AgentCmd, AgentEvent, Found, HeldFile, MAX_WATCHED as AGENT_MAX_WATCHED};
+pub use agent::{
+    AgentCmd, AgentEvent, FileToSend, Found, HeldFile, MAX_WATCHED as AGENT_MAX_WATCHED,
+};
 pub use auth::{Hold, SecretStoreMode};
 // For the app's tests: the longest note the login screen gets after a logout.
 #[cfg(test)]
@@ -4851,7 +4853,8 @@ fn refuse_command_during_restart(command: MatrixCmd, events: &crate::matrix::Mat
         MatrixCmd::Agent(agent_cmd) => match agent_cmd {
             AgentCmd::Send { request, .. }
             | AgentCmd::Reply { request, .. }
-            | AgentCmd::Edit { request, .. } => {
+            | AgentCmd::Edit { request, .. }
+            | AgentCmd::Upload { request, .. } => {
                 let _ = events.send(MatrixEvent::Agent(AgentEvent::Sent {
                     request,
                     result: Err("reconnecting to the server".to_owned()),
@@ -8023,6 +8026,24 @@ mod tests {
             text: "[builder of example.org] the secret plan".into(),
         });
         assert_eq!(format!("{command:?}"), "Agent(Edit(request 5))");
+        let place = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let command = MatrixCmd::Agent(AgentCmd::Upload {
+            request: 6,
+            room_id: "!room:example.org".into(),
+            file: Box::new(FileToSend {
+                name: "secret-plan.pdf".into(),
+                bytes: b"the secret plan".to_vec(),
+                signature: Some("[builder of example.org] ".into()),
+                caption: Some("[builder of example.org] the secret plan".into()),
+                reply_to: Some("$event:example.org".into()),
+                place: place.try_acquire_owned().unwrap(),
+            }),
+        });
+        assert_eq!(format!("{command:?}"), "Agent(Upload(request 6, 15 bytes))");
+        assert_eq!(
+            command.describe(),
+            "Agent(Upload(request 6, !room:example.org, 15 bytes))"
+        );
         // Collecting a room's text: no room, no event, no name, no folder.
         let command = MatrixCmd::Collect(CollectCmd::Archive {
             request: 6,
