@@ -945,12 +945,14 @@ mod tests {
             "privatecode",
             "[112, 114",
             "true, false, true",
-            "73",
             "account.example",
             "ABCD",
         ] {
             assert!(!text.contains(private), "{private} in {text}");
         }
+        // As a number of its own: a moment in time can have these digits in it.
+        let mut numbers = text.split(|c: char| !c.is_ascii_digit());
+        assert!(numbers.all(|number| number != "73"), "73 in {text}");
         assert!(text.contains("approve"), "{text}");
     }
 }
