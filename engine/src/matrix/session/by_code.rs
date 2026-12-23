@@ -481,12 +481,14 @@ async fn delete(dir: &Path) -> bool {
 const ASK_AGAIN: Duration = Duration::from_secs(1);
 
 /// What logs a login's device out again: read while its client is still open, of use
-/// once that is closed, too. It holds the token, so it has no `Debug`.
+/// once that is closed, too. It holds a token, so it has no `Debug`.
 struct WayOut {
     http: reqwest::Client,
     /// Where the server ends a login; not known only if it no longer said so.
     at: Option<Url>,
     client_id: String,
+    /// What kind of token it is, in the words of RFC 7009.
+    kind: &'static str,
     token: Zeroizing<String>,
 }
 
@@ -495,7 +497,16 @@ impl WayOut {
     async fn of(client: &Client, http: &reqwest::Client, times: &Times) -> Option<Self> {
         let oauth = client.oauth();
         let client_id = oauth.client_id()?.to_string();
-        let token = Zeroizing::new(client.session_tokens()?.access_token);
+        let tokens = client.session_tokens()?;
+        // Either ends the login, but an access token may have run out by now (a keyring
+        // waited for its password, say), and a server may answer for one it no longer
+        // knows as for one it has ended. A refresh token lasts as long as the login, and
+        // every server has to take it here. Never both: once the first has ended the
+        // login, a server may refuse the second.
+        let (kind, token) = match tokens.refresh_token {
+            Some(token) => ("refresh_token", token),
+            None => ("access_token", tokens.access_token),
+        };
         // Asked for when the login registered, at the server it goes on at; so this is
         // no request, but nothing depends on that.
         let known = rt::timeout(times.log_out_closing, oauth.cached_server_metadata()).await;
@@ -507,7 +518,8 @@ impl WayOut {
             http: http.clone(),
             at,
             client_id,
-            token,
+            kind,
+            token: Zeroizing::new(token),
         })
     }
 
@@ -520,49 +532,14 @@ impl WayOut {
         }
     }
 
-    /// Whether the device is gone from the server. This is the request of
-    /// RFC 7009 that the SDK's own logout makes, with two differences: a server on this
-    /// machine is asked over http, too, which the SDK refuses, and "too many requests"
-    /// is not the end, since a login that waited for people has asked often.
+    /// Whether the device is gone from the server. The SDK's own logout makes the same
+    /// request (RFC 7009), but always with the access token, not over http, which is how
+    /// a server on this machine is reached, and once: a login that waited for people has
+    /// asked often, and "too many requests" is not the end here.
     async fn log_out(&self, stop: &mut watch::Receiver<Stop>, times: &Times) -> bool {
         let Some(at) = self.at.as_ref().filter(|at| https_or_loopback(at)) else {
             tracing::warn!("no address to log out a device whose login was not completed");
             return false;
-        };
-        let body = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("token", &self.token)
-            .append_pair("token_type_hint", "access_token")
-            .append_pair("client_id", &self.client_id)
-            .finish();
-        let asking = async {
-            loop {
-                let sent = self
-                    .http
-                    .post(at.clone())
-                    .header(
-                        reqwest::header::CONTENT_TYPE,
-                        "application/x-www-form-urlencoded",
-                    )
-                    .body(body.clone())
-                    .send()
-                    .await;
-                let (why, again) = match sent.map(|answer| answer.status()) {
-                    Ok(status) if status.is_success() => return Ok(()),
-                    Ok(status) => (
-                        crate::logsafe::Why::Http {
-                            status: status.as_u16(),
-                            code: None,
-                        },
-                        status.as_u16() == 429 || status.is_server_error(),
-                    ),
-                    Err(err) => (crate::logsafe::kind(&err), true),
-                };
-                if !again {
-                    return Err(why);
-                }
-                tracing::info!(%why, "a device is not logged out yet");
-                rt::sleep(ASK_AGAIN).await;
-            }
         };
         let out_of_time = async {
             let closing = async {
@@ -575,7 +552,7 @@ impl WayOut {
             }
         };
         let why = tokio::select! {
-            asked = asking => match asked {
+            revoked = self.revoke(at) => match revoked {
                 Ok(()) => return true,
                 Err(why) => why,
             },
@@ -583,6 +560,43 @@ impl WayOut {
         };
         tracing::warn!(%why, "could not log out a device whose login was not completed");
         false
+    }
+
+    /// Sends the request, again and again while the server cannot take it.
+    async fn revoke(&self, at: &Url) -> std::result::Result<(), crate::logsafe::Why> {
+        let body = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("token", &self.token)
+            .append_pair("token_type_hint", self.kind)
+            .append_pair("client_id", &self.client_id)
+            .finish();
+        loop {
+            let sent = self
+                .http
+                .post(at.clone())
+                .header(
+                    reqwest::header::CONTENT_TYPE,
+                    "application/x-www-form-urlencoded",
+                )
+                .body(body.clone())
+                .send()
+                .await;
+            let (why, again) = match sent.map(|answer| answer.status()) {
+                Ok(status) if status.is_success() => return Ok(()),
+                Ok(status) => (
+                    crate::logsafe::Why::Http {
+                        status: status.as_u16(),
+                        code: None,
+                    },
+                    status.as_u16() == 429 || status.is_server_error(),
+                ),
+                Err(err) => (crate::logsafe::kind(&err), true),
+            };
+            if !again {
+                return Err(why);
+            }
+            tracing::info!(%why, "a device is not logged out yet");
+            rt::sleep(ASK_AGAIN).await;
+        }
     }
 }
 

@@ -467,17 +467,16 @@ async fn a_device_the_server_does_not_log_out_at_once_is_logged_out_a_moment_lat
     until_asked(&server, REVOKED).await;
     state.lock().unwrap().failing = None;
     assert_eq!(run.failed().await, QrLoginEnd::Cancelled.into());
-    assert_eq!(asked(&server, REVOKED), 2);
-    // As RFC 7009 has it, with what the server gave this login.
-    let last = server
+    // As RFC 7009 has it, twice the same: with the token that does not run out while the
+    // login waits for something here, and that one alone.
+    let bodies: Vec<String> = server
         .requests()
         .into_iter()
-        .rfind(|request| request.path.ends_with(REVOKED))
-        .unwrap();
-    assert_eq!(
-        last.body,
-        "token=phone-token&token_type_hint=access_token&client_id=phone"
-    );
+        .filter(|request| request.path.ends_with(REVOKED))
+        .map(|request| request.body)
+        .collect();
+    let asked = "token=phone-refresh&token_type_hint=refresh_token&client_id=phone";
+    assert_eq!(bodies, [asked, asked]);
     remove(&paths);
 }
 
