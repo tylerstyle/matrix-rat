@@ -104,6 +104,12 @@ type Update<'a> = (u16, u16, &'a Cell);
 /// columns. Something visible that stands in one of them (a popup's edge over the emoji's
 /// second half) is written after it, as it is meant to cover it, in a run of its own: the
 /// inner backend begins each run by moving the cursor.
+///
+/// A blank is always taken for the emoji's own, whatever its colours: they do not tell.
+/// `Paragraph` leaves an emoji's second cell as the area was, so with a background of its
+/// own the emoji's blank looks just like a blank laid over it, and an emoji lost is worse
+/// than half of one beside a surface without an edge. What the app lays over text has a
+/// border.
 struct EmojiLast<'a, I: Iterator<Item = Update<'a>>> {
     cells: Fuse<I>,
     /// An emoji whose further columns may still come.
@@ -340,6 +346,28 @@ mod tests {
         new[(3, 0)].set_symbol("│");
         // The emoji's first half is gone with the second, as the terminal does it.
         assert_eq!(screen(&[old, new]), [pad("ab │cd", 24)]);
+    }
+
+    /// `Paragraph` leaves the second cell of a highlighted emoji in the area's colours:
+    /// that blank is the emoji's own all the same.
+    #[test]
+    fn a_highlighted_emoji_in_a_coloured_paragraph_is_whole() {
+        use ratatui::style::{Color, Stylize};
+        use ratatui::text::{Line, Span};
+        use ratatui::widgets::{Paragraph, Widget};
+
+        let old = frame(&["some other words here"], 24);
+        let mut new = Buffer::empty(old.area);
+        let line = Line::from(vec![
+            Span::raw("ab"),
+            Span::raw("❤\u{FE0F}").bg(Color::Red),
+            Span::raw("cd"),
+        ]);
+        Paragraph::new(line)
+            .bg(Color::Blue)
+            .render(new.area, &mut new);
+        assert_eq!((new[(2, 0)].bg, new[(3, 0)].bg), (Color::Red, Color::Blue));
+        assert_eq!(screen(&[old, new]), [pad("ab❤\u{FE0F}cd", 24)]);
     }
 
     #[test]
