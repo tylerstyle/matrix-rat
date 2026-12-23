@@ -1022,18 +1022,37 @@ pub(crate) fn clean_hash() {
 
 const OVERLAY_HISTORY_KEY: &str = "mrOverlay";
 
+fn is_overlay_history_state(state: &JsValue) -> bool {
+    if !state.is_object() || state.is_null() {
+        return false;
+    }
+    Reflect::get(state, &JsValue::from_str(OVERLAY_HISTORY_KEY))
+        .ok()
+        .and_then(|v| v.as_f64())
+        == Some(1.0)
+}
+
 /// Whether a `popstate` event's `state` carries the overlay history sentinel marker.
 pub(crate) fn is_overlay_history_event(event: &Event) -> bool {
     let Ok(state) = Reflect::get(event, &JsValue::from_str("state")) else {
         return false;
     };
-    if !state.is_object() || state.is_null() {
-        return false;
+    is_overlay_history_state(&state)
+}
+
+/// Scrubs a stale `{ mrOverlay: 1 }` left in `history.state` if the page was reloaded
+/// while an overlay was open, so a later Back press never lands on a sentinel state and
+/// gets ignored.
+pub(crate) fn clear_stale_overlay_history_sentinel() {
+    let Some(history) = window().and_then(|w| w.history().ok()) else {
+        return;
+    };
+    if history
+        .state()
+        .is_ok_and(|state| is_overlay_history_state(&state))
+    {
+        let _ = history.replace_state_with_url(&JsValue::NULL, "", None);
     }
-    Reflect::get(&state, &JsValue::from_str(OVERLAY_HISTORY_KEY))
-        .ok()
-        .and_then(|v| v.as_f64())
-        == Some(1.0)
 }
 
 /// Pushes the single overlay history sentinel (`{ mrOverlay: 1 }`) without changing the

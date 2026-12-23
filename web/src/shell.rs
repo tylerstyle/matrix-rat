@@ -2495,13 +2495,19 @@ impl Shell {
                 }
                 // A login by the browser: the page goes to the account service, which
                 // sends it back with its answer (to the page's start).
-                OsRequest::Navigate(target) => dom::navigate(&target),
+                OsRequest::Navigate(target) => {
+                    self.disable_overlay_history();
+                    dom::navigate(&target);
+                }
                 // After a logout: the page's start deletes the stores the SDK holds open.
                 OsRequest::Reload => {
                     self.disable_overlay_history();
                     dom::reload();
                 }
-                OsRequest::ApplyUpdate => service_worker::choose_update(),
+                OsRequest::ApplyUpdate => {
+                    self.disable_overlay_history();
+                    service_worker::choose_update();
+                }
                 OsRequest::RaiseWindow(_) => dom::raise(),
                 // There is no cache of icon files in the browser.
                 OsRequest::ClearNoticeIcons => {}
