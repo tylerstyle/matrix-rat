@@ -205,7 +205,7 @@ impl TextField {
                 self.active_kind.set(None);
                 self.cancel_composition_state();
                 self.send.set_disabled(true);
-                self.mount_only(None);
+                self.detach_inactive(None);
                 self.blur_active();
                 let _ = classes.remove_1("mr-field-overlay");
                 let _ = classes.remove_1("mr-field-focused");
@@ -349,11 +349,27 @@ impl TextField {
         Some((kind, value, selection))
     }
 
-    /// Enforces the single-mounted-control invariant inside `#field`: at most one of
-    /// `#field-text`, `#field-line`, or `#field-secret` is attached at any moment. Leaving
-    /// `SecretInput` wipes, neutralizes, and detaches `#field-secret`. Staying on the same
-    /// active control skips DOM detach/re-insert so focus and IME composition stay intact.
-    fn mount_only(&self, next: Option<FieldElement>) {
+    /// Attaches `next` before `#field-send` without detaching any currently mounted
+    /// control yet, and leaves `self.mounted` pointing at the previous control until
+    /// [`Self::detach_inactive`] finishes the swap in the same synchronous call.
+    fn attach_control(&self, next: FieldElement) {
+        let plan = field::mount_transition(self.mounted.get(), Some(next));
+        if let Some(active) = plan.attach {
+            let node: &Element = match active {
+                FieldElement::TextArea => self.textarea.as_ref(),
+                FieldElement::LineInput => self.line.as_ref(),
+                FieldElement::SecretInput => self.secret.as_ref(),
+            };
+            if node.parent_element().as_ref() != Some(&self.container) {
+                let _ = self.container.insert_before(node, Some(self.send.as_ref()));
+            }
+        }
+    }
+
+    /// Wipes/neutralizes `#field-secret` (when leaving it or when `secret_dirty` is set
+    /// for a non-secret target), detaches every control except `next`, and updates
+    /// `self.mounted` so at most one control remains mounted when `sync` returns.
+    fn detach_inactive(&self, next: Option<FieldElement>) {
         let prev = self.mounted.get();
         let plan = field::mount_transition(prev, next);
 
@@ -385,16 +401,6 @@ impl TextField {
         }
         if plan.detach_secret && self.secret.parent_node().is_some() {
             self.secret.remove();
-        }
-        if let Some(active) = plan.attach {
-            let node: &Element = match active {
-                FieldElement::TextArea => self.textarea.as_ref(),
-                FieldElement::LineInput => self.line.as_ref(),
-                FieldElement::SecretInput => self.secret.as_ref(),
-            };
-            if node.parent_element().as_ref() != Some(&self.container) {
-                let _ = self.container.insert_before(node, Some(self.send.as_ref()));
-            }
         }
         self.mounted.set(next);
     }
@@ -433,7 +439,7 @@ impl TextField {
             if !matches!(focus.map(TextFocus::kind), Some(TextKind::Secret { .. })) {
                 self.wipe_secret();
             }
-            self.mount_only(None);
+            self.detach_inactive(None);
             return;
         }
 
@@ -455,7 +461,7 @@ impl TextField {
             self.cancel_composition_state();
             self.composing.set(false);
             self.send.set_disabled(true);
-            self.mount_only(None);
+            self.detach_inactive(None);
             let _ = classes.remove_1("mr-field-line");
             // Read again, not taken from `was_dom_focused`: no control keeps the focus.
             self.blur_active();
@@ -506,9 +512,10 @@ impl TextField {
         // Known before any value is written: whether a control may get its caret now.
         let plan = field::field_focus_plan(before, after, gesture, was_dom_focused);
 
-        // Detach inactive controls (wiping & neutralizing #field-secret if leaving it) and
-        // attach the active one before applying attributes and focusing.
-        self.mount_only(Some(attrs.element));
+        // Attach the new control first (while any old control stays mounted) so focus
+        // transfers directly `old -> new` with no unfocused gap and the blur listener
+        // sees the new control already holding DOM focus.
+        self.attach_control(attrs.element);
 
         match attrs.element {
             FieldElement::SecretInput => {
@@ -639,6 +646,9 @@ impl TextField {
             },
             FieldFocusPlan::Keep | FieldFocusPlan::StayClosed => {}
         }
+        // Now that focus has moved to the new control (when planned), wipe/neutralize
+        // (if leaving `#field-secret`) and detach the old control in this same task.
+        self.detach_inactive(Some(attrs.element));
         let ended_focused = if plan.ends_focused() {
             let focused = focused_control();
             self.set_overlay_focused(focused.is_some());
@@ -665,7 +675,7 @@ impl TextField {
         self.note_dom_changed();
         self.cancel_composition_state();
         self.send.set_disabled(true);
-        self.mount_only(None);
+        self.detach_inactive(None);
         self.blur_active();
         self.set_overlay_focused(false);
         let _ = self.container.class_list().remove_1("mr-field-line");

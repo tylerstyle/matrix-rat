@@ -509,6 +509,9 @@ pub enum FieldElement {
 }
 
 /// Transition actions enforcing the single-mounted-control rule inside `#field`.
+/// When swapping between two active controls, callers attach, configure, and (if planned)
+/// focus `attach` first, then apply the detach/wipe actions in the same synchronous turn
+/// so DOM focus transfers directly `old -> new` with no unfocused gap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MountTransition {
     pub detach_textarea: bool,
@@ -562,7 +565,8 @@ pub const fn mount_transition(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FieldAttrs {
     pub element: FieldElement,
-    /// `"url"`, `"search"`, `"text"`, or `"password"` for `<input>` controls; `""` for `TextArea`.
+    /// `"search"`, `"text"`, or `"password"` for `<input>` controls; `""` for `TextArea`.
+    /// (`LineKind::Url` uses `"text"` + `inputmode="url"` so the browser never trims spaces.)
     pub input_type: &'static str,
     /// `"text"`, `"url"`, or `"search"`; `""` when omitted (`SecretInput`).
     pub input_mode: &'static str,
@@ -613,7 +617,10 @@ pub const fn attrs_for_phone(
         },
         TextKind::Line(LineKind::Url) => FieldAttrs {
             element: FieldElement::LineInput,
-            input_type: "url",
+            // Use `type="text"` + `inputmode="url"` so mobile browsers show the URL
+            // keyboard without HTML URL inputs trimming leading/trailing spaces out of
+            // `.value` (which would leave `value != text` forever and break IME composition).
+            input_type: "text",
             input_mode: "url",
             enter_key_hint,
             autocomplete: "off",
@@ -1066,7 +1073,9 @@ pub struct FieldTarget {
 /// How the current shell work relates to a user gesture for focusing the native field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GestureFocus {
-    /// Background work (tick, matrix event, frame, focus-loss): never open the keyboard.
+    /// Background work (tick, matrix event, frame, focus-loss): never open a closed
+    /// keyboard, while keeping an open keyboard open across `<textarea>` <-> `<input>`
+    /// swaps.
     #[default]
     None,
     /// Preserve existing keyboard state (`#field-send` button, soft-keyboard submit):
@@ -1102,8 +1111,7 @@ pub fn should_focus_after_gesture(
     let element_swapped =
         before.is_none_or(|b| attrs_for(b.kind, EnterHint::Done).element != after_el);
     match gesture {
-        GestureFocus::None => false,
-        GestureFocus::Preserve => was_dom_focused && element_swapped,
+        GestureFocus::None | GestureFocus::Preserve => was_dom_focused && element_swapped,
         GestureFocus::GridTap {
             tapped_text_hit: true,
         } => true,
@@ -1531,7 +1539,7 @@ mod tests {
 
         let url = attrs_for(TextKind::Line(LineKind::Url), EnterHint::Next);
         assert_eq!(url.element, FieldElement::LineInput);
-        assert_eq!(url.input_type, "url");
+        assert_eq!(url.input_type, "text");
         assert_eq!(url.input_mode, "url");
         assert_eq!(url.enter_key_hint, "next");
         assert_eq!(url.autocomplete, "off");
@@ -2436,7 +2444,7 @@ mod tests {
             tapped_text_hit: false,
         };
 
-        // Background work never focuses or blurs.
+        // Background work never opens a closed keyboard and never blurs on its own.
         assert!(!should_focus_after_gesture(
             None,
             Some(login_user),
@@ -2449,6 +2457,35 @@ mod tests {
             GestureFocus::None,
             true
         ));
+        // Background swap while a control already holds DOM focus transfers focus to
+        // keep the keyboard open; staying on the same control keeps it; closed stays closed.
+        assert_eq!(
+            field_focus_plan(
+                Some(info_filter),
+                Some(composer_on),
+                GestureFocus::None,
+                true
+            ),
+            FieldFocusPlan::Focus
+        );
+        assert_eq!(
+            field_focus_plan(
+                Some(info_filter),
+                Some(info_filter),
+                GestureFocus::None,
+                true
+            ),
+            FieldFocusPlan::Keep
+        );
+        assert_eq!(
+            field_focus_plan(
+                Some(info_filter),
+                Some(composer_on),
+                GestureFocus::None,
+                false
+            ),
+            FieldFocusPlan::StayClosed
+        );
 
         // Tapping an already-focused text hit (Login field, RoomFilter, Members filter,
         // or Composer after closing keyboard) always focuses and never blurs.
@@ -3522,6 +3559,59 @@ mod tests {
         );
         assert!(s.is_none());
         assert!(!can_skip_field_sync(s, s, GestureFocus::None, false));
+    }
+
+    #[test]
+    fn swap_while_dom_focused_never_returns_keep_across_gestures() {
+        let user = FieldTarget {
+            kind: TextKind::Line(LineKind::Username),
+            label: "Username",
+            focused: true,
+            auto_focus: false,
+        };
+        let pass = FieldTarget {
+            kind: TextKind::Secret {
+                masked: true,
+                kind: SecretKind::LoginPassword,
+            },
+            label: "Password",
+            focused: true,
+            auto_focus: false,
+        };
+        let info_filter = FieldTarget {
+            kind: TextKind::Line(LineKind::Search),
+            label: "Filter",
+            focused: true,
+            auto_focus: false,
+        };
+        for (before, after) in [
+            (info_filter, COMPOSER),
+            (COMPOSER, info_filter),
+            (user, pass),
+        ] {
+            for gesture in [
+                GestureFocus::None,
+                GestureFocus::Preserve,
+                GestureFocus::KeyOrBar,
+                TAP_TEXT,
+                TAP_OTHER,
+            ] {
+                let plan = field_focus_plan(Some(before), Some(after), gesture, true);
+                assert_ne!(
+                    plan,
+                    FieldFocusPlan::Keep,
+                    "{before:?}->{after:?} {gesture:?}"
+                );
+                assert!(
+                    matches!(plan, FieldFocusPlan::Focus | FieldFocusPlan::Release),
+                    "{before:?}->{after:?} {gesture:?} => {plan:?}"
+                );
+                let closed = field_focus_plan(Some(before), Some(after), gesture, false);
+                if matches!(gesture, GestureFocus::None | GestureFocus::Preserve) {
+                    assert_eq!(closed, FieldFocusPlan::StayClosed, "{gesture:?}");
+                }
+            }
+        }
     }
 
     #[test]

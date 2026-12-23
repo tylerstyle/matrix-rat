@@ -122,20 +122,22 @@ pub enum LineKind {
     Search,
     /// A login username.
     Username,
-    /// Natural-language text (room name, topic, display name, reason, poll, reminder).
+    /// Natural-language text (room name, topic, display name, reason, poll).
     Prose,
-    /// A technical identifier, address, confirmation word, keyword, or path/setting value.
+    /// A technical identifier, address, confirmation word, keyword, reminder time, or
+    /// path/setting value.
     Identifier,
 }
 
-/// What kind of secret a target takes, so shells distinguish sign-in passwords (which
-/// may allow password-manager autofill) from one-off passphrases and recovery keys (which
-/// suppress autofill).
+/// What kind of secret a target takes, so shells distinguish Matrix account passwords
+/// (which may allow password-manager autofill) from one-off passphrases and recovery keys
+/// (which suppress autofill).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SecretKind {
-    /// Account sign-in password (`autocomplete="current-password"`).
+    /// Matrix account password (login and UIA prompts: verify, sign out session, key setup;
+    /// `autocomplete="current-password"`).
     LoginPassword,
-    /// One-off secret such as a recovery key, verification password, or export passphrase.
+    /// One-off secret such as a recovery key or key export/import passphrase.
     OneOffSecret,
 }
 
@@ -237,8 +239,16 @@ enum Focused<'a> {
     },
 }
 
+/// Classifies secret targets: `Login(2)`, `VerifyPassword`, and `Devices(0)` (used as a
+/// secret only in `SessionStage::SignOut` and `KeysStage::SetUp`) all ask for the Matrix
+/// account password; `Recovery` and `Devices(1 | 2)` are one-off keys/passphrases.
 const fn secret_kind_for(target: LineTarget) -> SecretKind {
-    if matches!(target, LineTarget::Input(InputTarget::Login(2))) {
+    if matches!(
+        target,
+        LineTarget::Input(
+            InputTarget::Login(2) | InputTarget::VerifyPassword | InputTarget::Devices(0)
+        )
+    ) {
         SecretKind::LoginPassword
     } else {
         SecretKind::OneOffSecret
@@ -1055,9 +1065,14 @@ impl App {
             ),
             // Typing anywhere in the reminder form types a time.
             Modal::Saved(popup) => match &popup.stage {
-                SavedStage::Remind(form) => {
-                    line(T::Reminder, K::Prose, &form.input, "Remind at", "Set", Done)
-                }
+                SavedStage::Remind(form) => line(
+                    T::Reminder,
+                    K::Identifier,
+                    &form.input,
+                    "Remind at",
+                    "Set",
+                    Done,
+                ),
                 SavedStage::List => None,
             },
             Modal::Sessions(popup) => match &popup.stage {
@@ -2111,7 +2126,7 @@ mod tests {
                     verify.field_focused = true;
                     app.modal = Some(Modal::Verify(verify));
                 },
-                kind: ONEOFF_PW,
+                kind: LOGIN_PW,
                 label: "Password",
                 text: "pw",
                 cursor: 2,
@@ -2467,7 +2482,7 @@ mod tests {
                         ..SessionsPopup::default()
                     })));
                 },
-                kind: ONEOFF_PW,
+                kind: LOGIN_PW,
                 label: "Password",
                 text: "",
                 cursor: 0,
@@ -2773,7 +2788,7 @@ mod tests {
                     form.error = Some("not a time".into());
                     app.modal = Some(Modal::Saved(SavedPopup::form(form)));
                 },
-                kind: PROSE,
+                kind: IDENT,
                 label: "Remind at",
                 text: "",
                 cursor: 0,
@@ -4218,6 +4233,20 @@ mod tests {
                 focus
             );
         }
+    }
+
+    #[test]
+    fn account_password_uia_fields_use_login_password() {
+        let (mut app, _commands) = demo();
+        let mut form = crate::recovery::SetUpForm::new(false, false);
+        form.step = crate::recovery::SetUpStep::Password {
+            field: secret("pw"),
+            rejected: false,
+        };
+        app.modal = keys(KeysStage::SetUp(form));
+        let focus = app.text_focus().expect("KeysStage::SetUp password");
+        assert_eq!(focus.kind(), LOGIN_PW);
+        assert_eq!(focus.label(), "Password");
     }
 
     #[test]

@@ -4228,7 +4228,7 @@ if (part("field")) {
     (loginKb.paste?.label === "Pst" || loginKb.paste?.label === "Paste") && loginKb.pasteGap >= 1 &&
     homeErr < 1.5 && userErr < 1.5 && passErr < 1.5 &&
     onHome.mountedCount === 1 && onHome.ta === null && onHome.sec === null && onHome.passwordCount === 0 &&
-    onHome.line?.type === "url" && onHome.line?.inputMode === "url" && onHome.line?.enterHint === "next" &&
+    onHome.line?.type === "text" && onHome.line?.inputMode === "url" && onHome.line?.enterHint === "next" &&
     onUser.activeId === "field-line" && onUser.overlay === true &&
     onUser.mountedCount === 1 && onUser.ta === null && onUser.sec === null && onUser.passwordCount === 0 &&
     onUser.line?.type === "text" && onUser.line?.autocomplete === "username" && onUser.line?.enterHint === "next" &&
