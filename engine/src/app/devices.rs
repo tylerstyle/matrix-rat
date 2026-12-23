@@ -120,6 +120,8 @@ impl App {
             (SessionStage::List, Click::Row(index)) => popup.select(sessions, index),
             (SessionStage::List, Click::Addresses) => {
                 popup.show_addresses = !popup.show_addresses;
+                // Fewer sessions fit then: the selected one stays in sight.
+                popup.reveal = true;
             }
             (SessionStage::List, Click::Cancel) => self.modal = None,
             (SessionStage::List, Click::Rename) => {
@@ -1719,6 +1721,58 @@ pub(super) mod tests {
         // Opened again, nothing old is shown.
         app.perform(Action::Setting(Setting::Sessions));
         find(&screen(&mut app, &mut terminal), "Loading…");
+    }
+
+    /// Found on a phone (41 columns): names cut to one letter, the fourth button to "Sho",
+    /// and the reason beside the grey button to its first word.
+    #[test]
+    fn on_a_phone_a_session_has_its_name_and_every_button_shows_whole() {
+        for (columns, rows, key_bar) in [(41, 45, true), (41, 23, true), (36, 24, false)] {
+            let (mut app, _, mut commands) = with_sessions();
+            app.set_platform(crate::platform::Platform::Browser);
+            app.set_key_bar(key_bar);
+            app.devices.grant_support = Some(crate::matrix::GrantSupport::NeedsBrowserLogin);
+            let mut phone = Terminal::new(TestBackend::new(columns, rows)).unwrap();
+            let text = screen(&mut app, &mut phone);
+            for whole in [
+                "› matrix-rat on",
+                " · this device",
+                "  Element Android (PHONEDEV",
+                "    verified",
+                "    not verified",
+                "2023-11-1",
+                " Rename ",
+                " Verify ",
+                " Sign out ",
+                " Show addresses ",
+                " Add a device with a QR code ",
+                " needs a login by the browser",
+            ] {
+                assert!(
+                    text.contains(whole),
+                    "{columns}x{rows}: {whole:?} not in\n{text}"
+                );
+            }
+            // The row below the name belongs to its session, and every button to itself.
+            let (col, row) = find(&text, "    not verified");
+            app.on_event(click(col + 5, row));
+            let text = screen(&mut app, &mut phone);
+            find(&text, "› Element Android");
+            let (col, row) = find(&text, " Show addresses ");
+            app.on_event(click(col + 1, row));
+            let text = screen(&mut app, &mut phone);
+            find(&text, "› Element Android");
+            find(&text, "    last seen from 192.0.2.7");
+            let (col, row) = find(&text, " Hide addresses ");
+            app.on_event(click(col + 1, row));
+            // The last one is reached, whole.
+            app.on_event(key(KeyCode::End));
+            let text = screen(&mut app, &mut phone);
+            find(&text, "› OLDDEVICE");
+            find(&text, "    no encryption keys");
+            find(&text, "never seen");
+            drain(&mut commands);
+        }
     }
 
     #[test]

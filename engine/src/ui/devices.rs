@@ -25,6 +25,12 @@ const DIALOG_WIDTH: u16 = 70;
 /// Columns for "no encryption keys", the longest of the trust words.
 const TRUST_COLUMN: usize = 18;
 const DATE_COLUMN: usize = 10;
+/// Beside the name of the session matrix-rat itself is.
+const THIS_DEVICE: &str = " · this device";
+/// The least a session's name gets beside its state and date. On a narrower screen (a
+/// phone) they stand in a row of their own below it: a name cut to a letter or two does
+/// not tell which session to sign out.
+const NAME_ROOM: usize = 20;
 
 fn tone_role(tone: Tone) -> Role {
     match tone {
@@ -351,18 +357,49 @@ fn sessions_list(frame: &mut Frame, app: &mut App, area: Rect, state: &mut Sessi
             &list.sessions
         }
     };
-    let head: Vec<Line> = head
+    let head: Vec<(String, Role)> = head
         .iter()
         .flat_map(|(text, role)| {
             wrap(text, inner_width.max(1))
                 .into_iter()
-                .map(|part| Line::from(Span::styled(part, theme.style(*role))))
+                .map(|part| (part, *role))
         })
         .collect();
     let vouched = matches!(&list, Some(Ok(list)) if list.vouched);
-    let per = if state.show_addresses { 2 } else { 1 };
-    let wanted = (sessions.len().clamp(2, 10) * per) as u16;
-    let Some(rect) = centered(area, LIST_WIDTH, head.len() as u16 + wanted + 6) else {
+    let right = 2 + TRUST_COLUMN + 2 + DATE_COLUMN;
+    let stacked = inner_width < 2 + NAME_ROOM + width(THIS_DEVICE) + right;
+    // Narrower still, the date has one too.
+    let dated = stacked && inner_width < 4 + TRUST_COLUMN + 3 + DATE_COLUMN;
+    let per = 1 + usize::from(stacked) + usize::from(dated) + usize::from(state.show_addresses);
+    let wanted = sessions.len().clamp(2, 10) * per;
+    // What stands below the list: the buttons for the selected session, in as many rows as
+    // they need, then the one for a new session, and why it is greyed beside or below it.
+    let buttons = [
+        (" Rename ", Click::Rename),
+        (" Verify ", Click::Verify),
+        (" Sign out ", Click::SignOut),
+        (
+            if state.show_addresses {
+                " Hide addresses "
+            } else {
+                " Show addresses "
+            },
+            Click::Addresses,
+        ),
+    ];
+    let placed = button_rows(&buttons.map(|(text, _)| text), inner_width);
+    let button_count = placed.last().map_or(0, |(row, _)| *row + 1);
+    const ADD: &str = " Add a device with a QR code ";
+    let (offered, why) = super::grant::entry(app);
+    let why_below = if width(ADD) + 1 + width(why) > inner_width {
+        wrap(why, inner_width.saturating_sub(1).max(1))
+    } else {
+        Vec::new()
+    };
+    let below = button_count as usize + 1 + why_below.len();
+    // Borders, and a blank row above and below the list.
+    let height = (head.len() + wanted + below + 4) as u16;
+    let Some(rect) = centered(area, LIST_WIDTH, height) else {
         return;
     };
     let inner = popup(
@@ -373,14 +410,24 @@ fn sessions_list(frame: &mut Frame, app: &mut App, area: Rect, state: &mut Sessi
         "Sessions",
         "r rename · v verify · Del sign out · a addresses · n add · Esc close",
     );
+    // Where the screen is short, the words give way before the last two sessions do, and
+    // with them the blank row below them.
+    let kept = 1 + below + sessions.len().min(2) * per;
+    let head = fit_lines(
+        head,
+        (inner.height as usize).saturating_sub(kept + 1),
+        inner_width,
+    );
+    let gap = u16::from(!head.is_empty());
     let mut y = 0u16;
-    for line in head {
+    for (text, role) in head {
+        let line = Line::from(Span::styled(text, theme.style(role)));
         crate::ui::draw_line(frame.buffer_mut(), row(inner, y), &line);
         y += 1;
     }
-    y += 1;
-    // The list, with the last three rows kept for the buttons.
-    let rows = (inner.height.saturating_sub(y + 3) as usize) / per;
+    y += gap;
+    // The list, with a blank row and the buttons below it.
+    let rows = (inner.height as usize).saturating_sub(y as usize + 1 + below) / per;
     state.page = rows;
     let selected = state.selected_index(sessions);
     if state.reveal {
@@ -392,7 +439,6 @@ fn sessions_list(frame: &mut Frame, app: &mut App, area: Rect, state: &mut Sessi
         }
     }
     state.scroll = state.scroll.min(sessions.len().saturating_sub(rows));
-    let right = 2 + TRUST_COLUMN + 2 + DATE_COLUMN;
     for (offset, session) in sessions.iter().skip(state.scroll).take(rows).enumerate() {
         let index = state.scroll + offset;
         let at = row(inner, y + (offset * per) as u16);
@@ -406,59 +452,79 @@ fn sessions_list(frame: &mut Frame, app: &mut App, area: Rect, state: &mut Sessi
         } else {
             theme.style(Role::Text)
         };
-        let this = if session.current {
-            " · this device"
-        } else {
-            ""
-        };
-        let name_room = (at.width as usize).saturating_sub(2 + right + width(this));
+        let this = if session.current { THIS_DEVICE } else { "" };
+        let beside = if stacked { 0 } else { right };
+        let name_room = (at.width as usize).saturating_sub(2 + beside + width(this));
         let name = truncate(&label(session), name_room);
         let pad = (at.width as usize).saturating_sub(2 + width(&name) + width(this) + right);
-        let trust_role = match trust_tone(session.trust, vouched) {
+        let trust = trust_text(session.trust, vouched);
+        let trust_style = theme.style(match trust_tone(session.trust, vouched) {
             Tone::Good => Role::StatusOk,
             Tone::Warn => Role::Error,
             Tone::Plain => Role::Muted,
-        };
-        let spans = vec![
+        });
+        let date = last_seen(session);
+        let mut spans = vec![
             Span::styled(
                 if is_selected { "› " } else { "  " },
                 theme.style(Role::TitleFocused),
             ),
             Span::styled(name, name_style),
             Span::styled(this, theme.style(Role::StatusOk)),
-            Span::raw(" ".repeat(pad + 2)),
-            Span::styled(
-                format!("{:<TRUST_COLUMN$}", trust_text(session.trust, vouched)),
-                theme.style(trust_role),
-            ),
-            Span::raw("  "),
-            Span::styled(
-                format!("{:>DATE_COLUMN$}", last_seen(session)),
-                theme.style(Role::Muted),
-            ),
         ];
+        if !stacked {
+            spans.extend([
+                Span::raw(" ".repeat(pad + 2)),
+                Span::styled(format!("{trust:<TRUST_COLUMN$}"), trust_style),
+                Span::raw("  "),
+                Span::styled(format!("{date:>DATE_COLUMN$}"), theme.style(Role::Muted)),
+            ]);
+        }
         crate::ui::draw_line(frame.buffer_mut(), at, &Line::from(spans));
         app.hits.add(at, click);
+        let mut more = Vec::new();
+        if stacked {
+            let mut spans = vec![Span::raw("    "), Span::styled(trust, trust_style)];
+            if !dated {
+                spans.push(Span::styled(format!(" · {date}"), theme.style(Role::Muted)));
+            }
+            more.push(Line::from(spans));
+        }
+        if dated {
+            let text = match session.last_seen {
+                Some(_) => format!("    last seen {date}"),
+                None => format!("    {date}"),
+            };
+            more.push(Line::from(Span::styled(text, theme.style(Role::Muted))));
+        }
         if state.show_addresses {
-            let below = row(inner, y + (offset * per) as u16 + 1);
             let text = match &session.last_ip {
                 Some(ip) => format!("    last seen from {}", sanitize_line(ip)),
                 None => "    the server gives no address".to_owned(),
             };
-            frame.render_widget(
-                Line::from(Span::styled(
-                    truncate(&text, below.width as usize),
-                    theme.style(Role::Muted),
-                )),
-                below,
-            );
-            app.hits.add(below, click);
+            more.push(Line::from(Span::styled(
+                truncate(&text, at.width as usize),
+                theme.style(Role::Muted),
+            )));
+        }
+        for (line, below) in more.iter().zip(1..) {
+            let at = row(inner, y + (offset * per) as u16 + below);
+            crate::ui::draw_line(frame.buffer_mut(), at, line);
+            app.hits.add(at, click);
         }
     }
-    // Below the buttons for the selected session: a new one, or why not.
-    let at = row(inner, inner.height.saturating_sub(1));
-    let (offered, why) = super::grant::entry(app);
-    const ADD: &str = " Add a device with a QR code ";
+    // Buttons for the selected session.
+    let first = inner.height.saturating_sub(below as u16);
+    for ((text, click), (button_row, x)) in buttons.into_iter().zip(placed) {
+        let line = row(inner, first + button_row);
+        let start = line.x + x;
+        let w = (width(text) as u16).min(line.right().saturating_sub(start));
+        let rect = Rect::new(start, line.y, w, line.height);
+        button(frame, &theme, rect, text, false);
+        app.hits.add(rect, HitId::Do(Action::Devices(click)));
+    }
+    // Below them: a new session, or why not.
+    let at = row(inner, first + button_count);
     let rect = Rect::new(at.x, at.y, (width(ADD) as u16).min(at.width), at.height);
     if offered {
         button(frame, &theme, rect, ADD, false);
@@ -470,39 +536,19 @@ fn sessions_list(frame: &mut Frame, app: &mut App, area: Rect, state: &mut Sessi
     }
     app.hits
         .add(rect, HitId::Do(Action::Devices(Click::AddDevice)));
-    let beside = Rect::new(
-        rect.right() + 1,
-        at.y,
-        at.width.saturating_sub(rect.width + 1),
-        at.height,
-    );
-    frame.render_widget(
-        Line::from(Span::styled(
-            truncate(why, beside.width as usize),
-            theme.style(Role::Muted),
-        )),
-        beside,
-    );
-    // Buttons for the selected session.
-    let at = row(inner, inner.height.saturating_sub(2));
-    let mut x = at.x;
-    let addresses = if state.show_addresses {
-        " Hide addresses "
-    } else {
-        " Show addresses "
-    };
-    for (text, click) in [
-        (" Rename ", Click::Rename),
-        (" Verify ", Click::Verify),
-        (" Sign out ", Click::SignOut),
-        (addresses, Click::Addresses),
-    ] {
-        let w = (width(text) as u16).min(at.right().saturating_sub(x));
-        let rect = Rect::new(x, at.y, w, at.height);
-        let id = HitId::Do(Action::Devices(click));
-        button(frame, &theme, rect, text, false);
-        app.hits.add(rect, id);
-        x += w + 2;
+    let muted = |text: String| Line::from(Span::styled(text, theme.style(Role::Muted)));
+    if why_below.is_empty() {
+        let beside = Rect::new(
+            rect.right() + 1,
+            at.y,
+            at.width.saturating_sub(rect.width + 1),
+            at.height,
+        );
+        frame.render_widget(muted(why.to_owned()), beside);
+    }
+    for (part, below) in why_below.into_iter().zip(1..) {
+        let at = row(inner, first + button_count + below);
+        frame.render_widget(muted(format!(" {part}")), at);
     }
 }
 
