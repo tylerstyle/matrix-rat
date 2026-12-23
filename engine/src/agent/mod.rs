@@ -10,12 +10,12 @@
 //!   like the app does, and its only requests are those of the protocol. It never
 //!   joins, leaves or creates a room, accepts no invitation, changes no setting and
 //!   opens no file for a client.
-//! - [`client`]: the other end of the socket, and the `send`, `read`, `listen` and
-//!   `download` commands.
+//! - [`client`]: the other end of the socket, and the `send`, `read`, `listen`,
+//!   `download` and `send-file` commands.
 //! - [`mcp`]: an MCP server on stdin and stdout for one agent, bound to one room.
 //! - [`filetype`]: what a file is, by its bytes.
-//! - [`folder`] and [`keep`]: the folder the user named, and how a client puts a
-//!   downloaded file into it.
+//! - [`folder`], [`keep`] and [`take`]: the folders the user named, how a client puts a
+//!   downloaded file into one, and how it reads one that is sent.
 //!
 //! Both ends treat each other as hostile: every line has a largest size, every wait a
 //! limit, and text from Matrix is cleaned for a terminal before it leaves `serve`.
@@ -29,6 +29,7 @@ pub mod mcp;
 pub mod proto;
 pub mod serve;
 pub mod socket;
+pub mod take;
 
 #[cfg(test)]
 pub(crate) mod testing;
