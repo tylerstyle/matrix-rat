@@ -1059,7 +1059,7 @@ fn draw_catch(frame: &mut Frame, app: &mut App, area: Rect, form: &mut CatchForm
 
 /// Lays buttons out left to right, on as many rows as they need in `width` columns:
 /// for each, its row and its column.
-fn button_rows(labels: &[&str], width: usize) -> Vec<(u16, u16)> {
+pub(super) fn button_rows(labels: &[&str], width: usize) -> Vec<(u16, u16)> {
     let mut at = Vec::with_capacity(labels.len());
     let (mut row, mut x) = (0u16, 0usize);
     for label in labels {

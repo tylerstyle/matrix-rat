@@ -14,6 +14,7 @@ use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{OwnedDeviceId, RoomId, TransactionId, UserId, device_id};
 use matrix_sdk_base::cross_process_lock::CrossProcessLockConfig;
 use matrix_sdk_base::crypto::store::{DynCryptoStore, MemoryStore};
+use matrix_sdk_base::crypto::types::SecretsBundle;
 use matrix_sdk_base::crypto::{
     DecryptionSettings, EncryptionSettings, OlmMachine, OlmMachineBuilder, TrustRequirement,
 };
@@ -504,6 +505,12 @@ pub struct Phone {
 
 impl Phone {
     pub async fn log_in(house: &House, id: &str) -> Self {
+        Self::log_in_with(house, id, None).await
+    }
+
+    /// `keys`: from the device whose QR code it scanned, or that scanned its own. They come
+    /// before the first sync, so the device is signed from the start.
+    pub async fn log_in_with(house: &House, id: &str, keys: Option<SecretsBundle>) -> Self {
         use matrix_sdk::authentication::SessionTokens;
         use matrix_sdk::authentication::matrix::MatrixSession;
         let (store, crypto) = CryptoHandle::share(MemoryStore::new());
@@ -526,6 +533,10 @@ impl Phone {
             },
         });
         client.restore_session(session).await.unwrap();
+        if let Some(keys) = keys {
+            let encryption = client.encryption();
+            encryption.import_secrets_bundle(&keys).await.unwrap();
+        }
         client.sync_once(SyncSettings::default()).await.unwrap();
         let (events, seen) = matrix_event_channel();
         let (imported, came) = tokio::sync::mpsc::unbounded_channel();
@@ -564,7 +575,34 @@ impl Phone {
                 may_lose: false,
             })
             .await;
+        if let CatchOutcome::Failed(why) = &outcome {
+            panic!("not turned on: {why}");
+        }
         assert!(matches!(outcome, CatchOutcome::On), "{outcome:?}");
+    }
+
+    /// The keys this device hands to one that it logs in with a QR code. (Read from where
+    /// recovery keeps them: the store of these tests shares its signing keys with nobody.)
+    pub async fn keys_for_another(&self, recovery_key: &RecoveryKey) -> SecretsBundle {
+        let storage = self.client.encryption().secret_storage();
+        let store = storage
+            .open_secret_store(recovery_key.as_str())
+            .await
+            .unwrap();
+        let secret = async |name| store.get_secret(name).await.unwrap().expect("the secret");
+        serde_json::from_value(json!({
+            "cross_signing": {
+                "master_key": secret(SecretName::CrossSigningMasterKey).await,
+                "self_signing_key": secret(SecretName::CrossSigningSelfSigningKey).await,
+                "user_signing_key": secret(SecretName::CrossSigningUserSigningKey).await,
+            },
+            "backup": {
+                "algorithm": "m.megolm_backup.v1.curve25519-aes-sha2",
+                "key": secret(SecretName::RecoveryKey).await,
+                "backup_version": "1",
+            },
+        }))
+        .unwrap()
     }
 
     /// Whether this device can read `message`.

@@ -5,6 +5,7 @@ use emojis::Emoji;
 use crate::emoji;
 use crate::lineedit::LineEdit;
 use crate::matrix::{CustomEmoji, EmoteCatalog, Hold, ReauthKind, ReauthTarget, StickerItem};
+use crate::qr_login::QrLogin;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct ReauthInfo {
@@ -27,8 +28,8 @@ pub struct LoginForm {
     pub homeserver: LineEdit,
     pub username: LineEdit,
     pub password: LineEdit,
-    /// 0–2 are the text fields, 3 and 4 the two login buttons, 5 "Log out" (on the
-    /// re-authenticate form only), 6 "Try again" (after a start that could not open the
+    /// 0–2 are the text fields, 3 to 5 the three login buttons, 6 "Log out" (on the
+    /// re-authenticate form only), 7 "Try again" (after a start that could not open the
     /// saved session only).
     pub focus: usize,
     /// A progress message while a login is running; input is locked meanwhile.
@@ -38,6 +39,11 @@ pub struct LoginForm {
     pub note: Option<String>,
     /// Shown during a browser login, in case the browser did not open by itself.
     pub browser_url: Option<String>,
+    /// The login by a QR code, from its start until the user has seen how it ended: the
+    /// form shows only that, and is `busy` all the while (nothing else of it works).
+    pub code: Option<Box<QrLogin>>,
+    /// There is no login by a QR code here (the browser app).
+    pub no_code: bool,
     /// The re-authenticate form shows the offer to log out (what it loses): while the
     /// focus is on "Log out", or after Esc. Pressing the button then logs out.
     pub logout_offered: bool,
@@ -63,6 +69,8 @@ impl Default for LoginForm {
             error: None,
             note: None,
             browser_url: None,
+            code: None,
+            no_code: false,
             logout_offered: false,
             no_browser: None,
             reauth: None,
@@ -75,9 +83,13 @@ impl LoginForm {
     pub const FIELDS: usize = 3;
     pub const PASSWORD_BUTTON: usize = 3;
     pub const BROWSER_BUTTON: usize = 4;
-    pub const LOGOUT_BUTTON: usize = 5;
-    pub const TRY_AGAIN_BUTTON: usize = 6;
-    const SLOTS: usize = 7;
+    pub const CODE_BUTTON: usize = 5;
+    pub const LOGOUT_BUTTON: usize = 6;
+    pub const TRY_AGAIN_BUTTON: usize = 7;
+    const SLOTS: usize = 8;
+
+    /// What a login by a QR code is called while it goes on.
+    const BY_CODE: &str = "Logging in with a QR code…";
 
     /// What the form says under why a start could not open the saved session.
     pub const BLOCKED_NOTE: &str = "Try again once that is mended. Logging in instead \
@@ -150,6 +162,8 @@ impl LoginForm {
             error: None,
             note: Some(note),
             browser_url: None,
+            code: None,
+            no_code: false,
             logout_offered: false,
             no_browser: None,
             reauth: Some(ReauthInfo {
@@ -180,6 +194,35 @@ impl LoginForm {
 
     pub fn is_reauth(&self) -> bool {
         self.reauth.is_some()
+    }
+
+    /// The form with the login by a QR code only where there is one.
+    pub fn code_login(mut self, offered: bool) -> Self {
+        self.no_code = !offered;
+        if !self.can_focus(self.focus) {
+            self.focus = Self::PASSWORD_BUTTON;
+        }
+        self
+    }
+
+    /// The login by a QR code makes a new device: it is not a way to log in again.
+    pub fn allows_code(&self) -> bool {
+        !self.no_code && self.offers_login() && !self.is_reauth()
+    }
+
+    /// Shows the login by a code in place of the form.
+    pub fn show_code(&mut self, login: QrLogin) {
+        self.error = None;
+        self.browser_url = None;
+        self.logout_offered = false;
+        self.busy = Some(Self::BY_CODE.to_owned());
+        self.code = Some(Box::new(login));
+    }
+
+    /// Back to the form.
+    pub fn leave_code(&mut self) {
+        self.busy = None;
+        self.code = None;
     }
 
     pub fn allows_password(&self) -> bool {
@@ -216,6 +259,7 @@ impl LoginForm {
             None => {
                 slot < Self::LOGOUT_BUTTON
                     && (slot != Self::BROWSER_BUTTON || self.no_browser.is_none())
+                    && (slot != Self::CODE_BUTTON || self.allows_code())
             }
             Some(info) => {
                 slot == Self::LOGOUT_BUTTON
@@ -370,6 +414,7 @@ impl std::fmt::Debug for LoginForm {
             .field("username", &self.username)
             .field("focus", &self.focus)
             .field("busy", &self.busy)
+            .field("code", &self.code)
             .field("reauth", &self.reauth.as_ref().map(|r| r.kind))
             .field("blocked", &self.blocked)
             .finish_non_exhaustive()
@@ -3407,7 +3452,7 @@ pub(crate) mod tests {
         let mut form = LoginForm::new(None);
         assert_eq!(form.homeserver, "matrix.org");
         form.previous();
-        assert_eq!(form.focus, LoginForm::BROWSER_BUTTON);
+        assert_eq!(form.focus, LoginForm::CODE_BUTTON);
         assert!(form.field_mut().is_none());
         form.next();
         form.next();

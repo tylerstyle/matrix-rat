@@ -469,7 +469,7 @@ fn popup_state(app: &App) -> String {
         Some(modal) => {
             let tag = modal_variant(modal);
             let sub = match modal {
-                Modal::Login(f) => format!("busy={}", f.busy.is_some()),
+                Modal::Login(f) => format!("busy={} code={:?}", f.busy.is_some(), f.code),
                 Modal::Recovery(f) => format!("busy={}", f.busy),
                 Modal::Settings(m) => format!("editing={}", m.editing.is_some()),
                 Modal::Keybinds(e) => format!(
@@ -620,6 +620,15 @@ fn add_device(app: &mut App, step: Step) {
     })));
 }
 
+/// The login screen while a login by a QR code is at `step`.
+fn by_code(app: &mut App, step: crate::qr_login::Step) {
+    let mut login = crate::qr_login::QrLogin::new(1);
+    login.go(step);
+    let mut form = LoginForm::new(None);
+    form.show_code(login);
+    app.modal = Some(Modal::Login(form));
+}
+
 fn fixtures() -> Vec<Fixture> {
     vec![
         // Login: idle (no Esc footer; Esc and backdrop do nothing) and busy (Esc cancels,
@@ -636,6 +645,65 @@ fn fixtures() -> Vec<Fixture> {
                 let mut form = LoginForm::new(None);
                 form.busy = Some("Logging in…".into());
                 app.modal = Some(Modal::Login(form));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: true,
+        },
+        // A login by a QR code: Esc stops it (or asks first), or goes back from its end.
+        Fixture {
+            name: "login code",
+            setup: |app| {
+                let code = crate::grant::Modules::new(&[7; 118]).unwrap();
+                by_code(app, crate::qr_login::Step::Code(code));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: true,
+        },
+        Fixture {
+            name: "login code digits",
+            setup: |app| {
+                by_code(
+                    app,
+                    crate::qr_login::Step::Digits(crate::grant::Digits::new()),
+                );
+            },
+            has_esc_footer: true,
+            backdrop_ignored: true,
+        },
+        Fixture {
+            name: "login code approve",
+            setup: |app| {
+                let user_code = Some("ABCD-EFGH".into());
+                by_code(app, crate::qr_login::Step::Approve { user_code });
+            },
+            has_esc_footer: true,
+            backdrop_ignored: true,
+        },
+        Fixture {
+            name: "login code keys",
+            setup: |app| by_code(app, crate::qr_login::Step::Keys { asked: None }),
+            has_esc_footer: true,
+            backdrop_ignored: true,
+        },
+        Fixture {
+            name: "login code keys asked",
+            setup: |app| {
+                let asked = Some(crate::qr_login::KeysFocus::GoOn);
+                by_code(app, crate::qr_login::Step::Keys { asked });
+            },
+            has_esc_footer: true,
+            backdrop_ignored: true,
+        },
+        Fixture {
+            name: "login code ended",
+            setup: |app| {
+                by_code(
+                    app,
+                    crate::qr_login::Step::Ended {
+                        end: crate::matrix::QrLoginEnd::WrongDigits,
+                        left: crate::matrix::Left::Nothing,
+                    },
+                );
             },
             has_esc_footer: true,
             backdrop_ignored: true,

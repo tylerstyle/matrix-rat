@@ -371,7 +371,7 @@ pub(super) mod scanner {
 }
 
 #[cfg(all(test, not(target_family = "wasm")))]
-mod tests {
+pub(super) mod tests {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex, OnceLock};
 
@@ -389,21 +389,27 @@ mod tests {
 
     /// What the fake server keeps: the rendezvous sessions, and what was approved.
     #[derive(Default)]
-    struct State {
+    pub(in crate::matrix) struct State {
         sessions: HashMap<String, (String, u64)>,
         next: u64,
         /// The sessions are gone, as after their time.
-        expired: bool,
+        pub expired: bool,
         /// Whether the login was approved (or refused) on the page.
-        approved: Option<bool>,
+        pub approved: Option<bool>,
         /// The server names no way to log a device in from another.
-        no_device_grant: bool,
+        pub no_device_grant: bool,
         /// Where the approval page is said to be; at the server unless set.
-        page: Option<String>,
+        pub page: Option<String>,
+        /// Requests whose path has one of these in it are never answered.
+        pub silent: Vec<&'static str>,
+        /// Requests whose path has this in it are answered with an error.
+        pub failing: Option<&'static str>,
+        /// So many more questions about a session are answered with "too many requests".
+        pub slow_down: usize,
     }
 
     /// A homeserver with a login server of its own and a rendezvous for QR codes.
-    async fn server() -> (fake::Server, Arc<Mutex<State>>) {
+    pub(in crate::matrix) async fn server() -> (fake::Server, Arc<Mutex<State>>) {
         let state = Arc::new(Mutex::new(State::default()));
         let base: Arc<OnceLock<String>> = Arc::default();
         let (seen, at) = (state.clone(), base.clone());
@@ -427,6 +433,19 @@ mod tests {
         let path = request.path.as_str();
         let body = || serde_json::from_str::<serde_json::Value>(&request.body).unwrap();
         let reply = |value: serde_json::Value| Some(fake::Reply::Json(value.to_string()));
+        if state.silent.iter().any(|part| path.contains(part)) {
+            return Some(fake::Reply::Never);
+        }
+        if state.failing.is_some_and(|part| path.contains(part)) {
+            let body = json!({ "errcode": "M_UNKNOWN", "error": "raw words of the server" });
+            return Some(fake::Reply::Status(500, body.to_string()));
+        }
+        let polled = request.method == "GET" && path.contains("/rendezvous/");
+        if polled && state.slow_down > 0 {
+            state.slow_down -= 1;
+            let body = json!({ "errcode": "M_LIMIT_EXCEEDED", "error": "slow down" });
+            return Some(fake::Reply::Status(429, body.to_string()));
+        }
         if path.ends_with("/auth_metadata") {
             let mut metadata = json!({
                 "issuer": base,
@@ -527,9 +546,14 @@ mod tests {
     }
 
     /// A client that logged in by the browser and has the account's signing keys.
-    async fn client(server: &fake::Server) -> Client {
+    pub(in crate::matrix) async fn client(server: &fake::Server) -> Client {
+        client_at(&server.url).await
+    }
+
+    /// The same, by the address it has for the server.
+    pub(in crate::matrix) async fn client_at(homeserver: &str) -> Client {
         let client = Client::builder()
-            .homeserver_url(&server.url)
+            .homeserver_url(homeserver)
             .build()
             .await
             .unwrap();

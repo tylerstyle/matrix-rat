@@ -81,6 +81,7 @@ mod platform;
 mod previews;
 mod probes;
 mod push;
+mod qr_login;
 mod recovery;
 mod replaced;
 mod reply_guard;

@@ -2585,6 +2585,8 @@ impl Timelines {
             // Handled by the session loop.
             MatrixCmd::LoginPassword { .. }
             | MatrixCmd::LoginBrowser { .. }
+            | MatrixCmd::LoginQr { .. }
+            | MatrixCmd::LoginQrDigits { .. }
             | MatrixCmd::ReauthPassword { .. }
             | MatrixCmd::ReauthBrowser
             | MatrixCmd::CancelLogin

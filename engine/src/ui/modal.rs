@@ -1247,7 +1247,44 @@ fn logout_button(frame: &mut Frame, app: &mut App, buttons: Rect, x: u16, form: 
 /// saved session.
 const TRY_AGAIN: &str = " Try again ";
 
+/// A button of the login screen: its label, its place in the focus order, what it does.
+type LoginBtn = (&'static str, usize, Action);
+
+const LOG_IN: LoginBtn = (" Log in ", LoginForm::PASSWORD_BUTTON, Action::LoginSubmit);
+const WITH_BROWSER: LoginBtn = (
+    " Log in with browser ",
+    LoginForm::BROWSER_BUTTON,
+    Action::LoginBrowser,
+);
+const WITH_CODE: LoginBtn = (
+    " Log in with a QR code ",
+    LoginForm::CODE_BUTTON,
+    Action::LoginQr,
+);
+
+/// The ways to log in that the form offers for a new device, after "Try again" where the
+/// saved session may open now.
+fn ways_in(app: &App, form: &LoginForm) -> Vec<LoginBtn> {
+    let mut ways = Vec::with_capacity(4);
+    if form.can_try_again() {
+        ways.push((TRY_AGAIN, LoginForm::TRY_AGAIN_BUTTON, Action::LoginRetry));
+    }
+    if form.offers_login() {
+        ways.push(LOG_IN);
+    }
+    if form.allows_browser() {
+        ways.push(WITH_BROWSER);
+    }
+    if form.allows_code() && Action::LoginQr.available_on(app.platform) {
+        ways.push(WITH_CODE);
+    }
+    ways
+}
+
 fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
+    if let Some(code) = &mut form.code {
+        return super::qr_login::draw(frame, app, area, code);
+    }
     let mut urgent_lines = match (&form.browser_url, &form.busy) {
         (Some(url), _) => vec![(
             format!("Approve the login in your browser. If it did not open, visit:\n{url}"),
@@ -1284,13 +1321,20 @@ fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
             Role::Muted,
         ));
     }
+    let box_w = 64u16.min(area.width.saturating_sub(2));
+    let inner_w = box_w.saturating_sub(4).max(1) as usize;
+    let ways = ways_in(app, form);
+    let labels: Vec<&str> = ways.iter().map(|(label, ..)| *label).collect();
+    // Those that do not fit beside the others go on the lines under them (a narrow
+    // window, or "Try again" first).
+    let placed = super::devices::button_rows(&labels, inner_w);
     let msg_start_est: u16 = match &form.reauth {
         Some(reauth) if matches!(reauth.kind, ReauthKind::Browser) => 7,
         _ if !form.offers_login() => 3,
-        _ => 9,
+        Some(_) => 9,
+        // The first line under the buttons, with a gap above it where there is room.
+        None => 9.max(8 + placed.last().map_or(0, |(row, _)| *row)),
     };
-    let box_w = 64u16.min(area.width.saturating_sub(2));
-    let inner_w = box_w.saturating_sub(4).max(1) as usize;
     let wrap_lines = |lines: Vec<(String, Role)>| -> Vec<(String, Role)> {
         lines
             .into_iter()
@@ -1464,41 +1508,13 @@ fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
             }
         }
 
-        let buttons = row(inner, 7);
-        let labels = [
-            (" Log in ", LoginForm::PASSWORD_BUTTON, Action::LoginSubmit),
-            (
-                " Log in with browser ",
-                LoginForm::BROWSER_BUTTON,
-                Action::LoginBrowser,
-            ),
-        ];
-        let mut x = buttons.x;
-        // First: the saved session may open now.
-        if form.can_try_again() {
-            x = login_button(
-                frame,
-                app,
-                buttons,
-                TRY_AGAIN,
-                LoginForm::TRY_AGAIN_BUTTON,
-                Action::LoginRetry,
-                form,
-            );
-        }
-        let offered = if form.no_browser.is_some() { 1 } else { 2 };
-        let mut line = buttons;
-        for (label, slot, action) in labels.into_iter().take(offered) {
-            // One that does not fit after the others (a narrow phone, with "Try
-            // again" first) goes on the line under them, which is free.
-            if x > line.x && x.saturating_add(width(label) as u16) > line.right() {
-                line = row(inner, 8);
-                x = line.x;
-            }
+        for ((label, slot, action), (at, x)) in ways.into_iter().zip(placed) {
+            let line = row(inner, 7 + at);
+            let x = line.x.saturating_add(x);
             let slice = Rect::new(x, line.y, line.right().saturating_sub(x), line.height);
-            x = login_button(frame, app, slice, label, slot, action, form);
+            login_button(frame, app, slice, label, slot, action, form);
         }
-        9
+        msg_start_est
     };
 
     let theme = &app.theme;
@@ -1557,8 +1573,6 @@ fn login_short(
         return;
     }
 
-    type LoginBtn = (&'static str, usize, Action);
-
     let busy = form.busy.is_some();
     let show_paste = app.platform.is_browser()
         && !busy
@@ -1569,16 +1583,12 @@ fn login_short(
         if !form.offers_login() {
             (Vec::new(), try_again, None)
         } else if form.can_try_again() {
-            // Trying again first; a login after it: by password, or by the browser
-            // while that has the focus (there is room for one of them only).
-            let login = if form.focus == LoginForm::BROWSER_BUTTON {
-                (
-                    " Log in with browser ",
-                    LoginForm::BROWSER_BUTTON,
-                    Action::LoginBrowser,
-                )
-            } else {
-                (" Log in ", LoginForm::PASSWORD_BUTTON, Action::LoginSubmit)
+            // Trying again first; a login after it: by password, or the way that has the
+            // focus (there is room for one of them only).
+            let login = match form.focus {
+                LoginForm::BROWSER_BUTTON => WITH_BROWSER,
+                LoginForm::CODE_BUTTON => WITH_CODE,
+                _ => LOG_IN,
             };
             (
                 vec![
@@ -1597,16 +1607,12 @@ fn login_short(
                         FieldSlot::AccountFixed,
                         FieldSlot::PasswordEdit,
                     ],
-                    (" Log in ", LoginForm::PASSWORD_BUTTON, Action::LoginSubmit),
+                    LOG_IN,
                     Some((" Log out ", LoginForm::LOGOUT_BUTTON, Action::LoginLogout)),
                 ),
                 ReauthKind::Browser => (
                     vec![FieldSlot::HomeserverFixed, FieldSlot::AccountFixed],
-                    (
-                        " Log in with browser ",
-                        LoginForm::BROWSER_BUTTON,
-                        Action::LoginBrowser,
-                    ),
+                    WITH_BROWSER,
                     Some((" Log out ", LoginForm::LOGOUT_BUTTON, Action::LoginLogout)),
                 ),
             }
@@ -1617,12 +1623,14 @@ fn login_short(
                     FieldSlot::UsernameEdit,
                     FieldSlot::PasswordEdit,
                 ],
-                (" Log in ", LoginForm::PASSWORD_BUTTON, Action::LoginSubmit),
-                form.no_browser.is_none().then_some((
-                    " Log in with browser ",
-                    LoginForm::BROWSER_BUTTON,
-                    Action::LoginBrowser,
-                )),
+                LOG_IN,
+                // The second one is the browser, or the code while that has the focus.
+                ways_in(app, form)
+                    .into_iter()
+                    .filter(|(_, slot, _)| *slot != LoginForm::PASSWORD_BUTTON)
+                    .find(|(_, slot, _)| {
+                        form.focus != LoginForm::CODE_BUTTON || *slot == LoginForm::CODE_BUTTON
+                    }),
             )
         };
 

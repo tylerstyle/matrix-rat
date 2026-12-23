@@ -31,6 +31,7 @@ mod nochat;
 mod palette;
 mod people;
 mod poll;
+mod qr_login;
 mod roominfo;
 mod rooms_bar;
 mod saved;

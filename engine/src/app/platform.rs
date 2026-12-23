@@ -2539,7 +2539,8 @@ fn a_blocked_start_shows_every_button_whole_and_each_one_focused() {
     assert_eq!(usize::from(browser.width), " Log in with browser ".len());
     assert!(screen.contains("Log in with browser"), "{screen}");
     // Short: Tab through every button; the focused one is always drawn.
-    for _ in 0..8 {
+    let mut focused = std::collections::BTreeSet::new();
+    for _ in 0..9 {
         key(&mut app, KeyCode::Tab);
         let Some(Modal::Login(form)) = &app.modal else {
             panic!("no login screen");
@@ -2550,9 +2551,14 @@ fn a_blocked_start_shows_every_button_whole_and_each_one_focused() {
             LoginForm::TRY_AGAIN_BUTTON => app.hits.rect_of(HitId::Do(Action::LoginRetry)),
             LoginForm::PASSWORD_BUTTON => app.hits.rect_of(HitId::Do(Action::LoginSubmit)),
             LoginForm::BROWSER_BUTTON => app.hits.rect_of(HitId::Do(Action::LoginBrowser)),
+            LoginForm::CODE_BUTTON => app.hits.rect_of(HitId::Do(Action::LoginQr)),
             field => app.hits.rect_of(HitId::Field(field)),
         };
         assert!(shown.is_some(), "the focus {focus} is not shown");
+        focused.insert(focus);
+    }
+    for button in [LoginForm::BROWSER_BUTTON, LoginForm::CODE_BUTTON] {
+        assert!(focused.contains(&button), "{button} is never focused");
     }
 }
 

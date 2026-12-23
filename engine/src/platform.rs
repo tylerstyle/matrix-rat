@@ -128,6 +128,11 @@ impl Action {
         if let Action::Setting(setting) = self {
             return setting.available_on(platform);
         }
+        // (No key can be bound to it, so it is not among those listed below.) The browser
+        // app would have to log in on an IndexedDB store from the start.
+        if self == Action::LoginQr {
+            return !platform.is_browser();
+        }
         match platform {
             Platform::Terminal => !BROWSER_ONLY_ACTIONS.contains(&self),
             Platform::Browser => !BROWSER_HIDDEN_ACTIONS.contains(&self),

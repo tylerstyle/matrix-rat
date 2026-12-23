@@ -801,6 +801,28 @@ async fn a_device_without_the_key_says_on_and_asks_for_the_recovery_key() {
     assert_eq!(other.catcher.state().await, FINE);
 }
 
+/// A login by a QR code brings the signing keys and the key of the backup, and no
+/// recovery key: the same state as after a verification by emoji, and nothing is lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_logged_in_by_a_qr_code_says_on_and_asks_for_the_recovery_key() {
+    let house = House::open().await;
+    let (phone, recovery_key) = house.first().await;
+    phone.turns_on(&recovery_key).await;
+    let bob = Sender::new().await;
+    let message = bob.writes(&house, "!room:localhost").await;
+    let keys = phone.keys_for_another(&recovery_key).await;
+    let other = Phone::log_in_with(&house, "SECOND", Some(keys)).await;
+    other.look_around().await;
+    let backups = other.client.encryption().backups();
+    assert!(backups.are_enabled().await, "no key backup");
+    house.log();
+    assert_eq!(other.catcher.state().await, on(true, false, true, false));
+    assert!(house.log().is_empty(), "the stored device was touched");
+    other.turns_on(&recovery_key).await;
+    assert!(other.reads(&message).await);
+    assert_eq!(other.catcher.state().await, FINE);
+}
+
 // ----- a new recovery key -------------------------------------------------------------
 
 /// What `DevicesCmd::ResetRecoveryKey` does.

@@ -655,6 +655,16 @@ impl App {
         };
         match modal {
             Modal::Login(form) => {
+                if let Some(digits) = form.code.as_ref().and_then(|code| code.digits()) {
+                    return line(
+                        T::Devices(0),
+                        K::Identifier,
+                        &digits.field,
+                        "Digits",
+                        "Send",
+                        Go,
+                    );
+                }
                 if form.busy.is_some() {
                     return None;
                 }
@@ -1400,6 +1410,11 @@ impl App {
                 _ => Ignored,
             },
             InputTarget::Devices(slot) => match modal {
+                Some(Modal::Login(form)) => form
+                    .code
+                    .as_mut()
+                    .and_then(|code| code.digits_mut())
+                    .map_or(Ignored, |digits| digits.edit(set)),
                 Some(Modal::Sessions(popup)) => match &mut popup.stage {
                     SessionStage::Rename(rename) => {
                         let outcome = set(&mut rename.name);
@@ -2553,6 +2568,29 @@ mod tests {
                     matches!(&app.modal, Some(Modal::Sessions(p))
                         if matches!(&p.stage, SessionStage::Grant(g)
                             if g.digits().is_some_and(|d| d.error.is_none())))
+                }),
+            },
+            Case {
+                setup: |app| {
+                    let mut digits = crate::grant::Digits::new();
+                    digits.error = Some("both");
+                    let mut code = crate::qr_login::QrLogin::new(1);
+                    code.go(crate::qr_login::Step::Digits(digits));
+                    let mut form = LoginForm::new(None);
+                    form.show_code(code);
+                    app.modal = Some(Modal::Login(form));
+                },
+                kind: IDENT,
+                label: "Digits",
+                text: "",
+                cursor: 0,
+                submit: "Send",
+                enter: EnterHint::Go,
+                typed: "42",
+                hook: Some(|app| {
+                    matches!(&app.modal, Some(Modal::Login(form))
+                        if form.code.as_ref().and_then(|code| code.digits())
+                            .is_some_and(|d| d.error.is_none()))
                 }),
             },
             Case {

@@ -177,18 +177,10 @@ impl App {
                 }
                 self.stop_grant();
             }
-            (Step::Digits(digits), Click::Confirm) if !digits.sent => {
-                let Some(number) = digits.number() else {
-                    digits.error = Some("Type both digits the other device shows.");
-                    return;
-                };
-                if !connected {
-                    digits.error = Some("Not connected; try again once reconnected.");
-                    return;
-                }
-                digits.sent = true;
-                digits.field.clear();
-                if let Some(request) = grant.request {
+            (Step::Digits(digits), Click::Confirm) => {
+                if let Some(number) = digits.send(connected)
+                    && let Some(request) = grant.request
+                {
                     self.send_matrix(MatrixCmd::Devices(DevicesCmd::GrantDigits {
                         request,
                         digits: number,

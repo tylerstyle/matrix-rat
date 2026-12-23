@@ -35,6 +35,8 @@ use super::keyring::{
 use super::{MatrixEvent, WorkerOptions};
 use crate::paths::Paths;
 
+pub(super) mod by_code;
+
 const DEVICE_NAME: &str = "matrix-rat";
 /// Shown to the user by the homeserver during a browser login.
 const CLIENT_URI: &str = "https://github.com/tylerstyle/matrix-rat";
@@ -1730,7 +1732,7 @@ struct Place<'a, K: KeyringBackend> {
 impl<'a, K: KeyringBackend> Place<'a, K> {
     /// Makes the place ready for a login of `target`: the passphrase of its stores is
     /// kept, and that of the store it sets aside. `passphrase`: of stores that were made
-    /// for this login already; without, a new one. An error leaves
+    /// for this login already ([`by_code`]); without, a new one. An error leaves
     /// everything as it was.
     async fn take(
         paths: &'a Paths,
@@ -1892,7 +1894,7 @@ impl<'a, K: KeyringBackend> Place<'a, K> {
     }
 
     /// Sets the old store aside, with its session file. `prepared`: the folder of stores
-    /// that were made for this login, all closed, which takes the store's
+    /// that were made for this login ([`by_code`]), all closed, which takes the store's
     /// name then. After an error the place is given back; the old store is where it was,
     /// unless it was `prepared` that could not be moved: then it stays set aside, whole.
     async fn move_in(&self, prepared: Option<&Path>) -> Result<()> {

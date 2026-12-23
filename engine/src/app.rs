@@ -41,6 +41,7 @@ mod playback;
 mod poll;
 mod previews;
 mod push;
+mod qr_login;
 mod recovery;
 mod replaced;
 mod rooms;
@@ -3967,6 +3968,7 @@ impl App {
         self.push.reset_session();
         self.bookmarks.waiting.clear();
         self.grant_restarted();
+        self.qr_login_restarted();
 
         if let Some(modal) = &mut self.modal {
             match modal {
@@ -4061,7 +4063,10 @@ impl App {
                     }
                 }
                 Modal::Login(form) => {
-                    form.busy = None;
+                    // (How a login by a code ended stays until it was seen.)
+                    if form.code.is_none() {
+                        form.busy = None;
+                    }
                     form.browser_url = None;
                 }
                 Modal::Search(bar) => {
@@ -6238,6 +6243,7 @@ impl App {
             }
             Action::LoginSubmit => self.submit_login(false),
             Action::LoginBrowser => self.submit_login(true),
+            Action::LoginQr => self.start_qr_login(),
             Action::LoginLogout => self.logout_from_login(),
             Action::LoginRetry => self.retry_restore(),
             Action::RecoverySubmit => self.submit_recovery(),
@@ -6341,6 +6347,8 @@ impl App {
             Action::RetryDecryption => self.retry_decryption(),
             Action::Devices(click) => match (&self.modal, click) {
                 (Some(Modal::Sessions(_) | Modal::Keys(_)), _) => self.devices_click(click),
+                // The page of a login by a code has the same controls.
+                (Some(Modal::Login(_)), _) => self.qr_login_click(click),
                 (_, crate::devices::Click::Export) => self.open_key_export(),
                 (_, crate::devices::Click::Import) => self.open_key_import(),
                 (_, crate::devices::Click::AddDevice) => self.open_add_device(),
@@ -6552,6 +6560,9 @@ impl App {
             // Opening the saved session again cannot be stopped (the worker is not
             // waiting for a login then): what comes of it replaces the form.
             Some(Modal::Login(form)) if form.retrying() => {}
+            Some(Modal::Login(form)) if form.code.is_some() => {
+                self.qr_login_click(crate::devices::Click::Cancel);
+            }
             Some(Modal::Login(form)) => {
                 if form.busy.take().is_some() {
                     form.browser_url = None;
@@ -6755,6 +6766,7 @@ impl App {
         }
         let plain = !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         match self.modal.as_mut() {
+            Some(Modal::Login(form)) if form.code.is_some() => self.on_qr_login_key(code, mods),
             Some(Modal::Login(form)) => {
                 if form.busy.is_some() {
                     return;
@@ -6770,6 +6782,7 @@ impl App {
                         LoginForm::TRY_AGAIN_BUTTON => self.retry_restore(),
                         LoginForm::BROWSER_BUTTON => self.submit_login(true),
                         LoginForm::PASSWORD_BUTTON => self.submit_login(false),
+                        LoginForm::CODE_BUTTON => self.start_qr_login(),
                         LoginForm::LOGOUT_BUTTON => self.logout_from_login(),
                         focus if !form.is_reauth() && focus + 1 < LoginForm::FIELDS => form.next(),
                         _ => {
@@ -6976,21 +6989,33 @@ impl App {
         match event {
             MatrixEvent::NeedLogin { reason } => {
                 self.composer.set_selection(None);
+                let untold = self.qr_login_to_tell();
                 self.stash_for_session_reset(false);
                 self.reset_session();
                 self.remove_notes_file();
                 // The session ended for good: a login again is a new device.
                 self.forget_push();
-                let form = LoginForm::new(reason).browser_login(self.browser_login);
+                let mut form = LoginForm::new(reason)
+                    .browser_login(self.browser_login)
+                    .code_login(Action::LoginQr.available_on(self.platform));
+                if let Some(untold) = untold {
+                    form.show_code(*untold);
+                }
                 self.open_modal(Modal::Login(form));
             }
             MatrixEvent::Blocked { hold, reason } => {
                 // Not the session's end: what it keeps here (the notes on disk, push)
                 // stays for when it opens again.
                 self.composer.set_selection(None);
+                let untold = self.qr_login_to_tell();
                 self.stash_for_session_reset(true);
                 self.reset_session();
-                let form = LoginForm::blocked(hold, reason).browser_login(self.browser_login);
+                let mut form = LoginForm::blocked(hold, reason)
+                    .browser_login(self.browser_login)
+                    .code_login(Action::LoginQr.available_on(self.platform));
+                if let Some(untold) = untold {
+                    form.show_code(*untold);
+                }
                 self.open_modal(Modal::Login(form));
             }
             MatrixEvent::NeedReauth { target, reason } => {
@@ -7017,7 +7042,7 @@ impl App {
             }
             MatrixEvent::LoginFailed(error) => {
                 if let Some(Modal::Login(form)) = &mut self.modal {
-                    form.busy = None;
+                    form.leave_code();
                     form.browser_url = None;
                     form.error = Some(error);
                 }
@@ -7053,6 +7078,7 @@ impl App {
                     }
                 }
             }
+            MatrixEvent::LoginQr { request, step } => self.on_qr_login(request, step),
             MatrixEvent::BrowserLoginUrl(url) => {
                 self.open_externally(url.clone());
                 if let Some(Modal::Login(form)) = &mut self.modal {
@@ -7117,6 +7143,9 @@ impl App {
                         }
                         (false, false) => {}
                     }
+                }
+                if self.qr_login_too_late_to_stop() {
+                    self.show_toast("It was too late to stop: this device is logged in");
                 }
                 if matches!(self.modal, Some(Modal::Login(_))) {
                     self.modal = None;
@@ -8558,7 +8587,11 @@ impl App {
             .unwrap_or("");
         match &mut self.modal {
             Some(Modal::Login(form)) => {
-                if form.busy.is_none()
+                if let Some(code) = &mut form.code {
+                    if let Some(digits) = code.digits_mut() {
+                        digits.edit(|field| field.paste(first_line));
+                    }
+                } else if form.busy.is_none()
                     && let Some(field) = form.field_mut()
                 {
                     field.paste(first_line);
@@ -16714,6 +16747,32 @@ mod tests {
         )));
         type_text(&mut app, "typed into the password");
         shown.push(format!("{app:?} {:?}", app.text_focus()));
+        // A login by a QR code: the code, the digits that are typed, what the page for
+        // the approval shows.
+        let code = crate::matrix::CodeData(b"Hush Hush Hush".to_vec());
+        for step in [
+            crate::matrix::QrLoginStep::Code(code),
+            crate::matrix::QrLoginStep::Approve {
+                user_code: Some("Hush".into()),
+            },
+            crate::matrix::QrLoginStep::Scanned,
+        ] {
+            let mut form = LoginForm::new(None);
+            form.show_code(crate::qr_login::QrLogin::new(1));
+            app.modal = Some(Modal::Login(form));
+            app.on_matrix(MatrixEvent::LoginQr { request: 1, step });
+            type_text(&mut app, "73");
+            shown.push(format!("{app:?} {:?}", app.text_focus()));
+        }
+        // (The two digits may also stand in a number of bytes: only the field is looked
+        // at.)
+        let digits = match &app.modal {
+            Some(Modal::Login(form)) => form.code.as_ref().and_then(|code| code.digits()),
+            _ => None,
+        };
+        let digits = digits.expect("the digits are typed");
+        assert_eq!(digits.number(), Some(73));
+        assert!(!format!("{:?}", digits.field).contains("73"));
 
         // A recovery key on its page, being saved under a private name, another
         // waiting to be shown, and a password typed for setting recovery up.

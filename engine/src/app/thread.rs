@@ -626,6 +626,8 @@ impl App {
                 MatrixCmd::RetryDecryption { event_id, .. } => event_id == root,
                 MatrixCmd::LoginPassword { .. }
                 | MatrixCmd::LoginBrowser { .. }
+                | MatrixCmd::LoginQr { .. }
+                | MatrixCmd::LoginQrDigits { .. }
                 | MatrixCmd::CancelLogin
                 | MatrixCmd::RetryRestore
                 | MatrixCmd::Recover { .. }
