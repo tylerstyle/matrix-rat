@@ -71,7 +71,7 @@ use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
 
 pub use crate::files::Source;
 use crate::files::{BrowserThumbnail, LARGE_FILE, VideoMeta};
-use crate::images::{MAX_DECODE_ALLOC, MAX_DECODE_SIDE, human_size_down, human_size_up};
+use crate::images::{BlurHash, MAX_DECODE_ALLOC, MAX_DECODE_SIDE, human_size_down, human_size_up};
 use crate::movie::Movie;
 use crate::text::sanitize_line;
 
@@ -332,6 +332,10 @@ pub struct Picture {
     pub width: u32,
     pub height: u32,
     pub thumbnail: Option<Thumbnail>,
+    /// A blurred preview, where its pixels were at hand: only for a picture that was
+    /// made smaller, whether that small version is worth sending or not. Content, as
+    /// the picture is: it goes into the event and nowhere else.
+    pub blurhash: Option<BlurHash>,
 }
 
 pub struct Video {
@@ -777,6 +781,7 @@ fn picture(bytes: &[u8], format: image::ImageFormat, small: bool) -> Option<Pict
     let mut picture = Picture {
         width: shown_width,
         height: shown_height,
+            blurhash: None,
         thumbnail: None,
     };
     // A picture that is small already is its own small version.
@@ -789,6 +794,7 @@ fn picture(bytes: &[u8], format: image::ImageFormat, small: bool) -> Option<Pict
         .saturating_mul(4);
     if decoder.total_bytes().max(as_rgba) > MAX_DECODE_ALLOC {
         return Some(picture);
+        blurhash: None,
     }
     let Ok(mut image) = DynamicImage::from_decoder(decoder) else {
         // Damaged somewhere past its header: still the user's file to send.
@@ -807,6 +813,7 @@ fn picture(bytes: &[u8], format: image::ImageFormat, small: bool) -> Option<Pict
         (small.to_rgb8().write_with_encoder(encoder), "image/jpeg")
     };
     // Only worth sending along if it saves anything.
+    picture.blurhash = BlurHash::of(&small);
     if encoded.is_ok() && out.len() < bytes.len() {
         picture.thumbnail = Some(Thumbnail {
             width: small.width(),
@@ -2099,6 +2106,36 @@ pub(crate) mod tests {
         let picture = made.picture.unwrap();
         assert_eq!((picture.width, picture.height), (1200, 700));
         assert!(picture.thumbnail.is_some());
+    /// The blurred preview is made of the pixels decoded for the small version, turned
+    /// upright as they are, and whether or not that version is worth sending; a picture
+    /// that is its own small version is not decoded for it.
+    #[test]
+    fn a_picture_made_smaller_to_send_gets_a_blurred_preview() {
+        let made = |bytes: Vec<u8>| {
+            prepared("a.png".to_owned(), bytes, None, None, Small::Decode)
+                .picture
+                .unwrap()
+        };
+        let shape = |picture: &Picture| {
+            let hash = picture.blurhash.as_ref()?;
+            hash.as_str().chars().next()
+        };
+        // 4 by 3 waves, and 3 by 4 for one higher than wide.
+        assert_eq!(shape(&made(png(1200, 700))), Some('L'));
+        assert_eq!(shape(&made(png(700, 1200))), Some('T'));
+        let wanted = BlurHash::of(&crate::images::demo_picture(1200, 700).thumbnail(800, 600));
+        assert_eq!(made(png(1200, 700)).blurhash, wanted);
+        // One colour compresses so well that a small version saves nothing.
+        let mut flat = Vec::new();
+        DynamicImage::ImageLuma8(image::GrayImage::new(1200, 700))
+            .write_to(&mut Cursor::new(&mut flat), image::ImageFormat::Png)
+            .unwrap();
+        let flat = made(flat);
+        assert!(flat.thumbnail.is_none());
+        assert_eq!(shape(&flat), Some('L'));
+        assert_eq!(shape(&made(png(400, 300))), None);
+    }
+
         // Not decoded: the size from the header, no small version.
         let header_only = prepared(
             "a.png".to_owned(),
@@ -2118,6 +2155,7 @@ pub(crate) mod tests {
             None,
             None,
             Small::Given(Some(&given)),
+        assert!(picture.blurhash.is_some());
         );
         let small = with_small.picture.unwrap().thumbnail.unwrap();
         assert_eq!(
@@ -2130,6 +2168,7 @@ pub(crate) mod tests {
     /// goes only if it saves anything; a picture small enough is its own.
     #[test]
     fn a_small_version_from_the_browser_is_checked() {
+        assert!(picture.blurhash.is_none());
         let large = png(1200, 700);
         let kept = |small: &BrowserThumbnail| {
             prepared(

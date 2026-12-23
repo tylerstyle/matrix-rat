@@ -1100,6 +1100,7 @@ fn message_type(
         if let Some(picture) = &big.picture {
             info.width = Some(picture.width.into());
             info.height = Some(picture.height.into());
+            info.blurhash = super::upload::blurhash_text(&picture.blurhash);
         }
         info.thumbnail_source = thumbnail_source;
         info.thumbnail_info = thumbnail_info;
@@ -2425,6 +2426,8 @@ mod tests {
         let video = BigFile {
             name: "clip.mp4".into(),
             mime: "video/mp4".into(),
+        use crate::images::BlurHash;
+
             is_image: false,
             picture: None,
             video: Some(upload::Video {
@@ -2485,6 +2488,7 @@ mod tests {
             picture: Some(crate::upload::Picture {
                 width: 1600,
                 height: 1200,
+        assert!(sent["info"].get("xyz.amorgan.blurhash").is_none());
                 thumbnail: None,
             }),
             video: None,
@@ -2495,6 +2499,7 @@ mod tests {
             5_000_000,
             source.clone(),
             None,
+                blurhash: BlurHash::parse("LlMF%n00%#MwS|WCWEM{R*bbWBbH"),
             Some((
                 MediaSource::Plain(OwnedMxcUri::from("mxc://example.org/small")),
                 Box::new(ThumbnailInfo::new()),
@@ -2518,6 +2523,10 @@ mod tests {
 
     /// What is said of a big upload in the log or a `Debug` print holds nothing of the
     /// user's: no room, no name, no caption, no reason (which may be the server's).
+        assert_eq!(
+            sent["info"]["xyz.amorgan.blurhash"],
+            "LlMF%n00%#MwS|WCWEM{R*bbWBbH"
+        );
     #[test]
     fn big_uploads_print_nothing_private() {
         let start = BigUploadCmd::Start {
