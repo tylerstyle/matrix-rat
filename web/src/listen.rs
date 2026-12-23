@@ -771,10 +771,12 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
 
     // Native text field (#field-text, #field-line, #field-secret) and Send button (#field-send)
     // (step 15 / Task 129, docs/WEB-PHASE-2.md §3).
-    let field_targets: [EventTarget; 3] = [
+    let [secret, shown_secret] = shell.field().secrets();
+    let field_targets: [EventTarget; 4] = [
         shell.field().textarea().clone().into(),
         shell.field().line().clone().into(),
-        shell.field().secret().clone().into(),
+        secret.clone().into(),
+        shown_secret.clone().into(),
     ];
     for target in field_targets {
         on(&target, "pointerdown", {

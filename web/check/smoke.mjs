@@ -9811,6 +9811,13 @@ if (sessionUrl && part("session")) {
       await recPhone.type("bob");
       await recPhone.key("Tab", "Tab", 9);
       await recPhone.type("bobpass");
+      // Marks the element the password was typed into, for the check of the key's below.
+      const passwordMarked = await recPhone.eval(`(() => {
+        const s = document.getElementById('field-secret');
+        if (s?.type !== 'password') return false;
+        s.__mrWasPassword = true;
+        return true;
+      })()`);
       await recPhone.key("Enter", "Enter", 13);
       const bobReady = await recPhone.waitFor(
         (t) => t.includes("Unlock encrypted history") || isSyncedScreen(t, false),
@@ -9839,6 +9846,15 @@ if (sessionUrl && part("session")) {
         }
         const recKb = await recPhone.keybarState();
         const recField = openedRecovery ? await recPhone.fieldState() : null;
+        // Chrome offers to save as a password what is typed into an element that once was a
+        // password field, whatever its type is now.
+        const keyInFresh = await recPhone.eval(`(() => {
+          const s = document.getElementById('field-secret');
+          return s ? { type: s.type, wasPassword: s.__mrWasPassword === true } : null;
+        })()`);
+        ok("phone Recovery key: its field was never a password field (a browser would offer to save the key)",
+          passwordMarked && openedRecovery && keyInFresh?.type === "text" && !keyInFresh.wasPassword,
+          JSON.stringify({ passwordMarked, openedRecovery, keyInFresh }));
         if (openedRecovery) {
           await recPhone.screenshot("6g-phone-recovery-keybar.png");
         }
