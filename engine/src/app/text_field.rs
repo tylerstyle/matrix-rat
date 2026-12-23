@@ -944,6 +944,7 @@ impl App {
             },
             // No text field: a paste into them is ignored too.
             Modal::Menu(_)
+            | Modal::QuickReact(_)
             | Modal::Keybinds(_)
             | Modal::PollVote(_)
             | Modal::Pinned(_)

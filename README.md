@@ -607,6 +607,8 @@ Setting `preset = "vim"` keeps the default keys and adds:
 | `room_previews` | latest message under each room, larger room pictures |
 | `link_previews` | `"off"` (default), `"unencrypted"` or `"all"`: a preview (title and two lines) under messages with a link, for the first link. **Your homeserver fetches the link**, see Good to know |
 | `date_style` | the date next to the time on messages from an earlier day (yesterday too), as in `14:05 - 16 Dec`; today's messages show the time only. `"day-month"` (default: `16 Dec`, and `16 Dec 2025` from twelve months back), `"dd.mm.yy"` (`16.12.25`), `"iso"` (`2025-12-16`), `"us"` (`12/16/25`) or `"off"` (the time only). Never guessed from the system's language settings; the day lines between days (`Today`, `Yesterday`, `Tue 3 Nov 2026`) stay as they are. In a narrow window the date goes before the time does. At midnight today's messages get their date without a restart. Also **Date style** in the settings (in the browser too) and the command palette |
+| `skin_tone` | skin tone applied live to modifiable emoji in the Quick-React Pill, the emoji picker and its recent row: `"default"` (default), `"light"`, `"medium-light"`, `"medium"`, `"medium-dark"` or `"dark"`. Also **Skin tone** in **Settings → Appearance** (`F2`) and the command palette |
+| `quick_reactions` (file only) | up to 7 unique Unicode emoji or `:shortcode:` / `shortcode` names (each at most 64 UTF-8 bytes, no toned duplicates of the same base emoji) for the floating Quick-React Pill, e.g. `["👍", ":rocket:", "fire"]`. Empty, duplicate, over-long or unknown entries fall back to the 7 defaults (`👍`, `❤️`, `😂`, `🎉`, `😮`, `😢`, `🔥`) with a warning |
 | `do_not_disturb` | `true`: no notifications for now. The switch "Do not disturb" in the settings and the command palette (type `dnd`) changes it; the status line says when it is on |
 | `window_title` | `true` (default): the terminal's title is `matrix-rat (3)` while 3 messages wait, `matrix-rat` when none do: the numbers on the room list's badges added up (messages, not rooms; muted rooms, invitations and join requests do not count; do not disturb changes nothing), never a room's name. The title from before is put back when matrix-rat ends, and around `Ctrl-Z` and the editor, in terminals that keep a stack of titles (xterm, kitty, foot, Alacritty and others; elsewhere the shell usually sets its own again). `false` (or "Unread count in title" in the settings): the title is left alone |
 | `sidebar_hidden` | `true`: the room list is put away (`Ctrl-B` changes it) |
@@ -1122,15 +1124,28 @@ There is no command that lists or removes profiles; a profile is its two folders
   small pictures, two columns wide like any emoji. Until a picture has arrived, when it
   cannot be loaded, in other terminals and with pictures off, an emoji shows as its
   `:shortcode:`, and a reaction with one as its shortcode when your packs know it, else
-  `:?:`. Nothing is fetched for a message that is deleted, for a spoiler you have not
-  uncovered, or for someone you ignore. The emoji picker (`Alt-E`, or `r` on a message)
-  grows with the window up to about 17 × 11 emoji (larger cells and category tabs on
-  touch screens), shows a **recently used** row (after the ten quick reactions when
-  reacting), lets you jump between categories (Smileys … Flags, plus Custom when custom
-  emoji exist) by clicking the bar or with `Alt-←` / `Alt-→` (`Shift-←` / `Shift-→`) —
-  typing searches across all categories — and lists your custom emoji by name: choosing
-  one reacts with it (its shortcode goes along for other clients) or puts it into your
-  message, which, as with the `:` completions, sends it as a picture. The recently used
+  `:?:` (in the emoji picker with kitty graphics, unloaded or failed tiles show the first
+  two letters of the shortcode, with the full `:shortcode:` and pack name in the footer).
+  Nothing is fetched for a message that is deleted, for a spoiler you have not
+  uncovered, or for someone you ignore. Pressing `r` on a message (or opening its context
+  menu when there is room above it) shows the floating **Quick-React Pill** with up to 7
+  quick reactions (`1`–`7`, arrows/`Tab` + `Enter`, or click to react immediately; default
+  `👍`, `❤️`, `😂`, `🎉`, `😮`, `😢`, `🔥`, changeable with `quick_reactions`, and tinted by
+  `skin_tone`). Press `+`, `Space`, or type a letter or `:` on the pill to open the full
+  emoji picker right away; when the screen is narrower than 28 columns, `r` opens the full
+  picker directly. The full emoji picker (`Alt-E`, or `+` / **React…**) fits up to 55 × 16
+  columns and rows on desktop (about 17 × 10 emoji; larger cells and category tabs on touch
+  screens) as one continuous sectioned
+  list: **Recent**, **Custom** grouped by image pack (each stable `m.room.image_pack` pack
+  header has a `[● all rooms]` toggle, also switched with `Tab`), and the 9 Unicode groups
+  (`Smileys & Emotion` … `Flags`). Clicking a category tab or pressing `Alt-←` / `Alt-→`
+  (`Shift-←` / `Shift-→`) jumps to that section, and scrolling updates the active tab.
+  Typing searches across all custom and Unicode emoji in a flat ranked list. Choosing an
+  emoji reacts with it (closing the picker; a custom emoji sends its shortcode along for
+  other clients) or puts it into your message, which, as with the `:` completions, sends
+  it as a picture. In compose mode `Shift-Enter` inserts an emoji and keeps the picker
+  open (in the browser, `Shift+click` does the same; most terminals keep `Shift+click`
+  for text selection). The recently used
   list (at most 24 emoji, Unicode or custom, never message text) belongs to the account
   and is kept on this machine only, as plain JSON in `recent-emoji.json` in the
   profile's data folder (readable by you alone; `mr.recent_emoji` in `localStorage` in

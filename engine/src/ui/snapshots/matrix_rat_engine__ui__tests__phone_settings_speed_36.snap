@@ -3,8 +3,8 @@ source: engine/src/ui/mod.rs
 expression: speed_v
 ---
 " ╭ Settings ──────────────────────╮ "
-"╭│   Date style                 ▲ │╮"
-"││     ◂ 16 Dec ▸                 ││"
+"╭│   Skin tone                  ▲ │╮"
+"││     ◂ 👋 Default ▸             ││" Hidden by multi-width symbols: [(10, " ")]
 "││ Behaviour                      ││"
 "││   Esc closes the chat   ● on   ││"
 "││   Enter on phones              ││"

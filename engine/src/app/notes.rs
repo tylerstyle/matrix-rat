@@ -890,6 +890,7 @@ impl App {
             | Setting::RoomPreviews
             | Setting::LinkPreviews
             | Setting::DateStyle
+            | Setting::SkinTone
             | Setting::Mouse
             | Setting::EscClosesChat
             | Setting::PhoneEnter
