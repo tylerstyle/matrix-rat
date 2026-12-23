@@ -2,9 +2,11 @@
 //! client, as another app would be, holds the account's keys, scans the code, and has a
 //! browser that approves the login.
 //!
-//! These need a server with OAuth on which two devices may meet before one of them is
-//! logged in: `scripts/dev-homeserver.sh tuwunel-oidc` is set up for it. The last test is
-//! for one that wants a login first.
+//! These need a server with OAuth on which two devices can meet before one of them is
+//! logged in: `scripts/dev-homeserver.sh tuwunel-oidc` is one. With
+//! `MATRIX_RAT_DEV_RENDEZVOUS=tuwunel` they meet in the older way (MSC4108), as on a
+//! Tuwunel nobody has set up for it. The last test is for a server where they cannot
+//! (`MATRIX_RAT_DEV_RENDEZVOUS=off`).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -61,8 +63,8 @@ impl Account {
         }
         if !lets_anyone_meet().await {
             eprintln!(
-                "SKIPPED: on this server no device can show a code before it is logged in; \
-                 Tuwunel needs `authenticated_only = false` in [global.rendezvous] for this test"
+                "SKIPPED: on this server no device can show a code before it is logged in: \
+                 it has no rendezvous"
             );
             return None;
         }
@@ -473,10 +475,10 @@ async fn wrong_digits_typed_here_let_nobody_in() {
     account.is_done().await;
 }
 
-/// Tuwunel by default: a device that is not logged in has nowhere to meet the other.
+/// Two devices have nowhere to meet before both are logged in.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a local homeserver"]
-async fn a_server_that_wants_a_login_first_is_said_not_to_offer_the_code() {
+async fn a_server_without_a_rendezvous_is_said_not_to_offer_the_code() {
     trace();
     if !offers_oauth().await {
         return;
@@ -484,8 +486,8 @@ async fn a_server_that_wants_a_login_first_is_said_not_to_offer_the_code() {
     if lets_anyone_meet().await {
         eprintln!(
             "SKIPPED: this server offers the login by a code; start it with \
-             `MATRIX_RAT_DEV_MEET_LOGGED_IN=true scripts/dev-homeserver.sh tuwunel-oidc` for \
-             this test"
+             `MATRIX_RAT_DEV_RENDEZVOUS=off scripts/dev-homeserver.sh tuwunel-oidc` for this \
+             test"
         );
         return;
     }
