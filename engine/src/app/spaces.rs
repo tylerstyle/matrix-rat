@@ -180,6 +180,7 @@ impl App {
         popup.set_space_context(in_space, can_add);
         if self.is_demo() {
             popup.details = Some(self.demo_space_details(space_id, &name));
+            popup.demo_access();
         }
         if let Some(row) = select {
             popup.select(row);

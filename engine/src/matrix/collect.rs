@@ -7084,8 +7084,10 @@ mod tests {
     }
 
     /// Server-backed test for Task 152 item 3: a cached UTD in `RoomEventCache` whose key
-    /// is already imported into the crypto store (without R2D2 having redecrypted it) is
-    /// decrypted by `Span::Loaded` in one bounded local pass with no wait.
+    /// is already imported into the crypto store is decrypted by `Span::Loaded` in one
+    /// bounded local pass with no wait. The SDK's R2D2 redecrypts what the cache loads as
+    /// well, and either may be first: so the pass is tested on events of the test's own,
+    /// and the archive for what comes out of it.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs a local homeserver"]
     async fn archive_loaded_decrypts_cached_utd_when_key_already_in_store() {
@@ -7154,7 +7156,7 @@ mod tests {
 
         // Device B pass 1: sync with event cache subscribed (without the room key) so the
         // encrypted event is persisted in SQLite `RoomEventCache` as a UTD.
-        let session = {
+        let (session, mut utds) = {
             let dev_b1 = Client::builder()
                 .homeserver_url(&homeserver)
                 .sqlite_store(&store_dir, None)
@@ -7174,16 +7176,17 @@ mod tests {
                 .await
                 .expect("room cache B1");
             let cached = rc.events().await.expect("cached events B1");
-            assert!(
-                cached.iter().any(|e| e.kind.is_utd()),
+            let utds: Vec<_> = cached.into_iter().filter(|e| e.kind.is_utd()).collect();
+            assert_eq!(
+                utds.len(),
+                1,
                 "event cache must hold the UTD before key import"
             );
-            dev_b1.session().expect("session B1")
+            (dev_b1.session().expect("session B1"), utds)
         };
 
-        // Device B pass 2: reopen SQLite store WITHOUT subscribing event_cache's R2D2 so
-        // the cached event remains UTD while the room key is imported directly into the
-        // crypto store before `Span::Loaded` runs.
+        // Device B pass 2: reopen the SQLite store and import the room key into the crypto
+        // store, before the event cache is opened.
         let dev_b2 = Client::builder()
             .homeserver_url(&homeserver)
             .sqlite_store(&store_dir, None)
@@ -7199,14 +7202,20 @@ mod tests {
         assert!(imported.imported_count >= 1, "{imported:?}");
 
         let room_b2 = dev_b2.get_room(&room_id).expect("room on B2");
-        let (rc2, _drops2) = super::super::cache::room(&room_b2)
+        archive::retry_loaded_utds(&room_b2, &mut utds).await;
+        assert!(
+            !utds[0].kind.is_utd(),
+            "the pass must decrypt a UTD whose key is already in store"
+        );
+        assert_eq!(archive::last_utd_retry_attempts(), 1);
+        assert!(
+            !archive::last_waited_for_keys(),
+            "the pass over loaded events must never enter wait_for_room_keys"
+        );
+
+        let (_rc2, _drops2) = super::super::cache::room(&room_b2)
             .await
             .expect("room cache B2");
-        let cached_before = rc2.events().await.expect("cached events B2");
-        assert!(
-            cached_before.iter().any(|e| e.kind.is_utd()),
-            "cached event must still be UTD in RoomEventCache right before Span::Loaded"
-        );
 
         let (_tx, ignored_rx) = watch::channel(IgnoredSet::default());
         let (ev_tx, _ev_rx) = crate::matrix::matrix_event_channel();
@@ -7233,7 +7242,8 @@ mod tests {
             elapsed < Duration::from_secs(2),
             "Span::Loaded took unexpectedly long ({elapsed:?})"
         );
-        assert_eq!(archive::last_utd_retry_attempts(), 1);
+        // None where R2D2 was first.
+        assert!(archive::last_utd_retry_attempts() <= 1);
         let md = markdown_bytes(&arch);
         assert!(
             md.contains(&secret_body),

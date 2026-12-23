@@ -4,8 +4,8 @@ expression: first
 ---
 "╭ 1 Rooms ────────── + ╮╭ 2 #Rats ─────────────────────────────────────────────╮"
 "│ F╭ Room info ─────────────────────────────────────────────────────────────╮  │"
-"│ ○│   Pinned messages                                                      │  │"
-"│ P│   Media and files                                                      │  │"
+"│ ○│   Notifications     ◂ All messages ▸                                   │  │"
+"│ P│   Rename…                                                              │  │"
 "│  │   ╭ Upgrade room ──────────────────────────────────────────────────╮   │  │"
 "│  │   │ This makes a new room and closes this one for good.            │   │  │"
 "│ R│   │                                                                │   │  │"

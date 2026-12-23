@@ -1,0 +1,18 @@
+---
+source: engine/src/app/rooms.rs
+expression: text
+---
+" ╭ Public directory ───────────────────╮ "
+"╭│ This makes the room public in the   │╮"
+"││ directory of example.org.           ││"
+"││                                     ││"
+"││ Anyone on the server can then find  ││"
+"││ the room's name, topic and picture  ││"
+"││ there, and how many people are in   ││"
+"││ it. Some servers show their       ▼ ││"
+"││                                     ││"
+"╰│ [List room]  [Cancel]               │╯"
+"╭│                                     │╮"
+"││ It can be taken off again later.    ││"
+"╰╰───────────────────────── Esc cancel ╯╯"
+" ◌ connecting…  ☰ rooms     F3 rat-dark " Hidden by multi-width symbols: [(17, " ")]

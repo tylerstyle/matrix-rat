@@ -13,13 +13,13 @@ use crate::input::{KeyCode, KeyModifiers};
 use crate::lineedit::{EditKeys, LineEdit};
 use crate::manage::{
     BanPrompt, BrowseTarget, Click, Confirm, DIR_FALLBACK, FIELD_MAX, InfoPopup, InfoRow, NAME_MAX,
-    NewPopup, Pending, PermAction, PreviewButton, RoleChooser, RoomSetting, SettingSubview, Stage,
-    address_entries, clean_input, normalize_alias_input, parse_alias_local, parse_user,
-    validate_permissions_draft,
+    NO_SPACE_CHOSEN, NewPopup, Pending, PermAction, PreviewButton, RoleChooser, RoomSetting,
+    SettingSubview, Stage, address_entries, clean_input, normalize_alias_input, parse_alias_local,
+    parse_user, space_choices, validate_permissions_draft,
 };
 use crate::matrix::{
     Change, DirectoryPage, ManageCmd, ManageEvent, MatrixCmd, MemberRole, NotifyLevel,
-    PreviewMembership, RoomDetails, RoomHistory, RoomJoinRule, RoomMember,
+    PreviewMembership, RoomDetails, RoomGuestAccess, RoomHistory, RoomJoinRule, RoomMember,
 };
 use crate::modal::Modal;
 use crate::model::{MsgKind, RoomKind};
@@ -30,7 +30,8 @@ use crate::time::Instant;
 /// than this and opening it by itself would come as a surprise.
 pub(super) const OPEN_WITHIN: Duration = Duration::from_secs(60);
 pub(super) const NO_ACCOUNT: &str = "The demo has no account to do this with.";
-/// How far Page Up and Page Down scroll the text of the upgrade's confirmation.
+/// How far Page Up and Page Down go in the text of a confirmation and in the spaces to
+/// tick.
 const UPGRADE_PAGE: usize = 5;
 
 #[derive(Default)]
@@ -1065,6 +1066,7 @@ impl App {
         popup.bridged = !room.bridges.is_empty();
         if self.is_demo() {
             popup.details = Some(demo_details(room));
+            popup.demo_access();
         }
         let (in_space, can_add) = self.space_context(&room.id);
         popup.set_space_context(in_space, can_add);
@@ -1131,6 +1133,12 @@ impl App {
                     &mut info.setting_view
                     && confirm_delete.take().is_some()
                 {
+                    return;
+                }
+                // The spaces were opened from the join rules: back to those.
+                if let Some(SettingSubview::JoinSpaces { rule, .. }) = &info.setting_view {
+                    info.error = None;
+                    info.setting_view = Some(join_rule_view(Some(*rule)));
                     return;
                 }
                 let left_subview = info.setting_view.is_some();
@@ -1241,6 +1249,9 @@ impl App {
                             }
                         }
                         SettingSubview::JoinRule { .. }
+                        | SettingSubview::JoinSpaces { .. }
+                        | SettingSubview::GuestAccess { .. }
+                        | SettingSubview::ListConfirm { .. }
                         | SettingSubview::History { .. }
                         | SettingSubview::Permissions { .. }
                         | SettingSubview::UpgradeConfirm { .. } => {}
@@ -1352,6 +1363,7 @@ impl App {
                     info.error = None;
                     info.notice = None;
                     info.reveal = true;
+                    self.ask_access();
                 }
             }
             // While a member filter is typed, a space belongs to it.
@@ -1360,7 +1372,7 @@ impl App {
                     row,
                     Some(
                         InfoRow::SettingsToggle
-                            | InfoRow::Setting(RoomSetting::Direct)
+                            | InfoRow::Setting(RoomSetting::Direct | RoomSetting::Directory)
                             | InfoRow::ImagePack(_)
                     )
                 ) && plain
@@ -1816,6 +1828,9 @@ impl App {
             InfoRow::SettingsToggle => {
                 info.settings_open = !info.settings_open;
                 info.reveal = true;
+                if info.settings_open {
+                    self.ask_access();
+                }
                 return;
             }
             InfoRow::Setting(RoomSetting::Direct) => {
@@ -2492,6 +2507,18 @@ impl App {
                 result,
             } => self.on_space_edited(request, &space_id, &child_id, edit, result),
             ManageEvent::Gone { room_id } => self.info_gone(&room_id),
+            ManageEvent::Access {
+                request,
+                room_id,
+                listed,
+                guests,
+            } => {
+                if let Some(Modal::RoomInfo(info)) = &mut self.modal
+                    && info.room_id == room_id
+                {
+                    info.answer_access(request, listed, guests);
+                }
+            }
             ManageEvent::Info { room_id, result } => {
                 if let Some(Modal::RoomInfo(info)) = &mut self.modal
                     && info.room_id == room_id
@@ -2530,6 +2557,9 @@ impl App {
             Change::LowPriority(false) => "Removed from low priority",
             Change::Notify => "",
             Change::JoinRule => "Who can join updated",
+            Change::GuestAccess(_) => "Guest access updated",
+            Change::Listed(true) => "Listed in the public directory",
+            Change::Listed(false) => "Taken off the public directory",
             Change::HistoryVisibility => "History visibility updated",
             Change::EnableEncryption => "Encryption turned on",
             Change::RoomAvatar => "Room picture updated",
@@ -2569,6 +2599,12 @@ impl App {
                 info.answered(Pending::Change(change));
                 match result {
                     Ok(()) => {
+                        // No sync tells of these: the server's yes is the news.
+                        if let Change::GuestAccess(access) = change {
+                            info.guests.set(Ok(access));
+                        } else if let Change::Listed(listed) = change {
+                            info.listed.set(Ok(listed));
+                        }
                         match change {
                             Change::Addresses
                             | Change::CreateLocalAlias
@@ -2590,6 +2626,8 @@ impl App {
                                 }
                             }
                             Change::JoinRule
+                            | Change::GuestAccess(_)
+                            | Change::Listed(_)
                             | Change::HistoryVisibility
                             | Change::EnableEncryption
                             | Change::RoomAvatar
@@ -2624,10 +2662,19 @@ impl App {
                         }
                     }
                     Err(error) => {
+                        // Asked again, the server would say no again, at more length than
+                        // the confirmation has room for: the info shows it.
+                        if matches!(change, Change::Listed(_)) {
+                            info.setting_view = None;
+                        }
                         self.setting_view_error(error);
                         // What was shown ahead of the answer is not true; look again.
                         let room_id = room_id.to_owned();
                         self.manage(ManageCmd::Info { room_id });
+                        // Without an answer the change may have been made all the same.
+                        if matches!(change, Change::Listed(_) | Change::GuestAccess(_)) {
+                            self.ask_access();
+                        }
                     }
                 }
             }
@@ -2748,8 +2795,135 @@ impl App {
             }
             Some(SettingSubview::Permissions { error, .. }) => *error = Some(message),
             Some(SettingSubview::UpgradeConfirm { error, .. }) => *error = Some(message),
+            Some(SettingSubview::JoinSpaces { error, .. }) => *error = Some(message),
             _ => info.error = Some(message),
         }
+    }
+
+    /// Asks the server for what the room settings show and the sync does not bring, now
+    /// that they are open. Where nothing can be asked, that is what they say.
+    pub(super) fn ask_access(&mut self) {
+        let demo = self.is_demo();
+        let room_id = match &self.modal {
+            Some(Modal::RoomInfo(info)) if info.settings_open && !demo => info.room_id.clone(),
+            _ => return,
+        };
+        let request = self.next_request();
+        let sent = self.manage(ManageCmd::Access { request, room_id });
+        let offline_reason = self.offline_or_demo_reason();
+        if let Some(Modal::RoomInfo(info)) = &mut self.modal {
+            info.ask_access(request);
+            if !sent {
+                info.answer_access(
+                    request,
+                    Err(offline_reason.to_owned()),
+                    Err(offline_reason.to_owned()),
+                );
+            }
+        }
+    }
+
+    /// Lists the room in the public directory, as confirmed, or takes it out.
+    fn set_listed(&mut self, listed: bool) {
+        let Some(Modal::RoomInfo(info)) = &self.modal else {
+            return;
+        };
+        let room_id = info.room_id.clone();
+        self.send_room_setting(
+            Change::Listed(listed),
+            ManageCmd::SetListed { room_id, listed },
+            "Asking the server…",
+        );
+    }
+
+    /// The spaces whose members may join under `rule`, to be ticked.
+    fn open_join_spaces(&mut self, rule: RoomJoinRule) {
+        let joined: Vec<(String, String)> = self
+            .spaces
+            .iter()
+            .enumerate()
+            .map(|(at, space)| {
+                let name = self
+                    .space_display_name(at)
+                    .unwrap_or_else(|| space.name.clone());
+                (space.id.clone(), name)
+            })
+            .collect();
+        let Some(Modal::RoomInfo(info)) = &mut self.modal else {
+            return;
+        };
+        let Some(details) = &info.details else {
+            return;
+        };
+        // A room is not let in by itself. Another client may have said so all the same:
+        // then it is in the list, and can be taken out.
+        let rows = space_choices(
+            &details.allow,
+            joined.into_iter().filter(|(id, _)| *id != info.room_id),
+        );
+        info.setting_view = Some(SettingSubview::JoinSpaces {
+            rule,
+            rows,
+            selected: 0,
+            focus: 0,
+            error: None,
+        });
+    }
+
+    fn toggle_join_space(&mut self, idx: usize) {
+        if let Some(Modal::RoomInfo(info)) = &mut self.modal
+            && info.busy.is_none()
+            && let Some(SettingSubview::JoinSpaces {
+                rows,
+                selected,
+                focus,
+                error,
+                ..
+            }) = &mut info.setting_view
+            && let Some(row) = rows.get_mut(idx)
+        {
+            row.on = !row.on;
+            *selected = idx;
+            *focus = 0;
+            *error = None;
+        }
+    }
+
+    fn submit_join_spaces(&mut self) {
+        let Some(Modal::RoomInfo(info)) = &mut self.modal else {
+            return;
+        };
+        let Some(SettingSubview::JoinSpaces { rule, rows, .. }) = &info.setting_view else {
+            return;
+        };
+        let rule = *rule;
+        if !rows.iter().any(|row| row.on) {
+            self.setting_view_error(NO_SPACE_CHOSEN);
+            return;
+        }
+        let ids = |on: bool| -> Vec<String> {
+            rows.iter()
+                .filter(|row| row.on == on && row.was != on)
+                .map(|row| row.id.clone())
+                .collect()
+        };
+        let (add, remove) = (ids(true), ids(false));
+        let current = info.details.as_ref().and_then(|d| d.join_rule);
+        if current == Some(rule) && add.is_empty() && remove.is_empty() {
+            info.setting_view = None;
+            return;
+        }
+        let room_id = info.room_id.clone();
+        self.send_room_setting(
+            Change::JoinRule,
+            ManageCmd::SetJoinRule {
+                room_id,
+                rule,
+                add,
+                remove,
+            },
+            "Saving…",
+        );
     }
 
     fn activate_room_setting(&mut self, setting: RoomSetting) {
@@ -2764,20 +2938,41 @@ impl App {
             RoomSetting::JoinRule => {
                 if !editable {
                     info.error = Some(
-                        if details.join_rule.is_some_and(|r| r.to_ruma().is_none()) {
-                            "This room uses a restricted or custom join rule that cannot be edited here.".to_owned()
-                        } else {
-                            "You do not have permission to change who can join.".to_owned()
-                        },
+                        info.join_rule_locked()
+                            .unwrap_or("You do not have permission to change who can join.")
+                            .to_owned(),
                     );
                     return;
                 }
-                let selected = details
-                    .join_rule
-                    .and_then(|cur| RoomJoinRule::EDITABLE.iter().position(|r| *r == cur))
-                    .unwrap_or(0);
-                info.setting_view = Some(SettingSubview::JoinRule { selected });
+                info.setting_view = Some(join_rule_view(details.join_rule));
             }
+            RoomSetting::GuestAccess => {
+                if !editable {
+                    info.error =
+                        Some("You do not have permission to change guest access.".to_owned());
+                    return;
+                }
+                let selected = info
+                    .guests
+                    .known()
+                    .and_then(|cur| RoomGuestAccess::ALL.iter().position(|g| g == cur))
+                    .unwrap_or(0);
+                info.setting_view = Some(SettingSubview::GuestAccess { selected });
+            }
+            RoomSetting::Directory => match info.listed.value() {
+                // On Cancel: making a room public takes a step more.
+                Some(Ok(false)) => {
+                    info.setting_view = Some(SettingSubview::ListConfirm {
+                        focus: 2,
+                        scroll: 0,
+                    });
+                }
+                Some(Ok(true)) => self.set_listed(false),
+                Some(Err(_)) => self.ask_access(),
+                None => {
+                    info.error = Some("The server has not answered yet.".to_owned());
+                }
+            },
             RoomSetting::History => {
                 if !editable {
                     info.error =
@@ -2883,43 +3078,21 @@ impl App {
             .map_or(0, |d| address_entries(d).len());
         match &mut info.setting_view {
             Some(SettingSubview::JoinRule { selected }) => {
-                let len = RoomJoinRule::EDITABLE.len() as isize;
-                #[expect(
-                    clippy::wildcard_enum_match_arm,
-                    reason = "input events stand in for the terminal's (crate::input)"
-                )]
-                match code {
-                    KeyCode::Up | KeyCode::Char('k') if code == KeyCode::Up || plain => {
-                        *selected = (*selected as isize - 1).rem_euclid(len) as usize;
-                    }
-                    KeyCode::Down | KeyCode::Char('j') if code == KeyCode::Down || plain => {
-                        *selected = (*selected as isize + 1).rem_euclid(len) as usize;
-                    }
-                    KeyCode::Enter if plain => {
-                        let choice = *selected;
-                        self.on_setting_choice(choice);
-                    }
-                    _ => {}
+                if pick_key(code, plain, selected, RoomJoinRule::EDITABLE.len()) {
+                    let choice = *selected;
+                    self.on_setting_choice(choice);
+                }
+            }
+            Some(SettingSubview::GuestAccess { selected }) => {
+                if pick_key(code, plain, selected, RoomGuestAccess::ALL.len()) {
+                    let choice = *selected;
+                    self.on_setting_choice(choice);
                 }
             }
             Some(SettingSubview::History { selected }) => {
-                let len = RoomHistory::ALL.len() as isize;
-                #[expect(
-                    clippy::wildcard_enum_match_arm,
-                    reason = "input events stand in for the terminal's (crate::input)"
-                )]
-                match code {
-                    KeyCode::Up | KeyCode::Char('k') if code == KeyCode::Up || plain => {
-                        *selected = (*selected as isize - 1).rem_euclid(len) as usize;
-                    }
-                    KeyCode::Down | KeyCode::Char('j') if code == KeyCode::Down || plain => {
-                        *selected = (*selected as isize + 1).rem_euclid(len) as usize;
-                    }
-                    KeyCode::Enter if plain => {
-                        let choice = *selected;
-                        self.on_setting_choice(choice);
-                    }
-                    _ => {}
+                if pick_key(code, plain, selected, RoomHistory::ALL.len()) {
+                    let choice = *selected;
+                    self.on_setting_choice(choice);
                 }
             }
             Some(SettingSubview::EncryptConfirm {
@@ -2958,7 +3131,67 @@ impl App {
                     _ => {}
                 }
             }
-            Some(SettingSubview::UpgradeConfirm { focus, scroll, .. }) => {
+            Some(SettingSubview::JoinSpaces {
+                rows,
+                selected,
+                focus,
+                ..
+            }) => {
+                let last = rows.len().saturating_sub(1);
+                #[expect(
+                    clippy::wildcard_enum_match_arm,
+                    reason = "input events stand in for the terminal's (crate::input)"
+                )]
+                match code {
+                    KeyCode::Tab if mods.is_empty() => {
+                        *focus = step_focus(*focus, &[0, 1, 2], 1);
+                    }
+                    KeyCode::BackTab => {
+                        *focus = step_focus(*focus, &[0, 1, 2], -1);
+                    }
+                    KeyCode::Left | KeyCode::Right if *focus >= 1 && plain => {
+                        let step = if code == KeyCode::Left { -1 } else { 1 };
+                        *focus = step_focus(*focus, &[1, 2], step);
+                    }
+                    KeyCode::Up | KeyCode::Char('k') if code == KeyCode::Up || plain => {
+                        *selected = selected.saturating_sub(1);
+                        *focus = 0;
+                    }
+                    KeyCode::Down | KeyCode::Char('j') if code == KeyCode::Down || plain => {
+                        *selected = (*selected + 1).min(last);
+                        *focus = 0;
+                    }
+                    KeyCode::PageUp => {
+                        *selected = selected.saturating_sub(UPGRADE_PAGE);
+                        *focus = 0;
+                    }
+                    KeyCode::PageDown => {
+                        *selected = selected.saturating_add(UPGRADE_PAGE).min(last);
+                        *focus = 0;
+                    }
+                    KeyCode::Home => {
+                        *selected = 0;
+                        *focus = 0;
+                    }
+                    KeyCode::End => {
+                        *selected = last;
+                        *focus = 0;
+                    }
+                    KeyCode::Char(' ') if *focus == 0 && plain => {
+                        let choice = *selected;
+                        self.toggle_join_space(choice);
+                    }
+                    KeyCode::Enter | KeyCode::Char(' ') if plain => {
+                        let slot = if *focus == 0 { 1 } else { *focus };
+                        self.on_setting_slot(slot);
+                    }
+                    _ => {}
+                }
+            }
+            Some(
+                SettingSubview::UpgradeConfirm { focus, scroll, .. }
+                | SettingSubview::ListConfirm { focus, scroll },
+            ) => {
                 #[expect(
                     clippy::wildcard_enum_match_arm,
                     reason = "input events stand in for the terminal's (crate::input)"
@@ -2983,11 +3216,8 @@ impl App {
                     KeyCode::PageUp => *scroll = scroll.saturating_sub(UPGRADE_PAGE),
                     KeyCode::PageDown => *scroll = scroll.saturating_add(UPGRADE_PAGE),
                     KeyCode::Enter if plain => {
-                        if *focus == 1 {
-                            self.submit_upgrade();
-                        } else {
-                            info.setting_view = None;
-                        }
+                        let slot = *focus;
+                        self.on_setting_slot(slot);
                     }
                     _ => {}
                 }
@@ -3220,13 +3450,44 @@ impl App {
                     return;
                 };
                 *selected = idx;
+                info.error = None;
+                if let Some(why) = info.join_rule_refused(rule) {
+                    info.error = Some(format!("Not possible in this room: {why}."));
+                    return;
+                }
+                // Which spaces, or which other ones.
+                if rule.through_spaces() {
+                    self.open_join_spaces(rule);
+                    return;
+                }
                 if info.details.as_ref().and_then(|d| d.join_rule) == Some(rule) {
                     info.setting_view = None;
                     return;
                 }
                 self.send_room_setting(
                     Change::JoinRule,
-                    ManageCmd::SetJoinRule { room_id, rule },
+                    ManageCmd::SetJoinRule {
+                        room_id,
+                        rule,
+                        add: Vec::new(),
+                        remove: Vec::new(),
+                    },
+                    "Saving…",
+                );
+            }
+            Some(SettingSubview::JoinSpaces { .. }) => self.toggle_join_space(idx),
+            Some(SettingSubview::GuestAccess { selected }) => {
+                let Some(&access) = RoomGuestAccess::ALL.get(idx) else {
+                    return;
+                };
+                *selected = idx;
+                if info.guests.known() == Some(&access) {
+                    info.setting_view = None;
+                    return;
+                }
+                self.send_room_setting(
+                    Change::GuestAccess(access),
+                    ManageCmd::SetGuestAccess { room_id, access },
                     "Saving…",
                 );
             }
@@ -3289,6 +3550,16 @@ impl App {
             Some(SettingSubview::UpgradeConfirm { .. }) => match slot {
                 1 => self.submit_upgrade(),
                 2 => info.setting_view = None,
+                _ => {}
+            },
+            Some(SettingSubview::ListConfirm { .. }) => match slot {
+                1 => self.set_listed(true),
+                2 => info.setting_view = None,
+                _ => {}
+            },
+            Some(SettingSubview::JoinSpaces { .. }) => match slot {
+                1 => self.submit_join_spaces(),
+                2 => self.manage_escape(),
                 _ => {}
             },
             _ => {}
@@ -3983,6 +4254,32 @@ fn step_perm_level(current: i64, step: isize) -> i64 {
         .unwrap_or(levels.len() - 1) as isize;
     let next_idx = (idx + step).clamp(0, levels.len() as isize - 1) as usize;
     levels[next_idx].0
+}
+
+/// The keys of a choice of one out of `len`; whether it is made.
+fn pick_key(code: KeyCode, plain: bool, selected: &mut usize, len: usize) -> bool {
+    let step = |by: isize| (*selected as isize + by).rem_euclid(len as isize) as usize;
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "input events stand in for the terminal's (crate::input)"
+    )]
+    match code {
+        KeyCode::Up => *selected = step(-1),
+        KeyCode::Char('k') if plain => *selected = step(-1),
+        KeyCode::Down => *selected = step(1),
+        KeyCode::Char('j') if plain => *selected = step(1),
+        KeyCode::Enter => return plain,
+        _ => {}
+    }
+    false
+}
+
+/// The choice of who can join, on `rule` if it is one of them.
+fn join_rule_view(rule: Option<RoomJoinRule>) -> SettingSubview {
+    let selected = rule
+        .and_then(|rule| RoomJoinRule::EDITABLE.iter().position(|r| *r == rule))
+        .unwrap_or(0);
+    SettingSubview::JoinRule { selected }
 }
 
 /// The demo's rooms have no server to ask: everyone who wrote is a member.
@@ -7265,18 +7562,23 @@ mod tests {
 
     /// The rows inside the upgrade's popup on `text`, without its border.
     fn upgrade_rows(text: &str) -> Vec<String> {
+        popup_rows(text, " Upgrade room ")
+    }
+
+    /// The rows inside the popup with this title on `text`, without its border.
+    fn popup_rows(text: &str, name: &str) -> Vec<String> {
         let lines: Vec<Vec<char>> = text.lines().map(|line| line.chars().collect()).collect();
         let (top, left) = lines
             .iter()
             .enumerate()
             .find_map(|(y, line)| {
                 let title = line
-                    .windows(14)
-                    .position(|w| w.iter().collect::<String>() == " Upgrade room ")?;
+                    .windows(name.chars().count())
+                    .position(|w| w.iter().collect::<String>() == name)?;
                 let left = line[..title].iter().rposition(|c| *c == '╭')?;
                 Some((y, left))
             })
-            .unwrap_or_else(|| panic!("no upgrade popup:\n{text}"));
+            .unwrap_or_else(|| panic!("no {name:?} popup:\n{text}"));
         let right = (left + 1..lines[top].len())
             .find(|x| lines[top][*x] == '╮')
             .expect("its right corner");
@@ -7390,6 +7692,792 @@ mod tests {
                 assert!(!back[0].contains('▲'), "{size}");
             }
         }
+    }
+
+    const CHEESE: &str = "!cheese:example.org";
+    const MICE: &str = "!mice:example.org";
+
+    fn space(id: &str, name: &str, level: u8) -> crate::matrix::SpaceSummary {
+        crate::matrix::SpaceSummary {
+            id: id.into(),
+            name: name.into(),
+            level,
+            rooms: Vec::new(),
+            children: Vec::new(),
+            can_edit: false,
+        }
+    }
+
+    /// The details of a room of a current version whose settings are ours to change.
+    fn open_to_change() -> RoomDetails {
+        RoomDetails {
+            join_rule: Some(RoomJoinRule::Invite),
+            known_rules: Some(crate::matrix::KnownRules {
+                knock: true,
+                restricted: true,
+                knock_restricted: true,
+            }),
+            own_homeserver: Some("example.org".into()),
+            settings_power: crate::matrix::RoomSettingsPower {
+                can_join_rule: true,
+                can_guests: true,
+                can_history: true,
+                can_aliases: true,
+                ..Default::default()
+            },
+            ..details()
+        }
+    }
+
+    fn tell(app: &mut App, details: RoomDetails) {
+        answer(
+            app,
+            ManageEvent::Info {
+                room_id: ROOM.into(),
+                result: Ok(Box::new(details)),
+            },
+        );
+    }
+
+    /// Opens the room's info with `details` and its settings; the number of the request
+    /// for what only the server knows.
+    fn open_settings(
+        app: &mut App,
+        commands: &mut UnboundedReceiver<MatrixCmd>,
+        details: RoomDetails,
+    ) -> u64 {
+        app.open_room(0);
+        with_info(app, commands);
+        tell(app, details);
+        select(app, InfoRow::SettingsToggle);
+        app.on_event(key(KeyCode::Enter));
+        asked_access(commands)
+    }
+
+    fn asked_access(commands: &mut UnboundedReceiver<MatrixCmd>) -> u64 {
+        match sent(commands).as_slice() {
+            [ManageCmd::Access { request, room_id }] if room_id == ROOM => *request,
+            other => panic!("not asked: {other:?}"),
+        }
+    }
+
+    fn select(app: &mut App, row: InfoRow) {
+        if let Some(Modal::RoomInfo(info)) = &mut app.modal {
+            info.select(row);
+            assert_eq!(info.current(), Some(row));
+        }
+    }
+
+    fn access(
+        room_id: &str,
+        request: u64,
+        listed: Result<bool, String>,
+        guests: Result<RoomGuestAccess, String>,
+    ) -> ManageEvent {
+        ManageEvent::Access {
+            request,
+            room_id: room_id.into(),
+            listed,
+            guests,
+        }
+    }
+
+    fn changed(app: &mut App, change: Change, result: Result<(), String>) {
+        answer(
+            app,
+            ManageEvent::Done {
+                room_id: ROOM.into(),
+                change,
+                result,
+            },
+        );
+    }
+
+    #[test]
+    fn what_only_the_server_knows_is_asked_for_when_the_settings_open_and_old_answers_are_dropped()
+    {
+        let (mut app, mut terminal, mut commands) = connected();
+        app.open_room(0);
+        with_info(&mut app, &mut commands);
+        tell(&mut app, open_to_change());
+        select(&mut app, InfoRow::SettingsToggle);
+        // Looking at the room's info alone asks nothing of the kind.
+        screen(&mut app, &mut terminal);
+        assert!(sent(&mut commands).is_empty());
+        app.on_event(key(KeyCode::Right));
+        let first = asked_access(&mut commands);
+        let text = screen(&mut app, &mut terminal);
+        find(&text, "Guest access    checking…");
+        find(&text, "Room directory  checking…");
+        // Not known yet: nothing to change, and Enter says so.
+        select(&mut app, InfoRow::Setting(RoomSetting::Directory));
+        app.on_event(key(KeyCode::Enter));
+        assert!(info(&app).setting_view.is_none());
+        assert!(sent(&mut commands).is_empty());
+        find(&screen(&mut app, &mut terminal), "has not answered yet");
+
+        // Closed and opened again before the answer: it is asked for anew.
+        select(&mut app, InfoRow::SettingsToggle);
+        app.on_event(key(KeyCode::Left));
+        assert!(sent(&mut commands).is_empty());
+        app.on_event(key(KeyCode::Right));
+        let second = asked_access(&mut commands);
+        assert!(second > first);
+        // The older answer, and one about another room, are not for this view.
+        let yes = || (Ok(true), Ok(RoomGuestAccess::CanJoin));
+        let (listed, guests) = yes();
+        answer(&mut app, access(ROOM, first, listed, guests));
+        let (listed, guests) = yes();
+        answer(&mut app, access(CHAT, second, listed, guests));
+        find(
+            &screen(&mut app, &mut terminal),
+            "Room directory  checking…",
+        );
+        answer(
+            &mut app,
+            access(ROOM, second, Ok(false), Ok(RoomGuestAccess::Forbidden)),
+        );
+        let text = screen(&mut app, &mut terminal);
+        find(&text, "Guest access    Forbidden");
+        find(&text, "Room directory  ○ not listed");
+        // Each answer counts once.
+        let (listed, guests) = yes();
+        answer(&mut app, access(ROOM, second, listed, guests));
+        find(
+            &screen(&mut app, &mut terminal),
+            "Room directory  ○ not listed",
+        );
+    }
+
+    #[test]
+    fn a_directory_that_cannot_be_read_says_so_and_is_asked_again() {
+        let (mut app, mut terminal, mut commands) = connected();
+        let request = open_settings(&mut app, &mut commands, open_to_change());
+        answer(
+            &mut app,
+            access(
+                ROOM,
+                request,
+                Err("Could not look: the server did not answer in time".into()),
+                Ok(RoomGuestAccess::CanJoin),
+            ),
+        );
+        select(&mut app, InfoRow::Setting(RoomSetting::Directory));
+        let text = screen(&mut app, &mut terminal);
+        find(&text, "Guest access    Can join");
+        find(&text, "Room directory  could not be read");
+        find(&text, "the server did not answer in time · Enter to");
+        app.on_event(key(KeyCode::Enter));
+        let request = asked_access(&mut commands);
+        let text = screen(&mut app, &mut terminal);
+        find(&text, "Room directory  checking…");
+        // What is known stays meanwhile.
+        find(&text, "Guest access    Can join");
+
+        // The worker starts anew: its answer will not come, and it is asked once more.
+        app.on_matrix(MatrixEvent::Error("temporary failure".into()));
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@me:example.org".into(),
+        });
+        app.on_matrix(MatrixEvent::Rooms(vec![summary(
+            ROOM,
+            "Rats",
+            RoomCategory::Room,
+        )]));
+        let again: Vec<u64> = sent(&mut commands)
+            .iter()
+            .filter_map(|command| match command {
+                ManageCmd::Access { request, .. } => Some(*request),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(again.len(), 1);
+        assert!(again[0] > request);
+        assert_eq!(info(&app).guests.known(), Some(&RoomGuestAccess::CanJoin));
+        answer(
+            &mut app,
+            access(ROOM, request, Ok(true), Ok(RoomGuestAccess::Forbidden)),
+        );
+        assert!(info(&app).listed.value().is_none());
+        answer(
+            &mut app,
+            access(ROOM, again[0], Ok(false), Ok(RoomGuestAccess::CanJoin)),
+        );
+        assert_eq!(info(&app).listed.known(), Some(&false));
+    }
+
+    #[test]
+    fn listing_a_room_asks_first_and_taking_it_off_does_not() {
+        let (mut app, mut terminal, mut commands) = connected();
+        let request = open_settings(&mut app, &mut commands, open_to_change());
+        let no = Ok(RoomGuestAccess::Forbidden);
+        answer(&mut app, access(ROOM, request, Ok(false), no));
+        select(&mut app, InfoRow::Setting(RoomSetting::Directory));
+
+        // The question starts on Cancel, and says what listing means.
+        app.on_event(key(KeyCode::Enter));
+        let text = screen(&mut app, &mut terminal);
+        find(&text, "public in the directory of example.org");
+        find(
+            &text,
+            "Anyone on the server can then find the room's name, topic and",
+        );
+        find(&text, "Who can join stays as it is.");
+        // This one is encrypted.
+        find(&text, "The messages stay encrypted");
+        app.on_event(key(KeyCode::Enter));
+        assert!(info(&app).setting_view.is_none());
+        assert!(sent(&mut commands).is_empty());
+        // Esc leaves the question too, by the space bar it opens as well.
+        app.on_event(key(KeyCode::Char(' ')));
+        assert!(info(&app).setting_view.is_some());
+        app.on_event(key(KeyCode::Esc));
+        assert!(info(&app).setting_view.is_none());
+        assert!(sent(&mut commands).is_empty());
+
+        // Confirmed, and refused by the server: its words, and what holds is asked for.
+        app.on_event(key(KeyCode::Enter));
+        app.on_event(key(KeyCode::Tab));
+        app.on_event(key(KeyCode::Enter));
+        assert!(matches!(
+            sent(&mut commands).as_slice(),
+            [ManageCmd::SetListed { room_id, listed: true }] if room_id == ROOM
+        ));
+        find(&screen(&mut app, &mut terminal), "Asking the server…");
+        changed(
+            &mut app,
+            Change::Listed(true),
+            Err("Could not list this in the public directory: not allowed (No.)".into()),
+        );
+        assert!(info(&app).setting_view.is_none());
+        let text = screen(&mut app, &mut terminal);
+        find(&text, "Could not list this in the public directory");
+        find(&text, "not allowed (No.)");
+        find(&text, "Room directory  ○ not listed");
+        assert!(matches!(
+            sent(&mut commands).as_slice(),
+            [ManageCmd::Info { .. }, ManageCmd::Access { .. }]
+        ));
+
+        // By mouse, and granted.
+        click_on(&mut app, &mut terminal, "Room directory");
+        click_on(&mut app, &mut terminal, "[List room]");
+        assert!(matches!(
+            sent(&mut commands).as_slice(),
+            [ManageCmd::SetListed { listed: true, .. }]
+        ));
+        changed(&mut app, Change::Listed(true), Ok(()));
+        let text = screen(&mut app, &mut terminal);
+        find(&text, "Room directory  ● listed");
+        assert_eq!(
+            app.toast.as_ref().unwrap().0,
+            "Listed in the public directory"
+        );
+        // The answer from before the change comes late, and does not undo it here.
+        let request = app.manage.requests;
+        let no = Ok(RoomGuestAccess::Forbidden);
+        answer(&mut app, access(ROOM, request, Ok(false), no));
+        find(&screen(&mut app, &mut terminal), "Room directory  ● listed");
+
+        // Taken off at once.
+        app.on_event(key(KeyCode::Enter));
+        assert!(info(&app).setting_view.is_none());
+        assert!(matches!(
+            sent(&mut commands).as_slice(),
+            [ManageCmd::SetListed { listed: false, .. }]
+        ));
+        changed(&mut app, Change::Listed(false), Ok(()));
+        find(
+            &screen(&mut app, &mut terminal),
+            "Room directory  ○ not listed",
+        );
+    }
+
+    #[test]
+    fn a_room_listed_elsewhere_meanwhile_needs_no_confirmation_any_more() {
+        let (mut app, _terminal, mut commands) = connected();
+        let request = open_settings(&mut app, &mut commands, open_to_change());
+        let no = || Ok(RoomGuestAccess::Forbidden);
+        answer(&mut app, access(ROOM, request, Ok(false), no()));
+        // Asked again while the old answer is still shown.
+        app.ask_access();
+        let request = asked_access(&mut commands);
+        select(&mut app, InfoRow::Setting(RoomSetting::Directory));
+        app.on_event(key(KeyCode::Enter));
+        assert!(info(&app).setting_view.is_some());
+        answer(&mut app, access(ROOM, request, Ok(true), no()));
+        assert!(info(&app).setting_view.is_none());
+        assert!(info(&app).notice.is_some());
+        assert!(sent(&mut commands).is_empty());
+    }
+
+    #[test]
+    fn listing_is_left_to_the_server_which_may_refuse_someone_without_rights() {
+        let (mut app, mut terminal, mut commands) = connected();
+        let mut plain = open_to_change();
+        plain.settings_power = Default::default();
+        let request = open_settings(&mut app, &mut commands, plain);
+        let no = Ok(RoomGuestAccess::Forbidden);
+        answer(&mut app, access(ROOM, request, Ok(false), no));
+        // The room's own settings are greyed; the server's admins may list any room.
+        select(&mut app, InfoRow::Setting(RoomSetting::GuestAccess));
+        let text = screen(&mut app, &mut terminal);
+        find(&text, "Guest access    Forbidden (read-only)");
+        find(&text, "you do not have permission to change guest access");
+        app.on_event(key(KeyCode::Down));
+        let text = screen(&mut app, &mut terminal);
+        find(&text, "›   Room directory  ○ not listed");
+        find(&text, "The server may refuse");
+        app.on_event(key(KeyCode::Up));
+        app.on_event(key(KeyCode::Enter));
+        assert!(info(&app).setting_view.is_none());
+        assert!(info(&app).error.is_some());
+        app.on_event(key(KeyCode::Down));
+        app.on_event(key(KeyCode::Enter));
+        assert!(info(&app).error.is_none());
+        assert!(matches!(
+            info(&app).setting_view,
+            Some(SettingSubview::ListConfirm { focus: 2, .. })
+        ));
+    }
+
+    #[test]
+    fn guest_access_is_chosen_from_the_two_there_are() {
+        let (mut app, mut terminal, mut commands) = connected();
+        let request = open_settings(&mut app, &mut commands, open_to_change());
+        let yes = Ok(RoomGuestAccess::CanJoin);
+        answer(&mut app, access(ROOM, request, Ok(false), yes));
+        select(&mut app, InfoRow::Setting(RoomSetting::GuestAccess));
+        app.on_event(key(KeyCode::Enter));
+        let text = screen(&mut app, &mut terminal);
+        find(&text, "▸ Can join (current)");
+        find(&text, "people without an account");
+        // What it is already changes nothing.
+        app.on_event(key(KeyCode::Enter));
+        assert!(info(&app).setting_view.is_none());
+        assert!(sent(&mut commands).is_empty());
+
+        app.on_event(key(KeyCode::Enter));
+        app.on_event(key(KeyCode::Up));
+        app.on_event(key(KeyCode::Enter));
+        assert!(matches!(
+            sent(&mut commands).as_slice(),
+            [ManageCmd::SetGuestAccess {
+                room_id,
+                access: RoomGuestAccess::Forbidden,
+            }] if room_id == ROOM
+        ));
+        changed(
+            &mut app,
+            Change::GuestAccess(RoomGuestAccess::Forbidden),
+            Ok(()),
+        );
+        assert!(info(&app).setting_view.is_none());
+        let text = screen(&mut app, &mut terminal);
+        find(&text, "Guest access    Forbidden");
+        find(&text, "Guest access updated");
+
+        // The right goes while the choice is open: so does the choice.
+        app.on_event(key(KeyCode::Enter));
+        assert!(info(&app).setting_view.is_some());
+        let mut weak = open_to_change();
+        weak.settings_power.can_guests = false;
+        tell(&mut app, weak);
+        assert!(info(&app).setting_view.is_none());
+        assert!(info(&app).error.is_some());
+    }
+
+    /// The ids of the spaces the command lets in and no longer lets in.
+    fn join_rule_sent(
+        commands: &mut UnboundedReceiver<MatrixCmd>,
+    ) -> (RoomJoinRule, Vec<String>, Vec<String>) {
+        match sent(commands).pop() {
+            Some(ManageCmd::SetJoinRule {
+                room_id,
+                rule,
+                add,
+                remove,
+            }) if room_id == ROOM => (rule, add, remove),
+            other => panic!("no join rule sent: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_members_of_the_ticked_spaces_may_join() {
+        let (mut app, mut terminal, mut commands) = connected();
+        app.on_matrix(MatrixEvent::Spaces(vec![
+            space(CHEESE, "Cheese", 0),
+            space(MICE, "Mice", 1),
+            // Under two spaces, listed twice, chosen once.
+            space(MICE, "Mice", 1),
+            // A room is not let in by itself.
+            space(ROOM, "Itself", 0),
+        ]));
+        open_settings(&mut app, &mut commands, open_to_change());
+        select(&mut app, InfoRow::Setting(RoomSetting::JoinRule));
+        app.on_event(key(KeyCode::Enter));
+        for _ in 0..3 {
+            app.on_event(key(KeyCode::Down));
+        }
+        find(&screen(&mut app, &mut terminal), "▸ Members of a space");
+        app.on_event(key(KeyCode::Enter));
+        let text = screen(&mut app, &mut terminal);
+        find(&text, "Spaces whose members may join");
+        find(&text, "▸ ○ Cheese");
+        find(&text, "  ○ Cheese › Mice");
+        assert!(!text.contains("Itself"), "{text}");
+        assert_eq!(text.matches("› Mice").count(), 1, "{text}");
+        assert!(sent(&mut commands).is_empty());
+
+        // None ticked: nothing is sent, and it says why.
+        app.on_event(key(KeyCode::Enter));
+        assert!(sent(&mut commands).is_empty());
+        find(
+            &screen(&mut app, &mut terminal),
+            crate::manage::NO_SPACE_CHOSEN,
+        );
+        // Esc goes back to the rules, on the one it came from, then out.
+        app.on_event(key(KeyCode::Esc));
+        assert!(matches!(
+            info(&app).setting_view,
+            Some(SettingSubview::JoinRule { selected: 3 })
+        ));
+        app.on_event(key(KeyCode::Enter));
+
+        // Both, by key and by mouse; the button saves.
+        app.on_event(key(KeyCode::Char(' ')));
+        click_on(&mut app, &mut terminal, "Cheese › Mice");
+        let text = screen(&mut app, &mut terminal);
+        find(&text, "● Cheese");
+        find(&text, "▸ ● Cheese › Mice");
+        click_on(&mut app, &mut terminal, "[Save]");
+        let (rule, add, remove) = join_rule_sent(&mut commands);
+        assert_eq!(rule, RoomJoinRule::Restricted);
+        assert_eq!(add, [CHEESE, MICE]);
+        assert!(remove.is_empty());
+        changed(&mut app, Change::JoinRule, Ok(()));
+        assert!(info(&app).setting_view.is_none());
+    }
+
+    fn allowed(id: &str, name: Option<&str>) -> crate::matrix::AllowedSpace {
+        crate::matrix::AllowedSpace {
+            id: id.into(),
+            name: name.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn a_space_the_user_is_not_in_stays_until_it_is_unticked() {
+        let (mut app, mut terminal, mut commands) = connected();
+        app.on_matrix(MatrixEvent::Spaces(vec![
+            space(CHEESE, "Cheese", 0),
+            space(MICE, "Mice", 0),
+        ]));
+        let restricted = |spaces: Vec<crate::matrix::AllowedSpace>| {
+            let mut details = open_to_change();
+            details.join_rule = Some(RoomJoinRule::Restricted);
+            details.allow.spaces = spaces;
+            details.allow.others = 1;
+            details
+        };
+        let theirs = || allowed("!theirs:example.org", None);
+        let mice = || allowed(MICE, Some("Mice"));
+        open_settings(&mut app, &mut commands, restricted(vec![theirs(), mice()]));
+        let text = screen(&mut app, &mut terminal);
+        // The second name has no room beside the count of the others, which stays.
+        find(&text, "Members of a space · a space you are not in,… (+1)");
+        select(&mut app, InfoRow::Setting(RoomSetting::JoinRule));
+        app.on_event(key(KeyCode::Enter));
+        find(
+            &screen(&mut app, &mut terminal),
+            "▸ Members of a space (current)",
+        );
+        app.on_event(key(KeyCode::Enter));
+        // The room's own first, ticked.
+        let text = screen(&mut app, &mut terminal);
+        find(&text, "▸ ● a space you are not in");
+        find(&text, "● Mice");
+        find(&text, "○ Cheese");
+        find(&text, "1 other condition stays as it is.");
+        assert!(!text.contains("theirs"), "{text}");
+        // As it is: nothing to save.
+        app.on_event(key(KeyCode::Enter));
+        assert!(info(&app).setting_view.is_none());
+        assert!(sent(&mut commands).is_empty());
+
+        // Mice out, Cheese in; what the user is not in is not named, and stays.
+        app.on_event(key(KeyCode::Enter));
+        app.on_event(key(KeyCode::Enter));
+        app.on_event(key(KeyCode::Down));
+        app.on_event(key(KeyCode::Char(' ')));
+        app.on_event(key(KeyCode::Down));
+        app.on_event(key(KeyCode::Char(' ')));
+        // Someone else lets another space in and takes Mice out meanwhile: that is
+        // followed, and what the user ticked stays so.
+        let new = || allowed("!new:example.org", None);
+        tell(&mut app, restricted(vec![theirs(), new()]));
+        app.on_event(key(KeyCode::Enter));
+        let (rule, add, remove) = join_rule_sent(&mut commands);
+        assert_eq!(rule, RoomJoinRule::Restricted);
+        assert_eq!(add, [CHEESE]);
+        assert!(remove.is_empty(), "{remove:?}");
+        changed(&mut app, Change::JoinRule, Err("Could not: no".into()));
+        find(&screen(&mut app, &mut terminal), "Could not: no");
+        sent(&mut commands);
+
+        // Taken out by the user, then: that is what is sent.
+        app.on_event(key(KeyCode::Home));
+        app.on_event(key(KeyCode::Char(' ')));
+        app.on_event(key(KeyCode::Tab));
+        app.on_event(key(KeyCode::Enter));
+        let (_, add, remove) = join_rule_sent(&mut commands);
+        assert_eq!(add, [CHEESE]);
+        assert_eq!(remove, ["!theirs:example.org"]);
+        changed(&mut app, Change::JoinRule, Ok(()));
+
+        // The right to change it goes while the spaces are open: so do they.
+        app.on_event(key(KeyCode::Enter));
+        app.on_event(key(KeyCode::Enter));
+        assert!(matches!(
+            info(&app).setting_view,
+            Some(SettingSubview::JoinSpaces { .. })
+        ));
+        let mut weak = restricted(vec![theirs()]);
+        weak.settings_power.can_join_rule = false;
+        tell(&mut app, weak);
+        assert!(info(&app).setting_view.is_none());
+        find(
+            &screen(&mut app, &mut terminal),
+            "no longer allowed to change who can join",
+        );
+    }
+
+    #[test]
+    fn a_room_version_too_old_for_a_rule_greys_it_and_says_which_one_it_needs() {
+        let (mut app, mut terminal, mut commands) = connected();
+        app.on_matrix(MatrixEvent::Spaces(vec![space(CHEESE, "Cheese", 0)]));
+        let version = |rules: Option<(bool, bool)>| {
+            let mut details = open_to_change();
+            details.known_rules =
+                rules.map(|(restricted, knock_restricted)| crate::matrix::KnownRules {
+                    knock: restricted,
+                    restricted,
+                    knock_restricted,
+                });
+            details
+        };
+        open_settings(&mut app, &mut commands, version(Some((false, false))));
+        select(&mut app, InfoRow::Setting(RoomSetting::JoinRule));
+        app.on_event(key(KeyCode::Enter));
+        let text = screen(&mut app, &mut terminal);
+        find(&text, "Knock to join · needs room version 7 or newer");
+        find(&text, "Members of a space · needs room version 8 or newer");
+        find(
+            &text,
+            "Space members or knock · needs room version 10 or newer",
+        );
+        // Neither by mouse nor by key, and it says why.
+        click_on(&mut app, &mut terminal, "Members of a space ·");
+        find(
+            &screen(&mut app, &mut terminal),
+            "Not possible in this room: needs room version 8 or newer.",
+        );
+        app.on_event(key(KeyCode::Down));
+        app.on_event(key(KeyCode::Enter));
+        find(
+            &screen(&mut app, &mut terminal),
+            "Not possible in this room: needs room version 10 or newer.",
+        );
+        assert!(matches!(
+            info(&app).setting_view,
+            Some(SettingSubview::JoinRule { selected: 4 })
+        ));
+        assert!(sent(&mut commands).is_empty());
+
+        // Version 8 and 9 know the one and not the other.
+        tell(&mut app, version(Some((true, false))));
+        let text = screen(&mut app, &mut terminal);
+        assert!(!text.contains("version 8 or newer"), "{text}");
+        find(&text, "needs room version 10 or newer");
+        // One that is not known here: neither, unless the room has it already.
+        tell(&mut app, version(None));
+        let text = screen(&mut app, &mut terminal);
+        assert_eq!(text.matches("· unknown room version").count(), 2);
+        let mut custom = version(None);
+        custom.join_rule = Some(RoomJoinRule::KnockRestricted);
+        custom.allow.spaces = vec![allowed(CHEESE, Some("Cheese"))];
+        tell(&mut app, custom);
+        app.on_event(key(KeyCode::Enter));
+        assert!(matches!(
+            info(&app).setting_view,
+            Some(SettingSubview::JoinSpaces {
+                rule: RoomJoinRule::KnockRestricted,
+                ..
+            })
+        ));
+        find(
+            &screen(&mut app, &mut terminal),
+            "can join by themselves. Everyone",
+        );
+    }
+
+    #[test]
+    fn a_list_of_spaces_that_is_too_long_is_shown_and_not_changed() {
+        let (mut app, mut terminal, mut commands) = connected();
+        app.on_matrix(MatrixEvent::Spaces(vec![space(CHEESE, "Cheese", 0)]));
+        let mut long = open_to_change();
+        long.join_rule = Some(RoomJoinRule::Restricted);
+        long.allow.locked = Some(crate::matrix::AllowLock::TooLong);
+        open_settings(&mut app, &mut commands, long.clone());
+        select(&mut app, InfoRow::Setting(RoomSetting::JoinRule));
+        let text = screen(&mut app, &mut terminal);
+        find(&text, "Members of a space · too many to show (read-only)");
+        find(&text, "is too long to be changed");
+        app.on_event(key(KeyCode::Enter));
+        assert!(info(&app).setting_view.is_none());
+        assert!(info(&app).error.is_some());
+
+        // Left over under a plain rule, it only stands in the way of the rules that use it.
+        long.join_rule = Some(RoomJoinRule::Invite);
+        tell(&mut app, long);
+        app.on_event(key(KeyCode::Enter));
+        let text = screen(&mut app, &mut terminal);
+        find(&text, "Members of a space · its list of spaces is too long");
+        click_on(&mut app, &mut terminal, "Members of a space ·");
+        assert!(sent(&mut commands).is_empty());
+        click_on(&mut app, &mut terminal, "Knock to join");
+        assert_eq!(
+            join_rule_sent(&mut commands),
+            (RoomJoinRule::Knock, Vec::new(), Vec::new())
+        );
+        changed(&mut app, Change::JoinRule, Ok(()));
+
+        // Grown too long while the spaces are being ticked: they go, and say why.
+        tell(&mut app, open_to_change());
+        select(&mut app, InfoRow::Setting(RoomSetting::JoinRule));
+        app.on_event(key(KeyCode::Enter));
+        click_on(&mut app, &mut terminal, "Members of a space");
+        assert!(matches!(
+            info(&app).setting_view,
+            Some(SettingSubview::JoinSpaces { .. })
+        ));
+        let mut grown = open_to_change();
+        grown.allow.locked = Some(crate::matrix::AllowLock::TooLong);
+        tell(&mut app, grown);
+        assert!(info(&app).setting_view.is_none());
+        assert_eq!(
+            info(&app).error.as_deref(),
+            Some(crate::matrix::AllowLock::TooLong.reason())
+        );
+    }
+
+    /// The new views at the sizes that matter: whole at 80×24, and on a phone (upright,
+    /// and lying with little height) with their buttons, status line and hint in view.
+    #[test]
+    fn the_access_settings_fit_and_scroll_in_a_small_window() {
+        for (width, height) in [(80, 24), (41, 24), (41, 14)] {
+            let size = format!("{width}x{height}");
+            let snap = |name: &str| format!("room_access_{name}_{size}");
+            let (mut app, _, mut commands) = connected();
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let spaces: Vec<_> = (1..=30)
+                .map(|n| {
+                    let name = format!("Space number {n} with quite a long name to it, 猫 and all");
+                    space(&format!("!s{n}:example.org"), &name, 0)
+                })
+                .collect();
+            app.on_matrix(MatrixEvent::Spaces(spaces));
+            let mut details = open_to_change();
+            details.join_rule = Some(RoomJoinRule::KnockRestricted);
+            details.allow.spaces = vec![allowed("!theirs:example.org", None)];
+            details.allow.others = 2;
+            details.known_rules = Some(crate::matrix::KnownRules {
+                knock: true,
+                restricted: false,
+                knock_restricted: false,
+            });
+            let request = open_settings(&mut app, &mut commands, details);
+            let no = Ok(RoomGuestAccess::Forbidden);
+            answer(&mut app, access(ROOM, request, Ok(false), no));
+
+            // The question before listing, read to its end.
+            select(&mut app, InfoRow::Setting(RoomSetting::Directory));
+            insta::assert_snapshot!(snap("rows"), screen(&mut app, &mut terminal));
+            app.on_event(key(KeyCode::Enter));
+            let text = screen(&mut app, &mut terminal);
+            insta::assert_snapshot!(snap("listing"), text);
+            let mut seen = popup_rows(&text, " Public directory ");
+            for _ in 0..20 {
+                app.on_event(key(KeyCode::Down));
+                let rows = popup_rows(&screen(&mut app, &mut terminal), " Public directory ");
+                assert!(rows.iter().any(|row| row.contains("[Cancel]")), "{size}");
+                seen.extend(rows);
+            }
+            for word in ["example.org", "picture", "everyone", "encrypted;"] {
+                assert!(seen.iter().any(|row| row.contains(word)), "{size}: {word}");
+            }
+            assert!(screen(&mut app, &mut terminal).contains("Esc cancel"));
+            app.on_event(key(KeyCode::Esc));
+
+            // Every rule can be reached, also where they do not all fit.
+            select(&mut app, InfoRow::Setting(RoomSetting::JoinRule));
+            app.on_event(key(KeyCode::Enter));
+            insta::assert_snapshot!(snap("rules"), screen(&mut app, &mut terminal));
+            for rule in RoomJoinRule::EDITABLE {
+                app.on_event(key(KeyCode::Down));
+                let text = screen(&mut app, &mut terminal);
+                assert!(text.contains("▸ "), "{size} {rule:?}: {text}");
+            }
+            assert!(matches!(
+                info(&app).setting_view,
+                Some(SettingSubview::JoinRule { selected: 4 })
+            ));
+
+            // The spaces: from the first to the last, with everything around them.
+            app.on_event(key(KeyCode::Enter));
+            insta::assert_snapshot!(snap("spaces"), screen(&mut app, &mut terminal));
+            for n in 1..=30 {
+                app.on_event(key(KeyCode::Down));
+                let text = screen(&mut app, &mut terminal);
+                find(&text, &format!("▸ ○ Space number {n} "));
+                find(&text, "[Save]");
+                find(&text, "[Back]");
+                find(&text, "Esc back");
+                find(&text, "At least one space is needed");
+            }
+            app.on_event(key(KeyCode::Down));
+            app.on_event(key(KeyCode::Char(' ')));
+            let text = screen(&mut app, &mut terminal);
+            find(&text, "▸ ● Space number 30 ");
+            // The wheel moves along the list too.
+            app.on_event(InputEvent::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: width / 2,
+                row: height / 2,
+                modifiers: KeyModifiers::NONE,
+            }));
+            let text = screen(&mut app, &mut terminal);
+            assert!(!text.contains("▸ ● Space number 30 "), "{size}: {text}");
+            assert!(sent(&mut commands).is_empty());
+        }
+    }
+
+    #[test]
+    fn the_demo_shows_the_access_settings_and_changes_nothing() {
+        let mut app = App::demo();
+        let mut terminal = Terminal::new(TestBackend::new(100, 40)).unwrap();
+        app.on_event(key(KeyCode::F(4)));
+        select(&mut app, InfoRow::SettingsToggle);
+        app.on_event(key(KeyCode::Enter));
+        let text = screen(&mut app, &mut terminal);
+        find(&text, "Guest access    Forbidden (read-only)");
+        find(&text, "Room directory  ○ not listed");
+        select(&mut app, InfoRow::Setting(RoomSetting::Directory));
+        app.on_event(key(KeyCode::Enter));
+        app.on_event(key(KeyCode::Tab));
+        app.on_event(key(KeyCode::Enter));
+        find(&screen(&mut app, &mut terminal), NO_ACCOUNT);
+        assert_eq!(info(&app).listed.known(), Some(&false));
     }
 
     /// Just after joining, the room's permissions may not have arrived: the upgrade is
@@ -7543,6 +8631,7 @@ mod tests {
         let full_power = RoomSettingsPower {
             can_join_rule: true,
             can_history: true,
+            can_guests: true,
             can_encrypt: true,
             can_avatar: true,
             can_aliases: true,
@@ -7602,6 +8691,12 @@ mod tests {
         assert!(!info(&app).settings_open);
         app.on_event(key(KeyCode::Char(' ')));
         assert!(info(&app).settings_open);
+        // Each time they open, what only the server knows is asked for.
+        assert!(matches!(
+            sent(&mut commands).as_slice(),
+            [ManageCmd::Access { request: first, room_id }, ManageCmd::Access { request: second, .. }]
+                if room_id == ROOM && first < second
+        ));
 
         // 1. Join rule picker.
         if let Some(Modal::RoomInfo(i)) = &mut app.modal {
@@ -7617,8 +8712,10 @@ mod tests {
             sent(&mut commands).as_slice(),
             [ManageCmd::SetJoinRule {
                 room_id,
-                rule: RoomJoinRule::Knock
-            }] if room_id == ROOM
+                rule: RoomJoinRule::Knock,
+                add,
+                remove,
+            }] if room_id == ROOM && add.is_empty() && remove.is_empty()
         ));
         app.on_matrix(MatrixEvent::Manage(ManageEvent::Done {
             room_id: ROOM.into(),
@@ -7627,15 +8724,15 @@ mod tests {
         }));
         assert!(info(&app).setting_view.is_none());
 
-        // Restricted join rule is clearly read-only and refuses editing.
-        let mut restricted = base_details();
-        restricted.join_rule = Some(RoomJoinRule::Restricted);
+        // A private (or unknown) join rule is clearly read-only and refuses editing.
+        let mut private = base_details();
+        private.join_rule = Some(RoomJoinRule::Private);
         app.on_matrix(MatrixEvent::Manage(ManageEvent::Info {
             room_id: ROOM.into(),
-            result: Ok(Box::new(restricted)),
+            result: Ok(Box::new(private)),
         }));
         let text = screen(&mut app, &mut terminal);
-        find(&text, "Restricted (read-only)");
+        find(&text, "Private (read-only)");
         if let Some(Modal::RoomInfo(i)) = &mut app.modal {
             i.select(InfoRow::Setting(RoomSetting::JoinRule));
         }

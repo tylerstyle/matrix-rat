@@ -1,0 +1,28 @@
+---
+source: engine/src/app/rooms.rs
+expression: text
+---
+"╭ 1 Rooms ────────── + ╮╭ 2 #Rats ─────────────────────────────────────────────╮"
+"│ F╭ Room info ─────────────────────────────────────────────────────────────╮  │"
+"│ ○│ Room ID     !rats:example.org                                          │  │"
+"│ ◂│ Encryption  on                                                         │  │"
+"│ P│ Me╭ Public directory ──────────────────────────────────────────────╮   │  │"
+"│  │   │ This makes the room public in the directory of example.org.    │   │  │"
+"│  │   │                                                                │   │  │"
+"│ R│   │ Anyone on the server can then find the room's name, topic and  │   │  │"
+"│▌ │   │ picture there, and how many people are in it. Some servers     │   │  │"
+"│▌ │   │ show their directory to everyone.                              │   │  │"
+"│  │   │                                                                │   │  │"
+"│  │   │ Who can join stays as it is.                                   │   │  │"
+"│  │   │                                                                │   │  │"
+"│  │   │ The messages stay encrypted; the name, the topic and the       │   │  │"
+"│  │   │ picture are not.                                               │   │  │"
+"│  │   │                                                                │   │  │"
+"│  │   │ [List room]  [Cancel]                                          │   │  │"
+"│  │   │                                                                │   │  │"
+"│  │   │ It can be taken off again later.                               │2) │  │"
+"│  │   ╰─────────────────────── Tab switch · Enter confirm · Esc cancel ╯   │──╯"
+"│  │ ›   Room directory  ○ not listed                                       │ ─╮"
+"│  │ Enter to list this in your homeserver's public directory.       ↓ more │  │"
+"╰──╰───────────────────────────────────────── ↑↓ select · Enter · Esc close ╯──╯"
+" ◌ connecting…  Enter send    Ctrl-P palette  F1 help  F2 settings  F3 rat-dark "
