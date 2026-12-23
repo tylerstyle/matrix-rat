@@ -99,6 +99,9 @@ if [ "$server" = "tuwunel-oidc" ]; then
   # Its login server needs an address that browsers and clients reach it by, and offers
   # the login by QR code (the device code grant and the rendezvous, MSC4388) with it.
   # Its limits have settings of their own; a test run logs in many times a minute.
+  # By default it lets only devices that are logged in open a rendezvous: then no new
+  # device can show a code. The tests want both kinds of server, so
+  # MATRIX_RAT_DEV_MEET_LOGGED_IN=true keeps the default.
   cat >> "$dir/config.toml" <<CONF
 
 [global.well_known]
@@ -110,6 +113,7 @@ rc_per_second = 1000
 rc_burst_count = 1000
 
 [global.rendezvous]
+authenticated_only = ${MATRIX_RAT_DEV_MEET_LOGGED_IN:-false}
 rc_per_second = 1000
 rc_burst_count = 1000
 CONF

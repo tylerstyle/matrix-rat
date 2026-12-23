@@ -955,6 +955,8 @@ mod on_a_server {
         SessionTrust, spawn,
     };
 
+    mod login_here;
+
     const LONG: Duration = Duration::from_secs(60);
 
     /// As much of a browser as the login pages need: it follows redirects, keeps
