@@ -111,6 +111,10 @@ used it.
   agent refused their messages. That is now completed, or it says that nothing was verified.
   "Verified" also appears only once your server has stored it. **If somebody you verified is not
   shown as verified, please verify once more.**
+- **Verifying somebody you have no chat with yet** got stuck, because matrix-rat asked before they
+  had joined the new chat. It now says that they have to accept the invitation first, and asks
+  them once they are in. In a chat just made, the other person could also be left without the key
+  to your messages; they get it now.
 - **Your recovery key and the browser's password manager** (browser app). If you logged in with a
   password and typed the recovery key next, Chrome could offer to save the key as a password.
   The key has a field of its own now. **If you ever tapped "Save" there, delete that entry in
@@ -134,6 +138,8 @@ used it.
   those rows was missing too.
 - **GNU screen:** the message field began with stray characters (`11;rgb:…`), which went out with
   the next message. The README says how to let `Ctrl-Q` through screen.
+- **Reloading the page** opens the room you were in, with what you were writing. Before, it
+  opened the topmost room.
 - **A second browser tab** taking over no longer leaves a false crash note behind.
 
 ## Good to know
