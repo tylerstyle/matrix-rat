@@ -718,6 +718,7 @@ impl Hub {
             | MatrixEvent::SessionRestarting
             | MatrixEvent::WorkerCrashing
             | MatrixEvent::LoginFailed(_)
+            | MatrixEvent::LoginTooLateToStop
             | MatrixEvent::SessionSaved(_)
             | MatrixEvent::EarlierStores(_)
             | MatrixEvent::BrowserLoginUrl(_)

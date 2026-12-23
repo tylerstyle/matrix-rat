@@ -229,6 +229,15 @@ You need an existing Matrix account; matrix-rat does not register new ones.
    in **Settings → Key backup** any time).
 3. **Chat:** pick a room with the mouse or `Ctrl-K`, type, press `Enter`.
 
+`Esc` stops a login with a password or by the browser. Once matrix-rat has begun to save it,
+it is too late for that: the login is finished, and the login screen says so. Closing the app
+at that moment waits for it as well, a few seconds at most.
+
+A homeserver typed with `http://` is not encrypted on the way: others on the network can read
+your password, the key of your login, who you write to and when (messages in encrypted rooms
+stay unreadable). The login screen says so under the address, unless the server is on this
+machine, and lets you go on. The browser app reaches only `https://` servers and says that.
+
 **Log in with a QR code** (the terminal app; the browser app does not have it yet): enter
 your homeserver and choose it, and matrix-rat shows a QR code. Scan it with a device that
 is logged in and verified (in Element X: "Link new device" in its settings). That device

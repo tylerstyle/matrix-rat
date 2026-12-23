@@ -194,10 +194,11 @@ impl App {
     }
 
     /// The session begins although the user wanted to stop the login: it was complete
-    /// before the worker heard.
-    pub(super) fn qr_login_too_late_to_stop(&self) -> bool {
+    /// before the worker heard, or was being saved.
+    pub(super) fn login_too_late_to_stop(&self) -> bool {
         self.qr_login()
             .is_some_and(|qr| matches!(qr.step, Step::Stopping { .. }))
+            || matches!(&self.modal, Some(Modal::Login(form)) if form.too_late_to_stop())
     }
 
     pub(super) fn on_qr_login(&mut self, request: u64, step: QrLoginStep) {

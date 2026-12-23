@@ -2047,6 +2047,105 @@ mod tests {
         insta::assert_snapshot!(render(&mut app, 100, 30));
     }
 
+    /// The login screen with `homeserver` typed, as drawn.
+    fn login_with(
+        homeserver: &str,
+        platform: crate::platform::Platform,
+        size: (u16, u16),
+    ) -> String {
+        use crate::modal::Modal;
+        let mut app = App::demo();
+        app.set_platform(platform);
+        app.rooms.clear();
+        app.on_matrix(crate::matrix::MatrixEvent::NeedLogin { reason: None });
+        let Some(Modal::Login(form)) = &mut app.modal else {
+            panic!("no login screen");
+        };
+        form.homeserver = crate::lineedit::LineEdit::from(homeserver.to_owned());
+        render(&mut app, size.0, size.1)
+    }
+
+    #[test]
+    fn a_homeserver_on_plain_http_elsewhere_is_said_to_let_others_read_the_password() {
+        use crate::platform::Platform::Terminal;
+        let long = "http:// lets others read your password and who you write to.";
+        let short = "Others can read your password.";
+        for (size, said) in [
+            ((100, 30), long),
+            ((80, 24), long),
+            ((41, 24), short),
+            ((36, 24), short),
+            // No room for the whole form: said where a note goes.
+            ((80, 12), long),
+            ((41, 14), short),
+        ] {
+            for typed in ["http://matrix.example.org", " HTTP://192.0.2.7:8008/ "] {
+                let screen = login_with(typed, Terminal, size);
+                assert!(screen.contains(said), "{size:?} {typed}\n{screen}");
+                assert!(screen.contains("Password"), "{size:?}\n{screen}");
+                assert!(screen.contains("Log in"), "{size:?}\n{screen}");
+            }
+        }
+        // Nothing else moves for it.
+        let without = login_with("https://matrix.example.org", Terminal, (80, 24));
+        let with = login_with("http://matrix.example.org", Terminal, (80, 24));
+        let differ = without.lines().zip(with.lines()).filter(|(a, b)| a != b);
+        assert_eq!(differ.count(), 2, "{with}");
+    }
+
+    #[test]
+    fn a_homeserver_on_https_or_this_machine_has_no_line_about_http() {
+        use crate::platform::Platform::{Browser, Terminal};
+        for typed in [
+            "",
+            "matrix.org",
+            "https://matrix.example.org",
+            "http://localhost:8008",
+            "http://127.0.0.1:8008",
+            "http://[::1]:8008",
+            "http://",
+            "http",
+        ] {
+            for platform in [Terminal, Browser] {
+                for size in [(80, 24), (41, 24), (80, 12)] {
+                    let screen = login_with(typed, platform, size);
+                    assert!(!screen.contains("thers"), "{typed}\n{screen}");
+                    assert!(!screen.contains("https:// server"), "{typed}\n{screen}");
+                }
+            }
+        }
+    }
+
+    /// The page's content security policy lets no request to a server on plain http out
+    /// (`web/index.html`), so there the line says that. A page that came over plain http
+    /// itself may have its server beside it.
+    #[test]
+    fn the_browser_app_says_that_it_reaches_no_homeserver_on_plain_http() {
+        use crate::platform::Platform::Browser;
+        for (size, said) in [
+            ((80, 24), "The browser app can only reach https:// servers."),
+            ((41, 24), "Needs an https:// server."),
+        ] {
+            let screen = login_with("http://matrix.example.org", Browser, size);
+            assert!(screen.contains(said), "{screen}");
+            assert!(!screen.contains("read your password"), "{screen}");
+        }
+
+        let mut app = App::demo();
+        app.set_platform(Browser);
+        app.set_browser_login_offered(false);
+        app.on_matrix(crate::matrix::MatrixEvent::NeedLogin { reason: None });
+        let Some(crate::modal::Modal::Login(form)) = &mut app.modal else {
+            panic!("no login screen");
+        };
+        form.homeserver = crate::lineedit::LineEdit::from("http://matrix.example.org".to_owned());
+        let screen = render(&mut app, 80, 24);
+        assert!(
+            screen.contains("lets others read your password"),
+            "{screen}"
+        );
+    }
+
     #[test]
     fn reauth_login_modes_render_fixed_identity() {
         use crate::matrix::{MatrixEvent, ReauthKind, ReauthTarget};

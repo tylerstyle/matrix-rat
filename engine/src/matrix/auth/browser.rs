@@ -44,6 +44,7 @@ pub use super::{
 use crate::logsafe::Why;
 use crate::matrix::crypto_handle::CryptoHandle;
 use crate::matrix::media_store::LeanMediaStore;
+use crate::matrix::saving::Saving;
 use crate::matrix::{MatrixCmd, MatrixEvent, WorkerOptions};
 use crate::paths::Paths;
 
@@ -572,8 +573,11 @@ async fn commit_fresh(
     local: &PageStorage,
     new: NewSession,
     options: &WorkerOptions,
+    saving: &Saving,
 ) -> Result<ActiveSession> {
     let unkept = new.unkept();
+    // The new stores are the first change.
+    saving.begins();
     match commit_new_stores(local, new, options).await {
         Ok(session) => Ok(session),
         Err(err) => {
@@ -644,10 +648,12 @@ async fn commit_kept(
     mut saved: Record,
     passphrase: String,
     options: &WorkerOptions,
+    saving: &Saving,
 ) -> Result<ActiveSession> {
     if saved.user != new.user || saved.device != new.device {
         bail!(NOT_RESTORED);
     }
+    saving.begins();
     let (client, crypto) = store_client(
         &saved.homeserver,
         &saved.store,
@@ -700,6 +706,7 @@ async fn finish_reauth(
     passphrase: Option<&str>,
     again: Again,
     options: &WorkerOptions,
+    saving: &Saving,
 ) -> Result<ReauthOutcome> {
     let saved = record::read(local);
     let same_device = (new.user.as_str(), new.device.as_str()) == target;
@@ -726,7 +733,8 @@ async fn finish_reauth(
     );
     match (rule, saved, passphrase) {
         (Relogin::Keep, Saved::Record(saved), Some(passphrase)) => {
-            let session = commit_kept(local, new, saved, passphrase.to_owned(), options).await?;
+            let session =
+                commit_kept(local, new, saved, passphrase.to_owned(), options, saving).await?;
             Ok(ReauthOutcome {
                 session,
                 kept_device: true,
@@ -734,7 +742,7 @@ async fn finish_reauth(
         }
         (Relogin::Fresh, _, _) => {
             page::log_kind("logged in again as another device: new stores");
-            let session = commit_fresh(local, new, options).await?;
+            let session = commit_fresh(local, new, options, saving).await?;
             Ok(ReauthOutcome {
                 session,
                 kept_device: false,
@@ -1341,6 +1349,8 @@ async fn finish_redirect(
             user: UserSession { meta, tokens },
         })),
     };
+    // A page's start: there is nobody to stop it.
+    let saving = Saving::default();
     let committed = if pending.reauth {
         // A login again of the account and device this login was started for (from the
         // tab's `Pending`, not the current record, which another tab may have replaced
@@ -1366,6 +1376,7 @@ async fn finish_redirect(
             passphrase.as_deref().map(String::as_str),
             Again::Redirect,
             options,
+            &saving,
         )
         .await
         .map(|outcome| {
@@ -1373,7 +1384,7 @@ async fn finish_redirect(
             (outcome.session, notice)
         })
     } else {
-        commit_fresh(local, new, options)
+        commit_fresh(local, new, options, &saving)
             .await
             .map(|session| (session, None))
     };
@@ -1551,6 +1562,7 @@ pub async fn login_password(
     username: &str,
     password: &str,
     options: &WorkerOptions,
+    saving: &Saving,
 ) -> Result<ActiveSession> {
     if homeserver.trim().is_empty() || username.trim().is_empty() || password.is_empty() {
         bail!("homeserver, username and password are all needed");
@@ -1567,9 +1579,13 @@ pub async fn login_password(
         .map_err(|err| refused(&err))?;
     let new = NewSession::of_password_login(&client, Some(homeserver))?;
     drop(client);
-    commit_fresh(&local, new, options).await
+    commit_fresh(&local, new, options, saving).await
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "what a login again keeps of the session it renews, one value each"
+)]
 pub async fn reauth_password(
     _paths: &Paths,
     target: &ReauthTarget,
@@ -1578,6 +1594,7 @@ pub async fn reauth_password(
     _was_in_keyring: bool,
     _keyring_profile: Option<&str>,
     options: &WorkerOptions,
+    saving: &Saving,
 ) -> Result<ReauthOutcome> {
     if password.is_empty() {
         bail!("a password is needed");
@@ -1602,6 +1619,7 @@ pub async fn reauth_password(
         Some(existing_passphrase),
         Again::Form,
         options,
+        saving,
     )
     .await
 }

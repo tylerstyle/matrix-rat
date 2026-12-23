@@ -143,6 +143,39 @@ impl LoginForm {
         self.busy.as_deref() == Some(Self::TRYING_AGAIN)
     }
 
+    /// What the form says when Esc came too late ([`Self::too_late_to_stop`]).
+    const TOO_LATE: &str = "It is too late to stop: this login is being saved…";
+
+    /// The login the user stopped had begun to be saved, and is finished (the form is
+    /// under way again: Esc had given it back).
+    pub fn stopped_too_late(&mut self) {
+        self.code = None;
+        self.browser_url = None;
+        self.error = None;
+        self.logout_offered = false;
+        self.busy = Some(Self::TOO_LATE.to_owned());
+    }
+
+    /// Whether the login under way was stopped too late: what comes of it is waited for.
+    pub fn too_late_to_stop(&self) -> bool {
+        self.busy.as_deref() == Some(Self::TOO_LATE)
+    }
+
+    /// Whether what is under way cannot be stopped: Esc does nothing.
+    pub fn cannot_stop(&self) -> bool {
+        self.retrying() || self.too_late_to_stop()
+    }
+
+    /// Whether the homeserver typed is one on plain http that is not this machine: what
+    /// goes there can be read, and changed, on the way. (Without `http://` before it, an
+    /// address is asked for by https.)
+    pub fn plain_http(&self) -> bool {
+        self.offers_login()
+            && !self.is_reauth()
+            && url::Url::parse(self.homeserver.as_str().trim())
+                .is_ok_and(|url| url.scheme() == "http" && !crate::matrix::https_or_loopback(&url))
+    }
+
     /// Whether the form offers a login at all: not on a profile a newer matrix-rat wrote.
     pub fn offers_login(&self) -> bool {
         self.blocked != Some(Hold::Newer)
