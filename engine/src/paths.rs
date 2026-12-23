@@ -57,6 +57,12 @@ impl Paths {
         self.data_dir.join("store")
     }
 
+    /// The stores of a login by QR code while it goes on: they take the store's place once
+    /// it is complete, and go when it is not.
+    pub fn login_store_dir(&self) -> PathBuf {
+        self.data_dir.join("store.login")
+    }
+
     pub fn search_dir(&self) -> PathBuf {
         self.data_dir.join("search")
     }
