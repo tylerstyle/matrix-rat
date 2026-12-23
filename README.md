@@ -508,7 +508,8 @@ The palette (`Ctrl-P`) offers the same while a room warns.
   turned off for all of them in the same place. It needs recovery to be set up, a
   verified device, and a homeserver with dehydrated devices (MSC3814, not part of the
   Matrix standard yet: Tuwunel has it, many others do not); where something is missing the
-  button is grey and says what.
+  button is grey and says what. When you choose **Log out** in the settings and it is on, the
+  question to confirm says that messages are caught.
 - A message that could not be decrypted says why. `d` (or "Try decrypting again" in its
   menu) looks for its key once more.
 
@@ -1276,8 +1277,9 @@ There is no command that lists or removes profiles; a profile is its two folders
   sessions, cannot verify anything, and the server calls it "Dehydrated device", which
   says nothing about you or your app. Your devices with matrix-rat replace it about once a week, and
   after every login with the recovery key; before that everything in it is fetched, and as
-  long as that has not worked to the end it stays as it is and is tried again. Only
-  message keys are caught: the messages are in the room's history anyway. A **new
+  long as that has not worked to the end, or the server does not take the new one, it
+  stays, goes on catching, and is tried again. Only message keys are caught: the messages
+  are in the room's history anyway. A **new
   recovery key** made here locks it anew, and the old one opens it no more. When this
   device cannot do that (it was verified with another device and never had the recovery
   key), it says before going on that messages caught and not fetched yet will be lost.

@@ -107,9 +107,21 @@ pub fn catch_label(catching: Option<Catching>) -> &'static str {
 }
 
 /// What the popup says about it: the state as it is on the server, and what to do about
-/// what is wrong with it. Nothing until the server has answered.
-pub fn catch_lines(security: Option<Security>, catching: Option<Catching>) -> Vec<(Tone, String)> {
-    const FAILING: &str = "Catching messages while you are logged out is on for your account, but";
+/// what is wrong with it. Nothing until the server has answered. On the switch's own page
+/// (`own_page`) in fewer words: its title and its buttons say the rest.
+pub fn catch_lines(
+    security: Option<Security>,
+    catching: Option<Catching>,
+    own_page: bool,
+) -> Vec<(Tone, String)> {
+    let (failing, enter) = if own_page {
+        ("It is on for your account, but", "Enter it once more.")
+    } else {
+        (
+            "Catching messages while logged out is on for your account, but",
+            "Enter it once more under “Catch messages”.",
+        )
+    };
     let Some(catching) = catching else {
         return Vec::new();
     };
@@ -150,15 +162,24 @@ pub fn catch_lines(security: Option<Security>, catching: Option<Catching>) -> Ve
                 lines.push((
                     Tone::Warn,
                     format!(
-                        "{FAILING} your recovery key does not open it: another app made a new \
-                         one. Enter it once more under “Catch messages”."
+                        "{failing} your recovery key does not open it: a new one was made. \
+                         {enter}"
                     ),
                 ));
+            } else if !key && !stored {
+                lines.push((
+                    Tone::Warn,
+                    format!(
+                        "{failing} nothing is caught now: the place for them is missing on the \
+                         server, and this device needs your recovery key to make one."
+                    ),
+                ));
+                return lines;
             } else if !key {
                 lines.push((
                     Tone::Warn,
                     format!(
-                        "{FAILING} this device needs your recovery key to fetch what waits \
+                        "{failing} this device needs your recovery key to fetch what waits \
                          there and to go on with it."
                     ),
                 ));
@@ -167,7 +188,7 @@ pub fn catch_lines(security: Option<Security>, catching: Option<Catching>) -> Ve
                 lines.push((
                     Tone::Warn,
                     format!(
-                        "{FAILING} the place for them is missing on the server: nothing is \
+                        "{failing} the place for them is missing on the server: nothing is \
                          caught now."
                     ),
                 ));

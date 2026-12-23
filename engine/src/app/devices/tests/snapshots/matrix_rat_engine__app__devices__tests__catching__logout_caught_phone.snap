@@ -1,0 +1,27 @@
+---
+source: engine/src/app/devices/tests/catching.rs
+expression: "screen(&mut app, &mut phone)"
+---
+" ╭ Settings ───────────────────────────╮ "
+"╭│     not in use on this device     ▲ │╮"
+"││   Ignored users         None        ││"
+"││ › Log out                           ││"
+"││     Enter again logs out · Esc      ││"
+"││     stays                           ││"
+"││ Key backup is not on: encrypted     ││"
+"││ messages read here may not open     ││"
+"││ again after logging out.            ││"
+"││ Messages sent while you are logged  ││"
+"││ out are caught: your recovery key   ││"
+"││ fetches them.                       ││"
+"│╰────────────────────────── Esc close ╯│"
+"╰───────────────────────────────────────╯"
+"                                         "
+"                                         "
+"≡ Esc Tab Ctl Alt  ↵   ←   ↑   ↓   →  Pst"
+"                                         "
+"                                         "
+"╭ 3 Message ────────── A  alice ─╮       "
+"│ Type a message…          📎 🙂 │   ➤   " Hidden by multi-width symbols: [(28, " "), (31, " ")]
+"╰────────────────────────────────╯       "
+"               connecting…               "

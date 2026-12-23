@@ -1,0 +1,28 @@
+---
+source: engine/src/app/devices/tests/catching.rs
+expression: "screen(&mut app, &mut terminal)"
+---
+"╭ 1 Rooms╭ Settings ──────────────────────────────────────────────────╮────────╮"
+"│ Filter │   Voice recorder        auto: no microphone found        ▲ │        │"
+"│ ○ Unrea│   Transcribe with       auto: whisper-cli was not found    │        │"
+"│ Rooms  │   Whisper model         (not set)                          │        │"
+"│▌ R   Ra│   Translate with        (not set)                          │        │"
+"│▌     bo│   Translate into        en                                 │        │"
+"│        │   Keep transcripts      ○ off                              │        │"
+"│        │   Summary command       not set                            │        │"
+"│        │ Help                                                       │        │"
+"│        │   Key bindings          default                            │        │"
+"│        │   What the app found    Enter to view                      │        │"
+"│        │ Account                                                    │        │"
+"│        │   Profile               alice                              │        │"
+"│        │   Encryption            this device is verified            │        │"
+"│        │   Sessions              Enter to view                      │─────── │"
+"│        │   Key backup            on                                 │        │"
+"│        │   Ignored users         None                               │        │"
+"│        │ › Log out               Enter again logs out · Esc stays   │as      │"
+"│        │ Ends this session. Encrypted history needs your recovery   │        │"
+"│        │ key again.                                                 │────────╯"
+"│        │ Messages sent while you are logged out are caught: your    │ alice ─╮"
+"│        │ recovery key fetches them.                                 │  📎 🙂 │" Hidden by multi-width symbols: [(74, " "), (77, " ")]
+"╰────────╰───────────────── ↑↓ select · ←→ change · Enter · Esc close ╯────────╯"
+" ◌ connecting…  Enter send    Ctrl-P palette  F1 help  F2 settings  F3 rat-dark "

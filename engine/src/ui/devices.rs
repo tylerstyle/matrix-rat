@@ -522,10 +522,15 @@ pub fn draw_keys(frame: &mut Frame, app: &mut App, area: Rect, state: &mut KeysP
                     .into_iter()
                     .map(toned)
                     .collect();
-            let caught = catch_lines(security, app.devices.catching);
-            if !caught.is_empty() {
-                body.push((String::new(), Role::Muted));
-                body.extend(caught.into_iter().map(toned));
+            let caught = catch_lines(security, app.devices.catching, false);
+            // What is wrong with it comes first: on a phone the end of the words is cut.
+            let wrong = caught.iter().any(|(tone, _)| *tone == Tone::Warn);
+            let gap = (!caught.is_empty()).then(|| (String::new(), Role::Muted));
+            let caught = caught.into_iter().map(toned);
+            if wrong {
+                body.splice(0..0, caught.chain(gap));
+            } else {
+                body.extend(gap.into_iter().chain(caught));
             }
             if let Some(fetched) = app.devices.fetching {
                 body.push((format!("  {}", fetched.line()), Role::Muted));
@@ -855,14 +860,13 @@ fn draw_set_up(frame: &mut Frame, app: &mut App, area: Rect, form: &mut SetUpFor
         SetUpStep::LosesCaught => {
             text(
                 "Messages caught while you were logged out, and not fetched yet, will be \
-                 lost: they wait on your server, locked with a key that this device does not \
-                 have.",
+                 lost: this device has no key for them.",
                 Role::Text,
             );
             text("", Role::Text);
             text(
                 "To keep them, cancel, and enter the recovery key you have now under “Catch \
-                 messages”. Make a new key only if you no longer have it.",
+                 messages”. Make a new one only if you no longer have it.",
                 Role::Muted,
             );
         }
@@ -920,9 +924,10 @@ fn draw_set_up(frame: &mut Frame, app: &mut App, area: Rect, form: &mut SetUpFor
 
 /// The pages behind the switch for catching messages while logged out.
 fn draw_catch(frame: &mut Frame, app: &mut App, area: Rect, form: &mut CatchForm) {
-    const WHAT: &str = "Messages sent while no device of yours is logged in cannot be read later. \
-                        With this on, your homeserver keeps their keys for you, locked: your \
-                        recovery key opens them after your next login.";
+    // Each page fits a phone (41x23 with the key bar) whole: a dialog has no more to scroll
+    // to, its words give way.
+    const WHAT: &str = "Messages sent while you are logged out everywhere cannot be read later. \
+                        This keeps their keys on your homeserver, locked with your recovery key.";
     let busy = form.request.is_some();
     let typing = form.typing();
     let mut body: Vec<(String, Role)> = Vec::new();
@@ -941,7 +946,9 @@ fn draw_catch(frame: &mut Frame, app: &mut App, area: Rect, form: &mut CatchForm
         CatchStep::Key {
             rejected, go_on, ..
         } => {
-            if *go_on {
+            if *rejected {
+                // Read already: the room is the note's.
+            } else if *go_on {
                 text(
                     "Messages are being caught for your account. Enter your recovery key: this \
                      device then fetches what waits there, and keeps it going.",
@@ -951,7 +958,7 @@ fn draw_catch(frame: &mut Frame, app: &mut App, area: Rect, form: &mut CatchForm
                 text(WHAT, Role::Text);
             }
             text("", Role::Text);
-            text("Your recovery key is used once, and not kept.", Role::Muted);
+            text("The key is used once, and not kept.", Role::Muted);
             if *rejected {
                 note = Some((
                     "That is not your recovery key. Nothing was changed.".to_owned(),
@@ -960,21 +967,23 @@ fn draw_catch(frame: &mut Frame, app: &mut App, area: Rect, form: &mut CatchForm
             }
         }
         CatchStep::Offer { .. } => {
-            text("Catch messages while you are logged out?", Role::Text);
-            text("", Role::Text);
             text(WHAT, Role::Text);
             text("", Role::Text);
             text("It can be turned on and off here at any time.", Role::Muted);
         }
         CatchStep::On(state) => {
-            for (tone, line) in catch_lines(app.verify.security, Some(*state)) {
+            let lines = catch_lines(app.verify.security, Some(*state), true);
+            let well = lines.iter().all(|(tone, _)| *tone == Tone::Good);
+            for (tone, line) in lines {
                 text(&line, tone_role(tone));
             }
-            text("", Role::Text);
-            text(
-                "It holds for your account, on all your devices.",
-                Role::Muted,
-            );
+            if well {
+                text("", Role::Text);
+                text(
+                    "It holds for your account, on all your devices.",
+                    Role::Muted,
+                );
+            }
         }
         CatchStep::TurnOff { loses } => {
             text(

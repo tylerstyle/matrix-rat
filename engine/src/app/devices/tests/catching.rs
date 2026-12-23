@@ -518,12 +518,21 @@ fn a_restart_of_the_worker_forgets_what_was_under_way() {
     assert!(!toast(&app).starts_with("Off: "), "{}", toast(&app));
 }
 
-/// On a phone every page of it has its buttons whole, and the field to type into.
+/// On a phone every page of it has its words and its buttons whole, and the field to type
+/// into.
 #[test]
 fn every_page_fits_a_phone() {
     let steps: Vec<(&str, CatchStep)> = vec![
         ("asking", CatchStep::Asking),
         ("key", CatchStep::key(false)),
+        (
+            "wrong key",
+            CatchStep::Key {
+                field: crate::lineedit::LineEdit::secret(),
+                rejected: true,
+                go_on: false,
+            },
+        ),
         ("go on", CatchStep::key(true)),
         (
             "offer",
@@ -568,11 +577,68 @@ fn every_page_fits_a_phone() {
             if form(&mut app).typing() {
                 find(&text, "Recovery key");
             }
+            // Its words are those of a screen with room to spare.
+            const TITLE: &str = "Catch messages while logged out";
+            let shown = words(&mut app, &mut terminal, TITLE);
+            let mut tall = Terminal::new(TestBackend::new(width, 80)).unwrap();
+            assert_eq!(shown, words(&mut app, &mut tall, TITLE), "{at}");
             if key_bar && width == 41 && *what == "offer" {
                 insta::assert_snapshot!("catch_offer_phone", text);
             }
         }
     }
+}
+
+/// The two pages of others that speak of it: what a new recovery key loses, and how the
+/// account's keys are kept.
+#[test]
+fn what_other_pages_say_of_it_fits_a_phone() {
+    // (A quotation mark may stand on the line before its word.)
+    let joined = |text: &str| text.split_whitespace().collect::<String>();
+    let mut cut = String::new();
+    for (width, height, key_bar) in [(41, 23, true), (36, 24, false), (36, 24, true)] {
+        let mut whole = |app: &mut App, title: &str, said: &str| {
+            app.set_platform(crate::platform::Platform::Browser);
+            app.set_key_bar(key_bar);
+            let mut phone = Terminal::new(TestBackend::new(width, height)).unwrap();
+            if !joined(&words(app, &mut phone, title)).contains(&joined(said)) {
+                let text = screen(app, &mut phone);
+                cut.push_str(&format!("{said} at {width}x{height}, {key_bar}:\n{text}\n"));
+            }
+        };
+        let (mut app, _, mut commands) = connected();
+        app.perform(Action::Devices(Click::ResetRecoveryKey));
+        super::drain(&mut commands);
+        app.on_event(key(KeyCode::Enter));
+        let request = super::drain(&mut commands)
+            .into_iter()
+            .find_map(|command| match command {
+                MatrixCmd::Devices(DevicesCmd::ResetRecoveryKey { request, .. }) => Some(request),
+                _ => None,
+            })
+            .unwrap();
+        app.on_matrix(recovery(request, RecoveryOutcome::LosesCaught));
+        let losing = "Messages caught while you were logged out, and not fetched yet, will be \
+                      lost: this device has no key for them. To keep them, cancel, and enter \
+                      the recovery key you have now under “Catch messages”. Make a new one only \
+                      if you no longer have it.";
+        whole(&mut app, "New recovery key", losing);
+        // How the backup is comes after what is wrong here. (That it is on or off stands on
+        // its button.)
+        for state in [
+            on(true, false, true, false),
+            on(false, false, true, false),
+            on(true, true, false, false),
+        ] {
+            let (mut app, _, _commands) = popup(state);
+            let lines = crate::catching::catch_lines(app.verify.security, Some(state), false);
+            assert!(!lines.is_empty(), "{state:?}");
+            for (_, line) in lines {
+                whole(&mut app, "Key backup and recovery", &line);
+            }
+        }
+    }
+    assert!(cut.is_empty(), "{cut}");
 }
 
 /// The recovery key is neither printed nor held on to: not by the commands, not by the
@@ -606,4 +672,106 @@ fn no_debug_output_of_it_holds_the_recovery_key() {
     for text in texts {
         assert!(!text.contains("EsTx") && !text.contains("bob"), "{text}");
     }
+}
+
+/// Asked to confirm a logout with the feature on, the settings say that what is sent
+/// meanwhile is caught, once the worker has said so; the logout does not wait for it.
+#[test]
+fn the_question_before_a_logout_says_that_messages_are_caught() {
+    const LINE: &str = "Messages sent while you are logged out are caught: your recovery key \
+                        fetches them.";
+    let asked = |commands: &mut UnboundedReceiver<MatrixCmd>| {
+        let sent = super::drain(commands);
+        match sent.as_slice() {
+            [MatrixCmd::Devices(DevicesCmd::CatchesAfterLogout { request })] => *request,
+            other => panic!("not one question: {other:?}"),
+        }
+    };
+    let said = |request, caught| devices(DevicesEvent::CatchesAfterLogout { request, caught });
+    let settings = || {
+        let (mut app, _, mut commands) = with_recovery();
+        // (The rows above are drawn too: not with what this machine has.)
+        app.notes =
+            crate::app::notes::NotesState::new(&Config::default(), &crate::probes::NothingHere);
+        app.modal = Some(Modal::Settings(crate::modal::SettingsMenu::select_on(
+            Setting::Logout,
+            false,
+            app.platform,
+        )));
+        super::drain(&mut commands);
+        let terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        (app, terminal, commands)
+    };
+    let hint = |app: &mut App, terminal: &mut Terminal<TestBackend>| {
+        let words = words(app, terminal, "Settings");
+        assert!(words.contains("Enter again logs out"), "{words}");
+        words
+    };
+
+    // Until the answer is there, the question is as ever.
+    let (mut app, mut terminal, mut commands) = settings();
+    app.on_event(key(KeyCode::Enter));
+    let request = asked(&mut commands);
+    let text = hint(&mut app, &mut terminal);
+    assert!(!text.contains("caught"), "{text}");
+    app.on_matrix(said(request, true));
+    let text = hint(&mut app, &mut terminal);
+    assert!(text.contains(LINE), "{text}");
+    assert!(text.contains("Ends this session."), "{text}");
+    insta::assert_snapshot!("logout_caught", screen(&mut app, &mut terminal));
+    // Asked again, the answer to the earlier question is not taken, nor is one that comes
+    // while nothing is asked.
+    app.on_event(key(KeyCode::Up));
+    app.on_matrix(said(request, true));
+    app.on_event(key(KeyCode::Down));
+    app.on_event(key(KeyCode::Enter));
+    let again = asked(&mut commands);
+    assert_ne!(again, request);
+    app.on_matrix(said(request, true));
+    let text = hint(&mut app, &mut terminal);
+    assert!(!text.contains("caught"), "{text}");
+    // Off, not supported, not known: no line.
+    app.on_matrix(said(again, false));
+    let text = hint(&mut app, &mut terminal);
+    assert!(!text.contains("caught"), "{text}");
+
+    // An answer for a popup that is closed changes nothing.
+    app.on_event(key(KeyCode::Up));
+    app.on_event(key(KeyCode::Down));
+    app.on_event(key(KeyCode::Enter));
+    let request = asked(&mut commands);
+    app.on_event(key(KeyCode::Esc));
+    assert!(app.modal.is_none());
+    app.on_matrix(said(request, true));
+    assert!(app.modal.is_none());
+
+    // The logout does not wait for the answer.
+    let (mut app, _, mut commands) = settings();
+    app.on_event(key(KeyCode::Enter));
+    asked(&mut commands);
+    app.on_event(key(KeyCode::Enter));
+    let sent = super::drain(&mut commands);
+    assert!(matches!(sent.as_slice(), [MatrixCmd::Logout]), "{sent:?}");
+
+    // What a logout loses is said as well, and first: it stays true. Whole on a phone too.
+    let (mut app, _, mut commands) = settings();
+    app.set_platform(crate::platform::Platform::Browser);
+    app.set_key_bar(true);
+    app.on_matrix(MatrixEvent::Security(security(
+        DeviceTrust::Verified,
+        BackupStatus::Inactive,
+        RecoveryStatus::Ready,
+    )));
+    super::drain(&mut commands);
+    app.on_event(key(KeyCode::Enter));
+    let request = asked(&mut commands);
+    app.on_matrix(said(request, true));
+    let mut phone = Terminal::new(TestBackend::new(41, 23)).unwrap();
+    let text = hint(&mut app, &mut phone);
+    assert!(text.contains(LINE), "{text}");
+    let lost = text
+        .find("Key backup is not on: encrypted messages read here may not open again")
+        .unwrap_or_else(|| panic!("what it loses: {text}"));
+    assert!(lost < text.find(LINE).unwrap(), "{text}");
+    insta::assert_snapshot!("logout_caught_phone", screen(&mut app, &mut phone));
 }
