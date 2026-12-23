@@ -164,11 +164,7 @@ pub fn end_words(end: QrLoginEnd) -> &'static str {
         }
         QrLoginEnd::NoCommonWay => grant::end_words(GrantEnd::NoCommonWay),
         QrLoginEnd::Unreachable => grant::end_words(GrantEnd::Unreachable),
-        QrLoginEnd::TooManyRequests => {
-            "The server takes only so many requests a minute, and waiting for the other \
-             device used them up. Wait a minute, have that device ready to scan, then make \
-             a new code."
-        }
+        QrLoginEnd::TooManyRequests => grant::end_words(GrantEnd::TooManyRequests),
         QrLoginEnd::Leftover => {
             "What an earlier login with a QR code left on this machine could not be \
              deleted, so no new one was started. Close any other matrix-rat that is \
