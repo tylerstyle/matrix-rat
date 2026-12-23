@@ -909,9 +909,10 @@ mod tests {
 
 /// Against a homeserver with a login server of its own.
 ///
-/// Start one with `scripts/dev-homeserver.sh tuwunel-oidc`; then
+/// Start one with `scripts/dev-homeserver.sh tuwunel-oidc` or `continuwuity-oauth`; then
 /// `cargo test grant::on_a_server -- --ignored --nocapture --test-threads=1`. Every test
-/// makes its own account; on a server without OAuth each says that it was skipped.
+/// makes its own account; on a server without OAuth, or that gives an address for it where
+/// nothing answers, each says that it was skipped.
 #[cfg(all(test, not(target_family = "wasm")))]
 mod on_a_server {
     use std::collections::BTreeMap;
@@ -974,8 +975,13 @@ mod on_a_server {
                     request = request.header(header::COOKIE, cookies);
                 }
                 if let Some(body) = body.take() {
+                    // What a browser says of a form it sends from the server's own page:
+                    // Continuwuity takes no other.
                     request = request
                         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                        .header("Sec-Fetch-Site", "same-origin")
+                        .header("Sec-Fetch-Mode", "navigate")
+                        .header("Sec-Fetch-Dest", "document")
                         .body::<String>(body);
                 }
                 let answer = request.send().await.expect("a page");
@@ -1070,17 +1076,19 @@ mod on_a_server {
         page.split("<form").skip(1).find_map(|form| {
             let form = form.split("</form>").next()?;
             let open = format!(" {}", form.split('>').next()?.trim_start());
-            let to = attribute(&open, "action")?;
+            // Without an address a form goes back to its own page.
+            let to = attribute(&open, "action").unwrap_or_default();
             let mut fields = Vec::new();
-            let (mut logs_in, mut registers) = (false, false);
+            let (mut logs_in, mut registers, mut approves) = (false, false, false);
             for tag in tags(form, "input") {
                 let Some(name) = attribute(tag, "name") else {
                     continue;
                 };
                 let given = attribute(tag, "value").unwrap_or_default();
                 registers |= name == "mode" && given == "register";
+                approves |= name == "stage" && given == "confirm";
                 let value = match name.as_str() {
-                    "username" => user.to_owned(),
+                    "username" | "identifier" => user.to_owned(),
                     "password" => {
                         logs_in = true;
                         password.to_owned()
@@ -1096,7 +1104,7 @@ mod on_a_server {
             if approve {
                 fields.push(("action".to_owned(), "approve".to_owned()));
             }
-            ((logs_in || approve) && !registers).then_some((to, fields))
+            ((logs_in || approve || approves) && !registers).then_some((to, fields))
         })
     }
 
@@ -1157,7 +1165,53 @@ mod on_a_server {
         assert_eq!(refreshed(login), None);
     }
 
-    /// Whether the server logs in by the browser; says so if not.
+    /// The same for the pages of Continuwuity 26.11.
+    #[test]
+    fn the_test_browser_fills_in_continuwuitys_pages() {
+        let login = r#"<div class="panel narrow"><h1>Log in to continue</h1>
+            <form method="post">
+                <p><label for="identifier">Username or email address</label>
+                <input type="text" id="identifier" name="identifier" autocomplete="username"></p>
+                <p><label for="password">Password</label>
+                <input type="password" id="password" name="password" autocomplete="current-password"></p>
+                <button type="submit">Log in</button>
+            </form></div>"#;
+        assert_eq!(
+            filled_in(login, "alice", "secret"),
+            Some((
+                String::new(),
+                vec![
+                    ("identifier".to_owned(), "alice".to_owned()),
+                    ("password".to_owned(), "secret".to_owned()),
+                ]
+            ))
+        );
+        let approval = r#"<h1>Authorize matrix-rat</h1><form method="post">
+            <input type="hidden" name="stage" value="confirm">
+            <input type="hidden" name="device_code" value="abc">
+            <button type="submit">Continue</button></form>"#;
+        assert_eq!(
+            filled_in(approval, "alice", "secret"),
+            Some((
+                String::new(),
+                vec![
+                    ("stage".to_owned(), "confirm".to_owned()),
+                    ("device_code".to_owned(), "abc".to_owned()),
+                ]
+            ))
+        );
+        // A form that asks for the code by hand: the code was wrong or is over.
+        let again = r#"<form method="post"><input type="text" id="user_code" name="user_code">
+            <input type="hidden" name="stage" value="lookup">
+            <button type="submit">Continue</button></form>"#;
+        assert_eq!(filled_in(again, "alice", "secret"), None);
+        // Where a form without an address goes.
+        let page = Url::parse("http://localhost:1/grant/device_code?user_code=123456").unwrap();
+        assert_eq!(page.join("").unwrap(), page);
+    }
+
+    /// Whether the server logs in by the browser, at an address that is its own; says so
+    /// if not.
     async fn offers_oauth() -> bool {
         let client = Client::builder()
             .homeserver_url(homeserver())
@@ -1165,7 +1219,20 @@ mod on_a_server {
             .await
             .expect("client");
         match client.oauth().server_metadata().await {
-            Ok(_) => true,
+            Ok(login) => {
+                let home = Url::parse(&homeserver()).expect("an address");
+                // The test servers call this machine `localhost`, the tests by its number.
+                let reached = login.issuer.scheme() == home.scheme()
+                    && login.issuer.port_or_known_default() == home.port_or_known_default();
+                if !reached {
+                    eprintln!(
+                        "SKIPPED: this server gives another address for the login by the \
+                         browser (OAuth); start `scripts/dev-homeserver.sh \
+                         continuwuity-oauth` for this test"
+                    );
+                }
+                reached
+            }
             Err(err) if err.is_not_supported() => {
                 eprintln!(
                     "SKIPPED: this server has no login by the browser (OAuth); start \
