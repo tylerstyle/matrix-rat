@@ -19,6 +19,7 @@ function in `highlight.rs`, and point `web/tools/post_build.py` at the registry 
 
 ## 2. Less in the package
 - **Files:** `Cargo.toml`, `src/dumps.rs`, `assets/`
-- **What:** No default features, development dependencies, benches or examples; `load_defaults_nonewlines` and the
-  second copy of the grammars it loads are gone.
-- **Why:** Nothing here uses them.
+- **What:** Only the features used here and their dependencies (no `html`, `onig`, `plist`, `yaml`, themes); no
+  development dependencies, benches or examples; `load_defaults_nonewlines` and the second copy of the grammars it
+  loads are gone.
+- **Why:** Nothing here uses them, and cargo writes even the optional dependencies of a copy into `Cargo.lock`.
