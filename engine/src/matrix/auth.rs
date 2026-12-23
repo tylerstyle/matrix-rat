@@ -37,6 +37,16 @@ pub(crate) fn https_or_loopback(url: &url::Url) -> bool {
     url.scheme() == "https" || (url.scheme() == "http" && url.host_str().is_some_and(is_loopback))
 }
 
+/// How an account service is told the address on this machine that a login comes back to:
+/// without its port. The service has to take any port at the login itself (Matrix
+/// client-server API, "Redirect URI validation"), and some refuse one here.
+pub(crate) fn registered_loopback(redirect: &url::Url) -> url::Url {
+    let mut registered = redirect.clone();
+    // It fails only for an address that can have no port, and so has none.
+    let _ = registered.set_port(None);
+    registered
+}
+
 /// Said by the login screen after a logout the server did not hear of.
 pub(crate) const LOGGED_OUT_UNTOLD: &str = "Logged out here. The server could not be told, so \
      the session may still be listed on your account.";

@@ -2040,6 +2040,20 @@ pub(super) async fn reauth_password_tracked(
     .await
 }
 
+/// What an account service is told of this app, which waits at `redirect_uri` for the
+/// browser to come back.
+fn app_metadata(redirect_uri: &Url) -> Result<Raw<ClientMetadata>> {
+    let mut metadata = ClientMetadata::new(
+        ApplicationType::Native,
+        vec![OAuthGrantType::AuthorizationCode {
+            redirect_uris: vec![super::auth::registered_loopback(redirect_uri)],
+        }],
+        Localized::new(Url::parse(CLIENT_URI)?, []),
+    );
+    metadata.client_name = Some(Localized::new(DEVICE_NAME.to_owned(), []));
+    Ok(Raw::new(&metadata)?)
+}
+
 async fn run_oauth_login(
     client: &Client,
     events: &UnboundedSender<MatrixEvent>,
@@ -2055,15 +2069,7 @@ async fn run_oauth_login(
         .spawn()
         .await
         .context("could not start the local redirect server")?;
-    let mut metadata = ClientMetadata::new(
-        ApplicationType::Native,
-        vec![OAuthGrantType::AuthorizationCode {
-            redirect_uris: vec![redirect_uri.clone()],
-        }],
-        Localized::new(Url::parse(CLIENT_URI)?, []),
-    );
-    metadata.client_name = Some(Localized::new(DEVICE_NAME.to_owned(), []));
-    let registration = ClientRegistrationData::new(Raw::new(&metadata)?);
+    let registration = ClientRegistrationData::new(app_metadata(&redirect_uri)?);
 
     let oauth = client.oauth();
     if let Some(target) = reauth
@@ -2151,6 +2157,21 @@ mod tests {
 
     /// The tests run the disk steps in place.
     const DISK: OnDisk = OnDisk(());
+
+    /// With a port in it, Tuwunel's account service refuses to register the app: "scheme
+    /// is not permitted for this application_type".
+    #[test]
+    fn the_app_registers_its_address_on_this_machine_without_the_port() {
+        for (waits_at, registered) in [
+            ("http://127.0.0.1:20123/", "http://127.0.0.1/"),
+            ("http://[::1]:20123/", "http://[::1]/"),
+        ] {
+            let metadata = app_metadata(&Url::parse(waits_at).unwrap()).unwrap();
+            let metadata: serde_json::Value = metadata.deserialize_as_unchecked().unwrap();
+            assert_eq!(metadata["redirect_uris"], serde_json::json!([registered]));
+            assert_eq!(metadata["application_type"], "native");
+        }
+    }
 
     #[derive(Default)]
     struct TestKeyring {

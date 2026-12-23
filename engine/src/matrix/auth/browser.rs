@@ -1663,9 +1663,12 @@ async fn register(
 ) -> Result<String> {
     let redirect =
         Url::parse(redirect_uri).map_err(|_| anyhow!("The page's address is not one."))?;
-    let (kind, client_uri) = match registration {
-        Registration::Web => (ApplicationType::Web, base),
-        Registration::Native => (ApplicationType::Native, CLIENT_URI),
+    let (kind, client_uri, redirect) = match registration {
+        Registration::Web => (ApplicationType::Web, base, redirect),
+        Registration::Native => {
+            let redirect = super::registered_loopback(&redirect);
+            (ApplicationType::Native, CLIENT_URI, redirect)
+        }
     };
     let client_uri =
         Url::parse(client_uri).map_err(|_| anyhow!("The page's address is not one."))?;
