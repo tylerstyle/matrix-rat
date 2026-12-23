@@ -1560,10 +1560,7 @@ struct AggItem {
     edited: bool,
     /// How the edit that `kind` is taken from came: `Some(None)` for one in the clear,
     /// `None` when the message is as it was sent.
-    #[cfg_attr(
-        target_family = "wasm",
-        expect(dead_code, reason = "only the agent channel asks for it (`vouched`)")
-    )]
+    /// Only the agent channel asks for it (`vouched`).
     edit_info: Option<Option<Arc<EncryptionInfo>>>,
     /// Active reactions in `IndexMap::swap_remove` key order with O(1) updates.
     reactions: ReactionOrder,
