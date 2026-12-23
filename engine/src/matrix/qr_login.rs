@@ -8,6 +8,7 @@ use super::grant::CodeData;
 
 /// The longest code for the approval page that is shown, in characters. The ones servers
 /// give have six to nine; a longer one is not for people to compare.
+#[cfg(not(target_family = "wasm"))]
 const USER_CODE_MAX: usize = 32;
 
 /// How far the login has come. That it is complete is told by

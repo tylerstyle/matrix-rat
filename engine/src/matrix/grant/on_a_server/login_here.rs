@@ -120,7 +120,7 @@ impl Account {
             .await;
     }
 
-    async fn is_done(self) {
+    async fn finish(self) {
         if let Some(room) = self.phone.get_room(&self.room) {
             let _ = room.leave().await;
         }
@@ -376,7 +376,7 @@ async fn a_scanned_code_logs_this_app_in_verified_and_it_stays_so_after_a_restar
     assert_eq!(account.devices().await, after);
     assert_eq!(signed_key(&account.phone, id).await, key);
     log_out(a, events).await;
-    account.is_done().await;
+    account.finish().await;
 }
 
 /// The signing key of the account's device `id` as the others see it, who take the device
@@ -445,7 +445,7 @@ async fn a_login_stopped_after_its_approval_leaves_no_device_on_the_server() {
         .expect("the other device let it in");
     assert_eq!(account.devices().await.len(), before.len() + 1);
     log_out(a, events).await;
-    account.is_done().await;
+    account.finish().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -472,7 +472,7 @@ async fn wrong_digits_typed_here_let_nobody_in() {
     granting.abort();
     assert_eq!(account.devices().await, before);
     close(a, events).await;
-    account.is_done().await;
+    account.finish().await;
 }
 
 /// Two devices have nowhere to meet before both are logged in.

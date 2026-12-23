@@ -231,6 +231,13 @@ pub enum MatrixCmd {
     /// The two digits the device shows that scanned the code of the login `request`.
     LoginQrDigits {
         request: u64,
+        #[cfg_attr(
+            target_family = "wasm",
+            expect(
+                dead_code,
+                reason = "only the login by a code reads them, which the browser has not"
+            )
+        )]
         digits: u8,
     },
     CancelLogin,
