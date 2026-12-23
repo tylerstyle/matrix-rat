@@ -292,9 +292,8 @@ use crate::notify::{DeliveryState, FallbackNote, NoticeClick};
 use crate::storage::{BrowserStorage, LocalStore, MemoryStore};
 use crate::{
     audio_dom, avatars_dom, backdrop_dom, bitmaps, dom, emoji_dom, field_dom, files_dom, jumbo_dom,
-    listen,
-    notify, notify_dom, page, pictures_dom, pointer, push, push_dom, service_worker, video_dom,
-    viewport, voice_dom,
+    listen, notify, notify_dom, page, pictures_dom, pointer, push, push_dom, service_worker,
+    video_dom, viewport, voice_dom,
 };
 
 /// The module stopped: a panic ran its hook (the module runs no more after it, but a
