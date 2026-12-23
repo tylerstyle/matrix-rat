@@ -13562,6 +13562,21 @@ mod tests {
         assert_eq!(next.setting_value(setting), "on");
         next.perform(Action::Setting(setting));
         assert!(!Config::load(&file).unwrap().remove_picture_metadata);
+
+        // A value that is not understood: on, and said so. Turned off here, it is mended.
+        std::fs::write(&file, "remove_picture_metadata = \"yes\"\n").unwrap();
+        let mut wrong = started();
+        assert_eq!(wrong.setting_value(setting), "on");
+        assert_eq!(
+            wrong.toast.as_ref().map(|(text, _)| text.as_str()),
+            Some(
+                "Config: the value of `remove_picture_metadata` is not understood; it counts \
+                 as on"
+            )
+        );
+        wrong.perform(Action::Setting(setting));
+        let config = Config::load(&file).unwrap();
+        assert!(!config.remove_picture_metadata && config.ignored.is_empty());
         let _ = std::fs::remove_file(&file);
     }
 

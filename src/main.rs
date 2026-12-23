@@ -376,11 +376,7 @@ fn main() -> Result<std::process::ExitCode> {
 
     let runtime = runtime::build_runtime(serve)?;
     let result = if serve {
-        runtime.block_on(agent::serve::run(
-            &paths,
-            config.secret_store,
-            config.picture_metadata(),
-        ))
+        runtime.block_on(agent::serve::run(&paths, &config))
     } else {
         runtime.block_on(shell::terminal::run(
             &paths,

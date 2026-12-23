@@ -35,13 +35,13 @@ use tokio::time::Instant;
 use super::filetype;
 use super::proto::{self, Code, LineReader, Msg, Read, Refusal, Request, RoomInfo, Trust, Upload};
 use super::socket::{self, BindError, SocketFile};
+use crate::config::Config;
 use crate::logsafe;
 use crate::matrix::{
     AgentCmd, AgentEvent, FileToSend, Found, HeldFile, Hold, MatrixCmd, MatrixEvent, MatrixHandle,
-    RoomCategory, RoomSummary, SecretStoreMode, WorkerOptions,
+    RoomCategory, RoomSummary, WorkerOptions,
 };
 use crate::paths::Paths;
-use crate::picture_metadata::Metadata;
 
 /// Requests held until the account's rooms are known.
 const MAX_WAITING: usize = 64;
@@ -2061,7 +2061,7 @@ impl Served {
     #[cfg(test)]
     pub async fn start(
         paths: &Paths,
-        secret_store: SecretStoreMode,
+        secret_store: crate::matrix::SecretStoreMode,
         limits: Limits,
     ) -> Result<Self, StartError> {
         let (matrix, events) =
@@ -2187,21 +2187,28 @@ impl Signals {
     }
 }
 
+/// How `config` has the worker of `serve` run; what in it was not understood goes to the
+/// log, as there is no screen to say it on.
+///
+/// No back-pagination queue, so no search history and no backfills of every room: `serve`
+/// reads, waits and sends in the rooms it is bound to, and never searches. The setting
+/// `remove_picture_metadata` holds for every picture a client sends, and nothing a client
+/// can say changes it.
+pub(crate) fn worker_options(config: &Config) -> WorkerOptions {
+    if let Some(notice) = config.ignored_notice() {
+        // Our own setting names, nothing of the user's.
+        tracing::warn!("{notice}");
+    }
+    WorkerOptions::serve(config.secret_store, config.picture_metadata())
+}
+
 /// `matrix-rat serve`, from the start of the worker to its end. The profile's lock is
 /// held and logging is running. Says one line on stderr when the socket is open.
-/// `metadata` is the setting `remove_picture_metadata`: for as long as it runs, and
-/// nothing a client can say changes it.
-pub async fn run(
-    paths: &Paths,
-    secret_store: SecretStoreMode,
-    metadata: Metadata,
-) -> anyhow::Result<()> {
+/// `config` counts as it is now, for as long as it runs.
+pub async fn run(paths: &Paths, config: &Config) -> anyhow::Result<()> {
     let mut signals = Signals::new()?;
     let limits = Limits::default();
-    // No back-pagination queue, so no search history and no backfills of every room:
-    // `serve` reads, waits and sends in the rooms it is bound to, and never searches.
-    let options = WorkerOptions::serve(secret_store, metadata);
-    let (matrix, events) = crate::matrix::spawn_with(paths.clone(), options);
+    let (matrix, events) = crate::matrix::spawn_with(paths.clone(), worker_options(config));
     let socket = paths.agent_socket();
     let starting = Served::begin(matrix.clone(), events, &socket, limits);
     let started = tokio::select! {

@@ -11753,6 +11753,41 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// How `serve` runs on a configuration whose value for the metadata of pictures is not
+    /// understood, beside another such key: it removes it, and the log says so without the
+    /// values.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn serve_removes_picture_metadata_where_the_value_is_not_understood() {
+        use crate::agent::serve::worker_options;
+        use crate::config::Config;
+
+        let options = |source: &str| {
+            let config = Config::parse(source).unwrap();
+            let log = ThreadLog::start();
+            (worker_options(&config), log.text())
+        };
+        let (wrong, log) = options("remove_picture_metadata = \"yes\"\nmouse = \"maybe\"");
+        assert_eq!(
+            wrong,
+            WorkerOptions::serve(Config::default().secret_store, Metadata::Remove)
+        );
+        assert!(
+            log.contains("but `remove_picture_metadata` counts as on") && log.contains("`mouse`"),
+            "{log}"
+        );
+        assert!(!log.contains("yes") && !log.contains("maybe"), "{log}");
+        for (source, metadata) in [
+            ("remove_picture_metadata = true", Metadata::Remove),
+            ("remove_picture_metadata = false", Metadata::Keep),
+            ("", Metadata::Keep),
+        ] {
+            let (right, log) = options(source);
+            assert_eq!(right.metadata, metadata, "{source}");
+            assert!(log.is_empty(), "{log}");
+        }
+    }
+
     /// `serve`'s worker holds the clients of the agent channel to the setting it was
     /// started with: a picture that cannot be cleaned does not go, whatever it is called,
     /// and the client hears why; no command of its says otherwise.

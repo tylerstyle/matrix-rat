@@ -533,10 +533,11 @@ Everything is optional. The settings menu (`F2`) covers the common choices and w
 them into `~/.config/matrix-rat/config.toml`, keeping your comments; a few settings
 exist only in that file (marked below). If `config.toml` is a link (home-manager's, say),
 the file it points to is written and the link stays; where that file cannot be written,
-a change made in the menu lasts until you quit, and the app says so. A setting whose value is not understood keeps
-its default and is named when the app starts; the rest of the file still counts. Only a
-file that is not valid TOML at all stops the start; the browser app sets such settings
-aside in its storage instead, says so, and starts with the defaults.
+a change made in the menu lasts until you quit, and the app says so. A setting whose
+value is not understood keeps its default (only `remove_picture_metadata` counts as on)
+and is named when the app starts; the rest of the file still counts. Only a file that is
+not valid TOML at all stops the start; the browser app sets such settings aside in its
+storage instead, says so, and starts with the defaults.
 
 ### Themes
 
@@ -627,7 +628,7 @@ Setting `preset = "vim"` keeps the default keys and adds:
 | `rooms_bar` | `true` (default): while the room list is out of sight (put away with `Ctrl-B`, or a chat is open in a window below 60 columns), a line above the chat with **☰ Rooms** and the rooms that have new notifications. `false` (or "Rooms bar" in the settings): no such line, the chat has it |
 | `esc_closes_chat` | `true` (default): `Esc` in the composer, with no reply, edit or thread left to step back from, closes the chat and goes to the room list. `false`: `Esc` stops at the composer |
 | `read_receipts`, `read_markers`, `typing_notices` | what others see of you, and what you see of them |
-| `remove_picture_metadata` | `false` (default). `true`: the pictures you send go without their metadata (the place, the time, the camera, comments), and a picture it cannot be removed from is not sent. **Not videos and other files**, see Good to know. Also **Remove picture metadata** in the settings (in the browser too) and the command palette; `matrix-rat serve` goes by it as well, as it was when `serve` started |
+| `remove_picture_metadata` | `false` (default). `true`: the pictures you send go without their metadata (the place, the time, the camera, comments), and a picture it cannot be removed from is not sent. **Not videos and other files**, see Good to know. Also **Remove picture metadata** in the settings (in the browser too) and the command palette; `matrix-rat serve` goes by it as well, as it was when `serve` started. A value that is neither `true` nor `false` counts as `true` |
 | `search_history` | `true` (default): once a session, shortly after the start, three months of every room's messages are fetched in the background, so that `Ctrl-G` finds them; it costs data and disk (see Good to know). `false` (or "Search history" in the settings): search finds what was loaded while you used matrix-rat |
 | `notifications` | on or off in the menu; in the file also `"desktop"` or `"terminal"` instead of `"auto"` |
 | `download_dir` | where `s` saves attachments. A file appears there under its name only once it is complete; the hidden `.matrix-rat-….part` file it is written into first is removed at the next start if matrix-rat was killed meanwhile |
@@ -1139,9 +1140,10 @@ There is no command that lists or removes profiles; a profile is its two folders
   JPEG XL, SVG, a camera's raw file) or a damaged one is **not sent**: you are told, and the
   files and your text stay in the message box; in the browser that is so for pictures over
   20 MB too. (Of more than 20 MB of files at once the browser reads the later ones only when
-  their turn comes: a damaged picture among those shows in the chat as not sent.) It holds for all the ways a picture of yours goes out: attached, dropped or
-  pasted, as your profile picture or a room's, and what agents and scripts send through
-  `matrix-rat serve` (which reads the setting when it starts).
+  their turn comes: a damaged picture among those shows in the chat as not sent.) It holds
+  for all the ways a picture of yours goes out: attached, dropped or pasted, as your profile
+  picture or a room's, and what agents and scripts send through `matrix-rat serve` (which
+  reads the setting when it starts).
   What it does **not** cover: videos, which can hold the place too, and all other files (a
   PDF, a document or an archive with photos in it); the name of a file; what is to be seen
   in the picture; and forwarding, which passes on the picture as it is in the room, one that

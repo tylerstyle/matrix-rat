@@ -1259,11 +1259,18 @@ fn keys_and_config(facts: &Facts) -> Section {
     } else if facts.ignored_settings.is_empty() {
         fine("Settings in the config", "all understood")
     } else {
+        let on = |name: &String| name == crate::config::REMOVE_PICTURE_METADATA;
         with(
             "Settings in the config",
             format!("not understood: {}", facts.ignored_settings.join(", ")),
             Level::Missing,
-            "they keep their defaults",
+            if facts.ignored_settings.iter().all(on) {
+                "it counts as on"
+            } else if facts.ignored_settings.iter().any(on) {
+                "they keep their defaults, but remove_picture_metadata counts as on"
+            } else {
+                "they keep their defaults"
+            },
         )
     });
     Section {
@@ -1767,6 +1774,26 @@ mod tests {
             report
                 .as_text()
                 .contains("! Settings in the config: not understood: mouse")
+        );
+        // What a wrong value does is said, also of the one setting that is on then.
+        let hint = |settings: &[&str]| {
+            let mut facts = kitty_desktop();
+            facts.ignored_settings = settings.iter().map(|&name| name.to_owned()).collect();
+            line(&Report::new(&facts), "Settings in the config")
+                .hint
+                .clone()
+        };
+        assert_eq!(
+            hint(&["mouse"]).as_deref(),
+            Some("they keep their defaults")
+        );
+        assert_eq!(
+            hint(&["remove_picture_metadata"]).as_deref(),
+            Some("it counts as on")
+        );
+        assert_eq!(
+            hint(&["mouse", "remove_picture_metadata"]).as_deref(),
+            Some("they keep their defaults, but remove_picture_metadata counts as on")
         );
         // X11 only, with its tool.
         facts.wayland = false;
