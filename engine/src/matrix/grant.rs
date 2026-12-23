@@ -976,12 +976,22 @@ mod on_a_server {
                 {
                     let to = attribute(link, "href").expect("where the link goes");
                     at = at.join(&to).expect("an address");
+                } else if let Some(to) = refreshed(&page) {
+                    at = at.join(&to).expect("an address");
                 } else {
                     return page;
                 }
             }
             panic!("the login pages go round in circles, last at {}", at.path());
         }
+    }
+
+    /// Where the page goes by itself: back to an app on this machine.
+    fn refreshed(page: &str) -> Option<String> {
+        tags(page, "meta")
+            .find(|tag| attribute(tag, "http-equiv").as_deref() == Some("refresh"))
+            .and_then(|tag| attribute(tag, "content"))
+            .and_then(|content| Some(content.split_once("URL=")?.1.to_owned()))
     }
 
     /// The opening tags of that name, up to their `>`.
@@ -1103,6 +1113,13 @@ mod on_a_server {
             filled_in("<h1>Device approved</h1>", "alice", "secret"),
             None
         );
+        let back = r#"<head><meta charset="UTF-8">
+            <meta http-equiv="refresh" content="0; URL=http://127.0.0.1:2099/?code=a&amp;state=b">"#;
+        assert_eq!(
+            refreshed(back).as_deref(),
+            Some("http://127.0.0.1:2099/?code=a&state=b")
+        );
+        assert_eq!(refreshed(login), None);
     }
 
     /// Whether the server logs in by the browser; says so if not.
@@ -1194,6 +1211,44 @@ mod on_a_server {
             Ok(Some(Shows::Digits(digits))) => digits,
             other => panic!("no digits on the phone: {other:?}"),
         }
+    }
+
+    /// A login by the browser is still one after a restart of the app: its tokens are
+    /// renewed at the account service, and it can add a device. (Up to 1.8 it was saved as
+    /// a login with a password.)
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver"]
+    async fn a_login_by_the_browser_is_still_one_after_a_restart() {
+        trace();
+        if !offers_oauth().await {
+            return;
+        }
+        let (_, _, root, mut a, mut events) = by_the_browser("ratoauth").await;
+        for run in ["the first run", "after a restart"] {
+            if run == "after a restart" {
+                a.send(MatrixCmd::Shutdown);
+                while events.recv().await.is_some() {}
+                let (again, new_events) = spawn(worker_paths(&root, "a"));
+                (a, events) = (again, new_events);
+                wait_for(
+                    &mut events,
+                    "the session",
+                    |e| matches!(e, MatrixEvent::Security(s) if s.identity != Identity::Unknown),
+                )
+                .await;
+            }
+            a.send(MatrixCmd::Devices(DevicesCmd::GrantSupport { request: 1 }));
+            wait_for(&mut events, "what the server offers", |e| match e {
+                MatrixEvent::Devices(DevicesEvent::GrantSupport { support, .. }) => {
+                    assert_eq!(*support, GrantSupport::Offered, "{run}");
+                    true
+                }
+                _ => false,
+            })
+            .await;
+        }
+        log_out(a, events).await;
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// The whole way: this device logged in by the browser; a new one scans the code, is
