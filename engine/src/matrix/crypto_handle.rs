@@ -177,7 +177,7 @@ pub(super) mod tests {
     use matrix_sdk::ruma::events::MessageLikeEventContent;
     use matrix_sdk::ruma::events::key::verification::VerificationMethod;
     use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
-    use matrix_sdk::ruma::{EventId, TransactionId, device_id, room_id, user_id};
+    use matrix_sdk::ruma::{EventId, device_id, room_id, user_id};
     use matrix_sdk_base::crypto::types::requests::{
         AnyIncomingResponse, AnyOutgoingRequest, OutgoingVerificationRequest, RoomMessageRequest,
     };
@@ -466,6 +466,6 @@ pub(super) mod tests {
         assert_eq!(event.content.relates_to.event_id, FLOW);
         assert_eq!((&*event.sender, &*event.room_id), (user, room()));
         // An id that is none makes no message.
-        assert!(done(room(), user, &TransactionId::new().to_string()).is_none());
+        assert!(done(room(), user, "no event").is_none());
     }
 }
