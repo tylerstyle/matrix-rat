@@ -3634,25 +3634,25 @@ if (part("field")) {
   await phone.cmd("Input.insertText", { text: "zzzz-none" });
   await sleep(80);
   await phone.eval(`(() => {
-    const ta = document.getElementById('field-text');
-    ta.dispatchEvent(new InputEvent('beforeinput', { inputType: 'insertLineBreak', cancelable: true, bubbles: true }));
+    const line = document.getElementById('field-line');
+    line.dispatchEvent(new InputEvent('beforeinput', { inputType: 'insertLineBreak', cancelable: true, bubbles: true }));
     return true;
   })()`);
   await sleep(80);
   const stillInPalette = (await phone.text()).includes("Command palette");
   // Clear back to "help" -> beforeinput(insertLineBreak) runs Help.
   await phone.eval(`(() => {
-    const ta = document.getElementById('field-text');
-    ta.value = 'help';
-    ta.setSelectionRange(4, 4);
-    ta.dispatchEvent(new Event('input', { bubbles: true }));
+    const line = document.getElementById('field-line');
+    line.value = 'help';
+    line.setSelectionRange(4, 4);
+    line.dispatchEvent(new Event('input', { bubbles: true }));
     return true;
   })()`);
   await sleep(80);
   const lineBreakPrevented = await phone.eval(`(() => {
-    const ta = document.getElementById('field-text');
+    const line = document.getElementById('field-line');
     const ev = new InputEvent('beforeinput', { inputType: 'insertLineBreak', cancelable: true, bubbles: true });
-    ta.dispatchEvent(ev);
+    line.dispatchEvent(ev);
     return ev.defaultPrevented;
   })()`);
   const helpFromPalette = await phone.waitText("This help", 5000);
@@ -3661,7 +3661,10 @@ if (part("field")) {
   ok("beforeinput joins grid Ctrl latch: opens palette keeping key bar above 3 Message (overlay aligned), unmatched Enter stays in palette, Enter runs Help",
     latchBefore.ctrl?.state === "latched" && latchPrevented === true && paletteOpened &&
     paletteRectErr < 1.5 &&
-    paletteField.ta?.placeholder === "Find a command" && paletteField.ta?.enterHint === "go" &&
+    paletteField.activeId === "field-line" &&
+    paletteField.mountedCount === 1 && paletteField.ta === null && paletteField.sec === null &&
+    paletteField.line?.type === "search" && paletteField.line?.inputMode === "search" &&
+    paletteField.line?.placeholder === "Find a command" && paletteField.line?.enterHint === "go" &&
     paletteKb.aboveComposer && paletteKb.heightRows === 3 &&
     (paletteKb.paste?.label === "Pst" || paletteKb.paste?.label === "Paste") &&
     paletteKb.paste?.enabled === true && paletteKb.pasteGap >= 1 &&
@@ -3704,10 +3707,10 @@ if (part("field")) {
     `kbRow=${palShrunk.kb.row}/${palShrunk.kb.rows}, msgRow=${palShrunk.borderInfo?.msgRow}, composerRow=${palShrunk.kb.composerRow}, bot=${JSON.stringify(palShrunk.borderInfo?.botRow)}`);
   // From the Command palette, open Create-room dialog ("Create a room…").
   await phone.eval(`(() => {
-    const ta = document.getElementById('field-text');
-    ta.value = 'create a room';
-    ta.setSelectionRange(ta.value.length, ta.value.length);
-    ta.dispatchEvent(new Event('input', { bubbles: true }));
+    const line = document.getElementById('field-line');
+    line.value = 'create a room';
+    line.setSelectionRange(line.value.length, line.value.length);
+    line.dispatchEvent(new Event('input', { bubbles: true }));
     return true;
   })()`);
   await phone.waitText("Create a room…", 5000);
