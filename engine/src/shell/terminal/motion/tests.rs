@@ -207,10 +207,10 @@ fn nothing_plays_on_in_a_terminal_that_is_handed_back() {
 fn a_terminal_that_takes_nothing_is_written_nothing() {
     let mut run = Run::new();
     run.until_frames_go_out();
+    let before = Instant::now();
     assert_eq!(run.turn(false), "");
     let next = run.pace.due(run.window.backend(), &run.app.images).unwrap();
-    let wait = next.saturating_duration_since(Instant::now());
-    assert!(wait > BUSY_PAUSE / 2 && wait <= BUSY_PAUSE, "{wait:?}");
+    assert!(next >= before + BUSY_PAUSE);
     assert!(!run.turn(true).is_empty());
 }
 

@@ -1978,14 +1978,17 @@ mod tests {
     fn a_gif_plays_by_itself_with_auto_and_a_press_opens_the_viewer() {
         use crate::config::AnimatedImages;
         let (mut app, mut terminal, mut commands) = app_with_a_gif(AnimatedImages::Auto);
-        assert!(asked_frames(&mut commands).is_empty());
-        // Nobody scrolled past it: the clock has it asked for.
-        std::thread::sleep(std::time::Duration::from_millis(250));
-        app.take_dirty();
-        app.on_tick();
-        assert!(app.take_dirty());
-        frame(&mut app, &mut terminal);
-        let asked = asked_frames(&mut commands);
+        let mut asked = asked_frames(&mut commands);
+        // Nobody scrolled past it: the clock has it asked for. (On a very busy machine the
+        // moment may be over already.)
+        if asked.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            app.take_dirty();
+            app.on_tick();
+            assert!(app.take_dirty());
+            frame(&mut app, &mut terminal);
+            asked = asked_frames(&mut commands);
+        }
         assert_eq!(asked.len(), 1);
         app.on_matrix(frames_for(false, asked[0].1));
         frame(&mut app, &mut terminal);

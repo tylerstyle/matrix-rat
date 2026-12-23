@@ -58,7 +58,8 @@ impl Pace {
         let most = if self.ssh { SSH_TURN_BYTES } else { TURN_BYTES };
         let mut sent = 0;
         let mut busy = false;
-        while sent < most && begun.elapsed() < TURN_TIME {
+        // One piece at least, however busy the machine is: each turn gets on.
+        while sent == 0 || sent < most && begun.elapsed() < TURN_TIME {
             if !backend.frame_open() {
                 let Some(frame) = images.next_frame_of_motion() else {
                     break;
