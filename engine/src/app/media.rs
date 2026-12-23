@@ -2671,6 +2671,7 @@ mod tests {
             size: Some(2_200_000),
             mime: mime.map(str::to_owned),
             sticker: false,
+            blurhash: None,
         };
         let app_on_platform = |platform: crate::platform::Platform, messages: Vec<Message>| {
             let mut app = App::demo();

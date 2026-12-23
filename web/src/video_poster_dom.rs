@@ -17,7 +17,7 @@ use std::rc::Rc;
 
 use js_sys::{Function, Object, Promise, Reflect, Uint8Array};
 use matrix_rat_engine::engine::{
-    Instant, MAX_VIDEO_THUMBNAIL_BYTES, VideoMeta, sleep_until, timeout,
+    BlurHash, Instant, MAX_VIDEO_THUMBNAIL_BYTES, VideoMeta, sleep_until, timeout,
 };
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
@@ -245,7 +245,7 @@ pub(crate) async fn extract(file: &File) -> Option<VideoMeta> {
     let size = video_poster::poster_size(raw_w, raw_h)?;
     let raw_duration = video.duration();
 
-    let jpeg_bytes = poster_frame(
+    let poster = poster_frame(
         &document,
         &video,
         &mut cleanup,
@@ -258,7 +258,7 @@ pub(crate) async fn extract(file: &File) -> Option<VideoMeta> {
     // `<canvas>` dimensions, and revokes the `blob:` URL.
     drop(cleanup);
 
-    video_poster::build_video_meta(raw_w, raw_h, raw_duration, jpeg_bytes)
+    video_poster::build_video_meta(raw_w, raw_h, raw_duration, poster)
 }
 
 /// A method of `video` by name, where the browser has it.
@@ -372,9 +372,9 @@ fn take_frame(
 }
 
 /// Seeks a frame of the loaded `video`, draws it at `size` on an off-screen `<canvas>`
-/// (handed to `cleanup`) and encodes it as JPEG, all before `deadline`; `None` on any
-/// failure, and when no frame with a picture came in time (a black poster is worse than
-/// none).
+/// (handed to `cleanup`) and encodes it as JPEG, with its blurred preview, all before
+/// `deadline`; `None` on any failure, and when no frame with a picture came in time (a
+/// black poster is worse than none).
 ///
 /// A browser may have no paintable frame yet after `seeked`: iOS Safari for a video
 /// that never played (always), Chrome on Android now and then. So the frame is checked,
@@ -387,7 +387,7 @@ async fn poster_frame(
     (thumb_w, thumb_h): (u32, u32),
     raw_duration: f64,
     deadline: Instant,
-) -> Option<Vec<u8>> {
+) -> Option<(Vec<u8>, Option<BlurHash>)> {
     // Frames are tried until the encode's reserve begins.
     let frames_until = deadline.checked_sub(ENCODE_RESERVE).unwrap_or(deadline);
 
@@ -478,5 +478,7 @@ async fn poster_frame(
     if !found {
         return None;
     }
-    canvas_to_jpeg(&canvas, deadline).await
+    let blurhash = crate::picture_small_dom::blurhash(&canvas);
+    let jpeg = canvas_to_jpeg(&canvas, deadline).await?;
+    Some((jpeg, blurhash))
 }

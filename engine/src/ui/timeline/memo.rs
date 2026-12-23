@@ -800,6 +800,7 @@ fn hash_image(image: &ImageInfo, h: &mut impl Hasher) {
         size,
         mime,
         sticker,
+        blurhash,
     } = image;
     key.hash(h);
     mime.hash(h);
@@ -824,6 +825,7 @@ fn hash_image(image: &ImageInfo, h: &mut impl Hasher) {
     dimensions.hash(h);
     size.hash(h);
     sticker.hash(h);
+    blurhash.hash(h);
 }
 
 fn hash_file(file: &Attachment, h: &mut impl Hasher) {

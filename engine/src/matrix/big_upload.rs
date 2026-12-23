@@ -1100,6 +1100,7 @@ fn message_type(
         if let Some(picture) = &big.picture {
             info.width = Some(picture.width.into());
             info.height = Some(picture.height.into());
+            info.blurhash = super::upload::blurhash_text(&picture.blurhash);
         }
         info.thumbnail_source = thumbnail_source;
         info.thumbnail_info = thumbnail_info;
@@ -1119,6 +1120,7 @@ fn message_type(
                 info.width = Some(video.width.into());
                 info.height = Some(video.height.into());
                 info.duration = video.duration;
+                info.blurhash = super::upload::blurhash_text(&video.blurhash);
             }
             info.thumbnail_source = thumbnail_source;
             info.thumbnail_info = thumbnail_info;
@@ -1656,6 +1658,7 @@ mod tests {
             mime: "image/png",
             width: 320,
             height: 240,
+            blurhash: crate::images::BlurHash::parse("LlMF%n00%#MwS|WCWEM{R*bbWBbH"),
         };
         let file = PickedFile::from_bytes("photo.png", "image/png", full.clone()).with_small(small);
         let mut io = FakeIo::of(&full);
@@ -1669,6 +1672,7 @@ mod tests {
             pic.thumbnail.as_ref().map(|t| (t.width, t.height, t.mime)),
             Some((320, 240, "image/png"))
         );
+        assert!(pic.blurhash.is_some());
     }
 
     #[test]
@@ -1786,6 +1790,7 @@ mod tests {
             height: 568,
             mime: "image/jpeg",
             bytes: [0xff, 0xd8, 0xff, 0xe0, 1, 2, 3].as_slice().into(),
+            blurhash: None,
         };
         let given = picked("IMG_0043.MOV", "video/quicktime", &file).with_video(VideoMeta {
             width: 720,
@@ -2421,6 +2426,8 @@ mod tests {
     /// video's size, length and poster. A big picture goes as a file.
     #[test]
     fn the_message_about_a_big_file_says_what_the_sdks_would() {
+        use crate::images::BlurHash;
+
         let source = MediaSource::Plain(OwnedMxcUri::from("mxc://example.org/big"));
         let video = BigFile {
             name: "clip.mp4".into(),
@@ -2432,6 +2439,7 @@ mod tests {
                 height: 1080,
                 duration: Some(std::time::Duration::from_secs(90)),
                 thumbnail: None,
+                blurhash: BlurHash::parse("LEHV6nWB2yk8pyo0adR*.7kCMdnj"),
             }),
             rewritten: false,
         };
@@ -2466,6 +2474,10 @@ mod tests {
         );
         assert_eq!(sent["info"]["duration"], 90_000);
         assert_eq!(sent["info"]["thumbnail_url"], "mxc://example.org/poster");
+        assert_eq!(
+            sent["info"]["xyz.amorgan.blurhash"],
+            "LEHV6nWB2yk8pyo0adR*.7kCMdnj"
+        );
 
         let mut file = video;
         file.name = "huge.png".into();
@@ -2476,6 +2488,7 @@ mod tests {
         assert_eq!(sent["body"], "huge.png");
         assert!(sent.get("filename").is_none());
         assert_eq!(sent["info"]["mimetype"], "image/png");
+        assert!(sent["info"].get("xyz.amorgan.blurhash").is_none());
 
         // A <= BIG_FILE photo spilled into big_upload keeps `m.image` with dimensions and thumbnail.
         let spilled_photo = BigFile {
@@ -2486,6 +2499,7 @@ mod tests {
                 width: 1600,
                 height: 1200,
                 thumbnail: None,
+                blurhash: BlurHash::parse("LlMF%n00%#MwS|WCWEM{R*bbWBbH"),
             }),
             video: None,
             rewritten: false,
@@ -2509,6 +2523,10 @@ mod tests {
             (1600.into(), 1200.into())
         );
         assert_eq!(sent["info"]["thumbnail_url"], "mxc://example.org/small");
+        assert_eq!(
+            sent["info"]["xyz.amorgan.blurhash"],
+            "LlMF%n00%#MwS|WCWEM{R*bbWBbH"
+        );
 
         file.mime = "audio/flac".into();
         let sent = json(message_type(&file, 60_000_000, source, None, None));

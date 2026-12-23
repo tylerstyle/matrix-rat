@@ -89,6 +89,8 @@ for target in $targets; do
     highlight) timeout=5 max_len=16384 ;;
     syntax_pack) timeout=5 max_len=65536 ;;
     addresses) timeout=2 max_len=4096 ;;
+    # A string of at most 166 characters, and a small picture.
+    blurhash) timeout=2 max_len=4096 ;;
     keys | osc11) timeout=2 max_len=256 ;;
     *) timeout=2 max_len=65536 ;;
   esac

@@ -26,7 +26,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::complete::{MentionKind, MentionMark};
 use crate::format::Outgoing;
-use crate::images::{DecodeLimits, decode_with_limits};
+use crate::images::{BlurHash, DecodeLimits, decode_with_limits};
 use crate::matrix::fuzzing as worker;
 use crate::model::{ImageInfo, Message};
 use crate::rich::{Rich, WrappedRow};
@@ -42,6 +42,7 @@ pub const TARGETS: &[(&str, Check)] = &[
     ("text", text),
     ("format", format),
     ("images", images),
+    ("blurhash", blurhash),
     ("highlight", highlight),
     ("syntax_pack", syntax_pack),
     ("addresses", addresses),
@@ -518,6 +519,64 @@ fn decoded(bytes: &[u8], max: (u32, u32)) {
             "a picture of {w}x{h} pixels decoded for {}x{}",
             max.0,
             max.1
+        );
+    }
+}
+
+/// F15: the blurred preview a sender puts with a picture: what passes is as long as its
+/// first character says, and decodes at every size to opaque pixels, no more of them
+/// than asked. After a NUL byte, a picture (its width, then its RGBA pixels) of which one
+/// is made, as for a picture we send.
+pub fn blurhash(data: &[u8]) {
+    let (text, picture) = match data.iter().position(|byte| *byte == 0) {
+        Some(at) => (&data[..at], &data[at + 1..]),
+        None => (data, &[][..]),
+    };
+    if let Some(hash) = text_of(text).and_then(BlurHash::parse) {
+        assert_eq!(
+            hash.as_str().as_bytes(),
+            text,
+            "another string than was given"
+        );
+        check_blurhash(&hash);
+    }
+    let Some((&width, pixels)) = picture.split_first() else {
+        return;
+    };
+    let width = usize::from(width);
+    let Some(height) = pixels.len().checked_div(width * 4) else {
+        return;
+    };
+    let pixels = pixels[..width * height * 4].to_vec();
+    match BlurHash::of_rgba(width as u32, height as u32, pixels) {
+        Some(hash) => {
+            assert_eq!(
+                hash.as_str().len(),
+                4 + 2 * 12,
+                "a picture of ours with other than 12 waves"
+            );
+            check_blurhash(&hash);
+        }
+        None => assert!(height == 0, "a picture without a blurred preview"),
+    }
+}
+
+#[track_caller]
+fn check_blurhash(hash: &BlurHash) {
+    assert!(
+        hash.as_str().is_ascii() && (6..=166).contains(&hash.as_str().len()),
+        "a blurred preview of no such length"
+    );
+    for (width, height) in [(0, 0), (1, 1), (3, 32), (32, 24), (u32::MAX, u32::MAX)] {
+        let image = hash.decode(width, height);
+        assert_eq!(
+            image.dimensions(),
+            (width.clamp(1, 32), height.clamp(1, 32)),
+            "a preview of another size"
+        );
+        assert!(
+            image.pixels().all(|pixel| pixel.0[3] == 255),
+            "a preview one can see through"
         );
     }
 }
@@ -1079,6 +1138,12 @@ fn check_image(image: &ImageInfo) {
     }
     if let Some((w, h)) = image.dimensions {
         assert!(w > 0 && h > 0, "a picture without pixels");
+    }
+    if let Some(hash) = &image.blurhash {
+        assert!(
+            BlurHash::parse(hash.as_str()).as_ref() == Some(hash),
+            "a blurred preview that is none"
+        );
     }
 }
 

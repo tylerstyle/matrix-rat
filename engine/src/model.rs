@@ -4,6 +4,8 @@
 use std::collections::HashMap;
 use std::fmt;
 
+use crate::images::BlurHash;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RoomKind {
     Invite,
@@ -756,9 +758,14 @@ pub struct ImageInfo {
     pub mime: Option<String>,
     /// Whether this picture is an `m.sticker` (small size, no caption line).
     pub sticker: bool,
+    /// A blurred preview of it, as the sender made it: drawn in its place until the
+    /// picture is there. On the message rather than in the image cache, so it is still
+    /// here after the cache let go of the picture.
+    pub blurhash: Option<BlurHash>,
 }
 
-/// Hand-written: its address, its name, its mime type and the caption stay out of logs.
+/// Hand-written: its address, its name, its mime type, its preview and the caption stay
+/// out of logs.
 impl fmt::Debug for ImageInfo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ImageInfo")
@@ -768,6 +775,7 @@ impl fmt::Debug for ImageInfo {
             .field("size", &self.size)
             .field("mime", &self.mime.is_some())
             .field("sticker", &self.sticker)
+            .field("blurhash", &self.blurhash.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -1727,6 +1735,7 @@ pub fn demo_rooms() -> Vec<Room> {
         size: None,
         mime: Some("image/png".into()),
         sticker: false,
+        blurhash: None,
     });
 
     let mut welcome = room(
