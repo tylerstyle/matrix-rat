@@ -368,6 +368,8 @@ pub struct Asked {
     pub graphics: crate::images::Graphics,
     /// Text can be drawn larger.
     pub text_sizing: bool,
+    /// It named itself as one that does not draw kitty pictures right.
+    pub placeholders_broken: bool,
 }
 
 /// For `matrix-rat doctor`: asks the terminal what the app asks it at start, with the
@@ -386,6 +388,7 @@ pub fn ask_for_doctor(images: crate::config::ImageMode) -> Result<Asked> {
         keyboard_enhanced,
         graphics,
         text_sizing: reply.is_some_and(|r| r.text_sizing),
+        placeholders_broken: reply.is_some_and(|r| r.placeholders_broken),
     })
 }
 
@@ -1440,6 +1443,7 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
         guard.set_keyboard_enhanced(term_reply.is_some_and(|r| r.keyboard_enhanced));
         let initial_scheme = crate::portal::resolve_initial_scheme(portal_scheme, term_reply);
         let text_sizing = term_reply.is_some_and(|r| r.text_sizing);
+        let placeholders_broken = term_reply.is_some_and(|r| r.placeholders_broken);
         let terminal = guard.activate()?;
         // Without these, a kill or a closed terminal window would skip all cleanup.
         let sigterm = signal(SignalKind::terminate())?;
@@ -1450,6 +1454,7 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
             terminal,
             graphics,
             text_sizing,
+            placeholders_broken,
             initial_scheme,
             scheme_watch,
             sigterm,
@@ -1464,6 +1469,7 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
         mut terminal,
         graphics,
         text_sizing,
+        placeholders_broken,
         initial_scheme,
         mut scheme_watch,
         mut sigterm,
@@ -1490,6 +1496,7 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
     // As the terminal answered before the event stream existed: never asked again.
     app.set_keyboard_enhanced(guard.keyboard_enhanced());
     app.set_text_sizing(text_sizing);
+    app.set_placeholders_broken(placeholders_broken);
     // Offload `/upload` completion/stat, avatar preparation, and key export/import stat
     // checks onto FsRunner's bounded detached threads so a hung mount (NFS/SSHFS/FUSE)
     // cannot freeze the UI thread or starve Tokio's blocking pool.

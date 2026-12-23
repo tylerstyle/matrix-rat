@@ -1846,6 +1846,12 @@ impl App {
         self.found.text_sizing = Some(sizing);
     }
 
+    /// Whether the terminal named itself, at start, as one that does not draw kitty
+    /// pictures right, for the doctor's report.
+    pub fn set_placeholders_broken(&mut self, broken: bool) {
+        self.found.placeholders_broken = broken;
+    }
+
     /// Sets the sanitized optional preview commit hash (trimmed, ASCII
     /// alphanumeric/`-`/`_`/`.` only, capped at 32 chars) shown in Help and Doctor.
     pub fn set_preview_commit(&mut self, commit: Option<&str>) {

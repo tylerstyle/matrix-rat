@@ -17,14 +17,15 @@ use std::time::Duration;
 use crate::theme::ColorScheme;
 use crate::time::Instant;
 
-/// Seven questions in one write:
+/// Eight questions in one write:
 /// - the kitty graphics protocol, by asking it to check a one-pixel picture (`i=31`);
 /// - the same with a compressed pixel (`i=32`), for compressed transmissions;
 /// - whether pictures can have more than one frame: a one-pixel picture is stored
 ///   (`i=77`, nothing is drawn), a second frame added to it, and both taken away again;
 /// - the kitty keyboard protocol (`CSI ? u`);
 /// - the size of a cell in pixels (`CSI 16 t`);
-/// - the terminal's background colour (`OSC 11`).
+/// - the terminal's background colour (`OSC 11`);
+/// - its name (`CSI > q`), as two are known to do less than they answer.
 ///
 /// The device attributes request (`CSI c`) comes last because every terminal answers
 /// it: its reply means the others have been answered or ignored.
@@ -33,7 +34,7 @@ const QUERY: &[u8] = b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\
 \x1b_Ga=t,i=77,f=24,s=1,v=1,t=d;AAAA\x1b\\\
 \x1b_Ga=f,i=77,f=24,s=1,v=1,t=d,z=100;AAAA\x1b\\\
 \x1b_Ga=d,d=I,i=77\x1b\\\
-\x1b[?u\x1b[16t\x1b]11;?\x1b\\\x1b[c";
+\x1b[?u\x1b[16t\x1b]11;?\x1b\\\x1b[>q\x1b[c";
 
 /// Same graphics + keyboard + cell probe without appearance queries, when the desktop
 /// portal already supplied an initial dark/light preference.
@@ -42,7 +43,7 @@ const GRAPHICS_QUERY: &[u8] = b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\
 \x1b_Ga=t,i=77,f=24,s=1,v=1,t=d;AAAA\x1b\\\
 \x1b_Ga=f,i=77,f=24,s=1,v=1,t=d,z=100;AAAA\x1b\\\
 \x1b_Ga=d,d=I,i=77\x1b\\\
-\x1b[?u\x1b[16t\x1b[c";
+\x1b[?u\x1b[16t\x1b[>q\x1b[c";
 
 /// Keyboard + appearance probe when graphics detection is skipped (disabled, half
 /// blocks, or inside a multiplexer where kitty APC probes are not used).
@@ -71,6 +72,12 @@ const LAST: &[u8] = b"\x1b[c";
 /// More than any terminal sends in reply; reading stops there.
 const MAX_REPLY: usize = 4096;
 
+/// How the terminals name themselves that answer the questions for pictures and do not
+/// draw them right (see `images::placeholders_broken`).
+const PLACEHOLDERS_BROKEN: [&str; 2] = ["WezTerm", "Konsole"];
+/// More than a name and a version take.
+const LONGEST_NAME: usize = 128;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Reply {
     /// The terminal speaks the kitty graphics protocol.
@@ -81,6 +88,9 @@ pub struct Reply {
     /// answer from any terminal: one that has frames but does not play them has to be
     /// known by its name, see `images::placeholders_broken`.)
     pub animation: bool,
+    /// It named itself, and its kitty placeholders are known not to work. Over SSH its
+    /// variables, which say the same, are missing. Of the name nothing else is kept.
+    pub placeholders_broken: bool,
     /// The terminal answered `CSI ? <flags> u` (kitty keyboard protocol).
     pub keyboard_enhanced: bool,
     /// Width and height of a cell in pixels.
@@ -221,6 +231,7 @@ pub fn parse(bytes: &[u8]) -> Reply {
         compression: text.contains("\x1b_Gi=32;OK"),
         // The picture alone is no answer: a terminal without frames stores that too.
         animation: text.contains("\x1b_Gi=77;OK\x1b\\") && text.contains("\x1b_Gi=77,r=2;OK\x1b\\"),
+        placeholders_broken: names_a_broken_one(&text),
         ..Reply::default()
     };
     // Where the cursor was, each time it was asked for.
@@ -293,6 +304,24 @@ pub fn parse(bytes: &[u8]) -> Reply {
         }
     }
     reply
+}
+
+/// Whether the answer to `CSI > q` (`DCS > | name version ST`) names one of
+/// [`PLACEHOLDERS_BROKEN`]. It is any text at all: it is compared, and that is all.
+fn names_a_broken_one(text: &str) -> bool {
+    let start = "\x1bP>|";
+    text.match_indices(start).any(|(at, _)| {
+        let answer = text.get(at + start.len()..).unwrap_or_default();
+        let Some((name, rest)) = answer.split_once('\x1b') else {
+            return false;
+        };
+        rest.starts_with('\\')
+            && name.len() <= LONGEST_NAME
+            && PLACEHOLDERS_BROKEN.iter().any(|broken| {
+                name.strip_prefix(broken)
+                    .is_some_and(|version| !version.starts_with(char::is_alphanumeric))
+            })
+    })
 }
 
 /// Whether the three answers to [`SIZING_QUERY`] are those of a terminal that draws text
@@ -541,6 +570,91 @@ mod tests {
         }
     }
 
+    /// The two whose pictures come out wrong say who they are, also where their variables do
+    /// not (over SSH). What a name says beyond that is nothing to us.
+    #[test]
+    fn a_terminal_whose_pictures_come_out_wrong_is_known_by_the_name_it_answers() {
+        let broken = |answer: &str| {
+            let reply = parse(format!("\x1b_Gi=31;OK\x1b\\{answer}\x1b[?65;c").as_bytes());
+            assert!(reply.kitty && reply.complete, "{answer:?}");
+            // Nothing of the answer is in what is kept, and logged.
+            assert!(!format!("{reply:?}").contains("erm "), "{reply:?}");
+            reply.placeholders_broken
+        };
+        // As their source code writes it.
+        assert!(broken("\x1bP>|WezTerm 20240203-110809-5046fc22\x1b\\"));
+        assert!(broken("\x1bP>|Konsole 25.08.1\x1b\\"));
+        assert!(broken("x\x1b[A\x1bP>|WezTerm\x1b\\"));
+        // The others, and no answer: as before.
+        for name in [
+            "kitty(0.51.1)",
+            "ghostty 1.4.0",
+            "foot(1.20.2)",
+            "XTerm(397)",
+            "",
+        ] {
+            assert!(!broken(&format!("\x1bP>|{name}\x1b\\")), "{name}");
+        }
+        assert!(!broken(""));
+        // Not the name, but something in it; not the answer; an answer without an end.
+        assert!(!broken("\x1bP>|Ghostty (not WezTerm)\x1b\\"));
+        assert!(!broken("\x1bP>|Konsoles 1\x1b\\"));
+        assert!(!broken("WezTerm 1\x1b\\"));
+        assert!(!broken("\x1bP1$rWezTerm\x1b\\"));
+        assert!(!broken("\x1bP>|WezTerm 1"));
+        assert!(!broken("\x1bP>|WezTerm 1\x1b[0u\x1b_Gi=32;OK\x1b\\"));
+        // Hostile ones: endless, and with letters of more than one byte.
+        let long = "9".repeat(2000);
+        assert!(!broken(&format!("\x1bP>|WezTerm {long}\x1b\\")));
+        assert!(!broken(&"\x1bP>|é".repeat(500)));
+        assert!(!broken("\x1bP>|Wez\u{202e}Term\x1b\\"));
+        // One that prints the question instead of reading it.
+        assert!(!parse(QUERY).placeholders_broken);
+        assert!(!parse(GRAPHICS_QUERY).placeholders_broken);
+    }
+
+    /// WezTerm over SSH, as it would answer: in pieces, wherever they end.
+    #[test]
+    fn the_terminals_name_may_come_in_pieces() {
+        for request in [QUERY, GRAPHICS_QUERY] {
+            let asked = with_sizing(request);
+            let asked = String::from_utf8_lossy(&asked);
+            assert_eq!(asked.matches("\x1b[>q").count(), 1);
+        }
+        // It is about pictures, so it is not asked where they are not.
+        for request in [APPEARANCE_QUERY, KEYBOARD_QUERY] {
+            assert!(!String::from_utf8_lossy(request).contains("\x1b[>q"));
+        }
+        let answer = b"\x1b_Gi=31;OK\x1b\\\x1bP>|WezTerm 20240203\x1b\\\x1b[?65;4;6;18;22c";
+        let end = answer.len() - b"\x1b[?65;4;6;18;22c".len();
+        for cut in 0..answer.len() {
+            let reply = parse(&answer[..cut]);
+            assert!(!reply.complete);
+            assert_eq!(reply.placeholders_broken, cut >= end, "{cut}");
+        }
+        let (ours, theirs) = pty();
+        let terminal = std::thread::spawn(move || {
+            for piece in [
+                &answer[..14],
+                &answer[14..22],
+                &answer[22..end - 1],
+                &answer[end - 1..],
+            ] {
+                write_all(theirs, piece);
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            theirs
+        });
+        let reply = query(ours, ours, Duration::from_secs(5));
+        assert!(reply.complete && reply.kitty && reply.placeholders_broken);
+        let theirs = terminal.join().unwrap();
+        // SAFETY: both were opened by `pty`.
+        unsafe {
+            libc::close(ours);
+            libc::close(theirs);
+        }
+    }
+
     /// What terminals answer to the three questions for the cursor (the first is at the
     /// start of the first row), with the last answer after them.
     #[test]
@@ -756,6 +870,7 @@ mod tests {
                 kitty: true,
                 compression: false,
                 animation: false,
+                placeholders_broken: false,
                 keyboard_enhanced: false,
                 cell: Some((17, 34)),
                 reported_scheme: None,

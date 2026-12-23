@@ -72,6 +72,9 @@ impl Graphics {
     /// `window_cell`: the cell size the system reports, for terminals that do not
     /// answer that part.
     fn from_reply(reply: termquery::Reply, window_cell: Option<(u16, u16)>) -> Self {
+        if reply.placeholders_broken {
+            return Self::halfblocks();
+        }
         match (reply.kitty, reply.cell.or(window_cell)) {
             (true, Some(font)) => Self {
                 protocol: Some(Protocol::Kitty {
@@ -89,7 +92,8 @@ impl Graphics {
 /// WezTerm and Konsole answer the kitty graphics check but do not place pictures
 /// through Unicode placeholders correctly. WezTerm also stores the frames of an animation
 /// without ever playing them, which no question finds out. Neither is asked about
-/// pictures at all.
+/// pictures at all. Over SSH these variables do not come along: there it is the name they
+/// answer that says it ([`termquery::Reply::placeholders_broken`]).
 pub(crate) fn placeholders_broken() -> bool {
     known_broken(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
 }
@@ -161,6 +165,12 @@ mod tests {
             Graphics::from_reply(Reply::default(), Some((7, 14))),
             Graphics::halfblocks()
         );
+        // One that takes all of it and draws it wrong, by the name it answered.
+        let wezterm = Reply {
+            placeholders_broken: true,
+            ..kitty
+        };
+        assert_eq!(Graphics::from_reply(wezterm, None), Graphics::halfblocks());
     }
 
     /// WezTerm would answer the question for frames with OK twice, and play nothing.
