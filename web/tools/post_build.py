@@ -181,21 +181,8 @@ def build_manifest(public_url: str) -> dict[str, object]:
     }
 
 
-def _locked_syntect_version(repo_root: Path) -> str | None:
-    try:
-        lock = tomllib.loads((repo_root / "Cargo.lock").read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError):
-        return None
-    versions = [
-        pkg["version"]
-        for pkg in lock.get("package", [])
-        if pkg.get("name") == "syntect" and isinstance(pkg.get("version"), str)
-    ]
-    return versions[0] if len(versions) == 1 else None
-
-
 def resolve_syntaxes_packdump(repo_root: Path, env: dict[str, str]) -> bytes:
-    """Reads `syntect`'s locked `assets/default_newlines.packdump` without network access."""
+    """Reads the grammars of the vendored `syntect` (engine/vendor/syntect), the ones the terminal app has built in."""
     override = env.get("MATRIX_RAT_SYNTAXES_PACKDUMP", "").strip()
     if override:
         try:
@@ -206,46 +193,7 @@ def resolve_syntaxes_packdump(repo_root: Path, env: dict[str, str]) -> bytes:
             raise PostBuildError("configured syntaxes packdump is empty")
         return data
 
-    # Fast path: locate the exact locked syntect crate directly in CARGO_HOME/registry/src.
-    version = _locked_syntect_version(repo_root)
-    if version:
-        cargo_home = Path(env.get("CARGO_HOME") or (Path.home() / ".cargo"))
-        reg_src = cargo_home / "registry" / "src"
-        if reg_src.is_dir():
-            for idx_dir in sorted(reg_src.iterdir()):
-                pack = idx_dir / f"syntect-{version}" / "assets" / "default_newlines.packdump"
-                if pack.is_file():
-                    data = pack.read_bytes()
-                    if data:
-                        return data
-
-    # Fallback (e.g. vendored offline Nix builds): ask cargo metadata --locked --offline.
-    result = subprocess.run(
-        [
-            "cargo",
-            "metadata",
-            "--format-version",
-            "1",
-            "--locked",
-            "--offline",
-            "--manifest-path",
-            str(repo_root / "Cargo.toml"),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if result.returncode != 0:
-        raise PostBuildError("cargo metadata failed while locating syntect packdump")
-    try:
-        meta = json.loads(result.stdout)
-    except json.JSONDecodeError as exc:
-        raise PostBuildError("cargo metadata output was not valid JSON") from exc
-
-    syntect_pkgs = [p for p in meta.get("packages", []) if p.get("name") == "syntect"]
-    if len(syntect_pkgs) != 1 or not isinstance(syntect_pkgs[0].get("manifest_path"), str):
-        raise PostBuildError("could not resolve unique syntect package from Cargo.lock")
-    pack = Path(syntect_pkgs[0]["manifest_path"]).parent / "assets" / "default_newlines.packdump"
+    pack = repo_root / "engine" / "vendor" / "syntect" / "assets" / "default_newlines.packdump"
     try:
         data = pack.read_bytes()
     except OSError as exc:
