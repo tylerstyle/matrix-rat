@@ -8,7 +8,13 @@
 //! that lives in memory and is gone afterwards; what it finds is compared with our store
 //! and only then saved ([`merged`]).
 //!
-//! What is held in memory meanwhile (the opened device, its keys) goes with [`Drain`].
+//! What is held in memory meanwhile (the opened device, its keys) is given back with
+//! [`Drain`]. Not all of it is wiped then. The key that opened the device and the message
+//! keys in the SDK's own types are. But both machines keep what they know in the SDK's
+//! `MemoryStore`, which holds the private keys of the opened device, its sessions with the
+//! senders and the message keys it found as plain strings (serialised, not encrypted) and
+//! does not overwrite them. They stay in freed memory until something else is put there,
+//! and we cannot reach them to do it. They never go to disk from here.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
