@@ -14,7 +14,8 @@ impl Graphics {
     /// run). Takes at most [`QUERY_TIMEOUT`]; without an answer it falls back to
     /// half blocks for graphics. When `probe_appearance` is true, colour-scheme and
     /// background probes are batched into the same round-trip (or run alone when
-    /// graphics probing is disabled).
+    /// graphics probing is disabled). Whether the terminal draws text larger is asked in
+    /// that round-trip too, whatever is said about pictures, but never in a multiplexer.
     ///
     /// Only kitty's protocol with Unicode placeholders is used for real graphics: its
     /// pictures live in ordinary cells, so they cannot be left behind or painted over
@@ -24,6 +25,9 @@ impl Graphics {
         mode: ImageMode,
         probe_appearance: bool,
     ) -> (Self, Option<termquery::Reply>) {
+        // Larger text does not get through a multiplexer either: it knows nothing of it,
+        // and would draw over it.
+        let sizing = !in_multiplexer();
         let probe_graphics =
             matches!(mode, ImageMode::Auto) && !in_multiplexer() && !placeholders_broken();
         if !probe_graphics {
@@ -42,20 +46,20 @@ impl Graphics {
                 }
             };
             let reply = if probe_appearance {
-                let reply = termquery::ask_appearance(QUERY_TIMEOUT);
+                let reply = termquery::ask_appearance(sizing, QUERY_TIMEOUT);
                 if let Some(reply) = reply {
                     tracing::info!(?reply, "appearance: terminal queried");
                 }
                 reply
             } else {
-                termquery::ask_keyboard(QUERY_TIMEOUT)
+                termquery::ask_keyboard(sizing, QUERY_TIMEOUT)
             };
             return (graphics, reply);
         }
         let reply = if probe_appearance {
-            termquery::ask(QUERY_TIMEOUT)
+            termquery::ask(sizing, QUERY_TIMEOUT)
         } else {
-            termquery::ask_graphics(QUERY_TIMEOUT)
+            termquery::ask_graphics(sizing, QUERY_TIMEOUT)
         };
         let Some(reply) = reply else {
             return (Self::halfblocks(), None);

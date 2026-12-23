@@ -1819,6 +1819,12 @@ impl App {
         self.found.keyboard_enhanced = Some(enhanced);
     }
 
+    /// Whether the terminal draws text larger (kitty's text sizing protocol), as it
+    /// answered at start: messages of a few emoji are drawn big there (see `ui::jumbo`).
+    pub fn set_text_sizing(&mut self, sizing: bool) {
+        self.found.text_sizing = Some(sizing);
+    }
+
     /// Sets the sanitized optional preview commit hash (trimmed, ASCII
     /// alphanumeric/`-`/`_`/`.` only, capped at 32 chars) shown in Help and Doctor.
     pub fn set_preview_commit(&mut self, commit: Option<&str>) {

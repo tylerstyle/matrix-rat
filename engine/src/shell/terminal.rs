@@ -15,7 +15,7 @@
 //! whenever it hands it back (on exit, around Ctrl-Z and the editor, and from the
 //! panic hook). With the setting off the title is never touched, not even saved.
 
-mod backend;
+pub(crate) mod backend;
 pub mod external_editor;
 pub(crate) mod fs_runner;
 pub mod icon_cache;
@@ -358,20 +358,34 @@ pub fn set_window_title(on: bool) -> Result<()> {
     Ok(())
 }
 
+/// What the terminal answered `matrix-rat doctor` (see [`ask_for_doctor`]).
+#[derive(Debug, Clone, Copy)]
+pub struct Asked {
+    /// The keyboard protocol that tells `Shift-Enter` from `Enter` is there.
+    pub keyboard_enhanced: bool,
+    /// How pictures would be shown.
+    pub graphics: crate::images::Graphics,
+    /// Text can be drawn larger.
+    pub text_sizing: bool,
+}
+
 /// For `matrix-rat doctor`: asks the terminal what the app asks it at start, with the
 /// same code and time limits, in one round-trip on the alternate screen (where a terminal
 /// that prints a question instead of answering does no harm). The terminal is handed back
 /// as it was, also if a question fails.
-/// Returns whether the keyboard protocol is there, and how pictures would be shown.
-pub fn ask_for_doctor(images: crate::config::ImageMode) -> Result<(bool, crate::images::Graphics)> {
+pub fn ask_for_doctor(images: crate::config::ImageMode) -> Result<Asked> {
     // No mouse and no title: nothing is activated, only asked.
     let guard = TerminalGuard::enter(false, false)?;
     guard.alternate_screen()?;
     let (graphics, reply) = crate::images::Graphics::detect_with_term(images, false);
     guard.set_keyboard_enhanced(reply.is_some_and(|r| r.keyboard_enhanced));
-    let keyboard = guard.keyboard_enhanced();
+    let keyboard_enhanced = guard.keyboard_enhanced();
     drop(guard);
-    Ok((keyboard, graphics))
+    Ok(Asked {
+        keyboard_enhanced,
+        graphics,
+        text_sizing: reply.is_some_and(|r| r.text_sizing),
+    })
 }
 
 /// Puts text on the system clipboard through the terminal (OSC 52), which also works
@@ -1399,6 +1413,7 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
         ));
         guard.set_keyboard_enhanced(term_reply.is_some_and(|r| r.keyboard_enhanced));
         let initial_scheme = crate::portal::resolve_initial_scheme(portal_scheme, term_reply);
+        let text_sizing = term_reply.is_some_and(|r| r.text_sizing);
         let terminal = guard.activate()?;
         // Without these, a kill or a closed terminal window would skip all cleanup.
         let sigterm = signal(SignalKind::terminate())?;
@@ -1408,6 +1423,7 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
             guard,
             terminal,
             graphics,
+            text_sizing,
             initial_scheme,
             scheme_watch,
             sigterm,
@@ -1421,6 +1437,7 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
         guard,
         mut terminal,
         graphics,
+        text_sizing,
         initial_scheme,
         mut scheme_watch,
         mut sigterm,
@@ -1446,6 +1463,7 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
     );
     // As the terminal answered before the event stream existed: never asked again.
     app.set_keyboard_enhanced(guard.keyboard_enhanced());
+    app.set_text_sizing(text_sizing);
     // Offload `/upload` completion/stat, avatar preparation, and key export/import stat
     // checks onto FsRunner's bounded detached threads so a hung mount (NFS/SSHFS/FUSE)
     // cannot freeze the UI thread or starve Tokio's blocking pool.

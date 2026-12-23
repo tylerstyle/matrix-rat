@@ -19,6 +19,8 @@ pub struct Found {
     /// Whether the terminal took the kitty keyboard protocol, as it answered at start;
     /// `None` where no terminal was set up (the tests).
     pub keyboard_enhanced: Option<bool>,
+    /// Whether the terminal draws text larger, as it answered at start; `None` as above.
+    pub text_sizing: Option<bool>,
     /// The terminal has reported that its window went to the front or behind.
     pub focus_reports: bool,
     /// The `images` and `secret_store` settings as read at start.
@@ -44,6 +46,7 @@ impl App {
             truecolor: self.truecolor,
             no_color: self.no_color,
             keyboard_enhanced: self.found.keyboard_enhanced,
+            text_sizing: self.found.text_sizing,
             focus_reports: Some(self.found.focus_reports),
             mouse: self.mouse,
             image_mode: self.found.image_mode,
@@ -423,6 +426,7 @@ mod tests {
         app.do_not_disturb = true;
         app.notify_mode = crate::notify::NotifyMode::Off;
         app.found.keyboard_enhanced = Some(false);
+        app.set_text_sizing(true);
         app.found.key_problems = 2;
         app.found.ignored_settings = vec!["mouse".to_owned()];
         app.found.secret_store = SecretStoreMode::Keyring;
@@ -435,6 +439,7 @@ mod tests {
         assert!(facts.do_not_disturb);
         assert_eq!(facts.notifications, crate::notify::NotifyMode::Off);
         assert_eq!(facts.keyboard_enhanced, Some(false));
+        assert_eq!(facts.text_sizing, Some(true));
         assert_eq!(facts.focus_reports, Some(true));
         assert_eq!(facts.key_problems, 2);
         assert_eq!(facts.ignored_settings, ["mouse"]);
@@ -449,6 +454,7 @@ mod tests {
         let facts = app.doctor_facts();
         assert_eq!(facts.focus_reports, Some(false));
         assert_eq!(facts.keyboard_enhanced, None);
+        assert_eq!(facts.text_sizing, None);
         // Converting videos: what the last look for ffmpeg found (before the first,
         // what this machine's `PATH` says).
         let mut app = App::demo();
