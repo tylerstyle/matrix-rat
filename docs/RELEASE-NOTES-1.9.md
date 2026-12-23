@@ -55,9 +55,10 @@ used it.
 
 ### Logging in, devices and encryption
 
-- **Log in with a QR code** (terminal app). Choose it on the login screen, scan the code with a
-  device that is logged in, type the two digits it shows and approve the login there. No
-  password and no recovery key are needed: the new session is verified and has all your keys.
+- **Log in with a QR code** (terminal app). Choose it on the login screen and scan the code with
+  a device that is logged in. That device shows two digits: type them into matrix-rat, then
+  approve the login on the other device. No password and no recovery key are needed: the new
+  session is verified and has all your keys.
 - **Add a device with a QR code** (both apps). The other way round: matrix-rat shows the code,
   and a new phone or computer scans it. This needs a matrix-rat that was logged in by the
   browser and is verified.
@@ -85,7 +86,8 @@ used it.
 - **The keyboard fits the field:** a search key for searches, an address layout for addresses,
   no autocorrect in codes. Password managers can fill in your password wherever it is asked for.
 - **Menus over a picture** cover only what they lie on. Before, the whole picture vanished.
-- **On a narrow screen** the list of your sessions shows names in full and every button.
+- **On a narrow screen** the list of your sessions shows names in full and every button, and
+  the settings of a room are found in the command palette (`Ctrl-P`) by their names.
 - **While it starts** you see a start screen and "Connecting…" instead of an empty page. The
   mouse pointer shows what can be clicked, scrollbars are slimmer, and the page keeps clear of
   camera notches and rounded corners.
@@ -124,8 +126,8 @@ used it.
 - **Inviting from a device that is not verified** works in encrypted rooms with an open history.
 - **Emoji and text in the terminal:** some emoji, such as ❤️, could vanish and shift the text
   beside them.
-- **kitty and Ghostty:** pictures were empty beside a popup, and so was the last row of a video's
-  preview beside the play mark.
+- **kitty and Ghostty:** where a popup or a mark lay over a picture, the rest of the picture in
+  those rows was missing too.
 - **GNU screen:** the message field began with stray characters (`11;rgb:…`), which went out with
   the next message. The README says how to let `Ctrl-Q` through screen.
 - **A second browser tab** taking over no longer leaves a false crash note behind.
