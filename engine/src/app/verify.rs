@@ -371,7 +371,8 @@ impl App {
             | VerifyStage::Ready
             | VerifyStage::Starting
             | VerifyStage::Compare { .. }
-            | VerifyStage::Confirmed => None,
+            | VerifyStage::Confirmed
+            | VerifyStage::Saving => None,
         };
         let incoming = update.stage == VerifyStage::Requested;
         self.verify.flow = Some(update);
@@ -620,6 +621,10 @@ mod tests {
         app.on_matrix(update(1, VerifyStage::Confirmed));
         let screen = redraw(&mut app, &mut terminal);
         find(&screen, "Waiting for");
+        app.on_matrix(update(1, VerifyStage::Saving));
+        let screen = redraw(&mut app, &mut terminal);
+        find(&screen, "Storing it on your server");
+        find(&screen, "Keep matrix-rat open");
         app.on_matrix(update(1, VerifyStage::Done));
         let screen = redraw(&mut app, &mut terminal);
         find(&screen, "verified");
@@ -628,6 +633,22 @@ mod tests {
         assert!(app.modal.is_none());
         assert!(app.verify.flow.is_none());
         assert!(drain(&mut commands).is_empty());
+    }
+
+    /// The popup may be closed while the signature is on its way: that takes nothing
+    /// back, and the end is told all the same.
+    #[test]
+    fn closing_while_it_is_stored_cancels_nothing() {
+        let (mut app, mut terminal, mut commands) = connected();
+        app.on_matrix(update(1, VerifyStage::Requested));
+        app.on_matrix(update(1, VerifyStage::Saving));
+        redraw(&mut app, &mut terminal);
+        app.on_event(key(KeyCode::Esc));
+        assert!(app.modal.is_none());
+        assert!(drain(&mut commands).is_empty());
+        app.on_matrix(update(1, VerifyStage::Done));
+        let screen = redraw(&mut app, &mut terminal);
+        find(&screen, "Verified: this device is now trusted");
     }
 
     #[test]

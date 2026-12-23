@@ -1,4 +1,4 @@
-//! A way to the crypto store of the running client.
+//! A way to the crypto store of the running client, and to its verifications.
 //!
 //! matrix-sdk keeps its crypto store to itself. We open that store anyway, before the
 //! client is built, and hand it over; this keeps a weak hold of it. Two things need it:
@@ -6,6 +6,10 @@
 //! (`dehydrated`) has its own slot there, which the SDK encrypts and offers no way to
 //! read; and message keys taken from that device are compared with ours before they are
 //! saved.
+//!
+//! In the same way the client is built on an inner client that we made
+//! ([`CryptoHandle::build`]), because a verification can need a message again that the SDK
+//! has used too early ([`CryptoHandle::done_again`]).
 //!
 //! The hold is weak on purpose. The client is the owner: a logout, a login or a restart
 //! waits until the store's files are closed (`session::close`, `ActiveClientSlot`), and
@@ -16,11 +20,21 @@ use std::marker::PhantomData;
 use std::ops::Deref;
 use std::sync::{Arc, Weak};
 
-use matrix_sdk::Client;
+use matrix_sdk::config::StoreConfig;
+use matrix_sdk::encryption::verification::VerificationRequest;
+use matrix_sdk::ruma::events::AnyMessageLikeEvent;
+use matrix_sdk::ruma::events::key::verification::done::ToDeviceKeyVerificationDoneEvent;
+use matrix_sdk::ruma::{MilliSecondsSinceUnixEpoch, RoomId, UserId};
+use matrix_sdk::{Client, ClientBuildError, ClientBuilder};
+use matrix_sdk_base::cross_process_lock::CrossProcessLockConfig;
 use matrix_sdk_base::crypto::store::{DynCryptoStore, IntoCryptoStore};
+use matrix_sdk_base::{BaseClient, DmRoomDefinition};
 
 #[derive(Clone, Default)]
-pub struct CryptoHandle(Option<Weak<DynCryptoStore>>);
+pub struct CryptoHandle {
+    store: Option<Weak<DynCryptoStore>>,
+    inner: Option<Weak<BaseClient>>,
+}
 
 /// Says nothing of what is in the store.
 impl std::fmt::Debug for CryptoHandle {
@@ -33,13 +47,91 @@ impl CryptoHandle {
     /// The store as the client takes it, and the way back to it.
     pub(super) fn share(store: impl IntoCryptoStore) -> (Arc<DynCryptoStore>, Self) {
         let store = store.into_crypto_store();
-        let handle = Self(Some(Arc::downgrade(&store)));
+        let handle = Self {
+            store: Some(Arc::downgrade(&store)),
+            inner: None,
+        };
         (store, handle)
+    }
+
+    /// Builds the client on `stores`, among them the one this handle came with.
+    ///
+    /// `builder` makes the inner client itself otherwise, with the same settings: of
+    /// those that belong to it, only the kind of threads is not the SDK's default. One
+    /// process holds the stores, so no lease is needed between several.
+    pub(super) async fn build(
+        mut self,
+        builder: ClientBuilder,
+        stores: StoreConfig,
+    ) -> Result<(Client, Self), ClientBuildError> {
+        let threads = super::threads::SUPPORT;
+        let inner = BaseClient::new(stores, threads, DmRoomDefinition::default());
+        #[cfg_attr(
+            target_family = "wasm",
+            expect(
+                clippy::arc_with_non_send_sync,
+                reason = "the browser runs on one thread; BaseClient holds JS handles that are not Send, while natively the Arc is shared between tasks"
+            )
+        )]
+        let ours = Arc::new(inner.clone());
+        self.inner = Some(Arc::downgrade(&ours));
+        let client = builder
+            .base_client(inner)
+            .cross_process_store_config(CrossProcessLockConfig::SingleProcess)
+            .build()
+            .await?;
+        // The client owns this copy, too: it goes with the client's handlers, so the end
+        // of the client is the end of it. (The handler has nothing else to do.)
+        client.add_event_handler(move |_: ToDeviceKeyVerificationDoneEvent| {
+            let _owned = &ours;
+            std::future::ready(())
+        });
+        Ok((client, self))
+    }
+
+    /// Has the SDK take note once more that the other side is done with the verification
+    /// `request`, which it did when that was said. For a `done` that came before the
+    /// confirmation it belongs after: both are sent at the same moment by a device that
+    /// gets our confirmation while its own is on the way, and may arrive in either order.
+    /// The SDK (0.21) then calls the request done and lets the comparison wait for a `done`
+    /// for good, and nobody is signed.
+    ///
+    /// It is the SDK that decides what follows: this does nothing before the other side's
+    /// confirmation has come and fits the keys that were compared. `false` where there is
+    /// no way to say it: a verification of two devices of one account goes from device to
+    /// device, not through a room.
+    pub(super) async fn done_again(&self, request: &VerificationRequest) -> bool {
+        match request.room_id().filter(|_| request.is_done()) {
+            Some(room) => {
+                self.say_done(room, request.other_user_id(), request.flow_id())
+                    .await
+            }
+            None => false,
+        }
+    }
+
+    async fn say_done(&self, room: &RoomId, user: &UserId, flow: &str) -> bool {
+        let Some(inner) = self.inner.as_ref().and_then(Weak::upgrade) else {
+            return false;
+        };
+        let Some(event) = done(room, user, flow) else {
+            return false;
+        };
+        let machine = inner.olm_machine().await;
+        let Some(machine) = machine.as_ref() else {
+            return false;
+        };
+        if let Err(err) = machine.receive_verification_event(&event).await {
+            tracing::warn!(why = %crate::logsafe::kind_any(&err.into()), "could not complete a verification");
+        }
+        true
     }
 
     /// Whether anything still holds the store.
     pub(super) fn is_open(&self) -> bool {
-        self.0.as_ref().is_some_and(|weak| weak.strong_count() > 0)
+        self.store
+            .as_ref()
+            .is_some_and(|weak| weak.strong_count() > 0)
     }
 
     /// The store, for as long as `_client` is borrowed: whoever uses it holds the client
@@ -47,10 +139,25 @@ impl CryptoHandle {
     /// none of ours (a client built in memory).
     pub(super) fn open<'a>(&self, _client: &'a Client) -> Option<OpenCrypto<'a>> {
         Some(OpenCrypto {
-            store: self.0.as_ref()?.upgrade()?,
+            store: self.store.as_ref()?.upgrade()?,
             client: PhantomData,
         })
     }
+}
+
+/// The message in which `user` says that they are done with the verification that the
+/// event `flow` in `room` asked for.
+fn done(room: &RoomId, user: &UserId, flow: &str) -> Option<AnyMessageLikeEvent> {
+    serde_json::from_value(serde_json::json!({
+        "type": "m.key.verification.done",
+        // Which event it was does not matter here: only what it refers to does.
+        "event_id": flow,
+        "room_id": room,
+        "sender": user,
+        "origin_server_ts": MilliSecondsSinceUnixEpoch::now(),
+        "content": { "m.relates_to": { "rel_type": "m.reference", "event_id": flow } },
+    }))
+    .ok()
 }
 
 /// The crypto store while it is in use.
@@ -64,5 +171,308 @@ impl Deref for OpenCrypto<'_> {
 
     fn deref(&self) -> &Self::Target {
         self.store.as_ref()
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+pub(super) mod tests {
+    use matrix_sdk::authentication::SessionTokens;
+    use matrix_sdk::authentication::matrix::MatrixSession;
+    use matrix_sdk::config::RequestConfig;
+    use matrix_sdk::ruma::api::client::keys::get_keys::v3::Response as KeysQueryResponse;
+    use matrix_sdk::ruma::api::client::message::send_message_event::v3::Response as Sent;
+    use matrix_sdk::ruma::events::MessageLikeEventContent;
+    use matrix_sdk::ruma::events::key::verification::VerificationMethod;
+    use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
+    use matrix_sdk::ruma::{EventId, device_id, room_id, user_id};
+    use matrix_sdk_base::crypto::types::requests::{
+        AnyIncomingResponse, AnyOutgoingRequest, OutgoingVerificationRequest, RoomMessageRequest,
+    };
+    use matrix_sdk_base::crypto::{OlmMachine, Sas, SasState, Verification};
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    pub(in crate::matrix) const FLOW: &str = "$asked:localhost";
+
+    fn room() -> &'static RoomId {
+        room_id!("!two:localhost")
+    }
+
+    /// Someone's device, with what a server has of its keys.
+    pub(in crate::matrix) struct Side {
+        pub user: &'static UserId,
+        machine: OlmMachine,
+        published: Value,
+    }
+
+    impl Side {
+        async fn new(user: &'static UserId, machine: OlmMachine) -> Self {
+            let made = machine.bootstrap_cross_signing(false).await.unwrap();
+            let upload = made.upload_keys_req.as_ref().unwrap();
+            let AnyOutgoingRequest::KeysUpload(keys) = upload.request() else {
+                panic!("no upload of the device's keys");
+            };
+            let device = machine.device_id().as_str();
+            let identity = &made.upload_signing_keys_req;
+            let published = json!({
+                "device_keys": { user: { device: keys.device_keys } },
+                "master_keys": { user: identity.master_key },
+                "self_signing_keys": { user: identity.self_signing_key },
+            });
+            Self {
+                user,
+                machine,
+                published,
+            }
+        }
+
+        /// Asks the server for the keys of `other`.
+        async fn meets(&self, other: &Side) {
+            let (id, _) = self.machine.query_keys_for_users([other.user]);
+            let mut answer = KeysQueryResponse::new();
+            let keys = |kind: &str| other.published[kind].clone();
+            answer.device_keys = serde_json::from_value(keys("device_keys")).unwrap();
+            answer.master_keys = serde_json::from_value(keys("master_keys")).unwrap();
+            answer.self_signing_keys = serde_json::from_value(keys("self_signing_keys")).unwrap();
+            self.machine
+                .mark_request_as_sent(&id, AnyIncomingResponse::KeysQuery(&answer))
+                .await
+                .unwrap();
+        }
+
+        /// Sends `message` to the room: what the other side gets.
+        async fn sends(&self, message: &RoomMessageRequest) -> AnyMessageLikeEvent {
+            let sent = Sent::new(EventId::parse("$sent:localhost").unwrap());
+            self.machine
+                .mark_request_as_sent(&message.txn_id, AnyIncomingResponse::RoomMessage(&sent))
+                .await
+                .unwrap();
+            event(
+                self.user,
+                &message.content.event_type().to_string(),
+                "$sent:localhost",
+                serde_json::to_value(&*message.content).unwrap(),
+            )
+        }
+
+        async fn sends_this(&self, request: OutgoingVerificationRequest) -> AnyMessageLikeEvent {
+            match request {
+                OutgoingVerificationRequest::InRoom(message) => self.sends(&message).await,
+                OutgoingVerificationRequest::ToDevice(_) => panic!("not to the room"),
+            }
+        }
+
+        /// What the SDK has queued for the room; and whether a signature waits there.
+        async fn sends_what_waits(&self) -> (Vec<AnyMessageLikeEvent>, bool) {
+            let (mut events, mut signature) = (Vec::new(), false);
+            for waiting in self.machine.outgoing_requests().await.unwrap() {
+                #[expect(clippy::wildcard_enum_match_arm, reason = "the rest is not looked at")]
+                match waiting.request() {
+                    AnyOutgoingRequest::RoomMessage(message) => {
+                        events.push(self.sends(message).await);
+                    }
+                    AnyOutgoingRequest::SignatureUpload(_) => signature = true,
+                    _ => {}
+                }
+            }
+            (events, signature)
+        }
+
+        pub async fn gets(&self, event: &AnyMessageLikeEvent) {
+            self.machine
+                .receive_verification_event(event)
+                .await
+                .unwrap();
+        }
+
+        fn sas_with(&self, other: &Side) -> Sas {
+            match self.machine.get_verification(other.user, FLOW) {
+                Some(Verification::SasV1(sas)) => *sas,
+                Some(_) | None => panic!("no comparison"),
+            }
+        }
+
+        /// Whether this side trusts the device of `other`: what the SDK notes at once when
+        /// a verification is over. (That it trusts the person as well, it takes from the
+        /// server, once that shows the signature.)
+        pub async fn trusts(&self, other: &Side) -> bool {
+            let device = other.machine.device_id();
+            let device = self.machine.get_device(other.user, device, None).await;
+            device.unwrap().unwrap().is_locally_trusted()
+        }
+    }
+
+    fn event(sender: &UserId, kind: &str, id: &str, content: Value) -> AnyMessageLikeEvent {
+        serde_json::from_value(json!({
+            "type": kind,
+            "event_id": id,
+            "room_id": room(),
+            "sender": sender,
+            "origin_server_ts": MilliSecondsSinceUnixEpoch::now(),
+            "content": content,
+        }))
+        .unwrap()
+    }
+
+    /// The only one there is.
+    fn only(mut events: Vec<AnyMessageLikeEvent>) -> AnyMessageLikeEvent {
+        assert_eq!(events.len(), 1, "{events:?}");
+        events.remove(0)
+    }
+
+    /// Two people whose devices have got as far as the emoji, with the messages carried
+    /// from one to the other by hand. Ours is a client as this app builds it.
+    pub(in crate::matrix) struct Two {
+        pub client: Client,
+        pub handle: CryptoHandle,
+        pub ours: Side,
+        pub theirs: Side,
+        their_sas: Sas,
+    }
+
+    /// There is no server.
+    pub(in crate::matrix) async fn up_to_the_emoji() -> Two {
+        up_to_the_emoji_at("http://127.0.0.1:1").await
+    }
+
+    pub(in crate::matrix) async fn up_to_the_emoji_at(server: &str) -> Two {
+        let (store, handle) =
+            CryptoHandle::share(matrix_sdk_base::crypto::store::MemoryStore::new());
+        let stores = StoreConfig::new(CrossProcessLockConfig::SingleProcess).crypto_store(store);
+        let builder = Client::builder()
+            .homeserver_url(server)
+            .request_config(RequestConfig::new().disable_retry());
+        let (client, handle) = handle.build(builder, stores).await.unwrap();
+        let me = user_id!("@me:localhost");
+        let session = matrix_sdk::AuthSession::Matrix(MatrixSession {
+            meta: matrix_sdk::SessionMeta {
+                user_id: me.to_owned(),
+                device_id: device_id!("OURS").to_owned(),
+            },
+            tokens: SessionTokens {
+                access_token: "token".into(),
+                refresh_token: None,
+            },
+        });
+        client.restore_session(session).await.unwrap();
+        let inner = handle.inner.as_ref().and_then(Weak::upgrade).unwrap();
+        let machine = inner.olm_machine().await.clone().unwrap();
+        let ours = Side::new(me, machine).await;
+        let them = user_id!("@them:localhost");
+        let theirs = Side::new(them, OlmMachine::new(them, device_id!("THEIRS")).await).await;
+        ours.meets(&theirs).await;
+        theirs.meets(&ours).await;
+
+        // They ask, we accept, they begin, we agree, and both get the other's key.
+        let sas = || vec![VerificationMethod::SasV1];
+        let identity = theirs.machine.get_identity(me, None).await.unwrap();
+        let identity = identity.and_then(|identity| identity.other()).unwrap();
+        let asked = identity.verification_request_content(Some(sas()));
+        let asked = serde_json::to_value(RoomMessageEventContent::new(asked)).unwrap();
+        let their_request =
+            identity.request_verification(room(), <&EventId>::try_from(FLOW).unwrap(), Some(sas()));
+        ours.gets(&event(them, "m.room.message", FLOW, asked)).await;
+        let request = ours.machine.get_verification_request(them, FLOW).unwrap();
+        let ready = request.accept_with_methods(sas()).unwrap();
+        theirs.gets(&ours.sends_this(ready).await).await;
+        let (their_sas, start) = their_request.start_sas().await.unwrap().unwrap();
+        ours.gets(&theirs.sends_this(start).await).await;
+        let sas = ours.sas_with(&theirs);
+        let accepted = sas.accept().unwrap();
+        theirs.gets(&ours.sends_this(accepted).await).await;
+        ours.gets(&only(theirs.sends_what_waits().await.0)).await;
+        theirs.gets(&only(ours.sends_what_waits().await.0)).await;
+        assert!(sas.emoji().is_some() && sas.emoji() == their_sas.emoji());
+        Two {
+            client,
+            handle,
+            ours,
+            theirs,
+            their_sas,
+        }
+    }
+
+    impl Two {
+        /// They say that they are done, out of turn.
+        pub async fn they_are_done_already(&self) {
+            let done = done(room(), self.theirs.user, FLOW).unwrap();
+            self.ours.gets(&done).await;
+        }
+
+        /// Both people press "they match" at the same moment: the other device gets our
+        /// confirmation while its own is on the way, and its `done` overtakes that. Their
+        /// confirmation is still to come: it is handed back.
+        pub async fn their_done_comes_first(&self) -> AnyMessageLikeEvent {
+            let (ours, theirs) = (&self.ours, &self.theirs);
+            let sas = ours.sas_with(theirs);
+            let our_mac = sas.confirm().await.unwrap().0.remove(0);
+            let their_mac = self.their_sas.confirm().await.unwrap().0.remove(0);
+            theirs.gets(&ours.sends_this(our_mac).await).await;
+            ours.gets(&only(theirs.sends_what_waits().await.0)).await;
+            theirs.sends_this(their_mac).await
+        }
+    }
+
+    /// Without [`CryptoHandle::say_done`] our side waits for a `done` for good (which is
+    /// what the SDK does, see `still_stuck`), and nobody is signed.
+    #[tokio::test]
+    async fn a_done_that_overtook_the_confirmation_still_completes_the_verification() {
+        let two = up_to_the_emoji().await;
+        let their_mac = two.their_done_comes_first().await;
+        let (ours, theirs, handle) = (&two.ours, &two.theirs, &two.handle);
+        let them = theirs.user;
+        let sas = ours.sas_with(theirs);
+        let request = ours.machine.get_verification_request(them, FLOW).unwrap();
+        assert!(request.is_done(), "the SDK calls the request done");
+        assert!(matches!(sas.state(), SasState::Confirmed));
+
+        // Too early to say it again: their confirmation is not here, so nothing is signed.
+        assert!(handle.say_done(room(), them, FLOW).await);
+        assert!(!sas.is_done() && !ours.trusts(theirs).await);
+
+        ours.gets(&their_mac).await;
+        let (our_done, signature) = ours.sends_what_waits().await;
+        theirs.gets(&only(our_done)).await;
+        let still_stuck = !sas.is_done() && !signature && !ours.trusts(theirs).await;
+        assert!(
+            still_stuck,
+            "the SDK completes it by itself now: this can go"
+        );
+
+        assert!(handle.say_done(room(), them, FLOW).await);
+        assert!(sas.is_done());
+        assert!(ours.trusts(theirs).await);
+        let signature = ours.sends_what_waits().await.1;
+        assert!(signature, "no signature waits to be sent");
+        // The other side was never in trouble; and once more changes nothing.
+        assert!(two.their_sas.is_done() && theirs.trusts(ours).await);
+        assert!(handle.say_done(room(), them, FLOW).await);
+        assert!(sas.is_done() && !sas.is_cancelled());
+
+        // The inner client goes with the client.
+        let Two { client, handle, .. } = two;
+        drop(client);
+        let gone = async {
+            while handle.say_done(room(), them, FLOW).await {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        let gone = tokio::time::timeout(std::time::Duration::from_secs(5), gone).await;
+        assert!(gone.is_ok(), "something else holds the inner client");
+    }
+
+    #[test]
+    fn the_message_is_one_the_sdk_takes() {
+        let user = user_id!("@them:localhost");
+        let event = done(room(), user, FLOW).expect("a message");
+        let AnyMessageLikeEvent::KeyVerificationDone(event) = event else {
+            panic!("{event:?}");
+        };
+        let event = event.as_original().expect("not redacted").clone();
+        assert_eq!(event.content.relates_to.event_id, FLOW);
+        assert_eq!((&*event.sender, &*event.room_id), (user, room()));
+        // An id that is none makes no message.
+        assert!(done(room(), user, "no event").is_none());
     }
 }

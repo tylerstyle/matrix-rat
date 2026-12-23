@@ -360,7 +360,10 @@ impl VerifyPopup {
                 Some(VerifyStage::Compare { .. }) => &[B::Cancel],
                 Some(VerifyStage::Waiting) => &[B::Retry, B::Cancel],
                 Some(VerifyStage::Starting | VerifyStage::Confirmed) => &[B::Cancel],
-                Some(VerifyStage::Done | VerifyStage::Cancelled { .. }) => &[B::Close],
+                // It goes on without the popup.
+                Some(VerifyStage::Saving | VerifyStage::Done | VerifyStage::Cancelled { .. }) => {
+                    &[B::Close]
+                }
             },
         }
     }
@@ -374,6 +377,7 @@ impl VerifyPopup {
     pub fn escape(&self, state: &VerifyState) -> Button {
         match (self.kind, state.active().map(|f| &f.stage)) {
             (PopupKind::Flow, Some(VerifyStage::Requested)) => Button::Decline,
+            (PopupKind::Flow, Some(VerifyStage::Saving)) => Button::Close,
             (PopupKind::Flow, Some(_)) => Button::Cancel,
             _ => Button::Close,
         }
@@ -456,6 +460,11 @@ mod tests {
         assert_eq!(popup.buttons(&state), [Button::Match, Button::Mismatch]);
         assert_eq!(popup.focused(&state), Some(Button::Mismatch));
         assert_eq!(popup.escape(&state), Button::Cancel);
+
+        // Both have confirmed: there is nothing to cancel any more.
+        let state = flow(VerifyStage::Saving);
+        assert_eq!(popup.buttons(&state), [Button::Close]);
+        assert_eq!(popup.escape(&state), Button::Close);
 
         let state = flow(VerifyStage::Cancelled {
             reason: "Timed out".into(),

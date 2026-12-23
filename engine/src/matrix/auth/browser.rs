@@ -464,21 +464,15 @@ async fn store_client(
         .crypto_store(crypto)
         .event_cache_store(stores.event_cache)
         .media_store(LeanMediaStore::new(stores.media));
-    Client::builder()
+    let builder = Client::builder()
         .homeserver_url(homeserver)
-        .store_config(config)
-        .cross_process_store_config(CrossProcessLockConfig::SingleProcess)
         .with_encryption_settings(encryption_settings())
-        .with_threading_support(crate::matrix::threads::SUPPORT)
         .with_enable_automatic_back_pagination(back_pagination)
-        .handle_refresh_tokens()
-        .build()
-        .await
-        .map(|client| (client, handle))
-        .map_err(|_| {
-            page::log_kind("the client could not be built on the local stores");
-            StoresNotOpen::Unreadable
-        })
+        .handle_refresh_tokens();
+    handle.build(builder, config).await.map_err(|_| {
+        page::log_kind("the client could not be built on the local stores");
+        StoresNotOpen::Unreadable
+    })
 }
 
 /// Why [`store_client`] could not open a login's stores.
