@@ -566,13 +566,17 @@ impl EmojiOverlay {
                     .is_some_and(|k| k.is_searching);
                 if !is_searching {
                     let scroll_top = f64::from(emoji.scroll.scroll_top());
+                    let at_bottom = f64::from(emoji.scroll.scroll_top())
+                        + f64::from(emoji.scroll.client_height())
+                        >= f64::from(emoji.scroll.scroll_height()) - 2.0;
                     let tops: Vec<(f64, EmojiCategory)> = emoji
                         .section_headers
                         .borrow()
                         .iter()
                         .map(|(cat, el)| (f64::from(el.offset_top()), *cat))
                         .collect();
-                    if let Some(active_cat) = emoji::active_scroll_spy_section(&tops, scroll_top)
+                    if let Some(active_cat) =
+                        emoji::active_scroll_spy_section(&tops, scroll_top, at_bottom)
                         && emoji.last_category.get() != Some(active_cat)
                     {
                         emoji.apply_active_tab(active_cat);

@@ -311,11 +311,16 @@ pub fn route_picker_key(key: &str, ctx: PickerKeyCtx) -> PickerKeyAction {
 }
 
 /// Resolves the active section index for scroll-spy given `(section_top, section_category)`
-/// pairs and the container's current `scroll_top`.
+/// pairs, the container's current `scroll_top`, and whether the container is scrolled to
+/// the bottom (so a short trailing section like Flags stays active after a tab jump).
 pub fn active_scroll_spy_section(
     tops: &[(f64, EmojiCategory)],
     scroll_top: f64,
+    at_bottom: bool,
 ) -> Option<EmojiCategory> {
+    if at_bottom && let Some(&(_, last_cat)) = tops.last() {
+        return Some(last_cat);
+    }
     let threshold = scroll_top + 28.0;
     let mut best = tops.first().map(|&(_, cat)| cat);
     for &(top, cat) in tops {
@@ -706,18 +711,23 @@ mod tests {
             (460.0, EmojiCategory::AnimalsAndNature),
         ];
         assert_eq!(
-            active_scroll_spy_section(&tops, 0.0),
+            active_scroll_spy_section(&tops, 0.0, false),
             Some(EmojiCategory::Recent)
         );
         assert_eq!(
-            active_scroll_spy_section(&tops, 95.0),
+            active_scroll_spy_section(&tops, 95.0, false),
             Some(EmojiCategory::SmileysAndEmotion)
         );
         assert_eq!(
-            active_scroll_spy_section(&tops, 440.0),
+            active_scroll_spy_section(&tops, 440.0, false),
             Some(EmojiCategory::AnimalsAndNature)
         );
-        assert_eq!(active_scroll_spy_section(&[], 0.0), None);
+        // Short trailing section clamped at bottom still selects the last section.
+        assert_eq!(
+            active_scroll_spy_section(&tops, 95.0, true),
+            Some(EmojiCategory::AnimalsAndNature)
+        );
+        assert_eq!(active_scroll_spy_section(&[], 0.0, false), None);
     }
 
     #[test]

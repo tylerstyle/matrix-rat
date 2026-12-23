@@ -2541,6 +2541,14 @@ if (part("demo")) {
         && !!p.querySelector('[data-qr-more]');
     })()`);
     const qrBd = await backdropState();
+    const pollTrue = async (fn, ms) => {
+      const end = Date.now() + ms;
+      while (Date.now() < end) {
+        if (await fn()) return true;
+        await sleep(15);
+      }
+      return false;
+    };
     const beforeCancelText = await s3Page.text();
     let firstOpenMs = -1;
     let morphedToPicker = false;
@@ -2548,11 +2556,11 @@ if (part("demo")) {
     try {
       const t0 = Date.now();
       await s3Page.eval(`document.querySelector('#quick-react-pill [data-qr-more]')?.click()`);
-      morphedToPicker = await s3Page.waitFor(async () => s3Page.eval(`(() => {
+      morphedToPicker = await pollTrue(() => s3Page.eval(`(() => {
         const ov = document.getElementById('emoji-overlay');
         const qr = document.getElementById('quick-react-pill');
         return !!ov && !ov.hidden && (!qr || qr.hidden) && ov.querySelectorAll('.mr-ep-cell').length > 0;
-      })()`), "first #emoji-overlay open at 4x throttle", 10000).then(() => true).catch(() => false);
+      })()`), 10000);
       firstOpenMs = Date.now() - t0;
     } finally {
       await s3Page.cmd("Emulation.setCPUThrottlingRate", { rate: 1 }).catch(() => {});
@@ -2561,17 +2569,21 @@ if (part("demo")) {
       morphedToPicker && firstOpenMs < 1500,
       `firstOpenMs=${firstOpenMs}`);
 
-    // Focus Cancel (#emoji-close) in React mode and press Enter -> must close WITHOUT
-    // sending any reaction.
+    // Focus Cancel (#emoji-close) in React mode and press Enter (with text "\\r" so CDP
+    // fires Blink's native <button> activation just like a real keyboard) -> must close
+    // WITHOUT sending any reaction.
     await s3Page.eval(`document.getElementById('emoji-close')?.focus()`);
-    const cancelLabel = await s3Page.eval(`document.getElementById('emoji-close')?.textContent ?? ''`);
-    await s3Page.key("Enter", "Enter", 13);
+    const cancelInfo = await s3Page.eval(`({
+      label: document.getElementById('emoji-close')?.textContent ?? '',
+      activeId: document.activeElement?.id ?? '',
+    })`);
+    await s3Page.key("Enter", "Enter", 13, 0, "\r");
     await sleep(120);
     const closedByCancel = await s3Page.eval(`document.getElementById('emoji-overlay')?.hidden === true`);
     const afterCancelText = await s3Page.text();
     ok("S3 emoji-overlay: Enter on Cancel in React mode closes without sending a reaction",
-      cancelLabel === "Cancel" && closedByCancel && afterCancelText === beforeCancelText,
-      `cancelLabel=${cancelLabel}, closed=${closedByCancel}, textUnchanged=${afterCancelText === beforeCancelText}`);
+      cancelInfo.label === "Cancel" && cancelInfo.activeId === "emoji-close" && closedByCancel && afterCancelText === beforeCancelText,
+      `cancelLabel=${cancelInfo.label}, activeId=${cancelInfo.activeId}, closed=${closedByCancel}, textUnchanged=${afterCancelText === beforeCancelText}`);
     ok("quick-react pill: standalone r floats 7 slots + '+' without dimming and '+' morphs into #emoji-overlay",
       qrOpen && qrBd?.hidden === true && morphedToPicker,
       `qrOpen=${qrOpen}, qrHiddenBd=${qrBd?.hidden}, morphed=${morphedToPicker}`);
@@ -14960,59 +14972,89 @@ if (sessionUrl && part("emoji-web")) {
     await emotePage.key("Enter", "Enter", 13);
     await emotePage.waitFor((t) => isSyncedScreen(t), "synced session for emoji-web", 60000);
     await afterLogin(emotePage, "bob");
+    await emotePage.key("k", "KeyK", 75, 2); // Ctrl-K room filter
+    await sleep(100);
     await emotePage.type("Emoji Web Room");
+    await emotePage.waitFor(
+      (t) => t.split("\n").slice(2).some((l) => l.slice(0, 26).includes("Emoji Web")),
+      "Emoji Web Room in the list",
+      8000,
+    );
     await emotePage.key("Enter", "Enter", 13);
-    await emotePage.waitText("hi ", 20000);
+    await emotePage.waitFor(
+      (t) => t.includes("#Emoji Web Room") && t.includes("hi "),
+      "Emoji Web Room message",
+      20000,
+    );
+
+    const pollEval = async (fn, ms) => {
+      const end = Date.now() + ms;
+      while (Date.now() < end) {
+        if (await fn()) return true;
+        await sleep(50);
+      }
+      return false;
+    };
 
     // Inline timeline custom emoji renders as square blob: <img> inside #avatars.
-    const timelineEmote = await emotePage.waitFor(async () => emotePage.eval(`(() => {
+    const timelineEmote = await pollEval(() => emotePage.eval(`(() => {
       const wrap = document.querySelector('#avatars .mr-avatar-emote');
       const img = wrap ? wrap.querySelector('img') : null;
       if (!img || !img.complete || img.naturalWidth <= 0) return false;
       const cs = getComputedStyle(wrap);
       const ics = getComputedStyle(img);
       return img.src.startsWith('blob:') && cs.borderRadius === '0px' && ics.objectFit === 'contain';
-    })()`), "timeline inline emote picture", 20000).catch(() => false);
+    })()`), 20000);
 
     // Open #emoji-overlay, scroll to Custom packs, verify toggle + square blob: <img> tile
     // and that mounted <img> count stays bounded (<= 128) while off-screen tiles keep fallback.
     await emotePage.key("e", "KeyE", 69, 1);
-    await emotePage.waitFor(async () => emotePage.eval(`(() => {
+    const packsReady = await pollEval(() => emotePage.eval(`(() => {
       const ov = document.getElementById('emoji-overlay');
       return !!ov && !ov.hidden && ov.querySelectorAll('.mr-ep-pack-toggle').length >= 2;
-    })()`), "custom packs in #emoji-overlay", 20000).catch(() => false);
+    })()`), 20000);
     // Scroll to the first custom pack header ("Smoke Pack").
     await emotePage.eval(`(() => {
       const sc = document.getElementById('emoji-scroll');
       const sec = [...document.querySelectorAll('#emoji-overlay .mr-ep-section')]
-        .find((el) => el.textContent?.includes('Smoke Pack'));
+        .find((el) => el.textContent?.includes('Smoke Pack') && !el.textContent?.includes('Big Smoke Pack'));
       if (sc && sec) { sc.scrollTop = sec.offsetTop; sc.dispatchEvent(new Event('scroll')); }
     })()`);
-    const pickerEmote = await emotePage.waitFor(async () => emotePage.eval(`(() => {
+    const pickerEmote = await pollEval(() => emotePage.eval(`(() => {
       const ov = document.getElementById('emoji-overlay');
       if (!ov || ov.hidden) return false;
       const toggle = ov.querySelector('.mr-ep-pack-toggle');
       const img = ov.querySelector('.mr-ep-emote-img');
       if (!toggle || !img || !img.complete || img.naturalWidth <= 0) return false;
       return img.src.startsWith('blob:') && getComputedStyle(img).objectFit === 'contain';
-    })()`), "picker custom emote tile", 20000).catch(() => false);
-    // Scroll to mid-pack inside "Big Smoke Pack" and check DOM <img> bound + fallbacks.
-    await emotePage.eval(`(() => {
+    })()`), 20000);
+    // Scroll into "Big Smoke Pack" (two-step so content-visibility: auto expands height
+    // before seeking to mid-pack) and check DOM <img> bound + fallbacks.
+    await emotePage.eval(`new Promise((resolve) => {
       const sc = document.getElementById('emoji-scroll');
       const sec = [...document.querySelectorAll('#emoji-overlay .mr-ep-section')]
         .find((el) => el.textContent?.includes('Big Smoke Pack'));
-      if (sc && sec) { sc.scrollTop = sec.offsetTop + Math.floor(sec.offsetHeight / 2); sc.dispatchEvent(new Event('scroll')); }
-    })()`);
-    const midPackBound = await emotePage.waitFor(async () => emotePage.eval(`(() => {
+      if (!sc || !sec) return resolve(false);
+      sc.scrollTop = sec.offsetTop;
+      sc.dispatchEvent(new Event('scroll'));
+      requestAnimationFrame(() => {
+        sc.scrollTop = sec.offsetTop + Math.floor(sec.offsetHeight / 2);
+        sc.dispatchEvent(new Event('scroll'));
+        resolve(true);
+      });
+    })`);
+    const midPackBound = await pollEval(() => emotePage.eval(`(() => {
       const ov = document.getElementById('emoji-overlay');
       if (!ov || ov.hidden) return false;
       const imgs = ov.querySelectorAll('img.mr-ep-emote-img');
       const fbs = ov.querySelectorAll('.mr-ep-custom-fb');
-      return imgs.length > 0 && imgs.length <= 128 && fbs.length > 0;
-    })()`), "bounded custom emote imgs mid-pack", 20000).catch(() => false);
+      return imgs.length >= 40 && imgs.length <= 128 && fbs.length > 0;
+    })()`), 30000);
     const boundCounts = await emotePage.eval(`({
+      packsReady: ${packsReady},
       imgs: document.querySelectorAll('#emoji-overlay img.mr-ep-emote-img').length,
       fbs: document.querySelectorAll('#emoji-overlay .mr-ep-custom-fb').length,
+      totalCustom: document.querySelectorAll('#emoji-overlay .mr-ep-cell-custom').length,
     })`);
     await emotePage.key("Escape", "Escape", 27);
 

@@ -818,8 +818,7 @@ body {
   scrollbar-width: thin;
 }
 .mr-ep-section {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 240px;
+  display: block;
 }
 .mr-ep-sec-head {
   position: sticky;
