@@ -404,6 +404,28 @@ impl House {
         })
     }
 
+    /// Another app makes the account's identity anew, with a recovery of its own.
+    pub async fn identity_made_anew(&self) {
+        let me = <&UserId>::try_from(fake::ME).unwrap();
+        let elsewhere = OlmMachine::new(me, device_id!("ELSEWHERE")).await;
+        let made = elsewhere.bootstrap_cross_signing(true).await.unwrap();
+        let identity = &made.upload_signing_keys_req;
+        let mut state = self.state();
+        for (name, key) in [
+            ("master_key", &identity.master_key),
+            ("self_signing_key", &identity.self_signing_key),
+            ("user_signing_key", &identity.user_signing_key),
+        ] {
+            state
+                .identity
+                .insert(name.to_owned(), serde_json::to_value(key).unwrap());
+        }
+        state.account.insert(
+            "m.secret_storage.default_key".to_owned(),
+            json!({ "key": "anew" }),
+        );
+    }
+
     /// The copies there are of the feature's secret.
     pub fn copies(&self) -> usize {
         self.state().account[SECRET]["encrypted"]

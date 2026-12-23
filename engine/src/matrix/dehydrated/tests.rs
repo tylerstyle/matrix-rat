@@ -423,6 +423,30 @@ async fn a_stored_device_that_another_device_made_is_left_alone_until_it_is_old_
     assert_eq!(house.log(), ["read", "read", "delete", "create"]);
 }
 
+/// The SDK puts a key that another verified device of the account sent into the same place
+/// as ours: with it a device goes on that never saw the recovery key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_passed_on_by_another_device_is_enough_to_keep_it_fresh() {
+    let house = House::open().await;
+    let (phone, recovery_key) = house.first().await;
+    phone.turns_on(&recovery_key).await;
+    let bob = Sender::new().await;
+    let message = bob.writes(&house, "!room:localhost").await;
+    let mut other = house.another("SECOND", &recovery_key).await;
+    let key = phone.catcher.own_key().await.ok().flatten().unwrap();
+    assert!(other.catcher.keep_key(&key).await.is_ok());
+    assert_eq!(other.catcher.state().await, FINE);
+    house.log();
+    a_week_goes_by(&mut other);
+    // Its age counts from when this device first saw it.
+    assert!(other.catcher.look().await.is_ok());
+    assert!(house.log().is_empty());
+    assert!(other.catcher.look().await.is_ok());
+    assert_eq!(house.log(), ["read", "read", "read", "delete", "create"]);
+    assert!(other.reads(&message).await);
+    assert_eq!(other.catcher.state().await, FINE);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_missing_stored_device_is_said_and_made_again() {
     let house = House::open().await;
@@ -500,6 +524,28 @@ async fn without_recovery_the_stored_device_and_its_secret_go() {
     assert_eq!(house.log(), ["secret off", "read", "delete"]);
     assert_eq!(house.copies(), 0);
     assert!(phone.catcher.own_key().await.ok().flatten().is_none());
+}
+
+/// An identity made anew in another app leaves this device unverified, the stored device
+/// unsigned and its secret under a recovery key that is gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn after_the_identity_was_made_anew_elsewhere_nothing_of_it_stays() {
+    let house = House::open().await;
+    let (phone, recovery_key) = house.first().await;
+    phone.turns_on(&recovery_key).await;
+    let bob = Sender::new().await;
+    let message = bob.writes(&house, "!room:localhost").await;
+    house.identity_made_anew().await;
+    phone.look_around().await;
+    assert_eq!(phone.catcher.state().await, on(true, true, false, false));
+    house.log();
+    assert!(phone.catcher.look().await.is_ok());
+    assert_eq!(house.log(), ["secret off", "read", "read", "delete"]);
+    assert!(phone.reads(&message).await, "what waited was fetched first");
+    assert_eq!(house.copies(), 0);
+    assert_eq!(house.stored_id(), None);
+    assert!(phone.catcher.own_key().await.ok().flatten().is_none());
+    assert_eq!(phone.catcher.state().await, Catching::Off);
 }
 
 /// Turned off and on again elsewhere while this device was away: the key it still has is
