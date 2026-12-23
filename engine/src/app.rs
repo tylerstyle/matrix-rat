@@ -2223,6 +2223,21 @@ impl App {
         self.images.viewer_open() && self.modal.is_none() && !self.help_open
     }
 
+    /// Whether any overlay that `Esc` dismisses (modal other than an idle, retrying, or
+    /// non-logout-offer login screen; Help; browser video overlay; picture viewer; or
+    /// composer completion popup) is currently open. Used by the browser shell to keep at
+    /// most one history sentinel for Android Back dismissal.
+    pub fn has_dismissible_overlay(&self) -> bool {
+        if let Some(modal) = &self.modal {
+            return !matches!(
+                modal,
+                Modal::Login(form)
+                    if form.retrying() || (form.busy.is_none() && !form.logout_offered)
+            );
+        }
+        self.help_open || self.video_open() || self.images.viewer_open() || self.completion_open()
+    }
+
     /// The shell could not open a link (the browser opens only web and mail links).
     pub fn on_open_refused(&mut self) {
         self.show_toast("This link cannot be opened here");
@@ -3719,6 +3734,7 @@ impl App {
                 Modal::RoomInfo(popup) => {
                     popup.busy = None;
                     popup.pending = None;
+                    popup.give_up_access();
                 }
                 Modal::UserInfo(popup) => {
                     popup.loading = false;
@@ -3873,6 +3889,7 @@ impl App {
             Some(Modal::RoomInfo(popup)) => {
                 let room_id = popup.room_id.clone();
                 self.manage(crate::matrix::ManageCmd::Info { room_id });
+                self.ask_access();
             }
             Some(Modal::Keywords(_)) => {
                 self.reissue_keywords_watch();
@@ -12407,6 +12424,7 @@ mod tests {
             size: None,
             mime: None,
             sticker,
+            blurhash: None,
         };
         let mut notice = unsent("1", "Heads up");
         notice.kind = MsgKind::Notice;
@@ -16025,6 +16043,7 @@ mod tests {
             "secret_recent",
             "🐙",
             "MediumDark",
+            "LEHV6nWB2yk8pyo0adR*.7kCMdnj",
         ];
         let mut app = App::demo();
         let (handle, _commands) = MatrixHandle::for_test();
@@ -16135,6 +16154,19 @@ mod tests {
                 "needle in the haystack",
             ),
         ];
+        // A picture on its way, with the blurred preview its sender gave.
+        room.messages[1].image = Some(crate::model::ImageInfo {
+            name: "needle.png".into(),
+            blurhash: crate::images::BlurHash::parse("LEHV6nWB2yk8pyo0adR*.7kCMdnj"),
+            ..crate::images::testing::remote_image("mxc://private.example/needle", None)
+        });
+        assert!(
+            room.messages[1]
+                .image
+                .as_ref()
+                .is_some_and(|image| image.blurhash.is_some())
+        );
+        app.images = crate::images::ImageStore::new(crate::images::testing::kitty());
         app.rooms = vec![room];
         app.active = 0;
         app.spaces = vec![crate::matrix::SpaceSummary {
@@ -16358,6 +16390,58 @@ mod tests {
         shown.push(format!("{app:?} {:?}", app.take_os_requests()));
         app.startup_room = None;
 
+        // The settings of who gets into a room: the spaces of its join rule, one of them
+        // unknown here, and what the server said when it was asked about the directory.
+        let mut info = crate::manage::InfoPopup::new(
+            "!hidden-room:private.example",
+            "Secret Garden",
+            RoomKind::Room,
+        );
+        info.settings_open = true;
+        let allow = crate::matrix::RoomAllow {
+            spaces: vec![
+                crate::matrix::AllowedSpace {
+                    id: "!space-secret:private.example".into(),
+                    name: Some("Space Secret".into()),
+                },
+                crate::matrix::AllowedSpace {
+                    id: "!space-secret-too:private.example".into(),
+                    name: None,
+                },
+            ],
+            others: 1,
+            locked: None,
+        };
+        info.set_details(crate::matrix::RoomDetails {
+            join_rule: Some(crate::matrix::RoomJoinRule::Restricted),
+            settings_power: crate::matrix::RoomSettingsPower {
+                can_join_rule: true,
+                ..Default::default()
+            },
+            allow: allow.clone(),
+            ..Default::default()
+        });
+        info.listed.set(Err("refused by private.example".into()));
+        info.guests
+            .set(Err("refused by private.example, too".into()));
+        info.setting_view = Some(crate::manage::SettingSubview::JoinSpaces {
+            rule: crate::matrix::RoomJoinRule::Restricted,
+            rows: crate::manage::space_choices(&allow, []),
+            selected: 0,
+            focus: 0,
+            error: Some("private.example said no".into()),
+        });
+        app.modal = Some(Modal::RoomInfo(Box::new(info)));
+        redraw(&mut app, &mut terminal);
+        let Some(Modal::RoomInfo(info)) = &app.modal else {
+            panic!("the info is gone")
+        };
+        let view = format!("{:?} {:?}", info.setting_view, info.details);
+        assert!(view.contains("JoinSpaces"), "{view}");
+        assert!(view.contains("2 spaces, 1 others"), "{view}");
+        shown.push(view);
+        shown.push(format!("{app:?} {:?}", app.text_focus()));
+
         // A waiting voice note, a draft playback, and a running recording with private
         // folders/commands: none of them leak into Debug.
         app.modal = None;
@@ -16513,6 +16597,52 @@ mod tests {
         assert!(app.is_logged_out());
         app.nudge_sync();
         assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn has_dismissible_overlay_tracks_overlays_and_excludes_idle_login() {
+        let mut app = App::demo();
+        assert!(!app.has_dismissible_overlay());
+
+        // Help counts as dismissible.
+        app.help_open = true;
+        assert!(app.has_dismissible_overlay());
+        app.help_open = false;
+        assert!(!app.has_dismissible_overlay());
+
+        // Toast modal counts as dismissible.
+        app.open_modal(Modal::Toast(crate::modal::ToastPopup {
+            text: "hello".to_owned(),
+        }));
+        assert!(app.has_dismissible_overlay());
+        app.close_modal();
+        assert!(!app.has_dismissible_overlay());
+
+        // Idle login screen is not dismissible (Android Back leaves the tab normally).
+        app.open_modal(Modal::Login(LoginForm::new(None)));
+        assert!(!app.has_dismissible_overlay());
+
+        // Reauth logout offer or in-flight login IS dismissible so Back cancels it.
+        let mut reauth = LoginForm::new(None);
+        reauth.logout_offered = true;
+        app.open_modal(Modal::Login(reauth));
+        assert!(app.has_dismissible_overlay());
+
+        let mut busy = LoginForm::new(None);
+        busy.busy = Some("Signing in…".to_owned());
+        app.open_modal(Modal::Login(busy));
+        assert!(app.has_dismissible_overlay());
+
+        // Composer completion popup counts as dismissible.
+        app.modal = None;
+        app.focus = Pane::Composer;
+        app.complete.active = Some(crate::complete::Completion {
+            kind: crate::complete::Kind::Command,
+            range: 0..1,
+            items: vec![],
+            selected: 0,
+        });
+        assert!(app.has_dismissible_overlay());
     }
 
     /// The terminal asks the worker to see to the sync when its window comes back after
@@ -16923,6 +17053,7 @@ mod tests {
             size: Some(10),
             mime: None,
             sticker: false,
+            blurhash: None,
         });
         assert!(!app.call_banner_visible());
         app.on_matrix(MatrixEvent::CallRinging(mk_ring("$r2")));

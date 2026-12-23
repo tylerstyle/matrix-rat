@@ -20,6 +20,7 @@ use matrix_sdk_ui::timeline::{
     TimelineItemContent, VirtualTimelineItem,
 };
 
+use crate::images::BlurHash;
 use crate::model::{
     Attachment, AudioMeta, DeletedBy, Deletion, ImageInfo, ImageSource, ItemRef, MediaKind,
     MediaRef, Message, MsgKind, Reaction, SendState, Shield, UtdWhy, disambiguated,
@@ -789,6 +790,8 @@ pub(super) fn event_message(
                                     size,
                                     mime: thumb_info.and_then(|ti| ti.mimetype.clone()),
                                     sticker: false,
+                                    // A video's is of its preview picture.
+                                    blurhash: blurhash(info.and_then(|i| i.blurhash.as_deref())),
                                 });
                             }
                             summary
@@ -1214,7 +1217,14 @@ pub(super) fn image_info(
         size: info.and_then(|info| info.size).map(u64::from),
         mime: info.and_then(|info| info.mimetype.clone()),
         sticker: false,
+        blurhash: blurhash(info.and_then(|info| info.blurhash.as_deref())),
     }
+}
+
+/// The blurred preview a sender put with a picture (`xyz.amorgan.blurhash`), if it is one:
+/// anything else counts as none, and is not kept.
+pub(super) fn blurhash(text: Option<&str>) -> Option<BlurHash> {
+    text.and_then(BlurHash::parse)
 }
 
 /// A sticker's picture, marked as one, and the line that stands for it where pictures
@@ -1479,6 +1489,7 @@ mod tests {
         info.width = UInt::new(640);
         info.height = UInt::new(480);
         info.size = UInt::new(12_345);
+        info.blurhash = Some("LlMF%n00%#MwS|WCWEM{R*bbWBbH".to_owned());
         let mut thumbnail = ThumbnailInfo::new();
         thumbnail.size = UInt::new(900);
         info.thumbnail_info = Some(Box::new(thumbnail));
@@ -1507,12 +1518,19 @@ mod tests {
         assert_eq!(image_fallback(&image), "🖼  cat[31m.png\nlook at it");
         // The key of an encrypted file must not show up in debug output.
         assert_eq!(format!("{:?}", image.source), "Matrix");
+        // Nor its blurred preview, which is content.
+        assert_eq!(
+            image.blurhash.as_ref().map(|hash| hash.as_str()),
+            Some("LlMF%n00%#MwS|WCWEM{R*bbWBbH")
+        );
+        assert!(!format!("{image:?}").contains("LlMF"));
 
         // No info at all: no dimensions, and an empty name gets a stand-in.
         let bare = image_info(source, " ", None, None);
         assert_eq!(bare.name, "image");
         assert_eq!(bare.dimensions, None);
         assert!(bare.caption.is_none());
+        assert!(bare.blurhash.is_none());
         assert_eq!(image_fallback(&bare), "🖼  image");
 
         // Nonsense dimensions are ignored instead of trusted.
@@ -1521,6 +1539,26 @@ mod tests {
         zero.height = UInt::new(10);
         let source = MediaSource::Plain(mxc_uri!("mxc://example.org/abc").to_owned());
         assert_eq!(image_info(source, "a", None, Some(&zero)).dimensions, None);
+    }
+
+    /// What is no BlurHash is not kept, however long it is; its picture is.
+    #[test]
+    fn a_blurred_preview_that_is_none_is_left_out() {
+        use matrix_sdk::ruma::mxc_uri;
+
+        for text in [
+            String::new(),
+            "LlMF%n00%#MwS|WCWEM{R*bbWBb".to_owned(),
+            "\u{1b}[31m00MF%n".to_owned(),
+            "0".repeat(1 << 20),
+        ] {
+            let mut info = RumaImageInfo::new();
+            info.blurhash = Some(text);
+            let source = MediaSource::Plain(mxc_uri!("mxc://example.org/abc").to_owned());
+            let image = image_info(source, "cat.png", None, Some(&info));
+            assert!(image.blurhash.is_none());
+            assert_eq!(image.name, "cat.png");
+        }
     }
 
     #[test]

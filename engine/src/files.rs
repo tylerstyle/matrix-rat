@@ -72,6 +72,7 @@ pub use write::remove_leftovers;
 #[cfg(not(target_family = "wasm"))]
 pub use write::write_new;
 
+use crate::images::BlurHash;
 use crate::text::sanitize_line;
 
 /// Asked about once before a download this large starts natively. Also the most the
@@ -140,9 +141,12 @@ pub struct BrowserThumbnail {
     pub height: u32,
     pub mime: &'static str,
     pub bytes: Arc<[u8]>,
+    /// A blurred preview of it, made of the same canvas.
+    pub blurhash: Option<BlurHash>,
 }
 
-/// Hand-written: thumbnail bytes are message content; print dimensions and length only.
+/// Hand-written: thumbnail bytes and the blurred preview are message content; print
+/// dimensions and length only.
 impl std::fmt::Debug for BrowserThumbnail {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BrowserThumbnail")
@@ -150,6 +154,7 @@ impl std::fmt::Debug for BrowserThumbnail {
             .field("height", &self.height)
             .field("mime", &self.mime)
             .field("bytes_len", &self.bytes.len())
+            .field("blurhash", &self.blurhash.is_some())
             .finish()
     }
 }

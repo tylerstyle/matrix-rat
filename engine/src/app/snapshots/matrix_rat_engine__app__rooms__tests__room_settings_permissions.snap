@@ -24,10 +24,10 @@ expression: text
 "│            │                                                                        │            │"
 "│            │ Pick Default (0), Moderator (50), or Admin (100), then Save.           │            │"
 "│            ╰────────────── ↑↓ row · ←→ level (0 / 50 / 100) · Enter save · Esc back ╯            │"
+"│            │     Room picture    none…                                              │            │"
+"│            │     Addresses       #main:example.org (+2)                             │            │"
 "│            │     Direct chat     ○ no                                               │            │"
-"│            │ ›   Permissions     edit…                                              │            │"
-"│            │     Upgrade room…   version unknown · upgrade…                         │            │"
-"│            │                                                                        │────────────╯"
+"│            │ ›   Permissions     edit…                                              │────────────╯"
 "│            │ Enter to change who can send, invite, kick, ban, redact, and           │──── M  me ─╮"
 "│            │ edit.                                                           ↓ more │      📎 🙂 │" Hidden by multi-width symbols: [(94, " "), (97, " ")]
 "╰────────────╰───────────────────────────────────────── ↑↓ select · Enter · Esc close ╯────────────╯"

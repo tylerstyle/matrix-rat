@@ -30,7 +30,7 @@ notifications and themes that follow your desktop are all there.
 | | |
 |---|---|
 | 🔐 **Private by default** | End-to-end encryption, device verification by emoji comparison, recovery key, and warnings on messages or changed encryption identities that cannot be fully trusted. See where your account is logged in and sign sessions out, set up key backup and recovery (or make a new recovery key) and check the backup, move message keys between devices in a file, follow upgraded rooms, and read why a message could not be decrypted. |
-| 🖼️ **Pictures** | Inline images and a full-window viewer: real graphics in terminals with the kitty graphics protocol, and in the browser via `<canvas>` overlays (with `"Download original"` in the viewer and message menu); coloured half-blocks as fallback elsewhere. Room pictures in the list and sharp picture avatars in the browser; custom emoji in text (kitty graphics in the terminal; `:names:` otherwise). |
+| 🖼️ **Pictures** | Inline images and a full-window viewer: real graphics in terminals with the kitty graphics protocol, and in the browser via `<canvas>` overlays (with `"Download original"` in the viewer and message menu); coloured half-blocks as fallback elsewhere. Room pictures in the list and sharp picture avatars in the browser; custom emoji in text (kitty graphics in the terminal; `:names:` otherwise). A picture still loading, or loading again, shows as a small blurred preview of itself where its sender's app sent one (BlurHash); so do your own larger pictures for others. |
 | 💬 **Everything a chat needs** | Replies, edits (with edit history in message details), reactions, threads, polls, stickers and custom emoji, muted bot/bridge notices (`/notice`), voice messages (record, and play at `1×`–`2×` speed, plus optional local transcripts and translations) and inline browser video, mentions, read markers, typing notices; Markdown, aligned tables and `\|\|spoilers\|\|` are applied when you send. |
 | 📬 **Pick up where you left off** | A "new" line above the first unread message, with the view starting there when a lot has happened; `Alt-U` jumps back to it. Mark a room as unread (your other clients see that too) or everything as read, save messages for later with reminders (`b`, `B`), summarise what is unread or the last messages (`/catchup [N]`), or archive a room as Markdown (`/archive`). |
 | 📎 **Files both ways** | Drop a file into the terminal to attach it, or `Alt-I` for the picture in the clipboard (and in the browser, attach or paste files up to 100 MiB via streaming encrypted uploads); `Enter` sends it; `s` on a selected message saves its attachment to your download folder. |
@@ -243,7 +243,7 @@ You need an existing Matrix account; matrix-rat does not register new ones.
 | `Alt-U` | jump to the first unread message (the "new" line) |
 | `Ctrl-K` · `Ctrl-F` · `Ctrl-G` · `Ctrl-P` | find a room · find in this room · search all rooms · command palette |
 | `Ctrl-N` | join a room (search public rooms, or an address or a link), start a chat (search people by name or ID), create a room or a space (`info` or `Enter` for User info) |
-| `F4` | room details, Room settings (join rule, history, encryption, picture, addresses, direct chat, permissions, upgrade), join requests, members (`Enter` on a member for User info) |
+| `F4` | room details, Room settings (join rule, guest access, room directory, history, encryption, picture, addresses, direct chat, permissions, upgrade), join requests, members (`Enter` on a member for User info) |
 | `Alt-S` | step through your spaces (header shows unread counts; or pick a space in `Ctrl-P`); right-click the header for the space's info and its rooms (see Spaces below) |
 | `Alt-O` · `Alt-D` | filter the room list to unread rooms · direct chats (`Esc` clears filters) |
 | `Alt-E` / `Alt-A` | emoji picker / attach a file |
@@ -407,9 +407,15 @@ uses the same preview. In Room info (`F4`), see which spaces the room belongs to
 message retention policy when advertised (`Retention`), and any room image packs (with
 **"Use this pack in all rooms"** on stable packs); moderators can accept, decline, or ban
 incoming join requests, and expand **Room settings** above Members to inspect or (where
-allowed) change who can join, read future history, turn encryption on, set the room
-picture, manage main/alternate/local addresses, mark direct chats, or adjust action
-permissions. **Upgrade room…** there moves the room to a new room of the server's current
+allowed) change who can join, whether guests (people without an account) may, whether the room
+is listed in your homeserver's public directory, read future history, turn encryption on, set
+the room picture, manage main/alternate/local addresses, mark direct chats, or adjust action
+permissions. **Who can join** also has "Members of a space" (from room version 8) and "Space
+members or knock" (from version 10): tick with `Space` or a click the spaces whose members may
+join without an invitation, then **Save**; conditions matrix-rat does not know stay in the rule
+as they are. Listing a room in the public directory asks first, since anyone on the server can
+then find its name, topic and picture there; taking it off does not, and the server may refuse
+either. **Upgrade room…** there moves the room to a new room of the server's current
 version (after a confirmation: the old room is closed for good, members follow by themselves);
 it is greyed with the reason for those without the power to close the room, and in bridged
 rooms ("A bridged room can't be upgraded here."). A room that was replaced shows a banner

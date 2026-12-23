@@ -771,6 +771,9 @@ impl App {
                         | SettingSubview::Picture { .. }
                         | SettingSubview::Addresses { .. }
                         | SettingSubview::JoinRule { .. }
+                        | SettingSubview::JoinSpaces { .. }
+                        | SettingSubview::GuestAccess { .. }
+                        | SettingSubview::ListConfirm { .. }
                         | SettingSubview::History { .. }
                         | SettingSubview::Permissions { .. }
                         | SettingSubview::UpgradeConfirm { .. } => None,
@@ -2833,6 +2836,7 @@ mod tests {
             size: Some(10),
             mime: None,
             sticker: false,
+            blurhash: None,
         });
         nothing(&mut app, "viewer");
     }

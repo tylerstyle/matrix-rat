@@ -1,6 +1,7 @@
 //! The Matrix side of the app. Everything that talks to the SDK lives in this module and
 //! runs on its own task; the UI only sees [`MatrixCmd`] and [`MatrixEvent`].
 
+mod access;
 #[cfg(not(target_family = "wasm"))]
 mod agent;
 mod auth;
@@ -67,6 +68,9 @@ mod upload;
 mod verify;
 use stores::measure_stores;
 
+pub use access::{AllowLock, RoomAllow, RoomGuestAccess};
+#[cfg(test)]
+pub use access::{AllowedSpace, KnownRules};
 #[cfg(not(target_family = "wasm"))]
 pub use agent::{AgentCmd, AgentEvent, MAX_WATCHED as AGENT_MAX_WATCHED};
 pub use auth::{Hold, SecretStoreMode};
@@ -7628,6 +7632,31 @@ mod tests {
             event.describe(),
             "DraftNotSaved(!room:example.org, $root:example.org)"
         );
+        // A timeline's messages: how many. A picture: nothing of what it is of, nor its
+        // blurred preview.
+        let picture = crate::model::ImageInfo {
+            blurhash: crate::images::BlurHash::parse("LEHV6nWB2yk8pyo0adR*.7kCMdnj"),
+            ..crate::images::testing::remote_image("mxc://example.org/cat", Some((4, 3)))
+        };
+        let debug = format!("{picture:?}");
+        assert!(debug.contains("blurhash: true"), "{debug}");
+        for private in ["LEHV", "example.org", "cat.png"] {
+            assert!(!debug.contains(private), "{debug}");
+        }
+        let event = MatrixEvent::Timeline {
+            room_id: "!room:example.org".into(),
+            generation: 2,
+            messages: vec![crate::model::Message {
+                image: Some(picture),
+                ..Default::default()
+            }],
+            reached_start: false,
+            detached: None,
+        };
+        for told in [format!("{event:?}"), event.describe()] {
+            assert!(told.contains("1 messages"), "{told}");
+            assert!(!told.contains("LEHV"), "{told}");
+        }
         // Files stopped part-way: how far, never the reason (it may name a file).
         let event = MatrixEvent::FilesPartlySent {
             send: 3,
@@ -7671,6 +7700,43 @@ mod tests {
             room_id: "!room:example.org".into(),
         });
         assert_eq!(format!("{command:?}"), "Manage(Upgrade(request 2))");
+        // Who gets into a room: which rule, and how many spaces; no room, no space, and
+        // nothing of what the server said about it.
+        let command = MatrixCmd::Manage(ManageCmd::SetJoinRule {
+            room_id: "!room:example.org".into(),
+            rule: RoomJoinRule::Restricted,
+            add: vec!["!space:example.org".into(), "!other:example.org".into()],
+            remove: vec!["!old:example.org".into()],
+        });
+        assert_eq!(
+            format!("{command:?}"),
+            "Manage(SetJoinRule(Restricted, add: 2, remove: 1))"
+        );
+        let command = MatrixCmd::Manage(ManageCmd::SetGuestAccess {
+            room_id: "!room:example.org".into(),
+            access: RoomGuestAccess::CanJoin,
+        });
+        assert_eq!(format!("{command:?}"), "Manage(SetGuestAccess(CanJoin))");
+        let command = MatrixCmd::Manage(ManageCmd::SetListed {
+            room_id: "!room:example.org".into(),
+            listed: true,
+        });
+        assert_eq!(format!("{command:?}"), "Manage(SetListed(true))");
+        let command = MatrixCmd::Manage(ManageCmd::Access {
+            request: 6,
+            room_id: "!room:example.org".into(),
+        });
+        assert_eq!(format!("{command:?}"), "Manage(Access(request 6))");
+        let event = MatrixEvent::Manage(ManageEvent::Access {
+            request: 6,
+            room_id: "!room:example.org".into(),
+            listed: Err("refused by example.org".into()),
+            guests: Ok(RoomGuestAccess::Forbidden),
+        });
+        assert_eq!(
+            format!("{event:?}"),
+            "Manage(Access(request 6, listed ok: false, guests ok: true))"
+        );
         // Push while the browser app is closed: no key, no address, no server's words.
         let command = MatrixCmd::Push(PushCmd::Unregister {
             request: 3,

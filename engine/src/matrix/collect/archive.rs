@@ -782,6 +782,25 @@ async fn retry_utd_events<S, E>(
     decrypt_utd_indices(room, events, to_retry, yielder).await;
 }
 
+/// The one pass over what is loaded (as for [`Span::Loaded`]: no page was fetched), over
+/// events the test keeps itself.
+#[cfg(test)]
+pub(super) async fn retry_loaded_utds(room: &Room, events: &mut [TimelineEvent]) {
+    type NoKeys = futures::stream::Empty<Result<Vec<RoomKeyInfo>, std::convert::Infallible>>;
+    retry_utd_events::<NoKeys, _>(
+        room,
+        events,
+        false,
+        None,
+        None,
+        &mut HashSet::new(),
+        &mut false,
+        &mut 0,
+        &mut Yielder::new(),
+    )
+    .await;
+}
+
 pub(super) trait UtdDecrypter {
     async fn decrypt(&mut self, event: &TimelineEvent) -> Option<TimelineEvent>;
 }
@@ -3060,6 +3079,9 @@ fn convert_agg_item(
                                 size,
                                 mime: thumb_info.and_then(|ti| ti.mimetype.clone()),
                                 sticker: false,
+                                blurhash: convert::blurhash(
+                                    info.and_then(|i| i.blurhash.as_deref()),
+                                ),
                             });
                         }
                         summary

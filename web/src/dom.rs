@@ -15,8 +15,8 @@ use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
-    Document, Element, Event, FocusOptions, HtmlElement, HtmlInputElement, HtmlMediaElement,
-    MediaStream, PageTransitionEvent, VisualViewport, Window,
+    Document, Element, Event, EventTarget, FocusOptions, HtmlElement, HtmlInputElement,
+    HtmlMediaElement, MediaStream, PageTransitionEvent, VisualViewport, Window,
 };
 
 use crate::page;
@@ -158,9 +158,17 @@ pub(crate) fn show_overlay(text: &str, link: Option<(&str, &str)>) {
 
 /// The overlay's words and a link that loads the page again.
 pub(crate) fn show_stopped(text: &str) {
+    mark_clean_stopped();
     show_overlay(text, Some(("Reload", &address())));
     // What was being written, if the store may not have it: only behind a button.
     crate::unsent::offer();
+}
+
+/// Marks the pure-JS crash-overlay guard as cleanly stopped (takeover, logout, quit, or
+/// failed start) so late browser `error`/`unhandledrejection` events never overwrite the
+/// stopped screen with a crash note or bump `mr.crash_loop`.
+pub(crate) fn mark_clean_stopped() {
+    let _ = call_crash_overlay("markCleanStopped", None);
 }
 
 /// Focuses `el` with `{ preventScroll: true }` (falling back to plain `focus()`) so tall
@@ -1010,6 +1018,130 @@ pub(crate) fn clean_hash() {
     if cleaned.is_err() {
         log_kind("the address could not be cleaned");
     }
+}
+
+/// Whether `window.CloseWatcher` is available at runtime (Chrome 126+).
+pub(crate) fn has_close_watcher() -> bool {
+    window()
+        .and_then(|w| Reflect::get(&w, &JsValue::from_str("CloseWatcher")).ok())
+        .is_some_and(|ctor| ctor.is_function())
+}
+
+/// Active `window.CloseWatcher` instance and its `"close"` event listener.
+/// Dropping removes the listener and calls `destroy()` (never `close()`, which emits
+/// `"close"`).
+pub(crate) struct ActiveCloseWatcher {
+    watcher: Object,
+    target: EventTarget,
+    on_close: Closure<dyn FnMut(Event)>,
+}
+
+impl ActiveCloseWatcher {
+    /// Constructs `new window.CloseWatcher()` via `Reflect::construct` and listens for
+    /// `"close"`. Returns `None` if unsupported, construction throws, or listening fails.
+    pub(crate) fn create(mut on_close: impl FnMut() + 'static) -> Option<Self> {
+        let window = window()?;
+        let ctor = Reflect::get(&window, &JsValue::from_str("CloseWatcher"))
+            .ok()?
+            .dyn_into::<Function>()
+            .ok()?;
+        let instance = Reflect::construct(&ctor, &Array::new()).ok()?;
+        let watcher: Object = instance.dyn_into().ok()?;
+        let target: EventTarget = watcher.clone().dyn_into().ok()?;
+        let closure = Closure::<dyn FnMut(Event)>::new(move |_| on_close());
+        if target
+            .add_event_listener_with_callback("close", closure.as_ref().unchecked_ref())
+            .is_err()
+        {
+            Self::call_destroy(&watcher);
+            return None;
+        }
+        Some(Self {
+            watcher,
+            target,
+            on_close: closure,
+        })
+    }
+
+    fn call_destroy(watcher: &Object) {
+        if let Ok(destroy) = Reflect::get(watcher, &JsValue::from_str("destroy"))
+            && let Ok(func) = destroy.dyn_into::<Function>()
+        {
+            let _ = func.call0(watcher);
+        }
+    }
+}
+
+impl Drop for ActiveCloseWatcher {
+    fn drop(&mut self) {
+        let _ = self
+            .target
+            .remove_event_listener_with_callback("close", self.on_close.as_ref().unchecked_ref());
+        Self::call_destroy(&self.watcher);
+    }
+}
+
+const OVERLAY_HISTORY_KEY: &str = "mrOverlay";
+
+fn is_overlay_history_state(state: &JsValue) -> bool {
+    if !state.is_object() || state.is_null() {
+        return false;
+    }
+    Reflect::get(state, &JsValue::from_str(OVERLAY_HISTORY_KEY))
+        .ok()
+        .and_then(|v| v.as_f64())
+        == Some(1.0)
+}
+
+/// Whether a `popstate` event's `state` carries the overlay history sentinel marker.
+pub(crate) fn is_overlay_history_event(event: &Event) -> bool {
+    let Ok(state) = Reflect::get(event, &JsValue::from_str("state")) else {
+        return false;
+    };
+    is_overlay_history_state(&state)
+}
+
+/// Scrubs a stale `{ mrOverlay: 1 }` left in `history.state` if the page was reloaded
+/// while an overlay was open, so a later Back press never lands on a sentinel state and
+/// gets ignored.
+pub(crate) fn clear_stale_overlay_history_sentinel() {
+    let Some(history) = window().and_then(|w| w.history().ok()) else {
+        return;
+    };
+    if history
+        .state()
+        .is_ok_and(|state| is_overlay_history_state(&state))
+    {
+        let _ = history.replace_state_with_url(&JsValue::NULL, "", None);
+    }
+}
+
+/// Pushes the single overlay history sentinel (`{ mrOverlay: 1 }`) without changing the
+/// URL. Returns `false` if `window.history` is unavailable or `pushState` throws.
+pub(crate) fn push_overlay_history_sentinel() -> bool {
+    let Some(history) = window().and_then(|w| w.history().ok()) else {
+        return false;
+    };
+    let state = Object::new();
+    if Reflect::set(
+        &state,
+        &JsValue::from_str(OVERLAY_HISTORY_KEY),
+        &JsValue::from_f64(1.0),
+    )
+    .is_err()
+    {
+        return false;
+    }
+    history.push_state_with_url(&state, "", None).is_ok()
+}
+
+/// Pops the overlay history sentinel (`history.back()`). Returns `false` if
+/// `window.history` is unavailable or `back()` throws.
+pub(crate) fn pop_overlay_history_sentinel() -> bool {
+    let Some(history) = window().and_then(|w| w.history().ok()) else {
+        return false;
+    };
+    history.back().is_ok()
 }
 
 /// Asks the browser to keep the page's storage (the session, the stores) when it runs
