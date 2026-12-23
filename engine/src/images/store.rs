@@ -3453,7 +3453,7 @@ impl ImageStore {
     pub fn open_viewer(&mut self, info: &ImageInfo) {
         self.close_viewer();
         self.viewer_seq = self.viewer_seq.wrapping_add(1).max(1);
-        self.playing.clear_browser_anim_retry(&info.key);
+        self.playing.clear_browser_anim_for_viewer(&info.key);
         let mut viewer = Viewer {
             info: info.clone(),
             state: ViewerState::Loading,

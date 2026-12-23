@@ -211,9 +211,13 @@ impl Playing {
         self.browser_requests.clear();
     }
 
-    /// Clears any pending transient retry deadline for `key` (e.g. on opening the viewer).
-    pub(super) fn clear_browser_anim_retry(&mut self, key: &str) {
+    /// Clears any pending transient retry deadline and `no_room` mark for `key` (e.g. on
+    /// opening the viewer, where hidden chat blobs are no longer pinned).
+    pub(super) fn clear_browser_anim_for_viewer(&mut self, key: &str) {
         self.browser_anim_retry.remove(key);
+        if let Some(&aid) = self.anim_ids.get(key) {
+            self.browser_anim_no_room.remove(&aid);
+        }
     }
 
     /// Ends tracking of an in-flight `DecodeImage` carrying `anim_id`.

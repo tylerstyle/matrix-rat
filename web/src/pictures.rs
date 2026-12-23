@@ -820,12 +820,18 @@ impl<S> PictureSlots<S> {
         self.last_pinned.clear();
     }
 
-    fn update_pinned_anims<O: PictureSlotOps<S>>(&mut self, ops: &mut O) {
+    fn update_pinned_anims<O: PictureSlotOps<S>>(
+        &mut self,
+        has_anim: &dyn Fn(u64) -> bool,
+        ops: &mut O,
+    ) {
+        // Pin every anim_id placed in this frame that has a blob, even when
+        // `animate_allowed == false` (M3: paused windows/dimmed popups must not evict
+        // visible GIFs in an endless refetch loop).
         let mut next: Vec<u64> = self
-            .slots
-            .keys()
-            .filter(|k| k.playing)
-            .filter_map(|k| k.anim_id)
+            .last_placements
+            .iter()
+            .filter_map(|p| p.anim_id.filter(|&aid| has_anim(aid)))
             .collect();
         next.sort_unstable();
         next.dedup();
@@ -880,12 +886,17 @@ impl<S> PictureSlots<S> {
                 ops.destroy(slot);
             }
         }
-        self.update_pinned_anims(ops);
+        let before = self.last_pinned.len();
+        self.last_pinned.retain(|aid| !anim_ids.contains(aid));
+        if self.last_pinned.len() != before {
+            ops.set_pinned_anims(&self.last_pinned);
+        }
         self.last_placements.clear();
     }
 
     /// Destroys all currently mounted animated `<img>` slots immediately (e.g. on
-    /// `pagehide`), revoking every active `blob:` URL without dropping still canvases.
+    /// `pagehide`), revoking every active `blob:` URL without dropping still canvases or
+    /// clearing pinned IDs (M3: paused visible placements remain pinned).
     pub fn release_all_anims<O: PictureSlotOps<S>>(&mut self, ops: &mut O) {
         let doomed: Vec<PictureCanvasKey> =
             self.slots.keys().copied().filter(|k| k.playing).collect();
@@ -897,7 +908,6 @@ impl<S> PictureSlots<S> {
                 ops.destroy(slot);
             }
         }
-        self.update_pinned_anims(ops);
         self.last_animate_allowed = false;
         self.last_placements.clear();
     }
@@ -1101,7 +1111,6 @@ impl<S> PictureSlots<S> {
         }
 
         self.destroy_slots_for_ids(&failed, ops);
-        self.update_pinned_anims(ops);
         self.last_scale = Some(scale);
         self.last_theme_rev = Some(theme_rev);
         self.last_viewer_transform = viewer_transform;
@@ -1109,6 +1118,7 @@ impl<S> PictureSlots<S> {
         self.last_anim_rev = anim.rev;
         self.last_viewer_zoomed = viewer_zoomed;
         self.last_placements = placed_without_failed(placements, &failed);
+        self.update_pinned_anims(anim.has_anim, ops);
         (true, failed)
     }
 }
@@ -1937,6 +1947,250 @@ mod tests {
         host.placements[0].id = 11;
         slots.sync_with_host(&mut host, (9.0, 18.0), 1.0, 1, ident, anim, &mut ops);
         assert_eq!((ops.creates, ops.destroys), (1, 0));
+    }
+
+    #[test]
+    fn paused_placements_stay_pinned_and_avoid_evict_refetch_loop() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        use crate::bitmaps::AnimBlobCache;
+
+        // 1. With `allowed: false`, placed anim_ids with blobs stay pinned, and
+        //    `release_all_anims` leaves pins intact.
+        let mut slots = PictureSlots::default();
+        let mut ops = FakeOps::default();
+        let mut host = FakeHost {
+            placements: vec![
+                PicturePlacement {
+                    id: 1,
+                    anim_id: Some(101),
+                    x: 1,
+                    y: 1,
+                    width: 20,
+                    height: 8,
+                    skip: 0,
+                    total_rows: 8,
+                    kind: PictureKind::Inline { play_mark: false },
+                    plays: true,
+                    gif_badge: false,
+                },
+                PicturePlacement {
+                    id: 2,
+                    anim_id: Some(102),
+                    x: 1,
+                    y: 10,
+                    width: 20,
+                    height: 8,
+                    skip: 0,
+                    total_rows: 8,
+                    kind: PictureKind::Inline { play_mark: false },
+                    plays: true,
+                    gif_badge: false,
+                },
+                PicturePlacement {
+                    id: 3,
+                    anim_id: Some(103),
+                    x: 1,
+                    y: 19,
+                    width: 20,
+                    height: 8,
+                    skip: 0,
+                    total_rows: 8,
+                    kind: PictureKind::Inline { play_mark: false },
+                    plays: false,
+                    gif_badge: true,
+                },
+            ],
+            sizes: HashMap::from([(1, (240, 160)), (2, (240, 160)), (3, (240, 160))]),
+            failed: Vec::new(),
+            succeeded: Vec::new(),
+        };
+        let has_101_102 = |aid: u64| aid == 101 || aid == 102;
+        let ident = ViewerTransform::default();
+        slots.sync_with_host(
+            &mut host,
+            (9.0, 18.0),
+            1.0,
+            1,
+            ident,
+            AnimContext {
+                allowed: true,
+                rev: 1,
+                has_anim: &has_101_102,
+            },
+            &mut ops,
+        );
+        assert_eq!(ops.pinned_calls, vec![vec![101, 102]]);
+        slots.release_all_anims(&mut ops);
+        assert_eq!(
+            ops.pinned_calls,
+            vec![vec![101, 102]],
+            "release_all_anims must leave pins intact"
+        );
+        slots.sync_with_host(
+            &mut host,
+            (9.0, 18.0),
+            1.0,
+            1,
+            ident,
+            AnimContext {
+                allowed: false,
+                rev: 1,
+                has_anim: &has_101_102,
+            },
+            &mut ops,
+        );
+        assert_eq!(
+            ops.pinned_calls,
+            vec![vec![101, 102]],
+            "allowed: false must keep placed anim_ids with blobs pinned"
+        );
+
+        // 2. 50-frame paused loop with real AnimBlobCache(3, 1000) and 4 placed GIFs:
+        //    pinned placed IDs refuse eviction so requests stay bounded at 4 (zero loop).
+        struct PinnedOps {
+            cache: Rc<RefCell<AnimBlobCache<()>>>,
+            inner: FakeOps,
+        }
+        impl PictureSlotOps<FakeSlot> for PinnedOps {
+            fn geometry(slot: &FakeSlot) -> PictureGeometry {
+                slot.geom
+            }
+            fn backing(slot: &FakeSlot) -> (u32, u32) {
+                slot.backing
+            }
+            fn still_id(slot: &FakeSlot) -> u64 {
+                slot.still_id
+            }
+            fn apply_geometry(&mut self, slot: &mut FakeSlot, geom: PictureGeometry) {
+                self.inner.apply_geometry(slot, geom);
+            }
+            fn create<H: PictureHost>(
+                &mut self,
+                host: &H,
+                key: PictureCanvasKey,
+                still_id: u64,
+                geom: PictureGeometry,
+                scale: BackingScale,
+                viewer_transform: ViewerTransform,
+            ) -> Option<FakeSlot> {
+                self.inner
+                    .create(host, key, still_id, geom, scale, viewer_transform)
+            }
+            fn repaint<H: PictureHost>(
+                &mut self,
+                slot: &mut FakeSlot,
+                host: &H,
+                key: PictureCanvasKey,
+                geom: PictureGeometry,
+                scale: BackingScale,
+                viewer_transform: ViewerTransform,
+            ) -> bool {
+                self.inner
+                    .repaint(slot, host, key, geom, scale, viewer_transform)
+            }
+            fn set_pinned_anims(&mut self, anim_ids: &[u64]) {
+                self.cache.borrow_mut().set_pinned(anim_ids);
+            }
+            fn destroy(&mut self, slot: FakeSlot) {
+                self.inner.destroy(slot);
+            }
+        }
+
+        let cache = Rc::new(RefCell::new(AnimBlobCache::with_limits(3, 1000)));
+        let mut paused_slots = PictureSlots::default();
+        let mut paused_ops = PinnedOps {
+            cache: Rc::clone(&cache),
+            inner: FakeOps::default(),
+        };
+        let mut paused_host = FakeHost {
+            placements: (1..=4u64)
+                .map(|i| PicturePlacement {
+                    id: i,
+                    anim_id: Some(i * 100),
+                    x: 1,
+                    y: (i as u16) * 5,
+                    width: 20,
+                    height: 4,
+                    skip: 0,
+                    total_rows: 4,
+                    kind: PictureKind::Inline { play_mark: false },
+                    plays: false,
+                    gif_badge: true,
+                })
+                .collect(),
+            sizes: HashMap::from([
+                (1, (240, 160)),
+                (2, (240, 160)),
+                (3, (240, 160)),
+                (4, (240, 160)),
+            ]),
+            failed: Vec::new(),
+            succeeded: Vec::new(),
+        };
+        let mut no_room = HashSet::new();
+        let mut total_requests = 0usize;
+        for _ in 0..50 {
+            let rev = cache.borrow().rev();
+            let present: Vec<u64> = paused_host
+                .placements
+                .iter()
+                .filter_map(|p| p.anim_id.filter(|&aid| cache.borrow().contains(aid)))
+                .collect();
+            for p in &mut paused_host.placements {
+                let has = p.anim_id.is_some_and(|aid| present.contains(&aid));
+                p.plays = has;
+                p.gif_badge = !has;
+            }
+            let has_in_cache = |aid: u64| present.contains(&aid);
+            paused_slots.sync_with_host(
+                &mut paused_host,
+                (9.0, 18.0),
+                1.0,
+                1,
+                ident,
+                AnimContext {
+                    allowed: false,
+                    rev,
+                    has_anim: &has_in_cache,
+                },
+                &mut paused_ops,
+            );
+            let mut to_fetch = Vec::new();
+            for p in &paused_host.placements {
+                let aid = p.anim_id.unwrap();
+                if !cache.borrow().contains(aid) && !no_room.contains(&aid) {
+                    to_fetch.push(aid);
+                }
+            }
+            if let Some(&aid) = to_fetch.first() {
+                total_requests += 1;
+                let outcome = cache.borrow_mut().insert(aid, (), 100);
+                if !outcome.evicted.is_empty() {
+                    paused_slots.release_anim_ids(&outcome.evicted, &mut paused_ops);
+                    no_room.clear();
+                }
+                if !outcome.stored {
+                    no_room.insert(aid);
+                }
+            }
+        }
+        assert_eq!(cache.borrow().len(), 3);
+        assert_eq!(total_requests, 4);
+        assert!(cache.borrow().contains(100));
+        assert!(cache.borrow().contains(200));
+        assert!(cache.borrow().contains(300));
+        assert!(!cache.borrow().contains(400));
+        assert!(no_room.contains(&400));
+        assert_eq!(
+            paused_host
+                .placements
+                .iter()
+                .filter(|p| !p.plays && p.gif_badge)
+                .count(),
+            1
+        );
     }
 
     #[test]
