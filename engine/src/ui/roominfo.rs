@@ -3630,7 +3630,16 @@ fn draw_encrypt_subview(
     focus: usize,
     error: Option<&str>,
 ) {
-    let Some(rect) = centered(area, 66, 12) else {
+    const WARN1: &str = "Turning on encryption cannot be undone.";
+    const WARN1_SHORT: &str = "This cannot be undone.";
+    const WARN2: &str = "You will not be able to turn encryption off later.";
+    const HINT: &str = "Type ENCRYPT in capitals, then press Enter.";
+
+    let width = 66u16.min(area.width.saturating_sub(2));
+    let pre_room = usize::from(width.saturating_sub(4)).max(1);
+    let pre_warn = wrap(WARN1, pre_room).len() + wrap(WARN2, pre_room).len();
+    let wanted = u16::try_from(pre_warn + 7).unwrap_or(u16::MAX).max(12);
+    let Some(rect) = centered(area, width, wanted) else {
         return;
     };
     let inner = popup(
@@ -3646,65 +3655,70 @@ fn draw_encrypt_subview(
     }
     let room = inner.width as usize;
     let busy = info.busy.is_some();
-    let (warn1_y, warn2_y, field_y, buttons_y, status_y, default_hint) = match inner.height {
-        3 => (
-            None,
-            None,
-            0,
-            1,
-            2,
-            "Turning on encryption cannot be undone.",
-        ),
-        4 => (
-            Some(0),
-            None,
-            1,
-            2,
-            3,
-            "Type ENCRYPT in capitals, then press Enter.",
-        ),
-        5 => (
-            Some(0),
-            None,
-            2,
-            3,
-            4,
-            "Type ENCRYPT in capitals, then press Enter.",
-        ),
-        6 => (
-            Some(0),
-            Some(1),
-            2,
-            4,
-            5,
-            "Type ENCRYPT in capitals, then press Enter.",
-        ),
-        h => (
-            Some(0),
-            Some(1),
-            3,
-            5,
-            h - 1,
-            "Type ENCRYPT in capitals, then press Enter.",
-        ),
+    let w1 = wrap(WARN1, room);
+    let w2 = wrap(WARN2, room);
+    let both = w1.len() + w2.len();
+    let h = inner.height as usize;
+    let status_y = inner.height - 1;
+    let (shown_w1, shown_w2, field_y, buttons_y, default_hint): (
+        Vec<String>,
+        Vec<String>,
+        u16,
+        u16,
+        &str,
+    ) = if h >= both + 5 {
+        // Full wrapped warnings with both breathing gaps (matches tall desktop layout).
+        (w1, w2, (both + 1) as u16, (both + 3) as u16, HINT)
+    } else if h == both + 4 {
+        // Full wrapped warnings + gap between field and buttons.
+        (w1, w2, both as u16, (both + 2) as u16, HINT)
+    } else if h >= both + 3 {
+        // Full wrapped warnings tightly above field + buttons.
+        (w1, w2, both as u16, (both + 1) as u16, HINT)
+    } else if h >= w1.len() + 3 {
+        // Full first warning; drop the second warning rather than cutting it mid-sentence.
+        let spare = h - (w1.len() + 3);
+        let field_y = (w1.len() + usize::from(spare >= 1)) as u16;
+        let buttons_y = field_y + 1;
+        (w1, Vec::new(), field_y, buttons_y, HINT)
+    } else if h >= 4 {
+        // Narrow 4+ row window where WARN1 wraps taller than `h - 3`: use the short form so
+        // "cannot be undone." stays whole instead of being cut off mid-word.
+        let keep = h - 3;
+        let short = wrap(WARN1_SHORT, room);
+        let lines = if short.len() <= keep {
+            short
+        } else {
+            vec![fit(WARN1_SHORT, room)]
+        };
+        let used = lines.len() as u16;
+        (lines, Vec::new(), used, used + 1, HINT)
+    } else {
+        // 3 inner rows: field, buttons, and the irreversible warning on the status row.
+        let hint = if crate::text::width(WARN1) <= room {
+            WARN1
+        } else {
+            WARN1_SHORT
+        };
+        (Vec::new(), Vec::new(), 0, 1, hint)
     };
-    if let Some(y) = warn1_y {
+    let mut y = 0u16;
+    for line in shown_w1 {
         frame.render_widget(
             Line::from(Span::styled(
-                fit("Turning on encryption cannot be undone.", room),
+                line,
                 theme.style(Role::Error).add_modifier(Modifier::BOLD),
             )),
             row(inner, y),
         );
+        y += 1;
     }
-    if let Some(y) = warn2_y {
+    for line in shown_w2 {
         frame.render_widget(
-            Line::from(Span::styled(
-                fit("You will not be able to turn encryption off later.", room),
-                theme.style(Role::Text),
-            )),
+            Line::from(Span::styled(line, theme.style(Role::Text))),
             row(inner, y),
         );
+        y += 1;
     }
     let field_row = row(inner, field_y);
     let (cursor, input_rect) = field(
@@ -4401,6 +4415,14 @@ fn draw_addresses_subview(
     if details.canonical_alias.is_some() {
         buttons.push((3, "[Clear main]"));
     }
+    let buttons_wide: usize =
+        buttons.iter().map(|(_, l)| width(l)).sum::<usize>() + buttons.len().saturating_sub(1) * 2;
+    if buttons_wide > room {
+        buttons = vec![(1, "[Create]"), (2, "[Publish]")];
+        if details.canonical_alias.is_some() {
+            buttons.push((3, "[No main]"));
+        }
+    }
     let draw_addr_field =
         |frame: &mut Frame, app: &mut App, input: &mut crate::lineedit::LineEdit, y: u16| {
             let field_row = row(inner, y);
@@ -4421,14 +4443,27 @@ fn draw_addresses_subview(
             }
             at
         };
-    let confirm_msg = confirm_delete
+    const SHORT_CONFIRM: &str = "Del or click again to confirm.";
+    let confirm_full = confirm_delete
         .map(|target| format!("Delete local {target}? Press Del or click again to confirm."));
+    let confirm_line1 = |target: &str| {
+        if room >= 15 {
+            format!("Delete local {}?", truncate(target, room - 14))
+        } else {
+            truncate(&format!("Delete local {target}?"), room)
+        }
+    };
     let mut cursor = None;
-    let mut confirm_on_status = false;
+    let mut confirm_status_text: Option<String> = None;
     let mut local_err_on_status = false;
+    // Compute header row positions independent of `confirm_delete` so the list and its
+    // action buttons never shift under the user's finger between the first and second tap.
+    // The confirmation never covers the Address field or the action buttons: it uses only
+    // the spacer/heading rows that are already reserved, or the status row when tight.
+    let mut spacer_row = None;
+    let mut heading_row = None;
     let mut y = 0u16;
     if can_edit && inner.height <= 6 {
-        confirm_on_status = confirm_msg.is_some();
         local_err_on_status = details.local_aliases_error.is_some();
         match inner.height {
             3 => {
@@ -4479,35 +4514,74 @@ fn draw_addresses_subview(
             y += 1;
             draw_slot_buttons(frame, app, theme, row(inner, y), focus, busy, &buttons);
             y += 1;
-            if let Some(msg) = confirm_msg.as_deref() {
-                if y + 1 < status_row {
-                    frame.render_widget(
-                        Line::from(Span::styled(
-                            truncate(msg, room),
-                            theme.style(Role::Error).add_modifier(Modifier::BOLD),
-                        )),
-                        row(inner, y),
-                    );
-                    y += 1;
-                } else {
-                    confirm_on_status = true;
-                }
-            }
         }
         // Keep at least one entry row: drop the blank spacer and/or heading when tight.
         if status_row.saturating_sub(y) >= 3 {
+            spacer_row = Some(y);
             y += 1;
         }
         if status_row.saturating_sub(y) >= 2 {
-            frame.render_widget(
-                Line::from(Span::styled(
-                    "Published & local addresses",
-                    theme.style(Role::SidebarSection),
-                )),
-                row(inner, y),
-            );
+            heading_row = Some(y);
             y += 1;
         }
+    }
+
+    let confirm_style = theme.style(Role::Error).add_modifier(Modifier::BOLD);
+    let mut heading_drawn = false;
+    if can_edit && let (Some(target), Some(full)) = (confirm_delete, confirm_full.as_deref()) {
+        match (spacer_row, heading_row) {
+            (Some(sy), Some(hy)) => {
+                if width(full) <= room {
+                    frame.render_widget(
+                        Line::from(Span::styled(full.to_owned(), confirm_style)),
+                        row(inner, sy),
+                    );
+                } else {
+                    frame.render_widget(
+                        Line::from(Span::styled(confirm_line1(target), confirm_style)),
+                        row(inner, sy),
+                    );
+                    frame.render_widget(
+                        Line::from(Span::styled(truncate(SHORT_CONFIRM, room), confirm_style)),
+                        row(inner, hy),
+                    );
+                    heading_drawn = true;
+                }
+            }
+            (None, Some(hy)) => {
+                if width(full) <= room {
+                    frame.render_widget(
+                        Line::from(Span::styled(full.to_owned(), confirm_style)),
+                        row(inner, hy),
+                    );
+                } else {
+                    frame.render_widget(
+                        Line::from(Span::styled(confirm_line1(target), confirm_style)),
+                        row(inner, hy),
+                    );
+                    confirm_status_text = Some(truncate(SHORT_CONFIRM, room));
+                }
+                heading_drawn = true;
+            }
+            _ => {
+                confirm_status_text = Some(if width(full) <= room {
+                    full.to_owned()
+                } else {
+                    truncate(SHORT_CONFIRM, room)
+                });
+            }
+        }
+    }
+    if let Some(hy) = heading_row
+        && !heading_drawn
+    {
+        frame.render_widget(
+            Line::from(Span::styled(
+                "Published & local addresses",
+                theme.style(Role::SidebarSection),
+            )),
+            row(inner, hy),
+        );
     }
 
     let avail = status_row.saturating_sub(y) as usize;
@@ -4601,16 +4675,12 @@ fn draw_addresses_subview(
         }
     }
 
-    if confirm_on_status
+    if let Some(msg) = confirm_status_text
         && info.busy.is_none()
         && error.is_none()
-        && let Some(msg) = confirm_msg.as_deref()
     {
         frame.render_widget(
-            Line::from(Span::styled(
-                truncate(msg, room),
-                theme.style(Role::Error).add_modifier(Modifier::BOLD),
-            )),
+            Line::from(Span::styled(msg, confirm_style)),
             row(inner, status_row),
         );
     } else if local_err_on_status
@@ -4825,6 +4895,13 @@ fn draw_slot_buttons(
     busy: bool,
     buttons: &[(usize, &str)],
 ) {
+    let needed_wide: usize =
+        buttons.iter().map(|(_, l)| width(l)).sum::<usize>() + buttons.len().saturating_sub(1) * 2;
+    let gap: u16 = if needed_wide <= rect.width as usize {
+        2
+    } else {
+        1
+    };
     let mut x = rect.x;
     for &(slot, label) in buttons {
         let w = width(label) as u16;
@@ -4838,7 +4915,7 @@ fn draw_slot_buttons(
         if !busy {
             app.hits.add(r, id);
         }
-        x += w + 2;
+        x += w + gap;
     }
 }
 
@@ -5718,7 +5795,7 @@ mod tests {
                         let expected = if inner.width >= 39 {
                             "Turning on encryption cannot be undone."
                         } else {
-                            "Turning on encryption"
+                            "This cannot be undone."
                         };
                         assert!(
                             lines.last().unwrap().contains(expected),
@@ -5907,9 +5984,15 @@ mod tests {
                     );
                     let text = lines.join("\n");
                     assert!(
-                        text.contains("Delete local"),
+                        text.contains("click again to confirm."),
                         "Addresses(confirm,err={with_local_err}) {ctx}:\n{text}"
                     );
+                    if inner.height >= 7 {
+                        assert!(
+                            text.contains("Delete local"),
+                            "Addresses(confirm,err={with_local_err}) heading {ctx}:\n{text}"
+                        );
+                    }
                     let row_r = app
                         .hits
                         .rect_of(hit(Click::AddressRow(3)))
@@ -5952,9 +6035,15 @@ mod tests {
                     );
                     let text = lines.join("\n");
                     assert!(
-                        text.contains("Delete local"),
+                        text.contains("click again to confirm."),
                         "Addresses(confirm+old info.error) {ctx}:\n{text}"
                     );
+                    if inner.height >= 7 {
+                        assert!(
+                            text.contains("Delete local"),
+                            "Addresses(confirm+old info.error) heading {ctx}:\n{text}"
+                        );
+                    }
                     let row_r = app
                         .hits
                         .rect_of(hit(Click::AddressRow(3)))
@@ -6123,6 +6212,382 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// R8 #1: tapping [Delete] / [Delete local] twice at the exact same screen coordinates
+    /// must confirm and delete the local alias, and the confirmation question must be whole
+    /// (not truncated) at upright phone widths (36 and 41 columns) as well as desktop.
+    #[test]
+    fn address_delete_button_stays_under_finger_and_question_is_whole() {
+        use crate::config::Config;
+        use crate::input::{InputEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        use crate::lineedit::LineEdit;
+        use crate::matrix::{ManageCmd, MatrixCmd, MatrixHandle};
+        use crate::platform::Platform;
+
+        let click_at = |column: u16, row: u16| {
+            InputEvent::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        let rejoin = |lines: &[String]| -> String {
+            lines
+                .iter()
+                .map(|l| l.trim())
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+
+        let long_alias = "#very-long-local-room-address-name-for-phone-testing-12345:example.org";
+        assert_eq!(long_alias.len(), 70);
+
+        for (w, h, many_aliases, local_alias) in [
+            (36u16, 23u16, false, "#local:example.org"),
+            (41, 23, false, "#local:example.org"),
+            (41, 23, true, "#local:example.org"),
+            (36, 23, false, long_alias),
+            (41, 23, false, long_alias),
+            (60, 23, false, "#local:example.org"),
+            (80, 24, false, "#local:example.org"),
+            (80, 24, false, long_alias),
+        ] {
+            let (handle, mut rx) = MatrixHandle::for_test();
+            let mut app = App::new(&Config::default(), std::path::PathBuf::new(), Some(handle));
+            app.set_platform(Platform::Browser);
+            app.set_key_bar(w < 60);
+            app.rooms.push(crate::model::Room::new(
+                "!room:example.org",
+                "rust",
+                crate::model::RoomKind::Room,
+            ));
+            app.active = 0;
+
+            let mut details = full_settings_details();
+            details.local_aliases = vec![local_alias.to_owned()];
+            if many_aliases {
+                details.alt_aliases = (1..=16)
+                    .map(|i| format!("#alt{i:02}:example.org"))
+                    .collect();
+            }
+            let target_idx = 1 + details.alt_aliases.len();
+
+            let mut info =
+                InfoPopup::new("!room:example.org", "rust", crate::model::RoomKind::Room);
+            info.details = Some(details);
+            info.setting_view = Some(SettingSubview::Addresses {
+                input: LineEdit::default(),
+                focus: 0,
+                selected: target_idx,
+                confirm_delete: None,
+                error: None,
+                notice: None,
+            });
+            app.modal = Some(Modal::RoomInfo(Box::new(info)));
+
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            let draw_inner =
+                |app: &mut App, terminal: &mut Terminal<TestBackend>| -> (Rect, Vec<String>) {
+                    terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
+                    let buf = terminal.backend().buffer();
+                    let top = (0..h)
+                        .find(|&y| {
+                            let row_str: String = (0..w).map(|x| buf[(x, y)].symbol()).collect();
+                            row_str.contains(" Room addresses ")
+                        })
+                        .unwrap_or_else(|| panic!("missing Room addresses popup at {w}x{h}"));
+                    let left = (0..w)
+                        .take_while(|&x| {
+                            let prefix: String = (0..=x).map(|c| buf[(c, top)].symbol()).collect();
+                            !prefix.contains(" Room addresses ")
+                        })
+                        .filter(|&x| buf[(x, top)].symbol() == "╭")
+                        .last()
+                        .unwrap_or_else(|| panic!("missing popup left border at {w}x{h}"));
+                    let right = (left + 1..w)
+                        .find(|&x| buf[(x, top)].symbol() == "╮")
+                        .unwrap_or_else(|| panic!("missing popup right border at {w}x{h}"));
+                    let bottom = (top + 1..h)
+                        .find(|&y| buf[(left, y)].symbol() == "╰")
+                        .unwrap_or_else(|| panic!("missing popup bottom border at {w}x{h}"));
+                    let inner = Rect::new(
+                        left + 2,
+                        top + 1,
+                        (right - left + 1).saturating_sub(4),
+                        (bottom - top + 1).saturating_sub(2),
+                    );
+                    let lines = (inner.y..inner.bottom())
+                        .map(|y| {
+                            (inner.x..inner.right())
+                                .map(|x| buf[(x, y)].symbol())
+                                .collect::<String>()
+                        })
+                        .collect();
+                    (inner, lines)
+                };
+
+            let (inner1, lines1) = draw_inner(&mut app, &mut terminal);
+            let del1 = app
+                .hits
+                .rect_of(hit(Click::AddressDeleteLocal(target_idx)))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "missing Delete hit before tap 1 at {w}x{h} (many={many_aliases}):\n{}",
+                        lines1.join("\n")
+                    )
+                });
+            assert!(
+                del1.x >= inner1.x
+                    && del1.right() <= inner1.right()
+                    && del1.y >= inner1.y
+                    && del1.bottom() <= inner1.bottom(),
+                "Delete hit outside inner at {w}x{h} (many={many_aliases}): del1={del1:?} inner1={inner1:?}"
+            );
+            assert_subview_hits_inside(&app, inner1, &format!("tap1 {w}x{h} many={many_aliases}"));
+
+            // First tap arms confirmation without sending a delete command.
+            app.on_event(click_at(del1.x, del1.y));
+            let mut cmds = Vec::new();
+            while let Ok(cmd) = rx.try_recv() {
+                cmds.push(cmd);
+            }
+            assert!(
+                cmds.is_empty(),
+                "first tap should only ask at {w}x{h} (many={many_aliases})"
+            );
+
+            let (inner2, lines2) = draw_inner(&mut app, &mut terminal);
+            let del2 = app
+                .hits
+                .rect_of(hit(Click::AddressDeleteLocal(target_idx)))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "missing Delete hit after tap 1 at {w}x{h} (many={many_aliases}):\n{}",
+                        lines2.join("\n")
+                    )
+                });
+            assert_eq!(
+                del2,
+                del1,
+                "Delete button moved under the finger at {w}x{h} (many={many_aliases}):\nbefore:\n{}\nafter:\n{}",
+                lines1.join("\n"),
+                lines2.join("\n")
+            );
+            // L1: the Address field and all three action buttons stay visible and clickable
+            // while the confirmation is up (even with a 70-character address).
+            assert!(
+                app.hits
+                    .rect_of(HitId::Input(InputTarget::RoomSettingAlias))
+                    .is_some(),
+                "Address input hidden while confirming at {w}x{h} ({local_alias}):\n{}",
+                lines2.join("\n")
+            );
+            for slot in [1usize, 2, 3] {
+                assert!(
+                    app.hits.rect_of(hit(Click::SettingSlot(slot))).is_some(),
+                    "SettingSlot({slot}) hidden while confirming at {w}x{h} ({local_alias}):\n{}",
+                    lines2.join("\n")
+                );
+            }
+            assert_subview_hits_inside(&app, inner2, &format!("tap2 {w}x{h} many={many_aliases}"));
+
+            // L2: the action prompt "click again to confirm." stays whole even with a 70-char
+            // address at 36 and 41 columns.
+            let whole = rejoin(&lines2);
+            assert!(
+                whole.contains("Delete local ") && whole.contains("click again to confirm."),
+                "confirmation question truncated at {w}x{h} ({local_alias}):\n{}",
+                lines2.join("\n")
+            );
+            if w >= 80 && local_alias == "#local:example.org" {
+                assert!(
+                    whole.contains(
+                        "Delete local #local:example.org? Press Del or click again to confirm."
+                    ),
+                    "wide confirmation question changed at {w}x{h}:\n{}",
+                    lines2.join("\n")
+                );
+            }
+
+            // Second tap at the exact same coordinates must delete the alias.
+            app.on_event(click_at(del1.x, del1.y));
+            while let Ok(cmd) = rx.try_recv() {
+                cmds.push(cmd);
+            }
+            assert!(
+                cmds.iter().any(|cmd| matches!(
+                    cmd,
+                    MatrixCmd::Manage(ManageCmd::DeleteLocalAlias { room_id, alias })
+                        if room_id == "!room:example.org" && alias == local_alias
+                )),
+                "second tap at same coords did not delete at {w}x{h} (many={many_aliases}): cmds={cmds:?}"
+            );
+        }
+
+        // L2 short sideways phone (41x9, 41x10, with/without key bar): "click again to confirm."
+        // stays whole on the status row without shifting the list.
+        for (w, h, key_bar) in [
+            (41u16, 9u16, true),
+            (41, 9, false),
+            (41, 10, true),
+            (41, 10, false),
+            (36, 9, true),
+        ] {
+            let mut app = App::demo();
+            app.set_platform(Platform::Browser);
+            app.set_key_bar(key_bar);
+            let room = app.rooms[app.active].clone();
+            let mut info = InfoPopup::new(&room.id, &room.name, room.kind);
+            info.details = Some(full_settings_details());
+            info.setting_view = Some(SettingSubview::Addresses {
+                input: LineEdit::default(),
+                focus: 0,
+                selected: 3,
+                confirm_delete: Some(long_alias.to_owned()),
+                error: None,
+                notice: None,
+            });
+            app.modal = Some(Modal::RoomInfo(Box::new(info)));
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            terminal
+                .draw(|frame| crate::ui::draw(frame, &mut app))
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            let screen_text: String = (0..h)
+                .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                screen_text.contains("click again to confirm."),
+                "short confirmation truncated at {w}x{h} key_bar={key_bar}:\n{screen_text}"
+            );
+        }
+    }
+
+    /// R8 #2 + L3: both irreversible encryption warning sentences must wrap and stay whole at
+    /// upright phone widths (36 and 41 columns), and at short sideways heights (e.g. 41x8)
+    /// "cannot be undone." stays whole without being cut off mid-word.
+    #[test]
+    fn encrypt_warning_is_whole_at_phone_width() {
+        use crate::lineedit::LineEdit;
+        use crate::platform::Platform;
+
+        let draw_encrypt = |w: u16, h: u16, key_bar: bool| -> (App, Rect, Vec<String>) {
+            let mut app = App::demo();
+            app.set_platform(Platform::Browser);
+            app.set_key_bar(key_bar);
+            let room = app.rooms[app.active].clone();
+            let mut info = InfoPopup::new(&room.id, &room.name, room.kind);
+            info.details = Some(full_settings_details());
+            info.setting_view = Some(SettingSubview::EncryptConfirm {
+                confirm: LineEdit::default(),
+                focus: 0,
+                error: None,
+            });
+            app.modal = Some(Modal::RoomInfo(Box::new(info)));
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            terminal
+                .draw(|frame| crate::ui::draw(frame, &mut app))
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            let top = (0..h)
+                .find(|&y| {
+                    let row_str: String = (0..w).map(|x| buf[(x, y)].symbol()).collect();
+                    row_str.contains(" Turn encryption ON ")
+                })
+                .unwrap_or_else(|| panic!("missing Turn encryption ON popup at {w}x{h}"));
+            let left = (0..w)
+                .take_while(|&x| {
+                    let prefix: String = (0..=x).map(|c| buf[(c, top)].symbol()).collect();
+                    !prefix.contains(" Turn encryption ON ")
+                })
+                .filter(|&x| buf[(x, top)].symbol() == "╭")
+                .last()
+                .unwrap_or_else(|| panic!("missing popup left border at {w}x{h}"));
+            let right = (left + 1..w)
+                .find(|&x| buf[(x, top)].symbol() == "╮")
+                .unwrap_or_else(|| panic!("missing popup right border at {w}x{h}"));
+            let bottom = (top + 1..h)
+                .find(|&y| buf[(left, y)].symbol() == "╰")
+                .unwrap_or_else(|| panic!("missing popup bottom border at {w}x{h}"));
+            let inner = Rect::new(
+                left + 2,
+                top + 1,
+                (right - left + 1).saturating_sub(4),
+                (bottom - top + 1).saturating_sub(2),
+            );
+            let lines: Vec<String> = (inner.y..inner.bottom())
+                .map(|y| {
+                    (inner.x..inner.right())
+                        .map(|x| buf[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect();
+            (app, inner, lines)
+        };
+
+        for (w, h) in [(36u16, 23u16), (41, 23), (60, 23), (80, 24)] {
+            let (app, inner, lines) = draw_encrypt(w, h, w < 60);
+            let joined = lines
+                .iter()
+                .map(|l| l.trim())
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            for sentence in [
+                "Turning on encryption cannot be undone.",
+                "You will not be able to turn encryption off later.",
+            ] {
+                assert!(
+                    joined.contains(sentence),
+                    "EncryptConfirm lost {sentence:?} at {w}x{h}:\n{}",
+                    lines.join("\n")
+                );
+            }
+            assert!(
+                joined.contains("Type ENCRYPT") && joined.contains("[Turn encryption on]"),
+                "EncryptConfirm missing field/buttons at {w}x{h}:\n{}",
+                lines.join("\n")
+            );
+            assert_subview_hits_inside(&app, inner, &format!("EncryptConfirm whole {w}x{h}"));
+        }
+
+        // L3: short sideways heights (3..=5 inner rows) keep "cannot be undone." whole.
+        for (w, h, key_bar) in [
+            (41u16, 8u16, true),
+            (41, 9, true),
+            (41, 8, false),
+            (41, 7, false),
+            (36, 8, true),
+            (36, 9, true),
+            (36, 7, false),
+        ] {
+            let (app, inner, lines) = draw_encrypt(w, h, key_bar);
+            let joined = lines
+                .iter()
+                .map(|l| l.trim())
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(
+                joined.contains("cannot be undone."),
+                "EncryptConfirm cut warning at {w}x{h} key_bar={key_bar} (inner={inner:?}):\n{}",
+                lines.join("\n")
+            );
+            assert!(
+                joined.contains("Type ENCRYPT") && joined.contains("[Turn encryption on]"),
+                "EncryptConfirm missing field/buttons at {w}x{h} key_bar={key_bar}:\n{}",
+                lines.join("\n")
+            );
+            assert_subview_hits_inside(
+                &app,
+                inner,
+                &format!("EncryptConfirm short {w}x{h} kb={key_bar}"),
+            );
         }
     }
 }
