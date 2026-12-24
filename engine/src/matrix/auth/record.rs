@@ -857,14 +857,31 @@ pub(crate) enum Relogin {
     Keep,
     /// Another device of the account: a new login, with new stores.
     Fresh,
-    /// Another account: not used, and nothing here changes; its tokens go back.
+    /// Another account: not used, and nothing here changes; its tokens go back
+    /// ([`Relogin::ends`]).
     OtherAccount,
     /// The same device without its stores, their passphrase or its record: not used
     /// (new stores would give an old device new keys); its tokens go back.
     StoresGone,
     /// The saved session is another version's, damaged, or another session's: nothing
-    /// is written over it; the tokens go back.
+    /// is written over it; the tokens go back ([`Relogin::ends`]).
     NotKept,
+}
+
+impl Relogin {
+    /// Whether the login again, for `target` and come back as `new` (account and device),
+    /// is ended on the server when it is not used: its tokens go back, and its device goes
+    /// with them. Never the device it was for, whose keys may well be here.
+    pub(crate) fn ends(self, target: (&str, &str), new: (&str, &str)) -> bool {
+        match self {
+            // The one exception, on purpose: the keys of that device are gone, and it would
+            // stay in the account's list with nobody to use it.
+            Self::StoresGone => true,
+            Self::Keep | Self::Fresh | Self::OtherAccount | Self::NotKept => {
+                !super::renews(target, new)
+            }
+        }
+    }
 }
 
 /// The one rule of every login again (by password or by the browser): `saved` is what
@@ -1403,6 +1420,39 @@ mod tests {
         for new in [me, other_device] {
             assert_eq!(relogin(&theirs, other_device, new, true), Relogin::NotKept);
         }
+    }
+
+    #[test]
+    fn a_login_again_that_is_not_used_never_ends_the_device_it_was_for() {
+        let me = ("@alice:example.org", "DEVICEA");
+        let other_device = ("@alice:example.org", "DEVICEB");
+        let other_account = ("@bob:example.org", "DEVICEA");
+        let mut theirs = oauth_record();
+        theirs.device = "DEVICEC".to_owned();
+        // A newer build's session in another tab, one that cannot be read, another one:
+        // the device the login was for may have its keys here all the same.
+        for saved in [
+            parse(r#"{"version":4294967295}"#),
+            parse("not a record"),
+            Saved::Record(theirs),
+        ] {
+            let ends = |new| relogin(&saved, me, new, true).ends(me, new);
+            assert!(!ends(me));
+            assert!(ends(other_device));
+            assert!(ends(other_account));
+        }
+        let saved = Saved::Record(oauth_record());
+        let rule = |new, stores| relogin(&saved, me, new, stores);
+        // Another account's goes back, but not one that differs in the case of its name only.
+        assert!(rule(other_account, true).ends(me, other_account));
+        let me_again = ("@Alice:example.org", "DEVICEA");
+        assert_eq!(rule(me_again, true), Relogin::OtherAccount);
+        assert!(!rule(me_again, true).ends(me, me_again));
+        // Another device whose stores could not be made goes back too.
+        assert!(rule(other_device, true).ends(me, other_device));
+        // Only a device whose keys are gone is ended itself.
+        assert!(!rule(me, true).ends(me, me));
+        assert!(rule(me, false).ends(me, me));
     }
 
     #[test]

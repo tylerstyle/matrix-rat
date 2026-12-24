@@ -1217,7 +1217,7 @@ if (part("plain")) {
     await page.eval(`(() => { sessionStorage.setItem('mr.oauth.pending',
       ${JSON.stringify(JSON.stringify({ ...JSON.parse(pending(state)), ...login }))}); return true; })()`);
     await page.navigate(new URL(`?code=c0de&state=${state}`, pageUrl).href);
-    const there = await page.waitText(said, 30000);
+    const there = await page.waitFor((text) => timesSaid(text, said) > 0, JSON.stringify(said), 30000);
     const asked = await page.eval("window.__back");
     await page.cmd("Page.removeScriptToEvaluateOnNewDocument", { identifier: script.identifier });
     return { there, asked, text: await page.text() };
@@ -1255,6 +1255,27 @@ if (part("plain")) {
       timesSaid(came.text, "Log out") === 0,
     JSON.stringify({ there: came.there, ...came.asked }));
   await page.screenshot("1-other-account.png");
+  // A login again, and meanwhile the saved session is one this page cannot use (another
+  // tab with a newer build wrote it, or it cannot be read): it stays as it is. The device
+  // the login was for is not ended, its keys may be here; another device is, once.
+  let turn = 8;
+  for (const [what, session, stays] of [
+    ["of another version", JSON.stringify({ version: 4294967295 }), "was written by a newer matrix-rat; it was kept."],
+    ["that cannot be read", "not a record", "The saved session could not be read; it was kept."]]) {
+    for (const [device, revoked] of [["SMOKEDEVICE", ""], ["OTHERDEVICE", "refresh_token (the refresh token)"]]) {
+      await page.eval(`(() => { localStorage.setItem('mr.session', ${JSON.stringify(session)}); return true; })()`);
+      came = await comesBack(`5tate${turn++}`, again,
+        { status: 200, body: { user_id: "@me:example.org", device_id: device } }, [200],
+        "The saved session here is another one, or could not be read.");
+      const same = await page.eval(`localStorage.getItem('mr.session') === ${JSON.stringify(session)}`);
+      ok(`a login again beside a saved session ${what} ${revoked ? "is revoked once for another device" : "is not revoked for the device it was for"}`,
+        came.there && same && came.asked?.whoami === 1 && came.asked?.revoked.join() === revoked &&
+          timesSaid(came.text, "The login was not kept") === (revoked ? 1 : 0) && timesSaid(came.text, stays) === 1,
+        JSON.stringify({ there: came.there, same, ...came.asked }));
+    }
+  }
+  await page.screenshot("1-not-this-session.png");
+  await page.eval("(() => { localStorage.removeItem('mr.session'); return true; })()");
   after = await page.eval(KEPT);
   ok("nothing of a login that is not kept stays in the page", !after.record && !after.passphrase && !after.pending);
 }

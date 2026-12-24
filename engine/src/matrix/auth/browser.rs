@@ -541,7 +541,8 @@ impl NewSession {
         })
     }
 
-    /// Its tokens, to give back if the login is not kept.
+    /// Its tokens, to give back if the login is not kept (a login again's only by
+    /// [`give_back_again`]).
     fn unkept(&self) -> Unkept {
         Unkept::new(
             Some(&self.user),
@@ -691,13 +692,24 @@ enum Again {
     Redirect,
 }
 
+/// Gives back the tokens of `new`, a login again for `target` that is not used, unless
+/// that could end the device whose keys are here: [`Relogin::ends`] says. The one way for
+/// every login again; [`NewSession::unkept`] alone is for a login that made a new device.
+async fn give_back_again(new: &NewSession, rule: Relogin, target: (&str, &str), saving: &Saving) {
+    if rule.ends(target, (&new.user, &new.device)) {
+        new.unkept().give_back(saving).await;
+    } else {
+        page::log_kind("a login not kept may be of the device in use: not given back");
+    }
+}
+
 /// After a login again, by [`record::relogin`]'s one rule: the same account and device
 /// keep their stores; another device is a new login with new stores (`kept_device: false`,
 /// the native note). Another account is not kept; the same device without its stores, their
 /// passphrase or its record is not used (new stores would give an old device new keys),
 /// and a saved session of another version, a damaged one or another session's is not
-/// written over: the tokens are given back. `target` is the account and device it was
-/// for, `passphrase` the stores' one, if there is one.
+/// written over: the tokens are given back ([`give_back_again`]). `target` is the account
+/// and device it was for, `passphrase` the stores' one, if there is one.
 async fn finish_reauth(
     local: &PageStorage,
     new: NewSession,
@@ -749,9 +761,7 @@ async fn finish_reauth(
         }
         (Relogin::OtherAccount, saved, _) => {
             page::log_kind("logged in again as another account: not kept");
-            if !super::renews(target, (&new.user, &new.device)) {
-                new.unkept().give_back(saving).await;
-            }
+            give_back_again(&new, rule, target, saving).await;
             // Whether the form of the session, with its "Log out", is there to go back to.
             let form = match (again, saved) {
                 (Again::Form, _) => true,
@@ -766,16 +776,17 @@ async fn finish_reauth(
         }
         (Relogin::NotKept, _, _) => {
             page::log_kind("logged in again, but the saved session is not this one's: not kept");
-            new.unkept().give_back(saving).await;
+            give_back_again(&new, rule, target, saving).await;
             bail!(NOT_THIS_SESSIONS)
         }
         (Relogin::Keep | Relogin::StoresGone, _, _) => {
             page::log_kind("logged in again, but the device's stores are gone");
-            new.unkept().give_back(saving).await;
+            // Its device is ended on purpose, the one exception of `Relogin::ends`.
+            give_back_again(&new, Relogin::StoresGone, target, saving).await;
             match again {
                 Again::Form => bail!(STORES_GONE_REAUTH),
                 Again::Redirect => {
-                    // Its device was just ended: nothing of it is left to use here.
+                    // With its device ended, nothing of it is left to use here.
                     record::remove(local);
                     bail!(STORES_GONE_RELOGIN)
                 }
@@ -1382,12 +1393,9 @@ async fn finish_redirect(
         let passphrase = match local.read(record::PASSPHRASE) {
             Ok(passphrase) => passphrase.map(Zeroizing::new),
             Err(Unreadable) => {
-                // Not "the stores are gone": nothing of the session is removed. The
-                // tokens of the same device are not given back (that would end it).
+                // Not "the stores are gone": nothing of the session is removed.
                 page::log_kind("the stores' passphrase could not be read: nothing changed");
-                if !super::renews(target, (&new.user, &new.device)) {
-                    new.unkept().give_back(&saving).await;
-                }
+                give_back_again(&new, Relogin::NotKept, target, &saving).await;
                 return Err(saving.words(&anyhow!(PASSPHRASE_UNREAD)));
             }
         };

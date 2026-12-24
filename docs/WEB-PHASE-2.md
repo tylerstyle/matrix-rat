@@ -397,8 +397,10 @@ a short feature list. From the test build, with what the review added:
     request and `whoami` time out after 30 s; a login that cannot be kept is revoked with
     its refresh token, or its access token if it has no other (RFC 7009; a password login is
     logged out). Not so a login again that may be of the device in use: one that `whoami` did
-    not confirm, or whose stores or passphrase could not be checked. The stable scope
-    names, as the SDK now uses. https for the account service's endpoints
+    not confirm, or whose stores or passphrase could not be checked, or one of that very
+    device beside a saved session of another version, a damaged one or another session's
+    (`Relogin::ends`; only a device whose stores are gone is ended itself). The stable
+    scope names, as the SDK now uses. https for the account service's endpoints
     (`require_https`, test build `oauth.rs:57`).
   - An answer with no pending login in this tab (started in Safari, answered in the
     home-screen app, or the other way round): the address is cleaned and the login screen
@@ -422,10 +424,11 @@ a short feature list. From the test build, with what the review added:
   after a login by the browser the record goes too, and the login screen says that the
   stores are gone; on the password form it says "log out, then log in". A saved session of
   another version, a damaged one or another session's is never written over (tokens given
-  back). The re-authenticate form has "Log out", on both platforms: Esc shows what it
-  loses (the device's keys and the messages kept here; what cannot be decrypted elsewhere
-  stays unreadable without a key backup) and never moves the focus; logging out is an act
-  of its own, Tab to it and Enter (the footer then says "Enter log out") or a tap on it. The
+  back, but not those of the device the login was for). The re-authenticate form has "Log
+  out", on both platforms: Esc shows what it loses (the device's keys and the messages kept
+  here; what cannot be decrypted elsewhere stays unreadable without a key backup) and never
+  moves the focus; logging out is an act of its own, Tab to it and Enter (the footer then
+  says "Enter log out") or a tap on it. The
   session goes here only; its device stays listed on the account (there is no token left
   to tell the server with).
 - Logout: remove the record and the passphrase (the stores are unreadable at once; the
