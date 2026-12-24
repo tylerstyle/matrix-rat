@@ -320,6 +320,17 @@ pub fn is_session_ended(event: &MatrixEvent) -> bool {
     )
 }
 
+/// Whether `event` says that nobody is logged in here any more: a logout, and a start
+/// that finds no session (or one the server ended, which counts as none). What the login
+/// left outside the page goes then, its notifications. Not at the other ends of a session
+/// ([`is_session_ended`]): the same login goes on after them.
+pub fn nobody_logged_in(event: &MatrixEvent) -> bool {
+    matches!(
+        event,
+        MatrixEvent::LoggedOut | MatrixEvent::NeedLogin { .. }
+    )
+}
+
 /// Whether the session's end at `event` also forgets what was being written (the copy
 /// the stopped page offers with "Copy unsent draft"). Not when the worker crashed or
 /// must start again: the page stops right after, and what was being written is then all
@@ -569,6 +580,26 @@ mod tests {
         assert!(!session_end_clears_unsent_draft(
             &MatrixEvent::ActionFailed(String::new())
         ));
+    }
+
+    /// A page whose worker stopped still has its login. (So have one that asks to log in
+    /// again and one that could not open its session: `web/check/smoke.mjs`, the part
+    /// "session-end".)
+    #[test]
+    fn only_a_logout_and_a_start_without_a_session_end_the_login() {
+        for gone in [
+            MatrixEvent::LoggedOut,
+            MatrixEvent::NeedLogin { reason: None },
+        ] {
+            assert!(
+                is_session_ended(&gone) && nobody_logged_in(&gone),
+                "{gone:?}"
+            );
+        }
+        for goes_on in [MatrixEvent::WorkerCrashed, MatrixEvent::WorkerNeedsRestart] {
+            assert!(is_session_ended(&goes_on), "{goes_on:?}");
+            assert!(!nobody_logged_in(&goes_on), "{goes_on:?}");
+        }
     }
 
     /// `web/tools/test_tools.py` runs `early.js` on lines of this form.

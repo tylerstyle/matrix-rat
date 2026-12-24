@@ -370,19 +370,42 @@ pub(crate) fn close_room_notifications(shell: &Rc<Shell>, room_id: &str) {
         detach_handlers(&fallback);
         close_notification(&fallback);
     }
-    let Some(registration) = service_worker::active_registration() else {
+    if let Some(registration) = service_worker::active_registration() {
+        close_shown(&registration, Some(&tag));
+    }
+}
+
+/// Closes every notification of the app's, whatever room or reminder it is about: nobody
+/// is logged in any more. At a logout the page loads again right after, maybe before the
+/// browser has listed them; the start that then finds no session closes what is left.
+pub(crate) fn close_all_notifications(shell: &Rc<Shell>) {
+    shell.close_fallback_notifications();
+    if let Some(registration) = service_worker::active_registration() {
+        close_shown(&registration, None);
         return;
-    };
+    }
+    // A start: this page has not registered the worker yet, an earlier one may have.
+    wasm_bindgen_futures::spawn_local(async {
+        if let Some(registration) = service_worker::kept_registration().await {
+            close_shown(&registration, None);
+        }
+    });
+}
+
+/// Closes the notifications shown through `registration`: the ones with `tag`, or all.
+fn close_shown(registration: &ServiceWorkerRegistration, tag: Option<&str>) {
     let Some(get_notifications) =
-        Reflect::get(&registration, &JsValue::from_str("getNotifications"))
+        Reflect::get(registration, &JsValue::from_str("getNotifications"))
             .ok()
             .and_then(|value| value.dyn_into::<Function>().ok())
     else {
         return;
     };
     let filter = Object::new();
-    set_str(&filter, "tag", &tag);
-    let Ok(result) = get_notifications.call1(&registration, &filter) else {
+    if let Some(tag) = tag {
+        set_str(&filter, "tag", tag);
+    }
+    let Ok(result) = get_notifications.call1(registration, &filter) else {
         return;
     };
     let promise = Promise::resolve(&result);

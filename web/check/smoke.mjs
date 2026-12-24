@@ -21049,10 +21049,34 @@ if (part("browser-crash-safety")) {
   }
 }
 
-// --- 9. The session after a freeze -------------------------------------------------
-// Tokens refreshed while the page was frozen are in the record once it runs again.
+// --- 9. The end of a session: a freeze, a logout ----------------------------------
+// Tokens refreshed while the page was frozen are in the record once it runs again; the
+// notifications go with the login (and only with it).
 if (sessionUrl && part("session-end")) {
   const homeserver = new URL(sessionUrl).origin;
+  const inOldDocument = "window.__endOld === 1";
+  // The three a login may have left: a room's, a reminder's, one without a tag.
+  const showNotifications = (page) => page.eval(`(async () => {
+    const reg = await navigator.serviceWorker.ready;
+    // Without requireInteraction the headless browser closes them itself after a while.
+    await reg.showNotification("room", { tag: "mr-room-" + "0".repeat(32), requireInteraction: true });
+    await reg.showNotification("reminder", { tag: "mr-rem-" + "1".repeat(32), requireInteraction: true });
+    await reg.showNotification("untagged", { requireInteraction: true });
+    return (await reg.getNotifications()).length;
+  })()`);
+  const notifications = (page) => page.eval(`(async () => {
+    const reg = await navigator.serviceWorker.getRegistration();
+    return reg ? (await reg.getNotifications()).length : -1;
+  })()`).catch(() => -1);
+  const waitNotifications = async (page, want, timeout = 5000) => {
+    const end = Date.now() + timeout;
+    let count = await notifications(page);
+    while (count !== want && Date.now() < end) {
+      await sleep(100);
+      count = await notifications(page);
+    }
+    return count;
+  };
   const openRoom = async (page, name, marker) => {
     await page.key("k", "KeyK", 75, 2);
     await page.type(name.toLowerCase());
@@ -21062,6 +21086,7 @@ if (sessionUrl && part("session-end")) {
   const linesWith = (text) => consoleLines.filter((line) => line.includes(text)).length;
 
   const tabA = await Page.open("end-a", null);
+  let tabB = null;
   let spacer = null;
   let token = "";
   let roomId = "";
@@ -21190,8 +21215,88 @@ if (sessionUrl && part("session-end")) {
         tokens.answered === 1 && refreshAfter === "smoke-refresh-two",
       JSON.stringify({ loggedIn, roomOpen, refreshing, resumed, ...tokens,
         before: refreshBefore === "smoke-refresh-one", after: refreshAfter === "smoke-refresh-two" }));
+    await spacer.close();
+    spacer = null;
+    await tabA.cmd("Page.bringToFront");
+    await tabA.cmd("Emulation.setFocusEmulationEnabled", { enabled: true });
+
+    // 9b. The notifications stay while the login does: at another start, at one that
+    //     cannot read the record, and at one that asks to log in again.
+    await send("Browser.grantPermissions", {
+      permissions: ["notifications"],
+      origin: homeserver,
+      browserContextId: tabA.browserContextId,
+    });
+    const shown = await showNotifications(tabA);
+    const raw = await tabA.eval("localStorage.getItem('mr.session')");
+    const stay = {};
+    const startWith = async (name, record, there) => {
+      await tabA.eval(`localStorage.setItem('mr.session', ${JSON.stringify(record)}); true`);
+      await tabA.navigate(sessionUrl);
+      const up = await tabA.waitFor(there, name, 60000);
+      await sleep(1500);
+      stay[name] = up ? await notifications(tabA) : -1;
+    };
+    await startWith("a damaged record", "{", (t) => t.includes("The saved session could not be read"));
+    const soft = { ...JSON.parse(raw), soft_logout: true };
+    delete soft.tokens;
+    await startWith("a login again", JSON.stringify(soft), (t) => t.includes("Re-authenticate session"));
+    await startWith("the session", raw, (t) => isSyncedScreen(t));
+    ok("session-end: notifications stay at a start with the session, with one that cannot be read, and with one to log in to again",
+      shown === 3 && Object.values(stay).every((count) => count === 3), JSON.stringify({ shown, ...stay }));
+
+    // 9c. Another tab takes the session over.
+    tabB = await Page.open("end-b", sessionUrl, 1280, 800, "dark", tabA.browserContextId);
+    const choice = await tabB.waitOverlay((o) => o.shown && o.button === "Use here", "Use here");
+    if (choice?.button === "Use here") await tabB.clickOverlayButton();
+    await tabB.waitFor((t) => isSyncedScreen(t), "the session in the other tab", 60000);
+    await afterStart(tabB, "bob");
+    await tabA.waitOverlay((o) => o.shown && o.text.includes("this page stopped"), "the first tab's stop");
+    // 9d. The logout in the other tab.
+    const shownAgain = await showNotifications(tabB);
+    await tabB.eval(`(() => {
+      window.__endOld = 1;
+      const orig = ServiceWorkerRegistration.prototype.getNotifications;
+      ServiceWorkerRegistration.prototype.getNotifications = function (filter) {
+        if (!(filter && filter.tag)) sessionStorage.setItem("smoke.asked", "1");
+        return orig.apply(this, arguments);
+      };
+    })()`);
+    await tabB.cmd("Page.bringToFront");
+    await tabB.key("p", "KeyP", 80, 2);
+    await tabB.waitText("Command palette");
+    await tabB.type("log out");
+    for (let i = 0; i < 3; i++) {
+      await sleep(300);
+      await tabB.key("Enter", "Enter", 13);
+    }
+    const reloaded = async (page, timeout) => {
+      const end = Date.now() + timeout;
+      while (Date.now() < end) {
+        await sleep(100);
+        if ((await page.eval(`document.readyState === 'complete' && !(${inOldDocument})`).catch(() => false)) === true) return true;
+      }
+      return false;
+    };
+    const loggedOut = (await reloaded(tabB, 30000)) && (await tabB.waitText("Log in to Matrix", 60000));
+    const askedAtLogout = await tabB.eval("sessionStorage.getItem('smoke.asked') === '1'");
+    const leftAfterLogout = await waitNotifications(tabB, 0);
+    ok("session-end: a logout closes every notification of the app's, a reminder's too",
+      shownAgain >= 3 && loggedOut && askedAtLogout && leftAfterLogout === 0,
+      JSON.stringify({ shownAgain, loggedOut, askedAtLogout, leftAfterLogout }));
+
+    // 9e. Notifications that outlived the logout (the page was gone before the browser
+    //     had listed them): the next start without a session closes them.
+    const shownWithout = await showNotifications(tabB);
+    await tabB.navigate(sessionUrl);
+    const loginScreen = await tabB.waitText("Log in to Matrix", 60000);
+    const leftAfterStart = await waitNotifications(tabB, 0);
+    ok("session-end: a start without a session closes the notifications an earlier login left",
+      shownWithout === 3 && loginScreen && leftAfterStart === 0,
+      JSON.stringify({ shownWithout, loginScreen, leftAfterStart }));
   } finally {
     if (spacer) await spacer.close().catch(() => {});
+    if (tabB) await tabB.close().catch(() => {});
     await tabA.close().catch(() => {});
     if (token) {
       // The app's own logout ended this token when all went well: a login of its own then.

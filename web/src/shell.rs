@@ -1208,6 +1208,12 @@ impl Shell {
         }
     }
 
+    pub(crate) fn close_fallback_notifications(&self) {
+        if let Ok(mut dom_state) = self.notify_dom.try_borrow_mut() {
+            dom_state.clear();
+        }
+    }
+
     pub(crate) fn take_fallback_notification(&self, tag: &str) -> Option<wasm_bindgen::JsValue> {
         self.notify_dom
             .try_borrow_mut()
@@ -2044,6 +2050,9 @@ impl Shell {
         self.clear_badge();
         files_dom::revoke_pending_downloads();
         notify_dom::clear_notice_key_cache();
+        if page::nobody_logged_in(event) {
+            notify_dom::close_all_notifications(self);
+        }
         if let Ok(mut avatars) = self.avatars.try_borrow_mut() {
             avatars.clear();
         }
