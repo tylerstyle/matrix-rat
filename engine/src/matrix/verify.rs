@@ -15,33 +15,39 @@ use futures::{Stream, StreamExt, pin_mut};
 use matrix_sdk::config::RequestConfig;
 use matrix_sdk::encryption::VerificationState;
 use matrix_sdk::encryption::backups::BackupState;
+use matrix_sdk::encryption::identities::UserIdentity;
 use matrix_sdk::encryption::verification::{
     CancelInfo, SasState, SasVerification, Verification, VerificationRequest,
     VerificationRequestState,
 };
 use matrix_sdk::event_handler::EventHandlerHandle;
+use matrix_sdk::ruma::api::client::state::get_state_event_for_key;
 use matrix_sdk::ruma::api::client::to_device::send_event_to_device::v3::Request as SendToDevice;
 use matrix_sdk::ruma::api::client::uiaa::{
     AuthData, MatrixUserIdentifier, Password, UserIdentifier,
 };
+use matrix_sdk::ruma::api::error::ErrorKind;
 use matrix_sdk::ruma::events::key::verification::VerificationMethod;
 use matrix_sdk::ruma::events::key::verification::cancel::CancelCode;
 use matrix_sdk::ruma::events::key::verification::request::ToDeviceKeyVerificationRequestEvent;
 use matrix_sdk::ruma::events::room::encrypted::{
     EncryptedEventScheme, OriginalSyncRoomEncryptedEvent, RoomEncryptedEventContent,
 };
+use matrix_sdk::ruma::events::room::member::{MembershipState, RoomMemberEventContent};
 use matrix_sdk::ruma::events::room::message::{MessageType, OriginalSyncRoomMessageEvent};
 use matrix_sdk::ruma::events::secret::send::ToDeviceSecretSendEvent;
 use matrix_sdk::ruma::events::{
-    AnySyncMessageLikeEvent, AnyToDeviceEventContent, MessageLikeEventType, ToDeviceEventType,
+    AnySyncMessageLikeEvent, AnyToDeviceEventContent, MessageLikeEventType, StateEventType,
+    ToDeviceEventType,
 };
 use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::to_device::DeviceIdOrAllDevices;
 use matrix_sdk::ruma::{
     DeviceId, MilliSecondsSinceUnixEpoch, OwnedDeviceId, OwnedUserId, TransactionId, UserId,
 };
-use matrix_sdk::{Client, SendOutsideWasm};
+use matrix_sdk::{Client, Room, SendOutsideWasm};
 use tokio::sync::Notify;
+use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use super::crypto_handle::CryptoHandle;
@@ -142,6 +148,9 @@ impl std::fmt::Debug for SasEmoji {
 pub enum VerifyStage {
     /// The other side asks to verify; accept or decline.
     Requested,
+    /// The person to verify has yet to accept the invitation to the direct chat: they are
+    /// asked there once they are in it.
+    Invited,
     /// We asked; nobody has answered yet.
     Waiting,
     /// Both sides agreed; the other side is expected to begin the comparison.
@@ -177,6 +186,7 @@ impl std::fmt::Debug for VerifyStage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Requested => f.write_str("Requested"),
+            Self::Invited => f.write_str("Invited"),
             Self::Waiting => f.write_str("Waiting"),
             Self::Ready => f.write_str("Ready"),
             Self::Starting => f.write_str("Starting"),
@@ -1267,18 +1277,139 @@ impl Flow {
         };
     }
 
-    /// Sends our request: to the one device this verification is meant for, or to all
-    /// of the user's other devices.
-    async fn request(&mut self, client: &Client) -> Result<VerificationRequest, String> {
+    /// Sends our request: to the one device this verification is meant for, to all of the
+    /// user's other devices, or to another person.
+    async fn request(
+        &mut self,
+        client: &Client,
+        answers: &mut UnboundedReceiver<Answer>,
+    ) -> Result<VerificationRequest, String> {
         match &self.target {
             Target::Device(device) => {
                 let (request, label) = request_device(client, device).await?;
                 self.peer = label;
                 Ok(request)
             }
-            Target::User(user_id) => request_user(client, user_id).await,
+            Target::User(user_id) => {
+                let user_id = user_id.clone();
+                self.request_user(client, &user_id, answers).await
+            }
             Target::Own => request_own(client).await,
         }
+    }
+
+    /// Sends a verification request to another person, in the direct chat with them.
+    ///
+    /// Only once they are in it. The SDK would ask in the very moment it made the chat, and
+    /// a request from before someone joined is history to them: no client answers it.
+    async fn request_user(
+        &mut self,
+        client: &Client,
+        user_id: &UserId,
+        answers: &mut UnboundedReceiver<Answer>,
+    ) -> Result<VerificationRequest, String> {
+        // Before anybody is invited: whether there is something to verify at all.
+        let mut identity = unless_cancelled(answers, identity_of(client, user_id)).await??;
+        let (chat, made) = match client.get_dm_room(user_id) {
+            Some(chat) => (chat, false),
+            // Encrypted, marked as direct, and the other person is invited. Not given up
+            // halfway when the user cancels: the chat would be there without its mark. The
+            // popup is closed by then, and nothing more is done.
+            None => match rt::timeout(super::requests::STEP, client.create_dm(user_id)).await {
+                Ok(Ok(chat)) => (chat, true),
+                Ok(Err(err)) => return Err(format!("Could not start a chat with them: {err}")),
+                Err(_) => return Err("Starting a chat with them timed out".to_owned()),
+            },
+        };
+        if self
+            .wait_for_join(client, &chat, user_id, made, answers)
+            .await?
+        {
+            // Some time went by: they may have logged in only now.
+            identity = unless_cancelled(answers, identity_of(client, user_id)).await??;
+        }
+        unless_cancelled(answers, know_member(&chat, user_id)).await?;
+        self.show(VerifyStage::Waiting);
+        identity
+            .request_verification_with_methods(vec![VerificationMethod::SasV1])
+            .await
+            .map_err(|err| format!("Could not send the verification request: {err}"))
+    }
+
+    /// Waits until `user_id` is in `chat`, inviting them if they are not (`invited`: they
+    /// have just been). Whether there was anything to wait for.
+    async fn wait_for_join(
+        &mut self,
+        client: &Client,
+        chat: &Room,
+        user_id: &UserId,
+        mut invited: bool,
+        answers: &mut UnboundedReceiver<Answer>,
+    ) -> Result<bool, String> {
+        // Before the first look, so no news is missed.
+        let mut news = chat.subscribe_to_updates();
+        let began = Instant::now();
+        let mut waited = false;
+        while began.elapsed() < JOIN_WITHIN {
+            // What is known of up to here is not news after the question.
+            while news.try_recv().is_ok() {}
+            let asked = rt::timeout(super::requests::STEP, membership(chat, user_id));
+            match unless_cancelled(answers, asked).await? {
+                // (The SDK has to know the chat as the one with them, which the sync tells
+                // it: it would make a second one.)
+                Ok(Ok(Some(MembershipState::Join))) => {
+                    if client.get_dm_room(user_id).is_some() {
+                        return Ok(waited);
+                    }
+                }
+                Ok(Ok(Some(MembershipState::Invite))) => invited = true,
+                Ok(Ok(Some(_))) if invited => {
+                    return Err(format!(
+                        "{} did not accept the invitation to your chat",
+                        self.peer
+                    ));
+                }
+                // The server does not show the invitation yet: a second one would be refused.
+                Ok(Ok(None)) if invited => {}
+                // They left the chat, or it is an old one they never were in.
+                Ok(Ok(_)) => {
+                    unless_cancelled(answers, super::invite::invite_alone(chat, user_id))
+                        .await?
+                        .map_err(|err| format!("Could not invite them to your chat: {err}"))?;
+                    invited = true;
+                }
+                // It may answer the next time.
+                Ok(Err(err)) => tracing::debug!(
+                    why = %crate::logsafe::kind(&err),
+                    "could not tell whether someone to verify is in the chat"
+                ),
+                Err(_) => tracing::debug!(
+                    why = %crate::logsafe::TIMED_OUT,
+                    "could not tell whether someone to verify is in the chat"
+                ),
+            }
+            waited = true;
+            self.show(VerifyStage::Invited);
+            // Until something happens in the chat, and now and then without that. Never
+            // more than one question a second.
+            let told = async {
+                if matches!(news.recv().await, Err(RecvError::Closed)) {
+                    pending::<()>().await;
+                }
+            };
+            let pause = async {
+                rt::sleep(JOIN_AT_MOST_EVERY).await;
+                tokio::select! {
+                    () = told => {}
+                    () = rt::sleep(JOIN_LOOK_AGAIN) => {}
+                }
+            };
+            unless_cancelled(answers, pause).await?;
+        }
+        Err(format!(
+            "{} has not accepted the invitation to your chat yet. Verify them once they are in it.",
+            self.peer
+        ))
     }
 
     async fn run(
@@ -1290,8 +1421,13 @@ impl Flow {
         let mut request = match request {
             Some(request) => request,
             None => {
-                self.show(VerifyStage::Waiting);
-                match self.request(&client).await {
+                self.show(match &self.target {
+                    Target::User(user_id) if client.get_dm_room(user_id).is_none() => {
+                        VerifyStage::Invited
+                    }
+                    Target::User(_) | Target::Device(_) | Target::Own => VerifyStage::Waiting,
+                });
+                match self.request(&client, &mut answers).await {
                     Ok(request) => request,
                     Err(reason) => return self.show(VerifyStage::Cancelled { reason }),
                 }
@@ -1349,7 +1485,7 @@ impl Flow {
                 }
                 answer = answers.recv() => match answer {
                     Some(Answer::Retry) => {
-                        if let Some(new) = self.retry(client, request).await {
+                        if let Some(new) = self.retry(client, request, answers).await {
                             return Ended::Replaced(new);
                         }
                     }
@@ -1398,6 +1534,7 @@ impl Flow {
         &mut self,
         client: &Client,
         request: &VerificationRequest,
+        answers: &mut UnboundedReceiver<Answer>,
     ) -> Option<VerificationRequest> {
         let unanswered = request.we_started()
             && matches!(request.state(), VerificationRequestState::Created { .. });
@@ -1410,7 +1547,7 @@ impl Flow {
             tracing::warn!(why = %crate::logsafe::kind(&err), "could not withdraw a verification request");
         }
         debug_assert!(request.is_cancelled());
-        match self.request(client).await {
+        match self.request(client, answers).await {
             Ok(new) => Some(new),
             Err(reason) => {
                 self.show(VerifyStage::Cancelled { reason });
@@ -1742,30 +1879,117 @@ async fn request_device(
     Ok((request, label))
 }
 
-/// Sends a verification request to another Matrix user in a direct chat.
-async fn request_user(client: &Client, user_id: &UserId) -> Result<VerificationRequest, String> {
-    let encryption = client.encryption();
-    let identity = match encryption
-        .get_user_identity(user_id)
-        .await
-        .map_err(|err| format!("Could not read the encryption store: {err}"))?
-    {
-        Some(identity) => identity,
-        None => rt::timeout(
-            Duration::from_secs(15),
-            encryption.request_user_identity(user_id),
-        )
-        .await
-        .map_err(|_| "Looking up that user's encryption keys timed out.".to_owned())?
-        .map_err(|err| format!("Could not fetch that user's encryption keys: {err}"))?
-        .ok_or_else(|| {
-            "That user has no encryption keys yet, so there is nothing to verify.".to_owned()
-        })?,
+/// How long someone has to accept the invitation to the chat they are to be verified in: as
+/// long as the SDK waits for the answer to a request.
+const JOIN_WITHIN: Duration = Duration::from_secs(10 * 60);
+/// How often the server is asked whether they did while there is no news of the chat, and
+/// how often at most when there is.
+const JOIN_LOOK_AGAIN: Duration = Duration::from_secs(10);
+const JOIN_AT_MOST_EVERY: Duration = Duration::from_secs(1);
+/// Before each look at who is in a chat ([`know_member`]): a server may take a moment to
+/// list somebody it was just told to invite.
+const KNOW_MEMBER_PAUSES: [Duration; 3] = [
+    Duration::ZERO,
+    Duration::from_millis(250),
+    Duration::from_secs(1),
+];
+
+/// `work`'s output, or the reason to end as soon as the user cancels: `work` does not even
+/// begin if they already have. (No other answer means anything before the request is out.)
+async fn unless_cancelled<T>(
+    answers: &mut UnboundedReceiver<Answer>,
+    work: impl Future<Output = T>,
+) -> Result<T, String> {
+    pin_mut!(work);
+    loop {
+        tokio::select! {
+            biased;
+            answer = answers.recv() => {
+                if matches!(answer, None | Some(Answer::Cancel)) {
+                    return Err("You cancelled the verification".to_owned());
+                }
+            }
+            done = &mut work => return Ok(done),
+        }
+    }
+}
+
+/// The cryptographic identity of another person as their server has it now, and with it
+/// their devices: the SDK drops the answer of a device it does not know without a word.
+async fn identity_of(client: &Client, user_id: &UserId) -> Result<UserIdentity, String> {
+    rt::timeout(
+        Duration::from_secs(15),
+        client.encryption().request_user_identity(user_id),
+    )
+    .await
+    .map_err(|_| "Looking up that user's encryption keys timed out.".to_owned())?
+    .map_err(|err| format!("Could not fetch that user's encryption keys: {err}"))?
+    .ok_or_else(|| {
+        "That user has no encryption keys yet, so there is nothing to verify.".to_owned()
+    })
+}
+
+/// How `user_id` stands to `room`, as the server has it now; `None` if they never had to do
+/// with it.
+async fn membership(
+    room: &Room,
+    user_id: &UserId,
+) -> Result<Option<MembershipState>, matrix_sdk::Error> {
+    let request = get_state_event_for_key::v3::Request::new(
+        room.room_id().to_owned(),
+        StateEventType::RoomMember,
+        user_id.to_string(),
+    );
+    let response = match room.client().send(request).await {
+        Ok(response) => response,
+        Err(err) if err.client_api_error_kind() == Some(&ErrorKind::NotFound) => return Ok(None),
+        Err(err) => return Err(err.into()),
     };
-    identity
-        .request_verification_with_methods(vec![VerificationMethod::SasV1])
-        .await
-        .map_err(|err| format!("Could not send the verification request: {err}"))
+    let content = response
+        .into_content()
+        .deserialize_as_unchecked::<RoomMemberEventContent>()?;
+    Ok(Some(content.membership))
+}
+
+/// Has the SDK fetch who is in `room` until it knows `user_id` to be.
+///
+/// It gives the key of a message to the members it knows. Of a room just made it may know
+/// too few and take them for all: the server tells of the room before everybody is invited,
+/// and a list fetched in that moment counts as the whole one. The person missing in it could
+/// read nothing sent there, and would be invited a second time, which the server refuses.
+pub(super) async fn know_member(room: &Room, user_id: &UserId) {
+    let known = rt::timeout(super::requests::STEP, async {
+        for pause in KNOW_MEMBER_PAUSES {
+            rt::sleep(pause).await;
+            room.mark_members_missing();
+            if let Err(err) = room.sync_members().await {
+                tracing::warn!(
+                    why = %crate::logsafe::kind(&err),
+                    "could not fetch the members of a direct chat"
+                );
+            }
+            if let Ok(Some(member)) = room.get_member_no_sync(user_id).await
+                && matches!(
+                    member.membership(),
+                    MembershipState::Join | MembershipState::Invite
+                )
+            {
+                return true;
+            }
+        }
+        false
+    })
+    .await;
+    if known.is_err() {
+        tracing::warn!(
+            why = %crate::logsafe::TIMED_OUT,
+            "could not fetch the members of a direct chat"
+        );
+    }
+    if !matches!(known, Ok(true)) {
+        // Whoever sends next asks once more.
+        room.mark_members_missing();
+    }
 }
 
 /// Whether asking this account's other devices for message keys can be of use. The SDK
@@ -3955,6 +4179,333 @@ pub(super) mod tests {
         v_sync.abort();
         w_sync.abort();
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A list of members fetched while the server was still making the chat counts as the
+    /// whole one, and whoever is missing in it gets no key.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn someone_missing_in_an_early_list_gets_the_key_all_the_same() {
+        use crate::matrix::invite::tests as inviting;
+        use crate::matrix::spaces::fake::{ME, Reply};
+
+        let complete = Arc::new(AtomicBool::new(false));
+        let bob = inviting::keys_of(inviting::BOB, "BOBDEVICE").await;
+        let (server, _client, room) =
+            inviting::alice_in(vec![inviting::encryption()], Some(bob), {
+                let complete = complete.clone();
+                move |request| {
+                    (inviting::is_members(request) && complete.load(Ordering::SeqCst)).then(|| {
+                        let people = [(ME, "join"), (inviting::BOB, "join")];
+                        Reply::Json(inviting::member_list(&people).to_string())
+                    })
+                }
+            })
+            .await;
+        room.sync_members().await.unwrap();
+        complete.store(true, Ordering::SeqCst);
+        // What the SDK does by itself: Bob cannot read this.
+        inviting::say(&room, "for nobody").await;
+        assert_eq!(inviting::count(&server, inviting::is_to_device), 0);
+
+        let bob = <&UserId>::try_from(inviting::BOB).unwrap();
+        know_member(&room, bob).await;
+        inviting::say(&room, "for Bob").await;
+        assert_eq!(inviting::count(&server, inviting::is_to_device), 1);
+    }
+
+    /// Alice, who has a chat with Bob: `memberships` says how he stands to it, one after
+    /// the other as the server is asked, the last from then on. (`none`: it knows of
+    /// nothing. `never`: no answer.)
+    struct AskingBob {
+        server: crate::matrix::spaces::fake::Server,
+        client: Client,
+        verifier: Verifier,
+        events: crate::matrix::MatrixEventRx,
+    }
+
+    impl AskingBob {
+        async fn start(memberships: &'static [&'static str]) -> Self {
+            use std::sync::atomic::AtomicUsize;
+
+            use serde_json::json;
+
+            use crate::matrix::invite::tests as inviting;
+            use crate::matrix::spaces::fake::{self, Reply};
+
+            let asked = AtomicUsize::new(0);
+            let syncs = AtomicUsize::new(0);
+            let bob = inviting::keys_of(inviting::BOB, "BOBDEVICE").await;
+            let (server, client, _room) =
+                inviting::alice_in(Vec::new(), Some(bob), move |request| {
+                    let now = |n: usize| memberships[n.min(memberships.len() - 1)];
+                    let answer = if request.path.ends_with("/sync") {
+                        // Every answer has news of the chat, and says that it is Bob's.
+                        let n = syncs.fetch_add(1, Ordering::SeqCst);
+                        let room = fake::joined(false, vec![inviting::encryption()]);
+                        json!({
+                            "next_batch": format!("s{n}"),
+                            "rooms": { "join": { inviting::ROOM: room } },
+                            "account_data": { "events": [{
+                                "type": "m.direct",
+                                "content": { inviting::BOB: [inviting::ROOM] },
+                            }] },
+                        })
+                    } else if request
+                        .path
+                        .ends_with(&format!("/state/m.room.member/{}", inviting::BOB))
+                    {
+                        match now(asked.fetch_add(1, Ordering::SeqCst)) {
+                            "never" => return Some(Reply::Never),
+                            "none" => {
+                                let error = json!({ "errcode": "M_NOT_FOUND", "error": "" });
+                                return Some(Reply::Status(404, error.to_string()));
+                            }
+                            known => json!({ "membership": known }),
+                        }
+                    } else if inviting::is_members(request) {
+                        let last = asked.load(Ordering::SeqCst).saturating_sub(1);
+                        inviting::member_list(&[(fake::ME, "join"), (inviting::BOB, now(last))])
+                    } else {
+                        return None;
+                    };
+                    Some(Reply::Json(answer.to_string()))
+                })
+                .await;
+            let (tx, events) = crate::matrix::matrix_event_channel();
+            let mut verifier = Verifier::start(&client, &CryptoHandle::default(), tx);
+            verifier
+                .handle(VerifyCmd::RequestUser {
+                    user_id: inviting::BOB.to_owned(),
+                })
+                .await;
+            Self {
+                server,
+                client,
+                verifier,
+                events,
+            }
+        }
+
+        async fn next(&mut self) -> VerifyUpdate {
+            next_update(&mut self.events, "Alice").await
+        }
+
+        /// The messages sent so far.
+        fn sent(&self) -> usize {
+            crate::matrix::invite::tests::count(&self.server, |request| {
+                request.method == "PUT" && request.path.contains("/send/")
+            })
+        }
+
+        async fn news(&self) {
+            self.client
+                .sync_once(matrix_sdk::config::SyncSettings::default())
+                .await
+                .unwrap();
+        }
+    }
+
+    /// A request from before someone is in the chat would be history to them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn someone_is_asked_only_once_they_are_in_the_chat() {
+        let mut asking = AskingBob::start(&["invite", "invite", "join"]).await;
+        assert_eq!(asking.next().await.stage, VerifyStage::Waiting);
+        assert_eq!(asking.next().await.stage, VerifyStage::Invited);
+        assert_eq!(asking.sent(), 0);
+        asking.news().await;
+        // (The next question is a second away: this one is for the answer after that.)
+        tokio::time::sleep(JOIN_AT_MOST_EVERY + Duration::from_millis(500)).await;
+        assert_eq!(asking.sent(), 0, "asked before Bob was there");
+        asking.news().await;
+        assert_eq!(asking.next().await.stage, VerifyStage::Waiting);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while asking.sent() == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("Bob was never asked");
+        // He can read it, and nobody invited him again.
+        let requests = asking.server.requests();
+        let at = |what: &str| requests.iter().position(|r| r.path.contains(what));
+        assert!(at("/sendToDevice/").unwrap() < at("/send/").unwrap());
+        assert_eq!(at("/invite"), None);
+        asking.verifier.abandon().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn someone_who_declines_the_invitation_is_not_asked() {
+        let mut asking = AskingBob::start(&["invite", "leave"]).await;
+        assert_eq!(asking.next().await.stage, VerifyStage::Waiting);
+        assert_eq!(asking.next().await.stage, VerifyStage::Invited);
+        asking.news().await;
+        let ended = asking.next().await.stage;
+        assert!(
+            matches!(&ended, VerifyStage::Cancelled { reason } if reason.contains("did not accept")),
+            "{ended:?}"
+        );
+        assert_eq!(asking.sent(), 0);
+        asking.verifier.abandon().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn waiting_for_someone_to_join_can_be_cancelled() {
+        let mut asking = AskingBob::start(&["invite"]).await;
+        assert_eq!(asking.next().await.stage, VerifyStage::Waiting);
+        let invited = asking.next().await;
+        assert_eq!(invited.stage, VerifyStage::Invited);
+        assert!(asking.verifier.busy());
+        asking
+            .verifier
+            .handle(VerifyCmd::Answer {
+                flow: invited.flow,
+                answer: Answer::Cancel,
+            })
+            .await;
+        let ended = asking.next().await.stage;
+        assert!(matches!(ended, VerifyStage::Cancelled { .. }), "{ended:?}");
+        assert!(!asking.verifier.busy());
+        assert_eq!(asking.sent(), 0);
+        asking.verifier.abandon().await;
+    }
+
+    /// Someone who had left the chat is invited again: once, also while the server does not
+    /// show the invitation yet (it refuses a second one).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn someone_who_left_the_chat_is_invited_once() {
+        let mut asking = AskingBob::start(&["leave", "none", "invite", "join"]).await;
+        assert_eq!(asking.next().await.stage, VerifyStage::Waiting);
+        assert_eq!(asking.next().await.stage, VerifyStage::Invited);
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while asking.sent() == 0 {
+                asking.news().await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("Bob was never asked");
+        let invites = crate::matrix::invite::tests::count(&asking.server, |request| {
+            request.path.ends_with("/invite")
+        });
+        assert_eq!(invites, 1);
+        asking.verifier.abandon().await;
+    }
+
+    /// Cancel counts at once also while the server is being asked something, and nothing
+    /// goes out after it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn nobody_is_asked_after_a_cancel() {
+        use crate::matrix::invite::tests::count;
+
+        let mut asking = AskingBob::start(&["never"]).await;
+        let waiting = asking.next().await;
+        assert_eq!(waiting.stage, VerifyStage::Waiting);
+        let look = |request: &crate::matrix::spaces::fake::Request| {
+            request.path.contains("/state/m.room.member/")
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while count(&asking.server, look) == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the server was not asked about Bob");
+        asking
+            .verifier
+            .handle(VerifyCmd::Answer {
+                flow: waiting.flow,
+                answer: Answer::Cancel,
+            })
+            .await;
+        let ended = asking.next().await.stage;
+        assert!(matches!(ended, VerifyStage::Cancelled { .. }), "{ended:?}");
+        assert_eq!(asking.sent(), 0);
+        assert_eq!(count(&asking.server, |r| r.path.ends_with("/invite")), 0);
+        asking.verifier.abandon().await;
+
+        // What was cancelled already does not begin.
+        let (answers, mut answer_rx) = unbounded_channel();
+        answers.send(Answer::Cancel).unwrap();
+        let mut began = false;
+        let work = async { began = true };
+        assert!(unless_cancelled(&mut answer_rx, work).await.is_err());
+        assert!(!began);
+    }
+
+    /// Someone there is no chat with yet: the direct chat is made for the verification, and
+    /// the other person accepts the invitation some seconds later. They are then asked at
+    /// once, without a second try, and the two verify each other.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver"]
+    async fn a_person_is_verified_in_a_chat_made_for_it() {
+        use crate::matrix::RoomCategory;
+
+        trace();
+        let (u_name, u_password) = new_account("ratfirstu").await;
+        let (v_name, v_password) = new_account("ratfirstv").await;
+        let u_root = std::env::temp_dir().join(format!("matrix-rat-{u_name}"));
+        let v_root = std::env::temp_dir().join(format!("matrix-rat-{v_name}"));
+        let ((u, mut u_events), (v, mut v_events)) = tokio::join!(
+            first_device(&u_root, &u_name, &u_password),
+            first_device(&v_root, &v_name, &v_password)
+        );
+        let v_id = format!("@{v_name}:localhost");
+        u.send(MatrixCmd::Verification(VerifyCmd::RequestUser {
+            user_id: v_id,
+        }));
+
+        let mut chat = None;
+        wait_for(&mut v_events, "V invited", |e| {
+            if let MatrixEvent::Rooms(listed) = e {
+                chat = listed
+                    .iter()
+                    .find(|r| r.category == RoomCategory::Invite)
+                    .map(|r| r.id.clone());
+            }
+            chat.is_some()
+        })
+        .await;
+        // A person reads the invitation first.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        v.send(MatrixCmd::Join {
+            room_id: chat.expect("the chat"),
+        });
+
+        let (mut u_done, mut v_done) = (false, false);
+        let began = crate::time::Instant::now();
+        while !(u_done && v_done) {
+            tokio::select! {
+                update = next_update(&mut u_events, "U") => match update.stage {
+                    VerifyStage::Compare { .. } => u.send(MatrixCmd::Verification(VerifyCmd::Answer {
+                        flow: update.flow,
+                        answer: Answer::Match,
+                    })),
+                    VerifyStage::Done => u_done = true,
+                    VerifyStage::Cancelled { reason } => panic!("U: cancelled: {reason}"),
+                    _ => {}
+                },
+                update = next_update(&mut v_events, "V") => match update.stage {
+                    VerifyStage::Requested => v.send(MatrixCmd::Verification(VerifyCmd::Answer {
+                        flow: update.flow,
+                        answer: Answer::Accept,
+                    })),
+                    VerifyStage::Compare { .. } => v.send(MatrixCmd::Verification(VerifyCmd::Answer {
+                        flow: update.flow,
+                        answer: Answer::Match,
+                    })),
+                    VerifyStage::Done => v_done = true,
+                    VerifyStage::Cancelled { reason } => panic!("V: cancelled: {reason}"),
+                    _ => {}
+                },
+            }
+        }
+        eprintln!("verified {:?} after V joined", began.elapsed());
+        for (handle, mut events) in [(u, u_events), (v, v_events)] {
+            handle.send(MatrixCmd::Shutdown);
+            while events.recv().await.is_some() {}
+        }
+        let _ = std::fs::remove_dir_all(u_root);
+        let _ = std::fs::remove_dir_all(v_root);
     }
 
     /// Normal shutdown (`stop`) tells an active verification task to cancel, whereas
