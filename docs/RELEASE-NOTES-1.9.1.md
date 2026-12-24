@@ -119,7 +119,7 @@ All of it is described in [docs/AUTOMATION.md](AUTOMATION.md).
 
 ## For packagers and server operators
 
-- **`ruma-html` 0.16.0 is a patched copy** in `engine/vendor/ruma-html` (MIT), for the limits on
+- **`ruma-html` 0.10.0 is a patched copy** in `engine/vendor/ruma-html` (MIT), for the limits on
   formatted messages. What was changed is in its `PATCHES.md`.
 - `matrix-sdk` stays at `=0.21.0`. The minimum Rust version (1.99), the profile format, the content
   security policy and the supported browsers are unchanged.
