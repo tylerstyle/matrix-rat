@@ -4161,16 +4161,12 @@ pub(super) mod tests {
         }
 
         /// B asks for a verification with `ask`, `other` answers it, and both say that they
-        /// match. Until B says so, nothing changes in how it stands. B confirms first, the
-        /// order with the window (`Order::NewFirst`), on purpose: where A signed B before, it
-        /// answers B's requests for the keys whatever the order.
+        /// match. Until B says so, nothing changes in how it stands. `other` confirms first,
+        /// the safe order (`Order::OldFirst`): if B's confirmation reaches it while its own is
+        /// on the way, its done can overtake that, and B then verifies nothing.
         async fn compared_with(&mut self, other: &Client, ask: VerifyCmd) {
-            let b_confirmed = Arc::new(Notify::new());
-            let answering = tokio::spawn(answer_one_request(
-                other.clone(),
-                Some(b_confirmed.clone()),
-                None,
-            ));
+            let confirmed = Arc::new(Notify::new());
+            let answering = tokio::spawn(answer_one_request(other.clone(), confirmed.clone()));
             self.b.send(MatrixCmd::Verification(ask));
             let before = self.b_status.device;
             let run = async {
@@ -4191,13 +4187,15 @@ pub(super) mod tests {
                     assert!(update.own && update.this_device, "{update:?}");
                     match update.stage {
                         VerifyStage::Compare { .. } => {
+                            confirmed.notified().await;
+                            // B has the other side's confirmation by then.
+                            tokio::time::sleep(Duration::from_secs(2)).await;
                             answered = true;
                             self.b.send(MatrixCmd::Verification(VerifyCmd::Answer {
                                 flow: update.flow,
                                 answer: Answer::Match,
                             }));
                         }
-                        VerifyStage::Confirmed => b_confirmed.notify_one(),
                         VerifyStage::Done => return,
                         VerifyStage::Unconfirmed => panic!("it verified nothing"),
                         VerifyStage::Cancelled { reason } => panic!("cancelled: {reason}"),
@@ -4366,13 +4364,9 @@ pub(super) mod tests {
     }
 
     /// The other device as a plain SDK client (like Element would be): answers one
-    /// verification request and confirms the emoji: once `go` is notified, if given.
-    /// Notifies `confirmed` once its confirmation is out.
-    async fn answer_one_request(
-        client: Client,
-        go: Option<Arc<Notify>>,
-        confirmed: Option<Arc<Notify>>,
-    ) {
+    /// verification request and confirms the emoji. Notifies `confirmed` once its
+    /// confirmation is out.
+    async fn answer_one_request(client: Client, confirmed: Arc<Notify>) {
         let (tx, mut rx) = unbounded_channel();
         client.add_event_handler(move |ev: ToDeviceKeyVerificationRequestEvent| {
             let tx = tx.clone();
@@ -4404,14 +4398,9 @@ pub(super) mod tests {
         loop {
             match sas.state() {
                 SasState::KeysExchanged { .. } if !answered => {
-                    if let Some(go) = &go {
-                        go.notified().await;
-                    }
                     sas.confirm().await.expect("confirm");
                     answered = true;
-                    if let Some(confirmed) = &confirmed {
-                        confirmed.notify_one();
-                    }
+                    confirmed.notify_one();
                 }
                 SasState::Done { .. } => return,
                 SasState::Cancelled(info) => panic!("cancelled: {}", info.reason()),
@@ -4497,11 +4486,7 @@ pub(super) mod tests {
         });
         // A confirms first, B a moment later: the safe order, `Order::OldFirst`.
         let a_confirmed = Arc::new(Notify::new());
-        let answering = tokio::spawn(answer_one_request(
-            a.clone(),
-            None,
-            Some(a_confirmed.clone()),
-        ));
+        let answering = tokio::spawn(answer_one_request(a.clone(), a_confirmed.clone()));
 
         // Device B: matrix-rat. The message is there but cannot be read.
         let root = std::env::temp_dir().join(format!("matrix-rat-history-{stamp}"));
