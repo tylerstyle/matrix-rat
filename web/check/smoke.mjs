@@ -21054,7 +21054,8 @@ if (part("browser-crash-safety")) {
   }
 }
 
-// --- Phone live suite (A2.3: real-phone scenarios F1-F16 & R1-R8 on throwaway accounts) ---
+// --- Phone live suite (A2.3: F1, F2, F3, F4, F5, F6, F7, F9, F11, F12, F14, F16, R2, R3, R4, R7, R8) ---
+// Omitted here: F8 (scheme), F10 (picture-metadata), F13 (field), F15 (withdrawn), R1/R5 (intended), R6 (deferred to 1.9.1).
 
 if (sessionUrl && part("phone-live")) {
   const homeserver = new URL(sessionUrl).origin;
@@ -21599,20 +21600,49 @@ if (sessionUrl && part("phone-live")) {
     const aLogin = await loginViaUi(aPage, aUser, phPass, true);
     const aSyncText = await aPage.text();
     const aRecSetup = await setUpRecoveryOn(aPage, phPass, true);
-    ok("phone-live F9: fresh phone login syncs cleanly without getting stuck on no rooms yet",
-      aLogin.synced && !aSyncText.includes("no rooms yet") && aRecSetup.ok,
-      `synced=${aLogin.synced}, noRooms=${aSyncText.includes("no rooms yet")}, rec=${aRecSetup.why}`);
 
-    // Open "Phone Beta" (older / non-topmost), type a draft, reload, and verify
-    // "Phone Beta" + draft survive reload.
+    // Open "Phone Beta" (older / non-topmost), type a draft, reload while watching every
+    // frame for a "No rooms yet." flash between splash and "Connecting…" (F9), and verify
+    // "Phone Beta" + draft survive reload (F16).
     const betaOpened = await openRoomOn(aPage, R_BETA);
     const draft = `ph-draft-${runTag}`;
     await focusComposer(aPage, true);
     await aPage.type(draft);
     const draftShown = await aPage.waitText(draft, 5000);
     await sleep(300);
-    await aPage.navigate(sessionUrl);
-    const reloadedSynced = await aPage.waitFor((t) => isSyncedScreen(t, true), "synced after phone reload", 60000);
+    const noRoomsWatch = await aPage.cmd("Page.addScriptToEvaluateOnNewDocument", {
+      source: `(() => {
+        window.__mrSawNoRooms = false;
+        const scan = () => {
+          if (window.__mrSawNoRooms) return;
+          const g = document.getElementById("term_ratzilla_grid");
+          if (!g) return;
+          if (/no\\s*rooms\\s*yet/i.test(g.textContent || "")) {
+            window.__mrSawNoRooms = true;
+          }
+        };
+        const obs = new MutationObserver(scan);
+        obs.observe(document, { childList: true, subtree: true, characterData: true });
+        scan();
+      })();`,
+    });
+    let reloadedSynced = false;
+    let sawNoRoomsFlash = false;
+    try {
+      await aPage.navigate(sessionUrl);
+      reloadedSynced = await aPage.waitFor((t) => isSyncedScreen(t, true), "synced after phone reload", 60000);
+      sawNoRoomsFlash = !!(await aPage.eval("window.__mrSawNoRooms"));
+    } finally {
+      if (noRoomsWatch?.identifier) {
+        await aPage.cmd("Page.removeScriptToEvaluateOnNewDocument", {
+          identifier: noRoomsWatch.identifier,
+        }).catch(() => {});
+      }
+    }
+    ok("phone-live F9: fresh phone login syncs cleanly and reload with a saved session never flashes no rooms yet",
+      aLogin.synced && !aSyncText.includes("no rooms yet") && aRecSetup.ok &&
+      reloadedSynced && !sawNoRoomsFlash,
+      `synced=${aLogin.synced}, noRooms=${aSyncText.includes("no rooms yet")}, reloaded=${reloadedSynced}, sawNoRoomsFlash=${sawNoRoomsFlash}, rec=${aRecSetup.why}`);
     await putAwayOffers(aPage, 3000);
     const reopenedBeta = await aPage.waitFor(
       (t) => hasRoomHeader(t, R_BETA),
@@ -21740,6 +21770,25 @@ if (sessionUrl && part("phone-live")) {
       };
     })()`), 10000, 100);
 
+    // N1: At narrow portrait 320x800, verify all 9 emoji sheet tabs fit without clipping the flags tab.
+    // On headless hosts with narrower fallback emoji glyphs than Android's color emoji font,
+    // 0ba1003a's unshrunk tabs can still fit at 320px; with wider color emoji glyphs they clip.
+    await setPhoneMetrics(aPage, 320, 800);
+    const narrowTabFit = await pollEval(() => aPage.eval(`(() => {
+      const tabs = document.getElementById('emoji-tabs');
+      const tabBtns = tabs ? [...tabs.querySelectorAll('.mr-ep-tab')] : [];
+      const lastTab = tabBtns.at(-1);
+      const tabsRect = tabs?.getBoundingClientRect();
+      const lastTabRect = lastTab?.getBoundingClientRect();
+      if (!tabs || !tabsRect || !lastTabRect || tabBtns.length === 0) return null;
+      return {
+        tabsCount: tabBtns.length,
+        tabsScrollW: tabs.scrollWidth,
+        tabsClientW: tabs.clientWidth,
+        lastTabFits: lastTabRect.right <= tabsRect.right + 0.5,
+      };
+    })()`), 6000, 100);
+
     // F3: Rotate to sideways 844x390 and inspect compact landscape grid.
     await setPhoneMetrics(aPage, 844, 390);
     const landState = await pollEval(() => aPage.eval(`(() => {
@@ -21814,6 +21863,7 @@ if (sessionUrl && part("phone-live")) {
       !sheetState.searchFocused && sheetState.photoVisible && sheetState.bdRects <= 4 &&
       sheetState.cellUserSelect === "none" && sheetState.tabsCount > 0 &&
       sheetState.tabsScrollW <= sheetState.tabsClientW + 1 && sheetState.lastTabFits &&
+      !!narrowTabFit && narrowTabFit.tabsScrollW <= narrowTabFit.tabsClientW + 1 && narrowTabFit.lastTabFits &&
       sheetState.cellCount > 0 && sheetState.badGlyphs === 0 &&
       !!landState && landState.cols >= 10 &&
       landState.cellW > 0 && landState.cellW <= 64 &&
@@ -21821,7 +21871,7 @@ if (sessionUrl && part("phone-live")) {
       landState.scrollH >= landState.cellH * 1.9 &&
       scrolledTop > 0 && !!reopenState && reopenState.scrollTop === 0 && reopenState.firstActive &&
       skinSwitched && !!tonedCheck && tonedCheck.badGlyphs === 0 && tonedCheck.hasToned,
-      JSON.stringify({ photoSend: photoSend.status, photoCanvasReady, sheetState, landState, scrolledTop, reopenState, skinSwitched, tonedCheck }));
+      JSON.stringify({ photoSend: photoSend.status, photoCanvasReady, sheetState, narrowTabFit, landState, scrolledTop, reopenState, skinSwitched, tonedCheck }));
 
     // --- 5. F6 + F7: Live big emoji beside context menu + animated GIF in viewer on phone ---
     info("phone-live: step 5 (F6/F7)");
@@ -22099,143 +22149,290 @@ if (sessionUrl && part("phone-live")) {
     );
     const whoisBefore = await cPage.text();
     const verifyBtnPt = await findCenter(cPage, "Verify user");
-    if (verifyBtnPt) await cPage.click(verifyBtnPt[0], verifyBtnPt[1]);
-    const cRequested = await cPage.waitFor(
-      (t) => /Verification requested|Waiting for|You asked to verify|invitation/i.test(t),
-      "ph_c verification request sent",
-      15000,
-    );
-    if (!cRequested) {
-      const pickPopup = (t) => t.split("\n").filter((l) => /[╭╰].*User|Verify|Loading|no cross-signing|keys|Error|Cannot|Accept|Decline|Waiting|requested|direct/i.test(l)).join(" | ");
-      info(`[phone-c-desktop] step 8 before=(${pickPopup(whoisBefore)}) click=(${JSON.stringify(verifyBtnPt)}) after=(${pickPopup(await cPage.text())})`);
-    }
 
-    // On phone (ph_a): bring back to front so headless Chromium stays at 60 Hz, wait for
-    // invite from ph_c, open it, accept the invite, and verify incoming verification dialog
-    // pops up automatically (R7 / F14).
+    // Hold aPage's conn_id:"encryption" sliding-sync responses before ph_c clicks "Verify user"
+    // so both F14 (brand-new DM invite) and R7 (encrypted request arrives in the joined DM
+    // before its Megolm room key) are deterministically exercised instead of depending on timing.
+    // The order is forced here; room-list sync continues unpaused so invite and request land.
+    const readReqPostData = (req) => {
+      if (!req) return "";
+      if (typeof req.postData === "string") return req.postData;
+      if (Array.isArray(req.postDataEntries)) {
+        return req.postDataEntries
+          .map((e) => (e?.bytes ? Buffer.from(e.bytes, "base64").toString("utf8") : ""))
+          .join("");
+      }
+      return "";
+    };
+    const isEncSyncBody = (body) => {
+      if (!body) return false;
+      try {
+        return JSON.parse(body)?.conn_id === "encryption";
+      } catch {
+        return /"conn_id"\s*:\s*"encryption"/.test(body);
+      }
+    };
+    const continuePaused = (item) => aPage.cmd(
+      item.isResp ? "Fetch.continueResponse" : "Fetch.continueRequest",
+      { requestId: item.id },
+    ).catch(() => {});
+    const encNetReqIds = new Set();
+    const heldEncSync = [];
+    let holdEncSync = true;
+    let encSyncDisabled = false;
+    let sawSyncCount = 0;
+    let sawUnknownSyncCount = 0;
+    let heldEncSyncCount = 0;
+    let r7ReqEntry = null;
+    let r7FetchEntry = null;
+    const removeR7Listeners = () => {
+      for (const entry of [r7FetchEntry, r7ReqEntry]) {
+        if (!entry) continue;
+        const idx = eventListeners.indexOf(entry);
+        if (idx >= 0) eventListeners.splice(idx, 1);
+      }
+    };
+    const releaseEncSync = async () => {
+      holdEncSync = false;
+      while (heldEncSync.length > 0) {
+        const batch = heldEncSync.splice(0, heldEncSync.length);
+        await Promise.all(batch.map(continuePaused));
+      }
+      if (!encSyncDisabled) {
+        encSyncDisabled = true;
+        await aPage.cmd("Fetch.disable").catch(() => {});
+        // Drain any callback that raced with Fetch.disable.
+        while (heldEncSync.length > 0) {
+          const batch = heldEncSync.splice(0, heldEncSync.length);
+          await Promise.all(batch.map(continuePaused));
+        }
+        removeR7Listeners();
+      }
+    };
+
+    let autoPopup = false;
+    let verifyShortOk = false;
+    let cRequested = false;
+    let inviteListed = false;
+    let utdSeen = false;
+    let popupBeforeKey = true;
+    let aCompare = false;
+    let cCompare = false;
+    let aNames = [];
+    let cNames = [];
+    let sasMatched = false;
+    let aDone = false;
+    let cDone = false;
+    let postVerifySync = false;
+    let stillVerified = false;
     const cLabelMatch = cTmp.user_id.split(":")[0].slice(1);
-    await aPage.cmd("Page.bringToFront");
-    await setPhoneMetrics(aPage, 390, 844);
-    await aPage.key("k", "KeyK", 75, 2);
-    await sleep(80);
-    await aPage.type(cUser.toLowerCase());
-    const inviteListed = await aPage.waitFor(
-      (t) => t.split("\n").slice(3).some((l) => l.toLowerCase().includes(cUser.toLowerCase())),
-      "DM invite from ph_c in room list",
-      30000,
-    );
-    if (inviteListed) {
-      await aPage.key("Enter", "Enter", 13);
-      const invView = await aPage.waitFor(
-        (t) => (t.includes("You are invited") && t.includes(" Accept ")) ||
-          (!t.includes("You are invited") && t.includes("Verify") && t.includes("Accept") && t.includes("Decline")),
-        "DM invite view or verification popup on ph_a",
+    const flatOf = (t) => t.replace(/[│╭╮╰╯─]/g, " ").replace(/\s+/g, " ");
+
+    try {
+      r7ReqEntry = {
+        method: "Network.requestWillBeSent",
+        predicate: (data) => data.sessionId === aPage.sessionId,
+        resolve: (params) => {
+          if (!encSyncDisabled) eventListeners.push(r7ReqEntry);
+          try {
+            const p = new URL(params.request.url).pathname;
+            if (params.request.method === "POST" && p.endsWith("/org.matrix.simplified_msc3575/sync")) {
+              if (isEncSyncBody(readReqPostData(params.request))) {
+                encNetReqIds.add(params.requestId);
+              }
+            }
+          } catch {}
+        },
+      };
+      r7FetchEntry = {
+        method: "Fetch.requestPaused",
+        predicate: (data) => data.sessionId === aPage.sessionId,
+        resolve: (params) => {
+          if (!encSyncDisabled) eventListeners.push(r7FetchEntry);
+          const item = {
+            id: params.requestId,
+            isResp: params.responseStatusCode !== undefined || params.responseErrorReason !== undefined,
+          };
+          sawSyncCount++;
+          const body = readReqPostData(params.request);
+          const matched = isEncSyncBody(body) || (params.networkId && encNetReqIds.has(params.networkId));
+          if (!body && !matched) sawUnknownSyncCount++;
+          if (matched && holdEncSync) {
+            heldEncSyncCount++;
+            heldEncSync.push(item);
+          } else {
+            continuePaused(item);
+          }
+        },
+      };
+      eventListeners.push(r7ReqEntry, r7FetchEntry);
+      await aPage.cmd("Fetch.enable", {
+        patterns: [{ urlPattern: "*/org.matrix.simplified_msc3575/sync*", requestStage: "Response" }],
+      });
+
+      if (verifyBtnPt) await cPage.click(verifyBtnPt[0], verifyBtnPt[1]);
+      cRequested = await cPage.waitFor(
+        (t) => /Verification requested|Waiting for|You asked to verify|invitation/i.test(t),
+        "ph_c verification request sent",
         15000,
       );
-      if (invView) {
-        const invText = await aPage.text();
-        if (invText.includes("You are invited") && invText.includes(" Accept ")) {
-          await tapText(aPage, " Accept ");
-          await aPage.waitGone("You are invited", 15000);
-        }
+      if (!cRequested) {
+        const pickPopup = (t) => t.split("\n").filter((l) => /[╭╰].*User|Verify|Loading|no cross-signing|keys|Error|Cannot|Accept|Decline|Waiting|requested|direct/i.test(l)).join(" | ");
+        info(`[phone-c-desktop] step 8 before=(${pickPopup(whoisBefore)}) click=(${JSON.stringify(verifyBtnPt)}) after=(${pickPopup(await cPage.text())})`);
       }
-    }
-    const autoPopup = await aPage.waitFor(
-      (t) => !t.includes("You are invited") && t.includes("Accept") && t.includes("Decline"),
-      "incoming verification popup auto-opened on ph_a",
-      35000,
-    );
-    if (!autoPopup) {
-      const pick = (t) => t.split("\n").filter((l) => /Verify|Accept|Decline|invited|asked|waiting|direct/i.test(l)).join(" | ");
-      info(`[phone-a] step 8 no verify popup: ${pick(await aPage.text())}`);
-    }
 
-    // R2 (verify): rotate ph_a to short sideways 844x260 and ensure peer name stays visible above Accept/Decline.
-    let verifyShortOk = false;
-    if (autoPopup) {
-      await setPhoneMetrics(aPage, 844, 260);
-      await sleep(250);
-      const vLines = (await aPage.text()).split("\n");
-      const peerLineIdx = vLines.findIndex((l) => l.includes(cLabelMatch) || l.includes(cUser));
-      const acceptLineIdx = vLines.findIndex((l) => l.includes("Accept") && l.includes("Decline"));
-      verifyShortOk = peerLineIdx >= 0 && acceptLineIdx > peerLineIdx;
+      // On phone (ph_a): bring back to front so headless Chromium stays at 60 Hz, wait for
+      // invite from ph_c, open it, accept the invite, wait for the undecrypted verification
+      // request event to land while encryption sync is still held, then release the room key
+      // and expect the incoming verification dialog to auto-open (R7 / F14).
+      await aPage.cmd("Page.bringToFront");
       await setPhoneMetrics(aPage, 390, 844);
-      await sleep(1200);
-      await tapText(aPage, "Accept");
-    }
-
-    // Both sides wait for Start (if shown) or emoji comparison ("They match").
-    const driveToCompare = async (page, useTouch) => {
-      const end = Date.now() + 40000;
-      while (Date.now() < end) {
-        const t = await page.text();
-        if (t.includes("They match")) return true;
-        if (t.includes("Compare emoji")) {
-          await sleep(1200);
-          const pt = await findCenter(page, "Compare emoji");
-          if (pt) {
-            if (useTouch) await page.tap(pt[0], pt[1], touchId());
-            else await page.click(pt[0], pt[1]);
+      await aPage.key("k", "KeyK", 75, 2);
+      await sleep(80);
+      await aPage.type(cUser.toLowerCase());
+      inviteListed = await aPage.waitFor(
+        (t) => t.split("\n").slice(3).some((l) => l.toLowerCase().includes(cUser.toLowerCase())),
+        "DM invite from ph_c in room list",
+        30000,
+      );
+      if (inviteListed) {
+        await aPage.key("Enter", "Enter", 13);
+        const invView = await aPage.waitFor(
+          (t) => (t.includes("You are invited") && t.includes(" Accept ")) ||
+            (!t.includes("You are invited") && t.includes("Verify") && t.includes("Accept") && t.includes("Decline")),
+          "DM invite view or verification popup on ph_a",
+          15000,
+        );
+        if (invView) {
+          const invText = await aPage.text();
+          if (invText.includes("You are invited") && invText.includes(" Accept ")) {
+            await tapText(aPage, " Accept ");
+            await aPage.waitGone("You are invited", 15000);
           }
         }
-        await sleep(300);
       }
-      return false;
-    };
-    const [aCompare, cCompare] = await Promise.all([
-      driveToCompare(aPage, true),
-      driveToCompare(cPage, false),
-    ]);
-    const extractSasNames = (t) => {
-      const flat = t.replace(/[│╭╮╰╯─]/g, " ");
-      const m = flat.match(/compare[\s\S]*?(?=They match)/i);
-      return m ? m[0].match(/[A-Z][a-z]+(?: [a-z]+)?/g) ?? [] : [];
-    };
-    const aNames = aCompare ? extractSasNames(await aPage.text()) : [];
-    const cNames = cCompare ? extractSasNames(await cPage.text()) : [];
-    const sasMatched = aNames.length >= 7 && cNames.length >= 7 &&
-      aNames.slice(-7).join(",") === cNames.slice(-7).join(",");
 
-    if (aCompare && cCompare) {
-      await sleep(1300);
-      await tapText(aPage, "They match");
-      const cMatchPt = await findCenter(cPage, "They match");
-      if (cMatchPt) await cPage.click(cMatchPt[0], cMatchPt[1]);
+      // Wait until the encrypted request is in the joined DM timeline AND at least one
+      // encryption sync response has been paused before checking that no popup opened yet.
+      utdSeen = !!(await pollEval(async () => {
+        const flat = flatOf(await aPage.text());
+        return /unable to decrypt|encrypted message/i.test(flat);
+      }, 20000, 100));
+      if (heldEncSyncCount === 0) {
+        await pollEval(() => heldEncSyncCount > 0, 10000, 50);
+      }
+      await sleep(500);
+      const beforeReleaseText = await aPage.text();
+      popupBeforeKey = !beforeReleaseText.includes("You are invited") &&
+        beforeReleaseText.includes("Accept") && beforeReleaseText.includes("Decline");
+      if (!utdSeen || heldEncSyncCount === 0 || popupBeforeKey) {
+        const pick = (t) => t.split("\n").filter((l) => /Verify|Accept|Decline|invited|Unable|decrypt|encrypted|waiting|direct/i.test(l)).join(" | ");
+        info(`[phone-a] step 8 R7 hold diag: sawSync=${sawSyncCount} unknownSync=${sawUnknownSyncCount} heldEnc=${heldEncSyncCount} utdSeen=${utdSeen} popupBeforeKey=${popupBeforeKey} text=(${pick(beforeReleaseText)})`);
+      }
+
+      // Now release the held encryption sync response(s) so the Megolm room key arrives after
+      // the timeline event.
+      await releaseEncSync();
+
+      autoPopup = await aPage.waitFor(
+        (t) => !t.includes("You are invited") && t.includes("Accept") && t.includes("Decline"),
+        "incoming verification popup auto-opened on ph_a",
+        35000,
+      );
+      if (!autoPopup) {
+        const pick = (t) => t.split("\n").filter((l) => /Verify|Accept|Decline|invited|asked|waiting|direct/i.test(l)).join(" | ");
+        info(`[phone-a] step 8 no verify popup: ${pick(await aPage.text())}`);
+      }
+
+      // R2 (verify): rotate ph_a to short sideways 844x260 and ensure peer name stays visible above Accept/Decline.
+      if (autoPopup) {
+        await setPhoneMetrics(aPage, 844, 260);
+        await sleep(250);
+        const vLines = (await aPage.text()).split("\n");
+        const peerLineIdx = vLines.findIndex((l) => l.includes(cLabelMatch) || l.includes(cUser));
+        const acceptLineIdx = vLines.findIndex((l) => l.includes("Accept") && l.includes("Decline"));
+        verifyShortOk = peerLineIdx >= 0 && acceptLineIdx > peerLineIdx;
+        await setPhoneMetrics(aPage, 390, 844);
+        await sleep(1200);
+        await tapText(aPage, "Accept");
+      }
+
+      // Both sides wait for Start (if shown) or emoji comparison ("They match").
+      const driveToCompare = async (page, useTouch) => {
+        const end = Date.now() + 40000;
+        while (Date.now() < end) {
+          const t = await page.text();
+          if (t.includes("They match")) return true;
+          if (t.includes("Compare emoji")) {
+            await sleep(1200);
+            const pt = await findCenter(page, "Compare emoji");
+            if (pt) {
+              if (useTouch) await page.tap(pt[0], pt[1], touchId());
+              else await page.click(pt[0], pt[1]);
+            }
+          }
+          await sleep(300);
+        }
+        return false;
+      };
+      [aCompare, cCompare] = await Promise.all([
+        driveToCompare(aPage, true),
+        driveToCompare(cPage, false),
+      ]);
+      const extractSasNames = (t) => {
+        const flat = t.replace(/[│╭╮╰╯─]/g, " ");
+        const m = flat.match(/compare[\s\S]*?(?=They match)/i);
+        return m ? m[0].match(/[A-Z][a-z]+(?: [a-z]+)?/g) ?? [] : [];
+      };
+      aNames = aCompare ? extractSasNames(await aPage.text()) : [];
+      cNames = cCompare ? extractSasNames(await cPage.text()) : [];
+      sasMatched = aNames.length >= 7 && cNames.length >= 7 &&
+        aNames.slice(-7).join(",") === cNames.slice(-7).join(",");
+
+      if (aCompare && cCompare) {
+        await sleep(1300);
+        await tapText(aPage, "They match");
+        const cMatchPt = await findCenter(cPage, "They match");
+        if (cMatchPt) await cPage.click(cMatchPt[0], cMatchPt[1]);
+      }
+      aDone = await aPage.waitFor(
+        (t) => /\bverified\b|\bDone\b/i.test(t) && !/unverified/i.test(t) && !t.includes("They match"),
+        "ph_a verification complete",
+        30000,
+      );
+      cDone = await cPage.waitFor(
+        (t) => /\bverified\b|\bDone\b/i.test(t) && !/unverified/i.test(t) && !t.includes("They match"),
+        "ph_c verification complete",
+        30000,
+      );
+      await aPage.key("Escape", "Escape", 27);
+      await cPage.key("Escape", "Escape", 27);
+      await sleep(600);
+
+      // Reload phone (ph_a) and confirm ph_c remains verified.
+      await aPage.navigate(sessionUrl);
+      postVerifySync = await aPage.waitFor((t) => isSyncedScreen(t, true), "synced after verify reload", 60000);
+      await putAwayOffers(aPage, 3000);
+      await openRoomOn(aPage, R_ALPHA);
+      await focusComposer(aPage, true);
+      await aPage.type(`/whois ${cTmp.user_id}`);
+      await aPage.key("Enter", "Enter", 13);
+      stillVerified = await aPage.waitFor(
+        (t) => /\bverified\b/.test(t) && !t.includes("identity changed") &&
+          !t.includes("checking…") && !t.includes("Verify user"),
+        "ph_c remains verified after ph_a reload",
+        20000,
+      );
+      await aPage.key("Escape", "Escape", 27);
+    } finally {
+      await releaseEncSync();
     }
-    const aDone = await aPage.waitFor(
-      (t) => /\bverified\b|\bDone\b/i.test(t) && !/unverified/i.test(t) && !t.includes("They match"),
-      "ph_a verification complete",
-      30000,
-    );
-    const cDone = await cPage.waitFor(
-      (t) => /\bverified\b|\bDone\b/i.test(t) && !/unverified/i.test(t) && !t.includes("They match"),
-      "ph_c verification complete",
-      30000,
-    );
-    await aPage.key("Escape", "Escape", 27);
-    await cPage.key("Escape", "Escape", 27);
-    await sleep(600);
-
-    // Reload phone (ph_a) and confirm ph_c remains verified.
-    await aPage.navigate(sessionUrl);
-    const postVerifySync = await aPage.waitFor((t) => isSyncedScreen(t, true), "synced after verify reload", 60000);
-    await putAwayOffers(aPage, 3000);
-    await openRoomOn(aPage, R_ALPHA);
-    await focusComposer(aPage, true);
-    await aPage.type(`/whois ${cTmp.user_id}`);
-    await aPage.key("Enter", "Enter", 13);
-    const stillVerified = await aPage.waitFor(
-      (t) => /\bverified\b/.test(t) && !t.includes("identity changed") &&
-        !t.includes("checking…") && !t.includes("Verify user"),
-      "ph_c remains verified after ph_a reload",
-      20000,
-    );
-    await aPage.key("Escape", "Escape", 27);
     ok("phone-live R7/F14/R2: first-contact verification auto-pops on phone, shows peer at 844x260, matches 7 SAS emoji, and persists Verified across reload",
       cLogin.synced && cRecSetup.ok && cOpenedLobby && whoisReady && cRequested &&
-      inviteListed && !!autoPopup && verifyShortOk && aCompare && cCompare &&
+      inviteListed && heldEncSyncCount > 0 && utdSeen && !popupBeforeKey &&
+      !!autoPopup && verifyShortOk && aCompare && cCompare &&
       sasMatched && aDone && cDone && postVerifySync && stillVerified,
-      JSON.stringify({ cSync: cLogin.synced, cRec: cRecSetup.why, whoisReady, cRequested, inviteListed, autoPopup, verifyShortOk, aCompare, cCompare, aNamesLen: aNames.length, cNamesLen: cNames.length, sasMatched, aDone, cDone, postVerifySync, stillVerified }));
+      JSON.stringify({ cSync: cLogin.synced, cRec: cRecSetup.why, whoisReady, cRequested, inviteListed, sawSyncCount, sawUnknownSyncCount, heldEncSyncCount, utdSeen, popupBeforeKey, autoPopup, verifyShortOk, aCompare, cCompare, aNamesLen: aNames.length, cNamesLen: cNames.length, sasMatched, aDone, cDone, postVerifySync, stillVerified }));
   } finally {
     if (cPage) await cPage.close().catch(() => {});
     if (aPage) await aPage.close().catch(() => {});
