@@ -43,6 +43,10 @@ pub struct VerifyState {
     pub last_key: Option<Instant>,
     /// A request came in while something was typed; its popup opens once nothing is.
     pub deferred: bool,
+    /// The verification that ended without the other device's signature on this one, which the
+    /// user was told. What still becomes of it shows in its window; without one, the status of
+    /// the device says it.
+    pub unsigned: Option<u64>,
     /// When the first news of `flow` came.
     pub came_at: Option<Instant>,
     /// When a verification of this device last reached Done. A new one of this device clears
@@ -88,6 +92,23 @@ impl PeopleRefusal {
             }
         }
     }
+}
+
+/// Someone asks to verify the user, on a device that is not verified itself. What matters comes
+/// first: a narrow window does not show all of it.
+pub fn asked_unverified(who: &str) -> String {
+    format!(
+        "This device is not verified, and {who} asks to verify you. Answer on a verified \
+         device, or verify this one and let them ask again."
+    )
+}
+
+/// The same on a device that lacks the signing keys.
+pub fn asked_without_keys(who: &str) -> String {
+    format!(
+        "This device lacks your signing keys, and {who} asks to verify you. Answer on a device \
+         that has them, or get them (Settings → Encryption) and let them ask again."
+    )
 }
 
 /// What the status line suggests, if anything.
@@ -160,6 +181,12 @@ impl VerifyState {
     pub fn person_refused(&self, now: Instant) -> Option<PeopleRefusal> {
         self.active().filter(|flow| !flow.own)?;
         self.people_refusal(now)
+    }
+
+    /// Someone asks, and that was not answered here yet.
+    pub fn requested(&self) -> bool {
+        self.active()
+            .is_some_and(|flow| flow.stage == VerifyStage::Requested)
     }
 
     /// Another person asks, and this device cannot answer that.
@@ -307,6 +334,30 @@ pub fn unconfirmed(flow: &VerifyUpdate, buttons: &[Button]) -> (String, String) 
     )
 }
 
+/// What to say while the other device has not signed this one after a comparison that went well
+/// ([`VerifyStage::Unsigned`]): the headline and what to do. `buttons`: the ones shown with it.
+/// The minute is the SDK's (0.21): a comparison of which the other device hears nothing for
+/// longer than that is over for it, and it signs nothing.
+pub fn unsigned(flow: &VerifyUpdate, buttons: &[Button]) -> (String, String) {
+    let peer = &flow.peer;
+    let way = match (
+        buttons.contains(&Button::VerifyAgain),
+        buttons.contains(&Button::RecoveryKey),
+    ) {
+        (true, true) => "verify again, or enter your recovery key.",
+        (true, false) => "verify again.",
+        (false, true) => "enter your recovery key.",
+        (false, false) => "start a verification of this session on that device.",
+    };
+    (
+        format!("Not verified yet: your device “{peer}” has not confirmed this one."),
+        format!(
+            "The emoji matched. “{peer}” may have lost its connection just then: if it is back \
+             within a minute, this can still turn into “verified” by itself. Otherwise, {way}"
+        ),
+    )
+}
+
 /// The same in one line, for when the popup is closed.
 fn unconfirmed_note(flow: &VerifyUpdate) -> String {
     if flow.this_device {
@@ -328,6 +379,10 @@ pub fn end_note(flow: &VerifyUpdate) -> Option<String> {
         }
         VerifyStage::Done if flow.own => Some(format!("Verified your device “{}”", flow.peer)),
         VerifyStage::Done => Some(format!("Verified {}", flow.peer)),
+        VerifyStage::Unsigned => Some(format!(
+            "Not verified yet: “{}” has not confirmed this device",
+            flow.peer
+        )),
         VerifyStage::Unconfirmed => Some(unconfirmed_note(flow)),
         VerifyStage::Cancelled { reason } => Some(format!("Verification ended: {reason}")),
         VerifyStage::Requested
@@ -668,6 +723,7 @@ impl VerifyPopup {
                     &[B::Cancel]
                 }
                 // This device is where it was: the ways to verify it.
+                Some(VerifyStage::Unsigned) => fix_buttons(&state.security.unwrap_or_default()),
                 Some(VerifyStage::Unconfirmed)
                     if state.flow.as_ref().is_some_and(|flow| flow.this_device) =>
                 {
@@ -687,17 +743,11 @@ impl VerifyPopup {
         self.kind == PopupKind::SetUp && self.password.is_some() && !state.setting_up
     }
 
-    /// What Esc does: decline, cancel or close, whichever fits. (A request that cannot be
-    /// answered here is not declined: that would end it for the user's other devices, too.)
+    /// What Esc does: cancel or close, whichever fits. (A request that was not answered here is
+    /// only closed: to decline it would end it for the user's other devices, too.)
     pub fn escape(&self, state: &VerifyState) -> Button {
         match (self.kind, state.active().map(|f| &f.stage)) {
-            (PopupKind::Flow, Some(VerifyStage::Requested))
-                if state.request_refused(Instant::now()).is_some() =>
-            {
-                Button::Close
-            }
-            (PopupKind::Flow, Some(VerifyStage::Requested)) => Button::Decline,
-            (PopupKind::Flow, Some(VerifyStage::Saving)) => Button::Close,
+            (PopupKind::Flow, Some(VerifyStage::Requested | VerifyStage::Saving)) => Button::Close,
             (PopupKind::Flow, Some(_)) => Button::Cancel,
             _ => Button::Close,
         }
@@ -765,7 +815,7 @@ mod tests {
         let state = flow(VerifyStage::Requested);
         assert_eq!(popup.buttons(&state), [Button::Accept, Button::Decline]);
         assert_eq!(popup.focused(&state), Some(Button::Decline));
-        assert_eq!(popup.escape(&state), Button::Decline);
+        assert_eq!(popup.escape(&state), Button::Close);
         popup.step(&state, 1);
         assert_eq!(popup.focused(&state), Some(Button::Accept));
 

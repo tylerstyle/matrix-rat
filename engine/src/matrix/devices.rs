@@ -1238,15 +1238,20 @@ async fn server_backup(client: &Client) -> ServerBackup {
 
 // ----- signing out another session ----------------------------------------------------
 
-/// Whether the server lets the request through for the account password alone: one of
-/// the ways it offers consists (after what is already done) of that single step.
+/// Whether the server lets the request through for the account password alone.
 pub(super) fn password_offered(info: &UiaaInfo) -> bool {
+    offered(info, &AuthType::Password)
+}
+
+/// Whether the server lets the request through for `step` alone: one of the ways it offers
+/// consists (after what is already done) of that single step.
+pub(super) fn offered(info: &UiaaInfo, step: &AuthType) -> bool {
     info.flows.iter().any(|flow| {
         let mut left = flow
             .stages
             .iter()
             .filter(|stage| !info.completed.contains(stage));
-        left.next() == Some(&AuthType::Password) && left.next().is_none()
+        left.next() == Some(step) && left.next().is_none()
     })
 }
 
@@ -1312,8 +1317,8 @@ async fn sign_out(
             "This is the session you are using. Use Log out for it.".to_owned(),
         );
     }
-    // An account that logged in through its authentication service has no password
-    // the homeserver would know; sessions are ended on that service's pages.
+    // The password of an account that logged in through its authentication service is typed
+    // on that service's own pages and nowhere else; sessions are ended there, too.
     if matches!(client.auth_api(), Some(AuthApi::OAuth(_))) {
         return SignOutOutcome::Web {
             url: web_page(client, &device).await,
@@ -1567,7 +1572,12 @@ async fn export_keys(
         })
         .await;
     drop(passphrase);
-    let result = result.map_err(|err| format!("Could not export the keys: {err}"));
+    let result = result.map_err(|err| {
+        format!(
+            "Could not export the keys: {}",
+            crate::logsafe::kind(&err).in_words()
+        )
+    });
     let count = count.load(Ordering::Relaxed);
     let target = path.clone();
     // Whatever came of it, the staging folder is cleared away there too (on drop).
@@ -1612,7 +1622,10 @@ fn import_error(err: &RoomKeyImportError) -> String {
         RoomKeyImportError::Io(err) | RoomKeyImportError::Export(KeyExportError::Io(err)) => {
             format!("Could not read the file: {err}")
         }
-        other => format!("Could not import the keys: {other}"),
+        other => format!(
+            "Could not import the keys: {}",
+            crate::logsafe::kind(other).in_words()
+        ),
     }
 }
 

@@ -32,6 +32,7 @@ use matrix_sdk_base::crypto::{
     IdentityState, IdentityStatusChange, OtherUserIdentity, RoomIdentityProvider, UserIdentity,
 };
 use serde::Deserialize;
+use tokio::sync::mpsc;
 
 use super::MatrixEvent;
 use crate::identity::{ChangedPerson, IdentityKey, LIST_MAX, Warning};
@@ -159,6 +160,12 @@ impl Looked {
         people.retain(|user_id| !looked.people.contains(user_id));
     }
 
+    /// The user's own identity is not known for sure now. Once it is again, everybody counts
+    /// anew, also if it is the one from before: people may have changed meanwhile.
+    fn forget(&self) {
+        self.leave_out(serde_json::Value::Null, &mut Vec::new());
+    }
+
     /// `user_id` was looked at. (Beyond the bound they are looked at again each time.)
     fn note(&self, user_id: OwnedUserId) {
         let mut looked = crate::locks::lock_or_recover(&self.0);
@@ -205,11 +212,11 @@ impl Identities {
                     let events = self.events.clone();
                     let looked = self.looked.clone();
                     if self.keeper.is_none() {
-                        let client = client.clone();
+                        let (client, looked) = (client.clone(), looked.clone());
                         self.keeper =
                             Some(rt::spawn(crate::reply_guard::supervise_background_loop(
                                 "identity::keep",
-                                move || keep(client.clone()),
+                                move || keep(client.clone(), looked.clone()),
                             )));
                     }
                     self.watcher = Some(rt::spawn(run_guarded_identity_watch(
@@ -239,6 +246,12 @@ impl Identities {
     #[cfg(test)]
     pub(super) async fn still_to_look_at(&self, room: &Room) -> usize {
         to_look_at(room, &self.looked).await.len()
+    }
+
+    /// How many people are remembered as looked at.
+    #[cfg(test)]
+    pub(super) fn looked_at(&self) -> usize {
+        crate::locks::lock_or_recover(&self.looked.0).people.len()
     }
 
     pub fn stop(&mut self) {
@@ -309,17 +322,74 @@ fn watchable(client: &Client, room_id: &str) -> Option<Room> {
 }
 
 /// Keeps whoever is verified from now on, until it is aborted: also while no room is watched,
-/// or one that is not encrypted is open.
-async fn keep(client: Client) {
+/// or one that is not encrypted is open. So the people who were looked at are forgotten here,
+/// too, while the user's own identity is not known for sure. That goes by how it is now, not by
+/// the update: when it is known again already, somebody may have been looked at since.
+async fn keep(client: Client, looked: Looked) {
     let Ok(updates) = client.encryption().user_identities_stream().await else {
         return;
     };
     let own = client.user_id().map(ToOwned::to_owned);
     let mut updates = pin!(updates);
     while let Some(updates) = updates.next().await {
+        if own.as_deref().is_some_and(|own| holds(&updates, own))
+            && super::verify::own_identity_verified(&client).await == Some(false)
+        {
+            looked.forget();
+        }
         for user_id in verified(&updates, own.as_deref()) {
             verified_here(&client, &user_id).await;
         }
+    }
+}
+
+/// How the people of a room stand, as the SDK says it whenever that changes.
+///
+/// Its stream reads the stores while it is asked for the next change, several things at the same
+/// time, and a store has only a few connections. Asked in a `select!` beside other work, it
+/// would keep them while that work is done, which may need one itself: then both would wait for
+/// good, and the sync with them. So a task of its own asks, one time after the other and
+/// whatever else is done meanwhile, until this is dropped.
+struct Changes {
+    news: mpsc::Receiver<Vec<IdentityStatusChange>>,
+    _task: JoinSet<()>,
+}
+
+impl Changes {
+    /// So many of them wait to be taken; the task asks for no more then.
+    const WAITING_MAX: usize = 16;
+
+    /// The people of `room` there is something to say of now (none, if nothing is), and the
+    /// changes from then on, for the watch `id`: that is told to have ended, should the SDK
+    /// panic.
+    async fn of(
+        room: &Room,
+        id: u64,
+        events: &crate::matrix::MatrixEventTx,
+    ) -> matrix_sdk::Result<(Vec<IdentityStatusChange>, Self)> {
+        let mut stream = Box::pin(room.subscribe_to_identity_status_changes().await?);
+        // Its first item, those people, is ready before it waits for anything (the SDK works
+        // it out when it is made). So the first list there is is the room as it is, not
+        // "nobody" for a moment. Nothing is waited for between here and the task.
+        let first = crate::wakers::next_now(stream.as_mut()).await;
+        let (told, news) = mpsc::channel(Self::WAITING_MAX);
+        let mut task = JoinSet::new();
+        task.spawn(run_guarded_identity_watch(id, events.clone(), async move {
+            while let Some(changes) = stream.next().await {
+                if told.send(changes).await.is_err() {
+                    return;
+                }
+            }
+        }));
+        Ok((
+            first.flatten().unwrap_or_default(),
+            Self { news, _task: task },
+        ))
+    }
+
+    /// The next ones. `None`: there are no more.
+    async fn next(&mut self) -> Option<Vec<IdentityStatusChange>> {
+        self.news.recv().await
     }
 }
 
@@ -346,15 +416,14 @@ async fn watch(
         send(Vec::new(), 0);
         return;
     };
-    let stream = match room.subscribe_to_identity_status_changes().await {
-        Ok(stream) => stream,
+    let (first, mut changes) = match Changes::of(&room, id, &events).await {
+        Ok(changes) => changes,
         Err(err) => {
             tracing::warn!(why = %crate::logsafe::kind(&err), "could not watch identities");
             send(Vec::new(), 0);
             return;
         }
     };
-    let mut stream = pin!(stream);
     // The SDK says a person's state only when it becomes another one. Someone whose
     // verification lapsed with our own identity, and whose identity changes after that, stays
     // in the same state for it: so the identities themselves are watched, too.
@@ -366,13 +435,8 @@ async fn watch(
         .map(Box::pin);
     let own = client.user_id().map(ToOwned::to_owned);
     let mut warned = BTreeMap::new();
-    // The stream's first item, the people who have a warning already, is ready before
-    // it waits for anything (the SDK works it out when it is made). Taken before the
-    // first list goes out, that list is the room as it is, not "nobody" for a moment.
-    if let Some(Some(first)) = crate::wakers::next_now(stream.as_mut()).await {
-        take_in(&room, &mut warned, first).await;
-    }
-    // Who is verified already is in no item of the stream.
+    take_in(&room, &mut warned, first).await;
+    // Who is verified already is in no change the SDK says.
     let mut members = to_look_at(&room, &looked).await;
     loop {
         let (people, total) = listed(&room, &warned).await;
@@ -385,11 +449,11 @@ async fn watch(
                 // In this order: what is new comes before the look at the members, each of
                 // whom can make something new.
                 biased;
-                changes = stream.next() => {
-                    let Some(changes) = changes else {
+                news = changes.next() => {
+                    let Some(news) = news else {
                         return;
                     };
-                    take_in(&room, &mut warned, changes).await;
+                    take_in(&room, &mut warned, news).await;
                     break;
                 }
                 updates = async {
@@ -403,16 +467,14 @@ async fn watch(
                         continue;
                     };
                     // With the user's own identity, who counts as verified changes for
-                    // everybody, and the stream does not say so of anybody: a new one
-                    // begins with the room as it is now.
+                    // everybody, and no change says so of anybody: they are asked for anew,
+                    // which begins with the room as it is now.
                     if own.as_deref().is_some_and(|own| holds(&updates, own))
-                        && let Ok(anew) = room.subscribe_to_identity_status_changes().await
+                        && let Ok((first, anew)) = Changes::of(&room, id, &events).await
                     {
-                        stream.set(anew);
+                        changes = anew;
                         warned.clear();
-                        if let Some(Some(first)) = crate::wakers::next_now(stream.as_mut()).await {
-                            take_in(&room, &mut warned, first).await;
-                        }
+                        take_in(&room, &mut warned, first).await;
                         members = to_look_at(&room, &looked).await;
                         break;
                     }
@@ -439,6 +501,7 @@ async fn watch(
 async fn to_look_at(room: &Room, looked: &Looked) -> Vec<OwnedUserId> {
     let client = room.client();
     let Some(own) = verified_own(room).await else {
+        looked.forget();
         return Vec::new();
     };
     let who = RoomMemberships::JOIN | RoomMemberships::INVITE;
@@ -562,6 +625,15 @@ async fn keep_verified_in(room: &Room, user_id: &UserId) {
         RoomIdentityProvider::user_identity(room, user_id).await
     {
         keep_verified(&identity).await;
+    }
+}
+
+/// Whether the identity `user_id` has now is the one a change is measured by.
+#[cfg(test)]
+pub(super) async fn kept(client: &Client, user_id: &UserId) -> bool {
+    match seen(client, user_id).await {
+        Some(identity) => pinned(&identity) == Some(true),
+        None => false,
     }
 }
 

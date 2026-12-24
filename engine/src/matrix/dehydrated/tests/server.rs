@@ -15,12 +15,13 @@ use tokio::task::JoinHandle;
 use super::on;
 use crate::matrix::dehydrated::*;
 use crate::matrix::recovery::RecoveryOutcome;
+use crate::matrix::recovery::tests::answer_and_status;
 use crate::matrix::verify::tests::{
     accept_invitations, came, homeserver, new_account, plain_login, trace, wait_for, worker_paths,
 };
 use crate::matrix::{
     DevicesCmd, DevicesEvent, Identity, MatrixCmd, MatrixEvent, MatrixEventRx, MatrixHandle,
-    RecoveryStatus, SecretStoreMode, WorkerOptions, spawn_with,
+    RecoveryStatus, SecretStoreMode, Security, WorkerOptions, spawn_with,
 };
 use crate::model::MsgKind;
 
@@ -46,20 +47,11 @@ async fn log_out(handle: MatrixHandle, mut events: MatrixEventRx) {
     while events.recv().await.is_some() {}
 }
 
-/// The answer to a request about recovery.
-async fn recovery(events: &mut MatrixEventRx, wanted: u64) -> RecoveryKey {
-    let mut got = None;
-    wait_for(events, "the answer about recovery", |e| {
-        if let MatrixEvent::Devices(DevicesEvent::Recovery { request, outcome }) = e
-            && *request == wanted
-        {
-            got = Some(outcome.clone());
-        }
-        got.is_some()
-    })
-    .await;
-    match got.unwrap() {
-        RecoveryOutcome::Done { key, .. } => key,
+/// The answer to a request about recovery, and the last encryption status before it.
+async fn recovery(events: &mut MatrixEventRx, wanted: u64) -> (RecoveryKey, Option<Security>) {
+    let mut status = None;
+    match answer_and_status(events, wanted, &mut status).await {
+        RecoveryOutcome::Done { key, .. } => (key, status),
         other => panic!("no recovery key: {other:?}"),
     }
 }
@@ -136,12 +128,17 @@ impl Two {
             request: 1,
             password: Some(Zeroizing::new(password.clone())),
         }));
-        let key = recovery(&mut events, 1).await;
-        wait_for(&mut events, "recovery ready", |e| {
-            matches!(e, MatrixEvent::Security(s)
-                if s.recovery == RecoveryStatus::Ready && s.signing_keys)
-        })
-        .await;
+        let (key, status) = recovery(&mut events, 1).await;
+        // (The status that says so can come before the answer.)
+        let ready = |s: &Security| s.recovery == RecoveryStatus::Ready && s.signing_keys;
+        if !status.as_ref().is_some_and(ready) {
+            wait_for(
+                &mut events,
+                "recovery ready",
+                |e| matches!(e, MatrixEvent::Security(s) if ready(s)),
+            )
+            .await;
+        }
         let state = catching(&alice, &mut events, "the server's word", |_| true).await;
         if state == Catching::Unsupported {
             eprintln!("SKIPPED: this homeserver has no dehydrated devices (MSC3814)");
@@ -340,7 +337,7 @@ async fn after_a_new_recovery_key_it_opens_what_was_caught() {
         request: 3,
         may_lose: false,
     }));
-    two.key = recovery(&mut events, 3).await;
+    (two.key, _) = recovery(&mut events, 3).await;
     assert_ne!(two.key.as_str(), old.as_str());
     let state = catching(&alice, &mut events, "on", |state| state != Catching::Off).await;
     assert_eq!(state, on(true, true, true, false));

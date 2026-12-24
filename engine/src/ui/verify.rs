@@ -15,7 +15,7 @@ use crate::theme::{Role, Theme};
 use crate::time::Instant;
 use crate::verify::{
     Approval, Button, Hint, PeopleRefusal, PopupKind, REPLACED_ASKED, VerifyPopup, VerifyState,
-    describe, replaced, still_checking, stuck, unconfirmed,
+    describe, replaced, still_checking, stuck, unconfirmed, unsigned,
 };
 
 const WIDTH: u16 = 66;
@@ -516,6 +516,13 @@ fn flow_body(
             rows
         }
         VerifyStage::Confirmed => vec![text(format!("Waiting for {other} to confirm…"))],
+        VerifyStage::Saving if flow.own => vec![
+            text(format!(
+                "The emoji match. Waiting for {other} to confirm this one…"
+            )),
+            Row::Blank,
+            muted("Keep the app open there until this is done."),
+        ],
         VerifyStage::Saving => vec![
             text("You both confirmed. Storing it on your server…".to_owned()),
             muted("Keep matrix-rat open until this is done."),
@@ -556,18 +563,22 @@ fn flow_body(
             };
             vec![Row::Text(headline, Role::StatusOk), Row::Blank, detail]
         }
+        VerifyStage::Unsigned => {
+            let (headline, detail) = unsigned(flow, buttons);
+            vec![text(headline), Row::Blank, muted(&detail)]
+        }
         VerifyStage::Unconfirmed => {
             let (headline, detail) = unconfirmed(flow, buttons);
             vec![text(headline), Row::Blank, muted(&detail)]
         }
         VerifyStage::Cancelled { reason } => vec![Row::Text(format!("✕ {reason}"), Role::Error)],
     };
-    let footer = if flow.stage.is_final() && buttons.len() > 1 {
+    let closes =
+        flow.stage.is_final() || matches!(flow.stage, VerifyStage::Saving | VerifyStage::Requested);
+    let footer = if closes && buttons.len() > 1 {
         "Tab move · Enter choose · Esc close"
-    } else if flow.stage.is_final() || flow.stage == VerifyStage::Saving || refused.is_some() {
+    } else if closes {
         "Enter or Esc close"
-    } else if flow.stage == VerifyStage::Requested {
-        "Tab move · Enter choose · Esc decline"
     } else {
         "Tab move · Enter choose · Esc cancel"
     };
@@ -782,6 +793,44 @@ mod tests {
         })
     }
 
+    /// A narrow window shows the beginning of a notice, in one row on a phone and in two
+    /// elsewhere: there it says what matters.
+    #[test]
+    fn notices_say_what_matters_first_on_a_narrow_screen() {
+        let who = "@elizabeth:matrix.example.org";
+        for (text, first) in [
+            (
+                crate::verify::asked_unverified(who),
+                "This device is not verified",
+            ),
+            (
+                crate::verify::asked_without_keys(who),
+                "This device lacks your",
+            ),
+            (
+                crate::matrix::SET_UP_ELSEWHERE.to_owned(),
+                "Verify this device",
+            ),
+            (
+                crate::matrix::THIS_DEVICE_FIRST.to_owned(),
+                "This device is not verified",
+            ),
+        ] {
+            for width in [36, 41] {
+                for phone in [false, true] {
+                    let mut app = App::demo();
+                    if phone {
+                        app.set_platform(crate::platform::Platform::Browser);
+                        app.set_key_bar(true);
+                    }
+                    app.on_matrix(MatrixEvent::ActionFailed(text.clone()));
+                    let screen = render(&mut app, width, 24);
+                    assert!(screen.contains(first), "{width} {phone}: {screen}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn verification_popups() {
         let mut app = App::demo();
@@ -813,7 +862,12 @@ mod tests {
         insta::assert_snapshot!("verify_compare_other_device", render(&mut app, 100, 24));
         app.on_matrix(update(VerifyStage::Done));
         insta::assert_snapshot!("verify_done", render(&mut app, 100, 24));
-        // The comparison went well, but verified nothing.
+        // The comparison went well, and the other device has yet to sign this one.
+        app.on_matrix(update(VerifyStage::Saving));
+        insta::assert_snapshot!("verify_awaits_the_signature", render(&mut app, 100, 24));
+        app.on_matrix(update(VerifyStage::Unsigned));
+        insta::assert_snapshot!("verify_unsigned", render(&mut app, 100, 24));
+        // It went well, but verified nothing.
         app.on_matrix(update(VerifyStage::Unconfirmed));
         insta::assert_snapshot!("verify_unconfirmed", render(&mut app, 100, 24));
         app.on_matrix(MatrixEvent::Verification(VerifyUpdate {

@@ -17,8 +17,7 @@ use matrix_sdk::encryption::VerificationState;
 use matrix_sdk::encryption::backups::BackupState;
 use matrix_sdk::encryption::identities::UserIdentity;
 use matrix_sdk::encryption::verification::{
-    CancelInfo, SasState, SasVerification, Verification, VerificationRequest,
-    VerificationRequestState,
+    SasState, SasVerification, Verification, VerificationRequest, VerificationRequestState,
 };
 use matrix_sdk::event_handler::{EventHandlerHandle, RawEvent};
 use matrix_sdk::ruma::api::client::state::get_state_event_for_key;
@@ -55,7 +54,9 @@ use super::{MatrixEvent, RecoveryStatus, Secret, recovery_status};
 use crate::rt::{self, JoinHandle, JoinSet};
 use crate::text::sanitize_line;
 use crate::time::Instant;
+use elsewhere::Elsewhere;
 
+mod elsewhere;
 mod late;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod own;
@@ -179,12 +180,17 @@ pub enum VerifyStage {
     },
     /// We said they match; the other side has not yet.
     Confirmed,
-    /// Both sides did; our signature on the other person is on its way to the server.
-    /// Only there it lasts: the SDK holds it in memory until it is sent.
+    /// Both sides did, and a signature is on its way. Ours on the other person, to the server:
+    /// only there it lasts, the SDK holds it in memory until it is sent. Or that of the
+    /// account's other device on this one.
     Saving,
-    /// What was to be verified is: this device knows the account's own identity for sure,
-    /// or trusts the other device or person.
+    /// What was to be verified is: this device knows the account's own identity for sure and
+    /// is signed by it, or trusts the other device or person.
     Done,
+    /// This device knows the account's identity for sure since the comparison, but the other
+    /// device has not signed it: nobody else counts it as verified. It may still do that
+    /// (it may have lost its connection just then); [`Done`](Self::Done) follows if it does.
+    Unsigned,
     /// Between two devices of the account: the comparison went well, but it did not verify
     /// what it was for. This device still does not know the account's identity for sure
     /// (the other one is not verified itself, or the identity is a new one), or it does not
@@ -198,7 +204,7 @@ impl VerifyStage {
     pub fn is_final(&self) -> bool {
         matches!(
             self,
-            Self::Done | Self::Unconfirmed | Self::Cancelled { .. }
+            Self::Done | Self::Unsigned | Self::Unconfirmed | Self::Cancelled { .. }
         )
     }
 }
@@ -216,6 +222,7 @@ impl std::fmt::Debug for VerifyStage {
             Self::Confirmed => f.write_str("Confirmed"),
             Self::Saving => f.write_str("Saving"),
             Self::Done => f.write_str("Done"),
+            Self::Unsigned => f.write_str("Unsigned"),
             Self::Unconfirmed => f.write_str("Unconfirmed"),
             Self::Cancelled { .. } => f.write_str("Cancelled"),
         }
@@ -263,8 +270,9 @@ pub enum Answer {
     Cancel,
     /// Our request is unanswered: withdraw it and send a new one.
     Retry,
-    /// This device cannot answer the request: it is left as it is, for another device of the
-    /// user, and nobody is told.
+    /// The window goes away. A request that was not answered here is left as it is, for
+    /// another device of the user, and nobody is told. What this device takes part in is
+    /// cancelled.
     Leave,
 }
 
@@ -486,6 +494,7 @@ struct Running {
     flow: u64,
     answers: UnboundedSender<Answer>,
     finished: Arc<AtomicBool>,
+    awaits_keys: Arc<AtomicBool>,
     task: JoinHandle<()>,
 }
 
@@ -569,6 +578,8 @@ pub struct Verifier {
     requests: UnboundedSender<Incoming>,
     /// Requests that are looked at again; see [`Self::look_again`].
     looks: Looks,
+    /// The requests that another device of ours has answered.
+    elsewhere: Arc<Elsewhere>,
     handlers: Vec<EventHandlerHandle>,
     next_flow: u64,
     running: Option<Running>,
@@ -618,6 +629,14 @@ fn is_step(
     sent: MilliSecondsSinceUnixEpoch,
     own: Option<&UserId>,
 ) -> bool {
+    is_step_kind(kind)
+        && Some(sender) != own
+        // Not history that comes in when a room is first loaded, nor skewed far into the future.
+        && is_fresh(sent)
+}
+
+/// Whether messages of this kind belong to a verification in a room, after the request.
+fn is_step_kind(kind: &MessageLikeEventType) -> bool {
     use MessageLikeEventType as T;
     matches!(
         kind,
@@ -628,9 +647,7 @@ fn is_step(
             | T::KeyVerificationMac
             | T::KeyVerificationDone
             | T::KeyVerificationCancel
-    ) && Some(sender) != own
-        // Not history that comes in when a room is first loaded, nor skewed far into the future.
-        && is_fresh(sent)
+    )
 }
 
 /// Makes the SDK send what its verification code has queued, each time `wake` is
@@ -769,8 +786,11 @@ impl Verifier {
         let wake = Arc::new(Notify::new());
         let own = client.user_id().map(ToOwned::to_owned);
         let poke = wake.clone();
+        let elsewhere = Arc::new(Elsewhere::default());
+        let answered = elsewhere.clone();
         let steps = client.add_event_handler(move |ev: AnySyncMessageLikeEvent| {
             let poke = poke.clone();
+            answered.note(&ev, own.as_deref());
             let step = in_room_step(&ev, own.as_deref());
             async move {
                 if step {
@@ -847,11 +867,12 @@ impl Verifier {
         let hurry = wake.clone();
         {
             let (client, crypto) = (client.clone(), crypto.clone());
-            let (requests, hurry) = (tx.clone(), wake.clone());
+            let (requests, hurry, elsewhere) = (tx.clone(), wake.clone(), elsewhere.clone());
             tasks.spawn(async move {
                 crate::reply_guard::supervise_background_loop("verify::late", move || {
                     let (client, crypto, unread) = (client.clone(), crypto.clone(), unread.clone());
-                    late::watch(client, crypto, unread, requests.clone(), hurry.clone())
+                    let (requests, hurry) = (requests.clone(), hurry.clone());
+                    late::watch(client, crypto, unread, requests, hurry, elsewhere.clone())
                 })
                 .await;
             });
@@ -872,6 +893,7 @@ impl Verifier {
             incoming,
             requests: tx,
             looks: Looks::default(),
+            elsewhere,
             handlers: vec![from_device, in_room, steps, secrets, undecrypted],
             next_flow: 0,
             running: None,
@@ -913,16 +935,22 @@ impl Verifier {
     }
 
     /// This device was verified a moment ago, and the last verification still waits for what
-    /// its other device sends it then ([`await_own_signature`]).
+    /// its other device sends it then ([`await_signing_keys`]). (One that is over can be busy
+    /// with other things, too.)
     fn keys_may_come(&self) -> bool {
         self.running
             .as_ref()
-            .is_some_and(|r| r.finished.load(Ordering::SeqCst) && !r.task.is_finished())
+            .is_some_and(|r| r.awaits_keys.load(Ordering::SeqCst))
     }
 
     pub async fn on_incoming(&mut self, incoming: Incoming) {
         let user_id = incoming.sender.clone();
         let own = self.client.user_id() == Some(&*user_id);
+        if self.elsewhere.has(&incoming.flow_id) {
+            tracing::info!("a verification request that another device of ours has answered");
+            self.crypto.leave(&user_id, &incoming.flow_id).await;
+            return;
+        }
         let Some(request) = self
             .client
             .encryption()
@@ -966,22 +994,17 @@ impl Verifier {
             // Not declined: it is over for the user's other devices then, too, and one of them
             // may be verified.
             tracing::info!("a verification request while this device is not verified");
-            let _ = self.events.send(MatrixEvent::ActionFailed(format!(
-                "{} asks to verify you, but this device is not verified itself. Answer on a \
-                 device that is, or verify this one and let them ask again.",
-                sanitize_line(user_id.as_str())
-            )));
+            self.crypto.leave(&user_id, &incoming.flow_id).await;
+            let told = crate::verify::asked_unverified(&sanitize_line(user_id.as_str()));
+            let _ = self.events.send(MatrixEvent::ActionFailed(told));
             return;
         }
         if !own && !self.keys_may_come() && !has_signing_keys(&self.client).await {
             // The same: a comparison here would verify nobody.
             tracing::info!("a verification request while this device lacks the signing keys");
-            let _ = self.events.send(MatrixEvent::ActionFailed(format!(
-                "{} asks to verify you, but this device lacks your signing keys. Answer on a \
-                 device that has them, or get them (Settings → Encryption) and let them ask \
-                 again.",
-                sanitize_line(user_id.as_str())
-            )));
+            self.crypto.leave(&user_id, &incoming.flow_id).await;
+            let told = crate::verify::asked_without_keys(&sanitize_line(user_id.as_str()));
+            let _ = self.events.send(MatrixEvent::ActionFailed(told));
             return;
         }
         if self.busy() {
@@ -1134,6 +1157,7 @@ impl Verifier {
         self.next_flow += 1;
         let (answers, answer_rx) = unbounded_channel();
         let finished = Arc::new(AtomicBool::new(false));
+        let awaits_keys = Arc::new(AtomicBool::new(false));
         let (peer, own, this_device) = match &target {
             Target::User(user_id) => (sanitize_line(user_id.as_str()), false, false),
             // Until the request is made and the device's name is known.
@@ -1148,13 +1172,17 @@ impl Verifier {
             refresh: self.refresh.clone(),
             hurry: self.hurry.clone(),
             finished: finished.clone(),
+            awaits_keys: awaits_keys.clone(),
             peer,
             target,
             own,
             this_device,
             peer_verified: false,
             crypto: self.crypto.clone(),
+            elsewhere: self.elsewhere.clone(),
             early: None,
+            begins: false,
+            said_no: false,
             last: None,
         };
         let client = self.client.clone();
@@ -1171,6 +1199,7 @@ impl Verifier {
             flow: flow_id,
             answers,
             finished,
+            awaits_keys,
             task,
         });
     }
@@ -1187,6 +1216,7 @@ impl Verifier {
         let flow_id = self.next_flow;
         let (answers, _answer_rx) = unbounded_channel();
         let finished = Arc::new(AtomicBool::new(false));
+        let awaits_keys = Arc::new(AtomicBool::new(false));
         let task = spawn_guarded_flow(
             flow_id,
             "peer".to_owned(),
@@ -1200,6 +1230,7 @@ impl Verifier {
             flow: flow_id,
             answers,
             finished,
+            awaits_keys,
             task,
         });
         flow_id
@@ -1212,12 +1243,13 @@ impl Verifier {
     }
 
     /// Ends the session's verification work. A running verification is cancelled
-    /// (briefly waiting for the other side to be told); everything else stops.
+    /// (briefly waiting for the other side to be told), a request that nobody has answered is
+    /// left to the user's other devices; everything else stops.
     pub async fn stop(mut self) {
         self.remove_handlers();
         if let Some(running) = self.running.take() {
             if !running.finished.load(Ordering::SeqCst) {
-                let _ = running.answers.send(Answer::Cancel);
+                let _ = running.answers.send(Answer::Leave);
                 let mut task = running.task;
                 if rt::timeout(Duration::from_secs(2), &mut task)
                     .await
@@ -1319,12 +1351,8 @@ pub(super) async fn set_up_cross_signing(
     client: &Client,
     password: Option<Secret>,
 ) -> SetUpOutcome {
-    let failed = |err: matrix_sdk::Error| {
-        // Logged here, while the error is still a value: the text for the user can
-        // name the server and the account.
-        tracing::warn!(why = %crate::logsafe::kind(&err), "could not set up cross-signing");
-        SetUpOutcome::Failed(format!("Could not set up encryption: {err}"))
-    };
+    let failed =
+        |err: matrix_sdk::Error| SetUpOutcome::Failed(could_not("set up encryption", &err));
     let Some(user_id) = client.user_id() else {
         return SetUpOutcome::Failed("Not logged in".to_owned());
     };
@@ -1398,8 +1426,8 @@ pub(super) enum OnServer {
 
 /// Said when encryption was to be set up, and the account has an identity of another app by
 /// now.
-pub const SET_UP_ELSEWHERE: &str = "Another app has set up encryption for your account \
-                                           meanwhile. Verify this device with it.";
+pub const SET_UP_ELSEWHERE: &str = "Verify this device with your other app: it has set up \
+                                    encryption for your account meanwhile.";
 
 /// Asks the server about the identity that was made here, if it is not known to have reached
 /// it. `None`: it is, or none was made here.
@@ -1470,37 +1498,108 @@ async fn has_signing_keys(client: &Client) -> bool {
         .is_some_and(|status| status.has_self_signing && status.has_user_signing)
 }
 
-/// After this device was verified: the other device uploads its signature for this
-/// one a moment after the verification ends, and sends the signing keys this one
-/// lacks. Look until both are there.
-///
-/// Only the signature can be fetched (`/keys/query`), and only while it is missing:
-/// the keys come by themselves, and the handler for them asks for a new status
-/// already; looking here as well costs the server nothing.
-async fn await_own_signature(client: &Client, refresh: &Notify) {
-    let mut signed = false;
+/// Whether the account's identity, as this device has confirmed it, has signed this device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Signature {
+    /// It has: that makes this device verified.
+    There,
+    /// Not as far as is known here.
+    Missing,
+    /// The identity is one that this device has not confirmed, so its signature says nothing
+    /// here.
+    Unconfirmed,
+}
+
+async fn own_signature(client: &Client) -> Signature {
+    // One answer to both questions, about the identity as it was read once: it can be replaced
+    // at any moment.
+    if matches!(
+        client.encryption().get_own_device().await,
+        Ok(Some(device)) if device.is_verified_with_cross_signing()
+    ) {
+        Signature::There
+    } else if own_identity_verified(client).await == Some(false) {
+        Signature::Unconfirmed
+    } else {
+        Signature::Missing
+    }
+}
+
+/// How long the other device has to sign this one while the window says that it is waited
+/// for. It does that as soon as it hears that the comparison is over, which takes a second or
+/// two.
+const SIGNED_WITHIN: Duration = Duration::from_secs(12);
+
+/// Waits for the signature that makes this device verified ([`SIGNED_WITHIN`]), as long as the
+/// identity stays the confirmed one. The server is asked again and again: the signature
+/// otherwise shows up when it next mentions a change.
+async fn signed_in_time(client: &Client) -> Signature {
+    let asking = async {
+        for delay in [300, 700, 1000, 2000, 3000, 4000] {
+            rt::sleep(Duration::from_millis(delay)).await;
+            if own_signature(client).await == Signature::Missing {
+                refresh_own_keys(client).await;
+            }
+            let signature = own_signature(client).await;
+            if signature != Signature::Missing {
+                return signature;
+            }
+        }
+        Signature::Missing
+    };
+    rt::timeout(SIGNED_WITHIN, asking)
+        .await
+        .unwrap_or(Signature::Missing)
+}
+
+/// After how many seconds the server is asked for a signature that has not come in time, each
+/// counted from the one before. The other device signs nothing any more once it has heard
+/// nothing of the comparison for a minute (matrix-sdk 0.21).
+const ASK_FOR_SIGNATURE: [u64; 4] = if cfg!(test) {
+    [1, 2, 3, 4]
+} else {
+    [5, 10, 20, 40]
+};
+
+/// Goes on waiting for it while it can still come: until the last of [`ASK_FOR_SIGNATURE`]. A
+/// sync can bring it in between, and later than that the status says so ([`watch_security`]).
+async fn signed_at_last(client: &Client) -> Signature {
+    let encryption = client.encryption();
+    let mut states = verification_states(&encryption);
+    for delay in ASK_FOR_SIGNATURE {
+        let ask = rt::sleep(Duration::from_secs(delay));
+        pin_mut!(ask);
+        loop {
+            let signature = own_signature(client).await;
+            if signature != Signature::Missing {
+                return signature;
+            }
+            tokio::select! {
+                Some(_) = states.next() => {}
+                () = &mut ask => break,
+            }
+        }
+        refresh_own_keys(client).await;
+    }
+    own_signature(client).await
+}
+
+/// After this device was verified: the other device sends it the signing keys it lacks. They
+/// come by themselves, and the handler for them asks for a new status already; looking here as
+/// well costs the server nothing.
+async fn await_signing_keys(client: &Client, refresh: &Notify) {
     for delay in [0, 1, 2, 4, 8, 16] {
         rt::sleep(Duration::from_secs(delay)).await;
-        signed = matches!(
-            client.encryption().get_own_device().await,
-            Ok(Some(device)) if device.is_cross_signed_by_owner()
-        );
-        if signed && has_signing_keys(client).await {
-            // The status shows both at once, now.
-            refresh.notify_one();
+        let there = has_signing_keys(client).await;
+        refresh.notify_one();
+        if there {
             return;
         }
-        if !signed && delay <= 8 {
-            refresh_own_keys(client).await;
-        }
-        refresh.notify_one();
     }
-    if signed {
-        // The race of matrix-sdk 0.20 (our requests for the secrets overtook our done,
-        // and the other device refused them), or the other device never sent them; the
-        // status says so, and the app offers the way out.
-        tracing::info!("this device is verified, but its signing keys did not come");
-    }
+    // The race of matrix-sdk 0.20 (our requests for the secrets overtook our done, and the
+    // other device refused them), or the other device never sent them; the status says so, and
+    // the app offers the way out.
+    tracing::info!("this device is verified, but its signing keys did not come");
 }
 
 /// `Sas::changes`, boxed: `Send` on native, as the verification's task must be, and not in
@@ -1509,6 +1608,20 @@ async fn await_own_signature(client: &Client, refresh: &Notify) {
 type SasStream = Pin<Box<dyn Stream<Item = SasState> + Send>>;
 #[cfg(target_family = "wasm")]
 type SasStream = Pin<Box<dyn Stream<Item = SasState>>>;
+
+/// Our device begins the comparison by itself this long after the other one's yes. That one
+/// may have begun, too, and then its beginning comes with the same news and counts.
+const BEGIN_AFTER: Duration = Duration::from_millis(250);
+
+/// Begins the emoji comparison, unless the other side has, or the request is over: the SDK
+/// (0.21) takes a second beginning from here for another verification at the same time, and
+/// ends both.
+async fn begin(request: &VerificationRequest) -> matrix_sdk::Result<()> {
+    if matches!(request.state(), VerificationRequestState::Ready { .. }) {
+        request.start_sas().await?;
+    }
+    Ok(())
+}
 
 /// How often a comparison is looked at that the other side has finished already, and for
 /// how long: half a minute, which its confirmation has to arrive.
@@ -1523,6 +1636,8 @@ struct Flow {
     /// Has the SDK send what it queued; see [`send_queued`].
     hurry: Arc<Notify>,
     finished: Arc<AtomicBool>,
+    /// While it waits for the signing keys ([`await_signing_keys`]).
+    awaits_keys: Arc<AtomicBool>,
     peer: String,
     target: Target,
     own: bool,
@@ -1530,9 +1645,15 @@ struct Flow {
     /// This device trusts the other side's device already.
     peer_verified: bool,
     crypto: CryptoHandle,
+    /// The requests that another device of ours has answered.
+    elsewhere: Arc<Elsewhere>,
     /// The other side was done before the comparison was over here: how often it was
     /// looked at since our own confirmation.
     early: Option<u32>,
+    /// Ours was the request, the other side said yes, and the comparison is to begin.
+    begins: bool,
+    /// The user ended it here.
+    said_no: bool,
     /// The stage last sent to the UI.
     last: Option<VerifyStage>,
 }
@@ -1580,12 +1701,9 @@ impl Flow {
         self.last.as_ref().is_some_and(VerifyStage::is_final)
     }
 
-    /// The user is told the error in full; the log only gets its kind.
     fn fail(&mut self, what: &'static str, err: impl std::error::Error + 'static) {
-        tracing::warn!(flow = self.id, why = %crate::logsafe::kind(&err), "verification: could not {what}");
-        let _ = self.events.send(MatrixEvent::ActionFailed(format!(
-            "Could not {what}: {err}"
-        )));
+        let told = could_not(what, &err);
+        let _ = self.events.send(MatrixEvent::ActionFailed(told));
     }
 
     fn set_peer(
@@ -1647,7 +1765,7 @@ impl Flow {
             // popup is closed by then, and nothing more is done.
             None => match rt::timeout(super::requests::STEP, client.create_dm(user_id)).await {
                 Ok(Ok(chat)) => (chat, true),
-                Ok(Err(err)) => return Err(format!("Could not start a chat with them: {err}")),
+                Ok(Err(err)) => return Err(could_not("start a chat with them", &err)),
                 Err(_) => return Err("Starting a chat with them timed out".to_owned()),
             },
         };
@@ -1663,7 +1781,7 @@ impl Flow {
         identity
             .request_verification_with_methods(vec![VerificationMethod::SasV1])
             .await
-            .map_err(|err| format!("Could not send the verification request: {err}"))
+            .map_err(|err| could_not("send the verification request", &err))
     }
 
     /// Waits until `user_id` is in `chat`, inviting them if they are not (`invited`: they
@@ -1705,7 +1823,7 @@ impl Flow {
                 Ok(Ok(_)) => {
                     unless_cancelled(answers, super::invite::invite_alone(chat, user_id))
                         .await?
-                        .map_err(|err| format!("Could not invite them to your chat: {err}"))?;
+                        .map_err(|err| could_not("invite them to your chat", &err))?;
                     invited = true;
                 }
                 // It may answer the next time.
@@ -1759,7 +1877,7 @@ impl Flow {
                 });
                 match self.request(&client, &mut answers).await {
                     Ok(request) => request,
-                    Err(reason) => return self.show(VerifyStage::Cancelled { reason }),
+                    Err(reason) => return self.not_sent(&client, reason).await,
                 }
             }
         };
@@ -1771,16 +1889,26 @@ impl Flow {
         // verification: it is the one being verified then, too. So is one that is signed,
         // but by an identity it has not confirmed.
         self.this_device = request.is_self_verification()
-            && !(matches!(
-                client.encryption().get_own_device().await,
-                Ok(Some(device)) if device.is_cross_signed_by_owner()
-            ) && has_signing_keys(&client).await
-                && own_identity_verified(&client).await == Some(true));
+            && !(own_signature(&client).await == Signature::There
+                && has_signing_keys(&client).await);
         while let Ended::Replaced(new) = self.follow(&client, &request, &mut answers).await {
             request = new;
         }
+        if self.last == Some(VerifyStage::Unsigned) {
+            match signed_at_last(&client).await {
+                Signature::There => self.show(VerifyStage::Done),
+                Signature::Unconfirmed => self.show(VerifyStage::Unconfirmed),
+                Signature::Missing => {}
+            }
+        }
         if self.this_device && self.last == Some(VerifyStage::Done) {
-            await_own_signature(&client, &self.refresh).await;
+            self.awaits_keys.store(true, Ordering::SeqCst);
+            // (Also when a new verification or the end of the session stops this one.)
+            let awaits_keys = self.awaits_keys.clone();
+            let _over = crate::reply_guard::ReplyOnDrop::new(move || {
+                awaits_keys.store(false, Ordering::SeqCst);
+            });
+            await_signing_keys(&client, &self.refresh).await;
         }
     }
 
@@ -1791,6 +1919,7 @@ impl Flow {
         request: &VerificationRequest,
         answers: &mut UnboundedReceiver<Answer>,
     ) -> Ended {
+        let elsewhere = self.elsewhere.clone();
         // Subscribe before reading the current state, so no change is missed.
         let changes = request.changes();
         pin_mut!(changes);
@@ -1821,10 +1950,31 @@ impl Flow {
                             return Ended::Replaced(new);
                         }
                     }
-                    // Or the worker let go of this verification.
-                    Some(Answer::Leave) | None => break,
+                    Some(Answer::Leave) => {
+                        if unanswered(request) {
+                            self.crypto.leave(request.other_user_id(), request.flow_id()).await;
+                        } else if !request.is_done() && !request.is_cancelled() {
+                            self.answer(request, sas.as_ref(), Answer::Cancel).await;
+                        }
+                        break;
+                    }
+                    // The worker let go of this verification.
+                    None => break,
                     Some(answer) => self.answer(request, sas.as_ref(), answer).await,
                 },
+                () = elsewhere.answered(request.flow_id()), if unanswered(request) => {
+                    // First: what comes next may be another request of theirs.
+                    self.crypto.leave(request.other_user_id(), request.flow_id()).await;
+                    self.show(VerifyStage::Cancelled {
+                        reason: ANSWERED_ELSEWHERE.to_owned(),
+                    });
+                }
+                () = rt::sleep(BEGIN_AFTER), if self.begins => {
+                    self.begins = false;
+                    if let Err(err) = begin(request).await {
+                        self.fail("start the emoji comparison", err);
+                    }
+                }
                 () = rt::sleep(LOOK_AGAIN), if self.early.is_some() => {
                     if let Some(sas) = &sas {
                         self.catch_up(request, sas).await;
@@ -1882,9 +2032,37 @@ impl Flow {
         match self.request(client, answers).await {
             Ok(new) => Some(new),
             Err(reason) => {
-                self.show(VerifyStage::Cancelled { reason });
+                self.not_sent(client, reason).await;
                 None
             }
+        }
+    }
+
+    /// Our request did not come about, for `reason`. One to our own devices that could not be
+    /// sent is open in the SDK (0.21) all the same, which would take the next one for a second
+    /// one at the same time and end both. So it is cancelled before this is over, and the
+    /// other devices are told as far as that is possible: it may have reached them, and only
+    /// the server's answer was lost.
+    async fn not_sent(&mut self, client: &Client, reason: String) {
+        let mut open = Vec::new();
+        if let (Some(own), Target::Own | Target::Device(_)) = (client.user_id(), &self.target) {
+            let encryption = client.encryption();
+            for flow in self.crypto.asked(own).await {
+                open.extend(encryption.get_verification_request(own, &flow).await);
+            }
+        }
+        let cancelling = open.iter().map(VerificationRequest::cancel);
+        let telling = rt::timeout(HURRY, futures::future::join_all(cancelling));
+        pin_mut!(telling);
+        // The SDK marks them as cancelled at the first step, before it sends anything.
+        let told = tokio::select! {
+            biased;
+            _ = &mut telling => true,
+            () = std::future::ready(()) => false,
+        };
+        self.show(VerifyStage::Cancelled { reason });
+        if !told {
+            let _ = telling.await;
         }
     }
 
@@ -1922,9 +2100,7 @@ impl Flow {
                 if request.we_started() {
                     // Whoever asked begins the comparison, like Element X does.
                     self.show(VerifyStage::Starting);
-                    if let Err(err) = request.start_sas().await {
-                        self.fail("start the emoji comparison", err);
-                    }
+                    self.begins = true;
                 } else {
                     self.show(VerifyStage::Ready);
                 }
@@ -1965,7 +2141,7 @@ impl Flow {
                 }
             }
             VerificationRequestState::Cancelled(info) => self.show(VerifyStage::Cancelled {
-                reason: cancel_reason(&info),
+                reason: cancel_reason(info.cancel_code(), info.cancelled_by_us(), self.said_no),
             }),
         }
     }
@@ -2005,10 +2181,10 @@ impl Flow {
             }
             SasState::Started { .. } => {
                 // The other side began the comparison: the user already agreed to verify.
+                // Also where ours was the request (`we_started` says no more than that): if
+                // both begin, one of the two beginnings counts, and it may be the other one.
                 self.show(VerifyStage::Starting);
-                if !sas.we_started()
-                    && let Err(err) = sas.accept().await
-                {
+                if let Err(err) = sas.accept().await {
                     self.fail("accept the emoji comparison", err);
                 }
             }
@@ -2049,7 +2225,7 @@ impl Flow {
                 self.finish(client, user, told).await;
             }
             SasState::Cancelled(info) => self.show(VerifyStage::Cancelled {
-                reason: cancel_reason(&info),
+                reason: cancel_reason(info.cancel_code(), info.cancelled_by_us(), self.said_no),
             }),
         }
     }
@@ -2059,6 +2235,11 @@ impl Flow {
     /// (`told`: it vouched for the account's), and a device that is gone or has other keys by
     /// now. So the store is asked, for a moment: the SDK writes there just after it says that
     /// the comparison is over.
+    ///
+    /// This device is verified once the other one has signed it, too, which that does when it
+    /// hears of our end of the comparison: only then the account's other devices, and other
+    /// people, count this one as verified. If the identity is replaced meanwhile, the comparison
+    /// confirmed the old one, and the new one's signature does not count.
     async fn finish_own(&mut self, client: &Client, other: &DeviceId, told: bool) {
         let verified = if self.this_device {
             let known = move || async move { own_identity_verified(client).await == Some(true) };
@@ -2066,7 +2247,20 @@ impl Flow {
         } else {
             noted(move || own_device_trusted(client, other)).await
         };
-        self.show(if verified {
+        let mut signature = Signature::There;
+        if verified && self.this_device {
+            signature = own_signature(client).await;
+            if signature == Signature::Missing {
+                self.show(VerifyStage::Saving);
+                signature = signed_in_time(client).await;
+            }
+        }
+        if signature == Signature::Missing {
+            tracing::info!("the other device has not signed this one in time");
+            self.show(VerifyStage::Unsigned);
+            return;
+        }
+        self.show(if verified && signature == Signature::There {
             VerifyStage::Done
         } else {
             tracing::info!(
@@ -2113,15 +2307,14 @@ impl Flow {
         sas: Option<&SasVerification>,
         answer: Answer,
     ) {
+        self.said_no |= matches!(answer, Answer::Cancel | Answer::Mismatch);
         let result = match (answer, sas) {
             (Answer::Accept, _) => request
                 .accept_with_methods(vec![VerificationMethod::SasV1])
                 .await
                 .map_err(|e| ("accept the request", e)),
-            (Answer::Start, None) => request
-                .start_sas()
+            (Answer::Start, None) => begin(request)
                 .await
-                .map(|_| ())
                 .map_err(|e| ("start the emoji comparison", e)),
             (Answer::Start, Some(_)) => Ok(()),
             (Answer::Match, Some(sas)) => {
@@ -2297,7 +2490,7 @@ async fn request_own(client: &Client) -> Result<VerificationRequest, String> {
     let identity = encryption
         .get_user_identity(&user_id)
         .await
-        .map_err(|err| format!("Could not read the encryption store: {err}"))?
+        .map_err(|err| could_not("read the encryption store", &err))?
         .ok_or_else(|| {
             "Your account has no cross-signing keys yet, so there is nothing to verify against"
                 .to_owned()
@@ -2315,7 +2508,7 @@ async fn request_own(client: &Client) -> Result<VerificationRequest, String> {
     identity
         .request_verification_with_methods(vec![VerificationMethod::SasV1])
         .await
-        .map_err(|err| format!("Could not send the request: {err}"))
+        .map_err(|err| could_not("send the request", &err))
 }
 
 /// Sends a verification request to one of the user's devices. Returns it with a name
@@ -2335,7 +2528,7 @@ async fn request_device(
         .encryption()
         .get_device(&user_id, device_id)
         .await
-        .map_err(|err| format!("Could not read the encryption store: {err}"))?
+        .map_err(|err| could_not("read the encryption store", &err))?
         .ok_or_else(|| {
             "That session has no encryption keys (or they are not known here yet), so it \
              cannot be verified"
@@ -2345,7 +2538,7 @@ async fn request_device(
     let request = device
         .request_verification_with_methods(vec![VerificationMethod::SasV1])
         .await
-        .map_err(|err| format!("Could not send the request: {err}"))?;
+        .map_err(|err| could_not("send the request", &err))?;
     Ok((request, label))
 }
 
@@ -2375,7 +2568,7 @@ async fn unless_cancelled<T>(
         tokio::select! {
             biased;
             answer = answers.recv() => {
-                if matches!(answer, None | Some(Answer::Cancel)) {
+                if matches!(answer, None | Some(Answer::Cancel | Answer::Leave)) {
                     return Err("You cancelled the verification".to_owned());
                 }
             }
@@ -2393,7 +2586,7 @@ async fn identity_of(client: &Client, user_id: &UserId) -> Result<UserIdentity, 
     )
     .await
     .map_err(|_| "Looking up that user's encryption keys timed out.".to_owned())?
-    .map_err(|err| format!("Could not fetch that user's encryption keys: {err}"))?
+    .map_err(|err| could_not("fetch that user's encryption keys", &err))?
     .ok_or_else(|| {
         "That user has no encryption keys yet, so there is nothing to verify.".to_owned()
     })
@@ -2509,24 +2702,58 @@ fn device_label(name: Option<&str>, device: &DeviceId) -> String {
     }
 }
 
-fn cancel_reason(info: &CancelInfo) -> String {
-    let by = if info.cancelled_by_us() {
-        "You"
-    } else {
-        "The other side"
-    };
+/// "Could not …: …" for the user, in words of ours ([`Why::in_words`]). The log gets the kind.
+///
+/// [`Why::in_words`]: crate::logsafe::Why::in_words
+fn could_not(what: &'static str, err: &(dyn std::error::Error + 'static)) -> String {
+    let why = crate::logsafe::kind(err);
+    tracing::warn!(%why, "verification: could not {what}");
+    format!("Could not {what}: {}", why.in_words())
+}
+
+/// Shown when a request is over here because it was answered on another device.
+const ANSWERED_ELSEWHERE: &str = "Another of your devices answered the request";
+
+/// The request came from the other side, and this device has not answered it: it takes no part
+/// in the verification.
+fn unanswered(request: &VerificationRequest) -> bool {
+    !request.we_started() && matches!(request.state(), VerificationRequestState::Requested { .. })
+}
+
+/// Shown when the SDK ended a request because there was another one with the same person or
+/// between the same devices.
+const TWO_AT_ONCE: &str = "There were two requests at the same time, and they ended each other. \
+                           Ask again, on one side only.";
+
+/// `said_no`: the user ended it here. If it was ended here and not by them, the SDK (0.21) did
+/// that, as it does with two requests at once.
+fn cancel_reason(code: &CancelCode, by_us: bool, said_no: bool) -> String {
     #[expect(clippy::wildcard_enum_match_arm, reason = "foreign ruma CancelCode")]
-    match info.cancel_code() {
+    match code {
         CancelCode::Timeout => "Timed out: nobody answered in time".to_owned(),
-        CancelCode::User => format!("{by} cancelled the verification"),
+        CancelCode::User if !by_us => "The other side cancelled the verification".to_owned(),
+        CancelCode::User if said_no => "You cancelled the verification".to_owned(),
+        CancelCode::User => TWO_AT_ONCE.to_owned(),
         CancelCode::MismatchedSas => {
             "The emoji did not match. Nothing was verified; if this keeps happening, \
              someone may be interfering."
                 .to_owned()
         }
-        CancelCode::Accepted => "Another of your devices answered the request".to_owned(),
-        // Worded by the SDK, but it ends up on screen: keep it harmless anyway.
-        _ => format!("Cancelled: {}", sanitize_line(info.reason())),
+        CancelCode::Accepted => ANSWERED_ELSEWHERE.to_owned(),
+        CancelCode::KeyMismatch | CancelCode::UserMismatch | CancelCode::MismatchedCommitment => {
+            "The keys of the two sides did not fit together. Nothing was verified; if this \
+             keeps happening, someone may be interfering."
+                .to_owned()
+        }
+        CancelCode::UnknownMethod => {
+            "The other app cannot compare emoji. Nothing was verified.".to_owned()
+        }
+        CancelCode::UnknownTransaction => {
+            "The other side does not know of this verification any more. Verify again.".to_owned()
+        }
+        // What the other app wrote about it, or the SDK, is for programmers.
+        _ => "The two apps did not understand each other. Nothing was verified; verify again."
+            .to_owned(),
     }
 }
 
@@ -2832,6 +3059,18 @@ pub(super) async fn recovery_here(client: &Client) -> RecoveryStatus {
     status
 }
 
+/// What the app is told of recovery, to ask for the recovery key by itself: as
+/// [`recovery_here`], but nothing is asked for while the account's identity is one that took
+/// the place of the one this device had verified. Then the way on is to look at who replaced
+/// it, and the key the user has may belong to the identity before.
+pub(super) async fn recovery_to_ask(client: &Client) -> RecoveryStatus {
+    let status = recovery_here(client).await;
+    if status == RecoveryStatus::NeedsKey && own_identity_replaced(client).await {
+        return RecoveryStatus::Unknown;
+    }
+    status
+}
+
 #[cfg(test)]
 pub(super) mod tests {
     use std::time::Duration;
@@ -2847,6 +3086,42 @@ pub(super) mod tests {
     use super::*;
     use crate::matrix::{DevicesCmd, DevicesEvent, MatrixCmd, MatrixHandle, SessionTrust, spawn};
     use crate::paths::Paths;
+
+    /// Whatever ended a verification, the user reads why in our own words, and that they
+    /// cancelled it only if they did.
+    #[test]
+    fn why_a_verification_ended_is_said_in_plain_words() {
+        for (code, expected) in [
+            ("m.timeout", "Timed out: nobody answered in time"),
+            ("m.accepted", ANSWERED_ELSEWHERE),
+            ("m.key_mismatch", "someone may be interfering"),
+            ("m.user_mismatch", "someone may be interfering"),
+            ("m.mismatched_commitment", "someone may be interfering"),
+            ("m.mismatched_sas", "The emoji did not match"),
+            ("m.unknown_method", "cannot compare emoji"),
+            (
+                "m.unknown_transaction",
+                "does not know of this verification",
+            ),
+            ("m.unexpected_message", "did not understand each other"),
+            ("m.invalid_message", "did not understand each other"),
+            ("org.example.words", "did not understand each other"),
+        ] {
+            for by_us in [false, true] {
+                let said = cancel_reason(&CancelCode::from(code), by_us, false);
+                assert!(said.contains(expected), "{code}: {said}");
+                assert!(!said.contains("Cancelled:"), "{code}: {said}");
+                assert!(!said.contains("org.example"), "{code}: {said}");
+            }
+        }
+        let user = |by_us, said_no| cancel_reason(&CancelCode::User, by_us, said_no);
+        assert_eq!(user(true, true), "You cancelled the verification");
+        assert_eq!(user(true, false), TWO_AT_ONCE);
+        assert_eq!(
+            user(false, false),
+            "The other side cancelled the verification"
+        );
+    }
 
     /// Whether this device is verified, and recovery's state, keep no waker for the
     /// security watch's turns for other things (each change of anyone's devices), as
@@ -3317,83 +3592,80 @@ pub(super) mod tests {
         };
         assert_eq!(
             said,
-            "@them:localhost asks to verify you, but this device is not verified itself. Answer \
-             on a device that is, or verify this one and let them ask again."
+            "This device is not verified, and @them:localhost asks to verify you. Answer on a \
+             verified device, or verify this one and let them ask again."
         );
         assert!(!verifier.busy());
-        let encryption = client.encryption();
-        let request = encryption.get_verification_request(theirs.user, FLOW).await;
-        assert!(matches!(
-            request.expect("the request").state(),
-            VerificationRequestState::Requested { .. }
-        ));
+        // It is not open here any more, where the SDK would end it with their next one.
+        assert!(!handle.verifies(theirs.user).await);
     }
 
     /// The same goes for a device that is verified and lacks the signing keys: a comparison
-    /// there verifies nobody. While the keys may still come, it does not say so.
+    /// there verifies nobody. While the keys may still come, it does not say so; that a
+    /// verification that is over still does something else is no reason to expect them.
     #[tokio::test]
     async fn a_request_to_a_device_without_the_signing_keys_is_left_to_the_others() {
         use crate::matrix::crypto_handle::tests::{FLOW, ours_unverified, them};
-        let (client, handle, ours) = ours_unverified().await;
-        let encryption = client.encryption();
-        let own = encryption.get_user_identity(ours.user).await;
-        // (There is no server here for its signature.)
-        let _ = own.unwrap().unwrap().verify().await;
-        assert_eq!(own_identity_verified(&client).await, Some(true));
-        let theirs = them().await;
-        ours.meets(&theirs).await;
-        let (_, asked) = theirs.asks_for_real(&ours).await;
-        ours.gets(&asked).await;
-        let incoming = || Incoming {
-            sender: theirs.user.to_owned(),
-            flow_id: FLOW.to_owned(),
-            fresh: true,
-            event: None,
-            again: false,
-        };
-        let (tx, mut rx) = crate::matrix::matrix_event_channel();
-        let mut verifier = Verifier::start(&client, &handle, tx);
-        verifier.on_incoming(incoming()).await;
-        let said = loop {
-            match rx.recv().await.expect("no more events") {
-                MatrixEvent::ActionFailed(said) => break said,
-                MatrixEvent::Verification(update) => panic!("{update:?}"),
-                _ => {}
+        for (runs, keys_may_come) in [(false, false), (true, false), (true, true)] {
+            let (client, handle, ours) = ours_unverified().await;
+            let encryption = client.encryption();
+            let own = encryption.get_user_identity(ours.user).await;
+            // (There is no server here for its signature.)
+            let _ = own.unwrap().unwrap().verify().await;
+            assert_eq!(own_identity_verified(&client).await, Some(true));
+            let theirs = them().await;
+            ours.meets(&theirs).await;
+            let (_, asked) = theirs.asks_for_real(&ours).await;
+            ours.gets(&asked).await;
+            let (tx, mut rx) = crate::matrix::matrix_event_channel();
+            let mut verifier = Verifier::start(&client, &handle, tx);
+            if runs {
+                verifier.launch_for_test(std::future::pending());
+                let running = verifier.running.as_ref().unwrap();
+                running.finished.store(true, Ordering::SeqCst);
+                // This device was verified a moment ago, and waits for them.
+                running.awaits_keys.store(keys_may_come, Ordering::SeqCst);
             }
-        };
-        assert_eq!(
-            said,
-            "@them:localhost asks to verify you, but this device lacks your signing keys. Answer \
-             on a device that has them, or get them (Settings → Encryption) and let them ask \
-             again."
-        );
-        assert!(!verifier.busy());
-
-        // This device was verified a moment ago, and waits for them.
-        verifier.launch_for_test(std::future::pending());
-        let running = verifier.running.as_ref().unwrap();
-        running.finished.store(true, Ordering::SeqCst);
-        verifier.on_incoming(incoming()).await;
-        let update = next_update(&mut rx, "U").await;
-        assert_eq!(update.stage, VerifyStage::Requested);
-
-        // It is left to another device after all: this one is free for its own verification,
-        // and the other side is told nothing.
-        let leave = VerifyCmd::Answer {
-            flow: update.flow,
-            answer: Answer::Leave,
-        };
-        verifier.handle(leave).await;
-        while verifier.busy() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            verifier
+                .on_incoming(Incoming {
+                    sender: theirs.user.to_owned(),
+                    flow_id: FLOW.to_owned(),
+                    fresh: true,
+                    event: None,
+                    again: false,
+                })
+                .await;
+            if keys_may_come {
+                let update = next_update(&mut rx, "U").await;
+                assert_eq!(update.stage, VerifyStage::Requested);
+                // It is left to another device after all.
+                let leave = VerifyCmd::Answer {
+                    flow: update.flow,
+                    answer: Answer::Leave,
+                };
+                verifier.handle(leave).await;
+            } else {
+                let said = loop {
+                    match rx.recv().await.expect("no more events") {
+                        MatrixEvent::ActionFailed(said) => break said,
+                        MatrixEvent::Verification(update) => panic!("{update:?}"),
+                        _ => {}
+                    }
+                };
+                assert_eq!(
+                    said,
+                    "This device lacks your signing keys, and @them:localhost asks to verify \
+                     you. Answer on a device that has them, or get them (Settings → \
+                     Encryption) and let them ask again."
+                );
+            }
+            // This device is free for its own verification.
+            while verifier.busy() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(!handle.verifies(theirs.user).await);
+            verifier.abandon().await;
         }
-        let asked = encryption.get_verification_request(theirs.user, FLOW).await;
-        let state = asked.expect("the request").state();
-        assert!(
-            matches!(state, VerificationRequestState::Requested { .. }),
-            "{state:?}"
-        );
-        verifier.abandon().await;
     }
 
     /// A server that takes requests and never answers does not hold up the end.
@@ -3573,6 +3845,8 @@ pub(super) mod tests {
     /// matrix-rat workers on one new account: `a` with cross-signing set up (and
     /// verified), `b` freshly logged in and unverified, and `a` aware of `b`.
     struct Pair {
+        /// The account's name.
+        name: String,
         root: std::path::PathBuf,
         a: MatrixHandle,
         a_events: crate::matrix::MatrixEventRx,
@@ -3639,7 +3913,7 @@ pub(super) mod tests {
         let (b, mut b_events) = spawn(worker_paths(&root, "b"));
         b.send(MatrixCmd::LoginPassword {
             homeserver: homeserver(),
-            username: name,
+            username: name.clone(),
             password: password.into(),
         });
         wait_for(&mut b_events, "B unverified with A present", |e| {
@@ -3658,6 +3932,7 @@ pub(super) mod tests {
         )
         .await;
         Pair {
+            name,
             root,
             a,
             a_events,
@@ -4021,6 +4296,8 @@ pub(super) mod tests {
         b_events: crate::matrix::MatrixEventRx,
         /// What B said last about how it stands.
         b_status: Security,
+        /// What B said last of a verification.
+        b_stage: Option<VerifyStage>,
     }
 
     impl Beside {
@@ -4055,6 +4332,7 @@ pub(super) mod tests {
                 b,
                 b_events,
                 b_status: Security::default(),
+                b_stage: None,
             };
             beside
                 .stands("unverified with A present", |s| {
@@ -4066,7 +4344,8 @@ pub(super) mod tests {
             beside
         }
 
-        /// Waits for an event of B's that the check accepts, and notes how B stands.
+        /// Waits for an event of B's that the check accepts, and notes how B stands, and how
+        /// its verification.
         async fn wait(
             &mut self,
             what: &str,
@@ -4076,10 +4355,12 @@ pub(super) mod tests {
             // answer comes only once the 30 seconds of the next one are over as well: B may
             // learn of a signature a whole minute later.
             let limit = Duration::from_secs(100);
-            let status = &mut self.b_status;
+            let (status, stage) = (&mut self.b_status, &mut self.b_stage);
             let came = came_within(&mut self.b_events, what, limit, |event| {
-                if let MatrixEvent::Security(now) = event {
-                    *status = *now;
+                match event {
+                    MatrixEvent::Security(now) => *status = *now,
+                    MatrixEvent::Verification(update) => *stage = Some(update.stage.clone()),
+                    _ => {}
                 }
                 check(event, status)
             })
@@ -4164,13 +4445,17 @@ pub(super) mod tests {
         /// match. Until B says so, nothing changes in how it stands. `other` confirms first,
         /// the safe order (`Order::OldFirst`): if B's confirmation reaches it while its own is
         /// on the way, its done can overtake that, and B then verifies nothing.
-        async fn compared_with(&mut self, other: &Client, ask: VerifyCmd) {
+        ///
+        /// Returns what B says then: that it is verified, or that `other` has not signed it.
+        async fn compared_with(&mut self, other: &Client, ask: VerifyCmd) -> VerifyStage {
             let confirmed = Arc::new(Notify::new());
             let answering = tokio::spawn(answer_one_request(other.clone(), confirmed.clone()));
             self.b.send(MatrixCmd::Verification(ask));
             let before = self.b_status.device;
             let run = async {
                 let mut answered = false;
+                // News of a verification before this one may still come.
+                let mut flow = None;
                 loop {
                     let update = match self.b_events.recv().await.expect("worker stopped") {
                         MatrixEvent::Security(now) => {
@@ -4183,8 +4468,15 @@ pub(super) mod tests {
                         _ => continue,
                     };
                     eprintln!("B: flow {} {:?}", update.flow, update.stage);
+                    if update.stage == VerifyStage::Waiting {
+                        flow = Some(update.flow);
+                    }
+                    if flow != Some(update.flow) {
+                        continue;
+                    }
                     // It is this device that is verified (again).
                     assert!(update.own && update.this_device, "{update:?}");
+                    self.b_stage = Some(update.stage.clone());
                     match update.stage {
                         VerifyStage::Compare { .. } => {
                             confirmed.notified().await;
@@ -4196,27 +4488,29 @@ pub(super) mod tests {
                                 answer: Answer::Match,
                             }));
                         }
-                        VerifyStage::Done => return,
+                        VerifyStage::Done | VerifyStage::Unsigned => return update.stage,
                         VerifyStage::Unconfirmed => panic!("it verified nothing"),
                         VerifyStage::Cancelled { reason } => panic!("cancelled: {reason}"),
                         _ => {}
                     }
                 }
             };
-            tokio::time::timeout(Duration::from_secs(90), run)
+            let said = tokio::time::timeout(Duration::from_secs(90), run)
                 .await
                 .expect("timed out during the verification");
             tokio::time::timeout(Duration::from_secs(10), answering)
                 .await
                 .expect("the other device did not finish")
                 .expect("the other device failed");
+            said
         }
 
         /// The way out with another device: B asks A for a verification, and gets the
         /// signing keys.
         async fn verified_by_a(&mut self) {
             let a = self.a.clone();
-            self.compared_with(&a, VerifyCmd::Request).await;
+            let said = self.compared_with(&a, VerifyCmd::Request).await;
+            assert_eq!(said, VerifyStage::Done);
             self.stands("the signing keys", with_keys).await;
         }
 
@@ -4280,8 +4574,9 @@ pub(super) mod tests {
 
     /// B, verified without the signing keys: the state the race leaves, but every time. B
     /// compares with a third device (C), which knows the account's identity for sure and has
-    /// none of the signing keys. A gets B's requests for them and refuses, for good, since it
-    /// does not trust B yet. Only then A signs B, by hand, and sends no keys with that.
+    /// none of the signing keys: so it cannot sign B, which says that it is not verified yet. A
+    /// gets B's requests for the keys and refuses, for good, since it does not trust B yet. Only
+    /// then A signs B, by hand, and sends no keys with that: B says by itself that it is verified.
     async fn unkeyed(prefix: &str, recovery: bool) -> Beside {
         let mut third = None;
         let mut beside = Beside::new(prefix, recovery, |name, password| {
@@ -4316,9 +4611,11 @@ pub(super) mod tests {
         // to all the verified devices would not reach it.)
         beside.known_to(&c).await;
         let device_id = c.device_id().unwrap().to_string();
-        beside
+        let said = beside
             .compared_with(&c, VerifyCmd::RequestDevice { device_id })
             .await;
+        assert_eq!(said, VerifyStage::Unsigned);
+        assert_eq!(beside.b_status.device, DeviceTrust::Unverified);
         c_sync.abort();
         tokio::time::timeout(Duration::from_secs(60), async {
             let mut open = vec![
@@ -4338,6 +4635,14 @@ pub(super) mod tests {
         beside
             .stands("that it is verified", |s| s.device == DeviceTrust::Verified)
             .await;
+        if beside.b_stage != Some(VerifyStage::Done) {
+            beside
+                .wait("the end of its verification", |event, _| {
+                    matches!(event, MatrixEvent::Verification(update)
+                        if update.stage == VerifyStage::Done)
+                })
+                .await;
+        }
         let status = &beside.b_status;
         assert!(crate::verify::keys_missing(status), "{status:?}");
         beside
@@ -5072,6 +5377,112 @@ pub(super) mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// `v` asks the account of the pair for verification, until both devices show it: either
+    /// may not know V's device yet and then ignores the request. Returns the request and the
+    /// numbers that A and B have for it.
+    async fn ask_both(
+        v: &Client,
+        u_id: &UserId,
+        pair: &mut Pair,
+    ) -> (VerificationRequest, u64, u64) {
+        for _ in 0..6 {
+            let request = request_user(v, u_id).await;
+            let (mut on_a, mut on_b) = (None, None);
+            let look = async {
+                loop {
+                    let (device, open, event) = tokio::select! {
+                        event = pair.a_events.recv() => ("A", &mut on_a, event),
+                        event = pair.b_events.recv() => ("B", &mut on_b, event),
+                    };
+                    let MatrixEvent::Verification(update) = event.expect("worker stopped") else {
+                        continue;
+                    };
+                    eprintln!("{device}: flow {} {:?}", update.flow, update.stage);
+                    match update.stage {
+                        VerifyStage::Requested => *open = Some(update.flow),
+                        // One from before, which was withdrawn.
+                        _ if *open == Some(update.flow) => *open = None,
+                        _ => {}
+                    }
+                }
+            };
+            let _ = tokio::time::timeout(Duration::from_secs(12), look).await;
+            assert!(!request.is_cancelled(), "nobody answered it");
+            if let (Some(on_a), Some(on_b)) = (on_a, on_b) {
+                return (request, on_a, on_b);
+            }
+            let _ = request.cancel().await;
+        }
+        panic!("A and B never showed V's request at the same time");
+    }
+
+    /// Someone asks an account with two verified devices, and both show it. Answered on one, it
+    /// is over on the other, whose buttons do nothing to it any more. Closed on one, it waits on
+    /// the other; and to decline it on one is to decline it.
+    /// `cargo test answered_on_one -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver"]
+    async fn a_request_is_answered_on_one_of_two_devices() {
+        trace();
+        let mut pair = pair("ratboth").await;
+        pair.b.send(MatrixCmd::Verification(VerifyCmd::Request));
+        pair.finish(Order::OldFirst).await;
+        let (v, v_sync) = plain_client("ratbothv").await;
+        let server = v.user_id().unwrap().server_name().to_owned();
+        let u_id = UserId::parse(format!("@{}:{server}", pair.name)).unwrap();
+        let chat = direct_chat(&v, &u_id).await;
+        accept_invitations(&pair.a, &mut pair.a_events, &[chat].into()).await;
+        let answer = |device: &MatrixHandle, flow, answer| {
+            device.send(MatrixCmd::Verification(VerifyCmd::Answer { flow, answer }));
+        };
+
+        // Answered on A: B says so.
+        let (request, on_a, on_b) = ask_both(&v, &u_id, &mut pair).await;
+        answer(&pair.a, on_a, Answer::Accept);
+        let first = request.flow_id().to_owned();
+        let requester = tokio::spawn(run_requester(request));
+        let gone = next_update(&mut pair.b_events, "B").await;
+        let reason = ANSWERED_ELSEWHERE.to_owned();
+        assert_eq!(gone.stage, VerifyStage::Cancelled { reason });
+        answer(&pair.b, on_b, Answer::Cancel);
+        loop {
+            match next_update(&mut pair.a_events, "A").await.stage {
+                VerifyStage::Compare { .. } => answer(&pair.a, on_a, Answer::Match),
+                VerifyStage::Done => break,
+                VerifyStage::Cancelled { reason } => panic!("cancelled: {reason}"),
+                _ => {}
+            }
+        }
+        requester.await.expect("V failed");
+        // The SDK of V takes a new request for a second one at the same time, and ends both,
+        // until a sync has it forget the one that is done.
+        let forgotten = async {
+            while (v.encryption().get_verification_request(&u_id, &first).await).is_some() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(60), forgotten)
+            .await
+            .expect("V never forgot the first request");
+
+        // Closed on B, declined on A.
+        let (request, on_a, on_b) = ask_both(&v, &u_id, &mut pair).await;
+        answer(&pair.b, on_b, Answer::Leave);
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(!request.is_cancelled(), "B cancelled it for all");
+        answer(&pair.a, on_a, Answer::Cancel);
+        let declined = async {
+            while !request.is_cancelled() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(15), declined)
+            .await
+            .expect("V never heard that A declined");
+        pair.shut_down().await;
+        v_sync.abort();
+    }
+
     /// A list of members fetched while the server was still making the chat counts as the
     /// whole one, and whoever is missing in it gets no key.
     #[tokio::test(flavor = "multi_thread")]
@@ -5413,13 +5824,13 @@ pub(super) mod tests {
             let (events, _rx) = crate::matrix::matrix_event_channel();
             let mut verifier = Verifier::start(&client, &CryptoHandle::default(), events);
             let (answers, mut answer_rx) = tokio::sync::mpsc::unbounded_channel();
-            let saw_cancel = Arc::new(AtomicBool::new(false));
-            let saw_cancel_task = saw_cancel.clone();
+            let told = Arc::new(AtomicBool::new(false));
+            let told_task = told.clone();
             let finished = Arc::new(AtomicBool::new(false));
             let finished_task = finished.clone();
             let task = rt::spawn(async move {
-                if let Some(Answer::Cancel) = answer_rx.recv().await {
-                    saw_cancel_task.store(true, Ordering::SeqCst);
+                if let Some(Answer::Leave) = answer_rx.recv().await {
+                    told_task.store(true, Ordering::SeqCst);
                 }
                 finished_task.store(true, Ordering::SeqCst);
             });
@@ -5427,23 +5838,24 @@ pub(super) mod tests {
                 flow: 1,
                 answers,
                 finished,
+                awaits_keys: Arc::default(),
                 task,
             });
-            (verifier, saw_cancel)
+            (verifier, told)
         }
 
-        let (verifier_stop, saw_cancel_stop) = make_verifier_with_flow().await;
+        let (verifier_stop, told_stop) = make_verifier_with_flow().await;
         verifier_stop.stop().await;
         assert!(
-            saw_cancel_stop.load(Ordering::SeqCst),
-            "normal stop must deliver Answer::Cancel"
+            told_stop.load(Ordering::SeqCst),
+            "a normal stop must let the verification end"
         );
 
-        let (verifier_abandon, saw_cancel_abandon) = make_verifier_with_flow().await;
+        let (verifier_abandon, told_abandon) = make_verifier_with_flow().await;
         verifier_abandon.abandon().await;
         assert!(
-            !saw_cancel_abandon.load(Ordering::SeqCst),
-            "abandon must abort locally without delivering Answer::Cancel"
+            !told_abandon.load(Ordering::SeqCst),
+            "abandon must abort locally without telling it anything"
         );
     }
 

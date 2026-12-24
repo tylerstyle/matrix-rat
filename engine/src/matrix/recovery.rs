@@ -16,11 +16,13 @@ use std::path::Path;
 
 use futures::StreamExt;
 use matrix_sdk::encryption::recovery::{Recovery, RecoveryError, RecoveryState};
+use matrix_sdk::encryption::secret_storage::{ImportError, SecretStorageError};
 use matrix_sdk::ruma::api::client::backup::get_latest_backup_info;
 use matrix_sdk::ruma::api::client::discovery::get_authorization_server_metadata::v1::AccountManagementActionData;
 use matrix_sdk::ruma::api::client::keys::get_keys;
 use matrix_sdk::ruma::api::client::uiaa::{
-    AuthData, AuthType, MatrixUserIdentifier, OAuthParams, Password, UiaaInfo, UserIdentifier,
+    AuthData, AuthType, MatrixUserIdentifier, OAuth, OAuthParams, Password, UiaaInfo,
+    UserIdentifier,
 };
 use matrix_sdk::ruma::api::error::ErrorKind;
 use matrix_sdk::ruma::encryption::CrossSigningKey;
@@ -31,13 +33,15 @@ use matrix_sdk::ruma::events::{EventContentFromType, GlobalAccountDataEventType}
 use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{OwnedUserId, UserId};
 use matrix_sdk::{AuthApi, Client};
-use matrix_sdk_base::crypto::secret_storage::{AesHmacSha2EncryptedData, SecretStorageKey};
+use matrix_sdk_base::crypto::secret_storage::{
+    AesHmacSha2EncryptedData, DecodeError, SecretStorageKey,
+};
 use matrix_sdk_base::crypto::store::types::BackupDecryptionKey;
 use matrix_sdk_base::crypto::types::RoomKeyBackupInfo;
 use matrix_sdk_base::crypto::vodozemac::{Ed25519PublicKey, Ed25519SecretKey};
 use zeroize::Zeroizing;
 
-use super::devices::password_offered;
+use super::devices::{offered, password_offered};
 use super::verify::{
     OnServer, SET_UP_ELSEWHERE, identity_is_out, identity_not_made, making_identity, on_server,
     own_identity_verified,
@@ -124,11 +128,13 @@ impl std::fmt::Debug for RecoveryOutcome {
 
 // ----- setting up ---------------------------------------------------------------------
 
-/// Logged here as a kind, while the error is still a value; the text for the user can
-/// name the server and the account.
+/// Logged here as a kind; the user reads it in words of ours ([`Why::in_words`]).
+///
+/// [`Why::in_words`]: crate::logsafe::Why::in_words
 fn failed(what: &str, err: &(dyn std::error::Error + 'static)) -> RecoveryOutcome {
-    tracing::warn!(why = %crate::logsafe::kind(err), "{what}");
-    RecoveryOutcome::Failed(format!("{what}: {err}"))
+    let why = crate::logsafe::kind(err);
+    tracing::warn!(%why, "{what}");
+    RecoveryOutcome::Failed(format!("{what}: {}", why.in_words()))
 }
 
 /// What the recovery key brought this device.
@@ -141,8 +147,119 @@ pub enum Recovered {
     NotTheMainKey,
 }
 
-/// To be asked once the recovery key was accepted.
+/// How long before each try to get this device signed, once the recovery key was accepted
+/// or a session has started. The first sync, with which its own keys go up, is under way or
+/// done by then.
+const SIGN_PAUSES: [Duration; 4] = [
+    Duration::ZERO,
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+];
+
+/// All of these together, also when the server does not answer.
+const SIGN_TIME: Duration = Duration::from_secs(15);
+
+/// Whether this device is signed by the account's identity, as other people see it. Where
+/// it is not, but holds the self-signing key, it is signed now: one try after each of
+/// `pauses`, all within `limit`. Costs nothing on a device that is signed, or cannot sign.
+///
+/// `Recovery::recover` signs this device too, but takes no notice of what the server says
+/// to that (matrix-sdk 0.21, `SecretStore::import_secrets`). A server that does not have
+/// this device's keys yet has nothing to put the signature on, and drops it. They go up
+/// with the first sync; a recovery key that is entered next to it can be faster. The SDK does
+/// not make the signature again by itself then.
+pub(super) async fn signed_here(client: &Client, pauses: &[Duration], limit: Duration) -> bool {
+    let encryption = client.encryption();
+    let Some(user) = client.user_id() else {
+        return false;
+    };
+    let signed = async || {
+        matches!(
+            encryption.get_own_device().await,
+            Ok(Some(device)) if device.is_cross_signed_by_owner()
+        )
+    };
+    // What the server has of this account's keys goes into the store. The SDK lets go of the
+    // signing keys here that are not those of the account's identity then.
+    let ask = async || {
+        let asked = encryption.request_user_identity(user).await;
+        if let Err(err) = &asked {
+            tracing::warn!(why = %crate::logsafe::kind(err), "could not fetch our own keys");
+        }
+        asked.is_ok()
+    };
+    let can_sign = async || {
+        let status = encryption.cross_signing_status().await;
+        status.is_some_and(|status| status.has_self_signing)
+    };
+    if signed().await {
+        return true;
+    }
+    let work = async {
+        let mut out = false;
+        for pause in pauses {
+            rt::sleep(*pause).await;
+            if !can_sign().await {
+                return false;
+            }
+            // An identity that was made here and is not on the server signs nothing yet.
+            if !out {
+                match on_server(client, user).await {
+                    Ok(OnServer::Nothing) => return false,
+                    Ok(OnServer::Ours | OnServer::Another) => out = true,
+                    Err(err) => {
+                        tracing::warn!(why = %crate::logsafe::kind(&err), "could not look for the account's identity");
+                        continue;
+                    }
+                }
+            }
+            // First whether it is only the news that is missing: an answer that was asked
+            // for before the signature was there can come in after it. And nothing is signed
+            // while it is not known which identity the account has now.
+            if !ask().await {
+                continue;
+            }
+            if signed().await {
+                return true;
+            }
+            if !can_sign().await {
+                return false;
+            }
+            let Ok(Some(device)) = encryption.get_own_device().await else {
+                continue;
+            };
+            if device.verify().await.is_err() {
+                tracing::warn!("could not sign this device");
+                continue;
+            }
+            if ask().await && signed().await {
+                return true;
+            }
+        }
+        false
+    };
+    rt::timeout(limit, work).await.unwrap_or(false)
+}
+
+/// To be run once a session, in the background, after the first answer of the sync: signs
+/// this device where only that is missing. It holds the key for it and has no signature when
+/// the server dropped the one that was made with the recovery key, or while encryption was
+/// set up. Nothing is asked of the server on a device that is signed, or lacks the key.
+pub(super) async fn sign_after_start(client: Client) {
+    let work = async move {
+        if !signed_here(&client, &SIGN_PAUSES, SIGN_TIME).await {
+            tracing::info!("the account's identity has not signed this device");
+        }
+    };
+    crate::reply_guard::run_or_reply_on_panic("recovery::sign_after_start", work, || {}).await;
+}
+
+/// To be asked once the recovery key was accepted. Sees to it that this device is signed.
 pub(super) async fn recovered(client: &Client) -> Recovered {
+    if !signed_here(client, &SIGN_PAUSES, SIGN_TIME).await {
+        tracing::warn!("this device is not signed after the recovery");
+    }
     let status = client.encryption().cross_signing_status().await;
     if status.is_some_and(|status| status.has_master)
         || own_identity_verified(client).await != Some(false)
@@ -152,6 +269,73 @@ pub(super) async fn recovered(client: &Client) -> Recovered {
         tracing::info!("the account's recovery holds no main key");
         Recovered::NotTheMainKey
     }
+}
+
+/// Opens the account's recovery with the key, and brings what it keeps to this device.
+pub(super) async fn unlock(client: &Client, key: &RecoveryKey) -> Result<Recovered, String> {
+    let recovery = client.encryption().recovery();
+    match recovery.recover(key.as_str()).await {
+        Ok(()) => Ok(recovered(client).await),
+        Err(err) => Err(not_unlocked(&err)),
+    }
+}
+
+/// The text is no key at all.
+pub(super) const NOT_A_KEY: &str = "That is not a recovery key: characters are missing or wrong.";
+/// A key or a passphrase, and not the account's.
+pub(super) const WRONG_KEY: &str =
+    "That recovery key or passphrase does not fit. Your account may have a newer one.";
+/// It opens the account's recovery, and what that keeps is of an identity before this one.
+pub(super) const KEY_OF_OLD_IDENTITY: &str =
+    "That key is for your account's former identity. Verify this device with another one.";
+const NO_RECOVERY: &str = "Your account has no recovery set up.";
+const DAMAGED_RECOVERY: &str =
+    "Your account's recovery is damaged, or made in a way this app does not know.";
+
+/// Why the recovery key did not do, in words a person can act on. They have to fit into the
+/// three lines its window has for them on a narrow screen.
+fn not_unlocked(err: &RecoveryError) -> String {
+    let why = crate::logsafe::kind(err);
+    tracing::warn!(%why, "the recovery key did not do");
+    let said = match err {
+        RecoveryError::SecretStorage(SecretStorageError::SecretStorageKey(err)) => match err {
+            // A passphrase is only tried where the account has one, and then fails as a key
+            // that does not fit.
+            DecodeError::Prefix(..)
+            | DecodeError::Parity(..)
+            | DecodeError::Base58(_)
+            | DecodeError::Base64(_)
+            | DecodeError::KeyLength(..) => NOT_A_KEY,
+            DecodeError::Mac(_) => WRONG_KEY,
+            DecodeError::MacLength(..)
+            | DecodeError::IvLength(..)
+            | DecodeError::UnsupportedAlgorithm(_)
+            | DecodeError::KdfIterationCount(_) => DAMAGED_RECOVERY,
+        },
+        RecoveryError::SecretStorage(SecretStorageError::ImportError { error, .. }) => {
+            match error {
+                ImportError::MismatchedPublicKeys => KEY_OF_OLD_IDENTITY,
+                ImportError::Sdk(err) => return not_unlocked_for(crate::logsafe::kind(err)),
+                ImportError::Json(_) | ImportError::Key(_) | ImportError::Decryption(_) => {
+                    DAMAGED_RECOVERY
+                }
+            }
+        }
+        RecoveryError::SecretStorage(SecretStorageError::MissingKeyInfo { key_id: None }) => {
+            NO_RECOVERY
+        }
+        RecoveryError::SecretStorage(
+            SecretStorageError::MissingKeyInfo { .. } | SecretStorageError::Json(_),
+        ) => DAMAGED_RECOVERY,
+        RecoveryError::SecretStorage(_)
+        | RecoveryError::Sdk(_)
+        | RecoveryError::BackupExistsOnServer => return not_unlocked_for(why),
+    };
+    said.to_owned()
+}
+
+fn not_unlocked_for(why: crate::logsafe::Why) -> String {
+    format!("Could not unlock your history: {}", why.in_words())
 }
 
 const SET_UP_FAILED: &str = "Could not set up recovery";
@@ -268,8 +452,9 @@ pub(super) enum NotPublished {
 /// itself, and then nothing is done over one.
 ///
 /// The account's password goes to the server only where it takes one for this, and never
-/// for an account that logged in at its account service: its password is for the page of that
-/// service, and the homeserver would not know it.
+/// for an account that logged in at its account service: that one is typed on the service's own
+/// pages and nowhere else. It is not needed either: Continuwuity and Tuwunel both take the
+/// first identity of such an account, the only one that is made here, as it is.
 pub(super) async fn publish(
     client: &Client,
     user_id: &UserId,
@@ -299,9 +484,7 @@ pub(super) async fn publish(
     };
     let by_service = matches!(client.auth_api(), Some(AuthApi::OAuth(_)));
     if by_service || !password_offered(info) {
-        return Err(NotPublished::Web {
-            url: approval_page(client, info).await,
-        });
+        return publish_approved(client, info).await;
     }
     let Some(password) = password else {
         return Err(NotPublished::NeedsPassword { rejected: false });
@@ -322,34 +505,70 @@ pub(super) async fn publish(
             identity_is_out(client).await;
             Ok(())
         }
-        Err(err)
-            if err.as_uiaa_response().is_some()
-                || matches!(err.client_api_error_kind(), Some(ErrorKind::Forbidden)) =>
-        {
-            Err(NotPublished::NeedsPassword { rejected: true })
-        }
+        Err(err) if refused(&err) => Err(NotPublished::NeedsPassword { rejected: true }),
         Err(err) => Err(NotPublished::Failed(err)),
     }
+}
+
+/// Whether the server did not accept what came with the identity.
+fn refused(err: &matrix_sdk::Error) -> bool {
+    err.as_uiaa_response().is_some()
+        || matches!(err.client_api_error_kind(), Some(ErrorKind::Forbidden))
+}
+
+/// Goes on after the refusal `info` without a password. Where the server takes an approval on
+/// the account's web page, it may have one by now, which counts when the upload says so. It is
+/// tried right away; without one, the server refuses that as well, and the user is shown the
+/// page.
+async fn publish_approved(client: &Client, info: &UiaaInfo) -> Result<(), NotPublished> {
+    let mut page = named_page(info);
+    if offered(info, &AuthType::OAuth) {
+        let mut auth = OAuth::new();
+        auth.session = info.session.clone();
+        // The identity made by the first attempt is kept by the SDK and uploaded now.
+        match client
+            .encryption()
+            .bootstrap_cross_signing(Some(AuthData::OAuth(auth)))
+            .await
+        {
+            Ok(()) => {
+                identity_is_out(client).await;
+                return Ok(());
+            }
+            Err(err) if refused(&err) => {
+                page = err.as_uiaa_response().and_then(named_page).or(page);
+            }
+            Err(err) => return Err(NotPublished::Failed(err)),
+        }
+    }
+    if page.is_none() {
+        page = service_page(client).await;
+    }
+    Err(NotPublished::Web { url: page })
 }
 
 /// The longest address of a page that is shown.
 const PAGE_MAX: usize = 2048;
 
-/// Where the user approves the new identity, when it is not done with a password: the
-/// page the server's answer names (an account managed by an authentication service,
-/// MSC4312), or else that service's page for it. Only web addresses, and none that is too long
-/// to be shown.
-async fn approval_page(client: &Client, info: &UiaaInfo) -> Option<String> {
-    let web = |url: &str| {
-        url::Url::parse(url)
-            .ok()
-            .filter(|url| matches!(url.scheme(), "https" | "http"))
-            .map(|url| url.to_string())
-            .filter(|url| url.len() <= PAGE_MAX)
-    };
-    if let Ok(Some(params)) = info.params::<OAuthParams>(&AuthType::OAuth) {
-        return web(&params.url);
-    }
+/// `url`, if it is one for a browser, and not too long to be shown.
+fn web_address(url: &str) -> Option<String> {
+    url::Url::parse(url)
+        .ok()
+        .filter(|url| matches!(url.scheme(), "https" | "http"))
+        .map(|url| url.to_string())
+        .filter(|url| url.len() <= PAGE_MAX)
+}
+
+/// The page the server's answer names where the user approves the new identity (an account
+/// managed by an authentication service, MSC4312).
+fn named_page(info: &UiaaInfo) -> Option<String> {
+    let params = info.params::<OAuthParams>(&AuthType::OAuth).ok()??;
+    web_address(&params.url)
+}
+
+/// The page for it of the account service this session logged in at, where the answer names
+/// none.
+async fn service_page(client: &Client) -> Option<String> {
     if !matches!(client.auth_api(), Some(AuthApi::OAuth(_))) {
         return None;
     }
@@ -362,7 +581,7 @@ async fn approval_page(client: &Client, info: &UiaaInfo) -> Option<String> {
     .ok()?;
     let url = metadata
         .account_management_url_with_action(AccountManagementActionData::CrossSigningReset)?;
-    web(url.as_str())
+    web_address(url.as_str())
 }
 
 // ----- a new recovery key -------------------------------------------------------------
@@ -1074,7 +1293,7 @@ pub(super) mod tests {
         Reply::Status(401, body.to_string())
     }
 
-    fn uploads(server: &fake::Server) -> Vec<Value> {
+    pub(in crate::matrix) fn uploads(server: &fake::Server) -> Vec<Value> {
         server
             .requests()
             .into_iter()
@@ -1178,6 +1397,56 @@ pub(super) mod tests {
                 matches!(outcome, RecoveryOutcome::Web { url: None }),
                 "{not_a_page}: {outcome:?}"
             );
+        }
+    }
+
+    /// The approval is tried after a refusal, and may be refused itself: the page is the one of
+    /// the newest answer that names one for a browser.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_page_is_the_one_the_server_named_last() {
+        const ONE: &str = "https://account.example.org/one";
+        const TWO: &str = "https://account.example.org/two";
+        let refusal = |page: Option<&str>| {
+            let mut body = json!({
+                "flows": [{ "stages": ["m.oauth"] }],
+                "params": {},
+                "session": "uia-session",
+            });
+            if let Some(page) = page {
+                body["params"]["m.oauth"]["url"] = json!(page);
+            }
+            (401, body.to_string())
+        };
+        let forbidden = json!({ "errcode": "M_FORBIDDEN", "error": "-" }).to_string();
+        let cases = [
+            (Some(ONE), refusal(Some(TWO)), Some(TWO)),
+            (Some(ONE), refusal(None), Some(ONE)),
+            (Some(ONE), refusal(Some("file:///etc/passwd")), Some(ONE)),
+            (None, refusal(Some(TWO)), Some(TWO)),
+            (None, refusal(None), None),
+            // Refused without the ways to go on.
+            (Some(ONE), (403, forbidden), Some(ONE)),
+        ];
+        for (first, (status, second), page) in cases {
+            let first = refusal(first).1;
+            let (server, client) = uploading_to(move |request| {
+                let upload: Value = serde_json::from_str(&request.body).unwrap();
+                if upload["auth"].is_null() {
+                    Reply::Status(401, first.clone())
+                } else {
+                    Reply::Status(status, second.clone())
+                }
+            })
+            .await;
+            let outcome = set_up(&client, None).await;
+            let RecoveryOutcome::Web { url } = outcome else {
+                panic!("{page:?}: {outcome:?}");
+            };
+            assert_eq!(url.as_deref(), page);
+            let sent = uploads(&server);
+            assert_eq!(sent.len(), 2, "{page:?}");
+            let approval = json!({ "type": "m.oauth", "session": "uia-session" });
+            assert_eq!(sent[1]["auth"], approval);
         }
     }
 

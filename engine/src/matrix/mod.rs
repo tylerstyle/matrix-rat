@@ -3729,9 +3729,9 @@ impl Worker {
             self.emit(MatrixEvent::CaughtUp);
         }
         // As the status line has it: not a stale "needs the key" of the SDK's
-        // (`verify::recovery_here`).
+        // (`verify::recovery_to_ask`).
         let mut recovery_states = verify::recovery_states(&client.encryption());
-        self.emit(MatrixEvent::Recovery(verify::recovery_here(client).await));
+        self.emit(MatrixEvent::Recovery(verify::recovery_to_ask(client).await));
 
         let mut rooms: Vector<RoomListItem> = Vector::new();
         let own_refresh = std::sync::Arc::new(tokio::sync::watch::Sender::new(0u64));
@@ -3980,6 +3980,8 @@ impl Worker {
         // What a command started and left running here (a recovery, a report): it
         // holds the client, so it ends with the session.
         let mut session_tasks = rt::JoinSet::new();
+        // Once a session: whether this device is signed ([`recovery::sign_after_start`]).
+        let mut looked_at_signature = false;
         // The doctor's measuring of the stores, which a newer request replaces.
         let mut measuring: Option<rt::AbortHandle> = None;
         // An answer of the server taken in. One listener for the whole loop, made anew
@@ -4178,6 +4180,12 @@ impl Worker {
                         let now = crate::time::Instant::now();
                         last_sync_response = now;
                         retry.answered(now);
+                        // The server has this device's own keys by now, or is just getting
+                        // them.
+                        if !looked_at_signature && !sync_paused && !self.is_fenced() {
+                            looked_at_signature = true;
+                            session_tasks.spawn(recovery::sign_after_start(client.clone()));
+                        }
                     }
                     // Running, and no answer for long: the request hangs (a black-holed
                     // network, a hung server, a 429 with a long wait). Counted and told as a
@@ -4392,7 +4400,7 @@ impl Worker {
                     }
                     report = history.next() => history.on_report(report),
                     Some(_) = recovery_states.next() => {
-                        self.emit(MatrixEvent::Recovery(verify::recovery_here(client).await));
+                        self.emit(MatrixEvent::Recovery(verify::recovery_to_ask(client).await));
                     }
                     change = session_changes.recv(), if session_open => {
                         if let Some(end) = on_session_change(change, &mut session_open)
@@ -4507,15 +4515,12 @@ impl Worker {
                         // Can take a while (downloads keys); must not block the loop.
                         let client = client.clone();
                         let events = self.events.clone();
-                        let then = devices.after_recovery(RecoveryKey::typed(&key));
+                        let key = RecoveryKey::typed(&key);
+                        let then = devices.after_recovery(key.clone());
                         while session_tasks.try_join_next().is_some() {}
                         session_tasks.spawn(async move {
                             let recovered = run_guarded_recover(events.clone(), async move {
-                                let recovery = client.encryption().recovery();
-                                match recovery.recover(key.trim()).await {
-                                    Ok(()) => Ok(recovery::recovered(&client).await),
-                                    Err(err) => Err(err.to_string()),
-                                }
+                                recovery::unlock(&client, &key).await
                             })
                             .await;
                             if recovered {

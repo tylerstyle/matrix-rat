@@ -503,7 +503,8 @@ itself and you left it off, the answer says "without past messages".
 **When someone's encryption identity changes** (they reset it, or someone may be listening
 in), the room says so above its messages: `"⚠ Bob's identity changed"` with
 `" Accept "`, or, for someone you had verified, `"⚠ Bob's verified identity changed"` with
-`" Withdraw verification "`; with several people, `"⚠ 3 people's identities changed"` and
+`" Withdraw verification "` (on a narrow screen `"⚠ Verified identity changed"`, and the name and
+`" Withdraw "` in the row below); with several people, `"⚠ 3 people's identities changed"` and
 `" Details "`, which lists them (`Enter` accepts or withdraws for the selected one, `i` or a
 click on the name shows their details). Their details say it too, under **Security**, with
 **Accept new identity** or **Withdraw verification**. Nothing is held back meanwhile:
