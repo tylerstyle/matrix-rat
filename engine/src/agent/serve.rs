@@ -1273,10 +1273,10 @@ impl Hub {
 
     /// The id of the joined room that `room` names. The id of a joined room always
     /// means that room, whatever other rooms are called: nobody can take an id away
-    /// by naming a room after it. Otherwise it is the room whose exact name or main
-    /// address this is; if that fits several rooms (two of the same name, or one
-    /// named like the address of another), it is refused, and the refusal says
-    /// nothing about them.
+    /// by naming a room after it. In the same way, what has the form of an address
+    /// (`#name:server`) is only ever the main address of a room, also when a room is
+    /// named like that. Anything else (`#general` too) is the exact name of a room. If
+    /// that fits several rooms, it is refused, and the refusal says nothing about them.
     fn resolve(&self, room: &str) -> Result<String, Refusal> {
         let wanted = room.trim();
         let rooms = || self.rooms.iter().flatten();
@@ -1291,8 +1291,14 @@ impl Hub {
                 "no joined room has that id, name or address",
             ));
         }
-        let mut fitting = rooms()
-            .filter(|known| known.info.name == wanted || known.alias.as_deref() == Some(wanted));
+        let address = matrix_sdk::ruma::RoomAliasId::parse(wanted).is_ok();
+        let mut fitting = rooms().filter(|known| {
+            if address {
+                known.alias.as_deref() == Some(wanted)
+            } else {
+                known.info.name == wanted
+            }
+        });
         match (fitting.next(), fitting.next()) {
             (Some(known), None) => Ok(known.info.id.clone()),
             (Some(_), Some(_)) => Err(Refusal::new(

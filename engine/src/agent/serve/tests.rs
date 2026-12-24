@@ -207,7 +207,8 @@ async fn send_finds_the_room_and_tells_what_became_of_the_message() {
     addressed.alias = Some("#lobby:example.org".into());
     let mut invite = room("!invite:example.org", "Party");
     invite.category = RoomCategory::Invite;
-    // A room whose address is what another room is called.
+    // A room whose address is what another room is called: that name stands in for no
+    // address, and neither does one that nobody has.
     let mut hall = room("!hall:example.org", "Hall");
     hall.alias = Some("#hall:example.org".into());
     // Rooms whose ids cannot be handed out as they are: too long, or not clean.
@@ -220,6 +221,9 @@ async fn send_finds_the_room_and_tells_what_became_of_the_message() {
         invite,
         hall,
         room("!nothall:example.org", "#hall:example.org"),
+        room("!noaddr:example.org", "#ops:example.org"),
+        // As rooms are called that come from elsewhere: a name.
+        room("!general:example.org", "#general"),
         // Named after the id of another room, to be taken for it.
         room("!copycat:example.org", ROOM),
         room(&long_id, "Long"),
@@ -228,7 +232,7 @@ async fn send_finds_the_room_and_tells_what_became_of_the_message() {
     let mut conn = Conn::open(&fake.socket).await.unwrap();
     // Listed are the rooms that can be named: an id is never cut or cleaned.
     let listed = conn.rooms().await.unwrap();
-    assert_eq!(listed.len(), 7);
+    assert_eq!(listed.len(), 9);
     assert!(
         listed
             .iter()
@@ -242,6 +246,8 @@ async fn send_finds_the_room_and_tells_what_became_of_the_message() {
         ("#lobby:example.org", "!addr:example.org"),
         ("Lobby", "!addr:example.org"),
         ("  Agents ", ROOM),
+        ("#hall:example.org", "!hall:example.org"),
+        ("#general", "!general:example.org"),
     ] {
         let text = "**done** with /etc/hosts";
         let (sent, ()) = tokio::join!(conn.send(asked, text), async {
@@ -301,8 +307,8 @@ async fn send_finds_the_room_and_tells_what_became_of_the_message() {
         ("!invite:example.org", Code::NotFound),
         ("agents", Code::NotFound),
         ("Twins", Code::Ambiguous),
-        // The address of one room and the name of another: not guessed.
-        ("#hall:example.org", Code::Ambiguous),
+        // An address that no room has, though one is called that.
+        ("#ops:example.org", Code::NotFound),
         // A room whose id cannot be handed out cannot be reached, by name or by id.
         ("Long", Code::NotFound),
         (long_id.as_str(), Code::NotFound),
