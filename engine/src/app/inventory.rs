@@ -2251,3 +2251,1165 @@ fn every_popup_draws_non_empty_at_smallest_phone_sizes() {
         seen_variants.len()
     );
 }
+
+const SWEEP_SIZES: [(u16, u16); 6] = [(36, 23), (41, 23), (41, 12), (41, 8), (100, 8), (80, 24)];
+
+fn full_room_details_for_sweep() -> crate::matrix::RoomDetails {
+    use crate::matrix::{
+        KnownRules, MemberRole, RoomDetails, RoomHistory, RoomJoinRule, RoomPermissions,
+        RoomSettingsPower,
+    };
+    RoomDetails {
+        name: "rust".into(),
+        topic: "A moderately long room topic for narrow phone layout checking.".into(),
+        alias: Some("#main:example.org".into()),
+        joined: 5,
+        invited: 1,
+        encrypted: Some(false),
+        join_rule: Some(RoomJoinRule::Invite),
+        known_rules: Some(KnownRules {
+            knock: true,
+            restricted: true,
+            knock_restricted: true,
+        }),
+        history_visibility: Some(RoomHistory::Shared),
+        canonical_alias: Some("#main:example.org".into()),
+        alt_aliases: vec!["#alt1:example.org".into(), "#alt2:example.org".into()],
+        local_aliases: vec!["#local:example.org".into()],
+        own_homeserver: Some("example.org".into()),
+        version: Some("10".into()),
+        settings_power: RoomSettingsPower {
+            can_join_rule: true,
+            can_history: true,
+            can_guests: true,
+            can_encrypt: true,
+            can_avatar: true,
+            can_aliases: true,
+            can_permissions: true,
+            can_upgrade: true,
+        },
+        permissions: RoomPermissions::default(),
+        can_rename: true,
+        can_set_topic: true,
+        can_invite: true,
+        own_power_level: 100,
+        admin_count: 2,
+        members: vec![
+            RoomMember {
+                user_id: "@alice:example.org".into(),
+                name: "Alice".into(),
+                role: MemberRole::Admin,
+                power_level: 100,
+                own: true,
+                ..RoomMember::default()
+            },
+            RoomMember {
+                user_id: "@bob:example.org".into(),
+                name: "Bob".into(),
+                role: MemberRole::Moderator,
+                power_level: 50,
+                removable: true,
+                bannable: true,
+                role_editable: true,
+                ..RoomMember::default()
+            },
+            RoomMember {
+                user_id: "@carol:example.org".into(),
+                name: "Carol".into(),
+                role: MemberRole::User,
+                power_level: 0,
+                invited: true,
+                removable: true,
+                ..RoomMember::default()
+            },
+            RoomMember {
+                user_id: "@mallory:example.org".into(),
+                name: "Mallory".into(),
+                role: MemberRole::User,
+                power_level: 0,
+                banned: true,
+                unbannable: true,
+                ..RoomMember::default()
+            },
+        ],
+        ..RoomDetails::default()
+    }
+}
+
+fn populated_room_info() -> InfoPopup {
+    let mut info = room_info_base();
+    info.set_details(full_room_details_for_sweep());
+    info
+}
+
+/// Extra populated / subview fixtures beyond `fixtures()` so narrow-phone and
+/// border/overlap checks exercise real member rows, aliases, settings subviews,
+/// populated sessions, emoji verification, and login/new sub-stages.
+fn extra_sweep_fixtures() -> Vec<Fixture> {
+    use crate::manage::SpaceChoice;
+    use crate::matrix::{RoomJoinRule, SasEmoji, Session, SessionList, SessionTrust};
+    vec![
+        Fixture {
+            name: "extra: room info populated",
+            setup: |app| {
+                app.modal = Some(Modal::RoomInfo(Box::new(populated_room_info())));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "extra: room info member selected",
+            setup: |app| {
+                let mut info = populated_room_info();
+                info.select(InfoRow::Member(1));
+                app.modal = Some(Modal::RoomInfo(Box::new(info)));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "extra: room info permissions",
+            setup: |app| {
+                let mut info = populated_room_info();
+                info.setting_view = Some(SettingSubview::Permissions {
+                    draft: crate::matrix::RoomPermissions::default(),
+                    selected: 0,
+                    error: None,
+                });
+                app.modal = Some(Modal::RoomInfo(Box::new(info)));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "extra: room info permissions no details",
+            setup: |app| {
+                let mut info = room_info_base();
+                info.setting_view = Some(SettingSubview::Permissions {
+                    draft: crate::matrix::RoomPermissions::default(),
+                    selected: 0,
+                    error: None,
+                });
+                app.modal = Some(Modal::RoomInfo(Box::new(info)));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "extra: room info upgrade confirm",
+            setup: |app| {
+                let mut info = populated_room_info();
+                info.setting_view = Some(SettingSubview::UpgradeConfirm {
+                    focus: 2,
+                    error: None,
+                    scroll: 0,
+                });
+                app.modal = Some(Modal::RoomInfo(Box::new(info)));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "extra: room info join rule",
+            setup: |app| {
+                let mut info = populated_room_info();
+                info.setting_view = Some(SettingSubview::JoinRule { selected: 0 });
+                app.modal = Some(Modal::RoomInfo(Box::new(info)));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "extra: room info join spaces populated",
+            setup: |app| {
+                let mut info = populated_room_info();
+                info.setting_view = Some(SettingSubview::JoinSpaces {
+                    rule: RoomJoinRule::Restricted,
+                    rows: vec![
+                        SpaceChoice {
+                            id: "!s1:example.org".into(),
+                            name: Some("Engineering".into()),
+                            on: true,
+                            was: true,
+                        },
+                        SpaceChoice {
+                            id: "!s2:example.org".into(),
+                            name: Some("Rust Working Group".into()),
+                            on: false,
+                            was: false,
+                        },
+                    ],
+                    selected: 0,
+                    focus: 0,
+                    error: None,
+                });
+                app.modal = Some(Modal::RoomInfo(Box::new(info)));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "extra: room info guest access",
+            setup: |app| {
+                let mut info = populated_room_info();
+                info.setting_view = Some(SettingSubview::GuestAccess { selected: 0 });
+                app.modal = Some(Modal::RoomInfo(Box::new(info)));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "extra: room info history",
+            setup: |app| {
+                let mut info = populated_room_info();
+                info.setting_view = Some(SettingSubview::History { selected: 0 });
+                app.modal = Some(Modal::RoomInfo(Box::new(info)));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "extra: room info picture",
+            setup: |app| {
+                let mut info = populated_room_info();
+                info.setting_view = Some(SettingSubview::Picture {
+                    path: LineEdit::from("room.png"),
+                    focus: 0,
+                    error: None,
+                    notice: None,
+                    picked: None,
+                });
+                app.modal = Some(Modal::RoomInfo(Box::new(info)));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "extra: room info addresses populated",
+            setup: |app| {
+                let mut info = populated_room_info();
+                info.setting_view = Some(SettingSubview::Addresses {
+                    input: LineEdit::from("#new:example.org"),
+                    focus: 0,
+                    selected: 0,
+                    confirm_delete: None,
+                    error: None,
+                    notice: None,
+                });
+                app.modal = Some(Modal::RoomInfo(Box::new(info)));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "extra: room info addresses confirm populated",
+            setup: |app| {
+                let mut info = populated_room_info();
+                info.setting_view = Some(SettingSubview::Addresses {
+                    input: LineEdit::new(),
+                    focus: 0,
+                    selected: 0,
+                    confirm_delete: Some("#local:example.org".into()),
+                    error: None,
+                    notice: None,
+                });
+                app.modal = Some(Modal::RoomInfo(Box::new(info)));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "extra: sessions list populated",
+            setup: |app| {
+                app.devices.list = Some(Ok(SessionList {
+                    vouched: true,
+                    sessions: vec![
+                        Session {
+                            device_id: "THISDEV".into(),
+                            name: Some("matrix-rat desktop".into()),
+                            last_seen: Some(1_797_430_000_000),
+                            last_ip: Some("198.51.100.1".into()),
+                            current: true,
+                            trust: SessionTrust::Verified,
+                        },
+                        Session {
+                            device_id: "OTHERDEV".into(),
+                            name: Some("Android phone".into()),
+                            last_seen: Some(1_797_420_000_000),
+                            last_ip: Some("192.0.2.2".into()),
+                            current: false,
+                            trust: SessionTrust::Unverified,
+                        },
+                    ],
+                }));
+                app.modal = Some(Modal::Sessions(Box::default()));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "extra: verify compare flow emoji",
+            setup: |app| {
+                app.verify.flow = Some(VerifyUpdate {
+                    flow: 1,
+                    peer: "phone".into(),
+                    own: true,
+                    this_device: false,
+                    peer_verified: false,
+                    stage: VerifyStage::Compare {
+                        emoji: vec![
+                            SasEmoji {
+                                symbol: "🐶".into(),
+                                name: "Dog".into(),
+                            },
+                            SasEmoji {
+                                symbol: "🐱".into(),
+                                name: "Cat".into(),
+                            },
+                            SasEmoji {
+                                symbol: "🦊".into(),
+                                name: "Fox".into(),
+                            },
+                            SasEmoji {
+                                symbol: "🐸".into(),
+                                name: "Frog".into(),
+                            },
+                            SasEmoji {
+                                symbol: "🐼".into(),
+                                name: "Panda".into(),
+                            },
+                            SasEmoji {
+                                symbol: "🦄".into(),
+                                name: "Unicorn".into(),
+                            },
+                            SasEmoji {
+                                symbol: "🐙".into(),
+                                name: "Octopus".into(),
+                            },
+                        ],
+                        decimals: (123, 456, 789),
+                    },
+                });
+                app.modal = Some(Modal::Verify(VerifyPopup::flow()));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: true,
+        },
+        Fixture {
+            name: "extra: new create",
+            setup: |app| {
+                let mut popup = NewPopup::new(NewStage::Choose);
+                popup.go(NewStage::Create);
+                app.modal = Some(Modal::New(Box::new(popup)));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "extra: new browse",
+            setup: |app| {
+                let mut popup = NewPopup::new(NewStage::Choose);
+                popup.go(NewStage::Browse);
+                app.modal = Some(Modal::New(Box::new(popup)));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "extra: login error",
+            setup: |app| {
+                let mut form = LoginForm::new(None);
+                form.error = Some("Wrong password. Check your username and try again.".into());
+                app.modal = Some(Modal::Login(form));
+            },
+            has_esc_footer: false,
+            backdrop_ignored: true,
+        },
+        Fixture {
+            name: "extra: login reauth password",
+            setup: |app| {
+                let target = crate::matrix::ReauthTarget {
+                    homeserver: "https://example.org".into(),
+                    user_id: "@alice:example.org".into(),
+                    device_id: "DEV1".into(),
+                    kind: crate::matrix::ReauthKind::Password,
+                    client_id: None,
+                };
+                app.modal = Some(Modal::Login(LoginForm::reauth(
+                    target,
+                    "Session expired. Sign in again.".into(),
+                )));
+            },
+            has_esc_footer: false,
+            backdrop_ignored: true,
+        },
+        Fixture {
+            name: "extra: login reauth browser",
+            setup: |app| {
+                let target = crate::matrix::ReauthTarget {
+                    homeserver: "https://example.org".into(),
+                    user_id: "@alice:example.org".into(),
+                    device_id: "DEV1".into(),
+                    kind: crate::matrix::ReauthKind::Browser,
+                    client_id: None,
+                };
+                app.modal = Some(Modal::Login(LoginForm::reauth(
+                    target,
+                    "Session expired. Sign in again.".into(),
+                )));
+            },
+            has_esc_footer: false,
+            backdrop_ignored: true,
+        },
+        Fixture {
+            name: "extra: verify setup password",
+            setup: |app| {
+                let mut popup = VerifyPopup::set_up();
+                popup.password = Some(LineEdit::secret());
+                app.modal = Some(Modal::Verify(popup));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: true,
+        },
+        Fixture {
+            name: "extra: verify keys missing",
+            setup: |app| {
+                app.verify.security = Some(crate::matrix::Security {
+                    other_devices: true,
+                    recovery: crate::matrix::RecoveryStatus::NeedsKey,
+                    ..crate::matrix::Security::default()
+                });
+                app.modal = Some(Modal::Verify(VerifyPopup::keys_missing()));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: true,
+        },
+        Fixture {
+            name: "extra: sessions sign out password",
+            setup: |app| {
+                app.modal = Some(Modal::Sessions(Box::new(SessionsPopup {
+                    stage: SessionStage::SignOut(SignOut {
+                        device_id: "DEV".into(),
+                        label: "laptop".into(),
+                        request: None,
+                        password: Some(LineEdit::secret()),
+                        web: None,
+                        error: None,
+                        on_confirm: false,
+                    }),
+                    ..SessionsPopup::default()
+                })));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "extra: poll form many answers",
+            setup: |app| {
+                let mut form = PollFormPopup::create("!room:example.org".into(), "Lunch?");
+                for extra in ["Sushi", "Tacos", "Pasta", "Salad"] {
+                    form.answers.push(LineEdit::from(extra));
+                }
+                app.modal = Some(Modal::PollForm(form));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+    ]
+}
+
+fn is_bordered_popup(term: &Terminal<TestBackend>, rect: ratatui::layout::Rect) -> bool {
+    if rect.width < 2 || rect.height < 2 {
+        return false;
+    }
+    let buf = term.backend().buffer();
+    buf[(rect.x, rect.y)].symbol() == "╭"
+        && buf[(rect.right() - 1, rect.y)].symbol() == "╮"
+        && buf[(rect.x, rect.bottom() - 1)].symbol() == "╰"
+        && buf[(rect.right() - 1, rect.bottom() - 1)].symbol() == "╯"
+}
+
+fn is_allowed_parent_child_hit(
+    parent_rect: ratatui::layout::Rect,
+    parent: HitId,
+    child_rect: ratatui::layout::Rect,
+    child: HitId,
+) -> bool {
+    use crate::manage::Click;
+    use crate::ui::hit::InputTarget;
+    let contains = parent_rect.x <= child_rect.x
+        && parent_rect.right() >= child_rect.right()
+        && parent_rect.y <= child_rect.y
+        && parent_rect.bottom() >= child_rect.bottom();
+    if !contains {
+        return false;
+    }
+    match (parent, child) {
+        (HitId::InputLabel(t1), HitId::Input(t2)) => t1 == t2,
+        (HitId::Field(n), HitId::Input(InputTarget::Login(m))) => n == m && n <= 2,
+        (
+            HitId::Field(0),
+            HitId::Input(
+                InputTarget::ReasonConfirm
+                | InputTarget::ReportReason
+                | InputTarget::VerifyPassword,
+            ),
+        ) => true,
+        (
+            HitId::Do(Action::Manage(Click::Slot(n))),
+            HitId::InputLabel(InputTarget::NewField(m)),
+        )
+        | (HitId::Do(Action::Manage(Click::Slot(n))), HitId::Input(InputTarget::NewField(m))) => {
+            n == m
+        }
+        (
+            HitId::PollFormSlot(0),
+            HitId::InputLabel(InputTarget::PollQuestion) | HitId::Input(InputTarget::PollQuestion),
+        ) => true,
+        (HitId::PollFormSlot(s), HitId::InputLabel(InputTarget::PollAnswer(a)))
+        | (HitId::PollFormSlot(s), HitId::Input(InputTarget::PollAnswer(a))) => s == a + 1,
+        (HitId::PollFormSlot(_), HitId::PollFormMaxStep(-1 | 1)) => true,
+        (
+            HitId::ReminderChoice(5),
+            HitId::InputLabel(InputTarget::Reminder) | HitId::Input(InputTarget::Reminder),
+        ) => true,
+        (HitId::Setting(i, 0), HitId::Setting(j, -1 | 1)) => i == j,
+        (HitId::IgnoredRow(i), HitId::IgnoredUnignore(j)) => i == j,
+        (HitId::KeywordRow(i), HitId::KeywordRemove(j)) => i == j,
+        (HitId::PinnedRow(i), HitId::PinnedUnpin(j)) => i == j,
+        (HitId::SavedRow(i), HitId::SavedRemind(j) | HitId::SavedRemove(j)) => i == j,
+        (HitId::SavedRow(_), HitId::SavedGap) => true,
+        (HitId::UserSearchRow(i), HitId::UserSearchInfo(j)) => i == j,
+        (
+            HitId::Do(Action::Manage(Click::AddressRow(i))),
+            HitId::Do(Action::Manage(
+                Click::AddressMakeMain(j)
+                | Click::AddressPublishAlt(j)
+                | Click::AddressUnpublish(j)
+                | Click::AddressDeleteLocal(j),
+            )),
+        ) => i == j,
+        (
+            HitId::Do(Action::Manage(Click::Row(_) | Click::Select(_))),
+            HitId::Do(Action::Manage(
+                Click::MemberChat
+                | Click::MemberRemove
+                | Click::MemberBan
+                | Click::MemberUnban
+                | Click::MemberRole
+                | Click::MemberIgnore
+                | Click::KnockAccept
+                | Click::KnockDecline
+                | Click::KnockBan,
+            )),
+        ) => true,
+        _ => false,
+    }
+}
+
+fn popup_hits_slice(
+    entries: &[(ratatui::layout::Rect, HitId)],
+    w: u16,
+    h: u16,
+) -> &[(ratatui::layout::Rect, HitId)] {
+    let mut end = entries
+        .iter()
+        .position(|(_, id)| matches!(id, HitId::KeyBar(_)))
+        .unwrap_or(entries.len());
+    if end < entries.len() && end > 0 && entries[end - 1].1 == HitId::Overlay {
+        end -= 1;
+    }
+    if end < entries.len()
+        && end > 0
+        && entries[end - 1].1 == HitId::Backdrop
+        && entries[end - 1].0.x == 0
+        && entries[end - 1].0.width == w
+        && entries[end - 1].0.y > 0
+        && entries[end - 1].0.bottom() == h
+    {
+        end -= 1;
+    }
+    &entries[..end]
+}
+
+fn sweep_popup_geometry_issues(
+    fixture: &Fixture,
+    platform: Platform,
+    w: u16,
+    h: u16,
+) -> Vec<String> {
+    let mut app = App::demo();
+    app.set_platform(platform);
+    if platform.is_browser() {
+        app.set_key_bar(w < 60 || h <= 12);
+    } else {
+        app.set_key_bar(false);
+    }
+    // Pre-draw once so popups anchored to composer/message geometry have valid rects.
+    let _ = render(&mut app, w, h);
+    (fixture.setup)(&mut app);
+    let term = render(&mut app, w, h);
+    let label = format!("{} ({platform:?} {w}x{h})", fixture.name);
+    let mut issues = Vec::new();
+    let entries = app.hits.entries();
+
+    // 1. Screen bounds on every registered hit.
+    for &(r, id) in entries {
+        if r.width == 0 || r.height == 0 || r.right() > w || r.bottom() > h {
+            issues.push(format!("{label}: out-of-bounds hit {id:?} {r:?}"));
+        }
+    }
+
+    let before_kb = popup_hits_slice(entries, w, h);
+    let no_popup_box = fixture.name == "picture viewer"
+        || (fixture.name == "emoji picker" && platform.is_browser());
+    if no_popup_box {
+        return issues;
+    }
+
+    let Some(pop_idx) = before_kb.iter().rposition(|(_, id)| *id == HitId::Overlay) else {
+        issues.push(format!("{label}: no popup HitId::Overlay found"));
+        return issues;
+    };
+    let pop = before_kb[pop_idx].0;
+    let bordered = is_bordered_popup(&term, pop);
+    let is_grant_fullscreen =
+        !bordered && matches!(fixture.name, "login code" | "sessions grant code");
+    if !bordered && !is_grant_fullscreen {
+        issues.push(format!(
+            "{label}: expected bordered popup, got unbordered overlay {pop:?}"
+        ));
+    }
+
+    let inside = &before_kb[pop_idx + 1..];
+
+    // 2. Popup frame & interior bounds.
+    for &(r, id) in inside {
+        if matches!(id, HitId::Overlay | HitId::Backdrop) {
+            issues.push(format!(
+                "{label}: unexpected {id:?} {r:?} after popup Overlay {pop:?}"
+            ));
+            continue;
+        }
+        if id == HitId::PopupEscape {
+            if bordered {
+                if r.height != 1
+                    || r.y != pop.bottom() - 1
+                    || r.x < pop.x
+                    || r.right() > pop.right()
+                {
+                    issues.push(format!(
+                        "{label}: PopupEscape {r:?} off bottom border of {pop:?}"
+                    ));
+                }
+            } else if r.x < pop.x
+                || r.right() > pop.right()
+                || r.y < pop.y
+                || r.bottom() > pop.bottom()
+            {
+                issues.push(format!(
+                    "{label}: unbordered PopupEscape {r:?} outside {pop:?}"
+                ));
+            }
+            continue;
+        }
+        if bordered {
+            if r.x <= pop.x
+                || r.right() >= pop.right()
+                || r.y <= pop.y
+                || r.bottom() >= pop.bottom()
+            {
+                issues.push(format!(
+                    "{label}: hit {id:?} {r:?} escapes interior of bordered popup {pop:?}"
+                ));
+            }
+        } else if r.x < pop.x || r.right() > pop.right() || r.y < pop.y || r.bottom() > pop.bottom()
+        {
+            issues.push(format!(
+                "{label}: hit {id:?} {r:?} outside unbordered popup {pop:?}"
+            ));
+        }
+    }
+
+    // 3. Non-overlapping distinct interactive hits inside the popup.
+    let interactive: Vec<(ratatui::layout::Rect, HitId)> = inside
+        .iter()
+        .copied()
+        .filter(|(_, id)| !matches!(id, HitId::Overlay | HitId::Backdrop))
+        .collect();
+    for i in 0..interactive.len() {
+        let (ra, ida) = interactive[i];
+        for &(rb, idb) in &interactive[i + 1..] {
+            if ida != idb && ra.intersects(rb) && !is_allowed_parent_child_hit(ra, ida, rb, idb) {
+                issues.push(format!(
+                    "{label}: overlapping hits {ida:?} {ra:?} vs {idb:?} {rb:?} (pop {pop:?})"
+                ));
+            }
+        }
+    }
+
+    // 4. Non-blank interior when inner.height >= 3.
+    if bordered && pop.width >= 3 && pop.height >= 5 {
+        let inner = ratatui::layout::Rect::new(pop.x + 1, pop.y + 1, pop.width - 2, pop.height - 2);
+        let buf = term.backend().buffer();
+        let has_ink = (inner.y..inner.bottom())
+            .any(|y| (inner.x..inner.right()).any(|x| !buf[(x, y)].symbol().trim().is_empty()));
+        if !has_ink {
+            issues.push(format!(
+                "{label}: bordered popup {pop:?} has blank interior {inner:?}"
+            ));
+        }
+    }
+
+    issues
+}
+
+/// Pre-existing 1.9.0 blank-interior findings: `draw_addresses_subview` and
+/// `draw_permissions_subview` return an empty popup frame when `info.details` is `None`.
+/// Remove entries here once 1.9.1 renders `"Loading…"`.
+const KNOWN_1_9_1_BLANK_INTERIOR_FIXTURES: &[&str] = &[
+    "room info addresses confirm delete",
+    "extra: room info permissions no details",
+];
+
+#[test]
+fn popup_geometry_hitmap_and_overlap_sweep() {
+    let mut all_fixtures = fixtures();
+    all_fixtures.extend(extra_sweep_fixtures());
+    let mut unexpected = Vec::new();
+    let mut seen_known = BTreeSet::new();
+    let mut checked = 0usize;
+    for platform in [Platform::Browser, Platform::Terminal] {
+        for (w, h) in SWEEP_SIZES {
+            for fixture in &all_fixtures {
+                checked += 1;
+                for issue in sweep_popup_geometry_issues(fixture, platform, w, h) {
+                    if issue.contains("has blank interior")
+                        && KNOWN_1_9_1_BLANK_INTERIOR_FIXTURES.contains(&fixture.name)
+                    {
+                        seen_known.insert((fixture.name, platform.is_browser(), w, h));
+                    } else {
+                        unexpected.push(issue);
+                    }
+                }
+            }
+        }
+    }
+    let mut missing_known = Vec::new();
+    for &name in KNOWN_1_9_1_BLANK_INTERIOR_FIXTURES {
+        for platform in [Platform::Browser, Platform::Terminal] {
+            for (w, h) in SWEEP_SIZES {
+                if !seen_known.contains(&(name, platform.is_browser(), w, h)) {
+                    missing_known.push(format!("{name} ({platform:?} {w}x{h})"));
+                }
+            }
+        }
+    }
+    assert!(
+        unexpected.is_empty() && missing_known.is_empty(),
+        "popup geometry sweep checked {checked} combinations:\nunexpected ({}):\n{}\nfixed known (remove from KNOWN_1_9_1_BLANK_INTERIOR_FIXTURES) ({}):\n{}",
+        unexpected.len(),
+        unexpected.join("\n"),
+        missing_known.len(),
+        missing_known.join("\n")
+    );
+}
+
+/// Pre-existing 1.9.0 finding: `RoomInfo` main view reports `text_focus = Some("Filter")`
+/// while `Members filter` is absent (`details == None`) or scrolled below the 12-row phone
+/// popup.
+const KNOWN_1_9_1_OFFSCREEN_INFO_FILTER: &[(&str, u16, u16, usize)] = &[
+    ("room info main", 36, 23, 13),
+    ("room info main", 41, 23, 13),
+    ("extra: room info populated", 36, 23, 10),
+    ("extra: room info populated", 41, 23, 10),
+];
+
+#[test]
+fn key_interactive_popups_keep_controls_visible_on_narrow_phones() {
+    let target_names = [
+        "login idle",
+        "extra: login error",
+        "extra: login reauth password",
+        "extra: login reauth browser",
+        "verify status",
+        "extra: verify setup password",
+        "extra: verify keys missing",
+        "verify compare flow",
+        "extra: verify compare flow emoji",
+        "new choose",
+        "extra: new create",
+        "extra: new browse",
+        "new sub-stage back to choose",
+        "poll form",
+        "extra: poll form many answers",
+        "sessions list",
+        "extra: sessions list populated",
+        "sessions rename",
+        "sessions sign out",
+        "extra: sessions sign out password",
+        "keys status",
+        "keys export",
+        "keys import",
+        "keys set up recovery",
+        "keys set up recovery password",
+        "keys catch messages",
+        "room info main",
+        "extra: room info populated",
+        "extra: room info member selected",
+        "extra: room info join rule",
+        "extra: room info join spaces populated",
+        "extra: room info guest access",
+        "extra: room info history",
+        "room info listing question",
+        "room info setting view",
+        "extra: room info picture",
+        "extra: room info addresses populated",
+        "extra: room info addresses confirm populated",
+        "extra: room info permissions",
+        "extra: room info upgrade confirm",
+    ];
+    let mut all_fixtures = fixtures();
+    all_fixtures.extend(extra_sweep_fixtures());
+    let mut unexpected = Vec::new();
+    let mut offscreen_counts: std::collections::BTreeMap<(&str, u16, u16), usize> =
+        std::collections::BTreeMap::new();
+
+    for (w, h) in [(36u16, 23u16), (41, 23)] {
+        for name in target_names {
+            let fixture = all_fixtures
+                .iter()
+                .find(|f| f.name == name)
+                .unwrap_or_else(|| panic!("missing fixture {name}"));
+            let mut app = App::demo();
+            app.set_platform(Platform::Browser);
+            app.set_key_bar(true);
+            let _ = render(&mut app, w, h);
+            (fixture.setup)(&mut app);
+            let term = render(&mut app, w, h);
+            let entries = app.hits.entries();
+            let before_kb = popup_hits_slice(entries, w, h);
+            let Some(pop_idx) = before_kb.iter().rposition(|(_, id)| *id == HitId::Overlay) else {
+                unexpected.push(format!("{name} ({w}x{h}): no popup Overlay"));
+                continue;
+            };
+            let pop = before_kb[pop_idx].0;
+            let bordered = is_bordered_popup(&term, pop);
+            let inside = &before_kb[pop_idx + 1..];
+            let controls: Vec<(ratatui::layout::Rect, HitId)> = inside
+                .iter()
+                .copied()
+                .filter(|(_, id)| {
+                    !matches!(id, HitId::Overlay | HitId::Backdrop | HitId::PopupEscape)
+                })
+                .collect();
+            if controls.is_empty() {
+                unexpected.push(format!(
+                    "{name} ({w}x{h}): no interactive controls registered"
+                ));
+                continue;
+            }
+            if let Some(focus) = app.text_focus()
+                && !controls.iter().any(|(_, id)| matches!(id, HitId::Input(_)))
+            {
+                if focus.label() == "Filter"
+                    && KNOWN_1_9_1_OFFSCREEN_INFO_FILTER
+                        .iter()
+                        .any(|&(n, kw, kh, _)| n == name && kw == w && kh == h)
+                {
+                    *offscreen_counts.entry((name, w, h)).or_default() += 1;
+                } else {
+                    unexpected.push(format!(
+                        "{name} ({w}x{h}): text_focus {:?} is Some but no HitId::Input rendered in popup",
+                        focus.label()
+                    ));
+                }
+            }
+            // Step Tab up to 12 times and ensure any focused text input stays visible inside pop.
+            for step in 0..12 {
+                app.on_event(InputEvent::Key(KeyEvent::new(
+                    KeyCode::Tab,
+                    KeyModifiers::NONE,
+                )));
+                let _ = render(&mut app, w, h);
+                if let Some(focus) = app.text_focus() {
+                    let entries = app.hits.entries();
+                    let before_kb = popup_hits_slice(entries, w, h);
+                    let Some(pop_idx) = before_kb.iter().rposition(|(_, id)| *id == HitId::Overlay)
+                    else {
+                        unexpected.push(format!("{name} ({w}x{h}) tab {step}: lost popup Overlay"));
+                        break;
+                    };
+                    let pop = before_kb[pop_idx].0;
+                    let inside = &before_kb[pop_idx + 1..];
+                    let has_input = inside.iter().any(|&(r, id)| {
+                        matches!(id, HitId::Input(_))
+                            && if bordered {
+                                r.x > pop.x
+                                    && r.right() < pop.right()
+                                    && r.y > pop.y
+                                    && r.bottom() < pop.bottom()
+                            } else {
+                                r.x >= pop.x
+                                    && r.right() <= pop.right()
+                                    && r.y >= pop.y
+                                    && r.bottom() <= pop.bottom()
+                            }
+                    });
+                    if !has_input {
+                        if focus.label() == "Filter"
+                            && KNOWN_1_9_1_OFFSCREEN_INFO_FILTER
+                                .iter()
+                                .any(|&(n, kw, kh, _)| n == name && kw == w && kh == h)
+                        {
+                            *offscreen_counts.entry((name, w, h)).or_default() += 1;
+                        } else {
+                            unexpected.push(format!(
+                                "{name} ({w}x{h}) tab {step}: text_focus {:?} is Some but no Input inside {pop:?}",
+                                focus.label()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut known_mismatch = Vec::new();
+    for &(name, w, h, want) in KNOWN_1_9_1_OFFSCREEN_INFO_FILTER {
+        let got = offscreen_counts.get(&(name, w, h)).copied().unwrap_or(0);
+        if got != want {
+            known_mismatch.push(format!(
+                "{name} ({w}x{h}): expected {want} off-screen Filter reports, got {got}"
+            ));
+        }
+    }
+    assert!(
+        unexpected.is_empty() && known_mismatch.is_empty(),
+        "narrow-phone interactive popup check:\nunexpected ({}):\n{}\nknown count mismatch (update KNOWN_1_9_1_OFFSCREEN_INFO_FILTER) ({}):\n{}",
+        unexpected.len(),
+        unexpected.join("\n"),
+        known_mismatch.len(),
+        known_mismatch.join("\n")
+    );
+}
+
+/// Pre-existing 1.9.0 button clipping/drop/overwrite findings (`PollVote` compact status
+/// row overwrite, `Verify` non-wrapping buttons, `Login` browser reauth non-wrapping
+/// buttons). Each entry must still reproduce; remove entries here as 1.9.1 fixes them.
+const KNOWN_1_9_1_BUTTON_ISSUES: &[&str] = &[
+    // F1: PollVote compact status row overwrites Vote and Cancel buttons.
+    "poll vote (Browser 41x12): PollVote button \"Vote\" overwritten/clipped",
+    "poll vote (Browser 41x12): PollVote button \"Cancel\" overwritten/clipped",
+    "poll vote (Browser 41x8): PollVote button \"Vote\" overwritten/clipped",
+    "poll vote (Browser 41x8): PollVote button \"Cancel\" overwritten/clipped",
+    "poll vote (Browser 100x8): PollVote button \"Vote\" overwritten/clipped",
+    "poll vote (Browser 100x8): PollVote button \"Cancel\" overwritten/clipped",
+    "poll vote (Terminal 41x8): PollVote button \"Vote\" overwritten/clipped",
+    "poll vote (Terminal 41x8): PollVote button \"Cancel\" overwritten/clipped",
+    "poll vote (Terminal 100x8): PollVote button \"Vote\" overwritten/clipped",
+    "poll vote (Terminal 100x8): PollVote button \"Cancel\" overwritten/clipped",
+    // F2: Verify fix_buttons do not wrap (RecoveryKey truncated, Close dropped).
+    "extra: verify keys missing (Browser 36x23): truncated Verify button RecoveryKey",
+    "extra: verify keys missing (Browser 36x23): missing Verify button Close",
+    "extra: verify keys missing (Browser 41x23): truncated Verify button RecoveryKey",
+    "extra: verify keys missing (Browser 41x23): missing Verify button Close",
+    "extra: verify keys missing (Browser 41x12): truncated Verify button RecoveryKey",
+    "extra: verify keys missing (Browser 41x12): missing Verify button Close",
+    "extra: verify keys missing (Browser 41x8): truncated Verify button RecoveryKey",
+    "extra: verify keys missing (Browser 41x8): missing Verify button Close",
+    "extra: verify keys missing (Terminal 36x23): truncated Verify button RecoveryKey",
+    "extra: verify keys missing (Terminal 36x23): missing Verify button Close",
+    "extra: verify keys missing (Terminal 41x23): truncated Verify button RecoveryKey",
+    "extra: verify keys missing (Terminal 41x23): missing Verify button Close",
+    "extra: verify keys missing (Terminal 41x12): truncated Verify button RecoveryKey",
+    "extra: verify keys missing (Terminal 41x12): missing Verify button Close",
+    "extra: verify keys missing (Terminal 41x8): truncated Verify button RecoveryKey",
+    "extra: verify keys missing (Terminal 41x8): missing Verify button Close",
+    // F3: Verify compare flow does not wrap ("They don't match" truncated at 36 cols).
+    "verify compare flow (Terminal 36x23): truncated Verify button Mismatch",
+    // F4: Login browser reauth does not wrap ("Log out" truncated at 36 cols).
+    "extra: login reauth browser (Browser 36x23): truncated Login button",
+    "extra: login reauth browser (Terminal 36x23): truncated Login button",
+];
+
+#[test]
+fn popup_buttons_fit_without_truncation_or_drop_at_phone_sizes() {
+    let mut all_fixtures = fixtures();
+    all_fixtures.extend(extra_sweep_fixtures());
+    let mut issues = Vec::new();
+    for platform in [Platform::Browser, Platform::Terminal] {
+        for (w, h) in SWEEP_SIZES {
+            for name in [
+                "login idle",
+                "extra: login reauth password",
+                "extra: login reauth browser",
+                "verify status",
+                "extra: verify setup password",
+                "extra: verify keys missing",
+                "verify compare flow",
+                "extra: verify compare flow emoji",
+                "crash note",
+                "details facts",
+                "poll form",
+                "poll vote",
+                "reason confirm",
+                "report form",
+            ] {
+                let fixture = all_fixtures
+                    .iter()
+                    .find(|f| f.name == name)
+                    .unwrap_or_else(|| panic!("missing fixture {name}"));
+                let mut app = App::demo();
+                app.set_platform(platform);
+                app.set_key_bar(platform.is_browser() && (w < 60 || h <= 12));
+                let _ = render(&mut app, w, h);
+                (fixture.setup)(&mut app);
+                let term = render(&mut app, w, h);
+                let label = format!("{name} ({platform:?} {w}x{h})");
+
+                // Check Verify buttons: every button in popup.buttons() must appear with full label width.
+                if let Some(Modal::Verify(popup)) = &app.modal {
+                    let expected = popup.buttons(&app.verify);
+                    for &btn in expected {
+                        let want = crate::text::width(btn.label()) as u16;
+                        match app.hits.last_rect_of(HitId::Do(Action::Verify(btn))) {
+                            None => issues.push(format!(
+                                "{label}: missing Verify button {btn:?} ({:?})",
+                                btn.label()
+                            )),
+                            Some(r) => {
+                                let drawn = cells_text(&term, r);
+                                if r.width < want || drawn != btn.label() {
+                                    issues.push(format!(
+                                        "{label}: truncated Verify button {btn:?}: expected {:?} ({want} cols), got {:?} ({} cols) at {r:?}",
+                                        btn.label(),
+                                        drawn,
+                                        r.width
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Check Login reauth buttons: login + logout must both appear untruncated.
+                if let Some(Modal::Login(form)) = &app.modal
+                    && let Some(reauth) = &form.reauth
+                {
+                    let expected: &[(&str, Action)] = match reauth.kind {
+                        crate::matrix::ReauthKind::Password => &[
+                            (" Log in ", Action::LoginSubmit),
+                            (" Log out ", Action::LoginLogout),
+                        ],
+                        crate::matrix::ReauthKind::Browser => &[
+                            (" Log in with browser ", Action::LoginBrowser),
+                            (" Log out ", Action::LoginLogout),
+                        ],
+                    };
+                    for &(text, action) in expected {
+                        let want = crate::text::width(text) as u16;
+                        match app.hits.last_rect_of(HitId::Do(action)) {
+                            None => issues.push(format!("{label}: missing Login button {text:?}")),
+                            Some(r) => {
+                                let drawn = cells_text(&term, r);
+                                if r.width < want || drawn != text {
+                                    issues.push(format!(
+                                        "{label}: truncated Login button: expected {text:?} ({want} cols), got {drawn:?} ({} cols) at {r:?}",
+                                        r.width
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Check PollVote buttons draw their actual labels (catches compact status overwrite).
+                if matches!(&app.modal, Some(Modal::PollVote(_))) {
+                    for (confirm, expect) in [(true, "Vote"), (false, "Cancel")] {
+                        match app.hits.last_rect_of(HitId::PollVoteBtn(confirm)) {
+                            None => {
+                                issues.push(format!("{label}: missing PollVote button {expect:?}"))
+                            }
+                            Some(r) => {
+                                let drawn = cells_text(&term, r);
+                                if drawn.trim() != expect {
+                                    issues.push(format!(
+                                        "{label}: PollVote button {expect:?} overwritten/clipped: got {drawn:?} at {r:?}"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Check PollForm Submit/Cancel buttons draw their actual labels.
+                if let Some(Modal::PollForm(form)) = &app.modal {
+                    let submit_slot = form.slots().len().saturating_sub(2);
+                    let cancel_slot = form.slots().len().saturating_sub(1);
+                    for (slot, expect) in [(submit_slot, "Create poll"), (cancel_slot, "Cancel")] {
+                        match app.hits.last_rect_of(HitId::PollFormSlot(slot)) {
+                            None => {
+                                issues.push(format!("{label}: missing PollForm button {expect:?}"))
+                            }
+                            Some(r) => {
+                                let drawn = cells_text(&term, r);
+                                if drawn.trim() != expect {
+                                    issues.push(format!(
+                                        "{label}: PollForm button {expect:?} overwritten/clipped: got {drawn:?} at {r:?}"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Check CrashNote / Details / ReasonConfirm / Report / PasteText buttons start & end with space.
+                for &id in &[
+                    HitId::CrashNoteCopy,
+                    HitId::CrashNoteHide,
+                    HitId::CrashNoteClear,
+                    HitId::DetailsFlip,
+                    HitId::DetailsCopy,
+                    HitId::ReasonConfirmBtn(true),
+                    HitId::ReasonConfirmBtn(false),
+                    HitId::ReportSubmit,
+                    HitId::PasteText,
+                ] {
+                    if let Some(r) = app.hits.last_rect_of(id) {
+                        let drawn = cells_text(&term, r);
+                        if !drawn.starts_with(' ') || !drawn.ends_with(' ') {
+                            issues.push(format!(
+                                "{label}: button {id:?} truncated or clipped: {drawn:?} at {r:?}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut unexpected = Vec::new();
+    let mut seen_known: BTreeSet<&str> = BTreeSet::new();
+    for issue in issues {
+        if let Some(&key) = KNOWN_1_9_1_BUTTON_ISSUES
+            .iter()
+            .find(|&&k| issue.starts_with(k))
+        {
+            seen_known.insert(key);
+        } else {
+            unexpected.push(issue);
+        }
+    }
+    let missing_known: Vec<&str> = KNOWN_1_9_1_BUTTON_ISSUES
+        .iter()
+        .copied()
+        .filter(|k| !seen_known.contains(k))
+        .collect();
+    assert!(
+        unexpected.is_empty() && missing_known.is_empty(),
+        "button truncation/drop check:\nunexpected ({}):\n{}\nfixed known (remove from KNOWN_1_9_1_BUTTON_ISSUES) ({}):\n{}",
+        unexpected.len(),
+        unexpected.join("\n"),
+        missing_known.len(),
+        missing_known.join("\n")
+    );
+}
