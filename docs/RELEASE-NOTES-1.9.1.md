@@ -6,17 +6,17 @@ an iPhone.
 
 **Please update.** Several fixes concern security: what counts as verified, where past messages
 go, what happens to text you are typing when the screen changes, and what a message, a link or a
-file from somebody else can do. We found these ourselves and know of nobody who used one. Older
-versions have them too.
+file from somebody else can do. We found these ourselves and know of nobody who used one. 1.9.0 has
+all of them, and older versions most.
 
 ## Before you upgrade
 
 - **Your profile stays as it is.** Going back to 1.9.0 works.
 - **This device may say "not verified" after the update**, although it did not before. That
   happens where it was only ever approved by hand from another app, without comparing emoji and
-  without the recovery key: your account's identity was never confirmed on it. Press `Enter` on
-  the notice and compare the emoji with a verified device, or enter your recovery key. Once is
-  enough, and nothing is lost.
+  without the recovery key: your account's identity was never confirmed on it. Click the notice in
+  the status line (or choose **Verify device** with `Ctrl-P`) and compare the emoji with a verified
+  device, or enter your recovery key. Once is enough, and nothing is lost.
 - **Restart `matrix-rat serve`** if you use agents or scripts.
 
 ## Fixed
@@ -25,7 +25,7 @@ versions have them too.
 
 - **"Verified" means confirmed on this device.** matrix-rat shows a session or a person as
   verified only once this device knows your account's identity for sure. What could not be checked
-  says so ("checking…") and is not shown as good.
+  says so ("checking…", "unknown") and is not shown as good.
 - **You are told when your own encryption identity was replaced**, in the status line and in the
   settings, with what to check first. If you had verified people, their rooms say that it was not
   they who changed anything.
@@ -45,8 +45,8 @@ versions have them too.
 - **Past messages go only to the identity you know.** Before they are shared, matrix-rat asks the
   server which encryption identity the person has now. If it changed, or the server does not say,
   sharing goes off and the window says why. You decide.
-- **Accepting a request to join** says beforehand that it shares past messages, and asks in the
-  same way.
+- **Accepting a request to join** says beforehand if whoever you accept can read what was written
+  before. If the person's identity changed or could not be checked, it asks you first, too.
 - **The answer is what the server has.** If it got lost, matrix-rat asks whether the person is
   invited, and says so if it cannot find out.
 
@@ -54,8 +54,9 @@ versions have them too.
 
 - **What you type stays where you typed it.** If the screen changes by itself while you type (you
   were removed from the room, or the session ended), what you still type goes nowhere until you
-  pause for a second or click. No window opens by itself over something you have typed, and one with
-  a text field stays until you close it.
+  pause for a second or click. A window with a text field stays until you close it.
+- **No window opens by itself over something you have typed.** Requests to verify and notices wait in
+  the status line until you have sent or cleared it, or click them.
 
 ### Messages, links and files
 
@@ -64,8 +65,8 @@ versions have them too.
 - **Messages with formatting have limits** on their size and depth. One that goes beyond them is
   shown as plain text.
 - **Files from encrypted chats are checked** against their message each time, also when they come
-  from the disk. JPEG pictures have a time limit, and the players for sound and video open only the
-  one file they are given.
+  from the disk. JPEG pictures have a time limit, and the programs that play sound for the terminal
+  app (`mpv`, `ffplay`) open only the one file they are given.
 
 ### Logging in
 
@@ -100,9 +101,8 @@ versions have them too.
 - **Older messages are checked for later edits** before they count as yours.
 - **Characters that nobody sees are taken out** of what an agent reads, and marked with
   `"hidden_characters": true`.
-- **The folders for files must be your own**: `--media-dir` and `--send-dir` refuse one that belongs
-  to another user of the machine. What looks like a room's address is only looked for among
-  addresses, never among names.
+- **`--media-dir` and `--send-dir` refuse a folder of another user** of the machine (root is fine).
+- **What looks like a room's address** is only looked for among addresses, never among names.
 
 All of it is described in [docs/AUTOMATION.md](AUTOMATION.md).
 
