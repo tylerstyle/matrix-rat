@@ -261,13 +261,10 @@ pub enum Action {
 }
 
 impl Action {
-    /// Whether it opens only where no popup is, but takes the find bar's place: the bar
-    /// covers nothing, so its button is in sight and gets used.
+    /// Whether it opens only where no popup is, but takes the find bar's place: a phone's
+    /// key bar stays in use beside the find bar, and so do these keys.
     pub fn replaces_find_bar(self) -> bool {
-        matches!(
-            self,
-            Action::OpenPalette | Action::OpenSettings | Action::Attach
-        )
+        matches!(self, Action::OpenPalette | Action::OpenSettings)
     }
 
     /// Whether the action is about the open chat: its messages, its composer, or the

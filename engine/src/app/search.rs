@@ -460,8 +460,8 @@ impl App {
             .filter(|a| a.available_on(self.platform))
     }
 
-    /// The find bar covers nothing, so the buttons around it are in sight and are used.
-    /// It closes for what opens only where no popup is.
+    /// Closes the find bar for what opens only where no popup is
+    /// ([`Action::replaces_find_bar`]).
     pub(super) fn leave_find_bar(&mut self) {
         if matches!(self.modal, Some(Modal::Search(_))) {
             self.close_search();
@@ -535,11 +535,12 @@ mod tests {
         (app, commands)
     }
 
-    /// Its buttons are in sight around the bar, and on a phone the menu button is the
-    /// only way to the palette. Both, and the keys, did nothing while the bar was open.
+    /// On a phone the key bar's menu button is the way to the palette, and it stays in
+    /// use beside the find bar. It did nothing there, and neither did the keys. (A click
+    /// anywhere else closes the find bar.)
     #[test]
     fn the_palette_and_the_settings_take_the_find_bars_place() {
-        use crate::ui::hit::{Button, HitId};
+        use crate::ui::hit::HitId;
         use ratatui::Terminal;
         use ratatui::backend::TestBackend;
 
@@ -584,35 +585,30 @@ mod tests {
         app.on_event(ctrl('u'));
         assert!(bar(&app).query.is_empty());
 
-        // The button, on a phone and on a wide screen.
-        for (width, height) in [(41, 23), (100, 30)] {
-            let mut app = App::demo();
-            app.set_platform(crate::platform::Platform::Browser);
-            app.set_key_bar(width < 60);
-            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-            terminal
-                .draw(|frame| crate::ui::draw(frame, &mut app))
-                .unwrap();
-            app.perform(Action::Search);
-            assert!(matches!(app.modal, Some(Modal::Search(_))));
-            terminal
-                .draw(|frame| crate::ui::draw(frame, &mut app))
-                .unwrap();
-            let button = [
-                HitId::Button(Button::Palette),
-                HitId::KeyBar(crate::keybar::BarKey::Palette),
-            ]
-            .into_iter()
-            .find_map(|id| app.hits.rect_of(id))
-            .unwrap_or_else(|| panic!("no palette button at {width}x{height}"));
-            app.on_event(InputEvent::Mouse(crate::input::MouseEvent {
-                kind: crate::input::MouseEventKind::Down(crate::input::MouseButton::Left),
-                column: button.x,
-                row: button.y,
-                modifiers: KeyModifiers::NONE,
-            }));
-            assert!(is_palette(&app), "{width}x{height}: {:?}", app.modal);
-        }
+        // The phone's menu button.
+        let mut app = App::demo();
+        app.set_platform(crate::platform::Platform::Browser);
+        app.set_key_bar(true);
+        let mut terminal = Terminal::new(TestBackend::new(41, 23)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        app.perform(Action::Search);
+        assert!(matches!(app.modal, Some(Modal::Search(_))));
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let button = app
+            .hits
+            .rect_of(HitId::KeyBar(crate::keybar::BarKey::Palette))
+            .expect("the menu button");
+        app.on_event(InputEvent::Mouse(crate::input::MouseEvent {
+            kind: crate::input::MouseEventKind::Down(crate::input::MouseButton::Left),
+            column: button.x,
+            row: button.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(is_palette(&app), "{:?}", app.modal);
     }
 
     fn bar(app: &App) -> &SearchBar {
