@@ -1,5 +1,6 @@
 mod house;
 mod server;
+mod start;
 
 use matrix_sdk_base::crypto::olm::InboundGroupSession;
 use matrix_sdk_base::crypto::store::CryptoStore;
@@ -417,7 +418,8 @@ async fn a_device_that_cannot_be_signed_is_refused_after_a_few_tries_and_signed_
     let limit = Duration::from_secs(20);
     let tries = [Duration::ZERO; 3];
     assert!(!recovery::signed_here(&phone.client, &tries, limit).await);
-    assert_eq!(house.asked_about_keys(), (signatures + 3, queries + 6));
+    // (Once more, for whether the account's identity is there at all.)
+    assert_eq!(house.asked_about_keys(), (signatures + 3, queries + 7));
     // Not longer than it may take.
     let long = [Duration::from_secs(600)];
     let limit = Duration::from_millis(50);

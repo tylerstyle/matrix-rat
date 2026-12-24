@@ -28,6 +28,8 @@ use crate::matrix::{MatrixEventRx, matrix_event_channel};
 
 pub const BOB: &str = "@bob:localhost";
 pub const SECRET: &str = DEHYDRATION_KEY_SECRET_NAME;
+/// The device that a login gets.
+pub const APP: &str = "APP";
 const DEVICE: &str = "/org.matrix.msc3814.v1/dehydrated_device";
 
 /// What goes wrong at the server.
@@ -73,6 +75,12 @@ pub struct Trouble {
     pub old_keys: usize,
     /// It takes no signatures.
     pub no_signatures: bool,
+    /// It does not say which keys the account has.
+    pub no_keys: bool,
+    /// It takes no identity.
+    pub no_identity: bool,
+    /// The session of the device that asks has ended.
+    pub expired: bool,
 }
 
 #[derive(Default)]
@@ -87,6 +95,8 @@ pub struct State {
     /// How often signatures came in, and how often it was asked for keys.
     signatures: usize,
     queries: usize,
+    /// How many syncs of a whole app it answered.
+    syncs: usize,
     /// `master_key`, `self_signing_key` and `user_signing_key`.
     identity: BTreeMap<String, Value>,
     backup: Option<Value>,
@@ -138,6 +148,31 @@ impl State {
         let json = |value: Value| Some(Reply::Json(value.to_string()));
         if let Some((_, rest)) = path.split_once(DEVICE) {
             return self.stored_device(method, rest, &body);
+        }
+        if self.trouble.expired && !path.ends_with("/versions") {
+            return Some(Reply::Status(
+                401,
+                r#"{"errcode":"M_UNKNOWN_TOKEN","error":"-","soft_logout":false}"#.to_owned(),
+            ));
+        }
+        if path == "/_matrix/client/versions" {
+            return json(json!({
+                "versions": ["v1.11"],
+                "unstable_features": { "org.matrix.simplified_msc3575": true },
+            }));
+        }
+        if path.ends_with("/login") {
+            if method == "GET" {
+                return json(json!({ "flows": [{ "type": "m.login.password" }] }));
+            }
+            return json(json!({
+                "user_id": fake::ME,
+                "device_id": APP,
+                "access_token": "token",
+            }));
+        }
+        if path.contains("msc3575") {
+            return Some(self.app_syncs(request, &body));
         }
         if let Some((_, kind)) = path.rsplit_once("/account_data/") {
             let silent = self.trouble.silent_secret
@@ -194,6 +229,9 @@ impl State {
             }
             return json(json!({ "one_time_key_counts": { "signed_curve25519": 50 } }));
         }
+        if path.ends_with("/keys/device_signing/upload") && self.trouble.no_identity {
+            return Some(refused());
+        }
         if path.ends_with("/keys/device_signing/upload") {
             for name in ["master_key", "self_signing_key", "user_signing_key"] {
                 if body[name].is_object() {
@@ -237,6 +275,9 @@ impl State {
         }
         if path.ends_with("/keys/query") {
             self.queries += 1;
+            if self.trouble.no_keys {
+                return Some(refused());
+            }
             if let Some(before) = &self.before
                 && self.trouble.old_keys > 0
             {
@@ -270,6 +311,33 @@ impl State {
             return json(json!({ "count": self.backed_up.len(), "etag": "1" }));
         }
         None
+    }
+
+    /// The sync of a whole app: its encryption is told each time to look at the account's
+    /// keys again.
+    fn app_syncs(&mut self, request: &fake::Request, body: &Value) -> Reply {
+        self.syncs += 1;
+        let mut answer = json!({ "pos": self.syncs.to_string(), "lists": {}, "rooms": {} });
+        if body["conn_id"] == "encryption" {
+            answer["extensions"] = json!({
+                "to_device": { "next_batch": self.syncs.to_string(), "events": [] },
+                "e2ee": {
+                    "device_lists": { "changed": [fake::ME] },
+                    "device_one_time_keys_count": { "signed_curve25519": 50 },
+                },
+            });
+        } else {
+            let events = self.account.iter();
+            let events: Vec<Value> = events
+                .map(|(kind, content)| json!({ "type": kind, "content": content }))
+                .collect();
+            answer["extensions"] = json!({ "account_data": { "global": events } });
+        }
+        if request.query.contains("pos=") {
+            Reply::Late(answer.to_string())
+        } else {
+            Reply::Json(answer.to_string())
+        }
     }
 
     fn stored_device(&mut self, method: &str, rest: &str, body: &Value) -> Option<Reply> {
@@ -460,6 +528,16 @@ impl House {
             .iter()
             .filter(|request| request.path.contains(DEVICE) || request.path.ends_with(SECRET))
             .count()
+    }
+
+    /// How many syncs of a whole app it answered.
+    pub fn syncs(&self) -> usize {
+        self.state().syncs
+    }
+
+    /// Every request there was.
+    pub fn requests(&self) -> usize {
+        self.server.requests().len()
     }
 
     /// How often it was given signatures, and how often it was asked for the account's keys.
