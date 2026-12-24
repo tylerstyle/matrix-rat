@@ -130,6 +130,113 @@ async fn told_in_the_middle(
     (next, events)
 }
 
+/// A server that takes its time to let `fake::ME` in, as the device `NEW`.
+async fn slow_server() -> fake::Server {
+    fake::Server::answering(
+        json!({}),
+        Box::new(|request| {
+            (request.method == "POST" && request.path.ends_with("/v3/login")).then(|| {
+                let session = json!({
+                    "user_id": fake::ME,
+                    "access_token": "token",
+                    "device_id": "NEW",
+                });
+                Reply::Late(session.to_string())
+            })
+        }),
+    )
+    .await
+}
+
+fn was_asked(server: &fake::Server, what: &str) -> bool {
+    let path = format!("/_matrix/client/v3/{what}");
+    let asked = server.requests();
+    asked
+        .iter()
+        .any(|request| request.method == "POST" && request.path == path)
+}
+
+/// Ends once the server was asked for `what` (`login`, `logout`).
+async fn asked(server: &fake::Server, what: &str) {
+    let waiting = async {
+        while !was_asked(server, what) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(LONG, waiting)
+        .await
+        .unwrap_or_else(|_| panic!("the server was never asked for {what}"));
+}
+
+/// Found on a phone: Esc right after the password was sent left a session without keys
+/// among the account's, "Sign out any you do not recognise".
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_stopped_while_its_answer_is_on_its_way_is_logged_out_again() {
+    let server = slow_server().await;
+    let paths = temp_paths("stop-sent");
+    let (mut worker, commands, _events) = worker(&paths);
+    let mut waiting = pin!(worker.wait_for_login(None, None, None, Some(password_login(&server))));
+    tokio::select! {
+        _ = &mut waiting => panic!("the login ended by itself"),
+        () = asked(&server, "login") => {}
+    }
+    commands.send(MatrixCmd::CancelLogin).unwrap();
+    tokio::select! {
+        _ = &mut waiting => panic!("the worker no longer waits for a login"),
+        () = asked(&server, "logout") => {}
+    }
+    assert!(!paths.store_dir().exists());
+    remove(&paths);
+}
+
+/// A login again as `NEW`, not saved in the end, for a session that was `renewed`'s:
+/// whether the server is asked to log it out.
+async fn logged_out_when_not_saved(renewed: Option<(&str, &str)>) -> bool {
+    let server = server().await;
+    let client = Client::builder()
+        .homeserver_url(&server.url)
+        .build()
+        .await
+        .unwrap();
+    let saving = Saving::default();
+    let login = client.matrix_auth().login_username("alice", "alicepass");
+    saving.ask(&client, renewed, login.send()).await.unwrap();
+    assert!(!was_asked(&server, "logout"), "logged out while under way");
+    drop(saving);
+    if renewed == Some((fake::ME, "NEW")) {
+        // Long enough for the others.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    } else {
+        asked(&server, "logout").await;
+    }
+    was_asked(&server, "logout")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_not_saved_is_logged_out_but_never_the_device_that_is_renewed() {
+    assert!(logged_out_when_not_saved(None).await);
+    assert!(logged_out_when_not_saved(Some((fake::ME, "OLD"))).await);
+    assert!(logged_out_when_not_saved(Some(("@bob:localhost", "NEW"))).await);
+    // Logging this one out would delete the device, and its keys with it.
+    assert!(!logged_out_when_not_saved(Some((fake::ME, "NEW"))).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_that_is_saved_is_not_logged_out() {
+    let server = server().await;
+    let paths = temp_paths("saved-stays");
+    let (mut worker, _commands, _events) = worker(&paths);
+    let login = worker.wait_for_login(None, None, None, Some(password_login(&server)));
+    let next = tokio::time::timeout(LONG, login).await.unwrap();
+    let Some(LoginNext::Session(active, _)) = next else {
+        panic!("no session came of the login");
+    };
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!was_asked(&server, "logout"));
+    end(&paths, *active).await;
+    remove(&paths);
+}
+
 const FILE: SecretStoreMode = SecretStoreMode::File;
 const KEYRING: SecretStoreMode = SecretStoreMode::Keyring;
 

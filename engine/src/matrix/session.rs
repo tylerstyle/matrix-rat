@@ -2238,12 +2238,13 @@ pub(super) async fn login_password_tracked(
         bail!("homeserver, username and password are all needed");
     }
     let client = discover_memory_client(homeserver.trim()).await?;
-    client
+    let login = client
         .matrix_auth()
         .login_username(username.trim(), password)
         .initial_device_display_name(DEVICE_NAME)
-        .request_refresh_token()
-        .send()
+        .request_refresh_token();
+    saving
+        .ask(&client, None, login.send())
         .await
         .map_err(|err| anyhow!("login was refused: {err}"))?;
     commit_fresh_session_tracked(
@@ -2300,13 +2301,15 @@ pub(super) async fn reauth_password_tracked(
         bail!("a password is needed");
     }
     let client = discover_memory_client(&target.homeserver).await?;
-    client
+    let login = client
         .matrix_auth()
         .login_username(&target.user_id, password)
         .device_id(&target.device_id)
         .initial_device_display_name(DEVICE_NAME)
-        .request_refresh_token()
-        .send()
+        .request_refresh_token();
+    let renewed = (target.user_id.as_str(), target.device_id.as_str());
+    saving
+        .ask(&client, Some(renewed), login.send())
         .await
         .map_err(|err| anyhow!("login was refused: {err}"))?;
     finish_reauth_tracked(
