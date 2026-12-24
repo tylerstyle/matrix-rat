@@ -1569,12 +1569,13 @@ pub async fn login_password(
     }
     let local = local()?;
     let client = memory_client(homeserver.trim()).await?;
-    client
+    let login = client
         .matrix_auth()
         .login_username(username.trim(), password)
         .initial_device_display_name(DEVICE_NAME)
-        .request_refresh_token()
-        .send()
+        .request_refresh_token();
+    saving
+        .ask(&client, None, login.send())
         .await
         .map_err(|err| refused(&err))?;
     let new = NewSession::of_password_login(&client, Some(homeserver))?;
@@ -1601,13 +1602,15 @@ pub async fn reauth_password(
     }
     let local = local()?;
     let client = memory_client(&target.homeserver).await?;
-    client
+    let login = client
         .matrix_auth()
         .login_username(&target.user_id, password)
         .device_id(&target.device_id)
         .initial_device_display_name(DEVICE_NAME)
-        .request_refresh_token()
-        .send()
+        .request_refresh_token();
+    let renewed = (target.user_id.as_str(), target.device_id.as_str());
+    saving
+        .ask(&client, Some(renewed), login.send())
         .await
         .map_err(|err| refused(&err))?;
     let new = NewSession::of_password_login(&client, None)?;
