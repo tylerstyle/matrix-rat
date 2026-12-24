@@ -297,7 +297,8 @@ const workerLog = [];
 // SMOKE_ONLY=<part>: only that part (plain, leftovers, demo, touch, keybar, viewport,
 // field, kb, doctor, framed, scheme, session, leftovers-live, avatars, decode, playback,
 // video-poster, send-memory, big-upload, picture-metadata, video, emoji-web, voice, links, files, push, worker,
-// olm-unwedge, crash-note; opt-in crash-note-panic with --features test-crash-hook).
+// olm-unwedge, crash-note, browser-crash-safety, session-end; opt-in crash-note-panic with
+// --features test-crash-hook).
 const only = process.env.SMOKE_ONLY || null;
 const part = (name) => {
   const on = !only || only === name;
@@ -21046,6 +21047,180 @@ if (part("browser-crash-safety")) {
       await noLockA.close().catch(() => {});
     }
   }
+}
+
+// --- 9. The session after a freeze -------------------------------------------------
+// Tokens refreshed while the page was frozen are in the record once it runs again.
+if (sessionUrl && part("session-end")) {
+  const homeserver = new URL(sessionUrl).origin;
+  const openRoom = async (page, name, marker) => {
+    await page.key("k", "KeyK", 75, 2);
+    await page.type(name.toLowerCase());
+    if (await page.waitText(name, 30000)) await page.key("Enter", "Enter", 13);
+    return page.waitText(marker, 30000);
+  };
+  const linesWith = (text) => consoleLines.filter((line) => line.includes(text)).length;
+
+  const tabA = await Page.open("end-a", null);
+  let spacer = null;
+  let token = "";
+  let roomId = "";
+  try {
+    // The test server gives a password login no refresh token: the page's own fetch adds
+    // one, says once that the access token ran out, and answers the refresh when the page
+    // wakes, before the app can have its worker lock again.
+    await tabA.cmd("Page.addScriptToEvaluateOnNewDocument", {
+      source: `(() => {
+        const st = window.__endTokens = { arm: false, access: null, refused: 0, asked: 0, answered: 0, go: null, slowLock: false };
+        const answer = (url, status, body) => {
+          const res = new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+          Object.defineProperty(res, "url", { value: url });
+          return res;
+        };
+        const origFetch = window.fetch;
+        window.fetch = async function (input, init) {
+          const url = typeof input === "string" ? input : (input && input.url) || "";
+          const method = String((init && init.method) || (input && input.method) || "GET").toUpperCase();
+          if (method === "POST" && url.endsWith("/v3/login")) {
+            const res = await origFetch.apply(this, arguments);
+            const body = await res.json();
+            if (body.access_token) {
+              st.access = body.access_token;
+              body.refresh_token = "smoke-refresh-one";
+            }
+            return answer(url, res.status, body);
+          }
+          if (st.arm && method === "PUT" && url.includes("/send/")) {
+            st.arm = false;
+            st.refused += 1;
+            return answer(url, 401, { errcode: "M_UNKNOWN_TOKEN", error: "expired", soft_logout: true });
+          }
+          if (method === "POST" && url.endsWith("/v3/refresh")) {
+            st.asked += 1;
+            await new Promise((go) => { st.go = go; });
+            st.answered += 1;
+            return answer(url, 200, { access_token: st.access, refresh_token: "smoke-refresh-two" });
+          }
+          return origFetch.apply(this, arguments);
+        };
+        document.addEventListener("resume", () => {
+          if (!st.go) return;
+          st.slowLock = true;
+          st.go();
+          st.go = null;
+        }, true);
+        const origRequest = LockManager.prototype.request;
+        LockManager.prototype.request = function (name) {
+          if (name !== "mr.worker" || !st.slowLock) return origRequest.apply(this, arguments);
+          st.slowLock = false;
+          return new Promise((done) => setTimeout(done, 500)).then(() => origRequest.apply(this, arguments));
+        };
+      })()`,
+    });
+    await tabA.navigate(sessionUrl);
+    await tabA.waitText("Log in to Matrix", 60000);
+    secret("bobpass", "smoke-refresh-one", "smoke-refresh-two");
+    await tabA.clearField();
+    await tabA.type(homeserver);
+    await tabA.key("Tab", "Tab", 9);
+    await tabA.type("bob");
+    await tabA.key("Tab", "Tab", 9);
+    await tabA.type("bobpass");
+    await tabA.key("Enter", "Enter", 13);
+    const loggedIn = (await tabA.waitFor((t) => isSyncedScreen(t), "the session-end login", 60000)) &&
+      (await afterLogin(tabA, "bob"));
+    const record = await tabA.eval("JSON.parse(localStorage.getItem('mr.session'))");
+    if (record) {
+      secret(record.store, record.tokens?.access);
+      secrets.push(record.user, record.device);
+      token = record.tokens?.access ?? "";
+    }
+    const roomName = `End ${Date.now() % 100000}`;
+    const marker = `end-known-message-${Date.now()}`;
+    secret(marker);
+    const api = (method, path, body) => fetch(`${homeserver}/_matrix/client/v3/${path}`, {
+      method,
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(10000),
+    });
+    const created = await api("POST", "createRoom", { name: roomName, preset: "private_chat" });
+    roomId = created.ok ? (await created.json()).room_id : "";
+    await api("PUT", `rooms/${encodeURIComponent(roomId)}/send/m.room.message/end_${Date.now()}`,
+      { msgtype: "m.text", body: marker });
+    const roomOpen = await openRoom(tabA, roomName, marker);
+
+    // 9a. A message is refused for a token that ran out, the refresh is under way, and
+    //     the page freezes; the answer comes as it wakes.
+    const refreshOf = (page) => page.eval("JSON.parse(localStorage.getItem('mr.session') || '{}').tokens?.refresh ?? null");
+    const refreshBefore = await refreshOf(tabA);
+    await tabA.key("3", "Digit3", 51, 1); // Alt-3 focus composer
+    await sleep(100);
+    await tabA.type("a message with an old token");
+    await tabA.eval("window.__endTokens.arm = true");
+    await tabA.key("Enter", "Enter", 13);
+    let refreshing = false;
+    for (let i = 0; i < 100 && !refreshing; i++) {
+      await sleep(100);
+      refreshing = await tabA.eval("window.__endTokens.go !== null");
+    }
+    const frozenBefore = linesWith("page frozen: paused sync and released worker lock");
+    const resumedBefore = linesWith("page resumed: re-acquired worker lock and resumed sync");
+    await tabA.cmd("Emulation.setFocusEmulationEnabled", { enabled: false });
+    spacer = await Page.open("end-spacer", "about:blank", 1280, 800, "dark", tabA.browserContextId, false);
+    await sleep(200);
+    await tabA.cmd("Page.setWebLifecycleState", { state: "frozen" });
+    await sleep(500);
+    await tabA.cmd("Page.setWebLifecycleState", { state: "active" });
+    let resumed = false;
+    for (let i = 0; i < 100 && !resumed; i++) {
+      await sleep(100);
+      resumed = linesWith("page resumed: re-acquired worker lock and resumed sync") > resumedBefore;
+    }
+    let refreshAfter = null;
+    // Well inside the 30 s after which a save that failed is tried again.
+    for (let i = 0; i < 50 && refreshAfter !== "smoke-refresh-two"; i++) {
+      await sleep(100);
+      refreshAfter = await refreshOf(tabA);
+    }
+    const tokens = await tabA.eval("(({ refused, asked, answered }) => ({ refused, asked, answered }))(window.__endTokens)");
+    ok("session-end: tokens refreshed while the page was frozen are in the record once it runs again",
+      loggedIn && roomOpen && refreshBefore === "smoke-refresh-one" && refreshing &&
+        linesWith("page frozen: paused sync and released worker lock") > frozenBefore && resumed &&
+        tokens.answered === 1 && refreshAfter === "smoke-refresh-two",
+      JSON.stringify({ loggedIn, roomOpen, refreshing, resumed, ...tokens,
+        before: refreshBefore === "smoke-refresh-one", after: refreshAfter === "smoke-refresh-two" }));
+  } finally {
+    if (spacer) await spacer.close().catch(() => {});
+    await tabA.close().catch(() => {});
+    if (token) {
+      // The app's own logout ended this token when all went well: a login of its own then.
+      const login = await fetch(`${homeserver}/_matrix/client/v3/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ type: "m.login.password", identifier: { type: "m.id.user", user: "bob" },
+          password: "bobpass", initial_device_display_name: "smoke session-end cleanup" }),
+        signal: AbortSignal.timeout(10000),
+      }).then((res) => res.json()).catch(() => null);
+      for (const old of [token, login?.access_token]) {
+        if (!old) continue;
+        secret(old);
+        const post = (path) => fetch(`${homeserver}/_matrix/client/v3/${path}`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${old}`, "Content-Type": "application/json" },
+          body: "{}",
+          signal: AbortSignal.timeout(10000),
+        }).catch(() => {});
+        if (old !== token && roomId) {
+          await post(`rooms/${encodeURIComponent(roomId)}/leave`);
+          await post(`rooms/${encodeURIComponent(roomId)}/forget`);
+        }
+        await post("logout");
+      }
+    }
+  }
+} else if (part("session-end")) {
+  info("session-end needs a session page URL: skipped");
 }
 
 // --- The console -----------------------------------------------------------------
