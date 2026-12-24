@@ -604,7 +604,6 @@ mod tests {
         at(&mut app, bobs_button);
         assert!(identity_commands(&mut commands).is_empty());
         some_time_later(&mut app);
-        key(&mut app, KeyCode::Down);
         key(&mut app, KeyCode::Enter);
         assert_eq!(asked_for(&mut commands).1, DAVE);
         at(&mut app, bobs_button);
