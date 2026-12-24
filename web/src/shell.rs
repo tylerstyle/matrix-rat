@@ -465,7 +465,7 @@ impl Effects {
         Self {
             requests: app.take_os_requests(),
             notices,
-            open_room: app.open_room_id().map(str::to_owned),
+            open_room: app.room_to_remember().map(str::to_owned),
             copy: app.take_pending_copy(),
             title: None,
             badge: None,

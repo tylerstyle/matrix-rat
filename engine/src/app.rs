@@ -16,6 +16,7 @@ mod emoji_browser;
 mod emotes;
 mod external_editor;
 mod files;
+mod first_room;
 mod fs_query;
 mod gallery;
 pub mod global_search;
@@ -822,6 +823,9 @@ pub struct App {
     next_gen: u64,
     /// The open room was picked by the app, not by the user.
     auto_opened: bool,
+    /// Since when the first room the app picked is open, while the topmost one may still
+    /// take its place (see `first_room`).
+    first_room: Option<Instant>,
     /// The room to pick with the first list of rooms, if it is in it (see
     /// `set_reopen_room`).
     reopen_room: Option<String>,
@@ -1490,6 +1494,7 @@ impl App {
             generation: 0,
             next_gen: 0,
             auto_opened: true,
+            first_room: None,
             reopen_room: None,
             chat_closed: false,
             esc_closes_chat: true,
@@ -3717,6 +3722,8 @@ impl App {
         // A jump to a message that is still on its way would take the view
         // somewhere else afterwards.
         self.cancel_pending_jump();
+        // Also if it is the room the app opened by itself: it is wanted now.
+        self.keep_first_room();
         match self.modal {
             Some(Modal::Search(_)) => self.close_search(),
             Some(Modal::GlobalSearch(_)) => self.close_global_search(),
@@ -5483,8 +5490,9 @@ impl App {
             return;
         }
         // Where the "new" line goes is read from the room's first messages after
-        // opening it; a receipt sent before that would move what it is read from.
-        if self.unread_line_pending() {
+        // opening it; a receipt sent before that would move what it is read from. And a
+        // room the app may still change for another was not chosen to be read.
+        if self.unread_line_pending() || self.first_room_may_change() {
             return;
         }
         let newest = self.messages().iter().rev().find_map(|m| match &m.item {
@@ -7334,6 +7342,7 @@ impl App {
             MatrixEvent::CaughtUp => {
                 self.caught_up = true;
                 self.unread.caught_up();
+                self.follow_first_room();
             }
             MatrixEvent::SyncTrouble(trouble) => self.sync_trouble = Some(trouble),
             MatrixEvent::Sync(status) => {
@@ -7365,6 +7374,7 @@ impl App {
                 self.open_pending_room();
                 self.search_check_room();
                 self.maybe_open_startup_target();
+                self.follow_first_room();
                 self.tell_interrupted_uploads();
             }
             // News of a session that has ended must not ask the next one for its key.
@@ -8032,6 +8042,9 @@ impl App {
                     .or_else(|| self.rooms.iter().position(|room| !room.is_pending()))
                     .unwrap_or(0);
                 reopened = again;
+                if open_id.is_none() {
+                    self.first_room_opened(again.is_some());
+                }
                 self.timeline = TimelineState::default();
                 if matches!(self.compose_mode, ComposeMode::Edit(_)) {
                     self.end_edit();
@@ -8152,6 +8165,7 @@ impl App {
 
     pub fn on_event(&mut self, event: InputEvent) {
         self.typing_from = Some(self.composer_mark());
+        self.first_room_used(&event);
         match event {
             InputEvent::Key(key) if key.kind != KeyEventKind::Release => {
                 self.on_key(key);
@@ -9623,6 +9637,7 @@ impl App {
         self.release_count_notices(COUNT_NOTICE_WAIT);
         self.save_idle_draft(drafts::IDLE);
         self.settle_unread_line();
+        self.first_room_tick();
         let toast_limit = if self.toast_truncated {
             TOAST_TRUNCATED_TIME
         } else {
