@@ -16,8 +16,8 @@ standalone license file). Upstream `[dev-dependencies]` (`assert_matches`, `stra
     `4_096` nodes, depth `128`, `128 KiB` output).
   - Adds `Html::parse_with_limits`, `Html::limits_exceeded`, and `sanitize_html_with_limits`;
     `Html::parse`, `sanitize_html`, and `remove_html_reply_fallback` delegate to `Limits::DEFAULT`.
-  - Rejects inputs over `max_input_bytes` or any single start/end tag carrying more than
-    `max_attributes` attributes (linear quote-aware pre-scan) before parsing.
+  - Rejects inputs over `max_input_bytes` or any possible start/end tag carrying more than
+    `max_attributes` attributes (linear multi-state quote-aware pre-scan) before parsing.
   - Feeds input to `html5ever` in UTF-8-aligned slices split at `>` (up to 512 bytes) and checks
     the shared `exceeded` flag after each slice (and after `finish()`).
   - Tracks node count and per-node DOM depth in `TreeSink`, updating subtree depths iteratively.

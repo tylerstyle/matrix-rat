@@ -1532,6 +1532,12 @@ mod tests {
         let too_many_attrs = Html::parse_with_limits(r#"<a a="1" b="2" c="3">x</a>"#, attr_cap);
         assert!(too_many_attrs.limits_exceeded());
         assert_eq!(too_many_attrs.to_string(), "");
+        let after_rawtext = Html::parse_with_limits(
+            r#"<title><x a="</title><a a="1" b="2" c="3">x</a>"#,
+            attr_cap,
+        );
+        assert!(after_rawtext.limits_exceeded());
+        assert_eq!(after_rawtext.to_string(), "");
         let multiword_attr = Html::parse_with_limits(
             r#"<a title="one two three four" href="https://example.org">x</a>"#,
             attr_cap,

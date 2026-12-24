@@ -307,165 +307,141 @@ impl Drop for Html {
     }
 }
 
-/// Linear quote-aware pre-scan that returns `true` if any start or end tag carries more
-/// than `max_attributes` attributes before `html5ever` tokenizes the input.
+/// Linear quote-aware pre-scan that returns `true` if any possible start or end tag
+/// carries more than `max_attributes` attributes before `html5ever` tokenizes the input.
+///
+/// Tracks the maximum attribute count across all inside-tag tokenizer states simultaneously
+/// and starts a new candidate at every `<`, so rawtext/RCDATA elements, bogus comments,
+/// declarations, and CDATA sections cannot desynchronize the scan from `html5ever`.
 fn exceeds_tag_attribute_limit(input: &str, max_attributes: usize) -> bool {
-    #[derive(Clone, Copy)]
-    enum State {
-        Data,
-        TagName,
-        BeforeAttrName,
-        AttrName,
-        AfterAttrName,
-        BeforeAttrValue,
-        AttrValueDoubleQuoted,
-        AttrValueSingleQuoted,
-        AttrValueUnquoted,
-    }
+    const TAG_OPEN: usize = 0;
+    const END_TAG_OPEN: usize = 1;
+    const TAG_NAME: usize = 2;
+    const BEFORE_ATTR_NAME: usize = 3;
+    const ATTR_NAME: usize = 4;
+    const AFTER_ATTR_NAME: usize = 5;
+    const BEFORE_ATTR_VALUE: usize = 6;
+    const ATTR_VALUE_DOUBLE: usize = 7;
+    const ATTR_VALUE_SINGLE: usize = 8;
+    const ATTR_VALUE_UNQUOTED: usize = 9;
+    const NUM_STATES: usize = 10;
 
     const fn is_html_space(b: u8) -> bool {
         matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0C)
     }
 
-    let bytes = input.as_bytes();
-    let mut i = 0usize;
-    let mut state = State::Data;
-    let mut attrs = 0usize;
+    fn merge(next: &mut [Option<usize>; NUM_STATES], state: usize, count: usize) {
+        next[state] = Some(next[state].map_or(count, |old| old.max(count)));
+    }
 
-    while i < bytes.len() {
-        let b = bytes[i];
-        match state {
-            State::Data => {
-                if b == b'<' {
-                    if bytes.get(i + 1..i + 4) == Some(b"!--") {
-                        // HTML comments close at `<!-->`, `<!--->`, `-->`, or `--!>`.
-                        if bytes.get(i + 4) == Some(&b'>') {
-                            i += 5;
-                            continue;
-                        }
-                        if bytes.get(i + 4..i + 6) == Some(b"->") {
-                            i += 6;
-                            continue;
-                        }
-                        i += 4;
-                        let mut closed = false;
-                        while i < bytes.len() {
-                            if bytes.get(i..i + 3) == Some(b"-->") {
-                                i += 3;
-                                closed = true;
-                                break;
-                            }
-                            if bytes.get(i..i + 4) == Some(b"--!>") {
-                                i += 4;
-                                closed = true;
-                                break;
-                            }
-                            i += 1;
-                        }
-                        if !closed {
-                            break;
-                        }
-                        continue;
-                    }
-                    let next = bytes.get(i + 1).copied();
-                    if next.is_some_and(|c| c.is_ascii_alphabetic()) {
-                        state = State::TagName;
-                        attrs = 0;
-                        i += 2;
-                        continue;
-                    }
-                    if next == Some(b'/')
-                        && bytes.get(i + 2).copied().is_some_and(|c| c.is_ascii_alphabetic())
-                    {
-                        state = State::TagName;
-                        attrs = 0;
-                        i += 3;
-                        continue;
-                    }
-                }
-                i += 1;
-            }
-            State::TagName => {
-                if b == b'>' {
-                    state = State::Data;
-                } else if is_html_space(b) || b == b'/' {
-                    state = State::BeforeAttrName;
-                }
-                i += 1;
-            }
-            State::BeforeAttrName => {
-                if b == b'>' {
-                    state = State::Data;
-                } else if !is_html_space(b) && b != b'/' {
-                    attrs = attrs.saturating_add(1);
-                    if attrs > max_attributes {
-                        return true;
-                    }
-                    state = State::AttrName;
-                }
-                i += 1;
-            }
-            State::AttrName => {
-                if b == b'>' {
-                    state = State::Data;
-                } else if b == b'=' {
-                    state = State::BeforeAttrValue;
-                } else if b == b'/' {
-                    state = State::BeforeAttrName;
-                } else if is_html_space(b) {
-                    state = State::AfterAttrName;
-                }
-                i += 1;
-            }
-            State::AfterAttrName => {
-                if b == b'>' {
-                    state = State::Data;
-                } else if b == b'=' {
-                    state = State::BeforeAttrValue;
-                } else if b == b'/' {
-                    state = State::BeforeAttrName;
-                } else if !is_html_space(b) {
-                    attrs = attrs.saturating_add(1);
-                    if attrs > max_attributes {
-                        return true;
-                    }
-                    state = State::AttrName;
-                }
-                i += 1;
-            }
-            State::BeforeAttrValue => {
-                if b == b'>' {
-                    state = State::Data;
-                } else if b == b'"' {
-                    state = State::AttrValueDoubleQuoted;
-                } else if b == b'\'' {
-                    state = State::AttrValueSingleQuoted;
-                } else if !is_html_space(b) {
-                    state = State::AttrValueUnquoted;
-                }
-                i += 1;
-            }
-            State::AttrValueDoubleQuoted => {
-                if b == b'"' {
-                    state = State::BeforeAttrName;
-                }
-                i += 1;
-            }
-            State::AttrValueSingleQuoted => {
-                if b == b'\'' {
-                    state = State::BeforeAttrName;
-                }
-                i += 1;
-            }
-            State::AttrValueUnquoted => {
-                if b == b'>' {
-                    state = State::Data;
-                } else if is_html_space(b) {
-                    state = State::BeforeAttrName;
-                }
-                i += 1;
+    let mut cur = [None; NUM_STATES];
+
+    for &b in input.as_bytes() {
+        let mut next = [None; NUM_STATES];
+        if b == b'<' {
+            merge(&mut next, TAG_OPEN, 0);
+        }
+
+        if cur[TAG_OPEN].is_some() {
+            if b == b'/' {
+                merge(&mut next, END_TAG_OPEN, 0);
+            } else if b.is_ascii_alphabetic() {
+                merge(&mut next, TAG_NAME, 0);
             }
         }
+        if cur[END_TAG_OPEN].is_some() && b.is_ascii_alphabetic() {
+            merge(&mut next, TAG_NAME, 0);
+        }
+        if let Some(count) = cur[TAG_NAME] {
+            if b == b'>' {
+                // Tag ended cleanly.
+            } else if is_html_space(b) || b == b'/' {
+                merge(&mut next, BEFORE_ATTR_NAME, count);
+            } else {
+                merge(&mut next, TAG_NAME, count);
+            }
+        }
+        if let Some(count) = cur[BEFORE_ATTR_NAME] {
+            if b == b'>' {
+                // Tag ended cleanly.
+            } else if is_html_space(b) || b == b'/' {
+                merge(&mut next, BEFORE_ATTR_NAME, count);
+            } else {
+                let c = count.saturating_add(1);
+                if c > max_attributes {
+                    return true;
+                }
+                merge(&mut next, ATTR_NAME, c);
+            }
+        }
+        if let Some(count) = cur[ATTR_NAME] {
+            if b == b'>' {
+                // Tag ended cleanly.
+            } else if b == b'=' {
+                merge(&mut next, BEFORE_ATTR_VALUE, count);
+            } else if b == b'/' {
+                merge(&mut next, BEFORE_ATTR_NAME, count);
+            } else if is_html_space(b) {
+                merge(&mut next, AFTER_ATTR_NAME, count);
+            } else {
+                merge(&mut next, ATTR_NAME, count);
+            }
+        }
+        if let Some(count) = cur[AFTER_ATTR_NAME] {
+            if b == b'>' {
+                // Tag ended cleanly.
+            } else if b == b'=' {
+                merge(&mut next, BEFORE_ATTR_VALUE, count);
+            } else if b == b'/' {
+                merge(&mut next, BEFORE_ATTR_NAME, count);
+            } else if is_html_space(b) {
+                merge(&mut next, AFTER_ATTR_NAME, count);
+            } else {
+                let c = count.saturating_add(1);
+                if c > max_attributes {
+                    return true;
+                }
+                merge(&mut next, ATTR_NAME, c);
+            }
+        }
+        if let Some(count) = cur[BEFORE_ATTR_VALUE] {
+            if b == b'>' {
+                // Tag ended cleanly.
+            } else if b == b'"' {
+                merge(&mut next, ATTR_VALUE_DOUBLE, count);
+            } else if b == b'\'' {
+                merge(&mut next, ATTR_VALUE_SINGLE, count);
+            } else if is_html_space(b) {
+                merge(&mut next, BEFORE_ATTR_VALUE, count);
+            } else {
+                merge(&mut next, ATTR_VALUE_UNQUOTED, count);
+            }
+        }
+        if let Some(count) = cur[ATTR_VALUE_DOUBLE] {
+            if b == b'"' {
+                merge(&mut next, BEFORE_ATTR_NAME, count);
+            } else {
+                merge(&mut next, ATTR_VALUE_DOUBLE, count);
+            }
+        }
+        if let Some(count) = cur[ATTR_VALUE_SINGLE] {
+            if b == b'\'' {
+                merge(&mut next, BEFORE_ATTR_NAME, count);
+            } else {
+                merge(&mut next, ATTR_VALUE_SINGLE, count);
+            }
+        }
+        if let Some(count) = cur[ATTR_VALUE_UNQUOTED] {
+            if b == b'>' {
+                // Tag ended cleanly.
+            } else if is_html_space(b) {
+                merge(&mut next, BEFORE_ATTR_NAME, count);
+            } else {
+                merge(&mut next, ATTR_VALUE_UNQUOTED, count);
+            }
+        }
+
+        cur = next;
     }
     false
 }
@@ -1093,10 +1069,14 @@ mod tests {
         let unquoted = "<a href=https://example.org/a/b/c/d title='a b c d' rel=nofollow>x</a>";
         assert!(!Html::parse_with_limits(unquoted, limits).limits_exceeded());
 
-        // Comments containing many words do not count, but tags after abrupt/normal comment ends do.
-        let in_comment = "<!-- <div a b c d e f> --><b>ok</b>";
+        // Tag-like text inside a quoted value or comment stays accepted when below the cap.
+        let tag_in_quote = r#"<a title="see <x p q> here" href="https://example.org">x</a>"#;
+        assert!(!Html::parse_with_limits(tag_in_quote, limits).limits_exceeded());
+        let in_comment = "<!-- <div a b> --><b>ok</b>";
         assert!(!Html::parse_with_limits(in_comment, limits).limits_exceeded());
 
+        // Over-limit tags are caught even after unclosed quotes inside rawtext/RCDATA
+        // elements, bogus comments, declarations, or CDATA sections.
         for over in [
             r#"<div a="1" b="2" c="3" d="4">x</div>"#,
             r#"<div a="1"b="2"c="3"d="4">x</div>"#,
@@ -1106,6 +1086,19 @@ mod tests {
             "<!--><div a b c d>x</div>",
             "<!---><div a b c d>x</div>",
             "<!-- c --!><div a b c d>x</div>",
+            r#"<title><x a="</title><div a b c d>x</div>"#,
+            r#"<textarea><x a="</textarea><div a b c d>x</div>"#,
+            r#"<style><x a="</style><div a b c d>x</div>"#,
+            r#"<script><x a="</script><div a b c d>x</div>"#,
+            r#"<xmp><x a="</xmp><div a b c d>x</div>"#,
+            r#"<iframe><x a="</iframe><div a b c d>x</div>"#,
+            r#"<noembed><x a="</noembed><div a b c d>x</div>"#,
+            r#"<noframes><x a="</noframes><div a b c d>x</div>"#,
+            r#"<plaintext><x a="<div a b c d>x</div>"#,
+            r#"<!bogus <x a="><div a b c d>x</div>"#,
+            r#"<?pi <x a="><div a b c d>x</div>"#,
+            r#"</1 <x a="><div a b c d>x</div>"#,
+            r#"<svg><![CDATA[<x a="]]><div a b c d>x</div></svg>"#,
         ] {
             let html = Html::parse_with_limits(over, limits);
             assert!(html.limits_exceeded(), "{over}");
