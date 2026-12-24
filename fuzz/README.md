@@ -51,11 +51,13 @@ and `-rss_limit_mb=2048` bounds the rest.
 
 `nightly.sh <seconds> [<at once>]` builds the targets once and runs them side by side, as
 many as there are cores to spare or `<at once>`; where that is fewer than all, they take
-turns and share the time. The time is that of the fuzzing: the build comes before it, and
-trying the found cases again after it. New cases land in `regressions/<target>/` as with
-`run.sh`, and at the end there is a line for each target and the list of what is new. It
-exits with 0 for a quiet night, 1 when something new was found, 3 when the build or a run
-failed, 2 for a usage error. Nothing starts it by itself.
+turns and share the time. Each may take up to 2 GB of memory (`-rss_limit_mb`), so give
+`<at once>` on a machine with little of it. The time is that of the fuzzing: the build comes
+before it, and trying the found cases again after it. New cases land in
+`regressions/<target>/` as with `run.sh`, and at the end there is a line for each target and
+the list of what is new. Every case also stays in `artifacts/<target>/` until that target
+runs next. It exits with 0 for a quiet night, 1 when something new was found, 3 when the
+build or a run failed, 2 for a usage error. Nothing starts it by itself.
 
 ## The targets
 

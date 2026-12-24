@@ -39,6 +39,10 @@ while [ $# -gt 0 ]; do
     *) target=$1; break ;;
   esac
 done
+if [ "$command" = build ] && [ -n "${STUB_BUILD_HANGS:-}" ]; then
+  echo $$ >"$STUB_BUILD_HANGS"
+  exec sleep 60
+fi
 [ "$command" = build ] && exit "${STUB_BUILD:-0}"
 [ "$command" = run ] || exit 91
 scenario="$STUB_SCENARIOS/$target"
@@ -323,10 +327,9 @@ class RunScript(unittest.TestCase):
                 self.assertEqual(self.nightly(*args).returncode, 2)
         self.assertEqual(self.calls_made(), [])
 
-    def test_a_night_that_is_stopped_stops_its_fuzzers(self) -> None:
-        self.scenario("alpha", 0)
-        (self.scenarios / "alpha" / "hangs").write_text("")
-        pid_file = self.scenarios / "alpha" / "pid"
+    def stopped_night(self, pid_file: Path, sent: signal.Signals) -> int:
+        """Sends the signal to a night as soon as what hangs under it has written down its
+        pid, and gives the night's exit status once that is gone."""
         night = subprocess.Popen(
             ["bash", str(self.fuzz / "nightly.sh"), "60", "2"],
             stdout=subprocess.DEVNULL,
@@ -338,17 +341,33 @@ class RunScript(unittest.TestCase):
                 if pid_file.exists() and pid_file.read_text().strip():
                     break
                 time.sleep(0.05)
-            fuzzer = int(pid_file.read_text())
-            night.send_signal(signal.SIGTERM)
-            self.assertEqual(night.wait(timeout=20), 143)
+            hanging = int(pid_file.read_text())
+            night.send_signal(sent)
+            status = night.wait(timeout=20)
         finally:
             night.kill()
             night.wait()
         for _ in range(100):
-            if not Path(f"/proc/{fuzzer}").exists():
+            if not Path(f"/proc/{hanging}").exists():
                 break
             time.sleep(0.05)
-        self.assertFalse(Path(f"/proc/{fuzzer}").exists(), "the fuzzer still runs")
+        self.assertFalse(Path(f"/proc/{hanging}").exists(), "it still runs")
+        return status
+
+    def test_a_night_that_is_stopped_stops_its_fuzzers(self) -> None:
+        self.scenario("alpha", 0)
+        (self.scenarios / "alpha" / "hangs").write_text("")
+        pid_file = self.scenarios / "alpha" / "pid"
+        self.assertEqual(self.stopped_night(pid_file, signal.SIGTERM), 143)
+
+    def test_a_night_that_is_stopped_while_it_builds_stops_the_build(self) -> None:
+        self.scenario("alpha", 0)
+        for sent, status in ((signal.SIGTERM, 143), (signal.SIGINT, 130)):
+            with self.subTest(sent=sent):
+                pid_file = self.scenarios / f"build-{status}"
+                with unittest.mock.patch.dict(os.environ, STUB_BUILD_HANGS=str(pid_file)):
+                    self.assertEqual(self.stopped_night(pid_file, sent), status)
+        self.assertEqual(self.calls_made(), [f"fuzz build {FLAGS}"] * 2)
 
 
 class AnimationSeeds(unittest.TestCase):

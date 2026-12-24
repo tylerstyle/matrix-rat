@@ -49,7 +49,9 @@ use crate::input::{
 };
 use crate::keybar::BarKey;
 use crate::keymap::{ACTIONS, Context, DEFAULT};
-use crate::manage::{Click as ManageClick, NewPopup, PermAction, SettingSubview, Stage};
+use crate::manage::{
+    Click as ManageClick, Confirm, NewPopup, PermAction, RoleChooser, SettingSubview, Stage,
+};
 use crate::matrix::{
     MatrixCmd, MatrixEvent, MatrixHandle, RecoveryStatus, Security, SpaceSummary, SyncStatus,
     VerifyStage, VerifyUpdate,
@@ -650,13 +652,16 @@ impl<'a> Run<'a> {
             && self.palette_can_open();
         // (One that opens a window with its question, as `/leave` sent with the mouse, is not
         // the button to press again.)
-        let before = self.app.modal.is_none() || asks_again(&self.app);
+        let open = self.app.modal.is_some();
+        let before = asks_again(&self.app);
         for kind in [MouseEventKind::Down(button), MouseEventKind::Up(button)] {
             self.input(mouse(kind, column, row));
         }
+        let now = asks_again(&self.app);
         if button == MouseButton::Left
-            && !before
-            && asks_again(&self.app)
+            && open
+            && now.is_some()
+            && now != before
             && let Some(button) = target
         {
             self.asked = Some(Asked {
@@ -819,6 +824,9 @@ impl<'a> Run<'a> {
     /// `Esc` until the main view is there.
     fn home(&mut self) -> Result<(), Broken> {
         self.say(format_args!("home by Esc"));
+        // Keys from here on: what the event before left out of sight comes back.
+        self.asked = None;
+        self.scrolled = false;
         for _ in 0..ESCAPES {
             if self.at_home() || stays_open(&self.app) {
                 return Ok(());
@@ -855,7 +863,7 @@ impl<'a> Run<'a> {
             }
         }
         if let Some(asked) = &self.asked
-            && asks_again(&self.app)
+            && asks_again(&self.app).is_some()
         {
             let now = self.app.hits.at(asked.column, asked.row);
             if now != Some(asked.button) {
@@ -1150,35 +1158,53 @@ fn manage(click: ManageClick) -> HitId {
     HitId::Do(Action::Manage(click))
 }
 
-/// Something in the open window was pressed once and asks to be pressed again.
-fn asks_again(app: &App) -> bool {
-    match &app.modal {
-        Some(Modal::Menu(menu)) => menu.armed.is_some(),
-        Some(Modal::Settings(menu)) => menu.confirm_logout,
-        Some(Modal::Keywords(popup)) => popup.confirm.is_some(),
-        Some(Modal::Saved(_)) => app.bookmarks.confirm.is_some(),
-        Some(Modal::UserInfo(popup)) => {
-            popup.confirm.is_some()
-                || popup
-                    .role_chooser
-                    .as_ref()
-                    .is_some_and(|chooser| chooser.confirm_last_admin)
+/// What was pressed once in the open window and asks to be pressed again: another of the
+/// same window is another question.
+#[derive(PartialEq, Eq)]
+enum Question {
+    /// An entry of a menu.
+    Entry(usize),
+    Logout,
+    /// A keyword or an address to take away.
+    Named(String),
+    /// A saved message, by its room and its event.
+    Saved(String, String),
+    /// A room's button, or one about a person.
+    Button(Confirm),
+    /// The role that the last admin would get.
+    LastAdmin(usize),
+}
+
+/// The question that is open now.
+fn asks_again(app: &App) -> Option<Question> {
+    let last_admin = |chooser: &Option<RoleChooser>| {
+        let chooser = chooser.as_ref().filter(|it| it.confirm_last_admin)?;
+        Some(Question::LastAdmin(chooser.selected))
+    };
+    match app.modal.as_ref()? {
+        Modal::Menu(menu) => menu.armed.map(Question::Entry),
+        Modal::Settings(menu) => menu.confirm_logout.then_some(Question::Logout),
+        Modal::Keywords(popup) => popup.confirm.clone().map(Question::Named),
+        Modal::Saved(_) => {
+            let ((room, event), _) = app.bookmarks.confirm.clone()?;
+            Some(Question::Saved(room, event))
         }
-        Some(Modal::RoomInfo(popup)) => {
-            popup.confirm.is_some()
-                || popup
-                    .role_chooser
-                    .as_ref()
-                    .is_some_and(|chooser| chooser.confirm_last_admin)
-                || matches!(
-                    &popup.setting_view,
-                    Some(SettingSubview::Addresses {
-                        confirm_delete: Some(_),
-                        ..
-                    })
-                )
+        Modal::UserInfo(popup) => {
+            let button = popup.confirm.clone().map(Question::Button);
+            button.or_else(|| last_admin(&popup.role_chooser))
         }
-        _ => false,
+        Modal::RoomInfo(popup) => {
+            if let Some(SettingSubview::Addresses {
+                confirm_delete: Some(address),
+                ..
+            }) = &popup.setting_view
+            {
+                return Some(Question::Named(address.clone()));
+            }
+            let button = popup.confirm.clone().map(Question::Button);
+            button.or_else(|| last_admin(&popup.role_chooser))
+        }
+        _ => None,
     }
 }
 
@@ -1555,6 +1581,70 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A run with this window open from its start, in the terminal at 80x24, and drawn.
+    fn with_window(name: &str) -> Run<'static> {
+        let mut run = Run::new(&[0, 4, 80 - 20, 24 - 6], KNOWN);
+        let windows = extra_sweep_fixtures();
+        let window = windows.iter().find(|window| window.name == name).unwrap();
+        (window.setup)(&mut run.app);
+        run.draw();
+        run
+    }
+
+    /// The windows that `Esc` leads back to have their focus and their list looked at,
+    /// whatever the run ended with.
+    #[test]
+    fn a_look_around_ends_where_esc_leads_home() {
+        let mut run = with_window("extra: room info populated");
+        run.event(19, 0, 0).unwrap();
+        assert!(run.scrolled);
+        run.asked = Some(Asked {
+            column: 0,
+            row: 0,
+            button: HitId::PopupEscape,
+        });
+        run.home().unwrap();
+        assert!(!run.scrolled);
+        assert!(run.asked.is_none());
+    }
+
+    /// Straight from one button that asks to be pressed again to another: the other one is
+    /// looked at as well.
+    #[test]
+    fn every_button_that_asks_is_looked_at() {
+        let mut run = with_window("extra: room info member selected");
+        let mut asked = Vec::new();
+        for click in [
+            ManageClick::MemberRemove,
+            ManageClick::MemberIgnore,
+            ManageClick::MemberIgnore,
+        ] {
+            let button = manage(click);
+            let rect = run.app.hits.last_rect_of(button).expect("the button");
+            let (column, row) = middle(rect);
+            run.asked = None;
+            run.click(column, row, MouseButton::Left).unwrap();
+            run.after().unwrap();
+            asked.push(run.asked.as_ref().map(|asked| asked.button));
+        }
+        let [remove, ignore] = [ManageClick::MemberRemove, ManageClick::MemberIgnore].map(manage);
+        assert_eq!(asked, [Some(remove), Some(ignore), None]);
+    }
+
+    /// An emptied setting for the downloads stands for the folder that the desktop of this
+    /// machine names; a run is the same on every machine.
+    #[test]
+    fn a_run_does_not_look_up_the_download_folder_of_this_machine() {
+        let run = Run::new(&[0, 0, 6, 0], KNOWN);
+        assert_eq!(
+            crate::files::display(&crate::files::resolve_dir("")),
+            "~/Downloads"
+        );
+        assert!(crate::time::given::running());
+        drop(run);
+        assert!(!crate::time::given::running());
     }
 
     /// The rules that hold everywhere are asked too: each says so when it is not kept.

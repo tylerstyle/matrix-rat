@@ -8,6 +8,7 @@
 # again after it, come on top. As many targets run at once as there are cores to spare
 # (those the machine has, less those that are busy as it starts), or <at once>. When that
 # is fewer than there are targets, they take turns, and each gets its share of the time.
+# Each may take up to 2 GB of memory: on a machine with little of it, give <at once>.
 #
 # Each target is a run of fuzz/run.sh with --keep-going, which puts what is new into
 # fuzz/regressions/<target>/ and keeps its logs in fuzz/work/. At the end comes a line
@@ -15,7 +16,7 @@
 #
 # The exit status is that of run.sh: 0 for a quiet night, 1 when anything new was found,
 # 2 for a usage error, 3 when the build failed or a run failed without a case that shows
-# why. Stopped by a signal, it stops its runs and ends with 130 or 143.
+# why. Stopped by a signal, it stops the build or its runs and ends with 130 or 143.
 set -euo pipefail
 
 usage() {
@@ -47,20 +48,8 @@ if [ "$seconds" -lt 1 ]; then
   exit 2
 fi
 
-# One build for all, so that no run waits for another's.
-fuzz/run.sh --build || {
-  status=$?
-  [ "$status" = 2 ] && exit 2
-  echo "$(basename "$0"): the targets could not be built" >&2
-  exit 3
-}
-
-echo "$count targets, $at_once at once, $seconds s each: done in about $((seconds * rounds / 60 + 1)) minutes"
-mkdir -p fuzz/work
-started=$SECONDS
-
-# Every run in a process group of its own, so that stopping this script stops the
-# fuzzers under it as well.
+# The build and every run in a process group of its own, so that stopping this script stops
+# what is under it as well.
 set -m
 declare -A target_of=() status_of=()
 stop() {
@@ -82,6 +71,23 @@ reap() {
   status_of[${target_of[$pid]}]=$status
   unset "target_of[$pid]"
 }
+
+# One build for all, so that no run waits for another's.
+fuzz/run.sh --build </dev/null &
+target_of[$!]=--build
+reap
+case "${status_of[--build]}" in
+  0) ;;
+  2) exit 2 ;;
+  *)
+    echo "$(basename "$0"): the targets could not be built" >&2
+    exit 3
+    ;;
+esac
+
+echo "$count targets, $at_once at once, $seconds s each: done in about $((seconds * rounds / 60 + 1)) minutes"
+mkdir -p fuzz/work
+started=$SECONDS
 
 for target in "${targets[@]}"; do
   [ ${#target_of[@]} -lt "$at_once" ] || reap

@@ -189,6 +189,11 @@ pub(crate) mod given {
         }
     }
 
+    /// Whether this thread is in such a run, which is to be the same on every machine.
+    pub(crate) fn running() -> bool {
+        GONE.get().is_some()
+    }
+
     impl Drop for GivenClock {
         fn drop(&mut self) {
             GONE.set(None);
