@@ -156,8 +156,9 @@ impl App {
                 command
             }
             // A request that was not answered here, or cannot be: left as it is, for the user's
-            // other devices, and out of the way of verifying this one.
-            Button::Close if self.verify.requested() => {
+            // other devices, and out of the way of verifying this one. (Behind another window it
+            // still waits to be seen.)
+            Button::Close if self.verify.requested() && self.flow_popup_open() => {
                 if self.verify.request_refused(Instant::now()).is_none() {
                     self.show_toast(LEFT_OPEN);
                 }
@@ -2264,6 +2265,62 @@ mod tests {
         pause(&mut app);
         app.on_tick();
         assert_eq!(popup_kind(&app), Some(PopupKind::Flow));
+    }
+
+    /// Closing the window it waits behind says nothing about the request: it is not left to the
+    /// other devices, and opens next.
+    #[test]
+    fn closing_another_window_leaves_the_waiting_request_alone() {
+        for asks in [update(1, VerifyStage::Requested), asked_by_a_person()] {
+            let (mut app, _, mut commands) = connected();
+            app.on_matrix(MatrixEvent::Security(Security {
+                identity: Identity::Missing,
+                ..unverified()
+            }));
+            app.perform(Action::StartVerification);
+            app.on_matrix(MatrixEvent::CrossSigningSetUp(
+                SetUpOutcome::NeedsPassword { rejected: false },
+            ));
+            type_in(&mut app, "correct horse");
+            app.on_matrix(asks);
+            drain(&mut commands);
+            app.toast = None;
+            app.on_event(key(KeyCode::Esc));
+            assert!(app.modal.is_none(), "{:?}", app.modal);
+            assert!(app.toast.is_none(), "{:?}", app.toast);
+            let sent = drain(&mut commands);
+            assert!(!sent.iter().any(|c| c.contains("Verification")), "{sent:?}");
+            pause(&mut app);
+            app.on_tick();
+            assert_eq!(popup_kind(&app), Some(PopupKind::Flow));
+        }
+    }
+
+    /// The other device did not sign this one in time, and the user turned to the recovery key.
+    /// The signature that comes then is told in a note: what is typed stays as it is, and so
+    /// does its window.
+    #[test]
+    fn a_late_signature_leaves_the_recovery_key_that_is_typed() {
+        let (mut app, _, mut commands) = connected();
+        app.on_matrix(MatrixEvent::Security(Security {
+            recovery: RecoveryStatus::NeedsKey,
+            ..unverified()
+        }));
+        app.on_matrix(update(1, compare()));
+        app.on_matrix(update(1, VerifyStage::Unsigned));
+        pause(&mut app);
+        app.verify_button(Button::RecoveryKey);
+        type_in(&mut app, "EsTx");
+        drain(&mut commands);
+        app.on_matrix(update(1, VerifyStage::Done));
+        type_in(&mut app, " 1234");
+        let Some(Modal::Recovery(form)) = &app.modal else {
+            panic!("another window: {:?}", app.modal);
+        };
+        assert_eq!(form.key.as_str(), "EsTx 1234");
+        let note = app.toast.as_ref().map(|(text, _)| text.as_str());
+        assert_eq!(note, Some("Verified: this device is now trusted"));
+        assert!(drain(&mut commands).is_empty());
     }
 
     /// Found on a phone held sideways, where a window has three rows: "Accept" and "Decline"
