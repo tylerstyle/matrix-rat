@@ -276,6 +276,16 @@ LOADER_OLD_BROWSER_MSG = (
     "(Safari 16.4, Chrome 91, or Firefox 89 or later)."
 )
 LOADER_GENERIC_ERROR_MSG = "matrix-rat could not start. Reload the page to try again."
+# Said by a stopped page whose login ended in another tab: it loaded itself again, so that
+# nothing of the chat is left in its memory, and starts nothing.
+LOGGED_OUT_ELSEWHERE_MSG = (
+    "matrix-rat was logged out in another tab or window; this page stopped. "
+    "Reload to use it here."
+)
+# In `sessionStorage` (this tab's own) from that reload to the start it leads to.
+LOGGED_OUT_ELSEWHERE_STORAGE_KEY = "mr.logged_out_elsewhere"
+# The open room's ID, this tab's own too (`OPEN_ROOM_KEY` in `web/src/shell.rs`).
+OPEN_ROOM_STORAGE_KEY = "mr.open_room"
 CRASH_NOTE_STORAGE_KEY = "mr.crash_note"
 CRASH_LOOP_STORAGE_KEY = "mr.crash_loop"
 RESET_EVENT_CACHE_STORAGE_KEY = "mr.reset_event_cache"
@@ -318,6 +328,7 @@ CRASH_STOPPED_MESSAGES = (
     LOADER_STOPPED_MSG,
     LOADER_OLD_BROWSER_MSG,
     LOADER_GENERIC_ERROR_MSG,
+    LOGGED_OUT_ELSEWHERE_MSG,
 )
 
 # Pure-JS crash-note overlay scaffold & fatal trap guard embedded in the external SHA-384
@@ -348,6 +359,9 @@ const CRASH_NOTE_UNSAVED_HINT = {json.dumps(CRASH_NOTE_UNSAVED_HINT)};
 const LOADER_STOPPED_MSG = {json.dumps(LOADER_STOPPED_MSG)};
 const LOADER_OLD_BROWSER_MSG = {json.dumps(LOADER_OLD_BROWSER_MSG)};
 const LOADER_GENERIC_ERROR_MSG = {json.dumps(LOADER_GENERIC_ERROR_MSG)};
+const LOGGED_OUT_ELSEWHERE_MSG = {json.dumps(LOGGED_OUT_ELSEWHERE_MSG)};
+const LOGGED_OUT_ELSEWHERE_KEY = {json.dumps(LOGGED_OUT_ELSEWHERE_STORAGE_KEY)};
+const OPEN_ROOM_KEY = {json.dumps(OPEN_ROOM_STORAGE_KEY)};
 const DRAFT_COPY_LABEL = {json.dumps(DRAFT_COPY_LABEL)};
 const DRAFT_COPY_DONE = {json.dumps(DRAFT_COPY_DONE)};
 const DRAFT_COPY_FAILED = {json.dumps(DRAFT_COPY_FAILED)};
@@ -368,6 +382,8 @@ const crashOverlay = (() => {{
   let runNoteLocked = false;
   let stopped = false;
   let cleanStopped = false;
+  let ownLogin = null;
+  let recordTouched = false;
   let teardownRan = false;
   let lockReleasePending = false;
   let stopHandler = null;
@@ -484,9 +500,63 @@ const crashOverlay = (() => {{
     );
   }};
 
+  // What the app had drawn goes when it stops: the overlay only lies over it.
+  const emptyScreen = () => {{
+    for (const id of ["term", "avatars"]) {{
+      try {{
+        const el = byId(id);
+        if (el) el.textContent = "";
+      }} catch (_) {{}}
+    }}
+  }};
+
+  // Whose login the saved record is (engine/src/matrix/auth/record.rs): `null` where nobody
+  // is logged in (no record, or one whose session the server ended), `undefined` where that
+  // cannot be told. By the account and the device: the tokens in it change all the time.
+  const savedLogin = () => {{
+    try {{
+      const raw = localStorage.getItem("mr.session");
+      if (raw === null) return null;
+      const {{ user, device, ended }} = JSON.parse(raw);
+      if (ended === true) return null;
+      if (typeof user === "string" && typeof device === "string") return JSON.stringify([user, device]);
+    }} catch (_) {{}}
+    return undefined;
+  }};
+
+  // The app's word that a login runs on this page now (its record is written by then), or
+  // that it has ended here. What other tabs did to the record before was about another one.
+  const noteOwnLogin = (runs) => {{
+    ownLogin = (runs === true && savedLogin()) || null;
+    recordTouched = false;
+  }};
+
+  // The login of this page ended in another tab: its record is gone, ended or another
+  // login's. A page that stopped still has the chat, and an unsent draft, in its memory: it
+  // loads again, which lets go of all of it, and says why (showLoggedOutElsewhere). The room
+  // it had open is forgotten, as in the tab that logs out. Looked at when another tab touches
+  // the record and when this page stops: either may come first.
+  const reloadIfLoginEnded = () => {{
+    if (!stopped || !recordTouched || ownLogin === null) return;
+    const saved = savedLogin();
+    if (saved === undefined || saved === ownLogin) return;
+    ownLogin = null;
+    try {{
+      sessionStorage.removeItem(OPEN_ROOM_KEY);
+    }} catch (_) {{}}
+    try {{
+      sessionStorage.setItem(LOGGED_OUT_ELSEWHERE_KEY, "1");
+    }} catch (_) {{}}
+    try {{
+      location.reload();
+    }} catch (_) {{}}
+  }};
+
   const markCleanStopped = () => {{
     stopped = true;
     cleanStopped = true;
+    emptyScreen();
+    reloadIfLoginEnded();
   }};
 
   const isBenignResizeObserverError = (ev) => {{
@@ -674,6 +744,7 @@ const crashOverlay = (() => {{
     if (!firstRun) {{
       return;
     }}
+    emptyScreen();
     try {{
       window.onbeforeunload = null;
     }} catch (_) {{}}
@@ -731,6 +802,7 @@ const crashOverlay = (() => {{
       }}
     }} catch (_) {{}}
     refreshStoppedBarUpdate();
+    reloadIfLoginEnded();
   }};
 
   const classifyTrap = (err, fallbackKind) => {{
@@ -914,6 +986,30 @@ const crashOverlay = (() => {{
     return true;
   }};
 
+  // The start after reloadIfLoginEnded: says why the page stopped, and starts nothing. The
+  // tab that logged out is loading again just now, and a start here could take its place.
+  // Whether it was that start; the next one is a start like any other.
+  const showLoggedOutElsewhere = () => {{
+    try {{
+      if (sessionStorage.getItem(LOGGED_OUT_ELSEWHERE_KEY) === null) return false;
+      sessionStorage.removeItem(LOGGED_OUT_ELSEWHERE_KEY);
+    }} catch (_) {{
+      return false;
+    }}
+    showStopped(LOGGED_OUT_ELSEWHERE_MSG);
+    cleanStopped = true;
+    // The service worker asks every page whether a click on a notification is for it, and
+    // waits for one that does not answer: this one will never have the session.
+    try {{
+      navigator.serviceWorker.addEventListener("message", (ev) => {{
+        const port = ev.ports && ev.ports[0];
+        if (!port || !ev.data || ev.data.type !== "notice-probe") return;
+        port.postMessage({{ owns: false, ready: false, pending: false }});
+      }});
+    }} catch (_) {{}}
+    return true;
+  }};
+
   // Closed-kind entry point (Browser N3): accepts ONLY a static kind from CRASH_TRAP_KINDS
   // (anything else collapses to "unknown"), runs teardown() unconditionally, builds the note
   // internally via trapNote(kind), and displays only a fixed static overlay message.
@@ -1051,6 +1147,18 @@ const crashOverlay = (() => {{
     window.addEventListener("unhandledrejection", (ev) => {{
       recordTrap(classifyTrap(ev && ev.reason, "unhandled-rejection"));
     }});
+    // Other tabs' changes only: the browser tells a page nothing of its own. A key of
+    // `null` is a storage emptied as a whole.
+    window.addEventListener("storage", (ev) => {{
+      try {{
+        if (!ev || ev.storageArea !== localStorage) return;
+      }} catch (_) {{
+        return;
+      }}
+      if (ev.key !== null && ev.key !== "mr.session") return;
+      recordTouched = true;
+      reloadIfLoginEnded();
+    }});
   }}
   // "Copy unsent draft": here, not in the module, which may run no more.
   const draftBtn = byId("overlay-draft");
@@ -1117,6 +1225,8 @@ const crashOverlay = (() => {{
     recordTrap,
     recordCrashLoop,
     markCleanStopped,
+    noteOwnLogin,
+    showLoggedOutElsewhere,
     teardown,
     deferLockRelease,
     notifyWorkerStopped,
@@ -1161,6 +1271,7 @@ def wrap_loader(raw_code: str) -> str:
     parts.append(CRASH_OVERLAY_SCAFFOLD_JS)
     parts.append(
         "(async () => {\n"
+        "  if (crashOverlay.showLoggedOutElsewhere()) return;\n"
         "  try {\n"
         f"{indented}\n"
         "  } catch (err) {\n"

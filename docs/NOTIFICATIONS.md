@@ -31,6 +31,7 @@ On a Linux desktop, matrix-rat sends desktop notifications over D-Bus with the c
 1. Open **Settings → Notifications** (`F2`) and choose **Allow**.
 2. Clicking or tapping a notification brings the tab owning your session to the front and opens that room.
 3. Installed browser apps also sync their unread count to the app icon via the Badging API (and clear it when you log out).
+4. Logging out closes the notifications that are still showing, reminders too.
 
 Without Web Push enabled, a closed tab receives no notifications, and Android may pause a background tab for a while before delivering them.
 
