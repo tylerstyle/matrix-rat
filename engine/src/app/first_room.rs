@@ -517,6 +517,8 @@ mod tests {
             let mut terminal = terminal(100, 30);
             list(&mut app, &["!a"]);
             draw(&mut app, &mut terminal);
+            // (The user has seen it.)
+            app.after_a_pause();
             app.on_event(event);
             // What was typed or pasted is gone again: that something was done counts.
             app.composer.set_text("");

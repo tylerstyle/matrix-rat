@@ -387,6 +387,26 @@ impl App {
         }
     }
 
+    /// Whether `text` has more than one character in a row that the text target in focus does
+    /// not have there: a word that came as one. Copies no field's text either.
+    pub(super) fn brings_several_characters(&self, text: &str) -> bool {
+        let held = match self.focused_text() {
+            Some(Focused::Composer { .. }) => self.composer.text(),
+            Some(Focused::Line { field, .. }) => field.as_str(),
+            None => "",
+        };
+        let same = |(a, b): &(char, char)| a == b;
+        let bytes = |(c, _): (char, char)| c.len_utf8();
+        let begin = held.chars().zip(text.chars());
+        let begin = begin.take_while(same).map(bytes).sum::<usize>();
+        let held = held.get(begin..).unwrap_or_default();
+        let text = text.get(begin..).unwrap_or_default();
+        let end = held.chars().rev().zip(text.chars().rev());
+        let end = end.take_while(same).map(bytes).sum::<usize>();
+        let new = text.get(..text.len() - end).unwrap_or_default();
+        new.chars().nth(1).is_some()
+    }
+
     /// Whether the text target in focus holds exactly `text` with its caret at byte offset
     /// `cursor`, without copying any field's text (a secret's included). A shell uses it to
     /// skip redundant `selectionchange` round-trips when the caret did not move.
