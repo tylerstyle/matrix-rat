@@ -65,6 +65,14 @@ pub struct Trouble {
     pub turned_off_meanwhile: bool,
     /// With its last page it does not say where to go on from.
     pub no_place: bool,
+    /// A new device's own keys are a moment on their way: they are there once this many
+    /// signatures came in, which it had nothing to put on.
+    pub late_keys: usize,
+    /// So many times more it gives out the devices' keys as they were before the last
+    /// signature.
+    pub old_keys: usize,
+    /// It takes no signatures.
+    pub no_signatures: bool,
 }
 
 #[derive(Default)]
@@ -72,6 +80,13 @@ pub struct State {
     pub account: BTreeMap<String, Value>,
     /// The keys of the account's devices, with the signatures they got.
     pub devices: BTreeMap<String, Value>,
+    /// Those that are still on their way ([`Trouble::late_keys`]).
+    coming: BTreeMap<String, Value>,
+    /// What it gives out while it is behind ([`Trouble::old_keys`]).
+    before: Option<Value>,
+    /// How often signatures came in, and how often it was asked for keys.
+    signatures: usize,
+    queries: usize,
     /// `master_key`, `self_signing_key` and `user_signing_key`.
     identity: BTreeMap<String, Value>,
     backup: Option<Value>,
@@ -170,8 +185,12 @@ impl State {
         }
         if path.ends_with("/keys/upload") {
             if let Some(id) = body["device_keys"]["device_id"].as_str() {
-                self.devices
-                    .insert(id.to_owned(), body["device_keys"].clone());
+                let there = if self.trouble.late_keys > 0 {
+                    &mut self.coming
+                } else {
+                    &mut self.devices
+                };
+                there.insert(id.to_owned(), body["device_keys"].clone());
             }
             return json(json!({ "one_time_key_counts": { "signed_curve25519": 50 } }));
         }
@@ -184,6 +203,20 @@ impl State {
             return json(json!({}));
         }
         if path.ends_with("/keys/signatures/upload") {
+            self.signatures += 1;
+            if self.trouble.old_keys > 0 {
+                self.before = Some(self.keys());
+            }
+            if self.trouble.late_keys > 0 {
+                self.trouble.late_keys -= 1;
+                if self.trouble.late_keys == 0 {
+                    self.devices.append(&mut self.coming);
+                }
+                return json(json!({ "failures": {} }));
+            }
+            if self.trouble.no_signatures {
+                return json(json!({ "failures": {} }));
+            }
             for (id, signed) in body[fake::ME].as_object().into_iter().flatten() {
                 if let Some(device) = self.devices.get_mut(id) {
                     sign(device, signed);
@@ -203,6 +236,13 @@ impl State {
             return json(json!({ "devices": devices }));
         }
         if path.ends_with("/keys/query") {
+            self.queries += 1;
+            if let Some(before) = &self.before
+                && self.trouble.old_keys > 0
+            {
+                self.trouble.old_keys -= 1;
+                return json(before.clone());
+            }
             return json(self.keys());
         }
         if path.ends_with("/keys/claim") {
@@ -397,6 +437,22 @@ impl House {
             .map(str::to_owned)
     }
 
+    /// Whether the server has a signature on the keys of the device `id`, next to the one it
+    /// made itself.
+    pub fn has_signed(&self, id: &str) -> bool {
+        let signatures = &self.state().devices[id]["signatures"][fake::ME];
+        signatures.as_object().is_some_and(|all| all.len() > 1)
+    }
+
+    /// The server loses what others signed on the keys of the device `id`.
+    pub fn unsign(&self, id: &str) {
+        let mut state = self.state();
+        let keys = state.devices.get_mut(id).unwrap();
+        if let Some(all) = keys["signatures"][fake::ME].as_object_mut() {
+            all.retain(|key, _| *key == format!("ed25519:{id}"));
+        }
+    }
+
     /// How often the server was asked for anything about the stored device or its secret.
     pub fn asked(&self) -> usize {
         self.server
@@ -404,6 +460,12 @@ impl House {
             .iter()
             .filter(|request| request.path.contains(DEVICE) || request.path.ends_with(SECRET))
             .count()
+    }
+
+    /// How often it was given signatures, and how often it was asked for the account's keys.
+    pub fn asked_about_keys(&self) -> (usize, usize) {
+        let state = self.state();
+        (state.signatures, state.queries)
     }
 
     /// Whether the feature's secret opens with `recovery_key`, and what it is.
@@ -481,13 +543,7 @@ impl House {
     /// Another device, which took everything with the recovery key.
     pub async fn another(&self, id: &str, recovery_key: &RecoveryKey) -> Phone {
         let phone = Phone::log_in(self, id).await;
-        phone
-            .client
-            .encryption()
-            .recovery()
-            .recover(recovery_key.as_str())
-            .await
-            .expect("the recovery key opens everything");
+        phone.recovers(recovery_key).await;
         phone.look_around().await;
         phone
     }
@@ -552,6 +608,22 @@ impl Phone {
             imported: came,
             id: id.into(),
         }
+    }
+
+    /// The recovery key is entered.
+    pub async fn recovers(&self, recovery_key: &RecoveryKey) {
+        self.client
+            .encryption()
+            .recovery()
+            .recover(recovery_key.as_str())
+            .await
+            .expect("the recovery key opens everything");
+    }
+
+    /// Whether it knows itself to be signed by the account's identity.
+    pub async fn is_signed(&self) -> bool {
+        let own = self.client.encryption().get_own_device().await;
+        own.unwrap().unwrap().is_cross_signed_by_owner()
     }
 
     /// Hears what is new on the server: its account data, and the account's own devices.

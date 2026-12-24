@@ -9,7 +9,7 @@ use self::house::{House, Phone, SECRET, Sender, Trouble};
 use super::drain::merged;
 use super::*;
 use crate::engine::SecretStoreMode;
-use crate::matrix::recovery::{RecoveryOutcome, reset_key};
+use crate::matrix::recovery::{self, RecoveryOutcome, reset_key};
 
 fn on(stored: bool, key: bool, current: bool, unfinished: bool) -> Catching {
     Catching::On {
@@ -339,6 +339,123 @@ async fn messages_sent_while_logged_out_are_read_after_the_recovery_key_was_ente
     assert!(phone.imported.try_recv().is_ok());
     // From here this device keeps it fresh without the recovery key.
     assert_eq!(phone.catcher.state().await, FINE);
+}
+
+/// The recovery key can be faster than this device's own keys, which go up with the first
+/// sync: the server has nothing yet to put the signature on, and drops it. It is made
+/// again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recovery_key_that_is_faster_than_this_devices_keys_leaves_it_signed_all_the_same() {
+    // Its keys are there after so many signatures.
+    for late_keys in [1, 2] {
+        let house = House::open().await;
+        let (phone, recovery_key) = house.first().await;
+        phone.turns_on(&recovery_key).await;
+        let first = house.stored_id();
+        drop(phone);
+        let bob = Sender::new().await;
+        let message = bob.writes(&house, "!room:localhost").await;
+        house.trouble(Trouble {
+            late_keys,
+            ..Trouble::default()
+        });
+        let mut phone = house.another("SECOND", &recovery_key).await;
+        assert!(!phone.is_signed().await, "the signature was dropped");
+        let brought = recovery::recovered(&phone.client).await;
+        assert_eq!(brought, recovery::Recovered::All);
+        assert!(phone.is_signed().await && house.has_signed("SECOND"));
+        phone.catcher.after_recovery(&recovery_key).await;
+        assert!(phone.reads(&message).await);
+        assert_eq!(phone.news().last(), Some(&Fetching::Done { keys: 1 }));
+        assert_ne!(house.stored_id(), first, "it was replaced");
+        assert_eq!(phone.catcher.state().await, FINE);
+    }
+}
+
+/// What the server says about the account's keys can be older than the signature and come
+/// in after it. It is asked again before this device is taken for unverified.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_answer_about_the_accounts_keys_does_not_stop_the_fetch() {
+    let house = House::open().await;
+    let (phone, recovery_key) = house.first().await;
+    phone.turns_on(&recovery_key).await;
+    drop(phone);
+    let bob = Sender::new().await;
+    let message = bob.writes(&house, "!room:localhost").await;
+    let mut phone = Phone::log_in(&house, "SECOND").await;
+    house.trouble(Trouble {
+        old_keys: 1,
+        ..Trouble::default()
+    });
+    let (signatures, _) = house.asked_about_keys();
+    phone.recovers(&recovery_key).await;
+    assert!(!phone.is_signed().await, "it knows only the old answer");
+    phone.catcher.after_recovery(&recovery_key).await;
+    assert!(phone.reads(&message).await);
+    assert_eq!(phone.news().last(), Some(&Fetching::Done { keys: 1 }));
+    let (now, _) = house.asked_about_keys();
+    assert_eq!(now - signatures, 1, "it was signed already");
+}
+
+/// A server that takes no signature: said after a few tries, and the stored device stays
+/// for a later look, which signs this device then.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_that_cannot_be_signed_is_refused_after_a_few_tries_and_signed_at_a_later_look() {
+    let house = House::open().await;
+    let (phone, recovery_key) = house.first().await;
+    phone.turns_on(&recovery_key).await;
+    let stored = house.stored_id();
+    drop(phone);
+    let bob = Sender::new().await;
+    let message = bob.writes(&house, "!room:localhost").await;
+    house.trouble(Trouble {
+        no_signatures: true,
+        ..Trouble::default()
+    });
+    let mut phone = house.another("SECOND", &recovery_key).await;
+    let (signatures, queries) = house.asked_about_keys();
+    let limit = Duration::from_secs(20);
+    let tries = [Duration::ZERO; 3];
+    assert!(!recovery::signed_here(&phone.client, &tries, limit).await);
+    assert_eq!(house.asked_about_keys(), (signatures + 3, queries + 6));
+    // Not longer than it may take.
+    let long = [Duration::from_secs(600)];
+    let limit = Duration::from_millis(50);
+    assert!(!recovery::signed_here(&phone.client, &long, limit).await);
+    house.log();
+    phone.catcher.after_recovery(&recovery_key).await;
+    assert_eq!(house.log(), ["read", "read"], "nothing was replaced");
+    assert_eq!(house.stored_id(), stored);
+    assert!(phone.reads(&message).await, "what was fetched is kept");
+    assert_eq!(
+        phone.news().last(),
+        Some(&Fetching::Failed(Some("this device is not verified")))
+    );
+    assert_eq!(phone.catcher.state().await, on(true, true, true, true));
+    house.trouble(Trouble::default());
+    assert!(phone.catcher.look().await.is_ok());
+    assert!(house.has_signed("SECOND"));
+    assert_eq!(house.log().last(), Some(&"create"));
+    assert_eq!(phone.catcher.state().await, FINE);
+    // From here on nothing is asked for it any more.
+    let before = house.asked_about_keys();
+    assert!(phone.catcher.may_create().await.is_ok());
+    assert_eq!(house.asked_about_keys(), before);
+}
+
+/// Without the self-signing key there is nothing to be done here: no request is made.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_that_cannot_sign_is_refused_without_a_request() {
+    let house = House::open().await;
+    let (_first, _) = house.first().await;
+    let phone = Phone::log_in(&house, "SECOND").await;
+    phone.look_around().await;
+    let before = house.asked_about_keys();
+    assert_eq!(
+        phone.catcher.may_create().await.err(),
+        Some(Stopped::NotVerified)
+    );
+    assert_eq!(house.asked_about_keys(), before);
 }
 
 /// What comes in between the end of the list and the old device's end is fetched too:
@@ -724,6 +841,39 @@ async fn a_verified_device_without_signing_keys_clears_nothing_away() {
     };
     assert!(house.secret_with(&new).is_some());
     assert_eq!(phone.catcher.state().await, FINE);
+}
+
+/// The same moment, seen by a device that only lacks its signature on the server: it is
+/// the account's own too, and takes nothing away.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_that_only_lacks_its_signature_clears_nothing_away() {
+    let house = House::open().await;
+    let (phone, recovery_key) = house.first().await;
+    phone.turns_on(&recovery_key).await;
+    let mut second = house.another("SECOND", &recovery_key).await;
+    second.turns_on(&recovery_key).await;
+    house.unsign("SECOND");
+    house.trouble(Trouble {
+        no_signatures: true,
+        ..Trouble::default()
+    });
+    second.look_around().await;
+    assert!(!second.is_signed().await);
+    a_week_goes_by(&mut second);
+    house.state().account.insert(
+        "m.secret_storage.default_key".to_owned(),
+        json!({ "key": "anew" }),
+    );
+    let (before, stored) = (secret(&house), house.stored_id());
+    house.log();
+    assert_eq!(
+        second.catcher.look().await.err(),
+        Some(Stopped::NotVerified)
+    );
+    assert!(house.log().is_empty());
+    assert_eq!(secret(&house), before);
+    assert_eq!(house.stored_id(), stored);
+    assert!(second.catcher.own_key().await.ok().flatten().is_some());
 }
 
 /// An identity made anew in another app leaves this device unverified, the stored device

@@ -141,8 +141,82 @@ pub enum Recovered {
     NotTheMainKey,
 }
 
-/// To be asked once the recovery key was accepted.
+/// How long before each try to get this device signed, once the recovery key was accepted.
+/// The first sync, with which its own keys go up, is under way or done by then.
+const SIGN_PAUSES: [Duration; 4] = [
+    Duration::ZERO,
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+];
+
+/// All of these together, also when the server does not answer.
+const SIGN_TIME: Duration = Duration::from_secs(15);
+
+/// Whether this device is signed by the account's identity, as other people see it. Where
+/// it is not, but holds the self-signing key, it is signed now: one try after each of
+/// `pauses`, all within `limit`. Costs nothing on a device that is signed, or cannot sign.
+///
+/// `Recovery::recover` signs this device too, but takes no notice of what the server says
+/// to that (matrix-sdk 0.21, `SecretStore::import_secrets`). A server that does not have
+/// this device's keys yet has nothing to put the signature on, and drops it. They go up
+/// with the first sync; a recovery key that is entered next to it can be faster. Nothing
+/// makes the signature again by itself then, and the device stays unverified for good.
+pub(super) async fn signed_here(client: &Client, pauses: &[Duration], limit: Duration) -> bool {
+    let encryption = client.encryption();
+    let Some(user) = client.user_id() else {
+        return false;
+    };
+    let signed = async || {
+        matches!(
+            encryption.get_own_device().await,
+            Ok(Some(device)) if device.is_cross_signed_by_owner()
+        )
+    };
+    // (What the server has of this account's keys goes into the store.)
+    let ask = async || {
+        if let Err(err) = encryption.request_user_identity(user).await {
+            tracing::warn!(why = %crate::logsafe::kind(&err), "could not fetch our own keys");
+        }
+    };
+    if signed().await {
+        return true;
+    }
+    let work = async {
+        for pause in pauses {
+            rt::sleep(*pause).await;
+            // Only the key of the identity there is now is any good: the SDK lets go of
+            // the keys of one that was made anew elsewhere.
+            let status = encryption.cross_signing_status().await;
+            if !status.is_some_and(|status| status.has_self_signing) {
+                return false;
+            }
+            // First whether it is only the news that is missing: an answer that was asked
+            // for before the signature was there can come in after it.
+            ask().await;
+            if signed().await {
+                return true;
+            }
+            if let Ok(Some(device)) = encryption.get_own_device().await
+                && device.verify().await.is_err()
+            {
+                tracing::warn!("could not sign this device");
+            }
+            ask().await;
+            if signed().await {
+                return true;
+            }
+        }
+        false
+    };
+    rt::timeout(limit, work).await.unwrap_or(false)
+}
+
+/// To be asked once the recovery key was accepted. Sees to it that this device is signed.
 pub(super) async fn recovered(client: &Client) -> Recovered {
+    if !signed_here(client, &SIGN_PAUSES, SIGN_TIME).await {
+        tracing::warn!("this device is not signed after the recovery");
+    }
     let status = client.encryption().cross_signing_status().await;
     if status.is_some_and(|status| status.has_master)
         || own_identity_verified(client).await != Some(false)
