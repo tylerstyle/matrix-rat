@@ -7,7 +7,8 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use matrix_sdk::Client;
+use matrix_sdk::authentication::matrix::MatrixSession;
+use matrix_sdk::authentication::oauth::{ClientId, OAuthSession, UserSession};
 use matrix_sdk::config::SyncSettings;
 use matrix_sdk::encryption::identities::UserIdentity;
 use matrix_sdk::ruma::api::client::keys::get_keys::v3::Response as KeysQueryResponse;
@@ -19,6 +20,7 @@ use matrix_sdk::ruma::events::key::verification::VerificationMethod;
 use matrix_sdk::ruma::events::secret::request::SecretName;
 use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{RoomId, TransactionId, UserId, device_id, user_id};
+use matrix_sdk::{AuthSession, Client};
 use matrix_sdk_base::crypto::secret_storage::SecretStorageKey;
 use matrix_sdk_base::crypto::types::requests::{
     AnyIncomingResponse, AnyOutgoingRequest, OutgoingVerificationRequest, ToDeviceRequest,
@@ -33,7 +35,7 @@ use super::{
     THIS_DEVICE_FIRST, Target, UNPUBLISHED, Verifier, VerifyCmd, VerifyStage, VerifyUpdate,
     no_signature, own_identity_verified, security, set_up_cross_signing, watch_security,
 };
-use crate::identity::Warning;
+use crate::identity::{IdentityKey, Warning};
 use crate::matrix::crypto_handle::tests::{
     FLOW, Side, Two, client_at, ours_at, room, session, them, them_on, up_to_the_emoji_with,
 };
@@ -41,12 +43,16 @@ use crate::matrix::identity::{
     Identities, IdentityCmd, IdentityEvent, OWN_REPLACED, Watch as IdentityWatch,
 };
 use crate::matrix::invite::tests::encryption;
-use crate::matrix::people::{UserVerifyStatus, lookup_verify_status};
+use crate::matrix::people::{self, UserVerifyStatus};
 use crate::matrix::spaces::fake::{self, Reply};
 use crate::matrix::{MatrixEvent, MatrixEventRx, Recovered, RecoveryOutcome, recovery};
 
 fn me() -> &'static UserId {
     user_id!("@me:localhost")
+}
+
+async fn lookup_verify_status(client: &Client, user: &UserId) -> UserVerifyStatus {
+    people::lookup_verify_status(client, user).await.0
 }
 
 const OURS: &str = "OURS";
@@ -61,6 +67,8 @@ struct Home {
     identity: serde_json::Map<String, Value>,
     /// It takes no identity without the account's password.
     wants_password: bool,
+    /// It takes no identity before that was approved, and what it names for it.
+    wants_approval: Option<Value>,
     /// It answers nothing any more.
     down: bool,
     /// It takes keys, and does not say which ones there are.
@@ -197,6 +205,11 @@ async fn serving(home: &Arc<Mutex<Home>>) -> fake::Server {
                 });
                 return Some(Reply::Status(401, ways.to_string()));
             }
+            if path.ends_with("/keys/device_signing/upload")
+                && let Some(ways) = &home.wants_approval
+            {
+                return Some(Reply::Status(401, ways.to_string()));
+            }
             let kept = path.split_once("/account_data/").map(|(_, kind)| kind);
             if request.method == "GET"
                 && let Some(content) = kept.and_then(|kind| home.data.get(kind))
@@ -278,6 +291,8 @@ struct Pair {
     stages: Vec<VerifyUpdate>,
     status: Vec<Security>,
     failed: Vec<String>,
+    /// The identity of the other person that the last warning was about.
+    told: Option<IdentityKey>,
     server: fake::Server,
 }
 
@@ -307,6 +322,7 @@ impl Pair {
             stages: Vec::new(),
             status: Vec::new(),
             failed: Vec::new(),
+            told: None,
             server,
         };
         // Each gets to know the other.
@@ -507,6 +523,7 @@ impl Pair {
             while let Ok(event) = warnings.try_recv() {
                 if let MatrixEvent::Identity(IdentityEvent::Changed { people, .. }) = event {
                     last = Some(people.first().map(|person| person.warning));
+                    self.told = people.first().and_then(|person| person.key);
                 }
             }
             if last == Some(wanted) {
@@ -518,8 +535,9 @@ impl Pair {
         panic!("wanted {wanted:?}, was {last:?}");
     }
 
-    /// Asks for the verification of the other person to be withdrawn: what is said.
-    async fn withdraws(
+    /// Decides what `warning` asks for (to accept the new identity of the other person, or to
+    /// withdraw their verification), about the identity that was told: what is said.
+    async fn decides(
         &self,
         people: &mut Identities,
         warnings: &mut MatrixEventRx,
@@ -529,6 +547,7 @@ impl Pair {
             request: 1,
             user_id: room_with().1.to_string(),
             warning,
+            key: self.told,
         });
         let answer = async {
             loop {
@@ -834,7 +853,7 @@ async fn people_are_told_apart_from_our_own_replaced_identity() {
     pair.warned(&mut warnings, Some(Warning::Lapsed)).await;
     // To withdraw it would be for good, and says nothing about them.
     let refused = pair
-        .withdraws(&mut people, &mut warnings, Warning::Lapsed)
+        .decides(&mut people, &mut warnings, Warning::Lapsed)
         .await;
     assert_eq!(refused, Err(OWN_REPLACED.to_owned()));
     assert_eq!(status().await, UserVerifyStatus::Lapsed);
@@ -862,17 +881,70 @@ async fn people_are_told_apart_from_our_own_replaced_identity() {
         .await;
     // Whoever was told before that only the verification lapsed is told this first.
     let refused = pair
-        .withdraws(&mut people, &mut warnings, Warning::Lapsed)
+        .decides(&mut people, &mut warnings, Warning::Lapsed)
         .await;
     assert!(refused.is_err());
     assert_eq!(status().await, UserVerifyStatus::Violation);
     let withdrawn = pair
-        .withdraws(&mut people, &mut warnings, Warning::VerifiedChanged)
+        .decides(&mut people, &mut warnings, Warning::VerifiedChanged)
         .await;
     assert_eq!(withdrawn, Ok(()));
     pair.warned(&mut warnings, None).await;
     people.stop();
     pair.verifier.abandon().await;
+}
+
+/// Their identity changes twice, before the user decides about the first change: the decision
+/// does not count for the second, which is told of its own. As well when it is asked for from
+/// their details.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_decision_counts_only_for_the_identity_it_was_about() {
+    for verified in [false, true] {
+        let mut pair = Pair::new(OURS).await;
+        let identity = pair.knows_them(them().await.published()).await;
+        let mut warning = Warning::Changed;
+        let mut status = UserVerifyStatus::Changed;
+        if verified {
+            identity.verify().await.unwrap();
+            assert!(pair.they_are_looked_up().await.is_verified());
+            (warning, status) = (Warning::VerifiedChanged, UserVerifyStatus::Violation);
+        }
+        let (tx, mut warnings) = crate::matrix::matrix_event_channel();
+        let mut people = Identities::new(pair.client.clone(), tx);
+        people.handle(watch());
+        pair.warned(&mut warnings, None).await;
+        let user = room_with().1;
+        let mut told = Vec::new();
+        for _ in 0..2 {
+            pair.home.lock().unwrap().them = them().await.published();
+            pair.they_are_looked_up().await;
+            let now = people::lookup_verify_status(&pair.client, user).await;
+            assert_eq!(now.0, status);
+            // The list says so, too, of the same identity.
+            while pair.told != now.1 {
+                pair.warned(&mut warnings, Some(warning)).await;
+            }
+            told.push(now.1.expect("their key"));
+        }
+        assert_ne!(told[0], told[1]);
+        pair.told = Some(told[0]);
+        let refused = pair.decides(&mut people, &mut warnings, warning).await;
+        assert!(refused.unwrap_err().contains("changed again"));
+        let now = people::lookup_verify_status(&pair.client, user).await;
+        assert_eq!(now, (status, Some(told[1])), "the warning stays");
+        pair.told = Some(told[1]);
+        let decided = pair.decides(&mut people, &mut warnings, warning).await;
+        assert_eq!(decided, Ok(()));
+        pair.warned(&mut warnings, None).await;
+        // It is done already: said once more, there is nothing to refuse.
+        if verified {
+            pair.told = Some(told[0]);
+            let again = pair.decides(&mut people, &mut warnings, warning).await;
+            assert_eq!(again, Ok(()));
+        }
+        people.stop();
+        pair.verifier.abandon().await;
+    }
 }
 
 /// A device that is not verified does not ask other people, nor invite them to a chat for it.
@@ -1228,6 +1300,125 @@ async fn sets_up(client: &Client, with_recovery: bool, password: Option<&str>) -
         let password = password.map(|password| password.to_owned().into());
         let outcome = set_up_cross_signing(client, password).await;
         matches!(outcome, SetUpOutcome::NeedsPassword { .. })
+    }
+}
+
+/// The same, for what the user is shown: what it wants, or nothing if it is done.
+async fn wants(client: &Client, with_recovery: bool, password: Option<&str>) -> Option<Wants> {
+    let password = password.map(|password| password.to_owned().into());
+    if with_recovery {
+        match recovery::set_up(client, password).await {
+            // (What comes after the identity, this server does not have.)
+            RecoveryOutcome::Done { .. } | RecoveryOutcome::Failed(_) => None,
+            RecoveryOutcome::NeedsPassword { .. } => Some(Wants::Password),
+            RecoveryOutcome::Web { url } => Some(Wants::Approval(url)),
+            other => panic!("{other:?}"),
+        }
+    } else {
+        match set_up_cross_signing(client, password).await {
+            SetUpOutcome::Done => None,
+            SetUpOutcome::NeedsPassword { .. } => Some(Wants::Password),
+            SetUpOutcome::Web { url } => Some(Wants::Approval(url)),
+            SetUpOutcome::Failed(why) => panic!("{why}"),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Wants {
+    Password,
+    Approval(Option<String>),
+}
+
+/// A client signed in by the browser, at an account service.
+async fn by_the_browser(dir: &std::path::Path, server: &str) -> Client {
+    let client = Client::builder()
+        .homeserver_url(server)
+        .sqlite_store(dir, None)
+        .request_config(matrix_sdk::config::RequestConfig::new().disable_retry())
+        .build()
+        .await
+        .unwrap();
+    let AuthSession::Matrix(MatrixSession { meta, tokens }) = session(me(), device_id!("OURS"))
+    else {
+        panic!("another kind of session");
+    };
+    let session = OAuthSession {
+        client_id: ClientId::new("rat".to_owned()),
+        user: UserSession { meta, tokens },
+    };
+    client.restore_session(session).await.unwrap();
+    client
+}
+
+/// The password of an account that logged in at its account service is for that service alone:
+/// it is not asked for, whatever the server offers, nor sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_account_of_an_account_service_is_never_asked_for_its_password() {
+    for with_recovery in [false, true] {
+        let home = Arc::new(Mutex::new(Home::default()));
+        home.lock().unwrap().wants_password = true;
+        let server = serving(&home).await;
+        let dir = Folder::new("by-the-browser");
+        let client = by_the_browser(&dir.0, &server.url).await;
+        for password in [None, Some(PASSWORD)] {
+            let now = wants(&client, with_recovery, password).await;
+            assert_eq!(now, Some(Wants::Approval(None)), "{with_recovery}");
+        }
+        for request in server.requests() {
+            assert!(!request.body.contains(PASSWORD), "{}", request.path);
+        }
+        // One that logged in with a password is.
+        let dir = Folder::new("with-a-password");
+        let client = kept_in(&dir.0, &server.url, true).await;
+        let now = wants(&client, with_recovery, None).await;
+        assert_eq!(now, Some(Wants::Password), "{with_recovery}");
+        assert_eq!(wants(&client, with_recovery, Some(PASSWORD)).await, None);
+        assert!(!home.lock().unwrap().identity.is_empty());
+    }
+}
+
+/// The server takes an approval on the account's web page and nothing else: the user is shown
+/// that page, or that there is none, and not asked for a password that cannot do it. Once it is
+/// approved, it goes on from there.
+#[tokio::test(flavor = "multi_thread")]
+async fn where_only_an_approval_counts_no_password_is_asked_for() {
+    const PAGE: &str = "https://account.example.org/approve";
+    let long = format!("{PAGE}?{}", "x".repeat(3000));
+    let named = |url: &str| {
+        json!({
+            "flows": [{ "stages": ["m.oauth"] }],
+            "params": { "m.oauth": { "url": url } },
+            "session": "uia-session",
+        })
+    };
+    let single_sign_on = json!({
+        "flows": [{ "stages": ["m.login.sso"] }],
+        "params": {},
+        "session": "uia-session",
+    });
+    let cases = [
+        (named(PAGE), Some(PAGE.to_owned())),
+        (named("file:///etc/passwd"), None),
+        (named(&long), None),
+        (single_sign_on, None),
+    ];
+    for (ways, page) in cases {
+        for with_recovery in [false, true] {
+            let home = Arc::new(Mutex::new(Home::default()));
+            home.lock().unwrap().wants_approval = Some(ways.clone());
+            let server = serving(&home).await;
+            let dir = Folder::new("approval");
+            let client = kept_in(&dir.0, &server.url, true).await;
+            for _ in 0..2 {
+                let now = wants(&client, with_recovery, None).await;
+                assert_eq!(now, Some(Wants::Approval(page.clone())));
+            }
+            home.lock().unwrap().wants_approval = None;
+            assert_eq!(wants(&client, with_recovery, None).await, None);
+            let (identity, ..) = stands(&client).await;
+            assert_eq!(identity, Identity::Present);
+        }
     }
 }
 

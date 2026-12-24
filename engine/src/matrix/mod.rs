@@ -8975,6 +8975,9 @@ mod tests {
                 })
             })
             .chain([
+                MatrixEvent::CrossSigningSetUp(SetUpOutcome::Web {
+                    url: Some("https://account.example.org/approve".into()),
+                }),
                 MatrixEvent::Devices(DevicesEvent::RecoveryKeySaved {
                     request: 3,
                     result: Ok("/home/someone/Downloads/recovery.txt".into()),
@@ -9109,7 +9112,8 @@ mod tests {
 
         // Changed identities: neither the room watched, nor the people and their names,
         // nor what went wrong; not even in `describe`.
-        use crate::identity::{ChangedPerson, Warning};
+        use crate::identity::{ChangedPerson, IdentityKey, Warning};
+        let key = Some(IdentityKey([213; 32]));
         let commands = [
             MatrixCmd::Identity(IdentityCmd::Watch(Some(IdentityWatch {
                 id: 2,
@@ -9119,6 +9123,7 @@ mod tests {
                 request: 5,
                 user_id: "@bob:example.org".into(),
                 warning: Warning::VerifiedChanged,
+                key,
             }),
         ];
         let events = [
@@ -9130,7 +9135,8 @@ mod tests {
                         Some("Bob Secret"),
                         true,
                         Warning::Changed,
-                    ),
+                    )
+                    .with_key(key),
                     ChangedPerson::new(
                         "@bob2:example.org".into(),
                         Some("Bob Secret"),
@@ -9152,7 +9158,7 @@ mod tests {
         for event in &events {
             text.push_str(&format!("{event:?} {}\n", event.describe()));
         }
-        for private in ["hidden", "bob", "Bob", "Secret", "raw error detail"] {
+        for private in ["hidden", "bob", "Bob", "Secret", "raw error detail", "213"] {
             assert!(!text.contains(private), "{private} in {text}");
         }
         assert!(

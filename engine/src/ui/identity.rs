@@ -44,8 +44,8 @@ struct Wording {
 }
 
 /// The line above the open room's messages: what changed, and the button that does
-/// what the one person needs (or lists them). The words give way before the button
-/// does; the name is cut before the words around it are.
+/// what the one person needs, for just that person and warning (or lists them). The words
+/// give way before the button does; the name is cut before the words around it are.
 pub(super) fn draw_banner(
     frame: &mut Frame,
     hits: &mut HitMap,
@@ -125,13 +125,13 @@ fn wordings(banner: Banner<'_>) -> (&str, Vec<Wording>) {
                 Warning::Changed => vec![Wording {
                     after: "'s identity changed".into(),
                     button: ACCEPT,
-                    action: Action::AcceptIdentity,
+                    action: Action::Identity(Click::Resolve(person.number)),
                 }],
                 Warning::VerifiedChanged => {
                     let withdraw = |after: &str, button| Wording {
                         after: after.into(),
                         button,
-                        action: Action::WithdrawVerification,
+                        action: Action::Identity(Click::Resolve(person.number)),
                     };
                     vec![
                         withdraw("'s verified identity changed", WITHDRAW_LONG),
@@ -298,15 +298,7 @@ fn draw_list(
     for (offset, person) in people.iter().skip(state.scroll).take(rows).enumerate() {
         let index = state.scroll + offset;
         let at = Rect::new(area.x, area.y + offset as u16, area.width, 1);
-        draw_row(
-            frame,
-            hits,
-            theme,
-            at,
-            person,
-            index,
-            index == state.selected,
-        );
+        draw_row(frame, hits, theme, at, person, index == state.selected);
     }
 }
 
@@ -318,7 +310,6 @@ fn draw_row(
     theme: &Theme,
     at: Rect,
     person: &ChangedPerson,
-    index: usize,
     selected: bool,
 ) {
     let label = match person.warning {
@@ -368,14 +359,20 @@ fn draw_row(
     }
     let text = Rect::new(at.x, at.y, text_w, 1);
     crate::ui::draw_line(frame.buffer_mut(), text, &Line::from(spans));
-    hits.add(text, HitId::Do(Action::Identity(Click::Details(index))));
+    hits.add(
+        text,
+        HitId::Do(Action::Identity(Click::Details(person.number))),
+    );
     if shows_button {
         let button = Rect::new(at.right() - button_w, at.y, button_w, 1);
         frame.render_widget(
             Line::from(Span::styled(label, theme.style(Role::Pill))),
             button,
         );
-        hits.add(button, HitId::Do(Action::Identity(Click::Resolve(index))));
+        hits.add(
+            button,
+            HitId::Do(Action::Identity(Click::Resolve(person.number))),
+        );
     }
 }
 
@@ -453,11 +450,17 @@ mod tests {
         let (cut, hits) = line(Banner::One(&long), 41);
         assert!(cut.contains("…'s identity changed"), "{cut}");
         assert!(cut.contains(" Accept "), "{cut}");
-        assert!(hits.rect_of(HitId::Do(Action::AcceptIdentity)).is_some());
+        assert!(
+            hits.rect_of(HitId::Do(Action::Identity(Click::Resolve(0))))
+                .is_some()
+        );
         // So narrow there is only the button: it still does it.
         let (tiny, hits) = line(Banner::One(&long), 8);
         assert!(tiny.contains("Accept"), "{tiny}");
-        assert!(hits.rect_of(HitId::Do(Action::AcceptIdentity)).is_some());
+        assert!(
+            hits.rect_of(HitId::Do(Action::Identity(Click::Resolve(0))))
+                .is_some()
+        );
     }
 
     /// One row of the list, `width` wide, as drawn.
@@ -466,7 +469,7 @@ mod tests {
         let mut hits = HitMap::default();
         let mut terminal = Terminal::new(TestBackend::new(width, 1)).unwrap();
         terminal
-            .draw(|frame| draw_row(frame, &mut hits, &theme, frame.area(), person, 0, true))
+            .draw(|frame| draw_row(frame, &mut hits, &theme, frame.area(), person, true))
             .unwrap();
         let buffer = terminal.backend().buffer();
         (0..width)
@@ -517,7 +520,7 @@ mod tests {
         assert!(wide.contains(" Details "), "{wide}");
         assert!(hits.rect_of(HitId::Do(Action::IdentityChanges)).is_some());
         assert!(
-            hits.rect_of(HitId::Do(Action::WithdrawVerification))
+            hits.rect_of(HitId::Do(Action::Identity(Click::Resolve(0))))
                 .is_none()
         );
         let (narrow, _) = line(Banner::One(&bob), 36);

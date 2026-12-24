@@ -23,9 +23,6 @@ use matrix_sdk::encryption::verification::{
 use matrix_sdk::event_handler::{EventHandlerHandle, RawEvent};
 use matrix_sdk::ruma::api::client::state::get_state_event_for_key;
 use matrix_sdk::ruma::api::client::to_device::send_event_to_device::v3::Request as SendToDevice;
-use matrix_sdk::ruma::api::client::uiaa::{
-    AuthData, MatrixUserIdentifier, Password, UserIdentifier,
-};
 use matrix_sdk::ruma::api::error::ErrorKind;
 use matrix_sdk::ruma::encryption::CrossSigningKey;
 use matrix_sdk::ruma::events::key::verification::VerificationMethod;
@@ -53,6 +50,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use super::crypto_handle::CryptoHandle;
+use super::recovery::{NotPublished, publish};
 use super::{MatrixEvent, RecoveryStatus, Secret, recovery_status};
 use crate::rt::{self, JoinHandle, JoinSet};
 use crate::text::sanitize_line;
@@ -314,15 +312,22 @@ pub enum SetUpOutcome {
     NeedsPassword {
         rejected: bool,
     },
+    /// It is approved on the account's web page (`url`, where the server names one), and then
+    /// set up is tried again.
+    Web {
+        url: Option<String>,
+    },
     Failed(String),
 }
 
-/// Hand-written: the reason for a failure is the SDK's error text.
+/// Hand-written: the reason for a failure is the SDK's error text, and an address names the
+/// server.
 impl std::fmt::Debug for SetUpOutcome {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Done => f.write_str("Done"),
             Self::NeedsPassword { rejected } => write!(f, "NeedsPassword(rejected: {rejected})"),
+            Self::Web { url } => write!(f, "Web(url: {})", url.is_some()),
             Self::Failed(_) => f.write_str("Failed"),
         }
     }
@@ -1307,13 +1312,13 @@ impl Drop for Verifier {
     }
 }
 
-/// Creates the account's cross-signing identity unless it has one. Servers that follow
-/// MSC3967 allow the first upload without a password; others ask for it.
+/// Creates the account's cross-signing identity unless it has one ([`publish`]). Servers that
+/// follow MSC3967 allow the first upload without a password; others ask for it, or for an
+/// approval on the account's web page.
 pub(super) async fn set_up_cross_signing(
     client: &Client,
     password: Option<Secret>,
 ) -> SetUpOutcome {
-    let encryption = client.encryption();
     let failed = |err: matrix_sdk::Error| {
         // Logged here, while the error is still a value: the text for the user can
         // name the server and the account.
@@ -1328,7 +1333,7 @@ pub(super) async fn set_up_cross_signing(
         None => made_here(client).await,
         Some(_) => on_server(client, user_id).await.map(Some),
     };
-    let again = match there {
+    let asked = match there {
         Ok(None) => false,
         Ok(Some(OnServer::Nothing)) => true,
         Ok(Some(OnServer::Ours)) => {
@@ -1340,51 +1345,14 @@ pub(super) async fn set_up_cross_signing(
         }
         Err(err) => return failed(err),
     };
-    making_identity(client).await;
-    let first = if again {
-        // An attempt before created the keys here already; upload those, and get the
-        // server's session for the password along the way.
-        encryption.bootstrap_cross_signing(None).await
-    } else {
-        encryption.bootstrap_cross_signing_if_needed(None).await
-    };
-    let err = match first {
+    match publish(client, user_id, password, asked).await {
         Ok(()) => {
             refresh_own_keys(client).await;
-            identity_is_out(client).await;
-            return SetUpOutcome::Done;
-        }
-        Err(err) => {
-            identity_not_made(client).await;
-            err
-        }
-    };
-    let Some(info) = err.as_uiaa_response() else {
-        return failed(err);
-    };
-    let Some(password) = password else {
-        return SetUpOutcome::NeedsPassword { rejected: false };
-    };
-    let mut auth = Password::new(
-        UserIdentifier::Matrix(MatrixUserIdentifier::new(user_id.to_string())),
-        // The request needs a `String` of its own; ours is wiped as it is dropped.
-        password.as_str().to_owned(),
-    );
-    drop(password);
-    auth.session = info.session.clone();
-    match encryption
-        .bootstrap_cross_signing(Some(AuthData::Password(auth)))
-        .await
-    {
-        Ok(()) => {
-            refresh_own_keys(client).await;
-            identity_is_out(client).await;
             SetUpOutcome::Done
         }
-        Err(err) if err.as_uiaa_response().is_some() => {
-            SetUpOutcome::NeedsPassword { rejected: true }
-        }
-        Err(err) => failed(err),
+        Err(NotPublished::NeedsPassword { rejected }) => SetUpOutcome::NeedsPassword { rejected },
+        Err(NotPublished::Web { url }) => SetUpOutcome::Web { url },
+        Err(NotPublished::Failed(err)) => failed(err),
     }
 }
 
@@ -2871,7 +2839,7 @@ pub(super) mod tests {
     use matrix_sdk::config::SyncSettings;
     use matrix_sdk::encryption::identities::Device;
     use matrix_sdk::ruma::api::client::account::register::v3::Request as RegisterRequest;
-    use matrix_sdk::ruma::api::client::uiaa::RegistrationToken;
+    use matrix_sdk::ruma::api::client::uiaa::{AuthData, RegistrationToken};
     use matrix_sdk::ruma::events::secret::request::{
         RequestAction, SecretName, ToDeviceSecretRequestEvent,
     };

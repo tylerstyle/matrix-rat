@@ -165,9 +165,7 @@ impl App {
                     if let SetUpStep::Web { url: Some(url) } = &form.step {
                         let url = url.clone();
                         self.open_externally(url);
-                        self.show_toast(
-                            "Opened in your browser. Approve it there, then choose Try again.",
-                        );
+                        self.show_toast(crate::recovery::APPROVE_OPENED);
                     }
                 }
                 // Not on this page, or not yet (the guard time).

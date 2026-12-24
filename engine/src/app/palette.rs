@@ -286,6 +286,7 @@ impl App {
         let ctx = self.palette_context();
         let mut palette = Palette::open(ctx);
         palette.message_target = target;
+        palette.changed_person = self.banner_person();
         self.open_modal(Modal::Palette(palette));
     }
 
@@ -338,7 +339,7 @@ impl App {
     }
 
     pub(super) fn run_palette_at(&mut self, filtered_index: usize) {
-        let (entry, pick, message_target, audio_is_stop) = match &mut self.modal {
+        let (entry, pick, message_target, audio_is_stop, changed_person) = match &mut self.modal {
             Some(Modal::Palette(palette)) => {
                 let entry = palette.entry_at(filtered_index).cloned();
                 let pick = entry
@@ -347,9 +348,10 @@ impl App {
                     .and_then(|_| palette.pick.take());
                 let message_target = palette.message_target.take();
                 let audio_is_stop = palette.audio_is_stop;
-                (entry, pick, message_target, audio_is_stop)
+                let changed_person = palette.changed_person;
+                (entry, pick, message_target, audio_is_stop, changed_person)
             }
-            _ => (None, None, None, false),
+            _ => (None, None, None, false, 0),
         };
         let Some(entry) = entry else {
             return;
@@ -452,6 +454,12 @@ impl App {
             self.timeline_viewer = None;
         }
         match entry.target {
+            // Named after a person that the banner does not name any more: they are listed.
+            Target::Action(Action::AcceptIdentity | Action::WithdrawVerification)
+                if self.banner_person() != changed_person =>
+            {
+                self.perform(Action::IdentityChanges);
+            }
             Target::Action(action) => self.perform(action),
             Target::Room(room_id) => {
                 if let Some(pick) = pick {

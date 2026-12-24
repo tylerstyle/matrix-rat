@@ -404,6 +404,10 @@ pub enum Button {
     Show,
     /// Create the account's cross-signing keys.
     SetUp,
+    /// Open the account's web page, where that is approved.
+    OpenPage,
+    /// It was approved there: create them now.
+    TryAgain,
     /// Send our unanswered request again.
     Retry,
     /// Verify this device once more, to get the signing keys it lacks.
@@ -424,6 +428,8 @@ impl Button {
             Self::Close => " Close ",
             Self::Show => " Show ",
             Self::SetUp => " Set up ",
+            Self::OpenPage => " Open in browser ",
+            Self::TryAgain => " Try again ",
             Self::Retry => " Ask again ",
             Self::VerifyAgain => " Verify again ",
             Self::RecoveryKey => " Enter recovery key ",
@@ -439,6 +445,8 @@ impl Button {
                 | Self::Start
                 | Self::Match
                 | Self::SetUp
+                | Self::OpenPage
+                | Self::TryAgain
                 | Self::Retry
                 | Self::VerifyAgain
                 | Self::RecoveryKey
@@ -462,6 +470,15 @@ pub enum PopupKind {
     Replaced,
 }
 
+/// Where setting up cross-signing is approved.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Approval {
+    /// On this web page of the account.
+    Page(String),
+    /// The server names no page: another app has to do it.
+    Nowhere,
+}
+
 #[derive(Clone)]
 pub struct VerifyPopup {
     pub kind: PopupKind,
@@ -475,6 +492,8 @@ pub struct VerifyPopup {
     pub password: Option<LineEdit>,
     /// Why the last password did not work.
     pub password_error: Option<&'static str>,
+    /// Setting up cross-signing is not done with a password, but approved elsewhere.
+    pub approval: Option<Approval>,
     /// Set by the last draw: every emoji (or digit) of the comparison is on screen.
     /// Until then "They match" is not offered.
     pub compare_shown: bool,
@@ -495,6 +514,7 @@ impl std::fmt::Debug for VerifyPopup {
             .field("kind", &self.kind)
             .field("focus", &self.focus)
             .field("password_field", &self.password.is_some())
+            .field("approval", &self.approval.is_some())
             .field("compare_shown", &self.compare_shown)
             .finish_non_exhaustive()
     }
@@ -508,6 +528,7 @@ impl VerifyPopup {
             field_focused: false,
             password: None,
             password_error: None,
+            approval: None,
             compare_shown: false,
             armed_at: Instant::now(),
             scroll: 0,
@@ -559,7 +580,11 @@ impl VerifyPopup {
         use Button as B;
         match self.kind {
             PopupKind::SetUp if state.setting_up => &[],
-            PopupKind::SetUp => &[B::SetUp, B::Close],
+            PopupKind::SetUp => match self.approval {
+                None => &[B::SetUp, B::Close],
+                Some(Approval::Page(_)) => &[B::OpenPage, B::TryAgain, B::Close],
+                Some(Approval::Nowhere) => &[B::Close],
+            },
             PopupKind::Status => &[B::Close],
             PopupKind::KeysMissing | PopupKind::Replaced => {
                 fix_buttons(&state.security.unwrap_or_default())

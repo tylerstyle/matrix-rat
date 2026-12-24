@@ -1014,6 +1014,7 @@ mod on_a_server {
 
     mod login_here;
     mod not_kept;
+    mod set_up;
 
     const LONG: Duration = Duration::from_secs(60);
 
@@ -1162,7 +1163,10 @@ mod on_a_server {
             // Without an address a form goes back to its own page.
             let to = attribute(&open, "action").unwrap_or_default();
             let mut fields = Vec::new();
-            let (mut logs_in, mut registers, mut approves) = (false, false, false);
+            // Continuwuity's button for a new identity, with nothing else to say what it is.
+            let resets = tags(form, "button")
+                .any(|tag| attribute(tag, "class").as_deref() == Some("slowdown"));
+            let (mut logs_in, mut registers, mut approves) = (false, false, resets);
             for tag in tags(form, "input") {
                 let Some(name) = attribute(tag, "name") else {
                     continue;
@@ -1170,6 +1174,7 @@ mod on_a_server {
                 let given = attribute(tag, "value").unwrap_or_default();
                 registers |= name == "mode" && given == "register";
                 approves |= name == "stage" && given == "confirm";
+                approves |= name == "action" && given == "org.matrix.cross_signing_reset";
                 let value = match name.as_str() {
                     "username" | "identifier" => user.to_owned(),
                     "password" => {
@@ -1239,6 +1244,20 @@ mod on_a_server {
             filled_in("<h1>Device approved</h1>", "alice", "secret"),
             None
         );
+        let reset = r#"<form method="POST" action="/_tuwunel/oidc/account_callback">
+            <input type="hidden" name="action" value="org.matrix.cross_signing_reset">
+            <input type="hidden" name="loginToken" value="tok">
+            <button type="submit" class="danger">Reset cross-signing</button></form>"#;
+        assert_eq!(
+            filled_in(reset, "alice", "secret"),
+            Some((
+                "/_tuwunel/oidc/account_callback".to_owned(),
+                pairs(&[
+                    ("action", "org.matrix.cross_signing_reset"),
+                    ("loginToken", "tok"),
+                ])
+            ))
+        );
         let back = r#"<head><meta charset="UTF-8">
             <meta http-equiv="refresh" content="0; URL=http://127.0.0.1:2099/?code=a&amp;state=b">"#;
         assert_eq!(
@@ -1288,6 +1307,13 @@ mod on_a_server {
             <input type="hidden" name="stage" value="lookup">
             <button type="submit">Continue</button></form>"#;
         assert_eq!(filled_in(again, "alice", "secret"), None);
+        let reset = r#"<form method="post">
+            <button type="submit" class="slowdown">I understand, begin the reset process</button>
+            </form>"#;
+        assert_eq!(
+            filled_in(reset, "alice", "secret"),
+            Some((String::new(), Vec::new()))
+        );
         // Where a form without an address goes.
         let page = Url::parse("http://localhost:1/grant/device_code?user_code=123456").unwrap();
         assert_eq!(page.join("").unwrap(), page);
@@ -1327,9 +1353,9 @@ mod on_a_server {
         }
     }
 
-    /// A worker logged in by the browser on a new account, whose keys and backup it has
-    /// set up; and that account.
-    async fn by_the_browser(
+    /// A worker logged in by the browser on a new account, which has no keys yet; and that
+    /// account.
+    async fn without_keys(
         prefix: &str,
     ) -> (
         String,
@@ -1361,6 +1387,20 @@ mod on_a_server {
             |e| matches!(e, MatrixEvent::Security(s) if s.identity == Identity::Missing),
         )
         .await;
+        (name, password, root, a, events)
+    }
+
+    /// The same, and it has set up the account's keys and backup.
+    async fn by_the_browser(
+        prefix: &str,
+    ) -> (
+        String,
+        String,
+        std::path::PathBuf,
+        MatrixHandle,
+        MatrixEventRx,
+    ) {
+        let (name, password, root, a, mut events) = without_keys(prefix).await;
         set_up_here(&a, &mut events, &password).await;
         (name, password, root, a, events)
     }
