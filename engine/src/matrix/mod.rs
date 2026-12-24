@@ -83,6 +83,9 @@ pub use access::{AllowedSpace, KnownRules};
 pub use agent::{
     AgentCmd, AgentEvent, FileToSend, Found, HeldFile, MAX_WATCHED as AGENT_MAX_WATCHED,
 };
+// For the tests of the agent channel: how much of a batch a watch is told.
+#[cfg(all(test, not(target_family = "wasm")))]
+pub use agent::WATCH_TAIL as AGENT_WATCH_TAIL;
 pub use auth::{Hold, SecretStoreMode};
 // For the login screen, which says what a server on plain http means.
 pub(crate) use auth::https_or_loopback;
@@ -8694,6 +8697,7 @@ mod tests {
             edited: false,
             own: false,
             truncated: false,
+            hidden_characters: false,
             warning: None,
             verified: true,
             untrusted: None,
@@ -8727,7 +8731,7 @@ mod tests {
             (
                 AgentEvent::Read {
                     request: 5,
-                    result: Ok(vec![told.clone()]),
+                    result: Ok(vec![told.clone()].into()),
                 },
                 "Agent(Read(request 5, 1 messages))",
             ),
