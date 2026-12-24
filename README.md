@@ -1371,6 +1371,12 @@ There is no command that lists or removes profiles; a profile is its two folders
   identity only stops the warning, in every room; it does not verify the person. The
   open room is watched when it is encrypted, and it lists at most 50 people by name (the
   rest are counted).
+- **When this device counts as verified:** once it knows your account's identity for sure,
+  from a comparison with a device that is verified itself, or from your recovery key. That
+  the server shows it as signed is not enough. If the emoji match but the other device is
+  not verified, or your encryption was reset a short time ago, matrix-rat says that the
+  comparison did not confirm your account's identity, and this device stays unverified:
+  verify it again with a device that is verified, or enter your recovery key.
 - **"⚠ keys missing — fix"** in the status line: this device is verified, but it did not
   get your signing keys, so it cannot verify your other devices or other people, and
   older encrypted messages may stay locked. That can happen, rarely, when the new device

@@ -239,7 +239,7 @@ pub(super) mod tests {
     use matrix_sdk::ruma::events::MessageLikeEventContent;
     use matrix_sdk::ruma::events::key::verification::VerificationMethod;
     use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
-    use matrix_sdk::ruma::{EventId, device_id, room_id, user_id};
+    use matrix_sdk::ruma::{DeviceId, EventId, device_id, room_id, user_id};
     use matrix_sdk_base::crypto::types::requests::{
         AnyIncomingResponse, AnyOutgoingRequest, OutgoingVerificationRequest, RoomMessageRequest,
     };
@@ -499,6 +499,19 @@ pub(super) mod tests {
 
     /// Our side at `server`: a client as this app builds it, which knows nobody yet.
     pub(in crate::matrix) async fn ours_at(server: &str) -> (Client, CryptoHandle, Side) {
+        let me = user_id!("@me:localhost");
+        let (client, handle, machine) = client_at(server, me, device_id!("OURS")).await;
+        let ours = Side::new(me, machine).await;
+        (client, handle, ours)
+    }
+
+    /// A client as this app builds it, just logged in as `user`: its account may have an
+    /// identity, this device has no keys of it. With the machine inside.
+    pub(in crate::matrix) async fn client_at(
+        server: &str,
+        user: &UserId,
+        device: &DeviceId,
+    ) -> (Client, CryptoHandle, OlmMachine) {
         let (store, handle) =
             CryptoHandle::share(matrix_sdk_base::crypto::store::MemoryStore::new());
         let stores = StoreConfig::new(CrossProcessLockConfig::SingleProcess).crypto_store(store);
@@ -506,11 +519,10 @@ pub(super) mod tests {
             .homeserver_url(server)
             .request_config(RequestConfig::new().disable_retry());
         let (client, handle) = handle.build(builder, stores).await.unwrap();
-        let me = user_id!("@me:localhost");
         let session = matrix_sdk::AuthSession::Matrix(MatrixSession {
             meta: matrix_sdk::SessionMeta {
-                user_id: me.to_owned(),
-                device_id: device_id!("OURS").to_owned(),
+                user_id: user.to_owned(),
+                device_id: device.to_owned(),
             },
             tokens: SessionTokens {
                 access_token: "token".into(),
@@ -520,8 +532,7 @@ pub(super) mod tests {
         client.restore_session(session).await.unwrap();
         let inner = handle.inner.as_ref().and_then(Weak::upgrade).unwrap();
         let machine = inner.olm_machine().await.clone().unwrap();
-        let ours = Side::new(me, machine).await;
-        (client, handle, ours)
+        (client, handle, machine)
     }
 
     /// The other person.

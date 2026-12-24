@@ -57,10 +57,14 @@ use crate::text::sanitize_line;
 use crate::time::Instant;
 
 mod late;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod own;
 
 // ----- what the UI sees ---------------------------------------------------------------
 
-/// Whether this device is trusted by the account's own cross-signing identity.
+/// Whether this device is trusted by the account's own cross-signing identity, which counts
+/// once this device knows that identity for sure: compared with a device that does, or with
+/// its private key here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DeviceTrust {
     #[default]
@@ -170,16 +174,24 @@ pub enum VerifyStage {
     /// Both sides did; our signature on the other person is on its way to the server.
     /// Only there it lasts: the SDK holds it in memory until it is sent.
     Saving,
+    /// What was to be verified is: this device knows the account's own identity for sure,
+    /// or trusts the other device or person.
     Done,
+    /// Between two devices of the account: the comparison went well, but it did not verify
+    /// what it was for. This device still does not know the account's identity for sure
+    /// (the other one is not verified itself, or the identity is a new one), or it does not
+    /// know the other device any more.
+    Unconfirmed,
     /// Ended without success; `reason` is ready to show.
-    Cancelled {
-        reason: String,
-    },
+    Cancelled { reason: String },
 }
 
 impl VerifyStage {
     pub fn is_final(&self) -> bool {
-        matches!(self, Self::Done | Self::Cancelled { .. })
+        matches!(
+            self,
+            Self::Done | Self::Unconfirmed | Self::Cancelled { .. }
+        )
     }
 }
 
@@ -196,6 +208,7 @@ impl std::fmt::Debug for VerifyStage {
             Self::Confirmed => f.write_str("Confirmed"),
             Self::Saving => f.write_str("Saving"),
             Self::Done => f.write_str("Done"),
+            Self::Unconfirmed => f.write_str("Unconfirmed"),
             Self::Cancelled { .. } => f.write_str("Cancelled"),
         }
     }
@@ -1622,12 +1635,14 @@ impl Flow {
             self.peer = sanitize_line(request.other_user_id().as_str());
         }
         // A device that is verified but lacks the signing keys gets them with a new
-        // verification: it is the one being verified then, too.
+        // verification: it is the one being verified then, too. So is one that is signed,
+        // but by an identity it has not confirmed.
         self.this_device = request.is_self_verification()
             && !(matches!(
                 client.encryption().get_own_device().await,
                 Ok(Some(device)) if device.is_cross_signed_by_owner()
-            ) && has_signing_keys(&client).await);
+            ) && has_signing_keys(&client).await
+                && own_identity_verified(&client).await == Some(true));
         while let Ended::Replaced(new) = self.follow(&client, &request, &mut answers).await {
             request = new;
         }
@@ -1880,6 +1895,16 @@ impl Flow {
             }),
             // Shown once our confirmation is out (see `answer`), not as it is made.
             SasState::Confirmed => {}
+            SasState::Done {
+                verified_identities,
+                ..
+            } if self.own => {
+                let own = sas.own_user_id();
+                let told = verified_identities
+                    .iter()
+                    .any(|identity| identity.user_id() == own);
+                self.finish_own(client, other.device_id(), told).await;
+            }
             SasState::Done { .. } => self.finish(client, sas.other_user_id()).await,
             SasState::Cancelled(info) => self.show(VerifyStage::Cancelled {
                 reason: cancel_reason(&info),
@@ -1887,12 +1912,36 @@ impl Flow {
         }
     }
 
+    /// Both of the user's devices have confirmed. That the comparison is over does not say
+    /// what came of it: the SDK leaves out an identity the other device did not vouch for
+    /// (`told`: it vouched for the account's), and a device that is gone or has other keys by
+    /// now. So the store is asked, for a moment: the SDK writes there just after it says that
+    /// the comparison is over.
+    async fn finish_own(&mut self, client: &Client, other: &DeviceId, told: bool) {
+        let verified = if self.this_device {
+            let known = move || async move { own_identity_verified(client).await == Some(true) };
+            told && noted(known).await
+        } else {
+            noted(move || own_device_trusted(client, other)).await
+        };
+        self.show(if verified {
+            VerifyStage::Done
+        } else {
+            tracing::info!(
+                this_device = self.this_device,
+                told,
+                "a comparison between our own devices verified nothing"
+            );
+            VerifyStage::Unconfirmed
+        });
+    }
+
     /// Both sides have confirmed. Another person counts as verified by our signature on
     /// their identity, which the SDK has made by now but keeps in memory until it is
     /// sent: if matrix-rat ended before, the verification would be lost without a word,
     /// for every device of ours. So it is done once the server shows the signature.
     async fn finish(&mut self, client: &Client, user: &UserId) {
-        if self.own || !signs(client, user).await {
+        if !signs(client, user).await {
             self.show(VerifyStage::Done);
             return;
         }
@@ -1960,6 +2009,49 @@ impl Flow {
             self.fail(what, err);
         }
     }
+}
+
+/// Before each look at what a comparison between our own devices has changed in the store:
+/// some four seconds in all.
+const LOOKS_FOR_IT: [Duration; 7] = [
+    Duration::ZERO,
+    Duration::from_millis(50),
+    Duration::from_millis(100),
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+];
+
+/// Whether `there` holds now or in the next moments.
+async fn noted<F: Future<Output = bool>>(there: impl Fn() -> F) -> bool {
+    for delay in LOOKS_FOR_IT {
+        rt::sleep(delay).await;
+        if there().await {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether this device knows the account's own identity for sure: it compared it with a
+/// device that does, or holds its private key. `None` while the store has none or cannot be
+/// read.
+async fn own_identity_verified(client: &Client) -> Option<bool> {
+    let encryption = client.encryption();
+    let own = encryption.get_user_identity(client.user_id()?).await;
+    own.ok().flatten().map(|own| own.is_verified())
+}
+
+/// Whether this device trusts the account's device `device` now.
+async fn own_device_trusted(client: &Client, device: &DeviceId) -> bool {
+    let Some(own) = client.user_id() else {
+        return false;
+    };
+    matches!(
+        client.encryption().get_device(own, device).await,
+        Ok(Some(device)) if device.is_verified()
+    )
 }
 
 /// Whether a verification of `user` makes a signature of ours that can be seen: they have
@@ -2350,13 +2442,23 @@ pub(super) async fn identity_published(
     Ok(response.master_keys.contains_key(user_id))
 }
 
+/// How this device stands, now that the account's identity has signed it: that counts once
+/// the identity itself is verified here. Unknown while the store does not say.
+async fn signed_device(client: &Client) -> DeviceTrust {
+    match own_identity_verified(client).await {
+        Some(true) => DeviceTrust::Verified,
+        Some(false) => DeviceTrust::Unverified,
+        None => DeviceTrust::Unknown,
+    }
+}
+
 async fn security(client: &Client, user_id: &UserId, checks: &mut IdentityChecks) -> Security {
     let encryption = client.encryption();
     let device = match encryption.get_own_device().await {
-        Ok(Some(device)) if device.is_cross_signed_by_owner() => DeviceTrust::Verified,
+        Ok(Some(device)) if device.is_cross_signed_by_owner() => signed_device(client).await,
         Ok(Some(_)) => DeviceTrust::Unverified,
         _ => match encryption.verification_state().get() {
-            VerificationState::Verified => DeviceTrust::Verified,
+            VerificationState::Verified => signed_device(client).await,
             VerificationState::Unverified => DeviceTrust::Unverified,
             VerificationState::Unknown => DeviceTrust::Unknown,
         },
@@ -2482,6 +2584,17 @@ pub(super) mod tests {
             "recovery's state kept {} wakers",
             recovery.kept()
         );
+    }
+
+    /// The SDK says that a comparison is over before it writes down what came of it.
+    #[tokio::test(start_paused = true)]
+    async fn what_the_store_learns_a_moment_late_still_counts() {
+        let began = tokio::time::Instant::now();
+        assert!(noted(|| async { began.elapsed() >= Duration::from_secs(3) }).await);
+        assert!(noted(|| async { true }).await);
+        let began = tokio::time::Instant::now();
+        assert!(!noted(|| async { false }).await);
+        assert!(began.elapsed() < Duration::from_secs(5));
     }
 
     /// A device's id is the other side's to choose, like its name: made safe to show.

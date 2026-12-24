@@ -144,6 +144,73 @@ fn fix_buttons(security: &Security) -> &'static [Button] {
     }
 }
 
+/// What to say when a comparison between two of the user's devices verified nothing
+/// ([`VerifyStage::Unconfirmed`]): the headline and what to do. There are harmless reasons
+/// for it (the other device is not verified itself, or the encryption was reset a moment
+/// ago), and they all look the same from here: so nothing is said of an attack.
+/// `buttons`: the ones shown with it.
+pub fn unconfirmed(flow: &VerifyUpdate, buttons: &[Button]) -> (String, String) {
+    let peer = &flow.peer;
+    if !flow.this_device {
+        return (
+            format!("Your device “{peer}” is not verified."),
+            "The emoji matched, but this device does not know the other one by the same keys \
+             any more: it was signed out, or its keys are new. Verify it again."
+                .to_owned(),
+        );
+    }
+    let way = match (
+        buttons.contains(&Button::VerifyAgain),
+        buttons.contains(&Button::RecoveryKey),
+    ) {
+        (true, true) => "Verify again with a device that is verified, or enter your recovery key.",
+        (true, false) => "Verify again with a device that is verified.",
+        (false, true) => "Enter your recovery key.",
+        (false, false) => "Start a verification of this session on a device that is verified.",
+    };
+    (
+        "The emoji matched, but that did not confirm your account's identity.".to_owned(),
+        format!(
+            "This happens when “{peer}” is not verified itself, or when your encryption was \
+             reset a short time ago. {way}"
+        ),
+    )
+}
+
+/// The same in one line, for when the popup is closed.
+fn unconfirmed_note(flow: &VerifyUpdate) -> String {
+    if flow.this_device {
+        "The comparison did not confirm your account's identity".to_owned()
+    } else {
+        format!(
+            "Your device “{}” is not verified: verify it again",
+            flow.peer
+        )
+    }
+}
+
+/// What a verification that ended while its popup was closed leaves as a note; `None` while
+/// it goes on.
+pub fn end_note(flow: &VerifyUpdate) -> Option<String> {
+    match &flow.stage {
+        VerifyStage::Done if flow.this_device => {
+            Some("Verified: this device is now trusted".to_owned())
+        }
+        VerifyStage::Done if flow.own => Some(format!("Verified your device “{}”", flow.peer)),
+        VerifyStage::Done => Some(format!("Verified {}", flow.peer)),
+        VerifyStage::Unconfirmed => Some(unconfirmed_note(flow)),
+        VerifyStage::Cancelled { reason } => Some(format!("Verification ended: {reason}")),
+        VerifyStage::Requested
+        | VerifyStage::Invited
+        | VerifyStage::Waiting
+        | VerifyStage::Ready
+        | VerifyStage::Starting
+        | VerifyStage::Compare { .. }
+        | VerifyStage::Confirmed
+        | VerifyStage::Saving => None,
+    }
+}
+
 /// The value the settings menu shows on its encryption row.
 pub fn setting_text(security: Option<Security>) -> &'static str {
     let Some(security) = security else {
@@ -362,6 +429,13 @@ impl VerifyPopup {
                 Some(VerifyStage::Invited | VerifyStage::Starting | VerifyStage::Confirmed) => {
                     &[B::Cancel]
                 }
+                // This device is where it was: the ways to verify it.
+                Some(VerifyStage::Unconfirmed)
+                    if state.flow.as_ref().is_some_and(|flow| flow.this_device) =>
+                {
+                    fix_buttons(&state.security.unwrap_or_default())
+                }
+                Some(VerifyStage::Unconfirmed) => &[B::Close],
                 // It goes on without the popup.
                 Some(VerifyStage::Saving | VerifyStage::Done | VerifyStage::Cancelled { .. }) => {
                     &[B::Close]
@@ -474,6 +548,62 @@ mod tests {
         assert_eq!(popup.buttons(&state), [Button::Close]);
         assert_eq!(popup.focused(&state), Some(Button::Close));
         assert_eq!(popup.escape(&state), Button::Close);
+    }
+
+    /// The ways out follow what this device has, and so do the words; Close is the default.
+    #[test]
+    fn a_comparison_that_verified_nothing_offers_what_this_device_can_do() {
+        use Button as B;
+        let popup = VerifyPopup::flow();
+        let mut state = flow(VerifyStage::Unconfirmed);
+        let cases = [
+            (
+                true,
+                RecoveryStatus::NeedsKey,
+                &[B::VerifyAgain, B::RecoveryKey, B::Close][..],
+                "Verify again with a device that is verified, or enter your recovery key.",
+            ),
+            (
+                true,
+                RecoveryStatus::NotSetUp,
+                &[B::VerifyAgain, B::Close][..],
+                "Verify again with a device that is verified.",
+            ),
+            (
+                false,
+                RecoveryStatus::NeedsKey,
+                &[B::RecoveryKey, B::Close][..],
+                "Enter your recovery key.",
+            ),
+            (
+                false,
+                RecoveryStatus::NotSetUp,
+                &[B::Close][..],
+                "Start a verification of this session on a device that is verified.",
+            ),
+        ];
+        for (other_devices, recovery, buttons, way) in cases {
+            state.security = Some(Security {
+                identity: Identity::Present,
+                device: DeviceTrust::Unverified,
+                other_devices,
+                recovery,
+                ..Security::default()
+            });
+            assert_eq!(popup.buttons(&state), buttons);
+            assert_eq!(popup.focused(&state), Some(B::Close));
+            assert_eq!(popup.escape(&state), B::Close);
+            let (headline, detail) = unconfirmed(state.flow.as_ref().unwrap(), buttons);
+            assert!(detail.ends_with(way), "{detail}");
+            for word in ["attack", "listening", "interfer", "✓"] {
+                assert!(!headline.contains(word) && !detail.contains(word), "{word}");
+            }
+        }
+        // The other device was to be verified: nothing about this one changes that.
+        if let Some(flow) = &mut state.flow {
+            flow.this_device = false;
+        }
+        assert_eq!(popup.buttons(&state), [B::Close]);
     }
 
     #[test]

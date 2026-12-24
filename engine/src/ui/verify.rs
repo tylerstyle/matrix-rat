@@ -13,7 +13,9 @@ use crate::modal::Modal;
 use crate::text::{width, wrap_at_spaces};
 use crate::theme::{Role, Theme};
 use crate::time::Instant;
-use crate::verify::{Button, Hint, PopupKind, VerifyPopup, VerifyState, describe, stuck};
+use crate::verify::{
+    Button, Hint, PopupKind, VerifyPopup, VerifyState, describe, stuck, unconfirmed,
+};
 
 const WIDTH: u16 = 66;
 /// Space between two emoji columns.
@@ -420,6 +422,10 @@ fn flow_body(
             };
             vec![Row::Text(headline, Role::StatusOk), Row::Blank, detail]
         }
+        VerifyStage::Unconfirmed => {
+            let (headline, detail) = unconfirmed(flow, buttons);
+            vec![text(headline), Row::Blank, muted(&detail)]
+        }
         VerifyStage::Cancelled { reason } => vec![Row::Text(format!("✕ {reason}"), Role::Error)],
     };
     let footer = if flow.stage.is_final() && buttons.len() > 1 {
@@ -665,6 +671,18 @@ mod tests {
         insta::assert_snapshot!("verify_compare_other_device", render(&mut app, 100, 24));
         app.on_matrix(update(VerifyStage::Done));
         insta::assert_snapshot!("verify_done", render(&mut app, 100, 24));
+        // The comparison went well, but verified nothing.
+        app.on_matrix(update(VerifyStage::Unconfirmed));
+        insta::assert_snapshot!("verify_unconfirmed", render(&mut app, 100, 24));
+        app.on_matrix(MatrixEvent::Verification(VerifyUpdate {
+            flow: 1,
+            peer: "Element Desktop (QWERTYUIOP)".into(),
+            own: true,
+            this_device: false,
+            peer_verified: false,
+            stage: VerifyStage::Unconfirmed,
+        }));
+        insta::assert_snapshot!("verify_unconfirmed_other_device", render(&mut app, 100, 24));
     }
 
     fn compare_stage() -> VerifyStage {

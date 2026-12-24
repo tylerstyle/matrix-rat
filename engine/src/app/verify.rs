@@ -9,7 +9,7 @@ use crate::matrix::{
 };
 use crate::modal::{Modal, RecoveryForm};
 use crate::time::Instant;
-use crate::verify::{Button, PopupKind, VerifyPopup, keys_missing, stuck};
+use crate::verify::{Button, PopupKind, VerifyPopup, end_note, keys_missing, stuck};
 
 impl App {
     /// The verification popup is showing the running verification.
@@ -357,24 +357,7 @@ impl App {
                 std::mem::discriminant(&f.stage) != std::mem::discriminant(&update.stage)
             });
         let final_stage = update.stage.is_final();
-        let summary = match &update.stage {
-            VerifyStage::Done if update.this_device => {
-                Some("Verified: this device is now trusted".to_owned())
-            }
-            VerifyStage::Done if update.own => {
-                Some(format!("Verified your device “{}”", update.peer))
-            }
-            VerifyStage::Done => Some(format!("Verified {}", update.peer)),
-            VerifyStage::Cancelled { reason } => Some(format!("Verification ended: {reason}")),
-            VerifyStage::Requested
-            | VerifyStage::Invited
-            | VerifyStage::Waiting
-            | VerifyStage::Ready
-            | VerifyStage::Starting
-            | VerifyStage::Compare { .. }
-            | VerifyStage::Confirmed
-            | VerifyStage::Saving => None,
-        };
+        let summary = end_note(&update);
         let incoming = update.stage == VerifyStage::Requested;
         self.verify.flow = Some(update);
 
@@ -650,6 +633,49 @@ mod tests {
         app.on_matrix(update(1, VerifyStage::Done));
         let screen = redraw(&mut app, &mut terminal);
         find(&screen, "Verified: this device is now trusted");
+    }
+
+    /// The comparison went well, but the other device is not verified itself (or the
+    /// identity is new): this device is where it was, and so say the popup, the status line
+    /// and the note.
+    #[test]
+    fn a_comparison_that_confirmed_nothing_is_not_shown_as_a_success() {
+        let (mut app, mut terminal, mut commands) = connected();
+        app.on_matrix(MatrixEvent::Security(unverified()));
+        app.on_matrix(update(1, compare()));
+        app.on_matrix(update(1, VerifyStage::Unconfirmed));
+        let screen = redraw(&mut app, &mut terminal);
+        find(&screen, "that did not confirm your account's");
+        for good in ["✓", "now verified", "unlocks shortly"] {
+            assert!(!screen.contains(good), "{good}: {screen}");
+        }
+        // It is over: no keys are awaited, and there are the ways to verify it after all.
+        assert!(app.verify.active().is_none() && app.verify.done_at.is_none());
+        wait_guard(&mut app);
+        app.on_event(key(KeyCode::BackTab));
+        app.on_event(key(KeyCode::BackTab));
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(drain(&mut commands), ["Verification(Request)"]);
+        let screen = redraw(&mut app, &mut terminal);
+        find(&screen, "unverified device");
+
+        // With the popup closed, a note says the same.
+        let note = |app: &App| app.toast.as_ref().map(|(text, _)| text.clone());
+        app.on_matrix(update(2, VerifyStage::Unconfirmed));
+        assert_eq!(
+            note(&app).as_deref(),
+            Some("The comparison did not confirm your account's identity")
+        );
+        // The other device is what it was about.
+        let MatrixEvent::Verification(mut other) = update(3, VerifyStage::Unconfirmed) else {
+            unreachable!();
+        };
+        other.this_device = false;
+        app.on_matrix(MatrixEvent::Verification(other));
+        assert_eq!(
+            note(&app).as_deref(),
+            Some("Your device “Phone (ABCDEFGH)” is not verified: verify it again")
+        );
     }
 
     #[test]
