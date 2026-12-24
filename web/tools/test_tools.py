@@ -1410,13 +1410,23 @@ class SmokeScriptTests(unittest.TestCase):
     def test_smoke_parallel_runs_disjoint_shards_and_aggregates_failures(self) -> None:
         if shutil.which("bash") is None:
             self.skipTest("bash not in PATH")
-        for fail_shard, expect_rc in [("", 0), ("offline-b", 1)]:
+        for fail_shard, expect_rc, http_port, other_port in [
+            ("", 0, "8096", "8094"),
+            ("offline-b", 1, "8093", "8094"),
+        ]:
             with tempfile.TemporaryDirectory() as td_str:
                 td = Path(td_str)
                 web = td / "web"
                 (web / "check").mkdir(parents=True)
                 shutil.copy2(REPO_ROOT / "web" / "check" / "smoke.sh", web / "check" / "smoke.sh")
-                (web / "check" / "serve.py").write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
+                (web / "check" / "serve.py").write_text(
+                    "import os, sys, time\n"
+                    "p = os.path.join(os.environ['RECORD'], f'serve-{sys.argv[2]}-{sys.argv[3]}')\n"
+                    "with open(p, 'w', encoding='utf-8') as f:\n"
+                    "    f.write(f'{sys.argv[2]} {sys.argv[3]}\\n')\n"
+                    "time.sleep(30)\n",
+                    encoding="utf-8",
+                )
                 (web / "dist").mkdir()
                 (web / "dist" / "index.html").write_text("<!doctype html>", encoding="utf-8")
                 record = td / "record"
@@ -1453,8 +1463,12 @@ class SmokeScriptTests(unittest.TestCase):
                     bin_dir / "node": (
                         '#!/bin/sh\n'
                         'if [ "$1" = "-e" ]; then exit 0; fi\n'
+                        'url="$2"\n'
                         'port="$3"\n'
-                        'printf "%s\\n" "$SMOKE_ONLY" > "$RECORD/shard-$port"\n'
+                        'hp=$(printf "%s" "$url" | sed "s|.*:\\([0-9]*\\)/.*|\\1|")\n'
+                        'op=$(printf "%s" "$SMOKE_OTHER" | sed "s|.*:\\([0-9]*\\)/.*|\\1|")\n'
+                        'for _ in $(seq 40); do [ -f "$RECORD/serve-$hp-$op" ] && break; sleep 0.05; done\n'
+                        'printf "%s %s %s\\n" "$url" "$SMOKE_OTHER" "$SMOKE_ONLY" > "$RECORD/shard-$port"\n'
                         'if [ -n "$FAIL_PART" ] && printf "%s" "$SMOKE_ONLY" | grep -q "$FAIL_PART"; then\n'
                         '  echo "1 passed, 1 failed"\n'
                         '  exit 1\n'
@@ -1472,6 +1486,8 @@ class SmokeScriptTests(unittest.TestCase):
                     RECORD=str(record),
                     TMPDIR=str(td),
                     SMOKE_PARALLEL="1",
+                    SMOKE_HTTP_PORT=http_port,
+                    SMOKE_OTHER_PORT=other_port,
                     SMOKE_DEBUG_PORT="9300",
                     FAIL_PART="kb" if fail_shard == "offline-b" else "",
                 )
@@ -1486,7 +1502,28 @@ class SmokeScriptTests(unittest.TestCase):
                 shard_files = sorted(record.glob("shard-*"))
                 self.assertEqual(len(shard_files), 4)
                 chrome_files = sorted(record.glob("chrome-*"))
-                self.assertEqual(len(chrome_files), len(shard_files))
+                self.assertEqual(len(chrome_files), 4)
+                serve_files = sorted(record.glob("serve-*"))
+                self.assertEqual(len(serve_files), 4)
+                # Every shard must receive its own distinct serve.py (http + other) pair.
+                serve_pairs = {
+                    tuple(f.read_text(encoding="utf-8").strip().split())
+                    for f in serve_files
+                }
+                all_serve_ports = [p for pair in serve_pairs for p in pair]
+                self.assertEqual(len(set(all_serve_ports)), 8, f"port collision: {serve_pairs}")
+                shard_addrs = []
+                for sf in shard_files:
+                    page_url, other_url, _ = sf.read_text(encoding="utf-8").strip().split(" ", 2)
+                    shard_addrs.append((page_url, other_url))
+                self.assertEqual(len({a for a, _ in shard_addrs}), 4, shard_addrs)
+                self.assertEqual(len({b for _, b in shard_addrs}), 4, shard_addrs)
+                self.assertEqual(len({u for pair in shard_addrs for u in pair}), 8, shard_addrs)
+                expected_url_pairs = {
+                    (f"http://127.0.0.1:{hp}/", f"http://127.0.0.1:{op}/")
+                    for hp, op in serve_pairs
+                }
+                self.assertEqual(set(shard_addrs), expected_url_pairs)
                 self.assertTrue((record / "trunk-args").exists())
                 self.assertTrue((record / "crash-dist").exists())
                 if expect_rc == 0:
