@@ -802,6 +802,7 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
                     && let Some(event) = event.dyn_ref::<PointerEvent>()
                 {
                     shell.observe_pointer_type(&event.pointer_type());
+                    shell.field_tapped();
                 }
             }
         })?;

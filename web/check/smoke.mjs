@@ -23277,22 +23277,40 @@ if (sessionUrl && part("phone-live")) {
       const phones = (await devicesOfC()).filter((id) => !devicesBefore.includes(id));
       const removing = removeDevicesOfC(phones);
       ended.moved = false;
+      // (Test words only.) What the page's fields hold, and when: for a run that fails.
+      const fields = () => dPage.eval(
+        "[...document.querySelectorAll('#field textarea, #field input')].filter((el) => el.value)" +
+        ".map((el) => `${el.id}:${el.value.length}:${el.value.slice(-9)}`).join('|')",
+      );
+      const seen = [];
+      const began = Date.now();
+      const look = async (what) => seen.push(`${Date.now() - began} ${what} ${await fields()}`);
       for (let i = 0; i < 100 && !ended.moved; i++) {
         word += "xw";
         await compose(word);
         await sleep(120);
         ended.moved = (await dPage.text()).includes("Log in to Matrix");
+        await look(ended.moved ? "moved" : "typed");
       }
       ended.removed = await removing;
+      await look("removed");
       await compose(`${word}xw`);
+      await look("composed");
       await insert(dPage, `${word}xw`);
+      await look("inserted");
       await sleep(1400);
+      await look("waited");
       // One more key after the pause: the page's field holds that, and nothing of before.
       await insert(dPage, "z");
       await sleep(300);
+      await look("went on");
       ended.goesOn = (await fieldValues(dPage)).includes("z");
       ended.nothingLeft = !/meet me|xwxw/.test(`${await fieldValues(dPage)}|${await dPage.text()}`);
       ended.sent = sentCount() - sentHere;
+      if (!ended.nothingLeft) {
+        const lines = (await dPage.text()).split("\n").filter((l) => /meet me|xwxw/.test(l)).map((l) => l.trim());
+        info(`[phone-d] step 9 left: screen=${JSON.stringify(lines)} fields=${JSON.stringify(seen.slice(-16))}`);
+      }
       ok("phone-live: a message does not go on in the login form that opens as the session ends, and the page's field holds nothing of it",
         ended.room && ended.focused && ended.written && phones.length === 1 && ended.removed && ended.moved &&
         ended.goesOn && ended.nothingLeft && ended.sent === 0,

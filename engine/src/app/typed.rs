@@ -166,9 +166,11 @@ impl App {
             InputEvent::Shell(
                 ShellCommand::Submit | ShellCommand::Enter | ShellCommand::SendComposer,
             ) => Input::Key,
+            // A page gives its own field the focus also by itself, as another field takes the
+            // place of the one before. A tap on it is told apart ([`App::field_tapped`]).
+            InputEvent::Shell(ShellCommand::FocusText) => Input::Other,
             InputEvent::Shell(
-                ShellCommand::FocusText
-                | ShellCommand::Palette
+                ShellCommand::Palette
                 | ShellCommand::Paste
                 | ShellCommand::RecordVoice
                 | ShellCommand::ViewerStep(_),
@@ -306,6 +308,11 @@ impl App {
     pub(super) fn keys_moved_by_user(&mut self) {
         let before = self.keys_place();
         self.note_keys_went(Input::Click, &before);
+    }
+
+    /// The text field that a shell has of its own was tapped: the user looked at it.
+    pub fn field_tapped(&mut self) {
+        self.keys_moved_by_user();
     }
 
     /// Whether a shell with a text field of its own is to write it anew, asked after each piece
@@ -769,6 +776,35 @@ mod tests {
         assert!(!app.take_field_stale());
         app.on_event(InputEvent::Shell(ShellCommand::SendComposer));
         assert_eq!(sent(&mut commands), Vec::<String>::new());
+    }
+
+    /// The page's focus goes on to the field that is there now as soon as that one is shown,
+    /// and it says so as if the field had been tapped.
+    #[test]
+    fn a_page_that_moves_its_own_focus_does_not_end_the_wait_and_a_tap_does() {
+        let edit = |text: &str| InputEvent::Edit {
+            text: text.into(),
+            cursor: text.len(),
+        };
+        for tapped in [false, true] {
+            let (mut app, _commands) = connected();
+            app.set_platform(crate::platform::Platform::Browser);
+            app.on_event(edit("my dog is "));
+            app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+            app.on_event(InputEvent::Shell(ShellCommand::FocusText));
+            if tapped {
+                app.field_tapped();
+            }
+            let before = app.text_focus().expect("a field").text().to_owned();
+            app.on_event(edit("called rex"));
+            let after = app.text_focus().expect("a field").text().to_owned();
+            if tapped {
+                assert_eq!(after, "called rex");
+            } else {
+                assert_eq!(after, before);
+                assert!(app.take_field_stale(), "it holds what went nowhere");
+            }
+        }
     }
 
     #[test]

@@ -1604,6 +1604,15 @@ impl Shell {
         }
     }
 
+    /// The user tapped the page's own text field.
+    pub(crate) fn field_tapped(&self) {
+        if !self.stopped()
+            && let Ok(mut app) = self.app.try_borrow_mut()
+        {
+            app.field_tapped();
+        }
+    }
+
     /// Updates hybrid-device pointer modality from `PointerEvent.pointerType` (`"touch"`
     /// vs `"mouse"`), immediately switching `#field` between `Overlay` and `Hidden` (in
     /// `FieldMode::Auto`) without touching the grid key bar.
