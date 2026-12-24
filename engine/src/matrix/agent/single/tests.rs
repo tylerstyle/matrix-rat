@@ -1082,9 +1082,10 @@ async fn a_page_without_messages_says_whether_the_room_begins_there() {
 
 /// Every tool of an agent against a real homeserver, in an encrypted room, for a person
 /// whom the account has verified (by comparing emoji, as people do): the agent answers
-/// a message, edits what it said, reacts, reads back, and downloads the person's file,
-/// also the one that an edit put in the place of another. What the person sends from a
-/// device that is not verified is not downloaded.
+/// a message, edits what it said, reacts, reads back (to the beginning of the room, and
+/// with a later edit), and downloads the person's file, also the one that an edit put in the
+/// place of another. What the person sends from a device that is not verified is not
+/// downloaded.
 ///
 /// `cargo test matrix::agent -- --ignored --test-threads=1`; makes its own accounts (see
 /// `verify::tests::new_account`).
@@ -1348,6 +1349,30 @@ async fn an_agent_answers_edits_reacts_reads_back_and_downloads_a_verified_users
         .map(|message| message["event_id"].as_str().unwrap())
         .collect();
     assert_eq!(page, [question.as_str(), answer.as_str()]);
+
+    // The person edits the question at last. The edit stands at the room's end, and a page
+    // from before it has the question as it is now all the same, whether or not the server
+    // sends edits along.
+    let edit = RoomMessageEventContent::text_plain("which two are they?")
+        .make_replacement(ReplacementMetadata::new(question.clone(), None));
+    room.send(edit).await.unwrap();
+    let page = call(
+        "read_messages",
+        json!({ "before_event_id": answer, "limit": 1 }),
+    )
+    .await
+    .unwrap();
+    let edited = of(&page, question.as_str()).expect("the question");
+    assert_eq!(edited["body"], "which two are they?");
+    assert_eq!(
+        (&edited["edited"], &edited["from_user"]),
+        (&json!(true), &json!(true))
+    );
+    // The room begins with it: what stands before is no message, and nothing is missing.
+    let page = call("read_messages", json!({ "before_event_id": question }))
+        .await
+        .unwrap();
+    assert_eq!(page, json!({ "messages": [] }));
 
     drop(input);
     let _ = tokio::time::timeout(Duration::from_secs(10), running).await;

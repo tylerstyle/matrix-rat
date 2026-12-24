@@ -2272,13 +2272,13 @@ impl Server {
             (Waiting::As(Box::new(message)), next)
         }));
         let mut behind: Vec<(String, String)> = Vec::new();
+        let until = (Instant::now() + LOOK_UP).min(deadline + PART_SETUP / 2);
         for _ in 0..LOOK_UP_ROUNDS {
             let room = WAIT_MESSAGES.saturating_sub(found.len());
             let batch = unchecked.split_off(unchecked.len().saturating_sub(room));
             if batch.is_empty() {
                 break;
             }
-            let until = (Instant::now() + LOOK_UP).min(deadline + PART_SETUP / 2);
             let ids = batch.iter().map(|(it, _)| it.id().to_owned()).collect();
             let mut now = self.looked_up(&room_id, ids, until).await;
             let mut failed = false;
