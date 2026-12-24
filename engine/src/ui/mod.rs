@@ -5236,7 +5236,7 @@ mod tests {
             Doubt::NoLongerVerified,
             Doubt::Unchecked,
         ];
-        for (width, height) in [(80, 24), (41, 30), (36, 30)] {
+        for (width, height) in [(80, 24), (41, 23), (41, 30), (36, 30)] {
             for doubt in &doubts {
                 let mut popup = NewPopup::new(Stage::Invite);
                 popup.room = Some(("!rats:example.org".into(), "Rats".into()));
@@ -5257,6 +5257,61 @@ mod tests {
                 assert_eq!(
                     view.contains("[ ] Share past messages"),
                     *doubt != Doubt::NoLongerVerified,
+                    "{at}:\n{view}"
+                );
+            }
+            // What is said when it failed, the longest of it, and with a request to join that
+            // was accepted.
+            let out = "Their devices may already have the keys to past messages";
+            for (accepts, said) in [
+                (
+                    false,
+                    format!(
+                        "It is not known whether the invitation went out (the server could not be \
+                         reached): look at the member list. {out}."
+                    ),
+                ),
+                (
+                    true,
+                    format!(
+                        "@erin:example.org was not let in: the server did not answer. {out}, which \
+                         cannot be taken back. Try again, with sharing or without."
+                    ),
+                ),
+                (
+                    true,
+                    format!(
+                        "{} @erin:example.org is not let in yet.",
+                        Doubt::NoLongerVerified.reason()
+                    ),
+                ),
+            ] {
+                let mut popup = NewPopup::new(Stage::Invite);
+                popup.room = Some(("!rats:example.org".into(), "Rats".into()));
+                popup.user = crate::lineedit::LineEdit::from("@erin:example.org");
+                popup.join_request = accepts.then(|| "@erin:example.org".to_owned());
+                popup.past = Some(PastMessages::Shareable);
+                popup.error = Some(said.clone());
+                let mut app = if width == 80 { App::demo() } else { phone() };
+                app.modal = Some(Modal::New(Box::new(popup)));
+                let view = render(&mut app, width, height);
+                let at = format!("{said} at {width}x{height}");
+                let (title, button) = if accepts {
+                    ("Accept a", " Accept ")
+                } else {
+                    ("Invite to", " Invite ")
+                };
+                assert!(
+                    inside(&view, title).contains(&words(&said)),
+                    "{at}:\n{view}"
+                );
+                // The field, of which 36 columns show the end.
+                assert!(
+                    inside(&view, title).contains("rin:example.org"),
+                    "{at}:\n{view}"
+                );
+                assert!(
+                    view.contains(button) && view.contains("Esc close"),
                     "{at}:\n{view}"
                 );
             }
@@ -5435,13 +5490,14 @@ mod tests {
     fn a_note_too_long_for_a_low_window_scrolls_to_its_end() {
         use crate::modal::{Modal, ToastPopup};
 
-        let text = "@erin:example.org: Invitation sent · past messages shared, but their \
+        let text = "@erin:example.org · Rats: Invitation sent · past messages shared, but their \
                     identity changed meanwhile: ask them whether they reset it";
         for (width, height, fits) in [
             (80, 24, true),
             (36, 24, true),
             (36, 11, true),
-            (41, 7, true),
+            (41, 8, true),
+            (41, 7, false),
             (41, 6, false),
             (36, 7, false),
             (36, 6, false),
@@ -5456,7 +5512,7 @@ mod tests {
             );
             assert!(first.contains("Esc close"), "{width}x{height}:\n{first}");
             assert!(
-                first.contains("@erin:example.org:"),
+                first.contains("@erin:example.org"),
                 "{width}x{height}:\n{first}"
             );
             let press = |app: &mut App, code| {

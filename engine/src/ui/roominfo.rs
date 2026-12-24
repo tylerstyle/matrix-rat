@@ -313,7 +313,11 @@ fn footer(form: &NewPopup) -> &'static str {
             "Tab move · Enter confirm · Esc back"
         }
     } else if form.share_offered() && form.focus == NewPopup::SHARE {
-        "Space on/off · Enter invite · Esc close"
+        if form.accepts() {
+            "Space on/off · Enter accept · Esc close"
+        } else {
+            "Space on/off · Enter invite · Esc close"
+        }
     } else if matches!(form.stage, Stage::Direct | Stage::Invite) && !form.user_results.is_empty() {
         if form.single {
             "↑↓ pick · Enter · Esc close"
@@ -321,7 +325,11 @@ fn footer(form: &NewPopup) -> &'static str {
             "↑↓ pick · Enter · Esc back"
         }
     } else if form.share_offered() {
-        "Tab to sharing · Enter invite · Esc close"
+        if form.accepts() {
+            "Tab to sharing · Enter accept · Esc close"
+        } else {
+            "Tab to sharing · Enter invite · Esc close"
+        }
     } else if form.single {
         "Enter continue · Esc close"
     } else {
@@ -338,7 +346,16 @@ fn one_field(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) 
     } else {
         0
     };
+    let accepts = form.accepts();
     let (hint, label, action) = match form.stage {
+        Stage::Invite if accepts => (
+            format!(
+                "Let this person into {}?",
+                form.room.as_ref().map_or("this room", |(_, name)| name)
+            ),
+            "User ID",
+            " Accept ",
+        ),
         Stage::Invite => (
             format!(
                 "Who to invite to {}? Search by name or enter @name:server.",
@@ -403,19 +420,28 @@ fn one_field(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) 
     // low, the people found give way to it, and then the field.
     let doubted = form.says_doubt();
     let field_row = u16::from(!doubted || rect.height.saturating_sub(2) > switch_row + 2);
-    let mut title = form.stage.title().to_owned();
+    let mut title = if accepts {
+        "Accept a join request".to_owned()
+    } else {
+        form.stage.title().to_owned()
+    };
     let title_w = usize::from(rect.width.saturating_sub(4));
     if field_row == 0 {
         // Nothing is typed into a field that is not there, and whom this is about is said
         // all the same.
         form.focus = NewPopup::SHARE;
         let person = sanitize_line(form.user.as_str());
-        title = truncate(&format!("Invite {person}"), title_w);
+        let what = if accepts { "Accept" } else { "Invite" };
+        title = truncate(&format!("{what} {person}"), title_w);
     }
     let mut keys = footer(form);
     // Too long for a phone, where the switch is tapped: its key gives way, not Enter.
     if offered && !busy && width(keys) > title_w {
-        keys = "Enter invite · Esc close";
+        keys = if accepts {
+            "Enter accept · Esc close"
+        } else {
+            "Enter invite · Esc close"
+        };
     }
     let inner = popup(frame, app, area, rect, &title, keys);
     let theme = app.theme.clone();
@@ -454,7 +480,7 @@ fn one_field(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) 
         let spare = spare - note_h;
         // All of the explanation, or what it says about the field alone, or none of it:
         // cut in the middle it would leave out what an address looks like.
-        if full_hint >= spare {
+        if full_hint >= spare && !accepts {
             hint_lines =
                 crate::text::wrap_at_spaces("Search by name or enter @name:server.", inner_w);
         }

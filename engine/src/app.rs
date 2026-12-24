@@ -7156,7 +7156,9 @@ impl App {
             Some(Modal::Toast(popup)) => {
                 let page = popup.page.saturating_sub(1).max(1) as isize;
                 match (code, mods) {
-                    (KeyCode::Enter | KeyCode::Char(' ' | 'q'), KeyModifiers::NONE) => {
+                    (KeyCode::Enter, KeyModifiers::NONE) => self.close_modal(),
+                    // One that opened by itself can come between two words.
+                    (KeyCode::Char(' ' | 'q'), KeyModifiers::NONE) if !popup.is_unasked() => {
                         self.close_modal();
                     }
                     (KeyCode::Up, _) => popup.scroll_by(-1),

@@ -36,7 +36,7 @@ use tokio::sync::{Notify, watch};
 
 use super::MatrixEvent;
 use super::access::{KnownRules, RoomAllow, RoomGuestAccess};
-use super::invite::{Doubt, InviteFailed, PastMessages, PastShared};
+use super::invite::{Asked, Doubt, InviteFailed, PastMessages, PastShared};
 use super::spaces::{SpaceDetails, SpaceEdit};
 use crate::model::RoomPower;
 use crate::picture_metadata::Metadata;
@@ -194,6 +194,9 @@ pub enum ManageCmd {
         request: u64,
         room_id: String,
         user_id: String,
+        /// As in [`Self::Invite`], with `despite`. On until the user was asked.
+        share: bool,
+        despite: Option<Doubt>,
     },
     /// Decline an incoming knock request.
     DeclineKnock {
@@ -384,7 +387,6 @@ impl ManageCmd {
             | Self::SetName { room_id, .. }
             | Self::SetOwnName { room_id, .. }
             | Self::SetTopic { room_id, .. }
-            | Self::AcceptKnock { room_id, .. }
             | Self::DeclineKnock { room_id, .. }
             | Self::EnableEncryption { room_id }
             | Self::SetRoomAvatar { room_id, .. }
@@ -393,6 +395,12 @@ impl ManageCmd {
             | Self::DeleteLocalAlias { room_id, .. }
             | Self::SetPermissions { room_id, .. } => vec![room(room_id)],
             Self::Invite {
+                room_id,
+                share,
+                despite,
+                ..
+            }
+            | Self::AcceptKnock {
                 room_id,
                 share,
                 despite,
@@ -1549,7 +1557,16 @@ impl Manager {
                 request,
                 room_id,
                 user_id,
-            } => self.spawn_invitation(request, Change::AcceptKnock, room_id, user_id, true, None),
+                share,
+                despite,
+            } => self.spawn_invitation(
+                request,
+                Change::AcceptKnock,
+                room_id,
+                user_id,
+                share,
+                despite,
+            ),
             ManageCmd::DeclineKnock { room_id, user_id } => {
                 self.spawn_member_action(
                     room_id,
@@ -2075,10 +2092,10 @@ impl Manager {
         share: bool,
         despite: Option<Doubt>,
     ) {
-        let what = if change == Change::AcceptKnock {
-            "accept that join request"
+        let asked = if change == Change::AcceptKnock {
+            Asked::Accept
         } else {
-            "invite"
+            Asked::Invite
         };
         let client = self.client.clone();
         let events = self.events.clone();
@@ -2089,7 +2106,7 @@ impl Manager {
             room_id: room_id.clone(),
             user_id: user_id.clone(),
             change,
-            result: Err(InviteFailed::itself(format!("Could not {what}."))),
+            result: Err(InviteFailed::itself(format!("Could not {}.", asked.what()))),
         };
         self.spawn_guarded(
             "manage::invite",
@@ -2099,7 +2116,7 @@ impl Manager {
                     &client,
                     &room_id,
                     &user_id,
-                    what,
+                    asked,
                     share,
                     despite.as_ref(),
                     budget,
@@ -4209,6 +4226,8 @@ pub(super) mod tests {
                 request: 8,
                 room_id: inviting::ROOM.into(),
                 user_id: inviting::BOB.into(),
+                share: true,
+                despite: None,
             });
             let result = match next_manage(&mut received).await {
                 ManageEvent::Invited {
@@ -4574,6 +4593,7 @@ pub(super) mod tests {
                 text: "Not invited. bob is secret".into(),
                 sharing: true,
                 doubt: Some(changed()),
+                to_be_read: true,
             }),
         };
         assert_eq!(
@@ -4590,8 +4610,13 @@ pub(super) mod tests {
             request: 3,
             room_id: "!r:example.org".into(),
             user_id: "@bob:example.org".into(),
+            share: true,
+            despite: Some(changed()),
         };
-        assert!(!format!("{command:?}").contains("bob"));
+        assert_eq!(
+            format!("{command:?}"),
+            "AcceptKnock(share: true, despite: Changed(IdentityKey))"
+        );
         let command = ManageCmd::DeclineKnock {
             room_id: "!r:example.org".into(),
             user_id: "@bob:example.org".into(),
@@ -6216,6 +6241,8 @@ pub(super) mod tests {
                 request: 13,
                 room_id: room_id.clone(),
                 user_id: bob_id.clone(),
+                share: true,
+                despite: None,
             });
             done(&mut alice.events, Change::AcceptKnock).await;
 

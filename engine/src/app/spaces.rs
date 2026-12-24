@@ -558,7 +558,7 @@ impl App {
     }
 
     /// The name of a room or space, from wherever it is known.
-    fn name_of(&self, id: &str) -> Option<String> {
+    pub(super) fn name_of(&self, id: &str) -> Option<String> {
         if let Some(room) = self.rooms.iter().find(|room| room.id == id) {
             return Some(room.name.clone());
         }
