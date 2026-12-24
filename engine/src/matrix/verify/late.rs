@@ -14,9 +14,7 @@ use matrix_sdk::Client;
 use matrix_sdk::ruma::events::room::encrypted::OriginalSyncRoomEncryptedEvent;
 use matrix_sdk::ruma::events::{AnyMessageLikeEvent, MessageLikeEvent};
 use matrix_sdk::ruma::serde::Raw;
-use matrix_sdk::ruma::{
-    EventId, MilliSecondsSinceUnixEpoch, OwnedRoomId, OwnedUserId, RoomId, UserId,
-};
+use matrix_sdk::ruma::{MilliSecondsSinceUnixEpoch, OwnedRoomId, OwnedUserId, RoomId, UserId};
 use tokio::sync::Notify;
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -61,21 +59,31 @@ impl Unreadable {
         if !is_fresh(sent) {
             return;
         }
-        self.put(Unread {
-            room: room.to_owned(),
-            session: session.to_owned(),
-            event,
-            sent,
-            tried: false,
-        });
+        if let Ok(mut waiting) = self.waiting.lock() {
+            waiting.push_back(Unread {
+                room: room.to_owned(),
+                session: session.to_owned(),
+                event,
+                sent,
+                tried: false,
+            });
+            if waiting.len() > AT_MOST {
+                waiting.pop_front();
+            }
+        }
         self.came.notify_one();
     }
 
-    fn put(&self, unread: Unread) {
+    /// Puts those back whose key is still missing. They are older than what came meanwhile,
+    /// which has the first claim to a place.
+    fn put_back(&self, unreadable: Vec<Unread>) {
         if let Ok(mut waiting) = self.waiting.lock() {
-            waiting.push_back(unread);
-            if waiting.len() > AT_MOST {
-                waiting.pop_front();
+            for mut unread in unreadable.into_iter().rev() {
+                if waiting.len() == AT_MOST {
+                    break;
+                }
+                unread.tried = true;
+                waiting.push_front(unread);
             }
         }
     }
@@ -129,17 +137,15 @@ pub(super) async fn watch(
             },
             () = unread.came.notified() => Look::New,
         };
-        let mut read = Vec::new();
-        for mut message in unread.take(&look) {
+        let (mut read, mut unreadable) = (Vec::new(), Vec::new());
+        for message in unread.take(&look) {
             match crypto.read(&message.room, &message.event).await {
                 Some(event) => read.push(event),
-                None => {
-                    message.tried = true;
-                    unread.put(message);
-                }
+                None => unreadable.push(message),
             }
         }
-        for event in still_open(read) {
+        unread.put_back(unreadable);
+        for event in still_open(read, own.as_deref()) {
             if let Some(request) = Incoming::in_chat(&event, own.as_deref()) {
                 tracing::info!("a verification request came before its key");
                 let _ = requests.send(request);
@@ -157,19 +163,19 @@ pub(super) async fn watch(
     }
 }
 
-/// Leaves out the requests that were withdrawn, or followed by another of the same person:
-/// the SDK ends both when it is told of a second one.
-fn still_open(events: Vec<AnyMessageLikeEvent>) -> Vec<AnyMessageLikeEvent> {
+/// Leaves out the requests to us (`own`) that were withdrawn, turned down by another device
+/// of ours, or followed by another one of the same person: the SDK ends both when it is told
+/// of a second one.
+fn still_open(events: Vec<AnyMessageLikeEvent>, own: Option<&UserId>) -> Vec<AnyMessageLikeEvent> {
+    let to_us = |event: &AnyMessageLikeEvent| own.is_some() && super::asks(event) == own;
     let over: Vec<bool> = events
         .iter()
         .enumerate()
         .map(|(n, event)| {
-            request_of(event).is_some_and(|(sender, id)| {
-                events[n + 1..].iter().any(|later| {
-                    later.sender() == sender
-                        && (request_of(later).is_some() || withdraws(later, id))
+            to_us(event)
+                && events[n + 1..].iter().any(|later| {
+                    (to_us(later) && later.sender() == event.sender()) || ends(later, event, own)
                 })
-            })
         })
         .collect();
     events
@@ -179,16 +185,14 @@ fn still_open(events: Vec<AnyMessageLikeEvent>) -> Vec<AnyMessageLikeEvent> {
         .collect()
 }
 
-fn request_of(event: &AnyMessageLikeEvent) -> Option<(&UserId, &EventId)> {
-    super::asks(event).map(|_| (event.sender(), event.event_id()))
-}
-
-fn withdraws(event: &AnyMessageLikeEvent, request: &EventId) -> bool {
+/// Whether `event` ends what `request` asked for: said by who sent that, or by us.
+fn ends(event: &AnyMessageLikeEvent, request: &AnyMessageLikeEvent, own: Option<&UserId>) -> bool {
     matches!(
         event,
         AnyMessageLikeEvent::KeyVerificationCancel(MessageLikeEvent::Original(cancel))
-            if cancel.content.relates_to.event_id == request
-    )
+            if cancel.content.relates_to.event_id == request.event_id()
+    ) && event.room_id() == request.room_id()
+        && (event.sender() == request.sender() || Some(event.sender()) == own)
 }
 
 impl Incoming {
@@ -213,7 +217,7 @@ mod tests {
     use matrix_sdk::ruma::TransactionId;
     use serde_json::{Value, json};
 
-    use super::super::{Verifier, VerifyStage};
+    use super::super::{LOOKS_AT_ONCE, LookAgain, Verifier, VerifyStage};
     use super::*;
     use crate::matrix::MatrixEvent;
     use crate::matrix::crypto_handle::tests::{FLOW, Side, ours_at, room, them};
@@ -343,6 +347,42 @@ mod tests {
         verifier.abandon().await;
     }
 
+    /// They ask again while their keys are fetched: the last request counts, and the SDK is
+    /// not told of both, which would end both. And no more are looked at than a few.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn of_two_requests_the_last_counts() {
+        let chat = Chat::new().await;
+        let asked = chat.theirs.asks(&chat.ours).await;
+        let user = chat.theirs.user;
+        let request = |sender: &str, id: &str| {
+            let event = message("m.room.message", sender, id, asked.clone());
+            Incoming::in_chat(&event, Some(chat.ours.user)).expect("one to us")
+        };
+        let (tx, mut events) = crate::matrix::matrix_event_channel();
+        let mut verifier = Verifier::start(&chat.client, &chat.crypto, tx);
+        // The first look is on its way: it goes by the second request in the end.
+        let look = LookAgain::begin(&verifier.looks, request(user.as_str(), "$1")).unwrap();
+        verifier.look_again(request(user.as_str(), "$2"), false);
+        assert_eq!(look.last().unwrap().0, "$2");
+        // Others have their own, up to a limit.
+        let mut others = Vec::new();
+        for n in 0..2 * LOOKS_AT_ONCE {
+            let other = request(&format!("@u{n}:localhost"), "$3");
+            others.extend(LookAgain::begin(&verifier.looks, other));
+        }
+        assert_eq!(others.len(), LOOKS_AT_ONCE - 1);
+        drop((look, others));
+        assert!(verifier.looks.lock().unwrap().is_empty(), "a place is kept");
+
+        verifier.look_again(request(user.as_str(), "$1"), false);
+        verifier.look_again(request(user.as_str(), "$2"), false);
+        assert!(is_asked(&mut verifier, &mut events, Duration::from_secs(20)).await);
+        let encryption = chat.client.encryption();
+        let last = encryption.get_verification_request(user, "$2").await;
+        assert!(last.is_some_and(|last| !last.is_cancelled()));
+        verifier.abandon().await;
+    }
+
     /// Their answer to our request, the first message they write: we waited for good.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_answer_that_came_before_its_key_counts() {
@@ -379,20 +419,23 @@ mod tests {
 
     #[test]
     fn a_request_that_is_over_by_then_is_left_out() {
-        let request = |sender: &str, id: &str| {
+        let own = <&UserId>::try_from("@me:localhost").unwrap();
+        let request_to = |to: &str, sender: &str, id: &str| {
             let content = json!({
                 "msgtype": "m.key.verification.request", "body": "", "from_device": "THEIRS",
-                "methods": ["m.sas.v1"], "to": "@me:localhost",
+                "methods": ["m.sas.v1"], "to": to,
             });
             message("m.room.message", sender, id, content)
         };
-        let cancel = |of: &str| {
+        let request = |sender: &str, id: &str| request_to("@me:localhost", sender, id);
+        let cancel_by = |sender: &str, of: &str| {
             let relates = json!({ "rel_type": "m.reference", "event_id": of });
             let content = json!({ "code": "m.user", "reason": "", "m.relates_to": relates });
-            message("m.key.verification.cancel", "@a:localhost", "$no", content)
+            message("m.key.verification.cancel", sender, "$no", content)
         };
+        let cancel = |of: &str| cancel_by("@a:localhost", of);
         let left = |events: Vec<AnyMessageLikeEvent>| -> Vec<String> {
-            still_open(events)
+            still_open(events, Some(own))
                 .iter()
                 .map(|event| event.event_id().to_string())
                 .collect()
@@ -403,7 +446,14 @@ mod tests {
         assert_eq!(left(vec![first.clone(), other, second]), ["$3", "$2"]);
         // Withdrawn; and another one withdrawn.
         assert_eq!(left(vec![first.clone(), cancel("$1")]), ["$no"]);
-        assert_eq!(left(vec![first, cancel("$0")]), ["$1", "$no"]);
+        assert_eq!(left(vec![first.clone(), cancel("$0")]), ["$1", "$no"]);
+        // Another device of ours turned it down; a third person cannot.
+        let by = |sender: &str| left(vec![first.clone(), cancel_by(sender, "$1")]);
+        assert_eq!(by("@me:localhost"), ["$no"]);
+        assert_eq!(by("@b:localhost"), ["$1", "$no"]);
+        // They asked someone else as well, in a room we are in, too.
+        let elsewhere = request_to("@b:localhost", "@a:localhost", "$4");
+        assert_eq!(left(vec![first, elsewhere]), ["$1", "$4"]);
     }
 
     #[test]
@@ -425,18 +475,27 @@ mod tests {
             "the oldest is still there"
         );
         assert_eq!(unread.take(&key("s5")).len(), 1);
-        let mut new = unread.take(&Look::New);
-        assert_eq!(new.len(), AT_MOST - 1);
-        let mut tried = new.remove(0);
-        tried.tried = true;
-        unread.put(tried);
-        assert!(unread.take(&Look::New).is_empty());
+        let tried = unread.take(&Look::New);
+        assert_eq!(tried.len(), AT_MOST - 1);
+        // One comes while they are looked at, and then many: these have the first claim.
+        add(100, now);
+        unread.put_back(tried);
+        assert_eq!(unread.take(&Look::New).len(), 1, "looked at twice");
+        let tried = unread.take(&Look::All);
+        assert_eq!(tried.len(), AT_MOST - 1);
+        assert_eq!(tried[0].session, "s6", "in another order");
+        for n in 200..200 + AT_MOST - 1 {
+            add(n, now);
+        }
+        unread.put_back(tried);
+        assert_eq!(unread.take(&Look::New).len(), AT_MOST - 1);
+        let last = format!("s{}", AT_MOST + 4);
         let elsewhere = RoomId::parse("!other:localhost").unwrap();
         assert!(
             unread
-                .take(&Look::With(vec![(elsewhere, "s6".to_owned())]))
+                .take(&Look::With(vec![(elsewhere, last.clone())]))
                 .is_empty()
         );
-        assert_eq!(unread.take(&key("s6")).len(), 1);
+        assert_eq!(unread.take(&key(&last)).len(), 1);
     }
 }

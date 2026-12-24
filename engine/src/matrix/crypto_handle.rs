@@ -148,7 +148,13 @@ impl CryptoHandle {
             machine
                 .get_verification_requests(user)
                 .iter()
-                .any(|request| !request.is_done() && !request.is_cancelled())
+                .any(|request| {
+                    // (One nobody answered counts as open in the SDK until its next sync.)
+                    !(request.is_done()
+                        || request.is_cancelled()
+                        || request.is_passive()
+                        || request.timed_out())
+                })
         })
     }
 

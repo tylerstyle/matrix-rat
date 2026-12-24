@@ -458,6 +458,76 @@ struct Running {
     task: JoinHandle<()>,
 }
 
+/// A request by the id of its message, with that itself if it came in a chat.
+type Asked = (String, Option<Box<AnyMessageLikeEvent>>);
+
+/// The last request of each person whose requests are looked at again.
+type Looks = Arc<Mutex<BTreeMap<OwnedUserId, Asked>>>;
+
+/// At how many people's requests at most; each look asks the server for their keys.
+const LOOKS_AT_ONCE: usize = 8;
+
+/// Someone's place in [`Looks`], for as long as it lives.
+struct LookAgain {
+    looks: Looks,
+    sender: OwnedUserId,
+}
+
+impl LookAgain {
+    /// `None` if they are looked at already (by this request from now on), or if there are
+    /// too many.
+    fn begin(looks: &Looks, incoming: Incoming) -> Option<Self> {
+        let Incoming {
+            sender,
+            flow_id,
+            event,
+            ..
+        } = incoming;
+        let mut open = looks.lock().ok()?;
+        if let Some(last) = open.get_mut(&sender) {
+            *last = (flow_id, event);
+            return None;
+        }
+        if open.len() >= LOOKS_AT_ONCE {
+            tracing::warn!("too many verification requests from unknown devices");
+            return None;
+        }
+        open.insert(sender.clone(), (flow_id, event));
+        Some(Self {
+            looks: looks.clone(),
+            sender,
+        })
+    }
+
+    fn last(&self) -> Option<Asked> {
+        self.looks.lock().ok()?.get(&self.sender).cloned()
+    }
+}
+
+impl Drop for LookAgain {
+    fn drop(&mut self) {
+        if let Ok(mut open) = self.looks.lock() {
+            open.remove(&self.sender);
+        }
+    }
+}
+
+/// Hands the SDK the request of `sender` in `event`, if there is one. `false` while a
+/// verification with them is going on, which is the answer to it then.
+async fn offer(
+    crypto: &CryptoHandle,
+    sender: &UserId,
+    event: Option<&AnyMessageLikeEvent>,
+) -> bool {
+    if let Some(event) = event {
+        if crypto.verifies(sender).await {
+            return false;
+        }
+        crypto.take_in(event).await;
+    }
+    true
+}
+
 /// Lives as long as a session: watches for requests and runs verifications.
 pub struct Verifier {
     client: Client,
@@ -466,6 +536,8 @@ pub struct Verifier {
     incoming: UnboundedReceiver<Incoming>,
     /// The other end of `incoming`.
     requests: UnboundedSender<Incoming>,
+    /// Requests that are looked at again; see [`Self::look_again`].
+    looks: Looks,
     handlers: Vec<EventHandlerHandle>,
     next_flow: u64,
     running: Option<Running>,
@@ -768,6 +840,7 @@ impl Verifier {
             events,
             incoming,
             requests: tx,
+            looks: Looks::default(),
             handlers: vec![from_device, in_room, steps, secrets, undecrypted],
             next_flow: 0,
             running: None,
@@ -809,7 +882,7 @@ impl Verifier {
     }
 
     pub async fn on_incoming(&mut self, incoming: Incoming) {
-        let user_id = incoming.sender;
+        let user_id = incoming.sender.clone();
         let Some(request) = self
             .client
             .encryption()
@@ -826,7 +899,7 @@ impl Verifier {
                 let own = self.client.user_id() == Some(&*user_id);
                 let hopeless = incoming.again || incoming.event.is_none();
                 if !incoming.again {
-                    self.look_again(incoming.event, &user_id, incoming.flow_id, own);
+                    self.look_again(incoming, own);
                 }
                 if !hopeless {
                     return;
@@ -871,34 +944,34 @@ impl Verifier {
         self.launch(Some(request), Target::Own);
     }
 
-    /// Hands the SDK the request of `sender` in `event`, which it did not take when the sync
-    /// brought it: it could not be read then, or their device was not known. In that case
+    /// Hands the SDK the request `incoming`, which it did not take in when the sync brought
+    /// it: it could not be read then, or the sender's device was not known. In that case
     /// their keys are fetched first, also where there is no message to hand over.
-    fn look_again(
-        &mut self,
-        event: Option<Box<AnyMessageLikeEvent>>,
-        sender: &UserId,
-        flow_id: String,
-        own: bool,
-    ) {
+    ///
+    /// One look per person at a time, which goes by their last request: the SDK ends both
+    /// when it is told of two. And not at more than a few people at once.
+    fn look_again(&mut self, incoming: Incoming, own: bool) {
+        let Some(look) = LookAgain::begin(&self.looks, incoming) else {
+            return;
+        };
         let (client, crypto) = (self.client.clone(), self.crypto.clone());
-        let (sender, requests) = (sender.to_owned(), self.requests.clone());
+        let requests = self.requests.clone();
         self.spawn(async move {
-            // They asked again meanwhile, and that is being answered.
-            if event.is_some() && crypto.verifies(&sender).await {
+            let sender = &look.sender;
+            let Some((mut flow_id, mut event)) = look.last() else {
                 return;
-            }
-            if let Some(event) = &event {
-                crypto.take_in(event).await;
+            };
+            if !offer(&crypto, sender, event.as_deref()).await {
+                return;
             }
             let keys = client.encryption();
             if keys
-                .get_verification_request(&sender, &flow_id)
+                .get_verification_request(sender, &flow_id)
                 .await
                 .is_none()
             {
                 tracing::info!(own, "verification request from an unknown device");
-                let fetched = keys.request_user_identity(&sender);
+                let fetched = keys.request_user_identity(sender);
                 match rt::timeout(super::requests::STEP, fetched).await {
                     Ok(Ok(_)) => {}
                     Ok(Err(err)) => tracing::warn!(
@@ -912,16 +985,17 @@ impl Verifier {
                         "could not fetch the sender's keys"
                     ),
                 }
-                if crypto.verifies(&sender).await {
+                let Some(last) = look.last() else {
                     return;
-                }
-                if let Some(event) = &event {
-                    crypto.take_in(event).await;
+                };
+                (flow_id, event) = last;
+                if !offer(&crypto, sender, event.as_deref()).await {
+                    return;
                 }
             }
             if event.is_some() {
                 let _ = requests.send(Incoming {
-                    sender,
+                    sender: sender.clone(),
                     flow_id,
                     fresh: true,
                     event: None,
