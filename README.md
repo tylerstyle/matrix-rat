@@ -484,6 +484,9 @@ click on the name shows their details). Their details say it too, under **Securi
 **Accept new identity** or **Withdraw verification**. Nothing is held back meanwhile:
 messages still reach them. Ask them another way first; then accept the new identity or
 verify them again. The decision is about the person, so it counts in every room at once.
+It is also about the identity you were told of: if theirs changes once more before you
+decide, matrix-rat does nothing, says so, and warns of the new one. Just after the line or the
+list changed, its buttons wait a moment, so that a second press does not meet the next person.
 The palette (`Ctrl-P`) offers the same while a room warns.
 
 **When your own encryption identity was replaced** (most often because you reset it with

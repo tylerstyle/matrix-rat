@@ -33,7 +33,7 @@ use super::{
     THIS_DEVICE_FIRST, Target, UNPUBLISHED, Verifier, VerifyCmd, VerifyStage, VerifyUpdate,
     no_signature, own_identity_verified, security, set_up_cross_signing, watch_security,
 };
-use crate::identity::Warning;
+use crate::identity::{IdentityKey, Warning};
 use crate::matrix::crypto_handle::tests::{
     FLOW, Side, Two, client_at, ours_at, room, session, them, them_on, up_to_the_emoji_with,
 };
@@ -41,12 +41,16 @@ use crate::matrix::identity::{
     Identities, IdentityCmd, IdentityEvent, OWN_REPLACED, Watch as IdentityWatch,
 };
 use crate::matrix::invite::tests::encryption;
-use crate::matrix::people::{UserVerifyStatus, lookup_verify_status};
+use crate::matrix::people::{self, UserVerifyStatus};
 use crate::matrix::spaces::fake::{self, Reply};
 use crate::matrix::{MatrixEvent, MatrixEventRx, Recovered, RecoveryOutcome, recovery};
 
 fn me() -> &'static UserId {
     user_id!("@me:localhost")
+}
+
+async fn lookup_verify_status(client: &Client, user: &UserId) -> UserVerifyStatus {
+    people::lookup_verify_status(client, user).await.0
 }
 
 const OURS: &str = "OURS";
@@ -278,6 +282,8 @@ struct Pair {
     stages: Vec<VerifyUpdate>,
     status: Vec<Security>,
     failed: Vec<String>,
+    /// The identity of the other person that the last warning was about.
+    told: Option<IdentityKey>,
     server: fake::Server,
 }
 
@@ -307,6 +313,7 @@ impl Pair {
             stages: Vec::new(),
             status: Vec::new(),
             failed: Vec::new(),
+            told: None,
             server,
         };
         // Each gets to know the other.
@@ -507,6 +514,7 @@ impl Pair {
             while let Ok(event) = warnings.try_recv() {
                 if let MatrixEvent::Identity(IdentityEvent::Changed { people, .. }) = event {
                     last = Some(people.first().map(|person| person.warning));
+                    self.told = people.first().and_then(|person| person.key);
                 }
             }
             if last == Some(wanted) {
@@ -518,8 +526,9 @@ impl Pair {
         panic!("wanted {wanted:?}, was {last:?}");
     }
 
-    /// Asks for the verification of the other person to be withdrawn: what is said.
-    async fn withdraws(
+    /// Decides what `warning` asks for (to accept the new identity of the other person, or to
+    /// withdraw their verification), about the identity that was told: what is said.
+    async fn decides(
         &self,
         people: &mut Identities,
         warnings: &mut MatrixEventRx,
@@ -529,6 +538,7 @@ impl Pair {
             request: 1,
             user_id: room_with().1.to_string(),
             warning,
+            key: self.told,
         });
         let answer = async {
             loop {
@@ -834,7 +844,7 @@ async fn people_are_told_apart_from_our_own_replaced_identity() {
     pair.warned(&mut warnings, Some(Warning::Lapsed)).await;
     // To withdraw it would be for good, and says nothing about them.
     let refused = pair
-        .withdraws(&mut people, &mut warnings, Warning::Lapsed)
+        .decides(&mut people, &mut warnings, Warning::Lapsed)
         .await;
     assert_eq!(refused, Err(OWN_REPLACED.to_owned()));
     assert_eq!(status().await, UserVerifyStatus::Lapsed);
@@ -862,17 +872,70 @@ async fn people_are_told_apart_from_our_own_replaced_identity() {
         .await;
     // Whoever was told before that only the verification lapsed is told this first.
     let refused = pair
-        .withdraws(&mut people, &mut warnings, Warning::Lapsed)
+        .decides(&mut people, &mut warnings, Warning::Lapsed)
         .await;
     assert!(refused.is_err());
     assert_eq!(status().await, UserVerifyStatus::Violation);
     let withdrawn = pair
-        .withdraws(&mut people, &mut warnings, Warning::VerifiedChanged)
+        .decides(&mut people, &mut warnings, Warning::VerifiedChanged)
         .await;
     assert_eq!(withdrawn, Ok(()));
     pair.warned(&mut warnings, None).await;
     people.stop();
     pair.verifier.abandon().await;
+}
+
+/// Their identity changes twice, before the user decides about the first change: the decision
+/// does not count for the second, which is told of its own. As well when it is asked for from
+/// their details.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_decision_counts_only_for_the_identity_it_was_about() {
+    for verified in [false, true] {
+        let mut pair = Pair::new(OURS).await;
+        let identity = pair.knows_them(them().await.published()).await;
+        let mut warning = Warning::Changed;
+        let mut status = UserVerifyStatus::Changed;
+        if verified {
+            identity.verify().await.unwrap();
+            assert!(pair.they_are_looked_up().await.is_verified());
+            (warning, status) = (Warning::VerifiedChanged, UserVerifyStatus::Violation);
+        }
+        let (tx, mut warnings) = crate::matrix::matrix_event_channel();
+        let mut people = Identities::new(pair.client.clone(), tx);
+        people.handle(watch());
+        pair.warned(&mut warnings, None).await;
+        let user = room_with().1;
+        let mut told = Vec::new();
+        for _ in 0..2 {
+            pair.home.lock().unwrap().them = them().await.published();
+            pair.they_are_looked_up().await;
+            let now = people::lookup_verify_status(&pair.client, user).await;
+            assert_eq!(now.0, status);
+            // The list says so, too, of the same identity.
+            while pair.told != now.1 {
+                pair.warned(&mut warnings, Some(warning)).await;
+            }
+            told.push(now.1.expect("their key"));
+        }
+        assert_ne!(told[0], told[1]);
+        pair.told = Some(told[0]);
+        let refused = pair.decides(&mut people, &mut warnings, warning).await;
+        assert!(refused.unwrap_err().contains("changed again"));
+        let now = people::lookup_verify_status(&pair.client, user).await;
+        assert_eq!(now, (status, Some(told[1])), "the warning stays");
+        pair.told = Some(told[1]);
+        let decided = pair.decides(&mut people, &mut warnings, warning).await;
+        assert_eq!(decided, Ok(()));
+        pair.warned(&mut warnings, None).await;
+        // It is done already: said once more, there is nothing to refuse.
+        if verified {
+            pair.told = Some(told[0]);
+            let again = pair.decides(&mut people, &mut warnings, warning).await;
+            assert_eq!(again, Ok(()));
+        }
+        people.stop();
+        pair.verifier.abandon().await;
+    }
 }
 
 /// A device that is not verified does not ask other people, nor invite them to a chat for it.

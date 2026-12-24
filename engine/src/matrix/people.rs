@@ -30,6 +30,7 @@ use super::manage::{
 };
 use super::safety;
 use crate::files::Source;
+use crate::identity::IdentityKey;
 use crate::picture_metadata::{self, Metadata};
 use crate::rt::{self, JoinSet};
 use crate::text::{is_blank, sanitize_line};
@@ -192,6 +193,8 @@ pub struct UserProfile {
     /// Validated `mxc://` avatar URI, if any.
     pub avatar: Option<String>,
     pub verify: UserVerifyStatus,
+    /// The identity that `verify` is about, if they have one.
+    pub identity: Option<IdentityKey>,
     pub shared_rooms: Vec<UserSharedRoom>,
     /// True when fallback room member checks left candidates unqueried or errored/timed out.
     pub shared_rooms_incomplete: bool,
@@ -1082,7 +1085,7 @@ async fn fetch_user_profile(
     let account = client.account();
     let profile_fut = rt::timeout(PROFILE_TIMEOUT, account.fetch_user_profile_of(&parsed));
     let verify_fut = lookup_verify_status(client, &parsed);
-    let (profile_res, verify) = tokio::join!(profile_fut, verify_fut);
+    let (profile_res, (verify, identity)) = tokio::join!(profile_fut, verify_fut);
 
     let mut display_name: Option<String> = None;
     let mut avatar: Option<String> = None;
@@ -1170,6 +1173,7 @@ async fn fetch_user_profile(
         display_name,
         avatar,
         verify,
+        identity,
         shared_rooms,
         shared_rooms_incomplete,
         room_member: ctx.member,
@@ -1800,7 +1804,11 @@ async fn find_member_avatar(
         .1
 }
 
-pub(super) async fn lookup_verify_status(client: &Client, target: &UserId) -> UserVerifyStatus {
+/// How the person stands, and with which identity.
+pub(super) async fn lookup_verify_status(
+    client: &Client,
+    target: &UserId,
+) -> (UserVerifyStatus, Option<IdentityKey>) {
     let enc = client.encryption();
     let existing = match enc.get_user_identity(target).await {
         Ok(Some(identity)) => Some(identity),
@@ -1809,13 +1817,13 @@ pub(super) async fn lookup_verify_status(client: &Client, target: &UserId) -> Us
             .ok()
             .and_then(Result::ok)
             .flatten(),
-        Err(_) => return UserVerifyStatus::Unknown,
+        Err(_) => return (UserVerifyStatus::Unknown, None),
     };
     let Some(identity) = existing else {
-        return UserVerifyStatus::NoKeys;
+        return (UserVerifyStatus::NoKeys, None);
     };
     let changed = super::identity::changed_unaccepted(client, target).await;
-    if identity.has_verification_violation() {
+    let status = if identity.has_verification_violation() {
         if changed == Some(false) {
             UserVerifyStatus::Lapsed
         } else {
@@ -1827,7 +1835,8 @@ pub(super) async fn lookup_verify_status(client: &Client, target: &UserId) -> Us
         UserVerifyStatus::Changed
     } else {
         UserVerifyStatus::Unverified
-    }
+    };
+    (status, super::identity::key_of(identity.master_key()))
 }
 
 pub(super) async fn set_display_name(client: &Client, name: Option<String>) -> Result<(), String> {
@@ -2151,6 +2160,7 @@ mod tests {
             display_name: Some(secret_name.to_owned()),
             avatar: Some(secret_avatar.to_owned()),
             verify: UserVerifyStatus::Verified,
+            identity: Some(IdentityKey([213; 32])),
             shared_rooms: vec![shared],
             shared_rooms_incomplete: false,
             room_member: None,
@@ -2162,6 +2172,7 @@ mod tests {
             note: Some("secret note".to_owned()),
         };
         let user_dbg = format!("{user:?}");
+        assert!(!user_dbg.contains("213"));
         assert!(!user_dbg.contains(secret_uid));
         assert!(!user_dbg.contains(secret_name));
         assert!(!user_dbg.contains(secret_avatar));

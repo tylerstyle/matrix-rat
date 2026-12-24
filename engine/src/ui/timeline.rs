@@ -4496,6 +4496,12 @@ mod tests {
         app
     }
 
+    /// The button of the banner about them.
+    fn accepts(app: &crate::app::App) -> HitId {
+        let number = app.identities.people[0].number;
+        HitId::Do(Action::Identity(crate::identity::Click::Resolve(number)))
+    }
+
     /// The text of row `y` of the buffer, columns `from..to`.
     fn row_text(buffer: &ratatui::buffer::Buffer, y: u16, from: u16, to: u16) -> String {
         (from..to)
@@ -4550,7 +4556,7 @@ mod tests {
             .expect("the replaced room's button");
         let accept = app
             .hits
-            .rect_of(HitId::Do(Action::AcceptIdentity))
+            .rect_of(accepts(&app))
             .expect("the identity banner's button");
         assert_eq!(accept.y, go.y + 1, "{go:?} {accept:?}");
         // Each button is on top where it is drawn: a click there is its own.
@@ -4558,10 +4564,7 @@ mod tests {
             app.hits.at(go.x, go.y),
             Some(HitId::Do(Action::GoToNewRoom))
         );
-        assert_eq!(
-            app.hits.at(accept.x, accept.y),
-            Some(HitId::Do(Action::AcceptIdentity))
-        );
+        assert_eq!(app.hits.at(accept.x, accept.y), Some(accepts(&app)));
         let buffer = terminal.backend().buffer().clone();
         let room_row = row_text(&buffer, go.y, 0, 80);
         let person_row = row_text(&buffer, accept.y, 0, 80);
@@ -4603,7 +4606,7 @@ mod tests {
             // The pane's border takes a row above and one below.
             let inner = height.saturating_sub(2);
             let go = app.hits.rect_of(HitId::Do(Action::GoToNewRoom));
-            let accept = app.hits.rect_of(HitId::Do(Action::AcceptIdentity));
+            let accept = app.hits.rect_of(accepts(&app));
             assert_eq!(go.map(|rect| rect.y), (inner >= 1).then_some(1), "{height}");
             assert_eq!(
                 accept.map(|rect| rect.y),

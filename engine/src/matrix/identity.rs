@@ -34,7 +34,7 @@ use matrix_sdk_base::crypto::{
 use serde::Deserialize;
 
 use super::MatrixEvent;
-use crate::identity::{ChangedPerson, LIST_MAX, Warning};
+use crate::identity::{ChangedPerson, IdentityKey, LIST_MAX, Warning};
 use crate::rt::{self, JoinHandle, JoinSet};
 
 /// The most people with a warning kept for a room. The SDK keeps them all; a room where
@@ -51,6 +51,10 @@ const NOT_SAVED: &str = "Could not save that: the encryption store failed.";
 /// meanwhile and changed again: accepting would leave that standing.
 const NOW_VERIFIED_CHANGED: &str =
     "Their verified identity changed: withdraw the verification, or verify them again.";
+
+/// Shown when the identity that was to be decided about is not the one there is now.
+const CHANGED_AGAIN: &str =
+    "Their identity changed again meanwhile, so nothing was done. Ask them again, then decide.";
 
 /// Shown when a verification was to be withdrawn while the user's own identity is another
 /// one than this device had verified. It would forget for good that the person was verified,
@@ -72,11 +76,13 @@ pub enum IdentityCmd {
     /// is watched, [`IdentityEvent::Changed`] is sent at once and on every change.
     Watch(Option<Watch>),
     /// Accept the person's new identity (for [`Warning::Changed`]), or withdraw their
-    /// verification (for [`Warning::VerifiedChanged`] and [`Warning::Lapsed`]).
+    /// verification (for [`Warning::VerifiedChanged`] and [`Warning::Lapsed`]). `key`: the
+    /// identity the user was told about; nothing is done if they have another one by now.
     Resolve {
         request: u64,
         user_id: String,
         warning: Warning,
+        key: Option<IdentityKey>,
     },
 }
 
@@ -209,12 +215,13 @@ impl Identities {
                 request,
                 user_id,
                 warning,
+                key,
             } => {
                 let client = self.client.clone();
                 let events = self.events.clone();
                 self.tasks
                     .spawn(run_guarded_identity_resolve(request, events, async move {
-                        resolve(&client, &user_id, warning).await
+                        resolve(&client, &user_id, warning, key).await
                     }));
             }
         }
@@ -405,8 +412,10 @@ async fn watch(
                         members = to_look_at(&room, &looked).await;
                         break;
                     }
+                    // Also where the warning stays the same: it is about another identity.
                     let touched = touched(&warned, &updates, own.as_deref());
-                    if weigh(&room, &mut warned, touched).await {
+                    if !touched.is_empty() {
+                        weigh(&room, &mut warned, touched).await;
                         break;
                     }
                 }
@@ -486,14 +495,8 @@ async fn take_in(
 }
 
 /// Looks at the identities of those of `people` who have a warning, for which kind it is
-/// ([`kind`]). Whether anything changed. Someone whose identity cannot be read keeps the
-/// warning there is.
-async fn weigh(
-    room: &Room,
-    warned: &mut BTreeMap<OwnedUserId, Warning>,
-    people: Vec<OwnedUserId>,
-) -> bool {
-    let mut changed = false;
+/// ([`kind`]). Someone whose identity cannot be read keeps the warning there is.
+async fn weigh(room: &Room, warned: &mut BTreeMap<OwnedUserId, Warning>, people: Vec<OwnedUserId>) {
     for user_id in people {
         if !warned.contains_key(&user_id) {
             continue;
@@ -507,12 +510,11 @@ async fn weigh(
             identity.has_verification_violation(),
             identity.identity_needs_user_approval(),
         );
-        changed |= match now {
-            Some(warning) => warned.insert(user_id, warning) != Some(warning),
-            None => warned.remove(&user_id).is_some(),
+        match now {
+            Some(warning) => warned.insert(user_id, warning),
+            None => warned.remove(&user_id),
         };
     }
-    changed
 }
 
 /// What there is to say about a person: `violation`, they were verified and are not now;
@@ -559,6 +561,12 @@ fn pinned(identity: &OtherUserIdentity) -> Option<bool> {
     Some(pinned.get_first_key() == identity.master_key().get_first_key())
 }
 
+/// Which identity has this main key.
+pub(super) fn key_of(master: &MasterPubkey) -> Option<IdentityKey> {
+    let key = master.get_first_key()?;
+    Some(IdentityKey(*key.as_bytes()))
+}
+
 /// Takes in what the SDK says changed: a person with a warning is kept (with the
 /// graver of the two kinds; [`weigh`] looks closer), one without is let go. A member who
 /// left counts as without.
@@ -590,7 +598,8 @@ fn order(warned: &BTreeMap<OwnedUserId, Warning>) -> Vec<(&OwnedUserId, Warning)
     people
 }
 
-/// The list for the UI, with the names the room has for them, and how many there are.
+/// The list for the UI, with the names the room has for them and the identity each has now,
+/// and how many there are.
 async fn listed(
     room: &Room,
     warned: &BTreeMap<OwnedUserId, Warning>,
@@ -601,12 +610,12 @@ async fn listed(
         let (name, ambiguous) = member.as_ref().map_or((None, false), |member| {
             (member.display_name(), member.name_ambiguous())
         });
-        people.push(ChangedPerson::new(
-            user_id.to_string(),
-            name,
-            ambiguous,
-            warning,
-        ));
+        let key = match RoomIdentityProvider::user_identity(room, user_id).await {
+            Some(UserIdentity::Other(identity)) => key_of(identity.master_key()),
+            Some(UserIdentity::Own(_)) | None => None,
+        };
+        let person = ChangedPerson::new(user_id.to_string(), name, ambiguous, warning);
+        people.push(person.with_key(key));
     }
     (people, warned.len())
 }
@@ -615,9 +624,15 @@ async fn listed(
 /// it still fits ([`step`]): a verification is withdrawn only where the identity that
 /// changed had been verified (and is not verified again), and a new identity is not
 /// accepted over a verified one that changed. Asked again, or after another client
-/// did it, it does nothing. While the user's own identity is another one than this device
-/// had verified, no verification is withdrawn ([`OWN_REPLACED`]).
-async fn resolve(client: &Client, user_id: &str, warning: Warning) -> Result<(), String> {
+/// did it, it does nothing. Nor does it where their identity is not `key`, the one the user
+/// was told about ([`CHANGED_AGAIN`]). While the user's own identity is another one than
+/// this device had verified, no verification is withdrawn ([`OWN_REPLACED`]).
+async fn resolve(
+    client: &Client,
+    user_id: &str,
+    warning: Warning,
+    key: Option<IdentityKey>,
+) -> Result<(), String> {
     let user_id = UserId::parse(user_id).map_err(|_| "That is not a user ID.".to_owned())?;
     let identity = match client.encryption().get_user_identity(&user_id).await {
         Ok(Some(identity)) => identity,
@@ -634,6 +649,9 @@ async fn resolve(client: &Client, user_id: &str, warning: Warning) -> Result<(),
     };
     let now = kind(identity.has_verification_violation(), unapproved);
     let result = match step(warning, now) {
+        Step::Pin | Step::Withdraw if key_of(identity.master_key()) != key => {
+            return Err(CHANGED_AGAIN.to_owned());
+        }
         // Pinning the identity there is now: the one the user was told about.
         Step::Pin => identity.pin().await,
         Step::Withdraw if super::verify::own_identity_replaced(client).await => {
@@ -830,17 +848,21 @@ mod tests {
                 request: 4,
                 user_id: "@bob:example.org".into(),
                 warning: Warning::VerifiedChanged,
+                key: Some(IdentityKey([213; 32])),
             },
         ];
         let events = [
             IdentityEvent::Changed {
                 watch: 3,
-                people: vec![ChangedPerson::new(
-                    "@bob:example.org".into(),
-                    Some("Bob Secret"),
-                    true,
-                    Warning::Changed,
-                )],
+                people: vec![
+                    ChangedPerson::new(
+                        "@bob:example.org".into(),
+                        Some("Bob Secret"),
+                        true,
+                        Warning::Changed,
+                    )
+                    .with_key(Some(IdentityKey([213; 32]))),
+                ],
                 total: 7,
             },
             IdentityEvent::Resolved {
@@ -849,7 +871,7 @@ mod tests {
             },
         ];
         let text = format!("{commands:?} {events:?}");
-        for private in ["secret", "Secret", "bob", "example", "raw error"] {
+        for private in ["secret", "Secret", "bob", "example", "raw error", "213"] {
             assert!(!text.contains(private), "{private} in {text}");
         }
         assert!(text.contains("Watch(Some(3))"), "{text}");
@@ -1059,13 +1081,14 @@ mod tests {
         );
         // Room 2 shows him too.
         watch_room(2, &rooms[1]);
-        list_for(&mut events, 2, "Bob in room 2", only_bob).await;
+        let told = list_for(&mut events, 2, "Bob in room 2", only_bob).await;
 
         // Accepted once: room 2, watched, lets him go at once.
         alice.send(MatrixCmd::Identity(IdentityCmd::Resolve {
             request: 3,
             user_id: bob_id.to_string(),
             warning: Warning::Changed,
+            key: told[0].key,
         }));
         wait_for(&mut events, "the acceptance", |event| {
             matches!(
