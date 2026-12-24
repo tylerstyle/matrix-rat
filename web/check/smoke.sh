@@ -31,9 +31,20 @@
 # smoke.sh automatically builds `--features test-crash-hook` into a temp dir and runs
 # `check/crash-panic.sh` at the end. SMOKE_ONLY=crash-note-panic alone (no custom
 # SMOKE_DIST) does that hooked build and run only.
+# Optional: SMOKE_PARALLEL=1 (full run only, ignored when SMOKE_ONLY or SMOKE_DIST is set)
+# splits the suite into non-overlapping browser shards that share this build, each with its
+# own Chromium and serve.py (isolated /__requests logs), running offline shards and the
+# crash-panic build in parallel with the live homeserver shards.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 custom_dist="${SMOKE_DIST:-}"
+
+# Disjoint full-run shards for SMOKE_PARALLEL=1 (verified against smoke.mjs in test_tools.py).
+# Live parts that share the test homeserver's alice/bob accounts stay serialized in LIVE_MAIN.
+SMOKE_SHARD_OFFLINE_A="plain,leftovers,demo,gif-browser,touch,keybar,viewport,field"
+SMOKE_SHARD_OFFLINE_B="kb,framed,scheme,links,files,push,worker"
+SMOKE_SHARD_LIVE_MAIN="doctor,session,leftovers-live,avatars,decode,playback,video-poster,send-memory,big-upload,picture-metadata,video,emoji-web,voice,olm-unwedge,crash-note,browser-crash-safety"
+SMOKE_SHARD_LIVE_PHONE="phone-live"
 
 # The part crash-note-panic needs the hooked build, which dist/ is not: asked for alone, it
 # is built into a temp dir as at the end of a full run, and check/crash-panic.sh runs it
@@ -78,30 +89,24 @@ with open(root / "huge.bin", "wb") as f:
     f.truncate(105_000_000)
 EOF
 
-# dist/ as GitHub Pages serves it, and the addresses of the checks (check/serve.py): the
-# frame check, a page outside the worker's files, the homeserver's stand-in, another
-# origin, and the next build.
-python3 -I check/serve.py "$dist_dir" "$http_port" "$other_port" "$next" >/dev/null 2>&1 &
-server=$!
-
 # `plain.test` is this same server under a name that is not localhost: a page on plain
 # http there is not a secure context, so `navigator.clipboard` is missing (the copy check).
 # The OAuth part (SMOKE_OAUTH_HOMESERVER, check/oauth-servers.sh) talks to two https origins
 # on 127.0.0.1 with a self-signed certificate: only then are certificate errors ignored.
 tls_flags=()
 [ -z "${SMOKE_OAUTH_HOMESERVER:-}" ] || tls_flags=(--ignore-certificate-errors)
-chromium --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage "${tls_flags[@]}" \
-  --use-fake-device-for-media-stream --use-fake-ui-for-media-stream \
-  --host-resolver-rules="MAP plain.test 127.0.0.1" \
-  --remote-debugging-address=127.0.0.1 --remote-debugging-port="$debug_port" \
-  --user-data-dir="$work/profile" about:blank >/dev/null 2>&1 &
-browser=$!
 
+server=""
+bg_pids=()
 # Chromium's helpers may write to the profile for a moment after it ends; a failed rm
 # must not turn the check's own result into a failure.
 cleanup() {
-  kill "$browser" "$server" 2>/dev/null || true
-  wait "$browser" "$server" 2>/dev/null || true
+  for pid in ${bg_pids[@]+"${bg_pids[@]}"} ${server:+"$server"}; do
+    kill "$pid" 2>/dev/null || true
+  done
+  for pid in ${bg_pids[@]+"${bg_pids[@]}"} ${server:+"$server"}; do
+    wait "$pid" 2>/dev/null || true
+  done
   for _ in 1 2 3 4 5; do
     rm -rf "$work" 2>/dev/null && return 0
     sleep 0.5
@@ -110,13 +115,137 @@ cleanup() {
 }
 trap cleanup EXIT
 
-for _ in $(seq 100); do
-  if node -e "fetch('http://127.0.0.1:$debug_port/json/version').then(() => process.exit(0), () => process.exit(1))" &&
-    node -e "fetch('http://127.0.0.1:$http_port/').then(() => process.exit(0), () => process.exit(1))"; then
-    break
+wait_ready() {
+  local port="$1"
+  local hport="$2"
+  local oport="$3"
+  for _ in $(seq 100); do
+    if node -e "fetch('http://127.0.0.1:$port/json/version').then(() => process.exit(0), () => process.exit(1))" &&
+      node -e "fetch('http://127.0.0.1:$hport/').then(() => process.exit(0), () => process.exit(1))" &&
+      node -e "fetch('http://127.0.0.1:$oport/').then(() => process.exit(0), () => process.exit(1))"; then
+      return 0
+    fi
+    sleep 0.2
+  done
+  echo "smoke: browser ($port) or server ($hport/$oport) did not become ready" >&2
+  return 1
+}
+
+if [ "${SMOKE_PARALLEL:-0}" = 1 ] && [ -z "${SMOKE_ONLY:-}" ] && [ -z "$custom_dist" ]; then
+  shard_names=(offline-a offline-b live-main live-phone)
+  shard_parts=("$SMOKE_SHARD_OFFLINE_A" "$SMOKE_SHARD_OFFLINE_B" "$SMOKE_SHARD_LIVE_MAIN" "$SMOKE_SHARD_LIVE_PHONE")
+  shard_pids=()
+  shard_logs=()
+  shard_browsers=()
+  shard_servers=()
+  port_base=$(( (http_port > other_port ? http_port : other_port) + 1 ))
+  shard_idx=0
+  for i in "${!shard_names[@]}"; do
+    sname="${shard_names[$i]}"
+    sparts="${shard_parts[$i]}"
+    sport=$((debug_port + shard_idx))
+    if [ "$shard_idx" -eq 0 ]; then
+      shttp="$http_port"
+      sother="$other_port"
+    else
+      shttp=$((port_base + (shard_idx - 1) * 2))
+      sother=$((port_base + (shard_idx - 1) * 2 + 1))
+    fi
+    shard_idx=$((shard_idx + 1))
+    sprofile="$work/profile-$sname"
+    sdown="$work/downloads-$sname"
+    slog="$work/shard-$sname.log"
+    mkdir -p "$sprofile" "$sdown"
+    # Each shard gets its own serve.py so /__requests logs never mix across shards.
+    python3 -I check/serve.py "$dist_dir" "$shttp" "$sother" "$next" >/dev/null 2>&1 &
+    srvpid=$!
+    bg_pids+=("$srvpid")
+    shard_servers+=("$srvpid")
+    chromium --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage "${tls_flags[@]}" \
+      --use-fake-device-for-media-stream --use-fake-ui-for-media-stream \
+      --host-resolver-rules="MAP plain.test 127.0.0.1" \
+      --remote-debugging-address=127.0.0.1 --remote-debugging-port="$sport" \
+      --user-data-dir="$sprofile" about:blank >/dev/null 2>&1 &
+    bpid=$!
+    bg_pids+=("$bpid")
+    shard_browsers+=("$bpid")
+    (
+      wait_ready "$sport" "$shttp" "$sother"
+      SMOKE_ONLY="$sparts" SMOKE_DIST="$dist_dir" SMOKE_NEXT="$next" \
+        SMOKE_OTHER="http://127.0.0.1:$sother/" \
+        SMOKE_FIXTURES="$fixtures" SMOKE_DOWNLOADS="$sdown" \
+        node check/smoke.mjs "http://127.0.0.1:$shttp/" "$sport" "$shots" "${SMOKE_SESSION_URL:-}"
+    ) >"$slog" 2>&1 &
+    spid=$!
+    bg_pids+=("$spid")
+    shard_pids+=("$spid")
+    shard_logs+=("$slog")
+  done
+
+  # Build the hooked crash-panic bundle in parallel with the shards (the crash-panic run
+  # itself waits until the live shard finishes so it never contends on shared accounts).
+  crash_build_pid=""
+  crash_build_log="$work/crash-build.log"
+  if [ -z "${SMOKE_SKIP_CRASH_HOOK:-}" ]; then
+    trunk build --release --cargo-profile web --locked --features test-crash-hook \
+      --dist "$work/dist-crash" >"$crash_build_log" 2>&1 &
+    crash_build_pid=$!
+    bg_pids+=("$crash_build_pid")
   fi
-  sleep 0.2
-done
+
+  overall=0
+  total_pass=0
+  total_fail=0
+  for i in "${!shard_names[@]}"; do
+    sname="${shard_names[$i]}"
+    rc=0
+    wait "${shard_pids[$i]}" || rc=$?
+    kill "${shard_browsers[$i]}" "${shard_servers[$i]}" 2>/dev/null || true
+    wait "${shard_browsers[$i]}" "${shard_servers[$i]}" 2>/dev/null || true
+    echo "=== smoke shard: $sname (exit $rc) ==="
+    cat "${shard_logs[$i]}"
+    summary=$(grep -E '^[0-9]+ passed, [0-9]+ failed$' "${shard_logs[$i]}" | tail -n 1 || true)
+    if [ -n "$summary" ]; then
+      p=$(printf '%s' "$summary" | awk '{print $1}')
+      f=$(printf '%s' "$summary" | awk '{print $3}')
+      total_pass=$((total_pass + p))
+      total_fail=$((total_fail + f))
+    fi
+    if [ "$rc" -ne 0 ]; then
+      overall=1
+    fi
+  done
+  echo "=== parallel shards total: $total_pass passed, $total_fail failed ==="
+
+  if [ -n "$crash_build_pid" ]; then
+    crc=0
+    wait "$crash_build_pid" || crc=$?
+    if [ "$crc" -ne 0 ]; then
+      echo "=== crash-panic build failed (exit $crc) ===" >&2
+      cat "$crash_build_log" >&2
+      overall=1
+    else
+      SMOKE_DIST="$work/dist-crash" check/crash-panic.sh ${shots:+"$shots"} || overall=1
+    fi
+  fi
+  exit "$overall"
+fi
+
+# dist/ as GitHub Pages serves it, and the addresses of the checks (check/serve.py): the
+# frame check, a page outside the worker's files, the homeserver's stand-in, another
+# origin, and the next build.
+python3 -I check/serve.py "$dist_dir" "$http_port" "$other_port" "$next" >/dev/null 2>&1 &
+server=$!
+
+chromium --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage "${tls_flags[@]}" \
+  --use-fake-device-for-media-stream --use-fake-ui-for-media-stream \
+  --host-resolver-rules="MAP plain.test 127.0.0.1" \
+  --remote-debugging-address=127.0.0.1 --remote-debugging-port="$debug_port" \
+  --user-data-dir="$work/profile" about:blank >/dev/null 2>&1 &
+browser=$!
+bg_pids+=("$browser")
+
+wait_ready "$debug_port" "$http_port" "$other_port"
 SMOKE_DIST="$dist_dir" SMOKE_NEXT="$next" SMOKE_OTHER="http://127.0.0.1:$other_port/" \
   SMOKE_FIXTURES="$fixtures" SMOKE_DOWNLOADS="$downloads" \
   node check/smoke.mjs "http://127.0.0.1:$http_port/" "$debug_port" "$shots" "${SMOKE_SESSION_URL:-}"

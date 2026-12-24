@@ -17,7 +17,7 @@ use matrix_sdk::encryption::{BackupDownloadStrategy, EncryptionSettings};
 use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{OwnedDeviceId, UserId};
 use matrix_sdk::utils::local_server::LocalServerBuilder;
-use matrix_sdk::{AuthSession, Client};
+use matrix_sdk::{AuthSession, Client, reqwest};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::UnboundedSender;
 use url::Url;
@@ -38,7 +38,11 @@ use crate::paths::Paths;
 
 pub(super) mod by_code;
 #[cfg(test)]
+mod https_tests;
+#[cfg(test)]
 mod stop_tests;
+#[cfg(test)]
+mod tls_front;
 
 const DEVICE_NAME: &str = "matrix-rat";
 /// Shown to the user by the homeserver during a browser login.
@@ -212,18 +216,182 @@ fn encryption_settings() -> EncryptionSettings {
     }
 }
 
+/// Whether what is sent to `homeserver`, as the user typed it or a session was saved with
+/// it, goes over https alone: always, but where that address itself says `http://`.
+fn https_only(homeserver: &str) -> bool {
+    !Url::parse(homeserver).is_ok_and(|url| url.scheme() == "http")
+}
+
+/// What sends the requests of a client; with `https_only` it sends none over plain http,
+/// wherever the server or one of its answers leads. Otherwise the settings are those the
+/// SDK gives its own (matrix-sdk 0.21, `HttpSettings::make_client`; the time for one
+/// request is that of [`super::requests`]' policies, which leave it at the SDK's).
+fn http_client(https_only: bool) -> reqwest::ClientBuilder {
+    let client = reqwest::Client::builder()
+        .user_agent("matrix-rust-sdk")
+        .min_tls_version(reqwest::tls::Version::TLS_1_2)
+        .http2_keep_alive_interval(Duration::from_secs(10))
+        .http2_keep_alive_timeout(Duration::from_secs(5))
+        .http2_keep_alive_while_idle(true)
+        .timeout(Duration::from_secs(30))
+        .https_only(https_only);
+    // The https address of the tests' server has no certificate to check.
+    #[cfg(test)]
+    let client = client.tls_danger_accept_invalid_certs(true);
+    client
+}
+
+/// The server a login is made at.
+#[derive(Clone, Copy)]
+enum LoginAt<'a> {
+    /// As the user typed it.
+    Typed(&'a str),
+    /// Of the session that is logged in again. Saved with `http://`, it counts as typed
+    /// so: nobody can type anything there.
+    Again(&'a str),
+}
+
+impl LoginAt<'_> {
+    fn address(&self) -> &str {
+        match self {
+            Self::Typed(address) | Self::Again(address) => address,
+        }
+    }
+
+    /// Why no login came of it: `otherwise`, unless `err` is that the server led to plain
+    /// http.
+    fn failed(&self, err: &(dyn std::error::Error + 'static), otherwise: String) -> anyhow::Error {
+        if crate::logsafe::kind(err) == crate::logsafe::PLAIN_HTTP {
+            self.plain_http(None).into()
+        } else {
+            anyhow!(otherwise)
+        }
+    }
+
+    fn plain_http(&self, at: Option<&Url>) -> PlainHttp {
+        match self {
+            Self::Typed(_) => PlainHttp::Typed {
+                at: at
+                    .filter(|url| {
+                        // One to type, that shows whose server it is.
+                        url.scheme() == "http"
+                            && url.username().is_empty()
+                            && url.password().is_none()
+                    })
+                    .map(|url| url.as_str().trim_end_matches('/').to_owned())
+                    .filter(|at| at.len() <= PlainHttp::SHOWN_MOST),
+            },
+            Self::Again(_) => PlainHttp::Again,
+        }
+    }
+}
+
+/// There is no login, as the server leads to an address on plain http that nobody typed.
+/// Its text is for the login screen; the log has [`crate::logsafe::PLAIN_HTTP`] for it.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum PlainHttp {
+    /// `at`: that address, where the server's settings name one that can be typed.
+    Typed {
+        at: Option<String>,
+    },
+    Again,
+}
+
+impl PlainHttp {
+    /// A longer address is not shown.
+    const SHOWN_MOST: usize = 100;
+}
+
+/// Hand-written: the address stays out of logs.
+impl std::fmt::Debug for PlainHttp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PlainHttp")
+    }
+}
+
+impl std::fmt::Display for PlainHttp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let at = match self {
+            Self::Typed { at: Some(at) } => at,
+            Self::Typed { at: None } | Self::Again => "http://",
+        };
+        write!(
+            f,
+            "This server points to an unencrypted address ({at}), so nothing was sent to it. "
+        )?;
+        f.write_str(match self {
+            Self::Typed { at: Some(_) } => {
+                "To log in there all the same, type that address as the homeserver."
+            }
+            Self::Typed { at: None } => {
+                "To log in there all the same, type your server's address with http:// in front."
+            }
+            Self::Again => "Your session and its keys are kept: try again later.",
+        })
+    }
+}
+
+impl std::error::Error for PlainHttp {}
+
 /// For authentication before committing to a local store: probes homeserver / runs login in
 /// memory so failed attempts or mismatched re-auths never touch `<data>/store`.
-async fn discover_memory_client(homeserver: &str) -> Result<Client> {
-    Client::builder()
+///
+/// Unless the address is on plain http itself ([`https_only`]), the client is at one on
+/// https and sends nothing over plain http. Where the server's settings name such an
+/// address, the login is made at the one it was given, if that is a homeserver itself;
+/// [`PlainHttp`] if not. It stays there: an address that comes with the answer to a login
+/// is not taken.
+async fn discover_memory_client(at: LoginAt<'_>) -> Result<Client> {
+    discover_within(at, super::requests::STEP).await
+}
+
+/// `at_itself`: how long the address itself is asked whether it is a homeserver, after its
+/// settings have named another.
+async fn discover_within(at: LoginAt<'_>, at_itself: Duration) -> Result<Client> {
+    let homeserver = at.address();
+    let https_only = https_only(homeserver);
+    let http = https_only
+        .then(|| http_client(true).build())
+        .transpose()
+        .context("could not set up https")?;
+    let on_https = |client: &Client| client.homeserver().scheme() == "https";
+    let named = match memory_client(homeserver, http.clone(), true).await {
+        Ok(client) if !https_only || on_https(&client) => return Ok(client),
+        Ok(client) => client.homeserver(),
+        // Its settings could not be had; the SDK has asked the address itself then.
+        Err(err) if crate::logsafe::kind(&err) == crate::logsafe::PLAIN_HTTP => {
+            return Err(at.plain_http(None).into());
+        }
+        Err(err) => {
+            return Err(err).with_context(|| format!("could not reach homeserver {homeserver:?}"));
+        }
+    };
+    match crate::rt::timeout(at_itself, memory_client(homeserver, http, false)).await {
+        Ok(Ok(client)) if on_https(&client) => Ok(client),
+        _ => Err(at.plain_http(Some(&named)).into()),
+    }
+}
+
+/// A client in memory for the server at `homeserver`: the one its settings name with
+/// `settings`, else that very address. `http` sends its requests, if it is not the SDK's
+/// own that does.
+async fn memory_client(
+    homeserver: &str,
+    http: Option<reqwest::Client>,
+    settings: bool,
+) -> std::result::Result<Client, matrix_sdk::ClientBuildError> {
+    let mut builder = Client::builder()
         .server_name_or_homeserver_url(homeserver)
+        .disable_well_known_lookup(!settings)
+        .respect_login_well_known(false)
         .request_config(super::requests::config())
         .with_encryption_settings(encryption_settings())
         .with_threading_support(super::threads::SUPPORT)
-        .handle_refresh_tokens()
-        .build()
-        .await
-        .with_context(|| format!("could not reach homeserver {homeserver:?}"))
+        .handle_refresh_tokens();
+    if let Some(http) = http {
+        builder = builder.http_client(http);
+    }
+    builder.build().await
 }
 
 /// Maximum SQLite connections per store (`state`, `event_cache`, `media`, `crypto`).
@@ -300,8 +468,8 @@ struct Opening<'a> {
     passphrase: &'a str,
     /// See [`WorkerOptions::back_pagination`].
     back_pagination: bool,
-    /// What sends its requests, where that is not the SDK's own.
-    http: Option<matrix_sdk::reqwest::Client>,
+    /// What sends its requests, where the address alone does not say it ([`https_only`]).
+    http: Option<reqwest::Client>,
     /// How often its requests are tried.
     requests: matrix_sdk::config::RequestConfig,
     slot: Option<&'a super::ActiveClientSlot>,
@@ -323,7 +491,17 @@ struct Opening<'a> {
 ///
 /// The crypto store goes to the client whole, as the builder would make it; what comes
 /// back with the client is a weak way to it ([`CryptoHandle`]), which holds nothing open.
+///
+/// A session saved with an https address sends nothing over plain http, wherever an answer
+/// of the server leads; one saved with `http://` goes on as it is.
 async fn open_client(opening: Opening<'_>) -> Result<(Client, CryptoHandle)> {
+    let http = match opening.http {
+        Some(http) => Some(http),
+        None if https_only(opening.homeserver) => {
+            Some(http_client(true).build().context(STORES_NOT_OPENED)?)
+        }
+        None => None,
+    };
     let config = store_config_in(&opening.dir, opening.passphrase);
     let (state, events, media, crypto) = futures::join!(
         matrix_sdk::SqliteStateStore::open_with_config(&config),
@@ -371,7 +549,7 @@ async fn open_client(opening: Opening<'_>) -> Result<(Client, CryptoHandle)> {
             ),
         );
     }
-    if let Some(http) = opening.http {
+    if let Some(http) = http {
         builder = builder.http_client(http);
     }
     let (client, crypto) = handle
@@ -2237,7 +2415,8 @@ pub(super) async fn login_password_tracked(
     if homeserver.trim().is_empty() || username.trim().is_empty() || password.is_empty() {
         bail!("homeserver, username and password are all needed");
     }
-    let client = discover_memory_client(homeserver.trim()).await?;
+    let at = LoginAt::Typed(homeserver.trim());
+    let client = discover_memory_client(at).await?;
     let login = client
         .matrix_auth()
         .login_username(username.trim(), password)
@@ -2246,7 +2425,7 @@ pub(super) async fn login_password_tracked(
     saving
         .ask(&client, None, login.send())
         .await
-        .map_err(|err| anyhow!("login was refused: {err}"))?;
+        .map_err(|err| at.failed(&err, format!("login was refused: {err}")))?;
     commit_fresh_session_tracked(
         paths,
         client,
@@ -2300,7 +2479,8 @@ pub(super) async fn reauth_password_tracked(
     if password.is_empty() {
         bail!("a password is needed");
     }
-    let client = discover_memory_client(&target.homeserver).await?;
+    let at = LoginAt::Again(&target.homeserver);
+    let client = discover_memory_client(at).await?;
     let login = client
         .matrix_auth()
         .login_username(&target.user_id, password)
@@ -2311,7 +2491,7 @@ pub(super) async fn reauth_password_tracked(
     saving
         .ask(&client, Some(renewed), login.send())
         .await
-        .map_err(|err| anyhow!("login was refused: {err}"))?;
+        .map_err(|err| at.failed(&err, format!("login was refused: {err}")))?;
     finish_reauth_tracked(
         paths,
         client,
@@ -2345,16 +2525,22 @@ fn browser_metadata(redirect_uri: &Url) -> Result<Raw<ClientMetadata>> {
     }])
 }
 
+/// Said when the server names a page to log in on that is not opened.
+const BAD_LOGIN_PAGE: &str = "the login page this homeserver names is not a web address \
+     that is safe to open, so it was not opened";
+
+/// The login of `client` at `at`, up to its tokens. The page to approve it on is told to
+/// the app, which opens it, only if it is one to open ([`super::grant::approval_address`]).
 async fn run_oauth_login(
     client: &Client,
+    at: LoginAt<'_>,
     events: &UnboundedSender<MatrixEvent>,
     reauth: Option<&ReauthTarget>,
 ) -> Result<()> {
-    client
-        .oauth()
-        .server_metadata()
-        .await
-        .map_err(|_| anyhow!("this homeserver does not offer browser login; use a password"))?;
+    client.oauth().server_metadata().await.map_err(|err| {
+        let not_offered = "this homeserver does not offer browser login; use a password";
+        at.failed(&err, not_offered.to_owned())
+    })?;
 
     let (redirect_uri, redirect) = LocalServerBuilder::new()
         .spawn()
@@ -2378,15 +2564,19 @@ async fn run_oauth_login(
     let authorization = builder
         .build()
         .await
-        .map_err(|err| anyhow!("could not start browser login: {err}"))?;
-    let _ = events.send(MatrixEvent::BrowserLoginUrl(authorization.url.to_string()));
+        .map_err(|err| at.failed(&err, format!("could not start browser login: {err}")))?;
+    // A homeserver on plain http may have its login page there as well.
+    let plain_http = client.homeserver().scheme() == "http";
+    let page = super::grant::approval_address(&authorization.url, plain_http)
+        .ok_or_else(|| anyhow!(BAD_LOGIN_PAGE))?;
+    let _ = events.send(MatrixEvent::BrowserLoginUrl(page));
 
     let query = redirect.await;
     let query = query.ok_or_else(|| anyhow!("the browser did not complete the login"))?;
     oauth
         .finish_login(query.into())
         .await
-        .map_err(|err| anyhow!("login was refused: {err}"))?;
+        .map_err(|err| at.failed(&err, format!("login was refused: {err}")))?;
     Ok(())
 }
 
@@ -2404,8 +2594,9 @@ pub(super) async fn login_browser_tracked(
     if homeserver.trim().is_empty() {
         bail!("a homeserver is needed");
     }
-    let client = discover_memory_client(homeserver.trim()).await?;
-    run_oauth_login(&client, events, None).await?;
+    let at = LoginAt::Typed(homeserver.trim());
+    let client = discover_memory_client(at).await?;
+    run_oauth_login(&client, at, events, None).await?;
     commit_fresh_session_tracked(
         paths,
         client,
@@ -2432,8 +2623,9 @@ pub(super) async fn reauth_browser_tracked(
     slot: Option<&super::ActiveClientSlot>,
     saving: &Saving,
 ) -> Result<ReauthOutcome> {
-    let client = discover_memory_client(&target.homeserver).await?;
-    run_oauth_login(&client, events, Some(target)).await?;
+    let at = LoginAt::Again(&target.homeserver);
+    let client = discover_memory_client(at).await?;
+    run_oauth_login(&client, at, events, Some(target)).await?;
     finish_reauth_tracked(
         paths,
         client,

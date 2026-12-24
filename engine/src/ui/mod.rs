@@ -2160,6 +2160,56 @@ mod tests {
     }
 
     #[test]
+    fn a_login_again_on_plain_http_has_the_line_of_the_login_screen() {
+        use crate::matrix::{MatrixEvent, ReauthKind, ReauthTarget};
+        use crate::platform::Platform::{self, Browser, Terminal};
+        let again = |homeserver: &str, kind, platform: Platform, size: (u16, u16)| {
+            let mut app = App::demo();
+            app.set_platform(platform);
+            app.rooms.clear();
+            app.on_matrix(MatrixEvent::NeedReauth {
+                target: ReauthTarget {
+                    homeserver: homeserver.into(),
+                    user_id: "@alice:example.org".into(),
+                    device_id: "DEV1".into(),
+                    kind,
+                    client_id: None,
+                },
+                reason: "Session expired; log in again to keep this device.".into(),
+            });
+            render(&mut app, size.0, size.1)
+        };
+        let long = "http:// lets others read your password and who you write to.";
+        let short = "Others can read your password.";
+        for kind in [ReauthKind::Password, ReauthKind::Browser] {
+            for (size, said) in [
+                ((100, 30), long),
+                ((80, 24), long),
+                ((41, 24), short),
+                ((36, 24), short),
+                ((80, 12), long),
+            ] {
+                // (A page that has a session there came over plain http itself.)
+                for platform in [Terminal, Browser] {
+                    let screen = again("http://192.0.2.7:8008/", kind, platform, size);
+                    assert!(screen.contains(said), "{size:?} {kind:?}\n{screen}");
+                    assert!(screen.contains("@alice"), "{size:?}\n{screen}");
+                    assert!(screen.contains("Log in"), "{size:?}\n{screen}");
+                }
+            }
+            for safe in ["https://matrix.example.org/", "http://127.0.0.1:8008/"] {
+                let screen = again(safe, kind, Terminal, (80, 24));
+                assert!(!screen.contains("thers"), "{safe}\n{screen}");
+            }
+            // Nothing else moves for it.
+            let without = again("https://matrix.example.org/", kind, Terminal, (80, 24));
+            let with = again("http://matrix.example.org/", kind, Terminal, (80, 24));
+            let differ = without.lines().zip(with.lines()).filter(|(a, b)| a != b);
+            assert_eq!(differ.count(), 2, "{with}");
+        }
+    }
+
+    #[test]
     fn reauth_login_modes_render_fixed_identity() {
         use crate::matrix::{MatrixEvent, ReauthKind, ReauthTarget};
         let mut app = App::demo();

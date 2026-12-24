@@ -290,6 +290,34 @@ impl std::fmt::Debug for Rich {
     }
 }
 
+/// Bounds applied when parsing formatted message HTML into [`Rich`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RichLimits {
+    pub max_input_bytes: usize,
+    pub max_segments: usize,
+    pub max_links: usize,
+    pub max_emotes: usize,
+    pub max_format_depth: usize,
+    pub max_lines: usize,
+}
+
+impl RichLimits {
+    pub const DEFAULT: Self = Self {
+        max_input_bytes: 128 * 1024,
+        max_segments: 8_192,
+        max_links: 512,
+        max_emotes: 512,
+        max_format_depth: 128,
+        max_lines: 4_096,
+    };
+}
+
+impl Default for RichLimits {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
 impl Rich {
     /// Plain text: one line per line, no styling, but web and `matrix:` addresses
     /// become links.
@@ -349,10 +377,17 @@ impl Rich {
         rich
     }
 
-    /// A message's text as it should be shown: its formatted version if it has one.
+    /// A message's text as it should be shown: its formatted version if it has one and
+    /// fits within [`RichLimits::DEFAULT`], otherwise its plain `body`.
     pub fn of(html: Option<&str>, body: &str) -> Rich {
-        match html {
-            Some(html) => from_html(html),
+        Self::of_with_limits(html, body, RichLimits::DEFAULT)
+    }
+
+    /// Like [`Self::of`], falling back to [`Self::plain`] when `html` is empty or
+    /// exceeds `limits`.
+    pub fn of_with_limits(html: Option<&str>, body: &str, limits: RichLimits) -> Rich {
+        match html.filter(|html| !html.is_empty()) {
+            Some(html) => from_html_checked(html, limits).unwrap_or_else(|| Rich::plain(body)),
             None => Rich::plain(body),
         }
     }
@@ -768,6 +803,29 @@ fn push_segment(segments: &mut Vec<Segment>, text: &str, format: &Format) {
     }
 }
 
+fn push_counted_segment(
+    segments: &mut Vec<Segment>,
+    text: &str,
+    format: &Format,
+    count: &mut usize,
+    max: usize,
+    exceeded: &mut bool,
+) {
+    if text.is_empty() || *exceeded {
+        return;
+    }
+    let before = segments.len();
+    push_segment(segments, text, format);
+    if segments.len() > before {
+        if *count >= max {
+            segments.pop();
+            *exceeded = true;
+            return;
+        }
+        *count += 1;
+    }
+}
+
 /// Parses a bounded HTML `colspan` attribute (`1..=MAX_TABLE_COLS`). Invalid, zero,
 /// or missing values default to `1`. (`rowspan` is intentionally not laid out in
 /// terminal tables; cells with `rowspan` render safely in their own row.)
@@ -815,8 +873,15 @@ impl CellBuilder {
             .is_some_and(|s| s.text.ends_with(' '))
     }
 
-    fn push_piece(&mut self, text: &str, format: &Format) {
-        if text.is_empty() || self.truncated {
+    fn push_piece(
+        &mut self,
+        text: &str,
+        format: &Format,
+        segments: &mut usize,
+        max_segments: usize,
+        exceeded: &mut bool,
+    ) {
+        if text.is_empty() || self.truncated || *exceeded {
             return;
         }
         if self.lines.is_empty() {
@@ -832,27 +897,41 @@ impl CellBuilder {
         if let Some(line) = self.lines.last_mut() {
             if !piece.is_empty() {
                 self.bytes += piece.len();
-                push_segment(line, piece, format);
+                push_counted_segment(line, piece, format, segments, max_segments, exceeded);
             }
             if hit_limit {
                 self.truncated = true;
-                push_segment(line, "…", &Format::default());
+                push_counted_segment(
+                    line,
+                    "…",
+                    &Format::default(),
+                    segments,
+                    max_segments,
+                    exceeded,
+                );
             }
         }
     }
 
-    fn push_text(&mut self, text: &str, format: &Format) {
-        if self.truncated {
+    fn push_text(
+        &mut self,
+        text: &str,
+        format: &Format,
+        segments: &mut usize,
+        max_segments: usize,
+        exceeded: &mut bool,
+    ) {
+        if self.truncated || *exceeded {
             return;
         }
         if self.pre {
             let mut lines = text.split('\n');
             if let Some(first) = lines.next() {
-                self.push_piece(first, format);
+                self.push_piece(first, format, segments, max_segments, exceeded);
             }
             for line in lines {
-                self.hard_break();
-                self.push_piece(line, format);
+                self.hard_break(segments, max_segments, exceeded);
+                self.push_piece(line, format, segments, max_segments, exceeded);
             }
             return;
         }
@@ -861,7 +940,7 @@ impl CellBuilder {
             self.current_line_is_empty(),
             self.current_line_ends_with_space(),
         );
-        self.push_piece(&collapsed, format);
+        self.push_piece(&collapsed, format, segments, max_segments, exceeded);
     }
 
     fn trim_current_line(&mut self) {
@@ -875,8 +954,8 @@ impl CellBuilder {
         }
     }
 
-    fn hard_break(&mut self) {
-        if self.truncated {
+    fn hard_break(&mut self, segments: &mut usize, max_segments: usize, exceeded: &mut bool) {
+        if self.truncated || *exceeded {
             return;
         }
         if self.lines.is_empty() {
@@ -886,20 +965,27 @@ impl CellBuilder {
         if self.lines.len() >= MAX_TABLE_CELL_LINES {
             self.truncated = true;
             if let Some(line) = self.lines.last_mut() {
-                push_segment(line, "…", &Format::default());
+                push_counted_segment(
+                    line,
+                    "…",
+                    &Format::default(),
+                    segments,
+                    max_segments,
+                    exceeded,
+                );
             }
             return;
         }
         self.lines.push(Vec::new());
     }
 
-    fn block_break(&mut self) {
+    fn block_break(&mut self, segments: &mut usize, max_segments: usize, exceeded: &mut bool) {
         let has_content = self
             .lines
             .last()
             .is_some_and(|line| line.iter().any(|s| !s.text.trim().is_empty()));
         if has_content {
-            self.hard_break();
+            self.hard_break(segments, max_segments, exceeded);
         }
     }
 
@@ -973,6 +1059,9 @@ struct Builder {
     /// table or nothing: only then does a list or quote that closes here mean the sender
     /// typed a blank line after it.
     lazy_end: bool,
+    limits: RichLimits,
+    segments: usize,
+    exceeded: bool,
 }
 
 /// A line that shows nothing: no text and no table.
@@ -981,6 +1070,22 @@ fn shows_nothing(line: &RichLine) -> bool {
 }
 
 impl Builder {
+    fn push_format(&mut self, name: &str, format: Format) {
+        if self.formats.len() >= self.limits.max_format_depth {
+            self.exceeded = true;
+            return;
+        }
+        self.formats.push((name.to_owned(), format));
+    }
+
+    fn push_line(&mut self, line: RichLine) {
+        if self.rich.lines.len() >= self.limits.max_lines {
+            self.exceeded = true;
+            return;
+        }
+        self.rich.lines.push(line);
+    }
+
     fn format(&self) -> Format {
         self.formats
             .last()
@@ -1046,7 +1151,7 @@ impl Builder {
             None => return,
         };
         if self.rich.lines.last().is_some_and(|l| !shows_nothing(l)) {
-            self.rich.lines.push(RichLine {
+            self.push_line(RichLine {
                 prefix: prefix.clone(),
                 hanging: prefix,
                 ..RichLine::default()
@@ -1066,7 +1171,7 @@ impl Builder {
             last.text.truncate(last.text.trim_end().len());
         }
         line.segments.retain(|s| !s.text.is_empty());
-        self.rich.lines.push(line);
+        self.push_line(line);
     }
 
     /// Ends the current line if it has content; block elements start on a fresh line.
@@ -1181,7 +1286,7 @@ impl Builder {
                 self.put_gap();
                 let idx = self.rich.tables.len();
                 self.rich.tables.push(tb.table);
-                self.rich.lines.push(RichLine {
+                self.push_line(RichLine {
                     prefix: tb.prefix,
                     hanging: tb.hanging,
                     segments: Vec::new(),
@@ -1202,7 +1307,13 @@ impl Builder {
         let mut format = self.format();
         if let Some(tb) = &mut self.table {
             if let Some(cell) = &mut tb.cell {
-                cell.push_text(text, &format);
+                cell.push_text(
+                    text,
+                    &format,
+                    &mut self.segments,
+                    self.limits.max_segments,
+                    &mut self.exceeded,
+                );
                 return;
             }
             // Non-whitespace text outside any cell after a row ends an unclosed table so
@@ -1260,7 +1371,13 @@ impl Builder {
         }
         if let Some(tb) = &mut self.table {
             if let Some(cell) = &mut tb.cell {
-                cell.push_piece(text, format);
+                cell.push_piece(
+                    text,
+                    format,
+                    &mut self.segments,
+                    self.limits.max_segments,
+                    &mut self.exceeded,
+                );
                 return;
             }
             if tb.row_dropped || tb.cell_dropped || tb.row.is_some() || !tb.table.rows.is_empty() {
@@ -1274,7 +1391,14 @@ impl Builder {
             self.put_gap();
         }
         self.start_line();
-        push_segment(&mut self.current.segments, text, format);
+        push_counted_segment(
+            &mut self.current.segments,
+            text,
+            format,
+            &mut self.segments,
+            self.limits.max_segments,
+            &mut self.exceeded,
+        );
     }
 
     fn open_tag(&mut self, name: &str, attributes: &str) {
@@ -1312,7 +1436,7 @@ impl Builder {
             "table" => {
                 if let Some(tb) = &mut self.table {
                     tb.nested_depth += 1;
-                    self.formats.push((name.to_owned(), format));
+                    self.push_format(name, format);
                     return;
                 }
                 self.block_break();
@@ -1331,7 +1455,7 @@ impl Builder {
                     cell_dropped: false,
                     format_depth,
                 });
-                self.formats.push((name.to_owned(), format));
+                self.push_format(name, format);
                 return;
             }
             "thead" => {
@@ -1355,9 +1479,13 @@ impl Builder {
                         // Closing an unclosed previous cell may have popped its formats.
                         format = self.format();
                     } else if let Some(cell) = &mut tb.cell {
-                        cell.block_break();
+                        cell.block_break(
+                            &mut self.segments,
+                            self.limits.max_segments,
+                            &mut self.exceeded,
+                        );
                     }
-                    self.formats.push((name.to_owned(), format));
+                    self.push_format(name, format);
                     return;
                 }
                 self.block_break();
@@ -1370,12 +1498,18 @@ impl Builder {
                             && let Some(cell) = &mut tb.cell
                             && !cell.current_line_is_empty()
                         {
-                            cell.push_piece(" │ ", &Format::default());
+                            cell.push_piece(
+                                " │ ",
+                                &Format::default(),
+                                &mut self.segments,
+                                self.limits.max_segments,
+                                &mut self.exceeded,
+                            );
                         }
                         if name == "th" {
                             format.bold = true;
                         }
-                        self.formats.push((name.to_owned(), format));
+                        self.push_format(name, format);
                         return;
                     }
                     self.finish_table_cell();
@@ -1417,7 +1551,7 @@ impl Builder {
                             }
                         }
                     }
-                    self.formats.push((name.to_owned(), format));
+                    self.push_format(name, format);
                     return;
                 }
                 // Bare `<td>`/`<th>` outside any `<table>`: keep flat separator fallback.
@@ -1431,7 +1565,11 @@ impl Builder {
             "br" => {
                 if let Some(tb) = &mut self.table {
                     if let Some(cell) = &mut tb.cell {
-                        cell.hard_break();
+                        cell.hard_break(
+                            &mut self.segments,
+                            self.limits.max_segments,
+                            &mut self.exceeded,
+                        );
                     }
                     return;
                 }
@@ -1445,9 +1583,23 @@ impl Builder {
             "hr" => {
                 if let Some(tb) = &mut self.table {
                     if let Some(cell) = &mut tb.cell {
-                        cell.block_break();
-                        cell.push_piece("───", &Format::default());
-                        cell.block_break();
+                        cell.block_break(
+                            &mut self.segments,
+                            self.limits.max_segments,
+                            &mut self.exceeded,
+                        );
+                        cell.push_piece(
+                            "───",
+                            &Format::default(),
+                            &mut self.segments,
+                            self.limits.max_segments,
+                            &mut self.exceeded,
+                        );
+                        cell.block_break(
+                            &mut self.segments,
+                            self.limits.max_segments,
+                            &mut self.exceeded,
+                        );
                     }
                     return;
                 }
@@ -1473,6 +1625,10 @@ impl Builder {
                     // In code, inline or a block, it stays its name: what is written
                     // there is shown as written.
                     if let Some(url) = url.filter(|_| !in_pre && !format.code) {
+                        if self.rich.emotes.len() >= self.limits.max_emotes {
+                            self.exceeded = true;
+                            return;
+                        }
                         format.emote = Some(self.rich.emotes.len());
                         self.rich.emotes.push(Emote {
                             url,
@@ -1489,7 +1645,11 @@ impl Builder {
                     // Cells stay compact: a Markdown table cannot hold paragraphs, so
                     // no blank line a sender typed is lost there.
                     if let Some(cell) = &mut tb.cell {
-                        cell.block_break();
+                        cell.block_break(
+                            &mut self.segments,
+                            self.limits.max_segments,
+                            &mut self.exceeded,
+                        );
                     }
                 } else {
                     self.block_break();
@@ -1502,7 +1662,11 @@ impl Builder {
             "blockquote" => {
                 if let Some(tb) = &mut self.table {
                     if let Some(cell) = &mut tb.cell {
-                        cell.block_break();
+                        cell.block_break(
+                            &mut self.segments,
+                            self.limits.max_segments,
+                            &mut self.exceeded,
+                        );
                     }
                 } else {
                     self.block_break();
@@ -1518,7 +1682,11 @@ impl Builder {
             "ul" => {
                 if let Some(tb) = &mut self.table {
                     if let Some(cell) = &mut tb.cell {
-                        cell.block_break();
+                        cell.block_break(
+                            &mut self.segments,
+                            self.limits.max_segments,
+                            &mut self.exceeded,
+                        );
                     }
                 } else {
                     self.block_break();
@@ -1529,7 +1697,11 @@ impl Builder {
             "ol" => {
                 if let Some(tb) = &mut self.table {
                     if let Some(cell) = &mut tb.cell {
-                        cell.block_break();
+                        cell.block_break(
+                            &mut self.segments,
+                            self.limits.max_segments,
+                            &mut self.exceeded,
+                        );
                     }
                 } else {
                     self.block_break();
@@ -1545,8 +1717,18 @@ impl Builder {
             "li" => {
                 if let Some(tb) = &mut self.table {
                     if let Some(cell) = &mut tb.cell {
-                        cell.block_break();
-                        cell.push_piece("• ", &Format::default());
+                        cell.block_break(
+                            &mut self.segments,
+                            self.limits.max_segments,
+                            &mut self.exceeded,
+                        );
+                        cell.push_piece(
+                            "• ",
+                            &Format::default(),
+                            &mut self.segments,
+                            self.limits.max_segments,
+                            &mut self.exceeded,
+                        );
                     }
                 } else {
                     self.block_break();
@@ -1569,11 +1751,19 @@ impl Builder {
                 if let Some(tb) = &mut self.table {
                     format.code = true;
                     if let Some(cell) = &mut tb.cell {
-                        cell.block_break();
+                        cell.block_break(
+                            &mut self.segments,
+                            self.limits.max_segments,
+                            &mut self.exceeded,
+                        );
                         cell.pre = true;
                     }
                 } else {
                     self.block_break();
+                    if self.rich.code_blocks.len() >= self.limits.max_lines {
+                        self.exceeded = true;
+                        return;
+                    }
                     self.pre = true;
                     format.code = true;
                     self.block = Some(self.rich.code_blocks.len());
@@ -1583,7 +1773,11 @@ impl Builder {
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                 if let Some(tb) = &mut self.table {
                     if let Some(cell) = &mut tb.cell {
-                        cell.block_break();
+                        cell.block_break(
+                            &mut self.segments,
+                            self.limits.max_segments,
+                            &mut self.exceeded,
+                        );
                     }
                 } else {
                     self.block_break();
@@ -1614,6 +1808,10 @@ impl Builder {
                         && !href.contains(char::is_whitespace))
                         || safe_geo_uri(&href);
                     if safe {
+                        if self.rich.links.len() >= self.limits.max_links {
+                            self.exceeded = true;
+                            return;
+                        }
                         format.link = Some(self.rich.links.len());
                         self.rich.links.push(href);
                     }
@@ -1631,7 +1829,7 @@ impl Builder {
             }
             _ => {}
         }
-        self.formats.push((name.to_owned(), format));
+        self.push_format(name, format);
     }
 
     fn pop_format_above(&mut self, floor: usize, name: &str) {
@@ -1698,7 +1896,11 @@ impl Builder {
                             if let Some(tb) = &mut self.table
                                 && let Some(cell) = &mut tb.cell
                             {
-                                cell.block_break();
+                                cell.block_break(
+                                    &mut self.segments,
+                                    self.limits.max_segments,
+                                    &mut self.exceeded,
+                                );
                             }
                             self.pop_format_above(at + 1, name);
                         } else {
@@ -1742,7 +1944,11 @@ impl Builder {
                         && let Some(cell) = &mut tb.cell
                     {
                         cell.pre = false;
-                        cell.block_break();
+                        cell.block_break(
+                            &mut self.segments,
+                            self.limits.max_segments,
+                            &mut self.exceeded,
+                        );
                     }
                     self.pop_format_above(floor, name);
                     return;
@@ -1752,7 +1958,11 @@ impl Builder {
                     if let Some(tb) = &mut self.table
                         && let Some(cell) = &mut tb.cell
                     {
-                        cell.block_break();
+                        cell.block_break(
+                            &mut self.segments,
+                            self.limits.max_segments,
+                            &mut self.exceeded,
+                        );
                     }
                     self.pop_format_above(floor, name);
                     return;
@@ -1859,8 +2069,19 @@ fn language(class: &str) -> Option<String> {
     .then_some(tag)
 }
 
-/// Parses a Matrix `formatted_body`.
+/// Parses a Matrix `formatted_body` with [`RichLimits::DEFAULT`].
 pub fn from_html(html: &str) -> Rich {
+    from_html_checked(html, RichLimits::DEFAULT).unwrap_or_else(|| Rich {
+        lines: vec![RichLine::default()],
+        ..Rich::default()
+    })
+}
+
+/// Parses a Matrix `formatted_body`, returning `None` if any bound in `limits` is exceeded.
+pub fn from_html_checked(html: &str, limits: RichLimits) -> Option<Rich> {
+    if html.len() > limits.max_input_bytes {
+        return None;
+    }
     let mut builder = Builder {
         rich: Rich::default(),
         current: RichLine::default(),
@@ -1879,6 +2100,9 @@ pub fn from_html(html: &str) -> Rich {
         gap: false,
         quote_gap: None,
         lazy_end: false,
+        limits,
+        segments: 0,
+        exceeded: false,
     };
     for token in tokenize(html) {
         match token {
@@ -1911,13 +2135,19 @@ pub fn from_html(html: &str) -> Rich {
                 }
             }
         }
+        if builder.exceeded {
+            return None;
+        }
     }
     builder.finish_table();
     builder.end_line();
+    if builder.exceeded {
+        return None;
+    }
     if builder.rich.lines.is_empty() {
         builder.rich.lines.push(RichLine::default());
     }
-    builder.rich
+    Some(builder.rich)
 }
 
 /// One display row: its prefix and styled pieces.
@@ -4282,5 +4512,130 @@ mod tests {
         assert!(!c0.ends_with('…'));
         assert!(c1.ends_with('…'));
         assert_eq!(c1.len(), MAX_TABLE_CELL_BYTES + "…".len());
+    }
+
+    #[test]
+    fn rich_limits_fall_back_to_plain_body() {
+        let base = RichLimits {
+            max_input_bytes: 256,
+            max_segments: 32,
+            max_links: 8,
+            max_emotes: 8,
+            max_format_depth: 16,
+            max_lines: 16,
+        };
+        let fallback = "plain fallback";
+
+        // Empty HTML falls back to plain body in Rich::of_with_limits.
+        assert_eq!(
+            texts(&Rich::of_with_limits(Some(""), fallback, base)),
+            [fallback]
+        );
+        assert_eq!(texts(&Rich::of(Some(""), fallback)), [fallback]);
+
+        // Input bytes limit.
+        let input_cap = RichLimits {
+            max_input_bytes: 12,
+            ..base
+        };
+        assert_eq!(
+            texts(&Rich::of_with_limits(
+                Some("<p>hello world</p>"),
+                fallback,
+                input_cap
+            )),
+            [fallback]
+        );
+
+        // Segments limit (including table cell segments).
+        let seg_cap = RichLimits {
+            max_segments: 3,
+            ..base
+        };
+        assert_eq!(
+            from_html_checked("<b>a</b><i>b</i><u>c</u><s>d</s>", seg_cap),
+            None
+        );
+        assert_eq!(
+            texts(&Rich::of_with_limits(
+                Some("<b>a</b><i>b</i><u>c</u><s>d</s>"),
+                fallback,
+                seg_cap
+            )),
+            [fallback]
+        );
+        assert_eq!(
+            from_html_checked(
+                "<table><tr><td>a</td><td>b</td><td>c</td><td>d</td></tr></table>",
+                seg_cap
+            ),
+            None
+        );
+
+        // Links limit.
+        let link_cap = RichLimits {
+            max_links: 2,
+            ..base
+        };
+        let links_html = r#"<a href="https://example.org/1">1</a> <a href="https://example.org/2">2</a> <a href="https://example.org/3">3</a>"#;
+        assert_eq!(from_html_checked(links_html, link_cap), None);
+        assert_eq!(
+            texts(&Rich::of_with_limits(Some(links_html), fallback, link_cap)),
+            [fallback]
+        );
+
+        // Emotes limit.
+        let emote_cap = RichLimits {
+            max_emotes: 1,
+            ..base
+        };
+        let emotes_html = r#"<img data-mx-emoticon src="mxc://example.org/a" alt=":a:"><img data-mx-emoticon src="mxc://example.org/b" alt=":b:">"#;
+        assert_eq!(from_html_checked(emotes_html, emote_cap), None);
+        assert_eq!(
+            texts(&Rich::of_with_limits(
+                Some(emotes_html),
+                fallback,
+                emote_cap
+            )),
+            [fallback]
+        );
+
+        // Format depth limit.
+        let depth_cap = RichLimits {
+            max_format_depth: 3,
+            ..base
+        };
+        assert_eq!(
+            from_html_checked("<b><i><u><s>x</s></u></i></b>", depth_cap),
+            None
+        );
+        assert_eq!(
+            texts(&Rich::of_with_limits(
+                Some("<b><i><u><s>x</s></u></i></b>"),
+                fallback,
+                depth_cap
+            )),
+            [fallback]
+        );
+
+        // Lines limit.
+        let line_cap = RichLimits {
+            max_lines: 2,
+            ..base
+        };
+        assert_eq!(from_html_checked("a<br>b<br>c", line_cap), None);
+        assert_eq!(
+            texts(&Rich::of_with_limits(
+                Some("a<br>b<br>c"),
+                fallback,
+                line_cap
+            )),
+            [fallback]
+        );
+
+        // Within limits parses formatted text normally.
+        let ok = Rich::of_with_limits(Some("<p><b>hi</b></p>"), fallback, base);
+        assert_eq!(texts(&ok), ["hi"]);
+        assert!(ok.lines[0].segments[0].format.bold);
     }
 }
