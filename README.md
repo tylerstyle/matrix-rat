@@ -17,10 +17,10 @@
 
 Rooms on the left, the conversation in the middle, your message at the bottom. Click
 anything to focus it, or never leave the keyboard: you start in the composer, `Enter`
-sends, `↑` walks into the messages. Encrypted chats, pictures in the terminal, threads,
+sends, `↑` walks into the messages. Encrypted chats, pictures and GIFs in the terminal, threads,
 notifications and themes that follow your desktop are all there.
 
-> **Status: 1.8.** Used every day by its author, and checked against a real homeserver
+> **Status: 1.9.** Used every day by its author, and checked against a real homeserver
 > before each release. Some things are still done in another client (resetting your
 > encryption identity, see below); please report what breaks in the
 > [issues on GitHub](https://github.com/tylerstyle/matrix-rat/issues).
@@ -29,9 +29,9 @@ notifications and themes that follow your desktop are all there.
 
 | | |
 |---|---|
-| 🔐 **Private by default** | End-to-end encryption, device verification by emoji comparison, recovery key, and warnings on messages or changed encryption identities that cannot be fully trusted. See where your account is logged in and sign sessions out, set up key backup and recovery (or make a new recovery key) and check the backup, move message keys between devices in a file, follow upgraded rooms, and read why a message could not be decrypted. |
-| 🖼️ **Pictures** | Inline images and a full-window viewer: real graphics in terminals with the kitty graphics protocol, and in the browser via `<canvas>` overlays (with `"Download original"` in the viewer and message menu); coloured half-blocks as fallback elsewhere. Room pictures in the list and sharp picture avatars in the browser; custom emoji in text (kitty graphics in the terminal; `:names:` otherwise). A picture still loading, or loading again, shows as a small blurred preview of itself where its sender's app sent one (BlurHash); so do your own larger pictures for others. |
-| 💬 **Everything a chat needs** | Replies, edits (with edit history in message details), reactions, threads, polls, stickers and custom emoji, muted bot/bridge notices (`/notice`), voice messages (record, and play at `1×`–`2×` speed, plus optional local transcripts and translations) and inline browser video, mentions, read markers, typing notices; Markdown, aligned tables and `\|\|spoilers\|\|` are applied when you send. |
+| 🔐 **Private by default** | End-to-end encryption, device verification by emoji comparison, recovery key, and warnings on messages or changed encryption identities that cannot be fully trusted. Log in with a QR code, or log another device in with one, where your server offers it. See where your account is logged in and sign sessions out, set up key backup and recovery (or make a new recovery key) and check the backup, move message keys between devices in a file, follow upgraded rooms, and read why a message could not be decrypted. |
+| 🖼️ **Pictures** | Inline images and a full-window viewer: real graphics in terminals with the kitty graphics protocol, and in the browser via `<canvas>` overlays (with `"Download original"` in the viewer and message menu); coloured half-blocks as fallback elsewhere. Room pictures in the list and sharp picture avatars in the browser; custom emoji in text (kitty graphics in the terminal; `:names:` otherwise). GIFs and animated stickers play in the chat (in the browser, kitty and Ghostty 1.4; a setting), and your pictures can go out without their metadata, such as the place (a setting). A picture still loading, or loading again, shows as a small blurred preview of itself where its sender's app sent one (BlurHash); so do your own larger pictures for others. |
+| 💬 **Everything a chat needs** | Replies, edits (with edit history in message details), quick reactions and an emoji picker with skin tones, big emoji for messages of nothing else, threads, polls, stickers and custom emoji, muted bot/bridge notices (`/notice`), voice messages (record, and play at `1×`–`2×` speed, plus optional local transcripts and translations) and inline browser video, mentions, read markers, typing notices; Markdown, aligned tables and `\|\|spoilers\|\|` are applied when you send. |
 | 📬 **Pick up where you left off** | A "new" line above the first unread message, with the view starting there when a lot has happened; `Alt-U` jumps back to it. Mark a room as unread (your other clients see that too) or everything as read, save messages for later with reminders (`b`, `B`), summarise what is unread or the last messages (`/catchup [N]`), or archive a room as Markdown (`/archive`). |
 | 📎 **Files both ways** | Drop a file into the terminal to attach it, or `Alt-I` for the picture in the clipboard (and in the browser, attach or paste files up to 100 MiB via streaming encrypted uploads); `Enter` sends it; `s` on a selected message saves its attachment to your download folder. |
 | 🔎 **Find things fast** | `Ctrl-K` for rooms, `Ctrl-F` inside a room, `Ctrl-G` across all rooms (encrypted ones too, three months back), `Ctrl-P` for every command. Completions for `@people`, `:emoji:`, `#rooms` and `/commands`. |
@@ -102,7 +102,7 @@ Ubuntu 22.04, Debian 12, Fedora 36 and later): releases from 0.7.0 on carry a
 are on [GitHub](https://github.com/tylerstyle/matrix-rat/releases)).
 
 ```sh
-f=matrix-rat-1.8.0-x86_64-unknown-linux-gnu   # the archive you downloaded, without .tar.gz
+f=matrix-rat-1.9.0-x86_64-unknown-linux-gnu   # the archive you downloaded, without .tar.gz
 sha256sum -c $f.tar.gz.sha256                 # the file is the one that was built
 tar -xzf $f.tar.gz
 install -Dm755 $f/matrix-rat ~/.local/bin/matrix-rat

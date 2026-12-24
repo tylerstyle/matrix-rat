@@ -10,7 +10,7 @@ what comes next. It is kept current. Two things that used to live here have thei
 - the log of every review: [`docs/REVIEW-LOG.md`](REVIEW-LOG.md), with the reviews in
   [`docs/reviews/`](reviews/).
 
-Last brought up to date: 2026-12-18, with 1.8.0 (§2); releases up to 1.8.0 (the plan of 1.7 is §6.1). The plans of 0.8 and
+Last brought up to date: 2026-12-24, with 1.9.0 (§2); releases up to 1.9.0 (the plan of 1.7 is §6.1). The plans of 0.8 and
 0.9 moved to [`docs/history/`](history/) on 2026-11-20, the road to 1.0 on
 2026-11-21, the plan of 1.1.0 on 2026-11-28, the plan of 1.2.0 on 2026-11-30, the plan of
 1.3.0 on 2026-12-02, the plan of 1.4.0 on 2026-12-04, the plan of 1.5.0 on 2026-12-11, the plan of
@@ -63,6 +63,7 @@ Not goals: calls, widgets, creating or deactivating accounts, a Windows build.
 | 1.6.2 | 2026-12-13 | From use of 1.6.1 on the user's Android phone, where a bot's messages in two rooms stayed "sender not confirmed": a broken one-to-one Olm link loses the room keys sent over it for good, and matrix-sdk 0.20's own unwedging never reaches the sender (its `m.dummy` is never sent, upstream #7488; nothing at all without a session, #3427). `matrix::unwedge` sends an encrypted `m.dummy` over the newest Olm session when an Olm to-device message from a known device cannot be decrypted (60 min per device, 10 per 10 min), so the sender re-shares its active Megolm session; in the TUI, the browser and `serve`, with matrix-sdk's `experimental-send-custom-to-device` feature. Not tried on the phone before the release. |
 | 1.7.0 | 2026-12-16 | Speed, from a deep dive into both apps (§6.1). Both: the room list is sent from memory before our membership checks and the preview reads, which follow in the background (200 rooms at 4x CPU throttling: the list in 1.3 s, was 2.7 s); one room-list summary per 30 ms of changes; less work per key and per room switch. Browser: Brotli and zstd copies of each compressible file and the wasm downloaded once on a first visit; syntect's grammars fetched on the first code block; wasm SIMD and the crypto crates at opt-level 3 (the store key's PBKDF2 26% faster on a OnePlus 8 Pro), so Safari or iOS 16.4, Chrome 91 or Firefox 89 at least; worker events in batches, the grid's text nodes and styles reused; 1:1 touch scrolling, the wheel's own line count and a quicker flick (tuned with the user); a photo's thumbnail made by the browser, never a pixel decode in wasm (a 48 MP photo could end the page on an iPhone). Terminal: input in batches, each frame in one buffer inside synchronized output, at most 4 picture encodes per frame, media decryption off the worker's thread, the Nix binary stripped. 1.6.2's Olm repair no longer gives up on a sender whose devices were not yet known at start-up. |
 | 1.8.0 | 2026-12-18 | Security, safety and everyday polish (the user's hardening round). matrix-sdk 0.20.1, its security release (six advisories, five critical, 1.7.0 affected). Kept through crashes, failed starts and network trouble: earlier logins and their keys, unsent text, drafts and edits, the session; a local crash note; the terminal's worker restarts (**Restart connection**) and hung network folders no longer block it; the browser stops writing at once on a crash, hands over between tabs and uses less memory on phones. Network trouble noticed and retried within bounds, never taken for a logout; slow downloads no longer cut off at 30 s. `push-gateway`, `serve` (exit 75 for passing trouble) and `mcp` hardened, outside programs bounded; limits on untrusted input and 14 fuzz targets. Dates beside older messages (**Date style**), stepping through a room's pictures in the viewer, an emoji picker capped on big windows (open 102.5 to 34 ms at 1920×1080), blank lines in formatted messages, and the 1.7.0 typing stutter fixed (199 to 1.3 ms per key). Found by the final suites: a room joined right after its invitation could stay an invitation on Continuwuity (an SDK/server race, older than 1.8), and a refused login renewal now ends the session at once. |
+| 1.9.0 | 2026-12-24 | Pictures that move, emoji, logging in by QR code, and phones. matrix-sdk 0.21.0 (the profile's format mark goes to 2: no way back to 1.8). A message with a certain code block could freeze both apps since 0.5.0: a patched copy of syntect, and a time limit that holds within a line. GIFs and animated stickers play in the browser and in kitty and Ghostty; a new emoji picker (in the browser a window of its own), quick reactions, skin tones, big emoji, blurred previews; picture metadata removed before sending (a setting, off by default). Logging matrix-rat itself in with a QR code (terminal), adding a device with one (both), catching messages while logged out everywhere (MSC3814, off by default), and invitations that say what they share of the past. Guest access, the room directory and joining through a space in the room settings. Phones: Android's Back, a keyboard for each field, menus cut out of pictures. Agents answer, edit, react, read back, and send and receive files within named folders. Fixed besides: a verification that said "verified" too early or wrongly, two faults of the login by the browser, a refused login of a restored profile (GitHub #8), a login cut off while it was saved. |
 
 Each release is a tag, a release with notes, the Nix package in the NUR with a binary cache,
 and (from 0.7.0) archives for x86-64 and ARM64 Linux; from 1.2.0 also the browser app, on
@@ -73,7 +74,7 @@ package `matrix-rat-web`, pinned by hash. GitHub mirrors branches and tags only.
 
 ## 3. How it is built
 
-About 434,000 lines of Rust with its tests, in a Cargo workspace since 1.2.0: the package
+About 500,000 lines of Rust with its tests, in a Cargo workspace since 1.2.0: the package
 `matrix-rat` at the root is the terminal app (`src/main.rs`, the command line),
 `matrix-rat-engine` in `engine/` the library with everything else, which also builds for the
 browser, and `matrix-rat-web` in `web/` the browser's page around it. Before, one package: a binary crate up to 1.0.3, in 1.1 a library and the binary (945
@@ -92,7 +93,10 @@ tests and 369 headless browser checks; 2809 and 101 at 1.7.0, with 45 tests of t
 release workflow and 375 headless browser checks; 3528 and 99 at 1.8.0, with 51 tests of the browser build's tools,
 29 of the release workflow, 9 of the fuzz runner, 20 of the typing measurement and 422 headless browser checks
 (13 more around a deliberate crash), and 14 fuzz targets run 30 minutes each before the release;
-besides 14 measurements that are run by hand).
+4152 and 122 at 1.9.0, with 52 tests of the browser build's tools, 29 of the release workflow, 10 of the fuzz
+runner, 20 of the typing measurement and 474 headless browser checks (13 more around a deliberate crash), and 17
+fuzz targets run 30 minutes each before the release;
+besides 16 measurements that are run by hand, 14 at 1.8.0).
 
 **Stack.** `matrix-sdk`, `matrix-sdk-ui` and `matrix-sdk-base` 0.21.0 (0.20.1 in 1.8.0, 0.20.0 up to 1.7.0, 0.19.1 up to 1.0.3),
 and in the browser since 1.5.0 `matrix-sdk-indexeddb` too, all pinned exactly (every
