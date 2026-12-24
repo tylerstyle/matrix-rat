@@ -888,12 +888,16 @@ fn not_shared(
     let not = asked.not(user);
     let text = match (invitation, shared) {
         // They are invited, or in the room: without sharing there is nothing left to do.
-        (Invitation::Earlier, None) => {
-            format!("Past messages could not be shared: {why}. {instead}.")
-        }
-        (Invitation::Earlier, Some(_)) => {
-            format!("It is not known whether past messages were shared: {why}. {instead}.")
-        }
+        (Invitation::Earlier, _) => match out {
+            // The keys were not on their way yet, or there was no device to send them to.
+            None => format!("Past messages could not be shared: {why}. {instead}."),
+            Some(KEYS_OUT) => {
+                format!("It is not known whether past messages were shared: {why}. {instead}.")
+            }
+            Some(out) => {
+                format!("It is not known whether past messages were shared: {why}. {out}")
+            }
+        },
         (Invitation::None | Invitation::Unknown, None) => format!(
             "{not}. Past messages could not be shared: {why}. {instead}, or turn sharing off."
         ),
@@ -1566,16 +1570,23 @@ pub(in crate::matrix) mod tests {
                       Try again.";
         let before = Reply::Json(json!({ "membership": "invite" }).to_string());
         for (membership, step, reply, expected) in [
+            // His devices were not even asked for yet.
             (
                 before.clone(),
                 is_upload as fn(&Request) -> bool,
+                error(501, "M_UNKNOWN"),
+                Err("Past messages could not be shared: words of the server. Try again."),
+            ),
+            (
+                before.clone(),
+                is_to_device,
                 error(501, "M_UNKNOWN"),
                 Err(unsure),
             ),
             // What was before is not known.
             (
                 error(403, "M_FORBIDDEN"),
-                is_upload,
+                is_invitation,
                 error(501, "M_UNKNOWN"),
                 Err(unsure),
             ),
@@ -1611,6 +1622,47 @@ pub(in crate::matrix) mod tests {
                 result.map_err(|failed| failed.text),
                 expected.map_err(str::to_owned)
             );
+        }
+    }
+
+    /// What became of the keys is told of somebody invited before as of anyone else: that
+    /// there was no device to send them to, and that the identity changed while they were sent.
+    #[test]
+    fn what_became_of_the_keys_is_told_of_someone_invited_before_too() {
+        let err = matrix_sdk::Error::NoOlmMachine;
+        let why = explain(&err);
+        let why = without_stop(&why);
+        let could_not = format!("Past messages could not be shared: {why}. Try again.");
+        let unsure = format!("It is not known whether past messages were shared: {why}.");
+        let user = <&UserId>::try_from(BOB).unwrap();
+        for (shared, text, to_be_read) in [
+            (
+                Some(PastShared::Changed),
+                format!(
+                    "{unsure} Their devices may already have the keys to past messages, and their \
+                     identity changed while these were sent: ask them whether they reset it."
+                ),
+                true,
+            ),
+            (None, could_not.clone(), false),
+            (Some(PastShared::NoVerifiedDevice), could_not, false),
+            (
+                Some(PastShared::Given),
+                format!("{unsure} Try again."),
+                true,
+            ),
+            (
+                Some(PastShared::Unsure),
+                format!("{unsure} Try again."),
+                true,
+            ),
+        ] {
+            for asked in [Asked::Invite, Asked::Accept] {
+                let failed = not_shared(asked, user, &err, Invitation::Earlier, shared);
+                assert_eq!(failed.text, text, "{asked:?}, {shared:?}");
+                assert_eq!(failed.to_be_read, to_be_read, "{asked:?}, {shared:?}");
+                assert!(failed.sharing, "{asked:?}, {shared:?}");
+            }
         }
     }
 
