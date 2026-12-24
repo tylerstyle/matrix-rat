@@ -19,7 +19,6 @@ use matrix_sdk::authentication::oauth::qrcode::{
     CheckCodeSender, DeviceCodeErrorResponseType, GeneratedQrProgress, LoginFailureReason,
     LoginProgress, QRCodeLoginError, SecureChannelError,
 };
-use matrix_sdk::reqwest;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::watch;
 use zeroize::Zeroizing;
@@ -184,11 +183,13 @@ async fn offered(homeserver: &str, budget: Duration) -> std::result::Result<Url,
             tracing::info!(%why, "could not ask for the login by a code");
             if too_many(why) {
                 QrLoginEnd::TooManyRequests
+            } else if why == crate::logsafe::PLAIN_HTTP {
+                QrLoginEnd::NeedsHttps
             } else {
                 QrLoginEnd::Unreachable
             }
         };
-        let client = discover_memory_client(homeserver.trim())
+        let client = discover_memory_client(LoginAt::Typed(homeserver.trim()))
             .await
             .map_err(|err| unreachable(crate::logsafe::kind_any(&err)))?;
         let start = client.homeserver();
@@ -235,17 +236,9 @@ fn may_go_on(start: &Url, now: &Url) -> bool {
 
 /// What sends the requests of a login by code. The SDK takes the homeserver the other
 /// device names before it asks anybody, so a login that did not begin on this machine
-/// sends nothing over plain http, whatever is named. Otherwise the settings are those the
-/// SDK gives its own (matrix-sdk 0.21, `HttpSettings::make_client`).
+/// sends nothing over plain http, whatever is named.
 fn http_client(start: &Url) -> reqwest::ClientBuilder {
-    reqwest::Client::builder()
-        .user_agent("matrix-rust-sdk")
-        .min_tls_version(reqwest::tls::Version::TLS_1_2)
-        .http2_keep_alive_interval(Duration::from_secs(10))
-        .http2_keep_alive_timeout(Duration::from_secs(5))
-        .http2_keep_alive_while_idle(true)
-        .timeout(Duration::from_secs(30))
-        .https_only(!names_this_machine(start))
+    super::http_client(!names_this_machine(start))
 }
 
 /// What logs a login's device out: it sends a token, so only to the very address the
