@@ -213,7 +213,7 @@ fn wordings(banner: Banner<'_>) -> (&str, Vec<Wording>) {
                         withdraw(VERIFIED_CHANGED, WITHDRAW_LONG),
                         withdraw(VERIFIED_CHANGED, WITHDRAW),
                         // Only where the chat is too low for a second row.
-                        withdraw("'s identity changed", WITHDRAW),
+                        withdraw(" (verified) changed", WITHDRAW),
                     ]
                 }
                 Warning::Lapsed => [": your verification no longer counts", ": verify again"]
@@ -515,8 +515,17 @@ mod tests {
         );
         assert!(narrower.contains(" Withdraw "), "{narrower}");
         let (phone, _) = line(Banner::One(&carol), 39);
-        assert!(phone.contains("Carol's identity changed"), "{phone}");
+        // In a chat too low for a second row it says whose, and that it is a verified one.
+        assert!(phone.contains("⚠ Carol (verified) changed"), "{phone}");
         assert!(phone.contains(" Withdraw "), "{phone}");
+        let elizabeth = ChangedPerson::new(
+            "@e:example.org".into(),
+            Some("Elizabeth Montgomery-Smith"),
+            false,
+            Warning::VerifiedChanged,
+        );
+        let (phone, _) = line(Banner::One(&elizabeth), 39);
+        assert!(phone.contains("⚠ Eliz… (verified) changed"), "{phone}");
         // A long name is cut; the words about it stay.
         let long = ChangedPerson::new(
             "@l:example.org".into(),
