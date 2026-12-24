@@ -6736,9 +6736,11 @@ if (part("scheme")) {
   // The settings come from the browser's storage (mr.config): a theme for a light system.
   const page = await Page.open("scheme", null, 1280, 800, "dark");
   await page.navigate(pageUrl);
-  // The app's own page, loaded for that, keeps its colours: gone before the demo starts.
-  await page.eval(`localStorage.setItem('mr.config', 'theme_light = "solarized-light"\\n');
-    localStorage.removeItem('mr.page_colors.dark'); localStorage.removeItem('mr.page_colors.light')`);
+  await page.eval(`localStorage.setItem('mr.config', 'theme_light = "solarized-light"\\n')`);
+  // The app's own page, loaded for that, keeps its colours, maybe only as it is being left:
+  // they go in the demo's document, before its first script.
+  await page.cmd("Page.addScriptToEvaluateOnNewDocument", { source:
+    "localStorage.removeItem('mr.page_colors.dark'); localStorage.removeItem('mr.page_colors.light');" });
   await page.navigate(demoUrl);
   await page.waitText("Rooms");
   const dark = await page.background();
@@ -6762,7 +6764,8 @@ if (part("scheme")) {
   const backChrome = await page.eval(chromeColors);
   ok("and back to dark", again === dark && backChrome.bar === "rgb(31, 31, 40)",
     `${again}, bar=${backChrome.bar}`);
-  const demoKept = await page.eval("Object.keys(localStorage).filter((k) => k.startsWith('mr.page_colors'))");
+  const demoKept = await page.eval(`Object.keys(localStorage).filter((k) => k.startsWith('mr.page_colors'))
+    .map((k) => k + "=" + localStorage.getItem(k))`);
   ok("the demo keeps no colours for the next start", demoKept.length === 0, demoKept.join(","));
   await page.close();
 
