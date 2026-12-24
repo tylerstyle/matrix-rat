@@ -975,6 +975,9 @@ mod tests {
             peer_verified: false,
             stage: VerifyStage::Requested,
         }));
+        // (It waits behind the caption that came back, and the status line opens it.)
+        assert!(app.verify.deferred);
+        app.perform(crate::action::Action::Verify(crate::verify::Button::Show));
         assert!(
             matches!(app.modal, Some(Modal::Verify(_))),
             "flow 1 after restart must open Verify popup (not be dropped as < old newest)"

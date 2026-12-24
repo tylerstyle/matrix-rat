@@ -278,6 +278,7 @@ impl App {
             return;
         }
         self.emoji_pick(index, keep_open);
+        self.keys_moved_by_user();
     }
 
     /// Toggles the global `[● all rooms]` flag for pack section `section_idx`.
@@ -289,6 +290,7 @@ impl App {
     /// Closes the open emoji picker through the normal `close_modal()` path.
     pub fn emoji_close(&mut self) {
         self.close_modal();
+        self.keys_moved_by_user();
         self.dirty = true;
     }
 
@@ -317,8 +319,9 @@ impl App {
                 }
                 self.dirty = true;
             }
-            _ => {}
+            _ => return,
         }
+        self.keys_moved_by_user();
     }
 
     /// Morphs either standalone `Modal::QuickReact` or the pill floated above `Modal::Menu`
@@ -348,8 +351,9 @@ impl App {
                 }
                 self.dirty = true;
             }
-            _ => {}
+            _ => return,
         }
+        self.keys_moved_by_user();
     }
 }
 

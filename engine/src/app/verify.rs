@@ -20,15 +20,29 @@ impl App {
         matches!(&self.modal, Some(Modal::Verify(popup)) if popup.kind == PopupKind::Flow)
     }
 
-    /// Whether a verification may take the screen now. It makes way only for the login
-    /// form and for popups the user is busy with.
-    fn may_show_verification(&self) -> bool {
+    /// Whether what is on screen makes way for a verification that the user opens. The login
+    /// form does not, and nor do popups the user is busy with.
+    fn makes_way_for_verification(&self) -> bool {
         match &self.modal {
-            None | Some(Modal::Emoji(_)) | Some(Modal::Verify(_)) => true,
+            None | Some(Modal::Emoji(_) | Modal::Verify(_)) => true,
             Some(Modal::Recovery(form)) => !form.busy,
             Some(Modal::UserInfo(popup)) => popup.busy.is_none(),
             _ => false,
         }
+    }
+
+    /// Whether a request that came in may take the screen by itself: not over something that
+    /// is typed, nor over the window that says why there is nothing to type any more. The
+    /// status line shows it meanwhile, and opens it at any time.
+    fn may_show_request(&self) -> bool {
+        let says_why = matches!(
+            &self.modal,
+            Some(Modal::Verify(popup)) if popup.kind.in_place_of_a_field().is_some()
+        );
+        self.makes_way_for_verification()
+            && !says_why
+            && !self.verify.typing()
+            && !self.something_typed()
     }
 
     /// News from the worker belongs to the session that is logged in. Between a logout
@@ -47,7 +61,7 @@ impl App {
             return self.show_toast("Not connected; try again once reconnected");
         }
         if self.verify.active().is_some() {
-            if self.may_show_verification() {
+            if self.makes_way_for_verification() {
                 self.verify.deferred = false;
                 self.open_modal(Modal::Verify(VerifyPopup::flow()));
             }
@@ -81,14 +95,13 @@ impl App {
 
     /// A button of the verification popup, clicked or chosen with Enter. It only counts
     /// if the popup shows it right now, and (but for Close) not in the first moment
-    /// after the buttons appeared or changed.
+    /// after the buttons appeared or changed (see `VerifyPopup::takes`).
     pub(super) fn verify_button(&mut self, button: Button) {
         let allowed = match (&self.modal, button) {
             // From the status line.
             (_, Button::Show) => true,
             (Some(Modal::Verify(popup)), _) => {
-                popup.buttons(&self.verify).contains(&button)
-                    && (button == Button::Close || popup.armed())
+                popup.buttons(&self.verify).contains(&button) && popup.takes(button)
             }
             _ => false,
         };
@@ -154,7 +167,7 @@ impl App {
                 None
             }
             Button::Show => {
-                if self.verify.flow.is_some() && self.may_show_verification() {
+                if self.verify.flow.is_some() && self.makes_way_for_verification() {
                     self.verify.deferred = false;
                     self.open_modal(Modal::Verify(VerifyPopup::flow()));
                 }
@@ -244,6 +257,15 @@ impl App {
         };
         let state = &self.verify;
         let typing = popup.field_focused && popup.has_field(state);
+        // No character is a shortcut here.
+        if !typing
+            && matches!(
+                code,
+                KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Delete
+            )
+        {
+            return popup.still_typed();
+        }
         #[expect(
             clippy::wildcard_enum_match_arm,
             reason = "input events stand in for the terminal's (crate::input)"
@@ -298,12 +320,16 @@ impl App {
     }
 
     pub(super) fn on_verify_paste(&mut self, text: &str) {
-        if let Some(Modal::Verify(popup)) = &mut self.modal
-            && popup.field_focused
+        let Some(Modal::Verify(popup)) = &mut self.modal else {
+            return;
+        };
+        if popup.field_focused
             && popup.has_field(&self.verify)
             && let Some(password) = &mut popup.password
         {
             password.paste(text);
+        } else {
+            popup.still_typed();
         }
     }
 
@@ -324,7 +350,13 @@ impl App {
         }
         if self.verify.active().is_none() {
             self.verify.deferred = false;
-        } else if !self.verify.typing() && self.may_show_verification() {
+        } else if self.verify.ran_out(Instant::now()) {
+            // Nobody can answer it any more. (The worker says so with the next sync, and a toast
+            // then. Without a connection that takes a while.)
+            self.verify.deferred = false;
+            self.verify.flow = None;
+            self.dirty = true;
+        } else if self.may_show_request() {
             self.verify.deferred = false;
             self.open_modal(Modal::Verify(VerifyPopup::flow()));
             self.dirty = true;
@@ -387,17 +419,20 @@ impl App {
         {
             self.show_toast("This device is now verified");
         }
-        // Verifying brought the keys; the recovery prompt has nothing left to do.
+        // Verifying brought the keys, or another app set encryption up: nothing is left to type.
+        // The window stays until the user closes it, and says so in place of its field; what was
+        // typed is wiped with the field. Closed here, it would leave what is still being typed to
+        // whatever is behind it.
         if security.recovery == RecoveryStatus::Ready
             && matches!(&self.modal, Some(Modal::Recovery(form)) if !form.busy)
         {
-            self.modal = None;
+            self.open_modal(Modal::Verify(VerifyPopup::keys_here()));
         }
         if security.identity == Identity::Present
             && !self.verify.setting_up
             && matches!(&self.modal, Some(Modal::Verify(popup)) if popup.kind == PopupKind::SetUp)
         {
-            self.modal = None;
+            self.open_modal(Modal::Verify(VerifyPopup::set_up_elsewhere()));
         }
         // The keys came, or the new identity is verified: what is left to show is the status.
         if let Some(Modal::Verify(popup)) = &mut self.modal
@@ -436,6 +471,9 @@ impl App {
         let final_stage = update.stage.is_final();
         let summary = end_note(&update);
         let incoming = update.stage == VerifyStage::Requested;
+        if !same_flow {
+            self.verify.came_at = Some(Instant::now());
+        }
         self.verify.flow = Some(update);
 
         if let Some(Modal::Verify(popup)) = &mut self.modal
@@ -456,11 +494,11 @@ impl App {
                 self.show_toast(summary);
             }
         } else if !same_flow {
-            if incoming && self.verify.typing() {
-                // Not in the middle of someone's sentence: the status line shows it,
-                // and the popup opens once they pause.
+            if incoming && !self.may_show_request() {
+                // Not in the middle of someone's sentence: the status line shows it, and the
+                // popup opens once nothing is typed any more.
                 self.verify.deferred = true;
-            } else if self.may_show_verification() {
+            } else if self.makes_way_for_verification() {
                 self.open_modal(Modal::Verify(VerifyPopup::flow()));
             }
         }
@@ -526,7 +564,7 @@ mod tests {
     use crate::action::Action;
     use crate::matrix::{MatrixEvent, MatrixHandle, SasEmoji};
     use crate::ui;
-    use crate::verify::{GUARD, KEYS_GRACE, TYPING_PAUSE};
+    use crate::verify::{GUARD, KEYS_GRACE, KEYS_HERE, REQUEST_LASTS, TYPING_PAUSE};
 
     fn key(code: KeyCode) -> InputEvent {
         InputEvent::Key(KeyEvent::new(code, KeyModifiers::NONE))
@@ -541,11 +579,9 @@ mod tests {
         })
     }
 
-    fn connected() -> (
-        App,
-        Terminal<TestBackend>,
-        tokio::sync::mpsc::UnboundedReceiver<MatrixCmd>,
-    ) {
+    type Commands = tokio::sync::mpsc::UnboundedReceiver<MatrixCmd>;
+
+    fn connected() -> (App, Terminal<TestBackend>, Commands) {
         let mut app = App::demo();
         let (handle, commands) = MatrixHandle::for_test();
         app.matrix = Some(handle);
@@ -570,6 +606,12 @@ mod tests {
     /// The user last typed long enough ago.
     fn stop_typing(app: &mut App) {
         app.verify.last_key = Instant::now().checked_sub(TYPING_PAUSE);
+    }
+
+    /// Both: nothing was pressed for a while.
+    fn pause(app: &mut App) {
+        wait_guard(app);
+        app.after_a_pause();
     }
 
     fn drain(commands: &mut tokio::sync::mpsc::UnboundedReceiver<MatrixCmd>) -> Vec<String> {
@@ -706,6 +748,10 @@ mod tests {
         app.on_event(key(KeyCode::BackTab));
         app.on_event(key(KeyCode::Char(' ')));
         assert!(drain(&mut commands).is_empty());
+        // Nor does an Enter right after it.
+        app.on_event(key(KeyCode::Enter));
+        assert!(drain(&mut commands).is_empty());
+        wait_guard(&mut app);
         app.on_event(key(KeyCode::Enter));
         assert_eq!(drain(&mut commands), ["Verification(Answer(1, Match))"]);
         app.on_matrix(update(1, VerifyStage::Confirmed));
@@ -1294,6 +1340,7 @@ mod tests {
         assert!(app.toast.is_none());
         // Esc during the comparison cancels it on the other side as well.
         app.on_matrix(update(5, compare()));
+        app.after_a_pause();
         app.on_event(key(KeyCode::Esc));
         assert_eq!(drain(&mut commands), ["Verification(Answer(5, Cancel))"]);
     }
@@ -1708,14 +1755,383 @@ mod tests {
             }
         }
         redraw(&mut app, &mut terminal);
-        // Recovery done by verifying: a reopened recovery prompt closes by itself.
+        // Recovery done by verifying: a reopened recovery prompt says so.
         app.modal = Some(Modal::Recovery(RecoveryForm::default()));
         app.on_matrix(MatrixEvent::Security(Security {
             device: DeviceTrust::Verified,
             recovery: RecoveryStatus::Ready,
             ..unverified()
         }));
-        assert!(app.modal.is_none());
+        assert_eq!(popup_kind(&app), Some(PopupKind::KeysHere));
+    }
+
+    /// Types `text`, a key at a time.
+    fn type_in(app: &mut App, text: &str) {
+        for c in text.chars() {
+            app.on_event(key(KeyCode::Char(c)));
+        }
+    }
+
+    /// Nothing that was typed or pasted is anywhere but in the window it was meant for: the
+    /// message box is empty, nothing went out, and no screen shows it.
+    fn nothing_went_out(app: &App, commands: &mut Commands, screen: &str) {
+        assert_eq!(app.composer.text(), "");
+        assert_eq!(drain(commands), Vec::<String>::new());
+        assert!(
+            !screen.contains("staple") && !screen.contains("horse"),
+            "{screen}"
+        );
+    }
+
+    /// The recovery key is being typed as this device gets its keys after all (the other device
+    /// sent them late): the window stays, says so, and takes nothing more.
+    #[test]
+    fn a_window_with_a_recovery_key_in_it_stays_until_the_user_closes_it() {
+        let (mut app, mut terminal, mut commands) = connected();
+        app.on_matrix(MatrixEvent::Security(without_keys()));
+        // From the status line to the window that asks for the key.
+        let screen = redraw(&mut app, &mut terminal);
+        let (col, row) = find(&screen, "keys missing");
+        app.on_event(click(col + 2, row));
+        let screen = redraw(&mut app, &mut terminal);
+        let (col, row) = find(&screen, " Enter recovery key ");
+        wait_guard(&mut app);
+        app.on_event(click(col + 2, row));
+        assert!(matches!(app.modal, Some(Modal::Recovery(_))));
+        type_in(&mut app, "correct horse ");
+        app.on_matrix(MatrixEvent::Security(Security {
+            signing_keys: true,
+            master_key: true,
+            recovery: RecoveryStatus::Ready,
+            ..without_keys()
+        }));
+        app.on_matrix(MatrixEvent::Recovery(RecoveryStatus::Ready));
+        // The rest of it, and the Enter after it.
+        type_in(&mut app, "battery staple");
+        app.on_event(key(KeyCode::Enter));
+        let screen = redraw(&mut app, &mut terminal);
+        nothing_went_out(&app, &mut commands, &screen);
+        find(&screen, KEYS_HERE);
+        // Pasted after a pause, with an Enter of its own.
+        pause(&mut app);
+        app.on_event(InputEvent::Paste("correct horse battery staple\n".into()));
+        app.on_event(key(KeyCode::Enter));
+        let screen = redraw(&mut app, &mut terminal);
+        nothing_went_out(&app, &mut commands, &screen);
+        find(&screen, KEYS_HERE);
+        // Read, and closed.
+        pause(&mut app);
+        app.on_event(key(KeyCode::Enter));
+        assert!(app.modal.is_none(), "{:?}", app.modal);
+        nothing_went_out(&app, &mut commands, "");
+    }
+
+    /// The account password is being typed as another app sets up encryption: the same.
+    #[test]
+    fn a_window_with_the_account_password_in_it_stays_until_the_user_closes_it() {
+        let (mut app, mut terminal, mut commands) = connected();
+        app.on_matrix(MatrixEvent::Security(Security {
+            identity: Identity::Missing,
+            ..unverified()
+        }));
+        app.perform(Action::StartVerification);
+        app.on_matrix(MatrixEvent::CrossSigningSetUp(
+            SetUpOutcome::NeedsPassword { rejected: false },
+        ));
+        type_in(&mut app, "correct-horse");
+        app.on_matrix(MatrixEvent::Security(unverified()));
+        type_in(&mut app, "-battery-staple");
+        app.on_event(key(KeyCode::Enter));
+        let screen = redraw(&mut app, &mut terminal);
+        nothing_went_out(&app, &mut commands, &screen);
+        find(
+            &screen,
+            "Another app has set up encryption for your account",
+        );
+        find(&screen, "Verify this device with it.");
+        assert!(!screen.contains("Password"), "{screen}");
+        // A click where "Set up" was a moment ago presses nothing either.
+        let (col, row) = find(&screen, " Close ");
+        app.on_event(click(col + 1, row));
+        assert!(matches!(app.modal, Some(Modal::Verify(_))));
+        wait_guard(&mut app);
+        app.on_event(click(col + 1, row));
+        assert!(app.modal.is_none(), "{:?}", app.modal);
+        nothing_went_out(&app, &mut commands, "");
+    }
+
+    /// Whoever types a recovery key looks for its next group on paper: that is longer than a
+    /// pause in the typing.
+    #[test]
+    fn a_request_waits_behind_a_secret_that_is_half_typed() {
+        let recovery_key = |app: &mut App| {
+            app.on_matrix(MatrixEvent::Security(unverified()));
+            app.open_modal(Modal::Recovery(RecoveryForm::default()));
+        };
+        let password = |app: &mut App| {
+            app.on_matrix(MatrixEvent::Security(Security {
+                identity: Identity::Missing,
+                ..unverified()
+            }));
+            app.perform(Action::StartVerification);
+            app.on_matrix(MatrixEvent::CrossSigningSetUp(
+                SetUpOutcome::NeedsPassword { rejected: false },
+            ));
+        };
+        for open in [&recovery_key as &dyn Fn(&mut App), &password] {
+            let (mut app, _, mut commands) = connected();
+            let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            open(&mut app);
+            type_in(&mut app, "correct horse");
+            drain(&mut commands);
+            let window = app.modal.as_ref().map(std::mem::discriminant);
+            let kind = popup_kind(&app);
+            pause(&mut app);
+            app.on_matrix(update(1, VerifyStage::Requested));
+            app.on_tick();
+            assert_eq!(app.modal.as_ref().map(std::mem::discriminant), window);
+            assert_eq!(popup_kind(&app), kind);
+            assert_ne!(kind, Some(PopupKind::Flow));
+            // It is announced meanwhile, also in a small window.
+            let screen = redraw(&mut app, &mut terminal);
+            find(&screen, "◆ answer request");
+            // The typing goes on, and nothing of it was lost.
+            type_in(&mut app, " battery");
+            match &app.modal {
+                Some(Modal::Recovery(form)) => {
+                    assert_eq!(form.key.as_str(), "correct horse battery");
+                }
+                Some(Modal::Verify(popup)) => assert_eq!(
+                    popup.password.as_ref().map(LineEdit::as_str),
+                    Some("correct horse battery")
+                ),
+                other => panic!("another window: {other:?}"),
+            }
+            // (The tick has the open room watched for changed identities.)
+            assert!(
+                drain(&mut commands)
+                    .iter()
+                    .all(|c| c.starts_with("Identity"))
+            );
+            // Closed by the user: now it opens.
+            app.on_event(key(KeyCode::Esc));
+            assert_ne!(popup_kind(&app), Some(PopupKind::Flow));
+            pause(&mut app);
+            app.on_tick();
+            assert_eq!(popup_kind(&app), Some(PopupKind::Flow));
+        }
+    }
+
+    /// Whoever pauses in the middle of a message wants to go on with it: the request waits until
+    /// the message is sent, and the Enter that sends it answers nothing.
+    #[test]
+    fn a_request_waits_until_the_message_is_sent() {
+        for asks in [update(1, VerifyStage::Requested), asked_by_a_person()] {
+            let (mut app, _, mut commands) = connected();
+            let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            type_in(&mut app, "shall we meet at ");
+            pause(&mut app);
+            drain(&mut commands);
+            app.on_matrix(asks);
+            app.on_tick();
+            assert!(app.modal.is_none(), "{:?}", app.modal);
+            let screen = redraw(&mut app, &mut terminal);
+            find(&screen, "◆ answer request");
+            // However long the pause, and wherever the keys go meanwhile.
+            app.perform(Action::Focus(crate::app::Pane::Timeline));
+            pause(&mut app);
+            app.on_tick();
+            app.perform(Action::Focus(crate::app::Pane::Sidebar));
+            pause(&mut app);
+            app.on_tick();
+            assert!(app.modal.is_none(), "{:?}", app.modal);
+            app.perform(Action::Focus(crate::app::Pane::Composer));
+            type_in(&mut app, "eight?");
+            assert_eq!(app.composer.text(), "shall we meet at eight?");
+            app.on_event(key(KeyCode::Enter));
+            assert!(app.composer.is_empty());
+            let sent = drain(&mut commands);
+            assert!(sent.iter().any(|c| c.starts_with("Send")), "{sent:?}");
+            assert!(!sent.iter().any(|c| c.contains("Verification")), "{sent:?}");
+            app.on_tick();
+            assert!(app.modal.is_none(), "still typing");
+            // Nothing is typed any more: now it opens, and an Enter that comes with it answers
+            // nothing.
+            pause(&mut app);
+            app.on_tick();
+            assert_eq!(popup_kind(&app), Some(PopupKind::Flow));
+            app.on_event(key(KeyCode::Enter));
+            assert_eq!(popup_kind(&app), Some(PopupKind::Flow));
+            let sent = drain(&mut commands);
+            assert!(!sent.iter().any(|c| c.contains("Verification")), "{sent:?}");
+        }
+    }
+
+    /// Every other field that a request could open over.
+    #[test]
+    fn a_request_waits_behind_every_field_with_something_in_it() {
+        let filter = |app: &mut App| app.perform(Action::FocusRoomFilter);
+        let emoji = |app: &mut App| {
+            app.perform(Action::Focus(crate::app::Pane::Composer));
+            app.perform(Action::OpenEmoji);
+        };
+        for (open, name) in [
+            (&filter as &dyn Fn(&mut App), "room filter"),
+            (&emoji, "emoji picker"),
+        ] {
+            let (mut app, _, _commands) = connected();
+            open(&mut app);
+            pause(&mut app);
+            type_in(&mut app, "ra");
+            assert!(app.something_typed(), "{name}");
+            pause(&mut app);
+            app.on_matrix(update(1, VerifyStage::Requested));
+            app.on_tick();
+            assert_ne!(popup_kind(&app), Some(PopupKind::Flow), "{name}");
+            app.on_event(key(KeyCode::Backspace));
+            app.on_event(key(KeyCode::Backspace));
+            assert!(!app.something_typed(), "{name}");
+            pause(&mut app);
+            app.on_tick();
+            assert_eq!(popup_kind(&app), Some(PopupKind::Flow), "{name}");
+        }
+    }
+
+    /// Nobody has to give up a draft to answer: the status line opens the request at any time,
+    /// by a click, and "Verify device" by the keys.
+    #[test]
+    fn a_waiting_request_opens_over_a_draft_when_the_user_asks_for_it() {
+        for by_keys in [false, true] {
+            let (mut app, _, mut commands) = connected();
+            let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            type_in(&mut app, "shall we meet at ");
+            app.on_matrix(update(1, VerifyStage::Requested));
+            assert!(app.modal.is_none());
+            // At once, without a pause.
+            if by_keys {
+                app.on_event(InputEvent::Key(KeyEvent::new(
+                    KeyCode::Char('p'),
+                    KeyModifiers::CONTROL,
+                )));
+                type_in(&mut app, "verify device");
+                app.on_event(key(KeyCode::Enter));
+            } else {
+                let screen = redraw(&mut app, &mut terminal);
+                let (col, row) = find(&screen, "answer request");
+                app.on_event(click(col + 1, row));
+            }
+            assert_eq!(popup_kind(&app), Some(PopupKind::Flow), "keys: {by_keys}");
+            assert!(!app.verify.deferred);
+            drain(&mut commands);
+            // Its buttons count after the guard time, as ever.
+            let screen = redraw(&mut app, &mut terminal);
+            let (col, row) = find(&screen, " Accept ");
+            app.on_event(click(col + 1, row));
+            assert!(drain(&mut commands).is_empty());
+            pause(&mut app);
+            app.on_event(click(col + 1, row));
+            assert_eq!(drain(&mut commands), ["Verification(Answer(1, Accept))"]);
+            app.on_event(key(KeyCode::Esc));
+            assert!(app.modal.is_none());
+            assert_eq!(app.composer.text(), "shall we meet at ");
+        }
+    }
+
+    /// A request is over after ten minutes. One that waited so long does not open any more, with
+    /// or without a word from the worker, which has none while there is no connection.
+    #[test]
+    fn a_request_that_ran_out_while_it_waited_does_not_open() {
+        for told in [true, false] {
+            let (mut app, _, mut commands) = connected();
+            let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            type_in(&mut app, "shall we meet at ");
+            pause(&mut app);
+            app.on_matrix(update(1, VerifyStage::Requested));
+            app.on_tick();
+            let screen = redraw(&mut app, &mut terminal);
+            find(&screen, "◆ answer request");
+            drain(&mut commands);
+            if told {
+                app.on_matrix(update(
+                    1,
+                    VerifyStage::Cancelled {
+                        reason: "It took too long".into(),
+                    },
+                ));
+                let toast = app.toast.as_ref().map(|(said, _)| said.clone());
+                assert!(toast.is_some_and(|t| t.contains("It took too long")));
+                app.toast = None;
+            } else {
+                app.verify.came_at = Instant::now().checked_sub(REQUEST_LASTS);
+            }
+            app.on_tick();
+            let screen = redraw(&mut app, &mut terminal);
+            assert!(!screen.contains("answer request"), "{screen}");
+            app.on_event(key(KeyCode::Enter));
+            pause(&mut app);
+            app.on_tick();
+            assert!(app.modal.is_none(), "{:?}", app.modal);
+            let sent = drain(&mut commands);
+            assert!(!sent.iter().any(|c| c.contains("Verification")), "{sent:?}");
+            // The next one is asked as ever.
+            app.on_matrix(update(2, VerifyStage::Requested));
+            assert_eq!(popup_kind(&app), Some(PopupKind::Flow));
+        }
+    }
+
+    /// An empty field makes way for a request, and then the first keys of the recovery key may
+    /// come: they press nothing, and nor does the Enter after them.
+    #[test]
+    fn keys_for_a_field_that_made_way_answer_no_request() {
+        let (mut app, mut terminal, mut commands) = connected();
+        app.on_matrix(MatrixEvent::Security(unverified()));
+        app.open_modal(Modal::Recovery(RecoveryForm::default()));
+        pause(&mut app);
+        app.on_matrix(update(1, VerifyStage::Requested));
+        assert_eq!(popup_kind(&app), Some(PopupKind::Flow));
+        drain(&mut commands);
+        // Long after the buttons appeared.
+        pause(&mut app);
+        type_in(&mut app, "EsTx 1234");
+        app.on_event(key(KeyCode::Enter));
+        app.on_event(InputEvent::Paste("EsTx 1234\n".into()));
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(popup_kind(&app), Some(PopupKind::Flow));
+        let screen = redraw(&mut app, &mut terminal);
+        nothing_went_out(&app, &mut commands, &screen);
+        // A click that comes at once does nothing either, and a moment later it counts.
+        let (col, row) = find(&screen, " Accept ");
+        app.on_event(click(col + 1, row));
+        assert!(drain(&mut commands).is_empty());
+        wait_guard(&mut app);
+        app.on_event(click(col + 1, row));
+        assert_eq!(drain(&mut commands), ["Verification(Answer(1, Accept))"]);
+    }
+
+    /// Whoever looks up again finds the words that say where the field went, not a request in
+    /// their place: that comes once they are closed.
+    #[test]
+    fn a_request_waits_until_the_words_in_place_of_a_field_are_closed() {
+        let (mut app, mut terminal, _commands) = connected();
+        app.on_matrix(MatrixEvent::Security(without_keys()));
+        app.open_modal(Modal::Recovery(RecoveryForm::default()));
+        type_in(&mut app, "EsTx 1234");
+        app.on_matrix(MatrixEvent::Security(Security {
+            signing_keys: true,
+            master_key: true,
+            recovery: RecoveryStatus::Ready,
+            ..without_keys()
+        }));
+        pause(&mut app);
+        app.on_matrix(update(1, VerifyStage::Requested));
+        app.on_tick();
+        assert_eq!(popup_kind(&app), Some(PopupKind::KeysHere));
+        find(&redraw(&mut app, &mut terminal), KEYS_HERE);
+        app.on_event(key(KeyCode::Enter));
+        assert!(app.modal.is_none(), "{:?}", app.modal);
+        pause(&mut app);
+        app.on_tick();
+        assert_eq!(popup_kind(&app), Some(PopupKind::Flow));
     }
 
     /// Found on a phone held sideways, where a window has three rows: "Accept" and "Decline"
