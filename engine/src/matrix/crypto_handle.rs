@@ -22,11 +22,14 @@ use std::sync::{Arc, Weak};
 
 use matrix_sdk::config::StoreConfig;
 use matrix_sdk::encryption::verification::VerificationRequest;
-use matrix_sdk::ruma::events::AnyMessageLikeEvent;
 use matrix_sdk::ruma::events::key::verification::done::ToDeviceKeyVerificationDoneEvent;
+use matrix_sdk::ruma::events::room::encrypted::OriginalSyncRoomEncryptedEvent;
+use matrix_sdk::ruma::events::{AnyMessageLikeEvent, AnyTimelineEvent};
+use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{MilliSecondsSinceUnixEpoch, RoomId, UserId};
 use matrix_sdk::{Client, ClientBuildError, ClientBuilder};
 use matrix_sdk_base::cross_process_lock::CrossProcessLockConfig;
+use matrix_sdk_base::crypto::RoomEventDecryptionResult;
 use matrix_sdk_base::crypto::store::{DynCryptoStore, IntoCryptoStore};
 use matrix_sdk_base::{BaseClient, DmRoomDefinition};
 
@@ -111,20 +114,70 @@ impl CryptoHandle {
     }
 
     async fn say_done(&self, room: &RoomId, user: &UserId, flow: &str) -> bool {
+        match done(room, user, flow) {
+            Some(event) => self.take_in(&event).await,
+            None => false,
+        }
+    }
+
+    /// Has the SDK take in a message of a verification in a room, which it does by itself
+    /// only when the sync brings one it can read, from a device it knows. `false` where
+    /// there is no way to.
+    pub(super) async fn take_in(&self, event: &AnyMessageLikeEvent) -> bool {
         let Some(inner) = self.inner.as_ref().and_then(Weak::upgrade) else {
-            return false;
-        };
-        let Some(event) = done(room, user, flow) else {
             return false;
         };
         let machine = inner.olm_machine().await;
         let Some(machine) = machine.as_ref() else {
             return false;
         };
-        if let Err(err) = machine.receive_verification_event(&event).await {
-            tracing::warn!(why = %crate::logsafe::kind_any(&err.into()), "could not complete a verification");
+        if let Err(err) = machine.receive_verification_event(event).await {
+            tracing::warn!(why = %crate::logsafe::kind_any(&err.into()), "could not take in a step of a verification");
         }
         true
+    }
+
+    /// Whether a verification with `user` is going on. The SDK ends it when it is told of
+    /// another request of theirs, and that one with it.
+    pub(super) async fn verifies(&self, user: &UserId) -> bool {
+        let Some(inner) = self.inner.as_ref().and_then(Weak::upgrade) else {
+            return false;
+        };
+        let machine = inner.olm_machine().await;
+        machine.as_ref().is_some_and(|machine| {
+            machine
+                .get_verification_requests(user)
+                .iter()
+                .any(|request| {
+                    // (One nobody answered counts as open in the SDK until its next sync.)
+                    !(request.is_done()
+                        || request.is_cancelled()
+                        || request.is_passive()
+                        || request.timed_out())
+                })
+        })
+    }
+
+    /// Decrypts a message of `room` that the sync brought; `None` while its key is missing.
+    /// By the rules the sync goes by, and without anything being asked of the server.
+    pub(super) async fn read(
+        &self,
+        room: &RoomId,
+        event: &Raw<OriginalSyncRoomEncryptedEvent>,
+    ) -> Option<AnyMessageLikeEvent> {
+        let inner = self.inner.as_ref().and_then(Weak::upgrade)?;
+        let machine = inner.olm_machine().await;
+        let read = machine
+            .as_ref()?
+            .try_decrypt_room_event(event.cast_ref(), room, &inner.decryption_settings)
+            .await;
+        match read {
+            Ok(RoomEventDecryptionResult::Decrypted(read)) => match read.event.deserialize() {
+                Ok(AnyTimelineEvent::MessageLike(event)) => Some(event),
+                Ok(AnyTimelineEvent::State(_)) | Err(_) => None,
+            },
+            Ok(RoomEventDecryptionResult::UnableToDecrypt(_)) | Err(_) => None,
+        }
     }
 
     /// Whether anything still holds the store.
@@ -179,8 +232,10 @@ pub(super) mod tests {
     use matrix_sdk::authentication::SessionTokens;
     use matrix_sdk::authentication::matrix::MatrixSession;
     use matrix_sdk::config::RequestConfig;
+    use matrix_sdk::ruma::api::client::keys::claim_keys::v3::Response as KeysClaimResponse;
     use matrix_sdk::ruma::api::client::keys::get_keys::v3::Response as KeysQueryResponse;
     use matrix_sdk::ruma::api::client::message::send_message_event::v3::Response as Sent;
+    use matrix_sdk::ruma::api::client::to_device::send_event_to_device::v3::Response as ToDeviceResponse;
     use matrix_sdk::ruma::events::MessageLikeEventContent;
     use matrix_sdk::ruma::events::key::verification::VerificationMethod;
     use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
@@ -188,14 +243,16 @@ pub(super) mod tests {
     use matrix_sdk_base::crypto::types::requests::{
         AnyIncomingResponse, AnyOutgoingRequest, OutgoingVerificationRequest, RoomMessageRequest,
     };
-    use matrix_sdk_base::crypto::{OlmMachine, Sas, SasState, Verification};
+    use matrix_sdk_base::crypto::{
+        EncryptionSettings, OlmMachine, Sas, SasState, Verification, VerificationRequest as Request,
+    };
     use serde_json::{Value, json};
 
     use super::*;
 
     pub(in crate::matrix) const FLOW: &str = "$asked:localhost";
 
-    fn room() -> &'static RoomId {
+    pub(in crate::matrix) fn room() -> &'static RoomId {
         room_id!("!two:localhost")
     }
 
@@ -204,6 +261,7 @@ pub(super) mod tests {
         pub user: &'static UserId,
         machine: OlmMachine,
         published: Value,
+        one_time: Value,
     }
 
     impl Side {
@@ -222,13 +280,14 @@ pub(super) mod tests {
             });
             Self {
                 user,
+                one_time: serde_json::to_value(&keys.one_time_keys).unwrap(),
                 machine,
                 published,
             }
         }
 
         /// Asks the server for the keys of `other`.
-        async fn meets(&self, other: &Side) {
+        pub async fn meets(&self, other: &Side) {
             let (id, _) = self.machine.query_keys_for_users([other.user]);
             let mut answer = KeysQueryResponse::new();
             let keys = |kind: &str| other.published[kind].clone();
@@ -286,6 +345,108 @@ pub(super) mod tests {
                 .unwrap();
         }
 
+        /// What a server answers when asked for the keys of this side.
+        pub fn published(&self) -> Value {
+            self.published.clone()
+        }
+
+        /// The request to verify each other, for `other`, whom this side meets for it.
+        pub async fn asks(&self, other: &Side) -> Value {
+            self.meets(other).await;
+            let identity = self.machine.get_identity(other.user, None).await.unwrap();
+            let identity = identity.and_then(|identity| identity.other()).unwrap();
+            let asked =
+                identity.verification_request_content(Some(vec![VerificationMethod::SasV1]));
+            serde_json::to_value(RoomMessageEventContent::new(asked)).unwrap()
+        }
+
+        /// The same, and this side waits for the answer.
+        pub async fn asks_for_real(&self, other: &Side) -> (Request, AnyMessageLikeEvent) {
+            let asked = self.asks(other).await;
+            let identity = self.machine.get_identity(other.user, None).await.unwrap();
+            let identity = identity.and_then(|identity| identity.other()).unwrap();
+            let methods = Some(vec![VerificationMethod::SasV1]);
+            let request =
+                identity.request_verification(room(), <&EventId>::try_from(FLOW).unwrap(), methods);
+            (request, event(self.user, "m.room.message", FLOW, asked))
+        }
+
+        /// Gets the request `asked` of `other` and accepts it: the kind and content of the
+        /// answer.
+        pub async fn accepts(&self, other: &Side, asked: &AnyMessageLikeEvent) -> (String, Value) {
+            self.meets(other).await;
+            self.gets(asked).await;
+            let request = self
+                .machine
+                .get_verification_request(other.user, FLOW)
+                .unwrap();
+            let ready = request
+                .accept_with_methods(vec![VerificationMethod::SasV1])
+                .unwrap();
+            let OutgoingVerificationRequest::InRoom(ready) = ready else {
+                panic!("not to the room");
+            };
+            let content = serde_json::to_value(&*ready.content).unwrap();
+            (ready.content.event_type().to_string(), content)
+        }
+
+        /// Writes in the room for the first time, for `other`: the key, which goes from
+        /// device to device, and the message, as the sync brings them.
+        pub async fn writes_first(
+            &self,
+            other: &Side,
+            id: &str,
+            kind: &str,
+            content: Value,
+        ) -> (Value, Value) {
+            self.meets(other).await;
+            let users = || std::iter::once(other.user);
+            let (claim, _) = self
+                .machine
+                .get_missing_sessions(users())
+                .await
+                .unwrap()
+                .unwrap();
+            let (key_id, key) = other.one_time.as_object().unwrap().iter().next().unwrap();
+            let device = other.machine.device_id().as_str();
+            let keys = json!({ other.user: { device: { key_id: key } } });
+            let claimed = KeysClaimResponse::new(serde_json::from_value(keys).unwrap());
+            self.machine
+                .mark_request_as_sent(&claim, AnyIncomingResponse::KeysClaim(&claimed))
+                .await
+                .unwrap();
+            let shared = self
+                .machine
+                .share_room_key(room(), users(), EncryptionSettings::default())
+                .await
+                .unwrap();
+            let shared = shared.first().expect("a key for them");
+            let sent = ToDeviceResponse::new();
+            self.machine
+                .mark_request_as_sent(&shared.txn_id, AnyIncomingResponse::ToDevice(&sent))
+                .await
+                .unwrap();
+            let key = json!({
+                "type": shared.event_type,
+                "sender": self.user,
+                "content": shared.messages[other.user].values().next().unwrap(),
+            });
+            let content = Raw::from_json_string(content.to_string()).unwrap();
+            let message = self
+                .machine
+                .encrypt_room_event_raw(room(), kind, &content)
+                .await
+                .unwrap();
+            let message = json!({
+                "type": "m.room.encrypted",
+                "event_id": id,
+                "sender": self.user,
+                "origin_server_ts": MilliSecondsSinceUnixEpoch::now(),
+                "content": message.content,
+            });
+            (key, message)
+        }
+
         fn sas_with(&self, other: &Side) -> Sas {
             match self.machine.get_verification(other.user, FLOW) {
                 Some(Verification::SasV1(sas)) => *sas,
@@ -336,7 +497,8 @@ pub(super) mod tests {
         up_to_the_emoji_at("http://127.0.0.1:1").await
     }
 
-    pub(in crate::matrix) async fn up_to_the_emoji_at(server: &str) -> Two {
+    /// Our side at `server`: a client as this app builds it, which knows nobody yet.
+    pub(in crate::matrix) async fn ours_at(server: &str) -> (Client, CryptoHandle, Side) {
         let (store, handle) =
             CryptoHandle::share(matrix_sdk_base::crypto::store::MemoryStore::new());
         let stores = StoreConfig::new(CrossProcessLockConfig::SingleProcess).crypto_store(store);
@@ -359,8 +521,19 @@ pub(super) mod tests {
         let inner = handle.inner.as_ref().and_then(Weak::upgrade).unwrap();
         let machine = inner.olm_machine().await.clone().unwrap();
         let ours = Side::new(me, machine).await;
+        (client, handle, ours)
+    }
+
+    /// The other person.
+    pub(in crate::matrix) async fn them() -> Side {
         let them = user_id!("@them:localhost");
-        let theirs = Side::new(them, OlmMachine::new(them, device_id!("THEIRS")).await).await;
+        Side::new(them, OlmMachine::new(them, device_id!("THEIRS")).await).await
+    }
+
+    pub(in crate::matrix) async fn up_to_the_emoji_at(server: &str) -> Two {
+        let (client, handle, ours) = ours_at(server).await;
+        let theirs = them().await;
+        let (me, them) = (ours.user, theirs.user);
         ours.meets(&theirs).await;
         theirs.meets(&ours).await;
 

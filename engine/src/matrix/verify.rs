@@ -20,7 +20,7 @@ use matrix_sdk::encryption::verification::{
     CancelInfo, SasState, SasVerification, Verification, VerificationRequest,
     VerificationRequestState,
 };
-use matrix_sdk::event_handler::EventHandlerHandle;
+use matrix_sdk::event_handler::{EventHandlerHandle, RawEvent};
 use matrix_sdk::ruma::api::client::state::get_state_event_for_key;
 use matrix_sdk::ruma::api::client::to_device::send_event_to_device::v3::Request as SendToDevice;
 use matrix_sdk::ruma::api::client::uiaa::{
@@ -37,8 +37,8 @@ use matrix_sdk::ruma::events::room::member::{MembershipState, RoomMemberEventCon
 use matrix_sdk::ruma::events::room::message::{MessageType, OriginalSyncRoomMessageEvent};
 use matrix_sdk::ruma::events::secret::send::ToDeviceSecretSendEvent;
 use matrix_sdk::ruma::events::{
-    AnySyncMessageLikeEvent, AnyToDeviceEventContent, MessageLikeEventType, StateEventType,
-    ToDeviceEventType,
+    AnyMessageLikeEvent, AnySyncMessageLikeEvent, AnyToDeviceEventContent, MessageLikeEvent,
+    MessageLikeEventType, StateEventType, ToDeviceEventType,
 };
 use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::to_device::DeviceIdOrAllDevices;
@@ -55,6 +55,8 @@ use super::{MatrixEvent, RecoveryStatus, Secret, recovery_status};
 use crate::rt::{self, JoinHandle, JoinSet};
 use crate::text::sanitize_line;
 use crate::time::Instant;
+
+mod late;
 
 // ----- what the UI sees ---------------------------------------------------------------
 
@@ -308,6 +310,10 @@ pub struct Incoming {
     flow_id: String,
     /// Sent in the last few minutes.
     fresh: bool,
+    /// The message itself, if it came in a chat.
+    event: Option<Box<AnyMessageLikeEvent>>,
+    /// Whether the SDK was handed it once more ([`Verifier::look_again`]).
+    again: bool,
 }
 
 /// A request or step further in the past or future than this is ignored (the SDK
@@ -452,12 +458,86 @@ struct Running {
     task: JoinHandle<()>,
 }
 
+/// A request by the id of its message, with that itself if it came in a chat.
+type Asked = (String, Option<Box<AnyMessageLikeEvent>>);
+
+/// The last request of each person whose requests are looked at again.
+type Looks = Arc<Mutex<BTreeMap<OwnedUserId, Asked>>>;
+
+/// At how many people's requests at most; each look asks the server for their keys.
+const LOOKS_AT_ONCE: usize = 8;
+
+/// Someone's place in [`Looks`], for as long as it lives.
+struct LookAgain {
+    looks: Looks,
+    sender: OwnedUserId,
+}
+
+impl LookAgain {
+    /// `None` if they are looked at already (by this request from now on), or if there are
+    /// too many.
+    fn begin(looks: &Looks, incoming: Incoming) -> Option<Self> {
+        let Incoming {
+            sender,
+            flow_id,
+            event,
+            ..
+        } = incoming;
+        let mut open = looks.lock().ok()?;
+        if let Some(last) = open.get_mut(&sender) {
+            *last = (flow_id, event);
+            return None;
+        }
+        if open.len() >= LOOKS_AT_ONCE {
+            tracing::warn!("too many verification requests from unknown devices");
+            return None;
+        }
+        open.insert(sender.clone(), (flow_id, event));
+        Some(Self {
+            looks: looks.clone(),
+            sender,
+        })
+    }
+
+    fn last(&self) -> Option<Asked> {
+        self.looks.lock().ok()?.get(&self.sender).cloned()
+    }
+}
+
+impl Drop for LookAgain {
+    fn drop(&mut self) {
+        if let Ok(mut open) = self.looks.lock() {
+            open.remove(&self.sender);
+        }
+    }
+}
+
+/// Hands the SDK the request of `sender` in `event`, if there is one. `false` while a
+/// verification with them is going on, which is the answer to it then.
+async fn offer(
+    crypto: &CryptoHandle,
+    sender: &UserId,
+    event: Option<&AnyMessageLikeEvent>,
+) -> bool {
+    if let Some(event) = event {
+        if crypto.verifies(sender).await {
+            return false;
+        }
+        crypto.take_in(event).await;
+    }
+    true
+}
+
 /// Lives as long as a session: watches for requests and runs verifications.
 pub struct Verifier {
     client: Client,
     crypto: CryptoHandle,
     events: crate::matrix::MatrixEventTx,
     incoming: UnboundedReceiver<Incoming>,
+    /// The other end of `incoming`.
+    requests: UnboundedSender<Incoming>,
+    /// Requests that are looked at again; see [`Self::look_again`].
+    looks: Looks,
     handlers: Vec<EventHandlerHandle>,
     next_flow: u64,
     running: Option<Running>,
@@ -478,13 +558,38 @@ fn addressed_to(msgtype: &MessageType, own: Option<&UserId>) -> bool {
     matches!(msgtype, MessageType::VerificationRequest(request) if Some(&*request.to) == own)
 }
 
+/// Who is asked in `event`, if that is a verification request.
+fn asks(event: &AnyMessageLikeEvent) -> Option<&UserId> {
+    if let AnyMessageLikeEvent::RoomMessage(MessageLikeEvent::Original(message)) = event
+        && let MessageType::VerificationRequest(request) = &message.content.msgtype
+    {
+        Some(&request.to)
+    } else {
+        None
+    }
+}
+
 /// Whether this room event is a step of a verification taken by someone else just now
 /// (anything after the request itself: ready, start, accept, key, mac, done, cancel).
 /// The SDK may answer such a step by itself; see [`send_queued`].
 fn in_room_step(event: &AnySyncMessageLikeEvent, own: Option<&UserId>) -> bool {
+    is_step(
+        &event.event_type(),
+        event.sender(),
+        event.origin_server_ts(),
+        own,
+    )
+}
+
+fn is_step(
+    kind: &MessageLikeEventType,
+    sender: &UserId,
+    sent: MilliSecondsSinceUnixEpoch,
+    own: Option<&UserId>,
+) -> bool {
     use MessageLikeEventType as T;
     matches!(
-        event.event_type(),
+        kind,
         T::KeyVerificationReady
             | T::KeyVerificationStart
             | T::KeyVerificationAccept
@@ -492,9 +597,9 @@ fn in_room_step(event: &AnySyncMessageLikeEvent, own: Option<&UserId>) -> bool {
             | T::KeyVerificationMac
             | T::KeyVerificationDone
             | T::KeyVerificationCancel
-    ) && Some(event.sender()) != own
+    ) && Some(sender) != own
         // Not history that comes in when a room is first loaded, nor skewed far into the future.
-        && is_fresh(event.origin_server_ts())
+        && is_fresh(sent)
 }
 
 /// Makes the SDK send what its verification code has queued, each time `wake` is
@@ -608,24 +713,26 @@ impl Verifier {
                         sender: ev.sender,
                         flow_id: ev.content.transaction_id.to_string(),
                         fresh: is_fresh(ev.content.timestamp),
+                        event: None,
+                        again: false,
                     });
                 }
             });
         // Requests from other people arrive as messages in a direct chat.
         let own = client.user_id().map(ToOwned::to_owned);
-        let in_room = client.add_event_handler(move |ev: OriginalSyncRoomMessageEvent| {
-            let tx = tx.clone();
-            let addressed = addressed_to(&ev.content.msgtype, own.as_deref());
-            async move {
-                if addressed {
-                    let _ = tx.send(Incoming {
-                        sender: ev.sender,
-                        flow_id: ev.event_id.to_string(),
-                        fresh: is_fresh(ev.origin_server_ts),
-                    });
+        let requests = tx.clone();
+        let in_room =
+            client.add_event_handler(move |ev: OriginalSyncRoomMessageEvent, room: Room| {
+                let addressed = addressed_to(&ev.content.msgtype, own.as_deref());
+                let event = addressed.then(|| {
+                    let event = ev.into_full_event(room.room_id().to_owned());
+                    AnyMessageLikeEvent::RoomMessage(MessageLikeEvent::Original(event))
+                });
+                if let Some(request) = event.and_then(|e| Incoming::in_chat(&e, own.as_deref())) {
+                    let _ = requests.send(request);
                 }
-            }
-        });
+                async {}
+            });
         // Steps of a verification in a room: the SDK has worked them in by the time
         // handlers run, and queued its answer, which `send_queued` gets on its way.
         let wake = Arc::new(Notify::new());
@@ -649,27 +756,34 @@ impl Verifier {
         let can_ask = askable.clone();
         let ration = key_wakes.clone();
         let poke = wake.clone();
-        let undecrypted = client.add_event_handler(move |ev: OriginalSyncRoomEncryptedEvent| {
-            let fresh = within(
-                MilliSecondsSinceUnixEpoch::now(),
-                ev.origin_server_ts,
-                UTD_FRESH_MS,
-            );
-            let hurry = megolm_session(&ev.content).is_some_and(|session| {
-                ration.lock().is_ok_and(|mut ration| {
-                    ration.allow(
-                        Instant::now(),
-                        session,
-                        fresh,
-                        can_ask.load(Ordering::Relaxed),
-                    )
-                })
-            });
-            if hurry {
-                poke.notify_one();
-            }
-            async {}
-        });
+        // It may be a step of a verification: those are read once the key comes.
+        let unread = Arc::new(late::Unreadable::default());
+        let noted = unread.clone();
+        let undecrypted = client.add_event_handler(
+            move |ev: OriginalSyncRoomEncryptedEvent, room: Room, raw: RawEvent| {
+                let fresh = within(
+                    MilliSecondsSinceUnixEpoch::now(),
+                    ev.origin_server_ts,
+                    UTD_FRESH_MS,
+                );
+                let hurry = megolm_session(&ev.content).is_some_and(|session| {
+                    let raw = Raw::from_json(raw.0);
+                    noted.add(room.room_id(), session, raw, ev.origin_server_ts);
+                    ration.lock().is_ok_and(|mut ration| {
+                        ration.allow(
+                            Instant::now(),
+                            session,
+                            fresh,
+                            can_ask.load(Ordering::Relaxed),
+                        )
+                    })
+                });
+                if hurry {
+                    poke.notify_one();
+                }
+                async {}
+            },
+        );
         let refresh = Arc::new(Notify::new());
         // After a verification, the other device sends the keys this one lacks. The SDK
         // has stored them by the time handlers run.
@@ -701,6 +815,17 @@ impl Verifier {
         }
         let hurry = wake.clone();
         {
+            let (client, crypto) = (client.clone(), crypto.clone());
+            let (requests, hurry) = (tx.clone(), wake.clone());
+            tasks.spawn(async move {
+                crate::reply_guard::supervise_background_loop("verify::late", move || {
+                    let (client, crypto, unread) = (client.clone(), crypto.clone(), unread.clone());
+                    late::watch(client, crypto, unread, requests.clone(), hurry.clone())
+                })
+                .await;
+            });
+        }
+        {
             let client = client.clone();
             tasks.spawn(async move {
                 crate::reply_guard::supervise_background_loop("verify::send_queued", move || {
@@ -714,6 +839,8 @@ impl Verifier {
             crypto: crypto.clone(),
             events,
             incoming,
+            requests: tx,
+            looks: Looks::default(),
             handlers: vec![from_device, in_room, steps, secrets, undecrypted],
             next_flow: 0,
             running: None,
@@ -755,32 +882,28 @@ impl Verifier {
     }
 
     pub async fn on_incoming(&mut self, incoming: Incoming) {
-        let user_id = incoming.sender;
+        let user_id = incoming.sender.clone();
         let Some(request) = self
             .client
             .encryption()
             .get_verification_request(&user_id, &incoming.flow_id)
             .await
         else {
-            // Too old, or ignored by the SDK because this device does not know the
-            // sender's device (yet): one of our own devices that just logged in (the
-            // server reports new devices with the next sync, which can take a while), or
-            // someone whose devices were never fetched (nothing was sent to them yet).
-            // Fetch them now, so that asking again works.
+            // Too old, or not taken in by the SDK. It could not be read when the sync brought
+            // it ([`late`]), or this device does not know the sender's device (yet): one of our
+            // own devices that just logged in (the server reports new devices with the next
+            // sync, which can take a while), or someone whose devices were never fetched
+            // (nothing was sent to them yet). A request in a chat is looked at once more; any
+            // other has to be sent again, and gets through once the keys are fetched.
             if incoming.fresh {
                 let own = self.client.user_id() == Some(&*user_id);
-                tracing::info!(own, "verification request from an unknown device");
-                let client = self.client.clone();
-                let sender = user_id.clone();
-                self.spawn(async move {
-                    if let Err(err) = client.encryption().request_user_identity(&sender).await {
-                        tracing::warn!(
-                            own,
-                            why = %crate::logsafe::kind(&err),
-                            "could not fetch the sender's keys"
-                        );
-                    }
-                });
+                let hopeless = incoming.again || incoming.event.is_none();
+                if !incoming.again {
+                    self.look_again(incoming, own);
+                }
+                if !hopeless {
+                    return;
+                }
                 let _ = self.events.send(MatrixEvent::ActionFailed(if own {
                     "A device of yours that this one did not know yet asked for verification. \
                      Ask again from that device."
@@ -819,6 +942,67 @@ impl Verifier {
             return;
         }
         self.launch(Some(request), Target::Own);
+    }
+
+    /// Hands the SDK the request `incoming`, which it did not take in when the sync brought
+    /// it: it could not be read then, or the sender's device was not known. In that case
+    /// their keys are fetched first, also where there is no message to hand over.
+    ///
+    /// One look per person at a time, which goes by their last request: the SDK ends both
+    /// when it is told of two. And not at more than a few people at once.
+    fn look_again(&mut self, incoming: Incoming, own: bool) {
+        let Some(look) = LookAgain::begin(&self.looks, incoming) else {
+            return;
+        };
+        let (client, crypto) = (self.client.clone(), self.crypto.clone());
+        let requests = self.requests.clone();
+        self.spawn(async move {
+            let sender = &look.sender;
+            let Some((mut flow_id, mut event)) = look.last() else {
+                return;
+            };
+            if !offer(&crypto, sender, event.as_deref()).await {
+                return;
+            }
+            let keys = client.encryption();
+            if keys
+                .get_verification_request(sender, &flow_id)
+                .await
+                .is_none()
+            {
+                tracing::info!(own, "verification request from an unknown device");
+                let fetched = keys.request_user_identity(sender);
+                match rt::timeout(super::requests::STEP, fetched).await {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(err)) => tracing::warn!(
+                        own,
+                        why = %crate::logsafe::kind(&err),
+                        "could not fetch the sender's keys"
+                    ),
+                    Err(_) => tracing::warn!(
+                        own,
+                        why = %crate::logsafe::TIMED_OUT,
+                        "could not fetch the sender's keys"
+                    ),
+                }
+                let Some(last) = look.last() else {
+                    return;
+                };
+                (flow_id, event) = last;
+                if !offer(&crypto, sender, event.as_deref()).await {
+                    return;
+                }
+            }
+            if event.is_some() {
+                let _ = requests.send(Incoming {
+                    sender: sender.clone(),
+                    flow_id,
+                    fresh: true,
+                    event: None,
+                    again: true,
+                });
+            }
+        });
     }
 
     pub async fn handle(&mut self, command: VerifyCmd) {
