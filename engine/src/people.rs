@@ -8,6 +8,7 @@ use crate::matrix::{
     Change, OwnProfile, OwnProfileAction, RoomMember, UserProfile, UserSharedRoom,
     UserVerifyStatus, fallback_localpart,
 };
+use crate::scroll::Drawn;
 use crate::text::is_blank;
 
 /// The longest display name servers accept: its input stops there.
@@ -102,6 +103,8 @@ pub struct UserInfoPopup {
     pub scroll: usize,
     pub page: usize,
     pub reveal: bool,
+    /// How it was drawn last: a row that asks stays where it was.
+    pub drawn: Option<Drawn>,
     pub confirm: Option<Confirm>,
     pub ban_prompt: Option<BanPrompt>,
     pub role_chooser: Option<RoleChooser>,
@@ -151,6 +154,7 @@ impl UserInfoPopup {
             scroll: 0,
             page: 10,
             reveal: true,
+            drawn: None,
             confirm: None,
             ban_prompt: None,
             role_chooser: None,
@@ -310,6 +314,17 @@ impl UserInfoPopup {
         let rows = self.rows(ctx);
         rows.get(self.selected.min(rows.len().saturating_sub(1)))
             .copied()
+    }
+
+    /// Asks `question` about the selected row. It stands alone: what was open to be chosen
+    /// or typed there closes.
+    pub fn ask(&mut self, question: Confirm) {
+        self.clear_subprompts();
+        self.confirm = Some(question);
+        self.reveal = true;
+        if let Some(drawn) = &mut self.drawn {
+            drawn.asked = None;
+        }
     }
 
     pub fn clear_subprompts(&mut self) {

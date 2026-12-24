@@ -8,11 +8,15 @@ use ratatui::text::{Line, Span};
 use super::hit::{HitId, InputTarget};
 use super::image::{Avatar, avatar_tile, draw_avatar};
 use super::modal::{button, centered, field, popup, row};
-use super::roominfo::{draw_ban_prompt, draw_role_chooser, fit};
+use super::roominfo::{
+    BAN_PROMPT_ROWS, Words, ask, draw_ban_prompt, draw_role_chooser, draw_words, fit, more_after,
+    role_chooser_rows,
+};
 use crate::app::App;
-use crate::manage::{confirm_keys, member_role_display};
+use crate::manage::member_role_display;
 use crate::matrix::UserVerifyStatus;
 use crate::people::{OwnProfilePopup, UserInfoCtx, UserInfoPopup, UserInfoRow};
+use crate::scroll::Drawn;
 use crate::text::{sanitize_line, truncate, width};
 use crate::theme::{Role, Theme};
 
@@ -159,48 +163,89 @@ pub fn draw_user_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut U
         ))));
     }
 
+    // A prompt has what the keys act on: in a low window the list gives way to it, down to
+    // one row.
     let status = inner.height >= 4;
     let prompt_rows: usize = if let Some(chooser) = &info.role_chooser {
-        super::roominfo::role_chooser_rows(chooser, room)
+        role_chooser_rows(chooser, room)
     } else if info.ban_prompt.is_some() {
-        3
+        BAN_PROMPT_ROWS
     } else {
         0
     };
-    let max_prompt = inner.height.saturating_sub(u16::from(status) + 2) as usize;
-    let prompt_rows = prompt_rows.min(max_prompt);
-    let page = (inner.height as usize)
+    let height = inner.height as usize;
+    let prompt_rows = prompt_rows.min(height.saturating_sub(usize::from(status) + 1));
+    let page = height
         .saturating_sub(usize::from(status) + prompt_rows)
         .max(1);
 
-    if let Some(prompt) = info.confirm_prompt()
-        && (!status || width(confirm_keys(&prompt)) > room)
-    {
-        info.confirm = None;
-    }
-
-    info.reveal |= info.page != page;
-    info.page = page;
     let selected_line = entries
         .iter()
         .position(|e| matches!(e, Entry::Row(index, _) if *index == info.selected));
-    if std::mem::take(&mut info.reveal)
-        && let Some(line) = selected_line
-    {
-        if info.selected == 0 && line < page {
-            info.scroll = 0;
-        } else if line < info.scroll + 1 {
-            info.scroll = line.saturating_sub(1);
-        } else if line >= info.scroll + page {
-            info.scroll = line + 1 - page;
-        }
+    // The row that asks stays where it was. Where the question cannot be read, the second
+    // press must not count.
+    let asked = info.confirm_prompt().and_then(|prompt| {
+        let line = selected_line.unwrap_or(info.scroll);
+        let stay = Drawn::stay(info.drawn, inner, Some(line));
+        let list = (line, info.scroll, entries.len());
+        ask(&sanitize_line(&prompt), room, inner.height, stay, list)
+    });
+    if asked.is_none() {
+        info.confirm = None;
     }
-    info.scroll = info.scroll.min(entries.len().saturating_sub(page));
+    let (status_text, status_role) = user_status_text(info, current, &ctx);
+
+    let turned = info.drawn.is_some_and(|drawn| drawn.inner != inner);
+    let reveal = std::mem::take(&mut info.reveal) || info.page != page || turned;
+    info.page = page;
+    let blank = asked.as_ref().map_or(0, |(stay, _)| stay.blank);
+    let words = if let Some((stay, words)) = asked {
+        info.scroll = stay.first;
+        words
+    } else {
+        if reveal && let Some(line) = selected_line {
+            if info.selected == 0 && line < page {
+                info.scroll = 0;
+            } else if line < info.scroll + 1 {
+                info.scroll = line.saturating_sub(1);
+            } else if line >= info.scroll + page {
+                info.scroll = line + 1 - page;
+            }
+        }
+        info.scroll = info.scroll.min(entries.len().saturating_sub(page));
+        let more = if status {
+            more_after(info.scroll + page, entries.len())
+        } else {
+            ""
+        };
+        let line = truncate(&status_text, room.saturating_sub(width(more)));
+        Words {
+            lines: if status { vec![line] } else { Vec::new() },
+            top: inner.height - u16::from(status),
+            listed: page,
+            more,
+        }
+    };
+    let mut drawn = Drawn {
+        inner,
+        first: info.scroll,
+        blank,
+        rows: words.listed,
+        asked: None,
+    };
+    if info.confirm.is_some() {
+        drawn.asked = selected_line.and_then(|line| drawn.row_of(line));
+    }
+    info.drawn = Some(drawn);
 
     let busy = info.busy.is_some();
     let mut cursor = None;
-    for (n, entry) in entries.iter().skip(info.scroll).take(page).enumerate() {
-        let r = Rect::new(inner.x, inner.y + n as u16, inner.width, 1);
+    let listed = words.listed.saturating_sub(usize::from(blank));
+    for (entry, y) in entries.iter().skip(info.scroll).take(listed).zip(blank..) {
+        if words.rows().contains(&y) {
+            continue;
+        }
+        let r = Rect::new(inner.x, inner.y + y, inner.width, 1);
         match entry {
             Entry::Header { name, avatar } => {
                 let mut spans = Vec::new();
@@ -311,57 +356,35 @@ pub fn draw_user_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut U
         }
     }
 
-    if let Some(prompt) = &mut info.ban_prompt
-        && prompt_rows >= 2
-    {
-        if let Some(at) = draw_ban_prompt(
+    let prompt_area = Rect {
+        height: inner.height - u16::from(status),
+        ..inner
+    };
+    if let Some(prompt) = &mut info.ban_prompt {
+        let at = draw_ban_prompt(
             frame,
             app,
             &theme,
-            inner,
-            u16::from(status),
+            prompt_area,
             prompt_rows,
             prompt,
             InputTarget::BanReason,
             HitId::UserInfoBanSubmit,
-        ) {
-            cursor = Some(at);
-        }
-    } else if let Some(chooser) = &info.role_chooser
-        && prompt_rows >= 2
-    {
+        );
+        cursor = at.or(cursor);
+    } else if let Some(chooser) = &mut info.role_chooser {
         draw_role_chooser(
             frame,
             app,
             &theme,
-            inner,
-            u16::from(status),
+            prompt_area,
             prompt_rows,
             chooser,
             HitId::UserInfoRoleOption,
         );
     }
 
-    if status {
-        let status_rect = row(inner, inner.height - 1);
-        let more = if info.scroll + page < entries.len() {
-            " ↓ more"
-        } else {
-            ""
-        };
-        let (text, role) = user_status_text(info, current, &ctx);
-        let left = truncate(&text, room.saturating_sub(width(more)));
-        let gap = room.saturating_sub(width(&left) + width(more));
-        crate::ui::draw_line(
-            frame.buffer_mut(),
-            status_rect,
-            &Line::from(vec![
-                Span::styled(left, theme.style(role)),
-                Span::raw(" ".repeat(gap)),
-                Span::styled(more, theme.style(Role::Muted)),
-            ]),
-        );
-    }
+    draw_words(frame, &theme, inner, &words, status_role);
 
     if let Some(at) = cursor {
         frame.set_cursor_position(at);
@@ -440,8 +463,32 @@ pub fn draw_own_profile(frame: &mut Frame, app: &mut App, area: Rect, form: &mut
     let eff_name = sanitize_line(&form.effective_name());
     let color_key = form.user_id.as_deref().unwrap_or(&eff_name);
 
+    // The head, the two fields with their buttons below them, and a hint. In a low window the
+    // gaps go first; then the one with the focus is in sight.
+    let rows = inner.height as usize - usize::from(inner.height >= 4);
+    let lines: [u16; 5] = if rows >= 7 {
+        [0, 2, 3, 5, 6]
+    } else {
+        [0, 1, 2, 3, 4]
+    };
+    let focus = match form.focus {
+        OwnProfilePopup::NAME_INPUT => 1,
+        OwnProfilePopup::SAVE_NAME => 2,
+        OwnProfilePopup::AVATAR_PATH => 3,
+        _ => 4,
+    };
+    let first = if rows < lines.len() {
+        crate::scroll::to_show(0, focus..focus + 1, rows, lines.len()) as u16
+    } else {
+        0
+    };
+    let [r0, r2, r3, r5, r6] = lines.map(|line| {
+        line.checked_sub(first)
+            .filter(|line| usize::from(*line) < rows)
+            .map_or(Rect::default(), |line| row(inner, line))
+    });
+
     // Row 0: Avatar tile/picture + effective display name (+ user ID if space).
-    let r0 = row(inner, 0);
     if r0.width > 0 {
         let mut spans = Vec::new();
         let avail = if r0.width > 4 {
@@ -482,7 +529,6 @@ pub fn draw_own_profile(frame: &mut Frame, app: &mut App, area: Rect, form: &mut
     let mut cursor = None;
 
     // Row 2: Display name input.
-    let r2 = row(inner, 2);
     let (at, name_rect) = field(
         frame,
         &theme,
@@ -501,7 +547,6 @@ pub fn draw_own_profile(frame: &mut Frame, app: &mut App, area: Rect, form: &mut
     }
 
     // Row 3: Save name button.
-    let r3 = row(inner, 3);
     if r3.width > 14 {
         let label = " [Save name] ";
         let w = (width(label) as u16).min(r3.width.saturating_sub(13));
@@ -522,7 +567,6 @@ pub fn draw_own_profile(frame: &mut Frame, app: &mut App, area: Rect, form: &mut
     // Row 5: Avatar file path input; in the browser the file picker's field, which a
     // tap or Enter opens and nothing is typed into.
     let browser = app.platform.is_browser();
-    let r5 = row(inner, 5);
     let (at, path_rect) = field(
         frame,
         &theme,
@@ -546,7 +590,6 @@ pub fn draw_own_profile(frame: &mut Frame, app: &mut App, area: Rect, form: &mut
     }
 
     // Row 6: Set avatar & optional Remove avatar buttons.
-    let r6 = row(inner, 6);
     if r6.width > 14 {
         let mut x = r6.x + 13;
         let set_label = " [Set avatar] ";

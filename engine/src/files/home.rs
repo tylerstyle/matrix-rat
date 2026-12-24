@@ -11,6 +11,11 @@ fn home() -> PathBuf {
 
 /// The desktop's download folder (from `user-dirs.dirs`), or `~/Downloads`.
 pub fn default_dir() -> PathBuf {
+    // The runs of random keys (`app::random`) are the same whatever this machine's says.
+    #[cfg(any(test, feature = "fuzzing"))]
+    if crate::time::given::running() {
+        return home().join("Downloads");
+    }
     let config = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())

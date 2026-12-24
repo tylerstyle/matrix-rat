@@ -88,6 +88,7 @@ mod reply_guard;
 mod rich;
 mod rt;
 mod saved;
+mod scroll;
 mod shell;
 mod storage;
 #[cfg(test)]

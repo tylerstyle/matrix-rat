@@ -389,7 +389,7 @@ impl App {
                 self.open_info(self.open_index(), Some(InfoRow::Leave));
                 // Typing the command was the first step; the question is the second.
                 if let Some(Modal::RoomInfo(info)) = &mut self.modal {
-                    info.confirm = Some(Confirm::Leave);
+                    info.ask(Confirm::Leave);
                 }
                 Ok(false)
             }

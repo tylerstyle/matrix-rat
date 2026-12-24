@@ -585,7 +585,7 @@ fn written_half<'a>(name: &str, found: &'a str) -> Option<(&'a str, &'a str)> {
 
 /// In memory, for the tests of what the app keeps: a handle that shares its
 /// contents, so a test can look at what the app it was given wrote.
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzzing"))]
 #[derive(Clone, Default)]
 pub struct MemStorage {
     kept: std::rc::Rc<std::cell::RefCell<MemKept>>,
@@ -594,14 +594,14 @@ pub struct MemStorage {
 /// What a [`MemStorage`] keeps: the values by name, and apart from them what was set
 /// aside, by the name it was set aside from and its label (`label`, `label.1`…), so
 /// no value's name (a theme `a.b`) is taken for something set aside.
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzzing"))]
 #[derive(Default)]
 struct MemKept {
     entries: std::collections::BTreeMap<String, Vec<u8>>,
     asides: std::collections::BTreeMap<(String, String), Vec<u8>>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzzing"))]
 impl MemStorage {
     fn name(key: &Key) -> String {
         match key {
@@ -614,6 +614,7 @@ impl MemStorage {
     }
 
     /// Every name kept (asides as `<key>.<label>`), in order.
+    #[cfg(test)]
     pub fn names(&self) -> Vec<String> {
         let kept = self.kept.borrow();
         let mut names: Vec<String> = kept.entries.keys().cloned().collect();
@@ -634,7 +635,7 @@ impl MemStorage {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzzing"))]
 impl Storage for MemStorage {
     fn read(&self, key: &Key) -> Result<Option<Vec<u8>>> {
         Ok(self.kept.borrow().entries.get(&Self::name(key)).cloned())

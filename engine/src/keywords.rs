@@ -243,7 +243,7 @@ pub fn check_keyword(typed: &str, known: &[String], total: usize) -> Result<Stri
 /// the rest and not them.
 pub fn confirm_prompt(keyword: &str) -> String {
     format!(
-        "Del again to remove, Esc to keep · “{}” will no longer notify you",
+        "Del again removes, Esc keeps · “{}” will no longer notify you",
         truncate(&sanitize_line(keyword), 24)
     )
 }
@@ -344,7 +344,7 @@ mod tests {
     #[test]
     fn the_removal_question_keeps_its_keys_first_and_cuts_a_long_keyword() {
         let prompt = confirm_prompt(&format!("bell\u{7}{}", "x".repeat(40)));
-        assert!(prompt.starts_with("Del again to remove, Esc to keep · “bellxxx"));
+        assert!(prompt.starts_with("Del again removes, Esc keeps · “bellxxx"));
         assert!(!prompt.contains('\u{7}'));
         assert!(prompt.contains("…” will no longer notify you"));
     }

@@ -210,6 +210,10 @@ pub struct Menu {
     pub title: String,
     pub items: Vec<Item>,
     pub selected: usize,
+    /// The first entry shown where the screen is too low for all of them (as of the last
+    /// draw). An entry that is in sight is chosen without moving it: one that asks to be
+    /// chosen again stays under the finger.
+    pub first: usize,
     pub anchor: Anchor,
     /// Whether the entry that was chosen once and asks to be chosen again.
     pub armed: Option<usize>,
@@ -237,6 +241,7 @@ impl std::fmt::Debug for Menu {
             .field("target", &target)
             .field("items", &self.items)
             .field("selected", &self.selected)
+            .field("first", &self.first)
             .field("anchor", &self.anchor)
             .field("armed", &self.armed)
             .field("quick_react_len", &self.quick_react.as_ref().map(Vec::len))
@@ -283,6 +288,7 @@ impl Menu {
             title: sanitize_line(title),
             items,
             selected: 0,
+            first: 0,
             anchor,
             armed: None,
             quick_react: None,
@@ -400,7 +406,8 @@ impl Menu {
     }
 
     /// Where the menu is drawn on `screen`, and the first entry shown (it scrolls
-    /// where the screen is too low for all of them). Next to its anchor: below it
+    /// where the screen is too low for all of them, no further than the selected one
+    /// needs). Next to its anchor: below it
     /// where there is room, else above, and pushed back inside at the edges.
     /// `None` on a screen too small for even one entry.
     pub fn place(&self, screen: Rect) -> Option<(Rect, usize)> {
@@ -441,9 +448,8 @@ impl Menu {
             screen.bottom() - menu_height
         };
         let shown = (menu_height - 2) as usize;
-        let first = (self.selected + 1)
-            .saturating_sub(shown)
-            .min(self.items.len() - shown);
+        let selected = self.selected..self.selected + 1;
+        let first = crate::scroll::to_show(self.first, selected, shown, self.items.len());
         Some((Rect::new(x, y, menu_width, menu_height), first))
     }
 }

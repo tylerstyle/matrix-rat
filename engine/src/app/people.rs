@@ -290,7 +290,7 @@ impl App {
         {
             popup.select(idx, &ctx);
         }
-        popup.confirm = Some(Confirm::NewChat(user_id.to_owned()));
+        popup.ask(Confirm::NewChat(user_id.to_owned()));
         true
     }
 
@@ -371,6 +371,7 @@ impl App {
         };
         popup.scroll = popup.scroll.saturating_add_signed(lines);
         popup.reveal = false;
+        popup.drawn = None;
     }
 
     pub(super) fn on_user_info_key(&mut self, code: KeyCode, mods: KeyModifiers) {
@@ -727,7 +728,7 @@ impl App {
                             popup.ban_prompt = None;
                             popup.role_chooser = None;
                             if popup.confirm.as_ref() != Some(&expected) {
-                                popup.confirm = Some(expected);
+                                popup.ask(expected);
                                 return;
                             }
                             popup.confirm = None;
@@ -766,7 +767,7 @@ impl App {
                             }
                             let expected = Confirm::Remove(popup.user_id.clone());
                             if popup.confirm.as_ref() != Some(&expected) {
-                                popup.confirm = Some(expected);
+                                popup.ask(expected);
                                 return;
                             }
                             popup.confirm = None;
@@ -816,7 +817,7 @@ impl App {
                             }
                             let expected = Confirm::Unban(popup.user_id.clone());
                             if popup.confirm.as_ref() != Some(&expected) {
-                                popup.confirm = Some(expected);
+                                popup.ask(expected);
                                 return;
                             }
                             popup.confirm = None;
