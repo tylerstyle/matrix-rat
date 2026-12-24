@@ -378,7 +378,7 @@ async fn too_late(events: &mut MatrixEventRx) {
 }
 
 /// Every file below `dir`, with what is in it.
-fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+pub(super) fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     let mut found = BTreeMap::new();
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();

@@ -855,8 +855,10 @@ pub(crate) fn written_by_newer(err: &(dyn std::error::Error + 'static)) -> bool 
 pub(crate) enum Relogin {
     /// The same account and device, with their record, stores and passphrase: they stay.
     Keep,
-    /// Another device (or account): a new login, with new stores.
+    /// Another device of the account: a new login, with new stores.
     Fresh,
+    /// Another account: not used, and nothing here changes; its tokens go back.
+    OtherAccount,
     /// The same device without its stores, their passphrase or its record: not used
     /// (new stores would give an old device new keys); its tokens go back.
     StoresGone,
@@ -881,6 +883,9 @@ pub(crate) fn relogin(
         Saved::OtherVersion | Saved::Damaged => Relogin::NotKept,
         Saved::Record(record) if (record.user.as_str(), record.device.as_str()) != target => {
             Relogin::NotKept
+        }
+        Saved::Record(_) | Saved::None if !super::same_account(target.0, new.0) => {
+            Relogin::OtherAccount
         }
         Saved::Record(_) if same_device && stores => Relogin::Keep,
         Saved::Record(_) | Saved::None if same_device => Relogin::StoresGone,
@@ -1364,10 +1369,19 @@ mod tests {
         // The same device without them (stores gone, or the passphrase missing, which
         // the caller says as `stores` false): never new stores for it.
         assert_eq!(relogin(&saved, me, me, false), Relogin::StoresGone);
-        // Another device, or another account: new stores, with or without the old ones.
+        // Another device: new stores, with or without the old ones. Another account: not
+        // kept, whatever its device is called.
         for stores in [true, false] {
             assert_eq!(relogin(&saved, me, other_device, stores), Relogin::Fresh);
-            assert_eq!(relogin(&saved, me, other_account, stores), Relogin::Fresh);
+            for other in [
+                other_account,
+                ("@bob:example.org", "DEVICEB"),
+                ("@alice:example.com", "DEVICEA"),
+            ] {
+                assert_eq!(relogin(&saved, me, other, stores), Relogin::OtherAccount);
+                let gone = relogin(&Saved::None, me, other, stores);
+                assert_eq!(gone, Relogin::OtherAccount);
+            }
         }
         // No record (the device the login asked for as the target): the same device has
         // no stores here; another device gets new ones.
@@ -1438,7 +1452,7 @@ mod tests {
 
         // Another tab logged in as another account while this tab was away:
         // whatever the server returns, the re-login is not kept and bob's
-        // session stays untouched (tokens go back, RELOGIN_NOT_KEPT).
+        // session stays untouched (tokens go back).
         for new in [
             ("@alice:example.org", "DEVICEA"),
             ("@alice:example.org", "NEWDEV"),

@@ -9192,6 +9192,48 @@ if (sessionUrl && part("session")) {
   await page.navigate(sessionUrl);
   ok("a soft logout's mark asks to log in again", await page.waitText("Re-authenticate session", 60000));
   await page.screenshot("9-reauth.png");
+  // A server that answers this login again with another account (faked here, with a
+  // token of its own): the page refuses it, logs that login out and changes nothing.
+  const beforeOther = await page.eval("JSON.stringify(Object.entries(localStorage).sort())");
+  await page.eval(`(() => {
+    const origFetch = window.fetch;
+    window.__origFetchOther = origFetch;
+    window.__other = { logins: 0, logouts: 0 };
+    const answer = (url, body) => {
+      const resp = new Response(JSON.stringify(body),
+        { status: 200, headers: { 'Content-Type': 'application/json' } });
+      Object.defineProperty(resp, 'url', { value: url });
+      return Promise.resolve(resp);
+    };
+    window.fetch = function (input, init) {
+      const url = typeof input === 'string' ? input : (input && input.url) || '';
+      const method = ((init && init.method) || (input && input.method) || 'GET').toUpperCase();
+      if (method === 'POST' && url.endsWith('/_matrix/client/v3/login')) {
+        window.__other.logins += 1;
+        return answer(url, { user_id: '@other:example.org', device_id: ${JSON.stringify(record?.device)},
+          access_token: 'not-a-token' });
+      }
+      const sent = new Headers((init && init.headers) || (input && input.headers) || {});
+      if (method === 'POST' && url.endsWith('/_matrix/client/v3/logout') &&
+          sent.get('Authorization') === 'Bearer not-a-token') {
+        window.__other.logouts += 1;
+        return answer(url, {});
+      }
+      return origFetch(input, init);
+    };
+    return true; })()`);
+  await page.type("alicepass");
+  await page.key("Enter", "Enter", 13);
+  const otherSaid = (await page.waitText("You logged in as @other:example.org", 30000)) &&
+    (await page.waitText("Re-authenticate session"));
+  await sleep(500);
+  const other = await page.eval("window.__other");
+  const afterOther = await page.eval("JSON.stringify(Object.entries(localStorage).sort())");
+  await page.screenshot("9-reauth-other-account.png");
+  await page.eval("window.fetch = window.__origFetchOther; true");
+  ok("a login again that ends in another account is refused, logged out once, and changes nothing",
+    otherSaid && other?.logins === 1 && other?.logouts === 1 && afterOther === beforeOther,
+    JSON.stringify({ otherSaid, ...other, same: afterOther === beforeOther }));
   await page.type("alicepass");
   await page.key("Enter", "Enter", 13);
   const back = await page.waitFor(synced, "the sync after logging in again", 60000) &&

@@ -414,7 +414,8 @@ a short feature list. From the test build, with what the review added:
   (`ReauthOutcome { kept_device: true }`); another device makes it a fresh login (new
   store, the old one deleted at the next start) with the native note ("Server issued a new
   device ID; started a fresh local store.", `matrix/mod.rs:1865-1867`). One rule for every
-  login again (`record::relogin`): the same device without its stores, their passphrase
+  login again (`record::relogin`): another account is refused, its tokens given back and
+  nothing changed here; the same device without its stores, their passphrase
   or its record is refused and its tokens given back (new stores would give it new keys);
   after a login by the browser the record goes too, and the login screen says the session
   was ended; on the password form it says "log out, then log in". A saved session of

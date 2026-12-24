@@ -57,6 +57,13 @@ async fn failure(events: &mut MatrixEventRx) -> String {
         .expect("the login goes on")
 }
 
+async fn logged_in(events: &mut MatrixEventRx) {
+    wait_for(events, "the login", |e| {
+        matches!(e, MatrixEvent::LoggedIn { .. })
+    })
+    .await;
+}
+
 const LOGGED_OUT: &str = "The login was not kept: its new session was logged out again.";
 
 #[tokio::test(flavor = "multi_thread")]
@@ -93,5 +100,61 @@ async fn a_login_that_cannot_be_saved_leaves_no_device_on_the_server() {
         close(a, events).await;
     }
     let _ = watch.logout().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The browser is signed in to another account when an expired session is logged in again.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a local homeserver"]
+async fn a_login_again_as_another_account_is_refused_and_the_right_one_gets_in_after_it() {
+    trace();
+    if !offers_oauth().await {
+        return;
+    }
+    let me = new_account("ratagain").await;
+    let other = new_account("ratother").await;
+    let (mine, theirs) = (
+        plain_login(&me.0, &me.1).await,
+        plain_login(&other.0, &other.1).await,
+    );
+    let root = std::env::temp_dir().join(format!("matrix-rat-{}", me.0));
+    let paths = worker_paths(&root, "a");
+    let (a, mut events) = rat(&paths);
+    a.send(MatrixCmd::LoginBrowser {
+        homeserver: homeserver(),
+    });
+    approves(&mut events, &me).await;
+    logged_in(&mut events).await;
+    close(a, events).await;
+    let with_it = (devices(&mine).await, devices(&theirs).await);
+
+    // As the server's soft logout marks it.
+    let saved = std::fs::read(paths.session_file()).unwrap();
+    let mut saved: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+    saved["soft_logout"] = true.into();
+    let saved = serde_json::to_vec(&saved).unwrap();
+    std::fs::write(paths.session_file(), &saved).unwrap();
+    let (a, mut events) = rat(&paths);
+    wait_for(&mut events, "the form to log in again", |e| {
+        matches!(e, MatrixEvent::NeedReauth { .. })
+    })
+    .await;
+    a.send(MatrixCmd::ReauthBrowser);
+    approves(&mut events, &other).await;
+    let said = failure(&mut events).await;
+    assert!(said.contains(&format!("@{}:", other.0)), "{said}");
+    assert!(said.ends_with(LOGGED_OUT), "{said}");
+    assert_eq!((devices(&mine).await, devices(&theirs).await), with_it);
+    assert_eq!(std::fs::read(paths.session_file()).unwrap(), saved);
+    assert!(!paths.data_dir.join("store.previous.1").exists());
+
+    a.send(MatrixCmd::ReauthBrowser);
+    approves(&mut events, &me).await;
+    logged_in(&mut events).await;
+    assert!(!paths.data_dir.join("store.previous.1").exists());
+    assert_eq!((devices(&mine).await, devices(&theirs).await), with_it);
+    log_out(a, events).await;
+    let _ = mine.logout().await;
+    let _ = theirs.logout().await;
     let _ = std::fs::remove_dir_all(&root);
 }

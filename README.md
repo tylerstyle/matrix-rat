@@ -238,6 +238,11 @@ account: matrix-rat logs it out again and says so. Where that could not be done,
 the login may be left in your account's list of devices, where you can sign it out from
 another device.
 
+An expired session is logged in again as the account it belongs to. If you come back as
+another one (your browser may still be signed in there), matrix-rat says so, logs that login
+out again and changes nothing. To use another account in this profile, choose **Log out**
+first.
+
 A homeserver typed with `http://` is not encrypted on the way: others on the network can read
 your password, the key of your login, who you write to and when (messages in encrypted rooms
 stay unreadable). The login screen says so under the address, unless the server is on this

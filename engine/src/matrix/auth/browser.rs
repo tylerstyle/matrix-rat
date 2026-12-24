@@ -696,8 +696,8 @@ enum Again {
 }
 
 /// After a login again, by [`record::relogin`]'s one rule: the same account and device
-/// keep their stores; another account or device is a new login with new stores
-/// (`kept_device: false`, the native note). The same device without its stores, their
+/// keep their stores; another device is a new login with new stores (`kept_device: false`,
+/// the native note). Another account is not kept; the same device without its stores, their
 /// passphrase or its record is not used (new stores would give an old device new keys),
 /// and a saved session of another version, a damaged one or another session's is not
 /// written over: the tokens are given back. `target` is the account and device it was
@@ -750,6 +750,11 @@ async fn finish_reauth(
                 session,
                 kept_device: false,
             })
+        }
+        (Relogin::OtherAccount, _, _) => {
+            page::log_kind("logged in again as another account: not kept");
+            new.unkept().give_back(saving).await;
+            bail!(super::other_account(target.0, &new.user))
         }
         (Relogin::NotKept, _, _) => {
             page::log_kind("logged in again, but the saved session is not this one's: not kept");

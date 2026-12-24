@@ -26,7 +26,7 @@ pub use super::auth::{
     ActiveSession, Blocked, Hold, ReauthDecision, ReauthKind, ReauthOutcome, ReauthTarget,
     RestoreOutcome, verify_reauth_identity,
 };
-use super::auth::format;
+use super::auth::{format, other_account, same_account};
 use super::crypto_handle::CryptoHandle;
 use super::keyring::{
     KeyringBackend, KeyringKey, PassphraseFileStore, ResolvePassphraseError, SecretServiceKeyring,
@@ -2354,21 +2354,28 @@ async fn finish_reauth_tracked<K: KeyringBackend>(
     slot: Option<&super::ActiveClientSlot>,
     saving: &Saving,
 ) -> Result<ReauthOutcome> {
-    let actual_user = mem_client.user_id().map(|u| u.to_string());
-    let actual_device = mem_client.device_id().map(|d| d.to_string());
+    let (.., actual) = client_auth(&mem_client)?;
     // A store without its keys is not kept: it is set aside as it is. One that cannot
-    // be looked into just now decides nothing.
-    let files = paths.clone();
-    let has_keys = on_disk(move |disk| store_has_keys(disk, &files))
-        .await
-        .map_err(|_| anyhow!(STORE_UNREADABLE))?;
+    // be looked into just now decides nothing. For another account nobody looks.
+    let has_keys = if same_account(&expected.user_id, &actual.user_id) {
+        let files = paths.clone();
+        on_disk(move |disk| store_has_keys(disk, &files))
+            .await
+            .map_err(|_| anyhow!(STORE_UNREADABLE))?
+    } else {
+        false
+    };
     match verify_reauth_identity(
         &expected.user_id,
         &expected.device_id,
-        actual_user.as_deref(),
-        actual_device.as_deref(),
+        Some(&actual.user_id),
+        Some(&actual.device_id),
         has_keys,
     ) {
+        ReauthDecision::OtherAccount => {
+            tracing::warn!("logged in again as another account: not kept");
+            bail!(other_account(&expected.user_id, &actual.user_id))
+        }
         ReauthDecision::KeepStore => {
             let session = commit_preserved_reauth(
                 paths,
@@ -2903,19 +2910,22 @@ mod tests {
             ReauthDecision::KeepStore
         );
         assert!(matches!(
-            verify_reauth_identity("@alice:hs", "DEV1", Some("@bob:hs"), Some("DEV1"), true),
+            verify_reauth_identity("@alice:hs", "DEV1", Some("@alice:hs"), None, true),
             ReauthDecision::ReplaceStore { .. }
         ));
+        for other in [Some("@bob:hs"), Some("@alice:hs2"), Some("@Alice:hs"), None] {
+            assert_eq!(
+                verify_reauth_identity("@alice:hs", "DEV1", other, Some("DEV1"), true),
+                ReauthDecision::OtherAccount,
+                "{other:?}"
+            );
+        }
         assert!(matches!(
             verify_reauth_identity("@alice:hs", "DEV1", Some("@alice:hs"), Some("DEV2"), true),
             ReauthDecision::ReplaceStore { .. }
         ));
         assert!(matches!(
             verify_reauth_identity("@alice:hs", "DEV1", Some("@alice:hs"), Some("DEV1"), false),
-            ReauthDecision::ReplaceStore { .. }
-        ));
-        assert!(matches!(
-            verify_reauth_identity("@alice:hs", "DEV1", Some("@alice:hs"), None, true),
             ReauthDecision::ReplaceStore { .. }
         ));
     }
