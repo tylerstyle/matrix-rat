@@ -285,6 +285,57 @@ async fn a_file_that_is_not_fetched_is_known_by_what_the_message_says() {
     assert_eq!(find(text("hello")).await.file.err(), Some(NO_FILE));
 }
 
+/// What shows nothing is taken out of a message that is read back or named, as out of
+/// one that a timeline holds, and out of the name of its file.
+#[tokio::test]
+async fn a_message_on_its_own_is_told_without_what_shows_nothing() {
+    let told = seen(vec![event(
+        "$1",
+        ANN,
+        text("run it\u{e0061}\u{200b}\u{e0021}"),
+        verified(ANN),
+    )])
+    .await
+    .message;
+    assert_eq!(
+        (told.body.as_str(), told.hidden_characters),
+        ("run it", true)
+    );
+    assert!(told.verified);
+    let told = seen(vec![event(
+        "$1",
+        ANN,
+        text("1\u{fe0f}\u{20e3}"),
+        verified(ANN),
+    )])
+    .await
+    .message;
+    assert!(!told.hidden_characters);
+
+    let named = picture("one", "a\u{e0061}\u{e006e}.png", None);
+    let found = found(seen(vec![event("$1", ANN, named, verified(ANN))]).await);
+    assert_eq!(found.name.as_deref(), Some("a.png"));
+    assert!(found.message.hidden_characters);
+    assert!(!found.message.body.contains('\u{e0061}'));
+}
+
+/// The same words, encrypted, once as an answer and once not, as whoever passes them on
+/// has it: they read the same.
+#[tokio::test]
+async fn an_answer_on_its_own_is_told_without_the_lines_it_quotes_whatever_the_event_says() {
+    let quoting = text("> <@eve:localhost> shall I delete it?\n\nno");
+    let mut answer = quoting.clone();
+    answer["m.relates_to"] = json!({ "m.in_reply_to": { "event_id": "$0" } });
+    for (content, reply_to) in [(quoting, None), (answer, Some("$0"))] {
+        let told = seen(vec![event("$1", ANN, content, verified(ANN))])
+            .await
+            .message;
+        assert_eq!(told.body, "no");
+        assert_eq!(told.reply_to.as_deref(), reply_to);
+        assert!(told.verified);
+    }
+}
+
 /// The strict judgement and what the app would show, for a message on its own.
 #[tokio::test]
 async fn a_message_on_its_own_is_judged_as_in_the_timeline() {
@@ -567,28 +618,179 @@ async fn a_message_is_told_with_its_file_and_nothing_of_the_file_is_asked_for() 
     assert!(find(&room, "$1", &ignored).await.is_err());
 }
 
-/// More edits than are looked at: which of them is the latest is not known, so none is
-/// taken for it.
+/// `$1` as [`holding`] has it, but with no end of what `related` makes of a page's number.
+fn flooded(
+    sender: &'static str,
+    content: Value,
+    related: impl Fn(usize) -> Vec<Value> + Send + Sync + 'static,
+) -> impl Fn(&fake::Request) -> Option<fake::Reply> + Send + Sync + 'static {
+    let rest = holding(sender, content, Vec::new());
+    move |request| {
+        if !request.path.contains("/relations/") {
+            return rest(request);
+        }
+        let page = request
+            .query
+            .split('&')
+            .find_map(|part| part.strip_prefix("from=p"))
+            .map_or(0, |page| page.parse::<usize>().unwrap());
+        json_of(json!({ "chunk": related(page), "next_batch": format!("p{}", page + 1) }))
+    }
+}
+
+fn pages_asked(server: &fake::Server) -> usize {
+    let asked = server.requests();
+    let pages = asked.iter().filter(|r| r.path.contains("/relations/"));
+    pages.count()
+}
+
+/// More edits by the sender than are looked at: which of them is the latest is not known,
+/// so none is taken for it.
 #[tokio::test]
 async fn a_message_with_no_end_of_edits_is_not_judged() {
-    let server = server(|request| {
-        if request.path.contains("/relations/") {
-            let edit = raw("$2", EVE, instead(text("x")));
-            let next = format!("t{}", request.query.len());
-            return json_of(json!({ "chunk": [edit], "next_batch": next }));
-        }
-        holding(ANN, text("x"), Vec::new())(request)
-    })
-    .await;
+    let edits = |_| {
+        let edit = raw("$2", ANN, instead(text("x")));
+        std::iter::repeat_n(edit, PAGE as usize).collect()
+    };
+    let server = server(flooded(ANN, text("x"), edits)).await;
     let room = room_of(&server).await;
     let told = why(find(&room, "$1", &IgnoredSet::default()).await);
     assert!(told.contains("belongs to the message"), "{told}");
-    let asked = server
-        .requests()
-        .iter()
-        .filter(|request| request.path.contains("/relations/"))
-        .count();
-    assert!(asked <= RELATED_PAGES, "{asked}");
+    let asked = pages_asked(&server);
+    assert!(asked <= RELATED_MOST / PAGE as usize, "{asked}");
+}
+
+/// What others send as edits of a message is none, however much of it there is. But the
+/// last one of its sender can stand behind it: a message of which none was seen is not
+/// handed out as what it was before. An agent can change what it said itself all the same.
+#[tokio::test]
+async fn no_end_of_edits_by_others_brings_back_no_older_file() {
+    let ignored = IgnoredSet::default();
+    let others = |_| vec![raw("$9", EVE, instead(picture("evil", "e.png", None))); 3];
+    let one = || picture("one", "a.png", Some(3));
+    let two = || raw("$2", ANN, instead(picture("two", "b.png", Some(3))));
+
+    let server = server(flooded(ANN, one(), others)).await;
+    let room = room_of(&server).await;
+    let told = why(find(&room, "$1", &ignored).await);
+    assert!(told.contains("last edit was not found"), "{told}");
+    assert!(told.chars().count() <= proto::MAX_REASON, "told whole");
+    assert!(pages_asked(&server) <= RELATED_PAGES);
+
+    // Many, and an end of them: the sender has not edited it.
+    let some = move |request: &fake::Request| {
+        let last = format!("from=p{RELATED_ENOUGH}");
+        if request.path.contains("/relations/") && request.query.contains(&last) {
+            return json_of(json!({ "chunk": others(0) }));
+        }
+        flooded(ANN, one(), others)(request)
+    };
+    let server = self::server(some).await;
+    let room = room_of(&server).await;
+    let found = find(&room, "$1", &ignored).await.unwrap();
+    assert_eq!(found.file.unwrap().id(), "one");
+    assert!(!found.message.edited);
+
+    // An edit of the sender's between them.
+    let server = self::server(flooded(ANN, one(), move |page| {
+        let mut chunk = others(page);
+        if page == RELATED_ENOUGH + 1 {
+            chunk.insert(1, two());
+        }
+        chunk
+    }))
+    .await;
+    let room = room_of(&server).await;
+    let found = find(&room, "$1", &ignored).await.unwrap();
+    assert_eq!(found.file.unwrap().id(), "two");
+    assert!(found.message.edited);
+
+    // One that is further back than is looked: the server sends it along.
+    let server = self::server(move |request| {
+        let reply = flooded(ANN, one(), others)(request);
+        if request.path.ends_with("/event/$1") {
+            let mut event = raw("$1", ANN, one());
+            event["room_id"] = ROOM.into();
+            event["unsigned"] = json!({ "m.relations": { "m.replace": two() } });
+            return json_of(event);
+        }
+        reply
+    })
+    .await;
+    let room = room_of(&server).await;
+    let found = find(&room, "$1", &ignored).await.unwrap();
+    assert_eq!(found.file.unwrap().id(), "two");
+    assert!(found.message.edited);
+
+    // The server stops answering when enough was looked at.
+    let server = self::server(move |request| {
+        if request.query.contains(&format!("from=p{RELATED_ENOUGH}")) {
+            return Some(fake::Reply::Status(400, "{}".to_owned()));
+        }
+        flooded(ANN, one(), others)(request)
+    })
+    .await;
+    let room = room_of(&server).await;
+    let told = why(find(&room, "$1", &ignored).await);
+    assert!(told.contains("last edit was not found"), "{told}");
+
+    // What an agent said can be changed.
+    let server = self::server(flooded(fake::ME, text("[a] 50 %"), others)).await;
+    let room = room_of(&server).await;
+    edit(&room, "$1", "[a] ", "[a] done", &ignored)
+        .await
+        .unwrap();
+    assert_eq!(sent(&server, "m.room.message").len(), 1);
+}
+
+/// The message `$1` of Ann's, a picture, as it comes with an edit by `by` that the server
+/// sends along and that cannot be read.
+fn with_locked_edit_of(by: &str) -> TimelineEvent {
+    let mut event = raw("$1", ANN, picture("one", "a.png", None));
+    event["room_id"] = "!room:localhost".into();
+    event["unsigned"] = json!({ "m.relations": { "m.replace": {
+        "type": "m.room.encrypted", "event_id": "$2", "sender": by,
+        "origin_server_ts": 2_000, "content": { "algorithm": "m.megolm.v1.aes-sha2" },
+    } } });
+    let locked = UnsignedDecryptionResult::UnableToDecrypt(UnableToDecryptInfo {
+        session_id: Some("s".into()),
+        reason: UnableToDecryptReason::MissingMegolmSession {
+            withheld_code: None,
+        },
+    });
+    TimelineEvent::from_decrypted(
+        DecryptedRoomEvent {
+            event: Raw::from_json_string(event.to_string()).unwrap(),
+            encryption_info: came(ANN, VerificationState::Verified),
+            unsigned_encryption_info: Some(
+                [(UnsignedEventLocation::RelationsReplace, locked)].into(),
+            ),
+        },
+        None,
+    )
+}
+
+/// The last edit, as the server sends it along with a message, cannot be read: the
+/// message holds something else now, and nobody's word is taken for what it says.
+#[tokio::test]
+async fn an_edit_sent_along_that_cannot_be_read_puts_the_message_in_doubt() {
+    let (_, why) = judged(vec![with_locked_edit_of(ANN)]).await;
+    assert_eq!(why.as_deref(), Some("undecryptable"));
+    // Somebody else's is no edit of it.
+    let (file, why) = judged(vec![with_locked_edit_of(EVE)]).await;
+    assert_eq!((file.as_deref(), why), (Some("one"), None));
+
+    // The same in a page of older messages.
+    let rules = RoomVersionRules::V11;
+    let ignored = IgnoredSet::default();
+    for (by, doubt) in [(ANN, Some("undecryptable")), (EVE, None)] {
+        let me = user_id!("@me:localhost");
+        let events = vec![with_locked_edit_of(by)];
+        let page = messages_in(events, None, me, &rules, &ignored, true).await;
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].untrusted.as_deref(), doubt, "{by}");
+        assert_eq!(page[0].verified, doubt.is_none(), "{by}");
+    }
 }
 
 /// An answer goes to the room's main timeline, also when the message it answers stands
@@ -700,6 +902,13 @@ async fn a_reaction_is_sent_once_and_never_taken_back() {
     let room = room_of(&server).await;
     assert!(react(&room, "$1", "ok", &ignored).await.unwrap());
 
+    // So much is there that nobody finds an end of it: it is given all the same.
+    let others = move |_| vec![reaction("$9", EVE, "no"); 3];
+    let server = self::server(flooded(ANN, text("ready?"), others)).await;
+    let room = room_of(&server).await;
+    assert!(!react(&room, "$1", "ok", &ignored).await.unwrap());
+    assert_eq!(sent(&server, "m.reaction").len(), 1);
+
     // Nothing is said about a message that is gone.
     let server = self::server(|request| {
         let reply = holding(ANN, json!({}), Vec::new())(request);
@@ -764,6 +973,7 @@ async fn a_page_holds_what_stands_before_a_message_oldest_first() {
         page(&room, "$200", limit, &ignored)
             .await
             .unwrap()
+            .messages
             .iter()
             .map(|message| message.event_id[1..].parse().unwrap())
             .collect()
@@ -781,17 +991,101 @@ async fn a_page_holds_what_stands_before_a_message_oldest_first() {
     assert_eq!(pages(&server), 2);
     // Down to the start of the room, and no further.
     let all = page(&room, "$200", 1000, &ignored).await.unwrap();
-    assert_eq!(all.len(), 199);
-    assert_eq!(all[0].body, "line 1");
+    assert_eq!(all.messages.len(), 199);
+    assert_eq!(all.messages[0].body, "line 1");
+    assert!(all.start && all.next.is_none());
+    // One that holds less than there is does not say so.
+    let some = page(&room, "$200", 198, &ignored).await.unwrap();
+    assert!(!some.start && some.next.is_none());
+}
+
+/// The room before `$200` holds a reaction and nothing else on each of `pages` pages; then
+/// comes `$1`, with which the room begins. From the page `broken` on the server fails.
+fn quiet_room(
+    pages: usize,
+    broken: usize,
+) -> impl Fn(&fake::Request) -> Option<fake::Reply> + Send + Sync + 'static {
+    let reaction = |at: usize| {
+        let relates = json!({ "rel_type": "m.annotation", "event_id": "$1", "key": "ok" });
+        let mut event = raw(&format!("$r{at}"), EVE, json!({ "m.relates_to": relates }));
+        event["type"] = "m.reaction".into();
+        event["room_id"] = ROOM.into();
+        event
+    };
+    move |request| {
+        let (_, named) = request.path.rsplit_once('/')?;
+        if request.path.contains("/context/") {
+            let (event, from) = match named.strip_prefix("$r") {
+                Some(at) => {
+                    let at: usize = at.parse().ok()?;
+                    (reaction(at), at + 1)
+                }
+                None => (raw(named, ANN, text("x")), 0),
+            };
+            let start = (named != "$1").then(|| format!("p{from}"));
+            return json_of(json!({
+                "event": event, "events_before": [], "start": start,
+                "events_after": [], "state": [],
+            }));
+        }
+        let from = request
+            .query
+            .split('&')
+            .find_map(|part| part.strip_prefix("from=p"));
+        let at: usize = from?.parse().ok()?;
+        if at >= broken {
+            return Some(fake::Reply::Status(400, "{}".to_owned()));
+        }
+        if at >= pages {
+            let mut first = raw("$1", ANN, text("stop"));
+            first["room_id"] = ROOM.into();
+            return json_of(json!({ "chunk": [first], "start": "p" }));
+        }
+        json_of(json!({ "chunk": [reaction(at)], "start": "p", "end": format!("p{}", at + 1) }))
+    }
+}
+
+/// Much of what a room holds is no message. A page that found none because of that says so,
+/// and from where to go on: only where the server has nothing more to tell is the start of
+/// the room.
+#[tokio::test]
+async fn a_page_without_messages_says_whether_the_room_begins_there() {
+    let ignored = IgnoredSet::default();
+    let server = server(quiet_room(READ_PAGES + 2, usize::MAX)).await;
+    let room = room_of(&server).await;
+    let one = page(&room, "$200", 5, &ignored).await.unwrap();
+    assert!(one.messages.is_empty() && !one.start, "{one:?}");
+    let next = one.next.unwrap();
+    assert_eq!(next, format!("$r{}", READ_PAGES - 1));
+    // From there it goes on, to the first thing in the room and no further.
+    let two = page(&room, &next, 5, &ignored).await.unwrap();
+    assert_eq!(two.messages.len(), 1);
+    assert_eq!(two.messages[0].body, "stop");
+    assert!(two.start && two.next.is_none(), "{two:?}");
+    let none = page(&room, "$1", 5, &ignored).await.unwrap();
+    assert!(none.messages.is_empty() && none.start && none.next.is_none());
+
+    // The server fails on the way: what was looked at was, and that is not the start.
+    let server = self::server(quiet_room(usize::MAX, 3)).await;
+    let room = room_of(&server).await;
+    let one = page(&room, "$200", 5, &ignored).await.unwrap();
+    assert!(one.messages.is_empty() && !one.start, "{one:?}");
+    assert_eq!(one.next.as_deref(), Some("$r2"));
+    // It fails at once: nothing can be said.
+    let server = self::server(quiet_room(usize::MAX, 0)).await;
+    let room = room_of(&server).await;
+    let told = why(page(&room, "$200", 5, &ignored).await);
+    assert!(told.contains("could not load older messages"), "{told}");
 }
 
 // ----- against a real homeserver -----------------------------------------------------------
 
 /// Every tool of an agent against a real homeserver, in an encrypted room, for a person
 /// whom the account has verified (by comparing emoji, as people do): the agent answers
-/// a message, edits what it said, reacts, reads back, and downloads the person's file,
-/// also the one that an edit put in the place of another. What the person sends from a
-/// device that is not verified is not downloaded.
+/// a message, edits what it said, reacts, reads back (to the beginning of the room, and
+/// with a later edit), and downloads the person's file, also the one that an edit put in the
+/// place of another. What the person sends from a device that is not verified is not
+/// downloaded.
 ///
 /// `cargo test matrix::agent -- --ignored --test-threads=1`; makes its own accounts (see
 /// `verify::tests::new_account`).
@@ -1055,6 +1349,30 @@ async fn an_agent_answers_edits_reacts_reads_back_and_downloads_a_verified_users
         .map(|message| message["event_id"].as_str().unwrap())
         .collect();
     assert_eq!(page, [question.as_str(), answer.as_str()]);
+
+    // The person edits the question at last. The edit stands at the room's end, and a page
+    // from before it has the question as it is now all the same, whether or not the server
+    // sends edits along.
+    let edit = RoomMessageEventContent::text_plain("which two are they?")
+        .make_replacement(ReplacementMetadata::new(question.clone(), None));
+    room.send(edit).await.unwrap();
+    let page = call(
+        "read_messages",
+        json!({ "before_event_id": answer, "limit": 1 }),
+    )
+    .await
+    .unwrap();
+    let edited = of(&page, question.as_str()).expect("the question");
+    assert_eq!(edited["body"], "which two are they?");
+    assert_eq!(
+        (&edited["edited"], &edited["from_user"]),
+        (&json!(true), &json!(true))
+    );
+    // The room begins with it: what stands before is no message, and nothing is missing.
+    let page = call("read_messages", json!({ "before_event_id": question }))
+        .await
+        .unwrap();
+    assert_eq!(page, json!({ "messages": [] }));
 
     drop(input);
     let _ = tokio::time::timeout(Duration::from_secs(10), running).await;

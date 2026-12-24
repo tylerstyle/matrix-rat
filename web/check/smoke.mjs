@@ -298,7 +298,8 @@ const workerLog = [];
 // gif-browser, touch, keybar, viewport, field, kb, doctor, framed, scheme, session,
 // leftovers-live, avatars, decode, playback, video-poster, send-memory, big-upload,
 // picture-metadata, video, emoji-web, voice, links, files, push, worker, olm-unwedge,
-// crash-note, browser-crash-safety, phone-live; opt-in oauth and crash-note-panic).
+// crash-note, browser-crash-safety, session-end, phone-live; opt-in oauth and
+// crash-note-panic).
 const onlyList = process.env.SMOKE_ONLY
   ? process.env.SMOKE_ONLY.split(",").map((s) => s.trim()).filter(Boolean)
   : [];
@@ -21186,6 +21187,392 @@ if (part("browser-crash-safety")) {
   }
 }
 
+// --- 9. The end of a session: a freeze, a logout, another tab's --------------------
+// Tokens refreshed while the page was frozen are in the record once it runs again; the
+// notifications go with the login (and only with it); a tab that stopped shows nothing of
+// the chat any more, and lets go of all it held when the login ends in the other tab (a
+// logout, or the server's end of it), and only then.
+if (sessionUrl && part("session-end")) {
+  const homeserver = new URL(sessionUrl).origin;
+  const inOldDocument = "window.__endOld === 1";
+  // The three a login may have left: a room's, a reminder's, one without a tag.
+  const showNotifications = (page) => page.eval(`(async () => {
+    const reg = await navigator.serviceWorker.ready;
+    // Without requireInteraction the headless browser closes them itself after a while.
+    await reg.showNotification("room", { tag: "mr-room-" + "0".repeat(32), requireInteraction: true });
+    await reg.showNotification("reminder", { tag: "mr-rem-" + "1".repeat(32), requireInteraction: true });
+    await reg.showNotification("untagged", { requireInteraction: true });
+    return (await reg.getNotifications()).length;
+  })()`);
+  const notifications = (page) => page.eval(`(async () => {
+    const reg = await navigator.serviceWorker.getRegistration();
+    return reg ? (await reg.getNotifications()).length : -1;
+  })()`).catch(() => -1);
+  const waitNotifications = async (page, want, timeout = 5000) => {
+    const end = Date.now() + timeout;
+    let count = await notifications(page);
+    while (count !== want && Date.now() < end) {
+      await sleep(100);
+      count = await notifications(page);
+    }
+    return count;
+  };
+  const openRoom = async (page, name, marker) => {
+    await page.key("k", "KeyK", 75, 2);
+    await page.type(name.toLowerCase());
+    if (await page.waitText(name, 30000)) await page.key("Enter", "Enter", 13);
+    return page.waitText(marker, 30000);
+  };
+  const linesWith = (text) => consoleLines.filter((line) => line.includes(text)).length;
+
+  const tabA = await Page.open("end-a", null);
+  let tabB = null;
+  let tabC = null;
+  let laterToken = "";
+  let spacer = null;
+  let token = "";
+  let roomId = "";
+  try {
+    // The test server gives a password login no refresh token: the page's own fetch adds
+    // one, says once that the access token ran out, and answers the refresh when the page
+    // wakes, before the app can have its worker lock again.
+    await tabA.cmd("Page.addScriptToEvaluateOnNewDocument", {
+      source: `(() => {
+        const st = window.__endTokens = { arm: false, access: null, refused: 0, asked: 0, answered: 0, go: null, slowLock: false };
+        const answer = (url, status, body) => {
+          const res = new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+          Object.defineProperty(res, "url", { value: url });
+          return res;
+        };
+        const origFetch = window.fetch;
+        window.fetch = async function (input, init) {
+          const url = typeof input === "string" ? input : (input && input.url) || "";
+          const method = String((init && init.method) || (input && input.method) || "GET").toUpperCase();
+          if (method === "POST" && url.endsWith("/v3/login")) {
+            const res = await origFetch.apply(this, arguments);
+            const body = await res.json();
+            if (body.access_token) {
+              st.access = body.access_token;
+              body.refresh_token = "smoke-refresh-one";
+            }
+            return answer(url, res.status, body);
+          }
+          if (st.arm && method === "PUT" && url.includes("/send/")) {
+            st.arm = false;
+            st.refused += 1;
+            return answer(url, 401, { errcode: "M_UNKNOWN_TOKEN", error: "expired", soft_logout: true });
+          }
+          if (method === "POST" && url.endsWith("/v3/refresh")) {
+            st.asked += 1;
+            await new Promise((go) => { st.go = go; });
+            st.answered += 1;
+            return answer(url, 200, { access_token: st.access, refresh_token: "smoke-refresh-two" });
+          }
+          return origFetch.apply(this, arguments);
+        };
+        document.addEventListener("resume", () => {
+          if (!st.go) return;
+          st.slowLock = true;
+          st.go();
+          st.go = null;
+        }, true);
+        const origRequest = LockManager.prototype.request;
+        LockManager.prototype.request = function (name) {
+          if (name !== "mr.worker" || !st.slowLock) return origRequest.apply(this, arguments);
+          st.slowLock = false;
+          return new Promise((done) => setTimeout(done, 500)).then(() => origRequest.apply(this, arguments));
+        };
+      })()`,
+    });
+    await tabA.navigate(sessionUrl);
+    await tabA.waitText("Log in to Matrix", 60000);
+    secret("bobpass", "smoke-refresh-one", "smoke-refresh-two");
+    await tabA.clearField();
+    await tabA.type(homeserver);
+    await tabA.key("Tab", "Tab", 9);
+    await tabA.type("bob");
+    await tabA.key("Tab", "Tab", 9);
+    await tabA.type("bobpass");
+    await tabA.key("Enter", "Enter", 13);
+    const loggedIn = (await tabA.waitFor((t) => isSyncedScreen(t), "the session-end login", 60000)) &&
+      (await afterLogin(tabA, "bob"));
+    const record = await tabA.eval("JSON.parse(localStorage.getItem('mr.session'))");
+    if (record) {
+      secret(record.store, record.tokens?.access);
+      secrets.push(record.user, record.device);
+      token = record.tokens?.access ?? "";
+    }
+    const roomName = `End ${Date.now() % 100000}`;
+    const marker = `end-known-message-${Date.now()}`;
+    const draft = `end-unsent-draft-${Date.now()}`;
+    secret(marker, draft);
+    const api = (method, path, body, as = token) => fetch(`${homeserver}/_matrix/client/v3/${path}`, {
+      method,
+      headers: { Authorization: `Bearer ${as}`, "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(10000),
+    });
+    const created = await api("POST", "createRoom", { name: roomName, preset: "private_chat" });
+    roomId = created.ok ? (await created.json()).room_id : "";
+    await api("PUT", `rooms/${encodeURIComponent(roomId)}/send/m.room.message/end_${Date.now()}`,
+      { msgtype: "m.text", body: marker });
+    const roomOpen = await openRoom(tabA, roomName, marker);
+
+    // 9a. A message is refused for a token that ran out, the refresh is under way, and
+    //     the page freezes; the answer comes as it wakes.
+    const refreshOf = (page) => page.eval("JSON.parse(localStorage.getItem('mr.session') || '{}').tokens?.refresh ?? null");
+    const refreshBefore = await refreshOf(tabA);
+    await tabA.key("3", "Digit3", 51, 1); // Alt-3 focus composer
+    await sleep(100);
+    await tabA.type("a message with an old token");
+    await tabA.eval("window.__endTokens.arm = true");
+    await tabA.key("Enter", "Enter", 13);
+    let refreshing = false;
+    for (let i = 0; i < 100 && !refreshing; i++) {
+      await sleep(100);
+      refreshing = await tabA.eval("window.__endTokens.go !== null");
+    }
+    const frozenBefore = linesWith("page frozen: paused sync and released worker lock");
+    const resumedBefore = linesWith("page resumed: re-acquired worker lock and resumed sync");
+    await tabA.cmd("Emulation.setFocusEmulationEnabled", { enabled: false });
+    spacer = await Page.open("end-spacer", "about:blank", 1280, 800, "dark", tabA.browserContextId, false);
+    await sleep(200);
+    await tabA.cmd("Page.setWebLifecycleState", { state: "frozen" });
+    await sleep(500);
+    await tabA.cmd("Page.setWebLifecycleState", { state: "active" });
+    let resumed = false;
+    for (let i = 0; i < 100 && !resumed; i++) {
+      await sleep(100);
+      resumed = linesWith("page resumed: re-acquired worker lock and resumed sync") > resumedBefore;
+    }
+    let refreshAfter = null;
+    // Well inside the 30 s after which a save that failed is tried again.
+    for (let i = 0; i < 50 && refreshAfter !== "smoke-refresh-two"; i++) {
+      await sleep(100);
+      refreshAfter = await refreshOf(tabA);
+    }
+    const tokens = await tabA.eval("(({ refused, asked, answered }) => ({ refused, asked, answered }))(window.__endTokens)");
+    ok("session-end: tokens refreshed while the page was frozen are in the record once it runs again",
+      loggedIn && roomOpen && refreshBefore === "smoke-refresh-one" && refreshing &&
+        linesWith("page frozen: paused sync and released worker lock") > frozenBefore && resumed &&
+        tokens.answered === 1 && refreshAfter === "smoke-refresh-two",
+      JSON.stringify({ loggedIn, roomOpen, refreshing, resumed, ...tokens,
+        before: refreshBefore === "smoke-refresh-one", after: refreshAfter === "smoke-refresh-two" }));
+    await spacer.close();
+    spacer = null;
+    await tabA.cmd("Page.bringToFront");
+    await tabA.cmd("Emulation.setFocusEmulationEnabled", { enabled: true });
+
+    // 9b. The notifications stay while the login does: at another start, at one that
+    //     cannot read the record, and at one that asks to log in again.
+    await send("Browser.grantPermissions", {
+      permissions: ["notifications"],
+      origin: homeserver,
+      browserContextId: tabA.browserContextId,
+    });
+    const shown = await showNotifications(tabA);
+    const raw = await tabA.eval("localStorage.getItem('mr.session')");
+    const stay = {};
+    const startWith = async (name, record, there) => {
+      await tabA.eval(`localStorage.setItem('mr.session', ${JSON.stringify(record)}); true`);
+      await tabA.navigate(sessionUrl);
+      const up = await tabA.waitFor(there, name, 60000);
+      await sleep(1500);
+      stay[name] = up ? await notifications(tabA) : -1;
+    };
+    await startWith("a damaged record", "{", (t) => t.includes("The saved session could not be read"));
+    const soft = { ...JSON.parse(raw), soft_logout: true };
+    delete soft.tokens;
+    await startWith("a login again", JSON.stringify(soft), (t) => t.includes("Re-authenticate session"));
+    await startWith("the session", raw, (t) => isSyncedScreen(t));
+    ok("session-end: notifications stay at a start with the session, with one that cannot be read, and with one to log in to again",
+      shown === 3 && Object.values(stay).every((count) => count === 3), JSON.stringify({ shown, ...stay }));
+
+    // 9c. Another tab takes the session over: the stopped tab offers what was being
+    //     written, and the page holds none of the chat's text.
+    await afterStart(tabA, "bob");
+    const roomAgain = await openRoom(tabA, roomName, marker);
+    await tabA.key("3", "Digit3", 51, 1);
+    await sleep(100);
+    await tabA.type(draft);
+    const typed = await tabA.waitText(draft, 5000);
+    tabB = await Page.open("end-b", sessionUrl, 1280, 800, "dark", tabA.browserContextId);
+    const choice = await tabB.waitOverlay((o) => o.shown && o.button === "Use here", "Use here");
+    if (choice?.button === "Use here") await tabB.clickOverlayButton();
+    const running = (await tabB.waitFor((t) => isSyncedScreen(t), "the session in the other tab", 60000)) &&
+      (await afterStart(tabB, "bob"));
+    const stopped = await tabA.waitOverlay((o) => o.shown && o.text.includes("this page stopped"), "the first tab's stop");
+    const left = `(() => ({ term: document.getElementById('term').textContent.length,
+      marker: document.body.textContent.includes(${JSON.stringify(marker)}),
+      draft: !document.getElementById('overlay-draft').hidden }))()`;
+    const afterStop = await tabA.eval(left);
+    ok("session-end: a tab that stopped keeps nothing of the chat on the page, and offers the unsent draft",
+      roomAgain && typed && running && !!stopped?.shown && afterStop.term === 0 && !afterStop.marker && afterStop.draft,
+      JSON.stringify({ roomAgain, typed, running, stopped: !!stopped?.shown, ...afterStop }));
+    await tabA.screenshot("end-stopped.png");
+
+    // 9d. The logout in the other tab. (A third tab waits at "Use here" meanwhile: for 9f.)
+    tabC = await Page.open("end-c", sessionUrl, 1280, 800, "dark", tabA.browserContextId);
+    const waits = await tabC.waitOverlay((o) => o.shown && o.button === "Use here", "Use here");
+    const shownAgain = await showNotifications(tabB);
+    await tabA.eval("window.__endOld = 1");
+    await tabB.eval(`(() => {
+      window.__endOld = 1;
+      const orig = ServiceWorkerRegistration.prototype.getNotifications;
+      ServiceWorkerRegistration.prototype.getNotifications = function (filter) {
+        if (!(filter && filter.tag)) sessionStorage.setItem("smoke.asked", "1");
+        return orig.apply(this, arguments);
+      };
+    })()`);
+    await tabB.cmd("Page.bringToFront");
+    await tabB.key("p", "KeyP", 80, 2);
+    await tabB.waitText("Command palette");
+    await tabB.type("log out");
+    for (let i = 0; i < 3; i++) {
+      await sleep(300);
+      await tabB.key("Enter", "Enter", 13);
+    }
+    const reloaded = async (page, timeout) => {
+      const end = Date.now() + timeout;
+      while (Date.now() < end) {
+        await sleep(100);
+        if ((await page.eval(`document.readyState === 'complete' && !(${inOldDocument})`).catch(() => false)) === true) return true;
+      }
+      return false;
+    };
+    const loggedOut = (await reloaded(tabB, 30000)) && (await tabB.waitText("Log in to Matrix", 60000));
+    const askedAtLogout = await tabB.eval("sessionStorage.getItem('smoke.asked') === '1'");
+    const leftAfterLogout = await waitNotifications(tabB, 0);
+    ok("session-end: a logout closes every notification of the app's, a reminder's too",
+      shownAgain >= 3 && loggedOut && askedAtLogout && leftAfterLogout === 0,
+      JSON.stringify({ shownAgain, loggedOut, askedAtLogout, leftAfterLogout }));
+    const tabAReloaded = await reloaded(tabA, 10000);
+    const said = await tabA.waitOverlay((o) => o.shown && o.text.includes("logged out in another tab"), "the logout's word", 10000);
+    const afterEnd = await tabA.eval(left);
+    // Neither the mark of that reload nor the room this tab had open.
+    const leftKeys = await tabA.eval("Object.keys(sessionStorage).filter((k) => k.startsWith('mr.'))");
+    await sleep(1000);
+    const overlayB = await tabB.overlay();
+    ok("session-end: the logout loads the stopped tab again: no draft on offer, and the tab that logged out has the login screen",
+      tabAReloaded && !!said?.shown && said.text === "matrix-rat was logged out in another tab or window; this page stopped. Reload to use it here." &&
+        said.linkText === "Reload" && said.button === null && !said.grid &&
+        afterEnd.term === 0 && !afterEnd.marker && !afterEnd.draft && leftKeys.length === 0 && !overlayB.shown,
+      JSON.stringify({ tabAReloaded, text: said?.text, ...afterEnd, leftKeys, otherTab: overlayB.shown ? overlayB.text : null }));
+    await tabA.screenshot("end-logged-out-elsewhere.png");
+    // The service worker asks the pages whose a click on a notification is, and waits for
+    // one that does not answer as for one that is still starting.
+    const answers = await evalInWorker(tabA.browserContextId, homeserver, `(async () => {
+      const list = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+      return Promise.all(list.map((client) => new Promise((resolve) => {
+        const channel = new MessageChannel();
+        setTimeout(() => resolve("none"), 1000);
+        channel.port1.onmessage = (ev) => resolve(ev.data.pending ? "starting" : "answered");
+        client.postMessage({ type: "notice-probe" }, [channel.port2]);
+      })));
+    })()`);
+    ok("session-end: every tab answers the service worker, also the one that says it was logged out",
+      answers.length === 3 && answers.every((answer) => answer === "answered"), answers.join(" "));
+
+    // 9e. Notifications that outlived the logout (the page was gone before the browser
+    //     had listed them): the next start without a session closes them.
+    const shownWithout = await showNotifications(tabB);
+    await tabB.navigate(sessionUrl);
+    const loginScreen = await tabB.waitText("Log in to Matrix", 60000);
+    const leftAfterStart = await waitNotifications(tabB, 0);
+    ok("session-end: a start without a session closes the notifications an earlier login left",
+      shownWithout === 3 && loginScreen && leftAfterStart === 0,
+      JSON.stringify({ shownWithout, loginScreen, leftAfterStart }));
+
+    // 9f. The tab that waited at "Use here" during the logout takes over and logs in; then
+    //     it is taken over itself. That login lives: the tab offers its unsent draft, and
+    //     says nothing of a logout.
+    await tabC.cmd("Page.bringToFront");
+    if (waits?.button === "Use here") await tabC.clickOverlayButton();
+    await tabC.waitText("Log in to Matrix", 60000);
+    await tabC.clearField();
+    await tabC.type(homeserver);
+    await tabC.key("Tab", "Tab", 9);
+    await tabC.type("bob");
+    await tabC.key("Tab", "Tab", 9);
+    await tabC.type("bobpass");
+    await tabC.key("Enter", "Enter", 13);
+    const loggedInAgain = (await tabC.waitFor((t) => isSyncedScreen(t), "the login after the logout", 60000)) &&
+      (await afterLogin(tabC, "bob"));
+    const later = await tabC.eval("JSON.parse(localStorage.getItem('mr.session'))");
+    if (later) {
+      laterToken = later.tokens?.access ?? "";
+      secret(later.store, laterToken);
+      secrets.push(later.device);
+    }
+    const roomThere = await openRoom(tabC, roomName, marker);
+    await tabC.key("3", "Digit3", 51, 1);
+    await sleep(100);
+    await tabC.type(draft);
+    const typedAgain = await tabC.waitText(draft, 5000);
+    await tabC.eval("window.__endOld = 1");
+    await tabB.navigate(sessionUrl);
+    const choiceB = await tabB.waitOverlay((o) => o.shown && o.button === "Use here", "Use here");
+    await tabB.cmd("Page.bringToFront");
+    if (choiceB?.button === "Use here") await tabB.clickOverlayButton();
+    const runsInB = (await tabB.waitFor((t) => isSyncedScreen(t), "the later session in the other tab", 60000)) &&
+      (await afterStart(tabB, "bob"));
+    const stoppedC = await tabC.waitOverlay((o) => o.shown && o.text.includes("this page stopped"), "the later tab's stop");
+    const sameC = await tabC.eval(inOldDocument);
+    const afterStopC = await tabC.eval(left);
+    ok("session-end: a tab that saw a logout and was logged in to again keeps its unsent draft at a later takeover",
+      loggedInAgain && roomThere && typedAgain && runsInB && sameC === true &&
+        stoppedC?.text === "matrix-rat was opened in another tab or window; this page stopped. Reload to use it here." &&
+        afterStopC.term === 0 && !afterStopC.marker && afterStopC.draft,
+      JSON.stringify({ loggedInAgain, roomThere, typedAgain, runsInB, sameC, text: stoppedC?.text, ...afterStopC }));
+
+    // 9g. The server ends that login (its device is logged out from elsewhere): the same as
+    //     a logout for the stopped tab.
+    // (Whatever the app asks for just then is refused, with the sync.)
+    expectedFailures.push({ under: "/_matrix/client/", status: 401,
+      after: "session-end: a tab that saw a logout and was logged in to again keeps its unsent draft at a later takeover" });
+    await api("POST", "logout", {}, laterToken);
+    const endedInB = await tabB.waitText("Log in to Matrix", 60000);
+    const tabCReloaded = await reloaded(tabC, 10000);
+    const saidC = await tabC.waitOverlay((o) => o.shown && o.text.includes("logged out in another tab"), "the end's word", 10000);
+    const afterEndC = await tabC.eval(left);
+    ok("session-end: a login that the server ended loads the stopped tab again, too",
+      sameC === true && endedInB && tabCReloaded && !!saidC?.shown && afterEndC.term === 0 && !afterEndC.marker && !afterEndC.draft,
+      JSON.stringify({ endedInB, tabCReloaded, text: saidC?.text, ...afterEndC }));
+  } finally {
+    if (spacer) await spacer.close().catch(() => {});
+    if (tabC) await tabC.close().catch(() => {});
+    if (tabB) await tabB.close().catch(() => {});
+    await tabA.close().catch(() => {});
+    if (token) {
+      // The app's own logout ended this token when all went well: a login of its own then.
+      const login = await fetch(`${homeserver}/_matrix/client/v3/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ type: "m.login.password", identifier: { type: "m.id.user", user: "bob" },
+          password: "bobpass", initial_device_display_name: "smoke session-end cleanup" }),
+        signal: AbortSignal.timeout(10000),
+      }).then((res) => res.json()).catch(() => null);
+      for (const old of [token, laterToken, login?.access_token]) {
+        if (!old) continue;
+        secret(old);
+        const post = (path) => fetch(`${homeserver}/_matrix/client/v3/${path}`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${old}`, "Content-Type": "application/json" },
+          body: "{}",
+          signal: AbortSignal.timeout(10000),
+        }).catch(() => {});
+        if (old === login?.access_token && roomId) {
+          await post(`rooms/${encodeURIComponent(roomId)}/leave`);
+          await post(`rooms/${encodeURIComponent(roomId)}/forget`);
+        }
+        await post("logout");
+      }
+    }
+  }
+} else if (part("session-end")) {
+  info("session-end needs a session page URL: skipped");
+}
+
 // --- Phone live suite (A2.3: F1, F2, F3, F4, F5, F6, F7, F9, F11, F12, F14, F16, R2, R3, R4, R7, R8) ---
 // Omitted here: F8 (scheme), F10 (picture-metadata), F13 (field), F15 (withdrawn), R1/R5 (intended), R6 (deferred to 1.9.1).
 
@@ -22689,7 +23076,7 @@ const unexpected = networkLines.filter((line) => line.level === "error" &&
   !(line.text.includes("status of 404") && line.path.startsWith("/_matrix/client/")) &&
   !(line.media && notThere(line) && mediaMissing.has(line.media)) &&
   !pushOfferAsked(line) &&
-  !expectedFailures.some((f) => line.path === f.path && line.text.includes(`status of ${f.status}`) && (!f.after || line.after === f.after)) &&
+  !expectedFailures.some((f) => (f.under ? line.path.startsWith(f.under) : line.path === f.path) && line.text.includes(`status of ${f.status}`) && (!f.after || line.after === f.after)) &&
   !(line.offline && /ERR_INTERNET_DISCONNECTED|Failed to fetch/i.test(line.text)));
 ok("failed requests: only the Matrix API's 404s and media the server does not have", unexpected.length === 0,
   `${networkLines.length} line(s) of the browser's, ${unexpected.length} unexpected; ` +

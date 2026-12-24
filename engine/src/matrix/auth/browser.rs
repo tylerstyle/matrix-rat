@@ -1450,6 +1450,7 @@ pub async fn mark_soft_logout(_paths: &Paths, active: &ActiveSession) -> Result<
 /// Saves refreshed tokens at once: the old refresh token no longer works. Only into
 /// the record of this session; one that is gone (logged out meanwhile) stays gone. It is
 /// written in one step, before this waits for anything (natively it is not: `_turn`).
+/// Refused while the write fence is up, so that nobody takes the tokens for saved.
 pub async fn save_tokens(
     _paths: &Paths,
     client: &Client,
@@ -1459,7 +1460,7 @@ pub async fn save_tokens(
     _turn: impl Sized,
 ) -> Result<()> {
     if is_browser_write_fenced() {
-        return Ok(());
+        bail!("the session is not this page's to save now");
     }
     let local = local()?;
     let (Some(meta), Some(tokens)) = (client.session_meta(), client.session_tokens()) else {
