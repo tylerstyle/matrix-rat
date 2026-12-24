@@ -186,7 +186,7 @@ pub(super) async fn invite(
 
 /// Invites `user` and gives them nothing of the past: what the SDK's
 /// `invite_user_by_id_without_sharing_history` does, which it keeps to itself.
-async fn invite_alone(room: &Room, user: &UserId) -> matrix_sdk::Result<()> {
+pub(super) async fn invite_alone(room: &Room, user: &UserId) -> matrix_sdk::Result<()> {
     let recipient = InvitationRecipient::UserId(InviteUserId::new(user.to_owned()));
     let request = InviteRequest::new(room.room_id().to_owned(), recipient);
     room.client().send(request).await?;
@@ -322,7 +322,7 @@ pub(super) fn went_in(before: RoomState, room: &Room, err: &matrix_sdk::Error) -
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::matrix) mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -336,18 +336,18 @@ mod tests {
     use super::*;
     use crate::matrix::spaces::fake::{self, Reply, Request};
 
-    const ROOM: &str = "!rats:localhost";
-    const BOB: &str = "@bob:localhost";
+    pub(in crate::matrix) const ROOM: &str = "!rats:localhost";
+    pub(in crate::matrix) const BOB: &str = "@bob:localhost";
     const BUDGET: Duration = Duration::from_secs(20);
 
     /// What a server hands out of someone's: their identity with a device it has signed
     /// (`/keys/query`), and a key to start talking to that device (`/keys/claim`).
-    struct Keys {
+    pub(in crate::matrix) struct Keys {
         query: Value,
         claim: Value,
     }
 
-    async fn keys_of(user: &str, device: &str) -> Keys {
+    pub(in crate::matrix) async fn keys_of(user: &str, device: &str) -> Keys {
         let user_id = <&UserId>::try_from(user).unwrap();
         let machine = OlmMachine::new(user_id, <&DeviceId>::from(device)).await;
         let made = machine.bootstrap_cross_signing(false).await.unwrap();
@@ -408,7 +408,7 @@ mod tests {
         }
     }
 
-    fn encryption() -> Value {
+    pub(in crate::matrix) fn encryption() -> Value {
         fake::state(
             "m.room.encryption",
             "",
@@ -436,15 +436,32 @@ mod tests {
         request.path.contains("/media/")
     }
 
-    fn is_to_device(request: &Request) -> bool {
+    pub(in crate::matrix) fn is_to_device(request: &Request) -> bool {
         request.path.contains("/sendToDevice/")
     }
 
-    fn is_members(request: &Request) -> bool {
+    /// The answer to `/members` of [`ROOM`]: these people, with their membership.
+    pub(in crate::matrix) fn member_list(people: &[(&str, &str)]) -> Value {
+        let events: Vec<Value> = people
+            .iter()
+            .map(|(user, membership)| {
+                let content = json!({ "membership": membership });
+                let mut event = fake::state("m.room.member", user, content);
+                event["room_id"] = json!(ROOM);
+                event
+            })
+            .collect();
+        json!({ "chunk": events })
+    }
+
+    pub(in crate::matrix) fn is_members(request: &Request) -> bool {
         request.path.ends_with("/members")
     }
 
-    fn count(server: &fake::Server, which: impl Fn(&Request) -> bool) -> usize {
+    pub(in crate::matrix) fn count(
+        server: &fake::Server,
+        which: impl Fn(&Request) -> bool,
+    ) -> usize {
         server.requests().iter().filter(|r| which(r)).count()
     }
 
@@ -455,7 +472,7 @@ mod tests {
 
     /// Alice, signed in to a server where she is in [`ROOM`] with `state`, and where Bob
     /// has `bob`'s keys. `first` has the first say on every request.
-    async fn alice_in(
+    pub(in crate::matrix) async fn alice_in(
         state: Vec<Value>,
         bob: Option<Keys>,
         first: impl Fn(&Request) -> Option<Reply> + Send + Sync + 'static,
@@ -472,17 +489,11 @@ mod tests {
                     invited.store(true, Ordering::SeqCst);
                     json!({})
                 } else if is_members(request) {
-                    let member = |user: &str, membership: &str| {
-                        let mut event =
-                            fake::state("m.room.member", user, json!({ "membership": membership }));
-                        event["room_id"] = json!(ROOM);
-                        event
-                    };
-                    let mut members = vec![member(fake::ME, "join")];
+                    let mut members = vec![(fake::ME, "join")];
                     if invited.load(Ordering::SeqCst) {
-                        members.push(member(BOB, "invite"));
+                        members.push((BOB, "invite"));
                     }
-                    json!({ "chunk": members })
+                    member_list(&members)
                 } else if path.ends_with("/keys/query") && request.body.contains(BOB) {
                     match &bob {
                         Some(bob) => bob.query.clone(),
@@ -536,7 +547,7 @@ mod tests {
         (server, client, room)
     }
 
-    async fn say(room: &Room, text: &str) {
+    pub(in crate::matrix) async fn say(room: &Room, text: &str) {
         room.send(RoomMessageEventContent::text_plain(text))
             .await
             .unwrap();

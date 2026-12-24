@@ -367,6 +367,7 @@ impl App {
             VerifyStage::Done => Some(format!("Verified {}", update.peer)),
             VerifyStage::Cancelled { reason } => Some(format!("Verification ended: {reason}")),
             VerifyStage::Requested
+            | VerifyStage::Invited
             | VerifyStage::Waiting
             | VerifyStage::Ready
             | VerifyStage::Starting
@@ -938,6 +939,39 @@ mod tests {
         app.on_matrix(update(1, VerifyStage::Done));
         let flow = app.verify.flow.as_ref().unwrap();
         assert_eq!(flow.flow, 2);
+    }
+
+    /// Another person is waited for by name, first for them to join the chat: there is
+    /// nothing to ask again before that, and no device of one's own to look at.
+    #[test]
+    fn a_person_is_waited_for_by_name() {
+        let (mut app, mut terminal, mut commands) = connected();
+        let bob = |stage| {
+            MatrixEvent::Verification(VerifyUpdate {
+                flow: 1,
+                peer: "@bob:example.org".into(),
+                own: false,
+                this_device: false,
+                peer_verified: false,
+                stage,
+            })
+        };
+        app.modal = Some(Modal::Verify(VerifyPopup::flow()));
+        app.on_matrix(bob(VerifyStage::Invited));
+        let screen = redraw(&mut app, &mut terminal);
+        find(&screen, "Waiting for @bob:example.org to accept");
+        find(&screen, "invitation");
+        find(&screen, "Cancel");
+        assert!(!screen.contains("Ask again"), "{screen}");
+        assert!(!screen.contains("your other devices"), "{screen}");
+
+        app.on_matrix(bob(VerifyStage::Waiting));
+        let screen = redraw(&mut app, &mut terminal);
+        find(&screen, "Waiting for @bob:example.org to accept");
+        find(&screen, "Ask again");
+        assert!(!screen.contains("invitation"), "{screen}");
+        assert!(!screen.contains("your other devices"), "{screen}");
+        assert!(drain(&mut commands).is_empty());
     }
 
     #[test]

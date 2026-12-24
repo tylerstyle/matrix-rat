@@ -319,6 +319,18 @@ fn flow_body(
             Row::Blank,
             muted("You will both see the same emoji if nobody is listening in."),
         ],
+        VerifyStage::Invited => vec![
+            text(format!(
+                "Waiting for {peer} to accept the invitation to your chat…"
+            )),
+            Row::Blank,
+            muted("They are asked to verify you as soon as they are in it."),
+        ],
+        VerifyStage::Waiting if !flow.own => vec![
+            text(format!("Waiting for {peer} to accept…")),
+            Row::Blank,
+            muted("They see the request in your chat. If nothing shows up there, ask again."),
+        ],
         VerifyStage::Waiting => vec![
             text("Waiting for one of your other devices to accept…".to_owned()),
             Row::Blank,
