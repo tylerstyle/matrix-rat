@@ -120,7 +120,9 @@ pub use emotes::{CustomEmoji, EmoteCatalog, MAX_SHORTCODE_LEN, StickerItem, is_v
 pub use grant::CodeData;
 pub use grant::{GrantEnd, GrantStep, GrantSupport};
 pub use identity::{IdentityCmd, IdentityEvent, Watch as IdentityWatch};
-pub use invite::{InviteFailed, LOOK as PAST_LOOK, PastMessages, PastShared};
+#[cfg(test)]
+pub use invite::IdentityKey;
+pub use invite::{Doubt, InviteFailed, LOOK as PAST_LOOK, PastMessages, PastShared};
 pub use recovery::{RecoveryKey, RecoveryOutcome};
 // For `crate::logsafe`, which turns it into a word for the log.
 #[cfg(not(target_family = "wasm"))]
