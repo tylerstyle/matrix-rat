@@ -3799,6 +3799,7 @@ mod tests {
                 room_id: room_id.clone(),
                 user_id: bob_id.clone(),
                 share: true,
+                despite: None,
             }));
             recv_until(&mut events, "invite bob", |e| match e {
                 MatrixEvent::Manage(ManageEvent::Invited {

@@ -17262,6 +17262,21 @@ mod tests {
         shown.push(view);
         shown.push(format!("{app:?} {:?}", app.text_focus()));
 
+        // An invitation, with something to say about the identity of the person in it.
+        let mut invitation = crate::manage::NewPopup::new(crate::manage::Stage::Invite);
+        invitation.room = Some((
+            "!hidden-room:private.example".into(),
+            "Secret Garden".into(),
+        ));
+        invitation.user = LineEdit::from("@bob:private.example");
+        invitation.past = Some(crate::matrix::PastMessages::Shareable);
+        invitation.set_doubt(
+            "@bob:private.example".into(),
+            crate::matrix::Doubt::Changed(crate::matrix::IdentityKey::for_test("Hush")),
+        );
+        app.modal = Some(Modal::New(Box::new(invitation)));
+        shown.push(format!("{app:?} {:?}", app.text_focus()));
+
         // A waiting voice note, a draft playback, and a running recording with private
         // folders/commands: none of them leak into Debug.
         app.modal = None;

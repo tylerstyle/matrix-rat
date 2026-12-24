@@ -1637,6 +1637,13 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
                 format!("Join requests ({count})"),
                 theme.style(Role::SidebarSection),
             ))));
+            for line in info
+                .accepting_shares()
+                .map_or_else(Vec::new, |text| wrap(text, room))
+            {
+                let line = Line::from(Span::styled(line, theme.style(Role::Muted)));
+                entries.push(Entry::Text(line));
+            }
         }
         if matches!(row, InfoRow::AddChild) {
             let (count, more) = info

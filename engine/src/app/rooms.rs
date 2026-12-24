@@ -23,7 +23,7 @@ use crate::matrix::{
     NotifyLevel, PAST_LOOK, PastMessages, PastShared, PreviewMembership, RoomDetails,
     RoomGuestAccess, RoomHistory, RoomJoinRule, RoomMember,
 };
-use crate::modal::Modal;
+use crate::modal::{Modal, ToastPopup};
 use crate::model::{MsgKind, RoomKind};
 use crate::text::sanitize_line;
 use crate::time::Instant;
@@ -257,6 +257,31 @@ impl App {
         self.manage(ManageCmd::PastMessages { request, room_id });
     }
 
+    /// Asks whether there is something to say about the person in the open invitation's
+    /// field before they are sent the keys to past messages, if they could be and it was not
+    /// asked yet. The invitation does not wait for the answer: the worker looks again.
+    pub(super) fn check_person(&mut self) {
+        let Some(Modal::New(popup)) = &self.modal else {
+            return;
+        };
+        let (Some((room_id, _)), Some(user_id)) = (&popup.room, popup.person_to_check()) else {
+            return;
+        };
+        let room_id = room_id.clone();
+        if self.user_id.as_ref() == Some(&user_id) || !self.worker_live() {
+            return;
+        }
+        let request = self.next_request();
+        if let Some(Modal::New(popup)) = &mut self.modal {
+            popup.check_asked(user_id.clone(), request);
+        }
+        self.manage(ManageCmd::CheckPerson {
+            request,
+            room_id,
+            user_id,
+        });
+    }
+
     pub(super) fn submit_new(&mut self) {
         let own = self.user_id.clone();
         let live = self.worker_live();
@@ -326,6 +351,7 @@ impl App {
                     room_id,
                     user_id,
                     share,
+                    despite: popup.doubt().filter(|_| share).cloned(),
                 };
                 Ok((command, busy))
             }),
@@ -2575,6 +2601,13 @@ impl App {
                 if let Some(Modal::New(popup)) = &mut self.modal {
                     popup.answer_past(request, past);
                 }
+                // The field may have been filled in from the start.
+                self.check_person();
+            }
+            ManageEvent::PersonChecked { request, doubt } => {
+                if let Some(Modal::New(popup)) = &mut self.modal {
+                    popup.answer_check(request, doubt);
+                }
             }
             ManageEvent::Invited {
                 room_id,
@@ -2632,6 +2665,12 @@ impl App {
             && popup.room.as_ref().is_some_and(|(id, _)| id == room_id)
         {
             match result {
+                // Not a note that is gone after a moment: the keys cannot be taken back.
+                Ok(PastShared::Changed) => {
+                    self.modal = Some(Modal::Toast(ToastPopup {
+                        text: done.to_owned(),
+                    }));
+                }
                 Ok(past) => {
                     let asked = popup.share_offered() && popup.share_past;
                     self.modal = None;
@@ -2646,6 +2685,9 @@ impl App {
                     popup.busy = None;
                     popup.inviting = None;
                     popup.error = Some(failed.text);
+                    if let Some(doubt) = failed.doubt {
+                        popup.set_doubt(user_id.to_owned(), doubt);
+                    }
                     if failed.sharing && popup.share_offered() {
                         popup.focus = NewPopup::SHARE;
                     }
@@ -2668,17 +2710,28 @@ impl App {
                 popup.past = Some(PastMessages::Shareable);
                 popup.focus = NewPopup::SHARE;
                 popup.error = Some(failed.text.clone());
+                if let Some(doubt) = &failed.doubt {
+                    popup.set_doubt(user_id.to_owned(), doubt.clone());
+                }
             });
             if matches!(self.modal, Some(Modal::New(_))) {
                 return;
             }
         }
+        let stays = result == Ok(PastShared::Changed);
         self.change_done(
             room_id,
             change,
             done,
             result.map(|_| ()).map_err(|failed| failed.text),
         );
+        // As above: longer than the moment a note is shown for.
+        if stays
+            && let Some(Modal::RoomInfo(info)) = &mut self.modal
+            && info.room_id == room_id
+        {
+            info.notice = Some(done.to_owned());
+        }
     }
 
     pub(super) fn on_change_done(
@@ -4486,7 +4539,8 @@ fn display_user_label(name: &str, user_id: &str) -> String {
 mod tests {
     use super::*;
     use crate::input::{InputEvent, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
-    use crate::matrix::{MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
+    use crate::manage::ACCEPTED_READ_PAST;
+    use crate::matrix::{Doubt, IdentityKey, MatrixEvent, MatrixHandle, RoomCategory, RoomSummary};
     use crate::ui;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -5095,6 +5149,7 @@ mod tests {
         InviteFailed {
             text: "Not invited. Past messages could not be shared: no luck.".into(),
             sharing: true,
+            doubt: None,
         }
     }
 
@@ -5138,7 +5193,7 @@ mod tests {
         app.on_event(key(KeyCode::Enter));
         assert!(matches!(
             sent(&mut commands).as_slice(),
-            [ManageCmd::Invite { room_id, user_id, share: false }]
+            [ManageCmd::Invite { room_id, user_id, share: false, .. }]
                 if room_id == ROOM && user_id == ERIN
         ));
         invited(
@@ -5147,6 +5202,7 @@ mod tests {
             Err(InviteFailed {
                 text: "Could not invite: not allowed".into(),
                 sharing: false,
+                doubt: None,
             }),
         );
         assert_eq!(
@@ -5323,10 +5379,15 @@ mod tests {
         answer(&mut app, ManageEvent::PastMessages { request, past });
         assert_eq!(new_popup(&app).past, Some(past));
         assert_eq!(new_popup(&app).error, None);
+        // The invitation does not wait for what there is to say about the person: the worker
+        // looks for itself.
         app.on_event(key(KeyCode::Enter));
         assert!(matches!(
             sent(&mut commands).as_slice(),
-            [ManageCmd::Invite { share: true, .. }]
+            [
+                ManageCmd::CheckPerson { user_id, .. },
+                ManageCmd::Invite { share: true, despite: None, .. }
+            ] if user_id == ERIN
         ));
     }
 
@@ -5425,6 +5486,361 @@ mod tests {
             toast(&app),
             "Invitation sent · past messages not shared: they have no verified device"
         );
+    }
+
+    fn another_identity() -> Doubt {
+        Doubt::Changed(IdentityKey::for_test("another key"))
+    }
+
+    /// The worker's refusal to share before the user has heard of `doubt`.
+    fn doubtful(doubt: Doubt) -> InviteFailed {
+        InviteFailed {
+            text: format!("{} Not invited yet.", doubt.reason()),
+            sharing: true,
+            doubt: Some(doubt),
+        }
+    }
+
+    /// The typing in the field pauses.
+    fn pause(app: &mut App) {
+        let long_ago = Instant::now().checked_sub(Duration::from_secs(1));
+        assert!(app.user_search_debounce.is_some());
+        app.user_search_debounce = long_ago;
+        app.tick_user_search();
+    }
+
+    /// The number of the last question about `person`, if there was one.
+    fn asked_about(commands: &mut UnboundedReceiver<MatrixCmd>, person: &str) -> Option<u64> {
+        sent(commands)
+            .iter()
+            .rev()
+            .find_map(|command| match command {
+                ManageCmd::CheckPerson {
+                    request,
+                    room_id,
+                    user_id,
+                } if room_id == ROOM && user_id == person => Some(*request),
+                _ => None,
+            })
+    }
+
+    fn checked(app: &mut App, request: u64, doubt: Option<Doubt>) {
+        answer(app, ManageEvent::PersonChecked { request, doubt });
+    }
+
+    /// The invitation's popup with Erin in it, and `doubt` about her.
+    fn doubting_erin(
+        app: &mut App,
+        commands: &mut UnboundedReceiver<MatrixCmd>,
+        doubt: Option<Doubt>,
+    ) {
+        inviting(app, commands, PastMessages::Shareable);
+        type_text(app, ERIN);
+        pause(app);
+        let request = asked_about(commands, ERIN).expect("nobody asked about Erin");
+        checked(app, request, doubt);
+    }
+
+    #[test]
+    fn a_changed_identity_turns_sharing_off_until_the_user_turns_it_on() {
+        let (mut app, mut terminal, mut commands) = connected();
+        doubting_erin(&mut app, &mut commands, Some(another_identity()));
+        let text = screen(&mut app, &mut terminal);
+        find(&text, "[ ] Share past messages");
+        find(&text, "Their identity changed. Most people reset it");
+        find(&text, "They can read only what is written from now on.");
+        // As it stands, she is invited without them.
+        app.on_event(key(KeyCode::Enter));
+        assert!(matches!(
+            sent(&mut commands).as_slice(),
+            [ManageCmd::Invite { user_id, share: false, despite: None, .. }] if user_id == ERIN
+        ));
+        invited(&mut app, ERIN, Ok(PastShared::No));
+        assert_eq!(toast(&app), "Invitation sent");
+
+        doubting_erin(&mut app, &mut commands, Some(another_identity()));
+        app.on_event(key(KeyCode::Tab));
+        app.on_event(key(KeyCode::Char(' ')));
+        let text = screen(&mut app, &mut terminal);
+        find(&text, "[x] Share past messages");
+        // The reason stays in view while it is decided.
+        find(&text, "Their identity changed. Most people reset it");
+        app.on_event(key(KeyCode::Enter));
+        let asked = sent(&mut commands);
+        let [
+            ManageCmd::Invite {
+                share: true,
+                despite,
+                ..
+            },
+        ] = asked.as_slice()
+        else {
+            panic!("{asked:?}");
+        };
+        assert_eq!(despite.as_ref(), Some(&another_identity()));
+    }
+
+    #[test]
+    fn a_person_who_could_not_be_checked_turns_sharing_off_without_a_word_of_a_change() {
+        let (mut app, mut terminal, mut commands) = connected();
+        doubting_erin(&mut app, &mut commands, Some(Doubt::Unchecked));
+        let text = screen(&mut app, &mut terminal);
+        find(&text, "[ ] Share past messages");
+        find(&text, "Their identity could not be checked in time.");
+        assert!(!text.contains("changed"), "{text}");
+        app.on_event(key(KeyCode::Tab));
+        app.on_event(key(KeyCode::Char(' ')));
+        app.on_event(key(KeyCode::Enter));
+        assert!(matches!(
+            sent(&mut commands).as_slice(),
+            [ManageCmd::Invite {
+                share: true,
+                despite: Some(Doubt::Unchecked),
+                ..
+            }]
+        ));
+    }
+
+    /// Somebody never met, or met and the same: the worker has nothing to say.
+    #[test]
+    fn a_person_there_is_nothing_to_say_about_is_invited_as_ever() {
+        let (mut app, mut terminal, mut commands) = connected();
+        doubting_erin(&mut app, &mut commands, None);
+        assert_eq!(new_popup(&app).error, None);
+        find(&screen(&mut app, &mut terminal), "[x] Share past messages");
+        app.on_event(key(KeyCode::Enter));
+        assert!(matches!(
+            sent(&mut commands).as_slice(),
+            [ManageCmd::Invite {
+                share: true,
+                despite: None,
+                ..
+            }]
+        ));
+    }
+
+    /// The SDK sends them nothing in any case, so there is nothing to turn on.
+    #[test]
+    fn someone_no_longer_verified_gets_no_switch_and_the_popup_says_what_helps() {
+        let (mut app, mut terminal, mut commands) = connected();
+        doubting_erin(&mut app, &mut commands, Some(Doubt::NoLongerVerified));
+        let text = screen(&mut app, &mut terminal);
+        assert!(!text.contains("Share past messages"), "{text}");
+        find(&text, "You had verified them, and that no longer holds.");
+        find(&text, "They can read only what is written from now on.");
+        // No way to it by keys either.
+        app.on_event(key(KeyCode::Tab));
+        app.on_event(key(KeyCode::Enter));
+        assert!(matches!(
+            sent(&mut commands).as_slice(),
+            [ManageCmd::Invite {
+                share: false,
+                despite: None,
+                ..
+            }]
+        ));
+        invited(&mut app, ERIN, Ok(PastShared::No));
+        assert_eq!(toast(&app), "Invitation sent");
+    }
+
+    #[test]
+    fn what_is_said_of_one_person_does_not_hold_for_the_next() {
+        let (mut app, _terminal, mut commands) = connected();
+        doubting_erin(&mut app, &mut commands, Some(another_identity()));
+        assert!(!new_popup(&app).share_past);
+        app.on_event(ctrl('u'));
+        assert!(new_popup(&app).share_past);
+        assert_eq!(new_popup(&app).error, None);
+        type_text(&mut app, "@fay:example.org");
+        pause(&mut app);
+        let fay = asked_about(&mut commands, "@fay:example.org").unwrap();
+        app.on_event(ctrl('u'));
+        type_text(&mut app, ERIN);
+        // Fay's answer comes when she is no longer in the field.
+        checked(&mut app, fay, Some(another_identity()));
+        assert!(new_popup(&app).share_past);
+        assert_eq!(new_popup(&app).error, None);
+        pause(&mut app);
+        let erin = asked_about(&mut commands, ERIN).unwrap();
+        checked(&mut app, fay, Some(another_identity()));
+        assert!(new_popup(&app).share_past);
+        // Turned off by the user, it is off for whoever comes next, whatever is said between.
+        app.on_event(key(KeyCode::Tab));
+        app.on_event(key(KeyCode::Char(' ')));
+        checked(&mut app, erin, Some(another_identity()));
+        app.on_event(key(KeyCode::Tab));
+        app.on_event(ctrl('u'));
+        assert!(!new_popup(&app).share_past);
+    }
+
+    #[test]
+    fn nobody_is_asked_about_before_the_field_names_them_or_where_nothing_is_shared() {
+        let (mut app, _terminal, mut commands) = connected();
+        inviting(&mut app, &mut commands, PastMessages::Shareable);
+        type_text(&mut app, "erin");
+        pause(&mut app);
+        let asks = |commands: &mut UnboundedReceiver<MatrixCmd>| {
+            sent(commands)
+                .iter()
+                .any(|command| matches!(command, ManageCmd::CheckPerson { .. }))
+        };
+        assert!(!asks(&mut commands));
+        // Only once for the same person.
+        app.on_event(ctrl('u'));
+        type_text(&mut app, ERIN);
+        pause(&mut app);
+        assert!(asks(&mut commands));
+        type_text(&mut app, " ");
+        pause(&mut app);
+        assert!(!asks(&mut commands));
+        app.on_event(key(KeyCode::Esc));
+        for past in [PastMessages::Open, PastMessages::FromJoin] {
+            inviting(&mut app, &mut commands, past);
+            type_text(&mut app, ERIN);
+            pause(&mut app);
+            assert!(!asks(&mut commands), "{past:?}");
+            app.modal = None;
+        }
+    }
+
+    /// Enter was faster than the answer, or things changed since: the worker found it.
+    #[test]
+    fn an_invitation_the_worker_stopped_for_a_doubt_waits_for_the_user_to_decide() {
+        let (mut app, mut terminal, mut commands) = connected();
+        inviting(&mut app, &mut commands, PastMessages::Shareable);
+        type_text(&mut app, ERIN);
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(sent(&mut commands).len(), 1);
+        invited(&mut app, ERIN, Err(doubtful(another_identity())));
+        let popup = new_popup(&app);
+        assert!(popup.busy.is_none());
+        assert!(!popup.share_past);
+        assert_eq!(popup.focus, NewPopup::SHARE);
+        let text = screen(&mut app, &mut terminal);
+        find(&text, "[ ] Share past messages");
+        find(&text, "Not invited yet.");
+        app.on_event(key(KeyCode::Char(' ')));
+        app.on_event(key(KeyCode::Enter));
+        let asked = sent(&mut commands);
+        let [
+            ManageCmd::Invite {
+                share: true,
+                despite,
+                ..
+            },
+        ] = asked.as_slice()
+        else {
+            panic!("{asked:?}");
+        };
+        assert_eq!(despite.as_ref(), Some(&another_identity()));
+        // Changed once more meanwhile: off again, and what is agreed to is the new one.
+        let newer = Doubt::Changed(IdentityKey::for_test("a third key"));
+        invited(&mut app, ERIN, Err(doubtful(newer.clone())));
+        assert!(!new_popup(&app).share_past);
+        assert_eq!(new_popup(&app).doubt(), Some(&newer));
+    }
+
+    /// A note is gone after a moment, and this cannot be taken back.
+    #[test]
+    fn an_identity_that_changed_while_the_past_was_shared_is_told_until_it_was_read() {
+        let said = "Invitation sent · past messages shared, but their identity changed";
+        let (mut app, mut terminal, mut commands) = connected();
+        inviting(&mut app, &mut commands, PastMessages::Shareable);
+        type_text(&mut app, ERIN);
+        app.on_event(key(KeyCode::Enter));
+        invited(&mut app, ERIN, Ok(PastShared::Changed));
+        assert!(matches!(&app.modal, Some(Modal::Toast(told)) if told.text.starts_with(said)));
+        find(&screen(&mut app, &mut terminal), "Invitation sent");
+        app.on_event(key(KeyCode::Esc));
+        assert!(app.modal.is_none());
+
+        // Closed meanwhile: a note, which is not in the way of what is being typed.
+        inviting(&mut app, &mut commands, PastMessages::Shareable);
+        type_text(&mut app, ERIN);
+        app.on_event(key(KeyCode::Enter));
+        app.on_event(key(KeyCode::Esc));
+        invited(&mut app, ERIN, Ok(PastShared::Changed));
+        assert!(app.modal.is_none());
+        assert!(toast(&app).starts_with(said), "{}", toast(&app));
+
+        // A request to join, in the room's info.
+        let (mut app, _terminal, mut commands) = connected();
+        accepting_carol(&mut app, &mut commands);
+        accepted(&mut app, Ok(PastShared::Changed));
+        assert_eq!(
+            info(&app).notice.as_deref(),
+            Some(
+                "Join request accepted · past messages shared, but their identity changed \
+                 meanwhile: ask them whether they reset it"
+            )
+        );
+    }
+
+    #[test]
+    fn accepting_someone_whose_identity_changed_goes_on_as_an_invitation_with_sharing_off() {
+        let (mut app, mut terminal, mut commands) = connected();
+        accepting_carol(&mut app, &mut commands);
+        accepted(&mut app, Err(doubtful(another_identity())));
+        let popup = new_popup(&app);
+        assert_eq!(popup.user.as_str(), CAROL);
+        assert_eq!(popup.focus, NewPopup::SHARE);
+        let text = screen(&mut app, &mut terminal);
+        find(&text, "[ ] Share past messages");
+        find(&text, "Their identity changed. Most people reset it");
+        // Enter alone accepts her without the past.
+        app.on_event(key(KeyCode::Enter));
+        assert!(sent(&mut commands).iter().any(|command| matches!(
+            command,
+            ManageCmd::Invite { user_id, share: false, .. } if user_id == CAROL
+        )));
+        // No longer verified: no switch here either.
+        let (mut app, mut terminal, mut commands) = connected();
+        accepting_carol(&mut app, &mut commands);
+        accepted(&mut app, Err(doubtful(Doubt::NoLongerVerified)));
+        let text = screen(&mut app, &mut terminal);
+        assert!(!text.contains("Share past messages"), "{text}");
+        find(&text, "You had verified them, and that no longer holds.");
+    }
+
+    /// One line, and no question: it holds for whoever is let in.
+    #[test]
+    fn above_the_join_requests_a_line_says_that_the_past_can_be_read() {
+        for (reads, acceptable) in [(true, true), (false, true), (true, false)] {
+            let (mut app, mut terminal, mut commands) = connected();
+            app.on_event(key(KeyCode::F(4)));
+            sent(&mut commands);
+            answer(
+                &mut app,
+                ManageEvent::Info {
+                    room_id: ROOM.into(),
+                    result: Ok(Box::new(RoomDetails {
+                        knock_requests: vec![crate::matrix::RoomKnockRequest {
+                            user_id: CAROL.into(),
+                            name: "Carol".into(),
+                            reason: None,
+                            acceptable,
+                            declinable: true,
+                            bannable: true,
+                        }],
+                        newcomers_read_past: reads,
+                        ..details()
+                    })),
+                },
+            );
+            if let Some(Modal::RoomInfo(info)) = &mut app.modal {
+                info.select(InfoRow::KnockRequest(0));
+            }
+            let text = screen(&mut app, &mut terminal);
+            let heading = find(&text, "Join requests (1)");
+            assert_eq!(
+                text.contains(ACCEPTED_READ_PAST),
+                reads && acceptable,
+                "{text}"
+            );
+            if reads && acceptable {
+                assert_eq!(find(&text, ACCEPTED_READ_PAST).1, heading.1 + 1);
+            }
+        }
     }
 
     /// Between the popup and the invitation the room can stop showing its past.
@@ -5532,6 +5948,7 @@ mod tests {
             Err(InviteFailed {
                 text: "Could not accept that join request: not allowed".into(),
                 sharing: false,
+                doubt: None,
             }),
         );
         assert_eq!(

@@ -5140,6 +5140,97 @@ mod tests {
         }
     }
 
+    /// What there is to say about a person before past messages are shared with them, and
+    /// the line above the join requests: whole at 80x24 and on a phone's width.
+    #[test]
+    fn what_to_know_before_the_past_is_shared_fits_every_screen() {
+        use crate::manage::{ACCEPTED_READ_PAST, InfoPopup, InfoRow, NewPopup, Stage};
+        use crate::matrix::{Doubt, IdentityKey, PastMessages, RoomDetails, RoomKnockRequest};
+        use crate::modal::Modal;
+
+        // Words, however the lines are broken; and those of the popup alone, which starts
+        // at its title, without what is drawn beside it.
+        let words = |text: &str| -> String { text.split_whitespace().collect() };
+        let inside = |view: &str, title: &str| -> String {
+            let title: Vec<char> = format!("╭ {title}").chars().collect();
+            let rows: Vec<Vec<char>> = view.lines().map(|row| row.chars().collect()).collect();
+            let (top, left) = rows
+                .iter()
+                .enumerate()
+                .find_map(|(y, row)| {
+                    let x = row.windows(title.len()).position(|part| part == title)?;
+                    Some((y, x))
+                })
+                .unwrap_or_else(|| panic!("no popup:\n{view}"));
+            let width = rows[top][left..].iter().position(|c| *c == '╮').unwrap();
+            let rows = rows[top + 1..]
+                .iter()
+                .take_while(|row| row.get(left) == Some(&'│'));
+            let text = |row: &Vec<char>| row.iter().skip(left + 1).take(width - 1).collect();
+            words(&rows.map(text).collect::<Vec<String>>().join(" "))
+        };
+        let phone = || {
+            let mut app = App::demo();
+            app.set_platform(crate::platform::Platform::Browser);
+            app.set_coarse_pointer(true);
+            app.set_key_bar(true);
+            app
+        };
+        let doubts = [
+            Doubt::Changed(IdentityKey::for_test("another key")),
+            Doubt::NoLongerVerified,
+            Doubt::Unchecked,
+        ];
+        for (width, height) in [(80, 24), (41, 30), (36, 30)] {
+            for doubt in &doubts {
+                let mut popup = NewPopup::new(Stage::Invite);
+                popup.room = Some(("!rats:example.org".into(), "Rats".into()));
+                popup.user = crate::lineedit::LineEdit::from("@erin:example.org");
+                popup.past = Some(PastMessages::Shareable);
+                // The longer of the two ways it is said.
+                popup.error = Some(format!("{} Not invited yet.", doubt.reason()));
+                popup.set_doubt("@erin:example.org".into(), doubt.clone());
+                let mut app = if width == 80 { App::demo() } else { phone() };
+                app.modal = Some(Modal::New(Box::new(popup)));
+                let view = render(&mut app, width, height);
+                let at = format!("{doubt:?} at {width}x{height}");
+                let said = words(&format!("{} Not invited yet.", doubt.reason()));
+                assert!(inside(&view, "Invite to").contains(&said), "{at}:\n{view}");
+                for part in [" Invite ", "Esc close"] {
+                    assert!(view.contains(part), "{part:?}, {at}:\n{view}");
+                }
+                assert_eq!(
+                    view.contains("[ ] Share past messages"),
+                    *doubt != Doubt::NoLongerVerified,
+                    "{at}:\n{view}"
+                );
+            }
+            let mut info =
+                InfoPopup::new("!rats:example.org", "Rats", crate::model::RoomKind::Room);
+            info.set_details(RoomDetails {
+                joined: 1,
+                knock_requests: vec![RoomKnockRequest {
+                    user_id: "@erin:example.org".into(),
+                    name: "Erin".into(),
+                    reason: None,
+                    acceptable: true,
+                    declinable: true,
+                    bannable: true,
+                }],
+                newcomers_read_past: true,
+                ..RoomDetails::default()
+            });
+            info.select(InfoRow::KnockRequest(0));
+            let mut app = if width == 80 { App::demo() } else { phone() };
+            app.modal = Some(Modal::RoomInfo(Box::new(info)));
+            let view = render(&mut app, width, height);
+            assert!(
+                inside(&view, "Room info").contains(&words(ACCEPTED_READ_PAST)),
+                "{width}x{height}:\n{view}"
+            );
+        }
+    }
+
     /// The invitation's popup with its switch for past messages: at 80x24, on a phone's
     /// width, and with next to no height left by the keyboard.
     #[test]
