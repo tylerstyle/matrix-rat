@@ -56,6 +56,13 @@ impl Elsewhere {
             return;
         };
         if let Ok(mut answered) = self.answered.lock() {
+            // (A verification has several steps.)
+            if answered
+                .iter()
+                .any(|known| known == request.event_id.as_str())
+            {
+                return;
+            }
             answered.push_back(request.event_id.to_string());
             if answered.len() > AT_MOST {
                 answered.pop_front();
@@ -281,5 +288,10 @@ mod tests {
         }
         assert!(!elsewhere.has("$r0") && elsewhere.has("$r1"));
         assert_eq!(elsewhere.answered.lock().unwrap().len(), AT_MOST);
+        // The next steps of one take no other's place.
+        for _ in 0..AT_MOST {
+            elsewhere.note_late(&step("@me:localhost", done, AT_MOST), Some(own));
+        }
+        assert!(elsewhere.has("$r1"));
     }
 }
