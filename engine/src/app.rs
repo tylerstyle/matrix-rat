@@ -9640,8 +9640,8 @@ impl App {
         self.tick_global_search();
         self.release_count_notices(COUNT_NOTICE_WAIT);
         self.save_idle_draft(drafts::IDLE);
-        self.settle_unread_line();
         self.first_room_tick();
+        self.settle_unread_line();
         let toast_limit = if self.toast_truncated {
             TOAST_TRUNCATED_TIME
         } else {
