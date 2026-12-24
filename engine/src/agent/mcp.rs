@@ -34,7 +34,7 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio::task::{self, AbortHandle, JoinError, JoinSet};
 use tokio::time::Instant;
 
-use super::client::{self, ClientError, Conn, With};
+use super::client::{self, ClientError, Conn, Told, With};
 use super::keep::Folder;
 pub use super::proto::MAX_AGENT_NAME;
 use super::proto::{self, Code, LineReader, Msg, Read, Standing, Trust};
@@ -55,6 +55,10 @@ const WAIT_MAX: u64 = 600;
 const WAIT_MESSAGES: usize = 20;
 /// How long a later part of a wait may take over the wait's end to look at the room.
 const PART_SETUP: Duration = Duration::from_secs(2);
+/// How far a look at the room reads back when more came since the last one than one
+/// read holds: so many pages of [`proto::READ_MAX`] messages, and for how long in all.
+const CATCH_UP_PAGES: usize = 5;
+const CATCH_UP: Duration = Duration::from_secs(20);
 /// How long a wait pauses when a later part of it could not begin.
 const PART_RETRY: Duration = Duration::from_secs(5);
 /// How long a line may take to be written: a client that no longer reads what it is
@@ -207,28 +211,46 @@ impl<V> Bounded<V> {
 /// are loaded later, an answer missed in a gap of the sync turns up between messages
 /// seen long ago, and a message handed over can change afterwards.
 struct Ledger {
-    /// Every message a look at the room has shown (read or heard). A look takes
-    /// the room's newest [`proto::READ_MAX`], so what is known has no holes of its
-    /// own: a message that is not known but stands after one that is was not there
-    /// at the time.
+    /// Every message a look at the room has shown. A look takes the room's newest
+    /// [`proto::READ_MAX`], and reads further back when none of them is known, so what
+    /// is known has no holes but [`Self::gaps`]: a message that is not known but stands
+    /// after one that is was not there at the time. (What a wait only hears is not
+    /// known by that: something can be missing before it. The next look finds out.)
     known: Bounded<()>,
+    /// Where looks did not reach back to what was known, oldest first; at most
+    /// [`GAPS_MAX`].
+    gaps: VecDeque<Gap>,
     /// Messages the agent is still owed, wherever they stand: those that turned up
     /// among what was seen (missed in a gap of the sync, loaded later), and those
     /// that named the configured user as their sender without counting as the
     /// user's (not verified, not readable yet). Each stays until it is handed over.
-    owed: Bounded<()>,
+    owed: Bounded<Owed>,
     /// What was handed to the agent, with a mark of what each said then: one that
     /// says something else now (edited, deleted, readable at last) is news again.
     handed: Bounded<u64>,
+    /// What a wait left out of a long backlog, and said so: it counts as seen.
+    left_out: Bounded<()>,
 }
 
 impl Ledger {
     fn new() -> Self {
         Self {
             known: Bounded::new(KNOWN_MAX),
+            gaps: VecDeque::new(),
             owed: Bounded::new(OPEN_MAX),
             handed: Bounded::new(OPEN_MAX),
+            left_out: Bounded::new(OPEN_MAX),
         }
+    }
+
+    /// There is a gap. If there are too many, one that the agent has begun to read makes
+    /// way: it was told how far that one goes on.
+    fn open(&mut self, gap: Gap) {
+        if self.gaps.len() >= GAPS_MAX {
+            let begun = self.gaps.iter().position(|gap| gap.followed);
+            self.gaps.remove(begun.unwrap_or(0));
+        }
+        self.gaps.push_back(gap);
     }
 
     /// Whether `message` was handed over saying something else than it does now.
@@ -257,6 +279,52 @@ fn said_by(message: &Msg) -> u64 {
 /// How many messages are remembered as seen, and as owed or handed over.
 const KNOWN_MAX: usize = 4000;
 const OPEN_MAX: usize = 1000;
+/// How many gaps are. (The agent has been told of a gap long before so many are open.)
+const GAPS_MAX: usize = 32;
+
+/// What is remembered of a message that the agent is owed.
+struct Owed {
+    /// It would end a wait as it was when a look showed it last.
+    counts: bool,
+    /// The message that stood behind it then: a page before that one has it, however much
+    /// came since.
+    next: Option<String>,
+}
+
+/// A part of the room that the agent has not had and that no wait will hand over: so
+/// much came between two looks that the later one did not reach back to the earlier
+/// one, or what is owed from further back could not be read again.
+struct Gap {
+    /// The first message after it.
+    before: String,
+    /// What is owed and stands in it, oldest first: that is all of it. Empty: nobody
+    /// knows what does, and it goes back to what is known.
+    owed: Vec<String>,
+    /// The agent has read back from there, and that answer said whether there is more:
+    /// how far it goes on is for the agent to say, and no other answer names the gap.
+    followed: bool,
+}
+
+impl Gap {
+    /// Whether it does not go on behind `id`, which was shown to the agent.
+    fn ends_at(&self, id: &str, known: &Bounded<()>) -> bool {
+        self.owed.first().is_some_and(|first| first == id)
+            || (known.has(id) && !self.owed.iter().any(|owed| owed == id))
+    }
+}
+
+/// What a look at the room came to.
+struct Look {
+    /// Whether a look had shown anything before this one.
+    ever_before: bool,
+    /// Of each message, whether it came since the last look: it is not known and stands
+    /// after one that is (or none is known: all of it came since). Older messages
+    /// loaded for the first time stand before all that is known: history. So is all
+    /// that the first look shows.
+    came_since: Vec<bool>,
+    /// The room showed nothing though it had before: it could not be loaded.
+    blank: bool,
+}
 
 pub struct Server {
     config: Config,
@@ -326,6 +394,19 @@ fn ended(
     panicked.then(|| error_line(&call.id, INTERNAL_ERROR, "Internal error"))
 }
 
+/// What a part of a wait came to.
+struct Part {
+    /// What ends the wait, in the room's order.
+    found: Vec<Msg>,
+    /// What names the configured user as its sender without counting as theirs: by id,
+    /// with the reason.
+    doubted: Vec<(String, String)>,
+    /// The room could not be loaded (see [`Look::blank`]).
+    blank: bool,
+    /// What is owed and could not be read again (see [`Server::owed_from_before`]).
+    behind: Vec<(String, String)>,
+}
+
 /// Why a part of a wait could not look at the room, or broke off: what the agent is
 /// told, whether trying again cannot help, and whether the part had looked at the
 /// room before.
@@ -347,6 +428,13 @@ const ANSWERS: &str = "which message that is, is never checked, whoever sent the
                        answered, go by the words of the message, or ask again.";
 /// And about what a message says of its file.
 const MEDIA: &str = "kind, bytes and mime are not checked";
+
+/// And about what no look at the room has shown.
+const GAPS: &str = "\"gap\": true says that so much came since you last looked that not all of \
+                    it was looked at: a message to you can stand before gap_before_event_id \
+                    that nothing here tells of. Read back with read_messages and \
+                    before_event_id set to that id, and go on until gap is no longer there. \
+                    (Without that id the room could not be loaded just now: read again.)";
 
 /// What a wait says when `serve` did not answer before the wait's end.
 const NO_ANSWER: &str = "matrix-rat serve did not answer in time; try again";
@@ -690,7 +778,10 @@ impl Server {
                      Deleted messages and messages that could not be decrypted are listed \
                      as such. With before_event_id: the messages before that one instead, to \
                      read further back; that does not change what wait_for_message takes for \
-                     new. {caution}"
+                     new. earlier_messages_not_shown says how many messages came that would end \
+                     a wait and are not among those shown: wait_for_message hands them over. \
+                     {GAPS} \
+                     {caution}"
                 ),
                 "inputSchema": {
                     "type": "object",
@@ -725,8 +816,8 @@ impl Server {
                      time, the newest; read_messages has the rest) or \
                      {{\"status\":\"nothing new\",\"messages\":[]}}.{doubts} Nothing wakes you \
                      while you are not waiting: call it again to go on waiting. A reaction \
-                     to a message does not end the wait. reply_to is the message that one \
-                     answers; {ANSWERS} {caution}"
+                     to a message does not end the wait. {GAPS} reply_to is the message that \
+                     one answers; {ANSWERS} {caution}"
                 ),
                 "inputSchema": {
                     "type": "object",
@@ -742,7 +833,10 @@ impl Server {
                         "after_event_id": {
                             "type": "string",
                             "description": "Only messages after this one count as new. It \
-                                            must be among the latest messages of the room."
+                                            must be among the latest messages of the room. \
+                                            If earlier ones wait for you as well, \
+                                            earlier_messages_not_shown says how many: call \
+                                            without after_event_id to be given them."
                         }
                     },
                     "additionalProperties": false
@@ -976,37 +1070,247 @@ impl Server {
         *lock_or_recover(&self.seen) = Some(anchor);
     }
 
-    /// A look at the room showed `messages` (its newest, oldest first): they are
-    /// known from now on. Says of each whether it was not there when the room was
-    /// looked at before: not known, and standing after one that was. (Older messages
-    /// loaded for the first time stand before all that is known: history.)
-    fn look(&self, messages: &[Msg]) -> Vec<bool> {
+    /// The room's newest messages, oldest first, with its id: as many as one read holds.
+    /// If none of them is known though others are, more came than that since the last
+    /// look, and what stands before them is read as well, page by page: up to the
+    /// newest that is known (it comes first then), [`CATCH_UP_PAGES`] or `until`.
+    /// Whether that was enough is what [`Self::look`] finds out.
+    async fn newest(&self, until: Instant) -> Result<(String, Vec<Msg>), ClientError> {
+        let (room_id, mut messages) = Conn::open(&self.config.socket)
+            .await?
+            .read(&self.room(), proto::READ_MAX)
+            .await?;
+        for _ in 0..CATCH_UP_PAGES {
+            let Some(oldest) = messages.first().filter(|_| self.passed_over(&messages)) else {
+                break;
+            };
+            let Some(mut page) = self.page(&room_id, &oldest.event_id, until).await else {
+                break;
+            };
+            // (The server can tell the room in a slightly other order than the sync.)
+            page.retain(|older| !holds(&messages, &older.event_id));
+            if let Some(at) = self.newest_known(&page) {
+                page.drain(..at);
+            }
+            if page.is_empty() {
+                break;
+            }
+            page.append(&mut messages);
+            messages = page;
+        }
+        Ok((room_id, messages))
+    }
+
+    /// The messages before `before`, a page of them. None by `until`, from a server that
+    /// fails to give it, or from a `serve` that is too old: what is there without it has
+    /// to do.
+    async fn page(&self, room: &str, before: &str, until: Instant) -> Option<Vec<Msg>> {
+        let page = async {
+            let mut conn = Conn::open(&self.config.socket).await?;
+            conn.page(room, before, proto::READ_MAX).await
+        };
+        let (_, page) = tokio::time::timeout_at(until, page).await.ok()?.ok()?;
+        Some(page)
+    }
+
+    /// What is owed to the agent from before `read`, the room's newest messages, as it is
+    /// now; and of what cannot be had (see [`Self::page`]) the id, with that of the
+    /// message behind it. Both oldest first.
+    async fn owed_from_before(
+        &self,
+        room: &str,
+        read: &[Msg],
+        until: Instant,
+    ) -> (Vec<Msg>, Vec<(String, String)>) {
+        let mut older: Vec<Msg> = Vec::new();
+        // (The room could not be loaded: then nothing is before that.)
+        if read.is_empty() {
+            return (older, Vec::new());
+        }
+        let mut behind = self.owed_behind(read, &older);
+        for _ in 0..CATCH_UP_PAGES {
+            let Some((_, next)) = behind.last() else {
+                break;
+            };
+            let Some(mut page) = self.page(room, next, until).await else {
+                break;
+            };
+            page.retain(|message| behind.iter().any(|(id, _)| *id == message.event_id));
+            if page.is_empty() {
+                break;
+            }
+            page.append(&mut older);
+            older = page;
+            behind = self.owed_behind(read, &older);
+        }
         let mut ledger = lock_or_recover(&self.ledger);
-        let mut after_known = false;
-        messages
-            .iter()
-            .map(|message| {
-                let known = ledger.known.has(&message.event_id);
-                ledger.known.put(&message.event_id, ());
-                let turned_up = !known && after_known;
-                after_known |= known;
-                turned_up
+        for message in &older {
+            if let Some(owed) = ledger.owed.kept.get_mut(&message.event_id) {
+                owed.counts = self.weigh(message).is_ok();
+            }
+        }
+        (older, behind)
+    }
+
+    /// What would end a wait, is owed to the agent and is in neither of the two, oldest
+    /// first: its id, and that of the message behind it.
+    fn owed_behind(&self, read: &[Msg], older: &[Msg]) -> Vec<(String, String)> {
+        let ledger = lock_or_recover(&self.ledger);
+        let ids = ledger.owed.order.iter();
+        ids.filter(|id| !holds(read, id) && !holds(older, id))
+            .filter_map(|id| {
+                let owed = ledger.owed.kept.get(id).filter(|owed| owed.counts)?;
+                Some((id.clone(), owed.next.clone()?))
             })
             .collect()
     }
 
-    /// Whether any look at the room has shown a message yet.
-    fn ever_looked(&self) -> bool {
-        !lock_or_recover(&self.ledger).known.kept.is_empty()
+    /// What is `behind` and still owed is a gap from now on, for the agent to read: the
+    /// wait that should have handed it over is at its end.
+    fn give_up(&self, behind: Vec<(String, String)>) {
+        let mut ledger = lock_or_recover(&self.ledger);
+        let mut gaps: Vec<Gap> = Vec::new();
+        for (id, next) in behind {
+            if !ledger.owed.has(&id) {
+                continue;
+            }
+            ledger.owed.take(&id);
+            match gaps.last_mut() {
+                Some(gap) if gap.before == id => {
+                    gap.before = next;
+                    gap.owed.push(id);
+                }
+                _ => gaps.push(Gap {
+                    before: next,
+                    owed: vec![id],
+                    followed: false,
+                }),
+            }
+        }
+        for gap in gaps {
+            ledger.open(gap);
+        }
     }
 
-    /// Which of `messages` a look at the room has shown before.
-    fn known(&self, messages: &[Msg]) -> Vec<bool> {
+    /// How many messages would end a wait that the agent has not been shown.
+    fn still_owed(&self) -> usize {
+        let ledger = lock_or_recover(&self.ledger);
+        ledger.owed.kept.values().filter(|owed| owed.counts).count()
+    }
+
+    /// Where the newest of `messages` that a look has shown before stands.
+    fn newest_known(&self, messages: &[Msg]) -> Option<usize> {
         let ledger = lock_or_recover(&self.ledger);
         messages
             .iter()
-            .map(|message| ledger.known.has(&message.event_id))
-            .collect()
+            .rposition(|message| ledger.known.has(&message.event_id))
+    }
+
+    /// Whether something may have come between what looks have shown so far and
+    /// `messages`, the room's newest: something is known, and none of these.
+    fn passed_over(&self, messages: &[Msg]) -> bool {
+        self.newest_known(messages).is_none()
+            && !lock_or_recover(&self.ledger).known.kept.is_empty()
+    }
+
+    /// A look at the room showed `messages` (its newest, oldest first): they are
+    /// known from now on. If they do not reach back to what was known before, there is
+    /// a gap.
+    fn look(&self, messages: &[Msg]) -> Look {
+        let mut ledger = lock_or_recover(&self.ledger);
+        let ever_before = !ledger.known.kept.is_empty();
+        let none_known = !messages
+            .iter()
+            .any(|message| ledger.known.has(&message.event_id));
+        if ever_before
+            && none_known
+            && let Some(oldest) = messages.first()
+        {
+            ledger.open(Gap {
+                before: oldest.event_id.clone(),
+                owed: Vec::new(),
+                followed: false,
+            });
+            // What was the room's last message until now stands before all of these.
+            for owed in ledger.owed.kept.values_mut() {
+                owed.next.get_or_insert_with(|| oldest.event_id.clone());
+            }
+        }
+        let mut after_known = ever_before && none_known;
+        let mut came_since = Vec::with_capacity(messages.len());
+        for (at, message) in messages.iter().enumerate() {
+            let known = ledger.known.has(&message.event_id);
+            ledger.known.put(&message.event_id, ());
+            after_known |= known;
+            came_since.push(!known && after_known);
+            if let Some(owed) = ledger.owed.kept.get_mut(&message.event_id) {
+                owed.counts = self.weigh(message).is_ok();
+                if owed.next.is_none() {
+                    owed.next = messages.get(at + 1).map(|next| next.event_id.clone());
+                }
+            }
+        }
+        Look {
+            ever_before,
+            came_since,
+            blank: ever_before && messages.is_empty(),
+        }
+    }
+
+    /// The room showed `message`: it is known.
+    fn know(&self, message: &Msg) {
+        lock_or_recover(&self.ledger)
+            .known
+            .put(&message.event_id, ());
+    }
+
+    /// The agent was shown `page`, the messages before `before`. A gap that this leads
+    /// into ends where the page begins from now on, and is closed when the page reaches
+    /// its other end, or the room's start. Returns where one is still open.
+    fn read_back(&self, before: &str, page: &[Msg]) -> Option<String> {
+        let mut ledger = lock_or_recover(&self.ledger);
+        let Ledger { known, gaps, .. } = &mut *ledger;
+        let mut open = None;
+        gaps.retain_mut(|gap| {
+            let near = if gap.before == before {
+                Some(page.len())
+            } else {
+                page.iter().position(|m| m.event_id == gap.before)
+            };
+            let Some(shown) = near.and_then(|near| page.get(..near)) else {
+                return true;
+            };
+            let Some(oldest) = shown.first() else {
+                // The page begins right behind the gap, or there is no page any more.
+                return !page.is_empty();
+            };
+            if shown.iter().any(|m| gap.ends_at(&m.event_id, known)) {
+                return false;
+            }
+            gap.before.clone_from(&oldest.event_id);
+            gap.followed = true;
+            open = Some(oldest.event_id.clone());
+            true
+        });
+        open
+    }
+
+    /// Says in the answer of a tool that a part of the room was not looked at, if there
+    /// is one: what the agent has not been shown and would not be told of otherwise.
+    /// `open`: where the page that is answered with left one open. `blank`: the room
+    /// could not be loaded.
+    fn tell_gap(&self, answer: &mut Value, open: Option<String>, blank: bool) {
+        let before = open.or_else(|| {
+            let ledger = lock_or_recover(&self.ledger);
+            let newest = ledger.gaps.iter().rev().find(|gap| !gap.followed);
+            newest.map(|gap| gap.before.clone())
+        });
+        if blank || before.is_some() {
+            answer["gap"] = true.into();
+        }
+        if let Some(before) = before {
+            answer["gap_before_event_id"] = before.into();
+        }
     }
 
     /// Whether `message`, wherever it stands, is news: handed over saying something
@@ -1017,18 +1321,32 @@ impl Server {
             || (ledger.owed.has(&message.event_id) && self.weigh(message).is_ok())
     }
 
-    /// Whether the agent has `message` saying what it says now.
+    /// Whether the agent has `message` saying what it says now, or was told that it was
+    /// left out.
     fn has_as_it_is(&self, message: &Msg) -> bool {
         let ledger = lock_or_recover(&self.ledger);
-        ledger.handed.has(&message.event_id) && !ledger.changed(message)
+        ledger.left_out.has(&message.event_id)
+            || (ledger.handed.has(&message.event_id) && !ledger.changed(message))
     }
 
-    /// The agent is owed this message: it is news until it is handed over.
-    fn owe(&self, message: &Msg) {
+    /// The agent is owed this message, which stands before `next`: it is news until it is
+    /// handed over.
+    fn owe(&self, message: &Msg, next: Option<&Msg>) {
+        let counts = self.weigh(message).is_ok();
         let mut ledger = lock_or_recover(&self.ledger);
-        if !ledger.handed.has(&message.event_id) {
-            ledger.owed.put(&message.event_id, ());
+        if ledger.handed.has(&message.event_id) || ledger.left_out.has(&message.event_id) {
+            return;
         }
+        let known = ledger.owed.kept.get_mut(&message.event_id);
+        let next = next
+            .map(|next| next.event_id.clone())
+            .or_else(|| known.and_then(|owed| owed.next.take()));
+        ledger.owed.put(&message.event_id, Owed { counts, next });
+    }
+
+    /// `message` says something now that is no news to anyone: nothing of it is owed.
+    fn settle(&self, message: &Msg) {
+        lock_or_recover(&self.ledger).owed.take(&message.event_id);
     }
 
     /// The messages `ids` are not owed any more: a wait left them out of a long
@@ -1037,6 +1355,7 @@ impl Server {
         let mut ledger = lock_or_recover(&self.ledger);
         for id in ids {
             ledger.owed.take(id);
+            ledger.left_out.put(id, ());
         }
     }
 
@@ -1047,7 +1366,14 @@ impl Server {
         let mut ledger = lock_or_recover(&self.ledger);
         match ledger.handed.kept.get_mut(&message.event_id) {
             Some(said) => *said = said_by(message),
-            None => ledger.owed.put(&message.event_id, ()),
+            None => {
+                let known = ledger.owed.kept.get_mut(&message.event_id);
+                let owed = Owed {
+                    counts: false,
+                    next: known.and_then(|owed| owed.next.take()),
+                };
+                ledger.owed.put(&message.event_id, owed);
+            }
         }
     }
 
@@ -1312,7 +1638,8 @@ impl Server {
     /// The messages before one that the agent names. They are shown, and that is all:
     /// what a wait takes for new is told by what is known of the room's end, without
     /// holes (see [`Ledger`]), and an older page would be such a hole's far side.
-    /// Whatever of it is owed to the agent stays owed.
+    /// Whatever of it is owed to the agent stays owed. Only a gap that it leads through
+    /// is noted as read.
     async fn older_messages(&self, before: &str, limit: usize) -> Result<Value, String> {
         let (room_id, messages) = Conn::open(&self.config.socket)
             .await
@@ -1321,7 +1648,10 @@ impl Server {
             .await
             .map_err(|err| self.told(err))?;
         self.pin(&room_id);
-        Ok(json!({ "messages": self.all_shown(&messages) }))
+        let open = self.read_back(before, &messages);
+        let mut answer = json!({ "messages": self.all_shown(&messages) });
+        self.tell_gap(&mut answer, open, false);
+        Ok(answer)
     }
 
     async fn read_messages(&self, arguments: &Map<String, Value>) -> Result<Value, String> {
@@ -1341,19 +1671,14 @@ impl Server {
         if let Some(before) = optional_event(arguments, "before_event_id")? {
             return self.older_messages(before, limit).await;
         }
-        let (room_id, messages) = Conn::open(&self.config.socket)
-            .await
-            .map_err(|err| self.told(err))?
-            // All a look takes, whatever is asked for: what is known of the room
-            // has no holes then (see `Ledger`).
-            .read(&self.room(), proto::READ_MAX)
+        // All a look takes, whatever is asked for: what is known of the room has no
+        // holes then (see `Ledger`).
+        let (room_id, messages) = self
+            .newest(Instant::now() + CATCH_UP)
             .await
             .map_err(|err| self.told(err))?;
         self.pin(&room_id);
-        let ever_looked = self.ever_looked();
-        let was_known = self.known(&messages);
-        let none_known = !was_known.iter().any(|known| *known);
-        let turned_up = self.look(&messages);
+        let look = self.look(&messages);
         let shown_from = messages.len().saturating_sub(limit);
         // Where the room had been seen up to, among what was read.
         let seen = self.seen();
@@ -1367,15 +1692,13 @@ impl Server {
         for (at, message) in messages.iter().enumerate().take(shown_from) {
             let unseen = match (&seen, seen_at) {
                 (None, _) => false,
-                (Some(_), Some(seen_at)) => at > seen_at || turned_up[at],
-                // The point is not among what was read (see `wait_for_message`):
-                // so much came since that none of it is known, or the point is
-                // gone and only what stands after a known message came since. And
-                // if no look has ever shown anything, this is what the room held.
-                (Some(_), None) => ever_looked && !was_known[at] && (turned_up[at] || none_known),
+                (Some(_), Some(seen_at)) => at > seen_at || look.came_since[at],
+                // The point is not among what was read (see `wait_part`): so much
+                // came since, or the point is gone.
+                (Some(_), None) => look.came_since[at],
             };
             match self.weigh(message) {
-                Ok(()) if unseen => self.owe(message),
+                Ok(()) if unseen => self.owe(message, messages.get(at + 1)),
                 // (Not what the room held before the agent looked at it for the
                 // first time: a wait takes that for seen, too.)
                 Err(Some(_)) if unseen => self.doubt(message),
@@ -1388,7 +1711,13 @@ impl Server {
         if let Some(newest) = messages.last() {
             self.set_seen(Anchor::After(newest.event_id.clone()));
         }
-        Ok(json!({ "messages": self.all_shown(messages) }))
+        let mut answer = json!({ "messages": self.all_shown(messages) });
+        let owed = self.still_owed();
+        if owed > 0 {
+            answer["earlier_messages_not_shown"] = owed.into();
+        }
+        self.tell_gap(&mut answer, None, look.blank);
+        Ok(answer)
     }
 
     async fn wait_for_message(
@@ -1424,6 +1753,10 @@ impl Server {
         // that ends while `serve` is gone says so, not that nothing came. (Every part
         // sets it.)
         let mut failing: Option<String>;
+        // Whether the room could be loaded when it was looked at last, and what could
+        // not be read again then.
+        let mut blank = false;
+        let mut behind: Vec<(String, String)> = Vec::new();
         loop {
             let part = (Instant::now() + self.relook).min(deadline);
             let looked = self.wait_part(after, first, part, deadline, seconds, progress);
@@ -1433,7 +1766,9 @@ impl Server {
                 match tokio::time::timeout_at(deadline + PART_SETUP, looked).await {
                     Ok(Ok(part)) => {
                         failing = None;
-                        part
+                        blank = part.blank;
+                        behind = part.behind;
+                        (part.found, part.doubted)
                     }
                     // Before the room was looked at there is nothing to wait on, and
                     // what cannot get better (the room is not the account's) does not
@@ -1475,37 +1810,38 @@ impl Server {
         // counted as left out.
         doubted.retain(|id| !found.iter().any(|message| message.event_id == *id));
 
+        // A long backlog is not poured out at once: `read_messages` has the rest.
+        let earlier = found.len().saturating_sub(WAIT_MESSAGES);
         let mut answer = if found.is_empty() {
             json!({ "status": "nothing new", "messages": [] })
         } else {
-            // A long backlog is not poured out at once: `read_messages` has the rest.
             // What is left out counts as seen, also what was owed (it would come
             // with the next wait, after what is handed over now).
-            let earlier = found.len().saturating_sub(WAIT_MESSAGES);
             let left_out: Vec<String> = found
                 .drain(..earlier)
                 .map(|message| message.event_id)
                 .collect();
             self.release(&left_out);
             self.hand(&found);
-            let mut woken = json!({ "status": "new", "messages": self.all_shown(&found) });
-            if earlier > 0 {
-                woken["earlier_messages_not_shown"] = earlier.into();
-            }
-            woken
+            json!({ "status": "new", "messages": self.all_shown(&found) })
         };
+        self.give_up(behind);
+        // And what a call that says itself from where has not been given.
+        let earlier = earlier + self.still_owed();
+        if earlier > 0 {
+            answer["earlier_messages_not_shown"] = earlier.into();
+        }
         // So that nobody wonders why an answer is not taken: a count, no text.
         if !doubted.is_empty() {
             answer["untrusted_from_user"] = doubted.len().into();
         }
+        self.tell_gap(&mut answer, None, blank);
         Ok(answer)
     }
 
     /// One part of a wait: looks at the room and listens until `part` is over, or
     /// longer (until `deadline` at most) while something found waits for a key.
-    /// Returns what ends the wait, in the room's order, and what names the
-    /// configured user as its sender without counting as theirs (by id, with the
-    /// reason). `first` is false for the later parts of one call.
+    /// `first` is false for the later parts of one call.
     async fn wait_part(
         &self,
         after: Option<&String>,
@@ -1514,7 +1850,7 @@ impl Server {
         deadline: Instant,
         seconds: u64,
         progress: &Progress,
-    ) -> Result<(Vec<Msg>, Vec<(String, String)>), Broken> {
+    ) -> Result<Part, Broken> {
         // Listening comes first, so that nothing is missed between looking at what
         // is there and waiting for more.
         let mut listener = Conn::open(&self.config.socket)
@@ -1524,12 +1860,35 @@ impl Server {
             .await
             .map_err(|err| self.broken(err))?;
         self.pin(listener.room_id());
-        let (_, latest) = Conn::open(&self.config.socket)
-            .await
-            .map_err(|err| self.broken(err))?
-            .read(listener.room_id(), proto::READ_MAX)
-            .await
-            .map_err(|err| self.broken(err))?;
+        // (Well before this part would be cut off for taking too long.)
+        let until = (Instant::now() + CATCH_UP).min(deadline + PART_SETUP / 2);
+        let (room_id, read) = self.newest(until).await.map_err(|err| self.broken(err))?;
+        // So much came during the wait that the point the call named is no longer
+        // among what is read: from here on it is as if none was named.
+        let after = after.filter(|after| first || holds(&read, after));
+        // (Said before the look counts: a call that is refused has shown nothing.)
+        if after.is_some_and(|after| !holds(&read, after)) {
+            return Err(Broken {
+                told: format!(
+                    "\"after_event_id\" is not among the latest {} messages of the room; \
+                     call read_messages and use an event_id from there",
+                    proto::READ_MAX
+                ),
+                lasting: true,
+                looked: true,
+            });
+        }
+        let (older, behind) = match after {
+            // A call that says itself from where is given nothing from before that.
+            Some(_) => (Vec::new(), Vec::new()),
+            None => self.owed_from_before(&room_id, &read, until).await,
+        };
+        let seen = self.seen();
+        // (From here on nothing is waited for until all that was read is sorted: what a
+        // look has shown is not news to the next one.)
+        let mut look = self.look(&read);
+        look.came_since.splice(0..0, older.iter().map(|_| false));
+        let latest = [older, read].concat();
 
         // Where a message stands in the room: what was read, in its order, and
         // behind it what is heard that was not read, as it comes.
@@ -1543,26 +1902,16 @@ impl Server {
                     Some(latest.len() + behind)
                 })
         };
-        // So much came during the wait that the point the call named is no longer
-        // among what is read: from here on it is as if none was named.
-        let after = after.filter(|after| first || place(after, &heard).is_some());
-        let seen = self.seen();
-        // Which of what was read is known already, and which turned up among it.
-        let ever_looked = self.ever_looked();
-        let was_known = self.known(&latest);
-        let none_known = !was_known.iter().any(|known| *known);
-        let turned_up = self.look(&latest);
         // Up to where the room has been seen: `None` for before all that was read.
         let seen_at = match &seen {
             Some(Anchor::After(id)) => place(id, &heard),
             // Looked at for the first time: what is there now is not news.
             None => latest.len().checked_sub(1),
         };
-        // The point is not among what was read. So much came since that it is
-        // further back: then none of what was read is known, and all of it is news.
-        // Or it is gone for another reason (its sender is ignored now, and older
-        // messages took the place of theirs): then only what stands after a known
-        // message and is not known is news.
+        // The point is not among what was read. So much came since that it is further
+        // back, or it is gone for another reason (its sender is ignored now, and older
+        // messages took the place of theirs): only what came since the last look is
+        // news.
         let lost = seen.is_some() && seen_at.is_none() && after.is_none();
         // A room that has shown nothing yet is listened to in one piece: a new look
         // would take what came meanwhile for what the room held before, and there
@@ -1579,24 +1928,12 @@ impl Server {
         }
 
         let start = match after {
-            Some(after) => match place(after, &heard) {
-                Some(at) => at + 1,
-                None => {
-                    return Err(Broken {
-                        told: format!(
-                            "\"after_event_id\" is not among the latest {} messages of \
-                             the room; call read_messages and use an event_id from there",
-                            proto::READ_MAX
-                        ),
-                        lasting: true,
-                        looked: true,
-                    });
-                }
-            },
+            // (It is among them, see above.)
+            Some(after) => place(after, &heard).map_or(latest.len(), |at| at + 1),
             // No look has ever shown anything (the first one failed, and the point
             // is the question sent, which is not here yet): what is read now is
             // what the room held before, as on a first look.
-            None if lost && !ever_looked => latest.len(),
+            None if lost && !look.ever_before => latest.len(),
             None => seen_at.map_or(0, |at| at + 1),
         };
 
@@ -1610,48 +1947,37 @@ impl Server {
             found.retain(|known| known.event_id != message.event_id);
             doubted.retain(|(known, _)| *known != message.event_id);
             match self.weigh(&message) {
-                Ok(()) => {
-                    // When the point is lost, what was read is known from now on
-                    // (`look`), and a later look cannot tell this from what was there
-                    // before. Owed, it is handed over by the next wait should this one
-                    // end first (cancelled, or out of time for this part); a wait that
-                    // ends hands over or leaves out all it found.
-                    if lost {
-                        self.owe(&message);
-                    }
-                    found.push(message);
-                }
+                Ok(()) => found.push(message),
                 Err(Some(why)) => {
                     // At once, not at the end: a wait may be cancelled.
                     self.doubt(&message);
                     doubted.push((message.event_id, why));
                 }
-                Err(None) => {}
+                Err(None) => self.settle(&message),
             }
         };
         for (at, message) in latest.iter().enumerate() {
+            // What came since the room was seen (an answer missed in a gap of the sync
+            // and loaded now, too) is owed from here on, until it is handed over or
+            // left out. It is known now, so a later look could not tell that it is
+            // news; and this wait can be cancelled, or called with a point of its own
+            // that this stands before.
+            let unseen = seen.is_some()
+                && (look.came_since[at] || seen_at.is_some_and(|seen_at| at > seen_at));
+            if unseen && !matches!(self.weigh(message), Err(None)) {
+                self.owe(message, latest.get(at + 1));
+            }
             // From where the room has been seen.
             // (Not what the agent has as it is, should the point not have moved
             // on with it; a call that names its own point is given all after it.)
             let fresh = at >= start
-                && (!lost || (!was_known[at] && (turned_up[at] || none_known)))
+                && (!lost || look.came_since[at])
                 && (after.is_some() || !self.has_as_it_is(message));
             if fresh {
                 sort_in(message.clone(), &mut found, &mut doubted);
                 continue;
             }
-            // Before that: what was not there when the room was looked at (an
-            // answer missed in a gap of the sync, loaded now) is owed from here on,
-            // until it is handed over. Also when the call says itself from where:
-            // a later call that does not hands it over.
-            if seen.is_some()
-                && at < start
-                && turned_up[at]
-                && !matches!(self.weigh(message), Err(None))
-            {
-                self.owe(message);
-            }
-            // And what is owed or changed is news, unless the call says itself
+            // Before that, what is owed or changed is news, unless the call says itself
             // from where.
             if after.is_some() || seen.is_none() {
                 continue;
@@ -1683,10 +2009,18 @@ impl Server {
             tokio::select! {
                 next = listener.next_told() => {
                     // The room was looked at: there is something to wait on.
-                    let (message, changed) = next.map_err(|err| Broken {
+                    let told = next.map_err(|err| Broken {
                         looked: true,
                         ..self.broken(err)
                     })?;
+                    let (message, changed) = match told {
+                        Told::New(message) => (message, false),
+                        Told::Changed(message) => (message, true),
+                        // What comes next is not to be told before what is missing:
+                        // the next look, by the next part or the next wait, has both
+                        // in their order.
+                        Told::Gap => break,
+                    };
                     let at = place(&message.event_id, &heard);
                     // Without a place, and told because it changed (`serve` had it
                     // before), or owed or handed over before: not at the room's end,
@@ -1696,11 +2030,15 @@ impl Server {
                     let old = at.is_none() && (changed || self.reopened(&message));
                     if at.is_none() && !old {
                         heard.push(message.event_id.clone());
-                    }
-                    // (Not what is from further back: what is known has no holes,
-                    // and what stands between it and what was read is not known.)
-                    if !old {
-                        self.look(std::slice::from_ref(&message));
+                        // The first thing the room has ever shown: nothing before it
+                        // could be missed, and what comes after it is news to any look.
+                        if !look.ever_before && latest.is_empty() && self.seen().is_none() {
+                            self.know(&message);
+                            if self.weigh(&message).is_ok() {
+                                self.owe(&message, None);
+                            }
+                            self.set_seen(Anchor::After(message.event_id.clone()));
+                        }
                     }
                     // What stands before where the room has been seen is told
                     // again by `serve` when it changes, and for less (a sender
@@ -1743,7 +2081,12 @@ impl Server {
             self.set_seen(Anchor::After(id.clone()));
         }
 
-        Ok((found, doubted))
+        Ok(Part {
+            found,
+            doubted,
+            blank: look.blank,
+            behind,
+        })
     }
 }
 
@@ -1783,6 +2126,11 @@ impl Progress {
         .to_string();
         let _ = self.out.send(line).await;
     }
+}
+
+/// Whether the message `id` is among `messages`.
+fn holds(messages: &[Msg], id: &str) -> bool {
+    messages.iter().any(|message| message.event_id == id)
 }
 
 /// Refuses arguments that are not the tool's own: above all a room, which no tool

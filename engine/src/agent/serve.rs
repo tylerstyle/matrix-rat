@@ -246,6 +246,8 @@ pub enum News {
     Message(Box<Msg>),
     /// It was there before, and has changed.
     Changed(Box<Msg>),
+    /// Something may be missing before the next message.
+    Gap,
     End(Refusal),
 }
 
@@ -410,11 +412,15 @@ impl Seen {
     /// `true`). A message that was not known but stands before one that was is not
     /// news: it is history that was loaded meanwhile (a `read` that asked for more
     /// than was there), older than what has been told already.
-    fn sift(&mut self, messages: Vec<Msg>) -> Vec<(Msg, bool)> {
+    ///
+    /// Also says whether something may be missing between what was known and these: none
+    /// of them was, so more may have come than the worker tells at once.
+    fn sift(&mut self, messages: Vec<Msg>) -> (Vec<(Msg, bool)>, bool) {
         let newest_known = messages
             .iter()
             .rposition(|message| self.marks.contains_key(&message.event_id));
-        messages
+        let gap = newest_known.is_none() && !self.marks.is_empty() && !messages.is_empty();
+        let news = messages
             .into_iter()
             .enumerate()
             .filter_map(|(at, message)| {
@@ -423,7 +429,8 @@ impl Seen {
                 let news = differs && (known || newest_known.is_none_or(|newest| at > newest));
                 news.then_some((message, known))
             })
-            .collect()
+            .collect();
+        (news, gap)
     }
 }
 
@@ -481,26 +488,31 @@ impl Watch {
         }
     }
 
-    /// Hands `message` to every listener that has room for it, as one that `changed`
-    /// or as new. One that has no room has not been reading for [`Limits::backlog`]
-    /// messages and is dropped: its connection sees the channel close.
+    /// Hands `message` to every listener, as one that `changed` or as new.
     fn tell(&mut self, message: &Msg, changed: bool) {
-        self.listeners.retain(|listener| {
+        self.tell_all(|| {
             let message = Box::new(message.clone());
-            let news = if changed {
+            if changed {
                 News::Changed(message)
             } else {
                 News::Message(message)
-            };
-            match listener.try_send(news) {
+            }
+        });
+    }
+
+    /// Hands what `news` makes to every listener that has room for it. One that has no
+    /// room has not been reading for [`Limits::backlog`] messages and is dropped: its
+    /// connection sees the channel close.
+    fn tell_all(&mut self, news: impl Fn() -> News) {
+        self.listeners
+            .retain(|listener| match listener.try_send(news()) {
                 Ok(()) => true,
                 Err(mpsc::error::TrySendError::Full(_)) => {
                     tracing::warn!("agent: a listener that did not keep up was dropped");
                     false
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => false,
-            }
-        });
+            });
     }
 
     fn end(self, refusal: &Refusal) {
@@ -959,13 +971,16 @@ impl Hub {
                     return;
                 };
                 watch.told = true;
-                let news = watch.seen.sift(messages);
+                let (news, gap) = watch.seen.sift(messages);
                 if !watch.baseline {
                     // What was there before anyone listened is not news.
                     if caught_up {
                         watch.begin(&room_id, backlog);
                     }
                     return;
+                }
+                if gap {
+                    watch.tell_all(|| News::Gap);
                 }
                 for (message, changed) in &news {
                     watch.tell(message, *changed);
@@ -1952,6 +1967,11 @@ async fn stream<R, W>(
                 }
                 Some(News::Changed(message)) => {
                     if !say(writer, &proto::changed_line(&message), limits).await {
+                        return;
+                    }
+                }
+                Some(News::Gap) => {
+                    if !say(writer, &proto::gap_line(), limits).await {
                         return;
                     }
                 }

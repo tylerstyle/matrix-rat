@@ -235,7 +235,7 @@ impl Conn {
             .into_iter()
             .filter_map(|item| match item {
                 Item::Room(room) => Some(room),
-                Item::Message(_) | Item::Changed(_) | Item::End(_) => None,
+                Item::Message(_) | Item::Changed(_) | Item::Gap | Item::End(_) => None,
             })
             .collect())
     }
@@ -379,7 +379,7 @@ impl Conn {
             .into_iter()
             .filter_map(|item| match item {
                 Item::Message(message) => Some(*message),
-                Item::Changed(_) | Item::Room(_) | Item::End(_) => None,
+                Item::Changed(_) | Item::Gap | Item::Room(_) | Item::End(_) => None,
             })
             .collect();
         Ok((room_id, messages))
@@ -621,6 +621,18 @@ pub async fn give(
     }
 }
 
+/// What a [`Listener`] is told.
+#[derive(PartialEq, Eq, Debug)]
+pub enum Told {
+    /// New at the room's end (or changed, and `serve` is of a version that does not
+    /// say).
+    New(Msg),
+    /// There before, and told again because it changed.
+    Changed(Msg),
+    /// So much came at once that something may be missing before what is told next.
+    Gap,
+}
+
 /// A room being listened to.
 pub struct Listener {
     conn: Conn,
@@ -636,18 +648,22 @@ impl Listener {
     /// An error is the end of the stream. May be dropped while waiting and called
     /// again.
     pub async fn next(&mut self) -> Result<Msg, ClientError> {
-        self.next_told().await.map(|(message, _)| message)
+        loop {
+            match self.next_told().await? {
+                Told::New(message) | Told::Changed(message) => return Ok(message),
+                Told::Gap => {}
+            }
+        }
     }
 
-    /// [`Self::next`], and whether the message was there before and is told again
-    /// because it changed (`false`: it is new at the room's end, or `serve` is of a
-    /// version that does not say).
-    pub async fn next_told(&mut self) -> Result<(Msg, bool), ClientError> {
+    /// [`Self::next`], with what else there is to know of it.
+    pub async fn next_told(&mut self) -> Result<Told, ClientError> {
         loop {
             let line = self.conn.line(None).await?;
             match proto::parse_item(&line) {
-                Some(Item::Message(message)) => return Ok((*message, false)),
-                Some(Item::Changed(message)) => return Ok((*message, true)),
+                Some(Item::Message(message)) => return Ok(Told::New(*message)),
+                Some(Item::Changed(message)) => return Ok(Told::Changed(*message)),
+                Some(Item::Gap) => return Ok(Told::Gap),
                 Some(Item::End(refusal)) => return Err(ClientError::Refused(refusal)),
                 // A line of a kind a newer `serve` may send.
                 _ => {}

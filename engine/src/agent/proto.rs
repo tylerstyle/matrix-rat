@@ -1039,6 +1039,13 @@ pub fn changed_line(message: &Msg) -> String {
     json!({ "message": message, "changed": true }).to_string()
 }
 
+/// So much came at once that a `listen` is not told all of it: what follows is the
+/// newest, and before it something may be missing. A line of its own: a client that
+/// does not know it passes over it.
+pub fn gap_line() -> String {
+    json!({ "gap": true }).to_string()
+}
+
 // ----- the lines a client reads ---------------------------------------------------------
 
 /// A header line: its fields if it says `"ok":true`, the refusal if it says
@@ -1069,6 +1076,8 @@ pub enum Item {
     Message(Box<Msg>),
     /// A message that was there before, told again by a `listen` because it changed.
     Changed(Box<Msg>),
+    /// Something may be missing before the next message of a `listen`.
+    Gap,
     Room(RoomInfo),
     /// The stream has to end.
     End(Refusal),
@@ -1095,6 +1104,9 @@ pub fn parse_item(line: &str) -> Option<Item> {
                 Item::Message(Box::new(message))
             }
         });
+    }
+    if object.get("gap").and_then(Value::as_bool) == Some(true) {
+        return Some(Item::Gap);
     }
     let room = object.remove("room")?;
     serde_json::from_value(room).ok().map(Item::Room)
@@ -2098,6 +2110,10 @@ mod tests {
             r#"{"message":{"event_id":"$e","sender":"@a:b","sender_name":"a","timestamp_ms":1,"kind":"text","body":"x","edited":false,"own":false},"changed":"yes"}"#,
         ] {
             assert!(matches!(parse_item(line), Some(Item::Message(_))), "{line}");
+        }
+        assert!(matches!(parse_item(&gap_line()), Some(Item::Gap)));
+        for line in [r#"{"gap":false}"#, r#"{"gap":1}"#, "{}"] {
+            assert!(parse_item(line).is_none(), "{line}");
         }
         // A message of a `serve` that does not judge yet is not verified.
         let old = r#"{"message":{"event_id":"$e","sender":"@a:b","sender_name":"a","timestamp_ms":1,"kind":"text","body":"x","edited":false,"own":false}}"#;

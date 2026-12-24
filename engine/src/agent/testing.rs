@@ -12,8 +12,8 @@ use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use super::proto::{MediaHint, Msg, Reaction};
 use super::serve::{Limits, Served};
 use crate::matrix::{
-    AgentCmd, AgentEvent, FileToSend, Found, HeldFile, MatrixCmd, MatrixEvent, MatrixHandle,
-    RoomCategory, RoomSummary,
+    AGENT_WATCH_TAIL, AgentCmd, AgentEvent, FileToSend, Found, HeldFile, MatrixCmd, MatrixEvent,
+    MatrixHandle, RoomCategory, RoomSummary,
 };
 
 /// A fresh folder for one test, removed at its end. Its path is short: a socket's
@@ -271,8 +271,13 @@ struct State {
     sent: Vec<String>,
     /// The rooms the worker was asked about.
     rooms: Vec<String>,
-    /// How many reads were answered.
+    /// How many reads were answered, and how many pages before a message.
     reads: usize,
+    pages: usize,
+    /// No page before a message is to be had.
+    pages_fail: bool,
+    /// A read shows nothing: the room's messages cannot be loaded.
+    blank: bool,
     /// What the worker was asked that is not the agent channel's business.
     odd: Vec<String>,
     /// By the id of its message: what the sender calls a file, and its bytes.
@@ -340,6 +345,17 @@ impl World {
         let mut state = self.state.lock().unwrap();
         state.messages.push(message);
         tell_watched(&state, &self.fake.events);
+    }
+
+    /// So much is written while the sync was away that it comes in one piece: of that
+    /// the worker tells a watch the room's newest [`AGENT_WATCH_TAIL`] and no more.
+    pub fn post_at_once(&self, messages: impl IntoIterator<Item = Msg>) {
+        let mut state = self.state.lock().unwrap();
+        state.messages.extend(messages);
+        let from = state.messages.len().saturating_sub(AGENT_WATCH_TAIL);
+        if state.watched {
+            self.fake.watched(state.messages[from..].to_vec());
+        }
     }
 
     /// Older messages are loaded into the room, or one missed in a gap of the sync:
@@ -461,6 +477,21 @@ impl World {
     /// How many reads the worker has answered.
     pub fn reads(&self) -> usize {
         self.state.lock().unwrap().reads
+    }
+
+    /// How many pages before a message the worker was asked for.
+    pub fn pages(&self) -> usize {
+        self.state.lock().unwrap().pages
+    }
+
+    /// From now on no page before a message is to be had, or they are again.
+    pub fn fail_pages(&self, fail: bool) {
+        self.state.lock().unwrap().pages_fail = fail;
+    }
+
+    /// From now on a read shows no message, or it does again.
+    pub fn blank(&self, blank: bool) {
+        self.state.lock().unwrap().blank = blank;
     }
 
     /// Waits until the worker has answered `reads` reads in all. (A wait listens
@@ -611,6 +642,7 @@ async fn play(
             }
             AgentCmd::Read { request, limit, .. } => {
                 state.reads += 1;
+                let limit = if state.blank { 0 } else { limit };
                 let skip = state.messages.len().saturating_sub(limit);
                 tell(AgentEvent::Read {
                     request,
@@ -664,13 +696,17 @@ async fn play(
                 before,
                 limit,
                 ..
-            } => tell(AgentEvent::Read {
-                request,
-                result: match place(&state, &before) {
-                    Some(at) => Ok(state.messages[at.saturating_sub(limit)..at].to_vec()),
-                    None => Err(NO_MESSAGE.to_owned()),
-                },
-            }),
+            } => {
+                state.pages += 1;
+                tell(AgentEvent::Read {
+                    request,
+                    result: match place(&state, &before) {
+                        _ if state.pages_fail => Err("could not load older messages".to_owned()),
+                        Some(at) => Ok(state.messages[at.saturating_sub(limit)..at].to_vec()),
+                        None => Err(NO_MESSAGE.to_owned()),
+                    },
+                });
+            }
             AgentCmd::Edit {
                 request,
                 event_id,

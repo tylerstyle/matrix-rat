@@ -10,7 +10,7 @@ use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 use super::*;
-use crate::agent::client::{ClientError, Conn, Listener};
+use crate::agent::client::{ClientError, Conn, Listener, Told};
 use crate::agent::proto::Item;
 use crate::agent::testing::{
     ANN, BOT, Dir, EVE, Fake, OTHER_ROOM, ROOM, ROOM_NAME, World, doubted, message, own, picture,
@@ -1244,14 +1244,51 @@ async fn a_message_told_again_says_that_it_changed() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(told, (corrected.clone(), true));
+    assert_eq!(told, Told::Changed(corrected.clone()));
     let newer = message("$newer", ANN, "again");
     fake.watched(vec![old, corrected, newer.clone()]);
     let told = tokio::time::timeout(Duration::from_secs(10), listener.next_told())
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(told, (newer, false));
+    assert_eq!(told, Told::New(newer.clone()));
+    fake.stop().await;
+}
+
+/// The worker tells a room's newest messages, and none of them was there before: more
+/// may have come than that. A listener is told so, in a line of its own that a client
+/// which does not know it passes over.
+#[tokio::test]
+async fn a_listener_is_told_when_something_may_be_missing() {
+    let mut fake = Fake::ready("batch", quick()).await;
+    let listening = tokio::spawn({
+        let socket = fake.socket.clone();
+        async move { Conn::open(&socket).await.unwrap().listen(ROOM).await }
+    });
+    assert!(matches!(fake.asked().await, AgentCmd::Watch { .. }));
+    let first = message("$first", ANN, "hello");
+    fake.watched(vec![first.clone()]);
+    let mut listener = listening.await.unwrap().unwrap();
+    let mut told = async || {
+        tokio::time::timeout(Duration::from_secs(10), listener.next_told())
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let (one, two) = (message("$one", ANN, "1"), message("$two", ANN, "2"));
+    fake.watched(vec![first, one.clone()]);
+    assert_eq!(told().await, Told::New(one));
+    fake.watched(vec![two.clone()]);
+    assert_eq!(told().await, Told::Gap);
+    assert_eq!(told().await, Told::New(two.clone()));
+    let three = message("$three", ANN, "3");
+    fake.watched(vec![two, three.clone()]);
+    assert_eq!(told().await, Told::New(three));
+    // Who asks only for messages gets those.
+    let last = message("$last", ANN, "4");
+    fake.watched(vec![last.clone()]);
+    let next = tokio::time::timeout(Duration::from_secs(10), listener.next());
+    assert_eq!(next.await.unwrap().unwrap(), last);
     fake.stop().await;
 }
 
@@ -1289,7 +1326,8 @@ async fn a_listener_that_does_not_read_is_dropped_and_nothing_piles_up() {
         "{header}"
     );
 
-    // Far more than the socket and the backlog hold, and nobody reads.
+    // Far more than the socket and the backlog hold, and nobody reads. (Each comes without
+    // what was there before it, so that something may be missing before each.)
     let body = "x".repeat(16 * 1024);
     const FLOOD: usize = 1500;
     for n in 0..FLOOD {
@@ -1303,6 +1341,7 @@ async fn a_listener_that_does_not_read_is_dropped_and_nothing_piles_up() {
         match raw.hear().await {
             Read::Line(line) => match proto::parse_item(&line) {
                 Some(Item::Message(_)) => heard += 1,
+                Some(Item::Gap) => {}
                 Some(Item::End(refusal)) => assert_eq!(refusal.code, Code::TooSlow),
                 _ => panic!("neither a message nor the end: {} bytes", line.len()),
             },
@@ -2151,6 +2190,7 @@ async fn worker_crashed_and_eof_refuse_listeners_and_requests_with_stopping() {
             Some(News::End(refusal)) => assert_eq!(refusal.code, Code::Stopping),
             Some(News::Message(_)) => panic!("expected News::End(Code::Stopping), got Message"),
             Some(News::Changed(_)) => panic!("expected News::End(Code::Stopping), got Changed"),
+            Some(News::Gap) => panic!("expected News::End(Code::Stopping), got Gap"),
             None => panic!("expected News::End(Code::Stopping), got channel close"),
         }
     }

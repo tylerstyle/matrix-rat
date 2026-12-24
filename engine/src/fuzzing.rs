@@ -1321,7 +1321,7 @@ fn agent_lines(line: &str) {
     }
     match proto::parse_item(line) {
         Some(Item::End(refused)) => refusal(&refused),
-        Some(Item::Message(_) | Item::Changed(_) | Item::Room(_)) | None => {}
+        Some(Item::Message(_) | Item::Changed(_) | Item::Room(_) | Item::Gap) | None => {}
     }
 }
 

@@ -3440,14 +3440,524 @@ fn what_the_server_keeps_survives_a_call_that_panicked_holding_it() {
     server.hand(std::slice::from_ref(&said));
     assert!(server.has_as_it_is(&said));
     let owed = message("$owed", EVE, "later");
-    server.owe(&owed);
+    server.owe(&owed, None);
     assert!(server.reopened(&owed));
-    assert!(!server.ever_looked());
-    server.look(std::slice::from_ref(&owed));
-    assert!(server.ever_looked());
-    assert_eq!(server.known(std::slice::from_ref(&said)), [false]);
+    assert_eq!(server.still_owed(), 1);
+    assert!(!server.look(std::slice::from_ref(&owed)).ever_before);
+    assert!(server.look(std::slice::from_ref(&owed)).ever_before);
+    assert_eq!(server.newest_known(std::slice::from_ref(&said)), None);
     server.set_seen(Anchor::After("$said".into()));
     assert!(matches!(server.seen(), Some(Anchor::After(id)) if id == "$said"));
     server.pin(ROOM);
     assert_eq!(server.room(), ROOM);
+}
+
+/// So much of someone else's that one read does not reach past it: `count` messages.
+fn chatter(prefix: &str, count: usize) -> Vec<Msg> {
+    (0..count)
+        .map(|n| message(&format!("${prefix}{n}"), EVE, "chatter"))
+        .collect()
+}
+
+/// As much as a look reads in all, and one more.
+fn flood(prefix: &str) -> Vec<Msg> {
+    chatter(prefix, proto::READ_MAX * (1 + CATCH_UP_PAGES) + 1)
+}
+
+/// The user writes while nobody waits, and then others do, more than one read holds:
+/// what she wrote is handed over, once.
+#[tokio::test]
+async fn a_word_of_the_users_behind_more_than_one_read_is_handed_over() {
+    let world = World::start("mcp-flood", vec![message("$first", EVE, "hi")]).await;
+    let mut session = Session::start(world.socket(), Some(ANN));
+    session
+        .ok("send_message", json!({ "text": "shall I deploy?" }))
+        .await;
+    let nothing = session
+        .ok("wait_for_message", json!({ "timeout_seconds": 1 }))
+        .await;
+    assert_eq!(nothing, json!({ "status": "nothing new", "messages": [] }));
+    world.post(message("$stop", ANN, "stop, do not deploy"));
+    world.post_at_once(chatter("m", proto::READ_MAX + 50));
+    let woken = session
+        .ok("wait_for_message", json!({ "timeout_seconds": 5 }))
+        .await;
+    assert_eq!(ids(&woken), ["$stop"]);
+    assert!(woken.get("gap").is_none(), "all of it was looked at");
+    let nothing = session
+        .ok("wait_for_message", json!({ "timeout_seconds": 1 }))
+        .await;
+    assert_eq!(nothing, json!({ "status": "nothing new", "messages": [] }));
+    session.end().await;
+    world.stop().await;
+}
+
+/// The same when a read comes first: it shows what it was asked for, says that there
+/// is more, and the next wait hands that over.
+#[tokio::test]
+async fn a_read_says_what_it_does_not_show_and_the_next_wait_hands_it_over() {
+    for (name, since) in [("mcp-read-few", 30), ("mcp-read-flood", 150)] {
+        let world = World::start(name, vec![message("$first", EVE, "hi")]).await;
+        let mut session = Session::start(world.socket(), Some(ANN));
+        let read = session.ok("read_messages", json!({})).await;
+        assert!(read.get("earlier_messages_not_shown").is_none(), "{read}");
+        world.post(message("$stop", ANN, "stop, do not deploy"));
+        world.post_at_once(chatter("m", since));
+        for _ in 0..2 {
+            let read = session.ok("read_messages", json!({})).await;
+            assert_eq!(ids(&read).len(), proto::READ_DEFAULT, "{name}");
+            assert_eq!(read["earlier_messages_not_shown"], 1, "{name}");
+            assert!(read.get("gap").is_none(), "{name}");
+        }
+        let woken = session
+            .ok("wait_for_message", json!({ "timeout_seconds": 5 }))
+            .await;
+        assert_eq!(ids(&woken), ["$stop"], "{name}");
+        let read = session.ok("read_messages", json!({})).await;
+        assert!(read.get("earlier_messages_not_shown").is_none(), "{name}");
+        session.end().await;
+        world.stop().await;
+    }
+}
+
+/// More came than a look reads: every answer says so, until the agent has read back
+/// from the message that is named, page by page, to what was seen before.
+#[tokio::test]
+async fn a_part_of_the_room_that_no_look_reached_is_told_until_it_is_read() {
+    let world = World::start("mcp-gap", vec![message("$first", EVE, "hi")]).await;
+    let mut session = Session::start(world.socket(), Some(ANN));
+    session.ok("read_messages", json!({})).await;
+    world.post(message("$stop", ANN, "stop, do not deploy"));
+    world.post_at_once(chatter("far", proto::READ_MAX));
+    world.post_at_once(flood("m"));
+    let quick = json!({ "timeout_seconds": 1 });
+    let told = json!({
+        "status": "nothing new",
+        "messages": [],
+        "gap": true,
+        "gap_before_event_id": "$m1",
+    });
+    assert_eq!(session.ok("wait_for_message", quick.clone()).await, told);
+    assert_eq!(world.pages(), CATCH_UP_PAGES);
+    // The next one still does, though it reads nothing it does not know.
+    assert_eq!(session.ok("wait_for_message", quick.clone()).await, told);
+    assert_eq!(world.pages(), CATCH_UP_PAGES);
+    let read = session.ok("read_messages", json!({ "limit": 1 })).await;
+    assert_eq!(read["gap"], true);
+    assert_eq!(read["gap_before_event_id"], "$m1");
+    // Pages that do not reach it change nothing.
+    let near = session
+        .ok("read_messages", json!({ "before_event_id": "$m200" }))
+        .await;
+    assert_eq!(near["gap_before_event_id"], "$m1");
+
+    let page = session
+        .ok(
+            "read_messages",
+            json!({ "before_event_id": "$m1", "limit": 100 }),
+        )
+        .await;
+    assert_eq!(ids(&page).len(), 100);
+    assert_eq!(ids(&page)[0], "$far1");
+    assert_eq!(page["gap"], true);
+    assert_eq!(page["gap_before_event_id"], "$far1");
+    // The agent knows of it, and how far it goes back is for the agent to say.
+    let nothing = session.ok("wait_for_message", quick.clone()).await;
+    assert_eq!(nothing, json!({ "status": "nothing new", "messages": [] }));
+    let page = session
+        .ok("read_messages", json!({ "before_event_id": "$far1" }))
+        .await;
+    assert_eq!(ids(&page), ["$first", "$stop", "$far0"]);
+    assert_eq!(page["messages"][1]["from_user"], true);
+    assert!(page.get("gap").is_none(), "{page}");
+    session.end().await;
+    world.stop().await;
+}
+
+/// A page can reach over the place: the agent reads back from the oldest message it
+/// was shown, and not from the one that is named.
+#[tokio::test]
+async fn a_page_that_reaches_over_the_gap_closes_it() {
+    let world = World::start("mcp-gap-over", vec![message("$first", EVE, "hi")]).await;
+    let mut session = Session::start(world.socket(), Some(ANN));
+    session.ok("read_messages", json!({})).await;
+    world.post(message("$stop", ANN, "stop, do not deploy"));
+    world.post_at_once(flood("m"));
+    let read = session.ok("read_messages", json!({})).await;
+    assert_eq!(read["gap_before_event_id"], "$m1");
+    let page = session
+        .ok(
+            "read_messages",
+            json!({ "before_event_id": "$m50", "limit": 100 }),
+        )
+        .await;
+    assert_eq!(ids(&page)[..2], ["$first", "$stop"]);
+    assert!(page.get("gap").is_none(), "{page}");
+    let nothing = session
+        .ok("wait_for_message", json!({ "timeout_seconds": 1 }))
+        .await;
+    assert_eq!(nothing, json!({ "status": "nothing new", "messages": [] }));
+    session.end().await;
+    world.stop().await;
+}
+
+/// Two such places, the first of them never read: both are told, one after the other.
+#[tokio::test]
+async fn a_second_gap_does_not_hide_the_first() {
+    let world = World::start("mcp-gap-two", vec![message("$first", EVE, "hi")]).await;
+    let mut session = Session::start(world.socket(), Some(ANN));
+    session.ok("read_messages", json!({})).await;
+    world.post_at_once(flood("a"));
+    session.ok("read_messages", json!({})).await;
+    world.post_at_once(flood("b"));
+    let read = session.ok("read_messages", json!({})).await;
+    assert_eq!(read["gap_before_event_id"], "$b1");
+    let page = session
+        .ok("read_messages", json!({ "before_event_id": "$b1" }))
+        .await;
+    assert_eq!(page["gap_before_event_id"], "$a1");
+    let page = session
+        .ok("read_messages", json!({ "before_event_id": "$a1" }))
+        .await;
+    assert_eq!(ids(&page), ["$first", "$a0"]);
+    assert!(page.get("gap").is_none(), "{page}");
+    session.end().await;
+    world.stop().await;
+}
+
+/// The place is found by the first part of a wait. Its later parts read what is known
+/// by then, and the wait says it all the same; so does the next one if this one is
+/// cancelled.
+#[tokio::test]
+async fn a_gap_is_told_whichever_part_of_a_wait_found_it() {
+    let world = World::start("mcp-gap-parts", vec![message("$first", EVE, "hi")]).await;
+    let mut session =
+        Session::start_relooking(world.socket(), Some(ANN), Duration::from_millis(100));
+    session.ok("read_messages", json!({})).await;
+    world.post_at_once(flood("m"));
+    let id = begin_wait(&mut session, &world, json!({ "timeout_seconds": 600 })).await;
+    // Later parts have looked at the room, too.
+    world.until_reads(world.reads() + 3).await;
+    session
+        .say(json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": id }
+        }))
+        .await;
+    world.until_watched(false).await;
+    let nothing = session
+        .ok("wait_for_message", json!({ "timeout_seconds": 1 }))
+        .await;
+    assert_eq!(nothing["status"], "nothing new");
+    assert_eq!(nothing["gap"], true);
+    assert_eq!(nothing["gap_before_event_id"], "$m1");
+    // It stands beside what a wait finds as well.
+    world.post(message("$yes", ANN, "go on"));
+    let woken = session
+        .ok("wait_for_message", json!({ "timeout_seconds": 5 }))
+        .await;
+    assert_eq!(ids(&woken), ["$yes"]);
+    assert_eq!(woken["gap"], true);
+    session.end().await;
+    world.stop().await;
+}
+
+/// What a room held before the agent looked at it for the first time is no gap, and
+/// neither is what comes in a busy room of which every part is looked at.
+#[tokio::test]
+async fn a_first_look_and_a_busy_room_have_no_gap() {
+    for first in ["read_messages", "wait_for_message", "send_message"] {
+        let mut history = vec![message("$old", ANN, "an old stop")];
+        history.extend(flood("h"));
+        let world = World::start("mcp-gap-none", history).await;
+        let mut session = Session::start(world.socket(), Some(ANN));
+        let arguments = match first {
+            "read_messages" => json!({}),
+            "send_message" => json!({ "text": "shall I deploy?" }),
+            _ => json!({ "timeout_seconds": 1 }),
+        };
+        let answer = session.ok(first, arguments).await;
+        assert!(answer.get("gap").is_none(), "{first}: {answer}");
+        for round in 0..3 {
+            // The point the room was seen up to is long gone from what is read, and
+            // what is read still begins with something known. (What the agent has sent
+            // came since the first look, too.)
+            world.post_at_once(chatter(&format!("r{round}-"), proto::READ_MAX - 2));
+            let nothing = session
+                .ok("wait_for_message", json!({ "timeout_seconds": 1 }))
+                .await;
+            assert_eq!(
+                nothing,
+                json!({ "status": "nothing new", "messages": [] }),
+                "{first}, {round}"
+            );
+        }
+        assert_eq!(world.pages(), 0, "{first}: read back without a reason");
+        session.end().await;
+        world.stop().await;
+    }
+}
+
+/// So much comes in one piece while a wait listens that `serve` tells only the end of
+/// it: what was heard does not pass for all that came.
+#[tokio::test]
+async fn a_word_in_a_batch_that_a_listener_is_not_told_whole_is_found() {
+    for (name, more) in [
+        // As much as the listener is told; it may be dropped over it.
+        ("mcp-batch", proto::READ_MAX),
+        // Some of it is not told.
+        ("mcp-batch-more", proto::READ_MAX + 20),
+    ] {
+        let world = World::start(name, vec![message("$first", EVE, "hi")]).await;
+        let mut session =
+            Session::start_relooking(world.socket(), Some(ANN), Duration::from_millis(300));
+        session.ok("read_messages", json!({})).await;
+        let id = begin_wait(&mut session, &world, json!({ "timeout_seconds": 600 })).await;
+        let mut batch = vec![message("$stop", ANN, "stop, do not deploy")];
+        batch.extend(chatter("m", more));
+        world.post_at_once(batch);
+        let (failed, woken) = session.result(id).await;
+        assert!(!failed, "{woken}");
+        assert_eq!(ids(&woken), ["$stop"], "{name}");
+        assert!(woken.get("gap").is_none(), "{name}: {woken}");
+        session.end().await;
+        world.stop().await;
+    }
+}
+
+/// A call that names its own point says nothing of what stands before it, and a call
+/// that is refused for it has seen nothing: a later wait hands that over.
+#[tokio::test]
+async fn a_wait_from_a_named_message_does_not_swallow_what_stands_before_it() {
+    // Named: the agent's own question, sent after all that.
+    let world = World::start("mcp-after", vec![message("$first", EVE, "hi")]).await;
+    let mut session = Session::start(world.socket(), Some(ANN));
+    session.ok("read_messages", json!({})).await;
+    world.post(message("$stop", ANN, "stop, do not deploy"));
+    world.post_at_once(chatter("m", proto::READ_MAX));
+    let sent = session
+        .ok("send_message", json!({ "text": "shall I deploy?" }))
+        .await;
+    let nothing = session
+        .ok(
+            "wait_for_message",
+            json!({ "timeout_seconds": 1, "after_event_id": sent["event_id"] }),
+        )
+        .await;
+    assert_eq!(
+        nothing,
+        json!({ "status": "nothing new", "messages": [], "earlier_messages_not_shown": 1 })
+    );
+    let woken = session
+        .ok("wait_for_message", json!({ "timeout_seconds": 5 }))
+        .await;
+    assert_eq!(ids(&woken), ["$stop"]);
+
+    // The same with a gap: what was read of it is handed over, the rest is told.
+    world.post_at_once(chatter("far", 10));
+    world.post_at_once(flood("n"));
+    world.post(message("$wait", ANN, "wait"));
+    world.post_at_once(chatter("k", 50));
+    let sent = session
+        .ok("send_message", json!({ "text": "and now?" }))
+        .await;
+    let nothing = session
+        .ok(
+            "wait_for_message",
+            json!({ "timeout_seconds": 1, "after_event_id": sent["event_id"] }),
+        )
+        .await;
+    assert_eq!(nothing["status"], "nothing new");
+    assert_eq!(nothing["gap"], true);
+    let woken = session
+        .ok("wait_for_message", json!({ "timeout_seconds": 5 }))
+        .await;
+    assert_eq!(ids(&woken), ["$wait"]);
+
+    // A message that is not in the room.
+    world.post(message("$last", ANN, "stop it now"));
+    world.post_at_once(chatter("l", proto::READ_MAX));
+    session
+        .refused(
+            "wait_for_message",
+            json!({ "timeout_seconds": 1, "after_event_id": "$invented" }),
+        )
+        .await;
+    let woken = session
+        .ok("wait_for_message", json!({ "timeout_seconds": 5 }))
+        .await;
+    assert_eq!(ids(&woken), ["$last"]);
+    session.end().await;
+    world.stop().await;
+}
+
+/// What the agent is owed can be left behind by all that comes before it waits again:
+/// it is read again from where it stands. If that fails it is told as missing, and the
+/// agent reads it itself.
+#[tokio::test]
+async fn what_is_owed_is_handed_over_however_much_came_since() {
+    let world = World::start("mcp-owed-far", vec![message("$first", EVE, "hi")]).await;
+    let mut session = Session::start(world.socket(), Some(ANN));
+    session.ok("read_messages", json!({})).await;
+    for (round, fails) in [("a", false), ("b", true)] {
+        let word = |n: usize| message(&format!("${round}-word{n}"), ANN, "stop, do not deploy");
+        world.post(word(1));
+        world.post(word(2));
+        world.post_at_once(chatter(&format!("{round}-x"), 30));
+        // A read owes it, and a call with a point of its own goes past it.
+        let read = session.ok("read_messages", json!({})).await;
+        assert_eq!(read["earlier_messages_not_shown"], 2, "{round}");
+        for more in 0..4 {
+            world.post_at_once(chatter(&format!("{round}-{more}-"), proto::READ_MAX - 1));
+            let read = session.ok("read_messages", json!({ "limit": 1 })).await;
+            assert_eq!(read["earlier_messages_not_shown"], 2, "{round}, {more}");
+            assert!(read.get("gap").is_none(), "{round}: {read}");
+        }
+        world.fail_pages(fails);
+        let waited = session
+            .ok("wait_for_message", json!({ "timeout_seconds": 1 }))
+            .await;
+        world.fail_pages(false);
+        assert!(waited.get("earlier_messages_not_shown").is_none());
+        let words = [format!("${round}-word1"), format!("${round}-word2")];
+        if !fails {
+            assert_eq!(ids(&waited), words);
+            assert!(waited.get("gap").is_none(), "{waited}");
+            continue;
+        }
+        assert_eq!(waited["status"], "nothing new");
+        assert_eq!(waited["gap"], true);
+        assert_eq!(waited["gap_before_event_id"], "$b-x0");
+        // One of the two is not all of it.
+        let page = session
+            .ok(
+                "read_messages",
+                json!({ "before_event_id": "$b-x0", "limit": 1 }),
+            )
+            .await;
+        assert_eq!(ids(&page), ["$b-word2"]);
+        assert_eq!(page["gap_before_event_id"], "$b-word2");
+        let page = session
+            .ok(
+                "read_messages",
+                json!({ "before_event_id": "$b-word2", "limit": 1 }),
+            )
+            .await;
+        assert_eq!(ids(&page), ["$b-word1"]);
+        assert!(page.get("gap").is_none(), "{page}");
+    }
+    let nothing = session
+        .ok("wait_for_message", json!({ "timeout_seconds": 1 }))
+        .await;
+    assert_eq!(nothing, json!({ "status": "nothing new", "messages": [] }));
+    session.end().await;
+    world.stop().await;
+}
+
+/// The first thing an empty room shows is someone else's, and then more comes than a
+/// listener is told: that is no first look at the room, and nothing of it is history.
+#[tokio::test]
+async fn a_word_after_the_first_that_an_empty_room_ever_showed_is_found() {
+    let world = World::start("mcp-gap-empty", Vec::new()).await;
+    let mut session = Session::start(world.socket(), Some(ANN));
+    let id = begin_wait(&mut session, &world, json!({ "timeout_seconds": 600 })).await;
+    world.post(message("$first", EVE, "hi"));
+    let mut batch = vec![message("$stop", ANN, "stop, do not deploy")];
+    batch.extend(chatter("m", proto::READ_MAX + 20));
+    world.post_at_once(batch);
+    let (failed, woken) = session.result(id).await;
+    assert!(!failed, "{woken}");
+    assert_eq!(ids(&woken), ["$stop"]);
+    session.end().await;
+    world.stop().await;
+}
+
+/// Older messages cannot be had: what one read holds is all there is, and the answer
+/// says that something is missing.
+#[tokio::test]
+async fn a_look_that_cannot_read_back_says_so() {
+    let world = World::start("mcp-gap-fail", vec![message("$first", EVE, "hi")]).await;
+    let mut session = Session::start(world.socket(), Some(ANN));
+    session.ok("read_messages", json!({})).await;
+    world.post(message("$stop", ANN, "stop, do not deploy"));
+    world.post_at_once(chatter("m", proto::READ_MAX));
+    world.fail_pages(true);
+    let nothing = session
+        .ok("wait_for_message", json!({ "timeout_seconds": 1 }))
+        .await;
+    assert_eq!(nothing["status"], "nothing new");
+    assert_eq!(nothing["gap"], true);
+    assert_eq!(nothing["gap_before_event_id"], "$m0");
+    let told = session
+        .refused("read_messages", json!({ "before_event_id": "$m0" }))
+        .await;
+    assert!(told.contains("could not load"), "{told}");
+    world.fail_pages(false);
+    let page = session
+        .ok("read_messages", json!({ "before_event_id": "$m0" }))
+        .await;
+    assert_eq!(ids(&page), ["$first", "$stop"]);
+    assert!(page.get("gap").is_none(), "{page}");
+    session.end().await;
+    world.stop().await;
+}
+
+/// A room that shows nothing though it did before could not be loaded: that is not
+/// told as a room where nothing came, and what it holds is found when it shows again.
+#[tokio::test]
+async fn a_room_that_shows_nothing_any_more_is_not_told_as_quiet() {
+    let world = World::start("mcp-gap-blank", vec![message("$first", EVE, "hi")]).await;
+    let mut session = Session::start(world.socket(), Some(ANN));
+    session.ok("read_messages", json!({})).await;
+    world.post(message("$stop", ANN, "stop, do not deploy"));
+    world.blank(true);
+    let quiet = json!({ "status": "nothing new", "messages": [], "gap": true });
+    let nothing = session
+        .ok("wait_for_message", json!({ "timeout_seconds": 1 }))
+        .await;
+    assert_eq!(nothing, quiet);
+    let read = session.ok("read_messages", json!({})).await;
+    assert_eq!(read, json!({ "messages": [], "gap": true }));
+    world.blank(false);
+    let woken = session
+        .ok("wait_for_message", json!({ "timeout_seconds": 5 }))
+        .await;
+    assert_eq!(ids(&woken), ["$stop"]);
+    assert!(woken.get("gap").is_none(), "{woken}");
+    session.end().await;
+    world.stop().await;
+}
+
+/// What tells the tools of these fields.
+#[tokio::test]
+async fn the_tools_say_what_a_gap_is() {
+    let world = World::start("mcp-gap-told", Vec::new()).await;
+    for from in [Some(ANN), None] {
+        let mut session = Session::start(world.socket(), from);
+        let answer = session.request("tools/list", json!({})).await;
+        let described = |name: &str| {
+            answer["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|tool| tool["name"] == name)
+                .and_then(|tool| tool["description"].as_str())
+                .unwrap()
+                .to_owned()
+        };
+        for tool in ["read_messages", "wait_for_message"] {
+            let told = described(tool);
+            for field in [
+                "\"gap\": true",
+                "gap_before_event_id",
+                "before_event_id set to",
+            ] {
+                assert!(told.contains(field), "{tool}: {told}");
+            }
+        }
+        assert!(described("read_messages").contains("earlier_messages_not_shown"));
+        session.end().await;
+    }
+    world.stop().await;
 }
