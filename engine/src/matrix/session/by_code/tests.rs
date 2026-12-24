@@ -11,6 +11,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use super::super::tests::{DISK, TestKeyring, end, identity_in, logged_in, temp_paths};
+use super::super::tls_front::Front;
 use super::*;
 use crate::matrix::grant::tests::{State, client as phone, client_at as phone_at, server};
 use crate::matrix::keyring::KeyringError;
@@ -687,6 +688,31 @@ async fn a_login_that_began_over_https_sends_nothing_over_plain_http() {
     let here = made(&server.url);
     assert!(here.get(&versions).send().await.is_ok());
     assert_eq!(server.requests().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_leads_to_plain_http_is_told_and_not_asked_there() {
+    const WELL_KNOWN: &str = "/.well-known/matrix/client";
+    let (plain, _state) = server().await;
+    let settings = serde_json::json!({ "m.homeserver": { "base_url": plain.url } });
+    let elsewhere = format!("{}{WELL_KNOWN}", plain.url);
+    let named = move || fake::Reply::Json(settings.to_string());
+    let moved = move || fake::Reply::Moved(elsewhere.clone());
+    let answers: [Box<dyn Fn() -> fake::Reply + Send + Sync>; 2] =
+        [Box::new(named), Box::new(moved)];
+    for answer in answers {
+        let answer = move |request: &fake::Request| {
+            Some(match request.path.as_str() {
+                WELL_KNOWN => answer(),
+                _ => fake::Reply::Status(404, "{}".to_owned()),
+            })
+        };
+        let server = fake::Server::answering(serde_json::json!({}), Box::new(answer)).await;
+        let front = Front::of(&server).await;
+        let offered = offered(&front.url, Times::default().request).await;
+        assert_eq!(offered, Err(QrLoginEnd::NeedsHttps));
+        assert!(plain.requests().is_empty(), "{:?}", plain.requests());
+    }
 }
 
 /// A server elsewhere names this machine as the place to end its login at.

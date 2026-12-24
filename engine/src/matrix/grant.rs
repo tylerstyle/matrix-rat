@@ -192,11 +192,12 @@ async fn ask_support(client: &Client) -> GrantSupport {
     }
 }
 
-/// The approval address as it is shown and opened: https, or http on this machine;
+/// The approval address as it is shown and opened: https, or http on this machine (and
+/// elsewhere where `plain_http`: the homeserver of the login is on plain http itself);
 /// without a name or a password in front of the host, which only serve to make an
 /// address look like another.
-fn approval_address(url: &Url) -> Option<String> {
-    (https_or_loopback(url)
+pub(super) fn approval_address(url: &Url, plain_http: bool) -> Option<String> {
+    ((https_or_loopback(url) || (plain_http && url.scheme() == "http"))
         && url.username().is_empty()
         && url.password().is_none()
         && url.as_str().len() <= ADDRESS_MAX)
@@ -267,7 +268,7 @@ pub(super) async fn run(
                     tell(GrantStep::Scanned);
                 }
                 GrantLoginProgress::WaitingForAuth { verification_uri, continuation_sender } => {
-                    let Some(address) = approval_address(&verification_uri) else {
+                    let Some(address) = approval_address(&verification_uri, false) else {
                         // Tells the other device, which waits for the approval.
                         let _ = continuation_sender.cancel().await;
                         let _ = rt::timeout(budget, &mut exchange).await;
@@ -797,7 +798,7 @@ pub(super) mod tests {
 
     #[test]
     fn an_approval_address_is_https_or_on_this_machine_and_says_where_it_goes() {
-        let shown = |text: &str| approval_address(&Url::parse(text).unwrap());
+        let shown = |text: &str| approval_address(&Url::parse(text).unwrap(), false);
         assert_eq!(
             shown("https://account.example.org/link?code=AB").as_deref(),
             Some("https://account.example.org/link?code=AB")
@@ -813,6 +814,13 @@ pub(super) mod tests {
             shown(&format!("https://example.org/{}", "a".repeat(ADDRESS_MAX))),
             None
         );
+        // For a homeserver on plain http: that as well, and nothing else.
+        let shown = |text: &str| approval_address(&Url::parse(text).unwrap(), true);
+        assert!(shown("http://192.0.2.7/link").is_some());
+        assert!(shown("https://account.example.org/link").is_some());
+        assert_eq!(shown("http://account.example.org@example.net/"), None);
+        assert_eq!(shown("file:///etc/passwd"), None);
+        assert_eq!(shown("smb://example.net/link"), None);
     }
 
     #[tokio::test(flavor = "multi_thread")]

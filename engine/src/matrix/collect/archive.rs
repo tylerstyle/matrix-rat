@@ -3082,16 +3082,16 @@ fn convert_agg_item(
                 message.body = match msgtype {
                     MessageType::Emote(c) => {
                         message.kind = MsgKind::Emote;
-                        message.html = c.formatted.as_ref().map(|f| f.body.clone());
+                        message.html = convert::bounded_html(c.formatted.as_ref());
                         c.body.clone()
                     }
                     MessageType::Text(c) => {
-                        message.html = c.formatted.as_ref().map(|f| f.body.clone());
+                        message.html = convert::bounded_html(c.formatted.as_ref());
                         c.body.clone()
                     }
                     MessageType::Notice(c) => {
                         message.kind = MsgKind::Notice;
-                        message.html = c.formatted.as_ref().map(|f| f.body.clone());
+                        message.html = convert::bounded_html(c.formatted.as_ref());
                         c.body.clone()
                     }
                     MessageType::ServerNotice(c) => {
