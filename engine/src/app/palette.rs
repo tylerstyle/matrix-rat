@@ -170,6 +170,7 @@ impl App {
             target: self.manage_target(),
             update_offer: self.update_banner == crate::app::UpdateBanner::Offer,
             has_crash_note: self.crash_note.is_some(),
+            notice_waits: !self.tell_later.is_empty(),
             worker_can_restart: self.worker_can_restart(),
             can_open_call: self.can_open_call(),
             ringing_call: self.ringing_call.is_some(),
@@ -430,6 +431,7 @@ impl App {
                         | Action::StartVerification
                         | Action::Doctor
                         | Action::ShowCrashNote
+                        | Action::ReadNotice
                         | Action::RestartWorker
                         | Action::Setting(_)
                         | Action::PauseAudio
@@ -721,6 +723,7 @@ fn palette_action_targets_message(
         | Action::OpenSaved
         | Action::Doctor
         | Action::ShowCrashNote
+        | Action::ReadNotice
         | Action::RestartWorker
         | Action::ArchiveRoom
         | Action::CatchUp

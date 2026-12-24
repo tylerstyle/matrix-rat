@@ -12,10 +12,10 @@ use crate::files::Source;
 use crate::input::{InputEvent, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
 use crate::lineedit::{EditKeys, LineEdit};
 use crate::manage::{
-    BanPrompt, BrowseTarget, Click, Confirm, DIR_FALLBACK, FIELD_MAX, INVITED_WITHOUT, InfoPopup,
-    InfoRow, NAME_MAX, NO_SPACE_CHOSEN, NewPopup, PAST_NOT_YET, Pending, PermAction, PreviewButton,
-    RoleChooser, RoomSetting, SettingSubview, Stage, address_entries, clean_input, invited_text,
-    normalize_alias_input, parse_alias_local, parse_user, space_choices,
+    BanPrompt, BrowseTarget, Click, Confirm, DIR_FALLBACK, FIELD_MAX, InfoPopup, InfoRow, NAME_MAX,
+    NO_SPACE_CHOSEN, NOT_SHARED, NewPopup, PAST_NOT_YET, Pending, PermAction, PreviewButton,
+    RoleChooser, RoomSetting, SettingSubview, Stage, WITHOUT_PAST, address_entries, clean_input,
+    invited_text, normalize_alias_input, parse_alias_local, parse_user, space_choices,
     validate_permissions_draft,
 };
 use crate::matrix::{
@@ -344,18 +344,36 @@ impl App {
                     return Err(PAST_NOT_YET.to_owned());
                 }
                 let share = popup.share_offered() && popup.share_past;
-                let busy = if share {
-                    "Sharing past messages, then inviting. This can take a while. You can \
-                     close this: it goes on by itself, and tells you if it has to ask."
-                } else {
-                    "Inviting…"
+                let despite = popup.doubt().filter(|_| share).cloned();
+                let accepts = popup.accepts();
+                let busy = match (share, accepts) {
+                    (true, false) => {
+                        "Sharing past messages, then inviting. This can take a while. You can \
+                         close this: it goes on by itself, and tells you if it has to ask."
+                    }
+                    (true, true) => {
+                        "Sharing past messages, then accepting. This can take a while. You can \
+                         close this: it goes on by itself, and tells you if it has to ask."
+                    }
+                    (false, false) => "Inviting…",
+                    (false, true) => "Accepting…",
                 };
-                let command = ManageCmd::Invite {
-                    request,
-                    room_id,
-                    user_id,
-                    share,
-                    despite: popup.doubt().filter(|_| share).cloned(),
+                let command = if accepts {
+                    ManageCmd::AcceptKnock {
+                        request,
+                        room_id,
+                        user_id,
+                        share,
+                        despite,
+                    }
+                } else {
+                    ManageCmd::Invite {
+                        request,
+                        room_id,
+                        user_id,
+                        share,
+                        despite,
+                    }
                 };
                 Ok((command, busy))
             }),
@@ -2103,6 +2121,8 @@ impl App {
             request,
             room_id,
             user_id: req.user_id,
+            share: true,
+            despite: None,
         });
     }
 
@@ -2681,16 +2701,32 @@ impl App {
         change: Change,
         result: Result<PastShared, InviteFailed>,
     ) {
+        let accepted = change == Change::AcceptKnock;
         let done = match &result {
-            Ok(past) => invited_text(change == Change::AcceptKnock, *past),
+            Ok(past) => invited_text(accepted, *past),
             Err(_) => "",
         };
+        /// What the room is called may take no more of a line than this.
+        const ROOM_WIDTH: usize = 32;
         // Too much depends on these for a note that is gone after a moment. They are told
-        // away from where the person was named, so whom it is about comes first.
+        // away from where the person and the room were named, so these come first.
         let to_be_read = match &result {
-            Ok(PastShared::Changed) => Some(format!("{user_id}: {done}")),
-            Err(failed) if failed.doubt.is_some() => Some(format!("{user_id}: {}", failed.text)),
+            Ok(PastShared::Changed) => Some(done),
+            Err(failed) if failed.to_be_read => Some(failed.text.as_str()),
             Ok(_) | Err(_) => None,
+        }
+        .map(|text| match self.name_of(room_id) {
+            Some(room) => {
+                let room = crate::text::truncate(&crate::text::sanitize_line(&room), ROOM_WIDTH);
+                format!("{user_id} · {room}: {text}")
+            }
+            None => format!("{user_id}: {text}"),
+        });
+        // The next request to join can be accepted before the answer about this one is in.
+        let done = if accepted {
+            format!("{user_id}: {done}")
+        } else {
+            done.to_owned()
         };
         // The popup that waits for this very invitation; one closed and opened again since is
         // about another, be it of the same person.
@@ -2701,14 +2737,19 @@ impl App {
         {
             match result {
                 Ok(past) => {
-                    let asked = popup.share_offered() && popup.share_past;
-                    self.modal = None;
-                    if let Some(text) = to_be_read {
-                        self.open_note(&text);
-                    } else if asked && past == PastShared::No {
-                        self.show_toast(INVITED_WITHOUT);
+                    let without = if past != PastShared::No {
+                        ""
+                    } else if popup.share_offered() && popup.share_past {
+                        NOT_SHARED
+                    } else if popup.holds_past_back() {
+                        WITHOUT_PAST
                     } else {
-                        self.show_toast(done);
+                        ""
+                    };
+                    self.modal = None;
+                    match to_be_read {
+                        Some(text) => self.open_note(&text),
+                        None => self.show_toast(format!("{done}{without}")),
                     }
                 }
                 // It stays open, to correct a mistake or to invite without past messages.
@@ -2739,6 +2780,7 @@ impl App {
         {
             self.open_new_with(Stage::Invite, |popup| {
                 popup.user.set(user_id);
+                popup.join_request = Some(user_id.to_owned());
                 popup.past = Some(PastMessages::Shareable);
                 popup.focus = NewPopup::SHARE;
                 popup.error = Some(failed.text.clone());
@@ -2751,20 +2793,21 @@ impl App {
             }
         }
         match (to_be_read, result) {
+            // In place of the room's info, which has a few lines for it and does not scroll.
             (Some(text), _) if asked_here => {
                 self.close_manage();
                 self.open_note(&text);
             }
             (Some(text), _) => self.tell_until_read(&text),
             (None, Ok(_)) => self.show_toast(done),
-            (None, Err(failed)) if asked_here => {
+            (None, Err(failed)) if asked_here && matches!(self.modal, Some(Modal::RoomInfo(_))) => {
                 self.setting_view_error(failed.text);
                 // What was shown ahead of the answer is not true; look again.
                 self.manage(ManageCmd::Info {
                     room_id: room_id.to_owned(),
                 });
             }
-            (None, Err(failed)) => self.show_toast(failed.text),
+            (None, Err(failed)) => self.show_toast(format!("{user_id}: {}", failed.text)),
         }
     }
 
@@ -2783,11 +2826,26 @@ impl App {
         self.dirty = true;
     }
 
-    /// [`Self::open_note`] at the next moment that suits. While the user is typing, the window
-    /// would take their keys, and while another one is open, its place: so this is a toast
-    /// then, and the window comes after it.
+    /// Something that has to be read waits, and could be read now: the status line says so, and
+    /// opens it ([`Action::ReadNotice`]).
+    pub(crate) fn notice_waits(&self) -> bool {
+        !self.tell_later.is_empty() && self.nothing_open()
+    }
+
+    /// The user wants to read what waits, whatever is typed: that stays where it is.
+    pub(super) fn read_notice(&mut self) {
+        if self.nothing_open()
+            && let Some(text) = self.tell_later.pop_front()
+        {
+            self.open_modal(Modal::Toast(ToastPopup::new(text)));
+        }
+    }
+
+    /// [`Self::open_note`] at the next moment that suits. Over something that is typed the
+    /// window would take the next keys, and while another one is open, its place: so this is a
+    /// toast then, the status line announces it, and the window comes after it.
     fn tell_until_read(&mut self, text: &str) {
-        if self.nothing_open() && !self.verify.typing() {
+        if self.nothing_open() && !self.verify.typing() && !self.something_typed() {
             self.open_note(text);
             return;
         }
@@ -2806,6 +2864,7 @@ impl App {
     pub(super) fn tell_later_tick(&mut self) {
         if !self.tell_later.is_empty()
             && !self.verify.typing()
+            && !self.something_typed()
             && self.nothing_open()
             && let Some(text) = self.tell_later.pop_front()
         {
@@ -2820,7 +2879,7 @@ impl App {
         result: Result<(), String>,
     ) {
         let done = match change {
-            // These two are told by `on_invited`.
+            // This and accepting a request to join are told by `on_invited`.
             Change::Invite => invited_text(false, PastShared::No),
             Change::Kick => "Removed from the room",
             Change::Ban => "Banned from the room",
@@ -4732,8 +4791,10 @@ mod tests {
         answer(app, ManageEvent::Opened { request, result });
     }
 
+    /// The answer comes, and the user reads it.
     fn answer(app: &mut App, event: ManageEvent) {
         app.on_matrix(MatrixEvent::Manage(event));
+        app.after_a_pause();
     }
 
     /// Joining by address: Ctrl-N's "Join a room" with `address` typed, the room's
@@ -5254,6 +5315,7 @@ mod tests {
             text: "Not invited. Past messages could not be shared: no luck.".into(),
             sharing: true,
             doubt: None,
+            to_be_read: false,
         }
     }
 
@@ -5307,6 +5369,7 @@ mod tests {
                 text: "Could not invite: not allowed".into(),
                 sharing: false,
                 doubt: None,
+                to_be_read: false,
             }),
         );
         assert_eq!(
@@ -5577,7 +5640,7 @@ mod tests {
         invited_as(&mut app, erins, ERIN, Err(not_shared()));
         assert_eq!(
             toast(&app),
-            "Not invited. Past messages could not be shared: no luck."
+            format!("{ERIN}: Not invited. Past messages could not be shared: no luck.")
         );
         assert!(new_popup(&app).busy.is_some());
         assert_eq!(new_popup(&app).error, None);
@@ -5603,6 +5666,7 @@ mod tests {
             text: format!("{} Not invited yet.", doubt.reason()),
             sharing: true,
             doubt: Some(doubt),
+            to_be_read: true,
         }
     }
 
@@ -5629,6 +5693,11 @@ mod tests {
             Some(Modal::Toast(told)) => told.settle(),
             other => panic!("nothing is told: {other:?}"),
         }
+    }
+
+    /// The user pressed a key just now.
+    fn still_typing(app: &mut App) {
+        app.verify.last_key = Some(Instant::now());
     }
 
     /// The user has not touched a key for a while.
@@ -5683,7 +5752,7 @@ mod tests {
             [ManageCmd::Invite { user_id, share: false, despite: None, .. }] if user_id == ERIN
         ));
         invited(&mut app, ERIN, Ok(PastShared::No));
-        assert_eq!(toast(&app), "Invitation sent");
+        assert_eq!(toast(&app), "Invitation sent · without past messages");
 
         doubting_erin(&mut app, &mut commands, Some(another_identity()));
         read(&mut app, &mut terminal);
@@ -5754,7 +5823,11 @@ mod tests {
         doubting_erin(&mut app, &mut commands, Some(Doubt::NoLongerVerified));
         let text = read(&mut app, &mut terminal);
         assert!(!text.contains("Share past messages"), "{text}");
-        find(&text, "No longer verified. Verify them again, or withdraw");
+        find(
+            &text,
+            "No longer verified. Their identity or yours changed:",
+        );
+        find(&text, "in their User info");
         find(&text, "They can read only what is written from now on.");
         // No way to it by keys either.
         app.on_event(key(KeyCode::Tab));
@@ -5768,7 +5841,7 @@ mod tests {
             }]
         ));
         invited(&mut app, ERIN, Ok(PastShared::No));
-        assert_eq!(toast(&app), "Invitation sent");
+        assert_eq!(toast(&app), "Invitation sent · without past messages");
     }
 
     #[test]
@@ -5877,7 +5950,7 @@ mod tests {
         type_text(&mut app, ERIN);
         app.on_event(key(KeyCode::Enter));
         invited(&mut app, ERIN, Ok(PastShared::Changed));
-        let hers = format!("{ERIN}: {said}");
+        let hers = format!("{ERIN} · Rats: {said}");
         let told = |app: &App| match &app.modal {
             Some(Modal::Toast(told)) => told.text.clone(),
             other => panic!("nothing is told: {other:?}"),
@@ -5902,13 +5975,15 @@ mod tests {
         app.on_event(key(KeyCode::Enter));
         app.on_event(key(KeyCode::Esc));
         invited(&mut app, ERIN, Ok(PastShared::Changed));
-        let said = format!("{ERIN}: {said}");
+        let said = format!("{ERIN} · Rats: {said}");
         assert!(app.modal.is_none());
         assert!(toast(&app).starts_with(&said), "{}", toast(&app));
         // Another one's before that: neither is lost, and each has a window of its own.
+        still_typing(&mut app);
         invited(&mut app, CAROL, Err(doubtful(Doubt::Unchecked)));
-        let hers = format!("{CAROL}: Identity not checked.");
+        let hers = format!("{CAROL} · Rats: Identity not checked.");
         assert!(toast(&app).starts_with(&hers), "{}", toast(&app));
+        still_typing(&mut app);
         app.on_tick();
         assert!(app.modal.is_none());
         for one in [&said, &hers] {
@@ -5932,7 +6007,7 @@ mod tests {
         assert_eq!(
             told(&app),
             format!(
-                "{CAROL}: Join request accepted · past messages shared, but their identity \
+                "{CAROL} · Rats: Join request accepted · past messages shared, but their identity \
                  changed meanwhile: ask them whether they reset it"
             )
         );
@@ -5954,7 +6029,7 @@ mod tests {
         }
         app.on_tick();
         assert!(matches!(app.modal, Some(Modal::RoomInfo(_))));
-        assert!(toast(&app).starts_with(&format!("{ERIN}: Invitation sent")));
+        assert!(toast(&app).starts_with(&format!("{ERIN} · Rats: Invitation sent")));
         app.on_event(key(KeyCode::Esc));
         hands_off(&mut app);
         app.on_tick();
@@ -5962,6 +6037,77 @@ mod tests {
             panic!("nothing is told: {:?}", app.modal)
         };
         assert_eq!(told.text.matches(ERIN).count(), 1, "{}", told.text);
+    }
+
+    /// Whoever pauses in the middle of a message goes on with it: the window comes once it is
+    /// sent, or when the user asks for it, and then the message stays.
+    #[test]
+    fn what_has_to_be_read_waits_until_the_message_is_sent_or_the_user_opens_it() {
+        #[derive(Debug, PartialEq)]
+        enum Way {
+            Sent,
+            Click,
+            Keys,
+        }
+        for way in [Way::Sent, Way::Click, Way::Keys] {
+            let (mut app, _, mut commands) = connected();
+            let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            inviting(&mut app, &mut commands, PastMessages::Shareable);
+            type_text(&mut app, ERIN);
+            app.on_event(key(KeyCode::Enter));
+            app.on_event(key(KeyCode::Esc));
+            assert!(app.modal.is_none());
+            app.focus = crate::app::Pane::Composer;
+            type_text(&mut app, "shall we meet at ");
+            hands_off(&mut app);
+            invited(&mut app, ERIN, Ok(PastShared::Changed));
+            app.on_tick();
+            assert!(app.modal.is_none(), "{:?}", app.modal);
+            assert!(toast(&app).starts_with(ERIN), "{}", toast(&app));
+            // The note is over, and the window still waits: it is announced.
+            app.toast = None;
+            app.on_tick();
+            assert!(app.modal.is_none(), "{:?}", app.modal);
+            let text = screen(&mut app, &mut terminal);
+            find(&text, "◆ read notice");
+            type_text(&mut app, "eight?");
+            assert_eq!(app.composer.text(), "shall we meet at eight?");
+            match way {
+                Way::Sent => {
+                    app.on_event(key(KeyCode::Enter));
+                    assert!(app.composer.is_empty());
+                    app.on_tick();
+                    assert!(app.modal.is_none(), "still typing");
+                    hands_off(&mut app);
+                    app.on_tick();
+                }
+                Way::Click => {
+                    let (col, row) = find(&text, "read notice");
+                    app.on_event(click(col + 1, row));
+                }
+                Way::Keys => {
+                    app.on_event(InputEvent::Key(KeyEvent::new(
+                        KeyCode::Char('p'),
+                        KeyModifiers::CONTROL,
+                    )));
+                    type_text(&mut app, "waiting notice");
+                    app.on_event(key(KeyCode::Enter));
+                }
+            }
+            let Some(Modal::Toast(told)) = &app.modal else {
+                panic!("{way:?}: nothing is told: {:?}", app.modal)
+            };
+            assert!(told.text.starts_with(ERIN));
+            seen(&mut app);
+            app.on_event(key(KeyCode::Esc));
+            assert!(app.modal.is_none());
+            // Once, and the message is still there.
+            let text = screen(&mut app, &mut terminal);
+            assert!(!text.contains("read notice"), "{text}");
+            if way != Way::Sent {
+                assert_eq!(app.composer.text(), "shall we meet at eight?");
+            }
+        }
     }
 
     /// The worker could not find out: that is what is said, wherever it is said.
@@ -5988,7 +6134,7 @@ mod tests {
         };
         assert_eq!(
             told.text,
-            format!("{ERIN}: Identity changed: ask them. It is not known whether.")
+            format!("{ERIN} · Rats: Identity changed: ask them. It is not known whether.")
         );
     }
 
@@ -6003,11 +6149,30 @@ mod tests {
         let text = read(&mut app, &mut terminal);
         find(&text, "[ ] Share past messages");
         find(&text, "Identity changed: ask them. Most people reset it");
+        // It is still her request that is accepted.
+        find(&text, "Accept a join request");
+        find(&text, "Let this person into Rats?");
+        find(&text, "Enter accept");
+        find(&text, " Accept  ");
+        assert!(!text.contains(" Invite "), "{text}");
         // Enter alone accepts her without the past.
         app.on_event(key(KeyCode::Enter));
         assert!(sent(&mut commands).iter().any(|command| matches!(
             command,
-            ManageCmd::Invite { user_id, share: false, .. } if user_id == CAROL
+            ManageCmd::AcceptKnock { user_id, share: false, despite: None, .. } if user_id == CAROL
+        )));
+        let failed = InviteFailed::for_test("Could not accept that join request: no luck");
+        invited(&mut app, CAROL, Err(failed));
+        // Sharing after all, and by the button.
+        read(&mut app, &mut terminal);
+        app.on_event(key(KeyCode::Char(' ')));
+        read(&mut app, &mut terminal);
+        app.on_event(key(KeyCode::Char(' ')));
+        click_on(&mut app, &mut terminal, " Accept  ");
+        assert!(sent(&mut commands).iter().any(|command| matches!(
+            command,
+            ManageCmd::AcceptKnock { user_id, share: true, despite: Some(_), .. }
+                if user_id == CAROL
         )));
         // No longer verified: no switch here either.
         let (mut app, mut terminal, mut commands) = connected();
@@ -6015,7 +6180,169 @@ mod tests {
         accepted(&mut app, Err(doubtful(Doubt::NoLongerVerified)));
         let text = read(&mut app, &mut terminal);
         assert!(!text.contains("Share past messages"), "{text}");
-        find(&text, "No longer verified. Verify them again, or withdraw");
+        find(
+            &text,
+            "No longer verified. Their identity or yours changed:",
+        );
+        app.on_event(key(KeyCode::Enter));
+        let request = new_popup(&app).request.unwrap();
+        accepted_as(&mut app, request, Ok(PastShared::No));
+        assert!(app.modal.is_none());
+        assert_eq!(
+            toast(&app),
+            format!("{CAROL}: Join request accepted · without past messages")
+        );
+        // Somebody else in the field did not ask for anything: that is an invitation.
+        accepting_carol(&mut app, &mut commands);
+        accepted(&mut app, Err(doubtful(another_identity())));
+        app.on_event(key(KeyCode::Tab));
+        app.on_event(ctrl('u'));
+        type_text(&mut app, ERIN);
+        find(&read(&mut app, &mut terminal), "Invite to this room");
+        app.on_event(key(KeyCode::Enter));
+        assert!(sent(&mut commands).iter().any(|command| matches!(
+            command,
+            ManageCmd::Invite { user_id, .. } if user_id == ERIN
+        )));
+    }
+
+    /// The window opens by itself, and can do so between two words: a space or a letter is
+    /// for what is being written, and closes nothing.
+    #[test]
+    fn a_window_that_opened_by_itself_is_not_closed_by_going_on_to_write() {
+        let is_open = |app: &App| matches!(app.modal, Some(Modal::Toast(_)));
+        let (mut app, mut terminal, mut commands) = connected();
+        let tell = |app: &mut App, commands: &mut UnboundedReceiver<MatrixCmd>| {
+            inviting(app, commands, PastMessages::Shareable);
+            type_text(app, ERIN);
+            app.on_event(key(KeyCode::Enter));
+            app.on_event(key(KeyCode::Esc));
+            hands_off(app);
+            invited(app, ERIN, Err(doubtful(another_identity())));
+            assert!(is_open(app));
+        };
+        tell(&mut app, &mut commands);
+        type_text(&mut app, "the q");
+        assert!(is_open(&app));
+        seen(&mut app);
+        type_text(&mut app, "the q");
+        assert!(is_open(&app));
+        assert!(app.composer.is_empty());
+        app.on_event(key(KeyCode::Enter));
+        assert!(app.modal.is_none());
+        tell(&mut app, &mut commands);
+        seen(&mut app);
+        app.on_event(key(KeyCode::Esc));
+        assert!(app.modal.is_none());
+        tell(&mut app, &mut commands);
+        seen(&mut app);
+        find(&screen(&mut app, &mut terminal), "Enter · Esc close");
+        app.on_event(click(0, 0));
+        assert!(app.modal.is_none());
+        // One that the user opened closes with these too.
+        for close in [' ', 'q'] {
+            app.modal = Some(Modal::Toast(ToastPopup::new("a note")));
+            app.on_event(key(KeyCode::Char(close)));
+            assert!(app.modal.is_none(), "{close:?}");
+        }
+    }
+
+    /// Something may have gone out: too much for a note, wherever the user is by now.
+    #[test]
+    fn a_failure_with_something_out_is_told_until_it_was_read() {
+        let maybe = || InviteFailed {
+            to_be_read: true,
+            ..InviteFailed::for_test("It is not known whether the invitation went out.")
+        };
+        let (mut app, _terminal, mut commands) = connected();
+        for failed in [maybe(), InviteFailed::for_test("Could not invite: no luck")] {
+            inviting(&mut app, &mut commands, PastMessages::Shareable);
+            type_text(&mut app, ERIN);
+            app.on_event(key(KeyCode::Enter));
+            app.on_event(key(KeyCode::Esc));
+            hands_off(&mut app);
+            app.toast = None;
+            invited(&mut app, ERIN, Err(failed.clone()));
+            if failed.to_be_read {
+                let Some(Modal::Toast(told)) = &app.modal else {
+                    panic!("nothing is told: {:?}", app.modal)
+                };
+                assert_eq!(told.text, format!("{ERIN} · Rats: {}", failed.text));
+                app.modal = None;
+            } else {
+                // A note says whom it is about too.
+                assert!(app.modal.is_none());
+                assert_eq!(toast(&app), format!("{ERIN}: {}", failed.text));
+            }
+        }
+        // Any other failure to let someone in is said where they were let in.
+        accepting_carol(&mut app, &mut commands);
+        let failed = InviteFailed::for_test("Could not accept that join request: no luck");
+        accepted(&mut app, Err(failed.clone()));
+        assert_eq!(info(&app).error, Some(failed.text));
+        assert!(matches!(
+            sent(&mut commands).as_slice(),
+            [ManageCmd::Info { .. }]
+        ));
+    }
+
+    /// The room's info has a few lines for what went wrong, and none in a low window: what may
+    /// have gone out is told in its place, where all of it can be read.
+    #[test]
+    fn what_may_have_gone_out_to_someone_let_in_can_be_read_to_its_end_on_a_phone() {
+        const WIDTH: u16 = 41;
+        let out = "Their devices may already have the keys to past messages";
+        let changed = "and their identity changed while these were sent: ask them whether they \
+                       reset it.";
+        for said in [
+            format!(
+                "It is not known whether {CAROL} was let in (the server could not be reached): \
+                 look at the member list. {out}, {changed}"
+            ),
+            format!("Could not accept that join request: not allowed. {out}."),
+            format!("Could not accept that join request: not allowed. {out}, {changed}"),
+        ] {
+            let (mut app, _terminal, mut commands) = connected();
+            accepting_carol(&mut app, &mut commands);
+            let failed = InviteFailed {
+                to_be_read: true,
+                ..InviteFailed::for_test(&said)
+            };
+            accepted(&mut app, Err(failed));
+            // Whom and what it is about comes first, as it is not beside it any more.
+            let told = format!("{CAROL} · Rats: {said}");
+            for height in [23, 9] {
+                let mut terminal = Terminal::new(TestBackend::new(WIDTH, height)).unwrap();
+                // Without the frame, and what is left free beside it and in it.
+                let lines = crate::text::wrap(&told, usize::from(WIDTH) - 6);
+                let mut shown = String::new();
+                for _ in &lines {
+                    shown.push_str(&screen(&mut app, &mut terminal));
+                    app.on_event(key(KeyCode::Down));
+                }
+                for line in &lines {
+                    find(&shown, line.trim_end());
+                }
+                app.on_event(key(KeyCode::Home));
+            }
+            assert!(matches!(
+                sent(&mut commands).as_slice(),
+                [ManageCmd::StopInfo]
+            ));
+            seen(&mut app);
+            app.on_event(key(KeyCode::Enter));
+            assert!(app.modal.is_none());
+            // Nothing of the wait is left when the room's info is opened again.
+            app.on_event(key(KeyCode::F(4)));
+            assert!(matches!(
+                sent(&mut commands).as_slice(),
+                [ManageCmd::Info { .. }]
+            ));
+            assert_eq!(info(&app).pending, None);
+            assert_eq!(info(&app).busy, None);
+            assert_eq!(info(&app).error, None);
+            assert!(info(&app).details.is_none());
+        }
     }
 
     /// One line, and no question: it holds for whoever is let in.
@@ -6125,7 +6452,7 @@ mod tests {
     /// The popup says that it goes on when closed, and tells if it has to ask.
     #[test]
     fn an_invitation_that_stops_after_its_popup_was_closed_is_told_until_it_was_read() {
-        let said = format!("{ERIN}: Identity changed: ask them.");
+        let said = format!("{ERIN} · Rats: Identity changed: ask them.");
         let (mut app, mut terminal, mut commands) = connected();
         let closed = |app: &mut App, commands: &mut UnboundedReceiver<MatrixCmd>| {
             inviting(app, commands, PastMessages::Shareable);
@@ -6228,7 +6555,8 @@ mod tests {
         app.on_event(key(KeyCode::Enter));
         assert!(matches!(
             sent(commands).as_slice(),
-            [ManageCmd::AcceptKnock { user_id, .. }] if user_id == CAROL
+            [ManageCmd::AcceptKnock { user_id, share: true, despite: None, .. }]
+                if user_id == CAROL
         ));
     }
 
@@ -6269,6 +6597,8 @@ mod tests {
             accepting_carol(&mut app, &mut commands);
             accepted(&mut app, Ok(shared));
             assert!(info(&app).pending.is_none());
+            // The next one can be accepted before the answer about this one is in.
+            assert_eq!(toast(&app), format!("{CAROL}: {said}"));
             find(&screen(&mut app, &mut terminal), said);
         }
     }
@@ -6329,7 +6659,7 @@ mod tests {
         app.on_event(key(KeyCode::Enter));
         assert!(sent(&mut commands).iter().any(|command| matches!(
             command,
-            ManageCmd::Invite { user_id, share: false, .. } if user_id == CAROL
+            ManageCmd::AcceptKnock { user_id, share: false, .. } if user_id == CAROL
         )));
         // Refused for any other reason, it is said where it was asked.
         let (mut app, _terminal, mut commands) = connected();
@@ -6340,6 +6670,7 @@ mod tests {
                 text: "Could not accept that join request: not allowed".into(),
                 sharing: false,
                 doubt: None,
+                to_be_read: false,
             }),
         );
         assert_eq!(
@@ -7250,6 +7581,7 @@ mod tests {
             [ManageCmd::StopInfo]
         ));
         // While we are leaving ourselves, the answer closes it, with the name.
+        app.after_a_pause();
         app.perform(Action::OpenRoom(0));
         app.perform(Action::LeaveRoom);
         app.on_event(key(KeyCode::Enter));
@@ -8563,6 +8895,7 @@ mod tests {
         find(&text, "Pending knocks");
         find(&text, "asked to join this room");
         find(&text, "Withdraw");
+        app.after_a_pause();
 
         // Trying to invite / toggle favourite / open search on pending knock is refused.
         app.open_new(Stage::Invite);
@@ -10270,6 +10603,7 @@ mod tests {
             room_id: ROOM.into(),
             result: Ok(Box::new(has_pic)),
         }));
+        app.after_a_pause();
         if let Some(Modal::RoomInfo(i)) = &mut app.modal {
             i.select(InfoRow::Setting(RoomSetting::Picture));
         }

@@ -220,14 +220,16 @@ You need an existing Matrix account; matrix-rat does not register new ones.
    With another device at hand that is logged in, **Log in with a QR code** needs neither
    a password nor a recovery key (see below).
 2. **Unlock your history:** if you use encryption elsewhere, matrix-rat asks for your
-   **recovery key** (or recovery passphrase), at the first pause in your typing, so that
-   nothing you type ends up in it. Entering it also verifies this device. No key
+   **recovery key** (or recovery passphrase), but not while you type or a message is not sent
+   yet, so that nothing you type ends up in it. Entering it also verifies this device. No key
    at hand? Click "⚠ unverified device — verify" in the status line and compare emoji with
    another of your devices. Press "They match" on the other device first, then on the
    new one: the emoji screen reminds you. An account with no key backup at all is
    offered one once, after login ("Not now" puts the offer away for that login; it is
    in **Settings → Key backup** any time).
-3. **Chat:** pick a room with the mouse or `Ctrl-K`, type, press `Enter`.
+3. **Chat:** pick a room with the mouse or `Ctrl-K`, type, press `Enter`. If the screen changes by
+   itself while you type (the session ended, or you were removed from the room), what you still
+   type goes nowhere until you pause for a second or click, so that it never ends up somewhere else.
 
 `Esc` stops a login with a password or by the browser. Once matrix-rat has begun to save it,
 or to log one out again that failed, it is too late for that, and the login screen says so.
@@ -493,8 +495,10 @@ people reset it themselves, so ask them, and turn the switch on if you want to s
 (which takes the reason on screen and a moment to read it). If the server does not say, the switch
 goes off too, and says that instead; if it only cannot reach the person's own server, matrix-rat does
 not get to see that, and goes by the identity it knows. Someone you had verified, and whose
-verification no longer holds, gets no past messages until you verify them again or withdraw the
-verification. Accepting a join request opens the same popup in these cases.
+verification no longer holds because their identity or yours changed, gets no past messages until
+you verify them again or withdraw the verification in their User info. Accepting a join request
+opens the same popup in these cases, and `Enter` there accepts it. Where the switch went off by
+itself and you left it off, the answer says "without past messages".
 
 **When someone's encryption identity changes** (they reset it, or someone may be listening
 in), the room says so above its messages: `"⚠ Bob's identity changed"` with
@@ -1407,15 +1411,18 @@ There is no command that lists or removes profiles; a profile is its two folders
   encrypted file that only the person's own verified devices can open (someone without
   one is invited and gets nothing, which is said). It can take a while in a big room; the popup
   can be closed meanwhile. If something has to be said about the person first, they are not invited
-  yet: a window says so then, after a note if you are typing or another window is open. The invitation
-  goes out last: if sharing fails, the person is not invited, and the popup stays open to try again
-  or to invite without past messages. If the server refuses the invitation itself, their devices may
-  already have the keys, which the popup then says; without being in the room they cannot get the
-  messages.
+  yet: a window says so then, with the person and the room, after a note if you are typing or another
+  window is open. It closes with `Enter`, `Esc` or a click beside it, not with a key you go on
+  writing with. The invitation goes out last: if sharing fails, the person is not invited, and the
+  popup stays open to try again or to invite without past messages. If the invitation itself fails,
+  their devices may already have the keys, which the popup then says (after a join request, a window
+  in place of Room info), and turning sharing off does not take them back; without being in the room
+  they cannot get the messages.
   The person's identity is looked at right before that, and watched until the invitation is out: if
   it changes before the keys are sent, nothing is sent and you are asked; if it changes after that,
-  the answer says so. Where the server gives no answer to whether the invitation went out, that is
-  what is said: the member list shows it.
+  the answer says so. When the answer to an invitation gets lost, with past messages or without,
+  matrix-rat asks the server whether the person is invited before it says so. Where the server gives
+  no answer to that either, that is what is said: the member list shows it.
   History others share with you is read as soon as you accept their invitation.
 - **"⚠ Bob's identity changed"** does not stop you from writing to Bob: the Matrix library
   matrix-rat builds on shares a room's keys with all of a person's devices. Accepting a new

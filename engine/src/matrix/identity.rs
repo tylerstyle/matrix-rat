@@ -138,25 +138,33 @@ impl std::fmt::Debug for IdentityEvent {
 /// The people whose identity was looked at once in this session, for whether it is verified and
 /// not pinned yet ([`keep_verified`]). What is new after that comes by the updates.
 #[derive(Clone, Default)]
-struct Looked(Arc<Mutex<HashSet<OwnedUserId>>>);
+struct Looked(Arc<Mutex<LookedAt>>);
+
+#[derive(Default)]
+struct LookedAt {
+    /// What the user's own identity was then: who counts as verified goes by it.
+    own: serde_json::Value,
+    people: HashSet<OwnedUserId>,
+}
 
 impl Looked {
-    fn with<T>(&self, work: impl FnOnce(&mut HashSet<OwnedUserId>) -> T) -> T {
-        work(&mut crate::locks::lock_or_recover(&self.0))
+    /// Takes out of `people` who was looked at while the user's own identity was `own`.
+    fn leave_out(&self, own: serde_json::Value, people: &mut Vec<OwnedUserId>) {
+        let mut looked = crate::locks::lock_or_recover(&self.0);
+        if looked.own != own {
+            // Everybody counts anew.
+            looked.people.clear();
+            looked.own = own;
+        }
+        people.retain(|user_id| !looked.people.contains(user_id));
     }
 
     /// `user_id` was looked at. (Beyond the bound they are looked at again each time.)
     fn note(&self, user_id: OwnedUserId) {
-        self.with(|looked| {
-            if looked.len() < LOOKED_MAX {
-                looked.insert(user_id);
-            }
-        });
-    }
-
-    /// The user's own identity is another one, or verified: everybody counts anew.
-    fn forget(&self) {
-        self.with(HashSet::clear);
+        let mut looked = crate::locks::lock_or_recover(&self.0);
+        if looked.people.len() < LOOKED_MAX {
+            looked.people.insert(user_id);
+        }
     }
 }
 
@@ -197,11 +205,11 @@ impl Identities {
                     let events = self.events.clone();
                     let looked = self.looked.clone();
                     if self.keeper.is_none() {
-                        let (client, looked) = (client.clone(), looked.clone());
+                        let client = client.clone();
                         self.keeper =
                             Some(rt::spawn(crate::reply_guard::supervise_background_loop(
                                 "identity::keep",
-                                move || keep(client.clone(), looked.clone()),
+                                move || keep(client.clone()),
                             )));
                     }
                     self.watcher = Some(rt::spawn(run_guarded_identity_watch(
@@ -302,16 +310,13 @@ fn watchable(client: &Client, room_id: &str) -> Option<Room> {
 
 /// Keeps whoever is verified from now on, until it is aborted: also while no room is watched,
 /// or one that is not encrypted is open.
-async fn keep(client: Client, looked: Looked) {
+async fn keep(client: Client) {
     let Ok(updates) = client.encryption().user_identities_stream().await else {
         return;
     };
     let own = client.user_id().map(ToOwned::to_owned);
     let mut updates = pin!(updates);
     while let Some(updates) = updates.next().await {
-        if own.as_deref().is_some_and(|own| holds(&updates, own)) {
-            looked.forget();
-        }
         for user_id in verified(&updates, own.as_deref()) {
             verified_here(&client, &user_id).await;
         }
@@ -408,7 +413,6 @@ async fn watch(
                         if let Some(Some(first)) = crate::wakers::next_now(stream.as_mut()).await {
                             take_in(&room, &mut warned, first).await;
                         }
-                        looked.forget();
                         members = to_look_at(&room, &looked).await;
                         break;
                     }
@@ -434,17 +438,25 @@ async fn watch(
 /// while the user's own identity is not verified: then nobody else is, either.
 async fn to_look_at(room: &Room, looked: &Looked) -> Vec<OwnedUserId> {
     let client = room.client();
-    if super::verify::own_identity_verified(&client).await != Some(true) {
+    let Some(own) = verified_own(room).await else {
         return Vec::new();
-    }
+    };
     let who = RoomMemberships::JOIN | RoomMemberships::INVITE;
     let members = client.state_store().get_user_ids(room.room_id(), who).await;
     let mut members = members.unwrap_or_default();
-    looked.with(|looked| {
-        members.retain(|user_id| user_id != room.own_user_id() && !looked.contains(user_id));
-    });
+    members.retain(|user_id| user_id != room.own_user_id());
+    looked.leave_out(own, &mut members);
     members.truncate(WARNED_MAX);
     members
+}
+
+/// The user's own identity as it is now, with all its keys, to tell whether it is still the
+/// same later. `None` while this device does not know it for sure.
+async fn verified_own(room: &Room) -> Option<serde_json::Value> {
+    match RoomIdentityProvider::user_identity(room, room.own_user_id()).await? {
+        UserIdentity::Own(own) if own.is_verified() => serde_json::to_value(&*own).ok(),
+        UserIdentity::Own(_) | UserIdentity::Other(_) => None,
+    }
 }
 
 /// Whether `updates` hold something new about `user_id`.

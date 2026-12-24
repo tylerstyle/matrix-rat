@@ -531,6 +531,8 @@ pub struct PaletteContext {
     pub update_offer: bool,
     /// Whether a validated local crash note from a previous run is available to view.
     pub has_crash_note: bool,
+    /// Something that has to be read waits ([`Action::ReadNotice`]).
+    pub notice_waits: bool,
     /// Whether the Matrix worker stopped unexpectedly and can be restarted manually.
     pub worker_can_restart: bool,
     /// Whether opening a call link is currently possible (active room call or ringing call).
@@ -610,6 +612,7 @@ impl std::fmt::Debug for PaletteContext {
             .field("filter_unread", &self.filter_unread)
             .field("filter_people", &self.filter_people)
             .field("has_crash_note", &self.has_crash_note)
+            .field("notice_waits", &self.notice_waits)
             .field("worker_can_restart", &self.worker_can_restart)
             .field("all_spaces_unread", &self.all_spaces_unread)
             .field("all_spaces_active", &self.all_spaces_active)
@@ -949,6 +952,19 @@ fn collect_actions(ctx: &PaletteContext, out: &mut Vec<Entry>) {
                 "stopped",
                 "crash",
             ],
+            true,
+            0,
+        );
+    }
+    if ctx.notice_waits {
+        push_entry(
+            out,
+            Target::Action(Action::ReadNotice),
+            Category::Action,
+            "Read the waiting notice",
+            None,
+            "Read the waiting notice",
+            &["message", "invitation", "answer"],
             true,
             0,
         );
@@ -1626,6 +1642,7 @@ fn include_keymap_action(action: Action) -> ActionInclusion {
         | Action::SeekAudio(_)
         // "Reload for new build" is pushed in `collect_actions` only when offered.
         | Action::ShowCrashNote
+        | Action::ReadNotice
         | Action::RestartWorker
         | Action::ApplyUpdate => ActionInclusion::Skip,
         Action::Quit
@@ -1813,6 +1830,7 @@ fn action_enabled(action: Action, ctx: &PaletteContext) -> bool {
         Action::SpaceNext | Action::SpacePrev => !ctx.spaces.is_empty(),
         Action::ApplyUpdate => ctx.platform.is_browser() && ctx.update_offer,
         Action::ShowCrashNote => ctx.has_crash_note,
+        Action::ReadNotice => ctx.notice_waits,
         Action::RestartWorker => ctx.worker_can_restart,
         Action::OpenCall => ctx.can_open_call,
         Action::DeclineCall => ctx.ringing_call,
@@ -2168,6 +2186,7 @@ fn action_meta<'a>(
         | Action::ArchiveRoom
         | Action::CatchUp
         | Action::ShowCrashNote
+        | Action::ReadNotice
         | Action::RestartWorker
         | Action::ApplyUpdate => (Cow::Borrowed(description), &[]),
         Action::ContextMenu => (
@@ -3279,6 +3298,7 @@ mod tests {
             target: Some(("rust".to_owned(), crate::model::RoomKind::Room)),
             update_offer: false,
             has_crash_note: false,
+            notice_waits: false,
             worker_can_restart: false,
             can_open_call: false,
             ringing_call: false,

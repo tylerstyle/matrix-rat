@@ -497,9 +497,12 @@ pub fn invited_text(accepted: bool, past: crate::matrix::PastShared) -> &'static
     }
 }
 
-/// Said when past messages were to be shared and the room turned out not to allow it any
-/// more: its settings can change while the popup is open.
-pub const INVITED_WITHOUT: &str = "Invitation sent · past messages could not be shared";
+/// Added to [`invited_text`] when past messages were to be shared and the room turned out not
+/// to allow it any more: its settings can change while the popup is open.
+pub const NOT_SHARED: &str = " · past messages could not be shared";
+
+/// Added to it when the switch had gone off by itself, and stayed off.
+pub const WITHOUT_PAST: &str = " · without past messages";
 
 /// Said above the requests to join a room whose past newcomers can read.
 pub const ACCEPTED_READ_PAST: &str = "Whoever you accept can read what was written before.";
@@ -649,6 +652,9 @@ pub struct NewPopup {
     pub error: Option<String>,
     /// Id and name of the room to invite to.
     pub room: Option<(String, String)>,
+    /// Who asked to join it, where the user accepted that and something has to be decided
+    /// first: inviting this person accepts them ([`Self::accepts`]).
+    pub join_request: Option<String>,
     /// That room is a space.
     pub into_space: bool,
     /// What someone invited to that room can read of its past, once the worker has said;
@@ -760,6 +766,7 @@ impl NewPopup {
             busy: None,
             error: None,
             room: None,
+            join_request: None,
             into_space: false,
             past: None,
             past_request: None,
@@ -865,6 +872,20 @@ impl NewPopup {
     /// Whether the user has a say in sharing past messages with the person invited.
     pub fn share_offered(&self) -> bool {
         self.past_shareable() && !matches!(self.doubt(), Some(Doubt::NoLongerVerified))
+    }
+
+    /// Inviting the person in the field accepts their request to join. (The field can be
+    /// changed: then it is an invitation as any other.)
+    pub fn accepts(&self) -> bool {
+        let asked = self.join_request.as_ref();
+        self.stage == Stage::Invite
+            && asked.is_some_and(|user_id| parse_user(self.user.as_str()).as_ref() == Ok(user_id))
+    }
+
+    /// The person goes without past messages because the switch went off by itself, or is not
+    /// there: not because the user turned it off.
+    pub fn holds_past_back(&self) -> bool {
+        self.doubt().is_some() && !(self.share_offered() && self.share_past)
     }
 
     /// Whether the room's past could go along with this invitation.

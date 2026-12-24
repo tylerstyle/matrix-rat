@@ -197,14 +197,14 @@ pub enum EnterHint {
 
 /// A one-line text target: the room filter, or a popup's field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LineTarget {
+pub(super) enum LineTarget {
     RoomFilter,
     Input(InputTarget),
 }
 
 /// Which text target is in focus, without what it holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Target {
+pub(super) enum Target {
     /// The composer; `focused` as [`TextFocus::focused`].
     Composer {
         focused: bool,
@@ -451,10 +451,10 @@ impl App {
         )
     }
 
-    /// Snapshot of the currently active text target for guarding asynchronous clipboard
-    /// reads (`OsRequest::ReadClipboard`).
-    pub(super) fn current_paste_target(&self) -> Option<PasteTarget> {
-        let (target, label) = match self.focused_text()? {
+    /// The text field that takes what is typed, with what it is called (a popup may have
+    /// several in one place, one after the other). `None` where a character is a shortcut.
+    pub(super) fn field_in_focus(&self) -> Option<(Target, &'static str)> {
+        Some(match self.focused_text()? {
             Focused::Composer { focused: true, .. } => (
                 Target::Composer { focused: true },
                 if self.thread_open() {
@@ -465,7 +465,35 @@ impl App {
             ),
             Focused::Composer { focused: false, .. } => return None,
             Focused::Line { target, label, .. } => (Target::Line(target), label),
-        };
+        })
+    }
+
+    /// Something is typed and neither sent nor cleared yet: in the message box (also with a
+    /// window over it, or while the messages have the keys), or in the field that takes what is
+    /// typed. No window opens over it by itself, however long the pause: the next word is
+    /// thought about, or the key's next group looked for on paper.
+    pub(super) fn something_typed(&self) -> bool {
+        !self.composer.is_empty()
+            || matches!(self.focused_text(), Some(Focused::Line { field, .. }) if !field.is_empty())
+            // (Also while a button of the window has the focus.)
+            || match &self.modal {
+                Some(Modal::Recovery(form)) => !form.key.is_empty(),
+                Some(Modal::Verify(popup)) => popup
+                    .password
+                    .as_ref()
+                    .is_some_and(|typed| !typed.is_empty()),
+                Some(Modal::UserInfo(popup)) => popup
+                    .ban_prompt
+                    .as_ref()
+                    .is_some_and(|prompt| !prompt.reason.is_empty()),
+                _ => false,
+            }
+    }
+
+    /// Snapshot of the currently active text target for guarding asynchronous clipboard
+    /// reads (`OsRequest::ReadClipboard`).
+    pub(super) fn current_paste_target(&self) -> Option<PasteTarget> {
+        let (target, label) = self.field_in_focus()?;
         let modal = self.modal.as_ref().map(std::mem::discriminant);
         let (room_id, thread_open) = if matches!(target, Target::Composer { .. }) {
             (self.room_id(), self.thread_open())

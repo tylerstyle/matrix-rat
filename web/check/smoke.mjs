@@ -9114,7 +9114,9 @@ if (sessionUrl && part("session")) {
       const oneFrom = Date.now();
       monSawOne = await page.waitFor((t) => {
         const [bot, ...rows] = counted(t);
-        return bot.includes("@1 in 1 room") && rows.some((row) => row.startsWith("Mention B"));
+        // Without a picture the row begins with the room's initial. (The room has the picture
+        // of bob, its only other member, if he has one.)
+        return bot.includes("@1 in 1 room") && rows.some((row) => /^(M\s+)?Mention B/.test(row));
       }, "live monitor @1 in 1 room, Mention Bar One's", 30000);
       oneMs = Date.now() - oneFrom;
       if (!monSawOne) atOne = `, at @1=${JSON.stringify(counted(await page.text()))}`;
@@ -12248,8 +12250,9 @@ if (sessionUrl && part("avatars")) {
     const bobToken = bobAuth?.access_token;
     const aliceId = aliceAuth?.user_id;
     const bobId = bobAuth?.user_id;
+    // (An empty address takes a picture away; a request without one is refused.)
     if (aliceToken && aliceId) {
-      await cs("PUT", `/_matrix/client/v3/profile/${encodeURIComponent(aliceId)}/avatar_url`, aliceToken, prevAliceAvatar ? { avatar_url: prevAliceAvatar } : {}).catch(() => {});
+      await cs("PUT", `/_matrix/client/v3/profile/${encodeURIComponent(aliceId)}/avatar_url`, aliceToken, { avatar_url: prevAliceAvatar ?? "" }).catch(() => {});
       for (const roomId of createdRooms) {
         await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/leave`, aliceToken, {}).catch(() => {});
         await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/forget`, aliceToken, {}).catch(() => {});
@@ -12257,7 +12260,7 @@ if (sessionUrl && part("avatars")) {
       await cs("POST", "/_matrix/client/v3/logout", aliceToken, {}).catch(() => {});
     }
     if (bobToken && bobId) {
-      await cs("PUT", `/_matrix/client/v3/profile/${encodeURIComponent(bobId)}/avatar_url`, bobToken, prevBobAvatar ? { avatar_url: prevBobAvatar } : {}).catch(() => {});
+      await cs("PUT", `/_matrix/client/v3/profile/${encodeURIComponent(bobId)}/avatar_url`, bobToken, { avatar_url: prevBobAvatar ?? "" }).catch(() => {});
       if (prevDirect) {
         await cs("PUT", `/_matrix/client/v3/user/${encodeURIComponent(bobId)}/account_data/m.direct`, bobToken, prevDirect).catch(() => {});
       }
@@ -22120,6 +22123,7 @@ if (sessionUrl && part("phone-live")) {
   let cLobbyId = null;
   let aPage = null;
   let cPage = null;
+  let dPage = null;
 
   try {
     aTmp = await registerAndLogin(aUser, phPass, "smoke phone setup A");
@@ -23123,7 +23127,205 @@ if (sessionUrl && part("phone-live")) {
       !!autoPopup && verifyShortOk && aCompare && cCompare &&
       sasMatched && aDone && cDone && postVerifySync && stillVerified,
       JSON.stringify({ cSync: cLogin.synced, cRec: cRecSetup.why, whoisReady, cRequested, inviteListed, sawSyncCount, sawUnknownSyncCount, heldEncSyncCount, utdSeen, popupBeforeKey, autoPopup, verifyShortOk, aCompare, cCompare, aNamesLen: aNames.length, cNamesLen: cNames.length, sasMatched, aDone, cDone, postVerifySync, stillVerified }));
+
+    // --- 9. What is typed goes only where it was meant to go ---
+    // ph_c logs in on a phone as well and verifies it with emoji. The signing keys its other
+    // device sends then are held until half of a recovery key is typed.
+    info("phone-live: step 9 (typing on after the app moved the keys)");
+    const heldKeys = [];
+    let holdKeys = true;
+    const keysEntry = {
+      method: "Fetch.requestPaused",
+      predicate: (data) => data.sessionId === cPage.sessionId,
+      resolve: (params) => {
+        eventListeners.push(keysEntry);
+        if (holdKeys) heldKeys.push(params.requestId);
+        else cPage.cmd("Fetch.continueRequest", { requestId: params.requestId }).catch(() => {});
+      },
+    };
+    const releaseKeys = async () => {
+      holdKeys = false;
+      for (const requestId of heldKeys.splice(0)) {
+        await cPage.cmd("Fetch.continueRequest", { requestId }).catch(() => {});
+      }
+    };
+    const sentCount = () =>
+      networkUrls.filter((url) => /\/rooms\/[^/]+\/send\/m\.room\.(message|encrypted)\//.test(url)).length;
+    // Buttons count a moment after they appeared.
+    const pressOn = async (page, needle, useTouch) => {
+      await sleep(1200);
+      const pt = await findCenter(page, needle);
+      if (!pt) return false;
+      if (useTouch) await page.tap(pt[0], pt[1], touchId());
+      else await page.click(pt[0], pt[1]);
+      return true;
+    };
+    const untilEmoji = (page, useTouch) => pollEval(async () => {
+      const t = await page.text();
+      if (t.includes("They match")) return true;
+      if (t.includes("Compare emoji")) await pressOn(page, "Compare emoji", useTouch);
+      return false;
+    }, 40000, 300);
+    const fieldValues = (page) => page.eval(
+      "[...document.querySelectorAll('#field textarea, #field input')].map((el) => el.value).join('|')",
+    );
+    const insert = (page, text) => page.cmd("Input.insertText", { text });
+    const keysHere = "This device has its keys now";
+    const KEYS_CHECK =
+      "phone-live: the window for the recovery key says that the keys have come, and what is still being typed goes nowhere";
+    const devicesOfC = async () => {
+      const answer = await cs("GET", "/_matrix/client/v3/devices", cTmp.access_token);
+      return (answer?.json?.devices ?? []).map((device) => device.device_id);
+    };
+    const removeDevicesOfC = async (devices) => {
+      const path = "/_matrix/client/v3/delete_devices";
+      const asked = await cs("POST", path, cTmp.access_token, { devices });
+      if (asked.ok || !asked.json?.session) return asked.ok;
+      const auth = {
+        type: "m.login.password", identifier: { type: "m.id.user", user: cUser },
+        password: phPass, session: asked.json.session,
+      };
+      return (await cs("POST", path, cTmp.access_token, { devices, auth })).ok;
+    };
+    const step9 = {};
+    try {
+      eventListeners.push(keysEntry);
+      await cPage.cmd("Fetch.enable", {
+        patterns: [{ urlPattern: "*/sendToDevice/m.room.encrypted/*", requestStage: "Request" }],
+      });
+      const devicesBefore = await devicesOfC();
+      dPage = await Page.open("phone-d", null, 390, 844);
+      await setPhoneMetrics(dPage, 390, 844);
+      await loginViaUi(dPage, cUser, phPass, false);
+      step9.offered = await dPage.waitText("Unlock encrypted history", 25000);
+      await dPage.key("Escape", "Escape", 27);
+      await dPage.waitGone("Unlock encrypted history", 5000);
+      // (On a phone the entry is cut after its first word.)
+      step9.asked = await openPaletteAndPick(dPage, "verify device", "Encryption");
+      step9.incoming = await cPage.waitFor(
+        (t) => t.includes("Accept") && t.includes("Decline"), "the request of the phone", 30000);
+      await pressOn(cPage, "Accept", false);
+      const emoji = await Promise.all([untilEmoji(dPage, true), untilEmoji(cPage, false)]);
+      step9.emoji = emoji.every(Boolean);
+      // The buttons, not the words above them, which name the order: the other device first.
+      const matched = [await pressOn(cPage, " They match ", false)];
+      matched.push(await pressOn(dPage, " They match ", true));
+      step9.verified = await dPage.waitText("is now verified", 30000);
+      if (!step9.verified) {
+        const lines = (t) => t.split("\n").filter((l) => /verif|match|confirm|Accept|Close/i.test(l)).join(" | ");
+        info(`[phone-d] step 9 not verified: pressed=${matched} d=(${lines(await dPage.text())}) c=(${lines(await cPage.text())})`);
+      }
+      await dPage.key("Escape", "Escape", 27);
+      await cPage.key("Escape", "Escape", 27);
+      // The window for the recovery key, and half of a key.
+      await dPage.waitGone("is now verified", 5000);
+      if (!(await dPage.text()).includes("Unlock encrypted history")) {
+        await openPaletteAndPick(dPage, "key backup", "Key backup");
+        await dPage.waitText("Enter recovery key", 10000);
+        await pressOn(dPage, "Enter recovery key", true);
+      }
+      step9.window = await dPage.waitText("Unlock encrypted history", 10000);
+      const keyField = await dPage.find("Recovery key");
+      if (keyField) await dPage.tap(keyField[0] + 40, keyField[1], touchId());
+      await sleep(150);
+      await insert(dPage, "EsTx 1234 ");
+      step9.typed = (await fieldValues(dPage)).includes("EsTx 1234");
+      step9.held = heldKeys.length;
+      const sentBefore = sentCount();
+      // It is typed on while the keys arrive, and after.
+      await releaseKeys();
+      step9.keysHere = false;
+      for (let i = 0; i < 100 && !step9.keysHere; i++) {
+        await insert(dPage, "q");
+        await sleep(120);
+        step9.keysHere = (await dPage.text()).includes(keysHere);
+      }
+      const activeAfter = await dPage.eval("document.activeElement?.id ?? ''");
+      await insert(dPage, "qwqw");
+      await dPage.type("qwqw");
+      await dPage.key("Enter", "Enter", 13);
+      await sleep(1400);
+      await insert(dPage, "q");
+      await dPage.type("q");
+      await sleep(200);
+      step9.stays = (await dPage.text()).includes(keysHere);
+      await pressOn(dPage, " Close ", true);
+      step9.closed = await dPage.waitGone(keysHere, 5000);
+      await sleep(300);
+      const left9 = `${await fieldValues(dPage)}|${await dPage.text()}`;
+      step9.nothingLeft = !/qwqw|EsTx|qqq/.test(left9);
+      step9.sent = sentCount() - sentBefore;
+      step9.activeAfter = activeAfter;
+      ok(KEYS_CHECK,
+        step9.offered && step9.asked && step9.incoming && step9.emoji && step9.verified && step9.window &&
+        step9.typed && step9.held > 0 && step9.keysHere && activeAfter !== "field-text" && step9.stays &&
+        step9.closed && step9.nothingLeft && step9.sent === 0,
+        JSON.stringify(step9));
+
+      // A message is being written, the last word still open in the keyboard, when another
+      // device logs this one out: the login form opens, and the field is another one.
+      const ended = { room: await openRoomOn(dPage, R_CLOBBY) };
+      ended.focused = await focusComposer(dPage, true);
+      await insert(dPage, "meet me ");
+      const compose = (text) => dPage.cmd("Input.imeSetComposition", {
+        text, selectionStart: text.length, selectionEnd: text.length,
+      });
+      let word = "wxw";
+      await compose(word);
+      await sleep(150);
+      ended.written = (await fieldValues(dPage)).includes("meet me wxw");
+      const sentHere = sentCount();
+      // (Whatever the app asks for just then is refused, with the sync.)
+      expectedFailures.push({ under: "/_matrix/client/", status: 401, after: KEYS_CHECK });
+      const phones = (await devicesOfC()).filter((id) => !devicesBefore.includes(id));
+      const removing = removeDevicesOfC(phones);
+      ended.moved = false;
+      // (Test words only.) What the page's fields hold, and when: for a run that fails.
+      const fields = () => dPage.eval(
+        "[...document.querySelectorAll('#field textarea, #field input')].filter((el) => el.value)" +
+        ".map((el) => `${el.id}:${el.value.length}:${el.value.slice(-9)}`).join('|')",
+      );
+      const seen = [];
+      const began = Date.now();
+      const look = async (what) => seen.push(`${Date.now() - began} ${what} ${await fields()}`);
+      for (let i = 0; i < 100 && !ended.moved; i++) {
+        word += "xw";
+        await compose(word);
+        await sleep(120);
+        ended.moved = (await dPage.text()).includes("Log in to Matrix");
+        await look(ended.moved ? "moved" : "typed");
+      }
+      ended.removed = await removing;
+      await look("removed");
+      await compose(`${word}xw`);
+      await look("composed");
+      await insert(dPage, `${word}xw`);
+      await look("inserted");
+      await sleep(1400);
+      await look("waited");
+      // One more key after the pause: the page's field holds that, and nothing of before.
+      await insert(dPage, "z");
+      await sleep(300);
+      await look("went on");
+      ended.goesOn = (await fieldValues(dPage)).includes("z");
+      ended.nothingLeft = !/meet me|xwxw/.test(`${await fieldValues(dPage)}|${await dPage.text()}`);
+      ended.sent = sentCount() - sentHere;
+      if (!ended.nothingLeft) {
+        const lines = (await dPage.text()).split("\n").filter((l) => /meet me|xwxw/.test(l)).map((l) => l.trim());
+        info(`[phone-d] step 9 left: screen=${JSON.stringify(lines)} fields=${JSON.stringify(seen.slice(-16))}`);
+      }
+      ok("phone-live: a message does not go on in the login form that opens as the session ends, and the page's field holds nothing of it",
+        ended.room && ended.focused && ended.written && phones.length === 1 && ended.removed && ended.moved &&
+        ended.goesOn && ended.nothingLeft && ended.sent === 0,
+        JSON.stringify(ended));
+    } finally {
+      await releaseKeys();
+      await cPage.cmd("Fetch.disable").catch(() => {});
+      const at = eventListeners.indexOf(keysEntry);
+      if (at >= 0) eventListeners.splice(at, 1);
+    }
   } finally {
+    if (dPage) await dPage.close().catch(() => {});
     if (cPage) await cPage.close().catch(() => {});
     if (aPage) await aPage.close().catch(() => {});
     for (const [tok, rooms] of [
