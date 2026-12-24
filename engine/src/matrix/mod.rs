@@ -5717,9 +5717,12 @@ async fn keep_tokens_saved_with_initial<F: Future<Output = TokensSave>>(
                     std::future::pending::<()>().await;
                 }
             };
+            // Being asked comes first: after a freeze the time to try again is often over
+            // at the same moment, and one save answers both.
             let change = tokio::select! {
-                change = changes.recv() => Some(change),
+                biased;
                 () = again.notified() => None,
+                change = changes.recv() => Some(change),
                 () = try_again => None,
             };
             match change {
@@ -10148,19 +10151,25 @@ mod tests {
         );
     }
 
-    /// Tokens refreshed while the write fence is up are still to be saved: once, at the next
-    /// try after the fence is down, and at once when a resume asks for it. The user is told
-    /// of no failure, as nothing failed.
-    #[tokio::test(start_paused = true)]
-    async fn a_save_the_fence_put_off_is_made_once_when_the_fence_is_down() {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        use std::sync::{Arc, Mutex};
+    /// A token saver behind a write fence that is up, with news of refreshed tokens.
+    struct FencedSaver {
+        news: tokio::sync::broadcast::Sender<SessionChange>,
+        fenced: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        saves: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        told: std::sync::Arc<std::sync::Mutex<Vec<bool>>>,
+        again: std::sync::Arc<tokio::sync::Notify>,
+        saver: tokio::task::JoinHandle<()>,
+    }
 
-        for asked in [false, true] {
+    impl FencedSaver {
+        fn start() -> Self {
+            use std::sync::Arc;
+            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
             let (news, changes) = tokio::sync::broadcast::channel(4);
             let fenced = Arc::new(AtomicBool::new(true));
             let saves = Arc::new(AtomicUsize::new(0));
-            let told = Arc::new(Mutex::new(Vec::new()));
+            let told = Arc::new(std::sync::Mutex::new(Vec::new()));
             let again = Arc::new(tokio::sync::Notify::new());
             let saver = tokio::spawn(keep_tokens_saved_with_initial(
                 changes,
@@ -10183,23 +10192,74 @@ mod tests {
                 TOKENS_RETRY,
             ));
             news.send(SessionChange::TokensRefreshed).unwrap();
-            tokio::time::sleep(TOKENS_RETRY * 5).await;
-            assert_eq!(saves.load(Ordering::SeqCst), 0, "fenced: nothing is saved");
-            assert!(told.lock().unwrap().is_empty(), "and no failure is told");
+            Self {
+                news,
+                fenced,
+                saves,
+                told,
+                again,
+                saver,
+            }
+        }
 
-            fenced.store(false, Ordering::SeqCst);
+        fn saves(&self) -> usize {
+            self.saves.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn fence_down(&self) {
+            self.fenced
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        /// The saver ends with the news.
+        async fn end(self) {
+            drop(self.news);
+            self.saver.await.unwrap();
+        }
+    }
+
+    /// Tokens refreshed while the write fence is up are still to be saved: once, at the next
+    /// try after the fence is down, and at once when a resume asks for it. The user is told
+    /// of no failure, as nothing failed.
+    #[tokio::test(start_paused = true)]
+    async fn a_save_the_fence_put_off_is_made_once_when_the_fence_is_down() {
+        for asked in [false, true] {
+            let saver = FencedSaver::start();
+            // Between two tries, so that none is due at the same time as a check here.
+            tokio::time::sleep(TOKENS_RETRY * 5 + TOKENS_RETRY / 2).await;
+            assert_eq!(saver.saves(), 0, "fenced: nothing is saved");
+            assert!(
+                saver.told.lock().unwrap().is_empty(),
+                "and no failure is told"
+            );
+
+            saver.fence_down();
             if asked {
-                again.notify_one();
+                saver.again.notify_one();
                 tokio::time::sleep(Duration::from_millis(1)).await;
             } else {
                 tokio::time::sleep(TOKENS_RETRY).await;
             }
-            assert_eq!(saves.load(Ordering::SeqCst), 1, "asked: {asked}");
+            assert_eq!(saver.saves(), 1, "asked: {asked}");
             tokio::time::sleep(TOKENS_RETRY * 5).await;
-            assert_eq!(saves.load(Ordering::SeqCst), 1, "saved once, not again");
-            assert_eq!(*told.lock().unwrap(), [true]);
-            drop(news);
-            saver.await.unwrap();
+            assert_eq!(saver.saves(), 1, "saved once, not again");
+            assert_eq!(*saver.told.lock().unwrap(), [true]);
+            saver.end().await;
+        }
+    }
+
+    /// After a long freeze the time to try again is over at the moment the resume asks: one
+    /// save answers both. (Many times over, as the two would otherwise take turns by chance.)
+    #[tokio::test(start_paused = true)]
+    async fn a_resume_at_the_time_of_the_next_try_saves_once() {
+        for _ in 0..64 {
+            let saver = FencedSaver::start();
+            tokio::time::sleep(TOKENS_RETRY * 5).await;
+            saver.fence_down();
+            saver.again.notify_one();
+            tokio::time::sleep(TOKENS_RETRY * 5).await;
+            assert_eq!(saver.saves(), 1);
+            saver.end().await;
         }
     }
 
