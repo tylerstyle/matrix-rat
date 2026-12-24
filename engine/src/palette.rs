@@ -539,6 +539,9 @@ pub struct PaletteContext {
     pub ringing_call: bool,
     /// The open room's banner about people whose identity changed, if it has one.
     pub identity: Option<crate::identity::Offer>,
+    /// The user's own identity is another one than this device had verified: nobody's
+    /// verification is withdrawn before that is settled.
+    pub own_replaced: bool,
     /// Whether there is a previously visited room to switch back to.
     pub has_last_room: bool,
     /// Whether the open room was replaced by a room it names (it has a tombstone).
@@ -1818,15 +1821,18 @@ fn action_enabled(action: Action, ctx: &PaletteContext) -> bool {
                 } | Offer::Lapsed(_)
             )
         ),
-        Action::WithdrawVerification => !matches!(
-            ctx.identity,
-            None | Some(
-                Offer::One {
-                    warning: Warning::Changed | Warning::Lapsed,
-                    ..
-                } | Offer::Lapsed(_)
-            )
-        ),
+        Action::WithdrawVerification => {
+            !ctx.own_replaced
+                && !matches!(
+                    ctx.identity,
+                    None | Some(
+                        Offer::One {
+                            warning: Warning::Changed | Warning::Lapsed,
+                            ..
+                        } | Offer::Lapsed(_)
+                    )
+                )
+        }
         Action::Identity(_) => false,
         Action::LastRoom => ctx.has_last_room,
         Action::GoToNewRoom => ctx.has_successor,
@@ -3272,6 +3278,7 @@ mod tests {
             can_open_call: false,
             ringing_call: false,
             identity: None,
+            own_replaced: false,
             has_last_room: false,
             has_successor: false,
             has_predecessor: false,

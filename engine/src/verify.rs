@@ -59,12 +59,13 @@ pub enum PeopleRefusal {
 }
 
 impl PeopleRefusal {
-    /// What to do first, for the one line there is under a greyed action.
+    /// What to do first, for the one line there is under a greyed action: what it is comes
+    /// before where, for a narrow window.
     pub fn short(self) -> &'static str {
         match self {
-            Self::NotSetUp => "Set up encryption first (Settings → Encryption).",
-            Self::Unverified => "Verify this device first (Settings → Encryption).",
-            Self::KeysMissing => "Get your signing keys first (Settings → Encryption).",
+            Self::NotSetUp => "Set up encryption (Settings → Encryption) first.",
+            Self::Unverified => "Verify this device (Settings → Encryption) first.",
+            Self::KeysMissing => "Get your signing keys (Settings → Encryption) first.",
         }
     }
 

@@ -624,6 +624,21 @@ mod tests {
             )),
             "{entries:?}"
         );
+        // Not while the user's own identity is replaced: it would be refused.
+        let own = |replaced| {
+            MatrixEvent::Security(crate::matrix::Security {
+                identity: crate::matrix::Identity::Present,
+                replaced,
+                ..Default::default()
+            })
+        };
+        app.on_matrix(own(true));
+        let offers: Vec<Action> = offered(&app)
+            .into_iter()
+            .map(|(action, _)| action)
+            .collect();
+        assert_eq!(offers, [Action::IdentityChanges]);
+        app.on_matrix(own(false));
         // Nothing of hers changed: only the list.
         listed(&mut app, vec![person(CAROL, "Carol", Warning::Lapsed)]);
         let offers: Vec<Action> = offered(&app)
@@ -788,7 +803,7 @@ mod tests {
         app.on_matrix(status(crate::matrix::DeviceTrust::Unknown));
         assert_eq!(reason(&app), None);
         app.on_matrix(status(crate::matrix::DeviceTrust::Unverified));
-        let first = "Verify this device first (Settings → Encryption).";
+        let first = "Verify this device (Settings → Encryption) first.";
         assert_eq!(reason(&app), Some(first));
         while commands.try_recv().is_ok() {}
         app.activate_user_info_row(UserInfoRow::Action(UserAction::Verify));
@@ -881,7 +896,7 @@ mod tests {
             popup
                 .action_disabled_reason(UserAction::WithdrawVerification, &app.user_info_ctx(CAROL))
         };
-        let first = "Verify this device first (Settings → Encryption).";
+        let first = "Verify this device (Settings → Encryption) first.";
         assert_eq!(reason(&app), Some(first));
         // This device is verified again.
         app.on_matrix(replaced(false));
@@ -956,14 +971,14 @@ mod tests {
             ..Default::default()
         };
         let cases = [
-            (bad, UserAction::Verify, "Verify this device first"),
+            (bad, UserAction::Verify, "Verify this device"),
             (
                 Security {
                     device: DeviceTrust::Verified,
                     ..bad
                 },
                 UserAction::Verify,
-                "Get your signing keys first",
+                "Get your signing keys",
             ),
             (
                 Security {
@@ -971,7 +986,7 @@ mod tests {
                     ..bad
                 },
                 UserAction::Verify,
-                "Set up encryption first",
+                "Set up encryption",
             ),
             (
                 Security {
@@ -979,7 +994,7 @@ mod tests {
                     ..bad
                 },
                 UserAction::WithdrawVerification,
-                "Verify this device first",
+                "Verify this device",
             ),
         ];
         for (security, action, what) in cases {
@@ -994,10 +1009,14 @@ mod tests {
             let index = popup.rows(&ctx).iter().position(|there| *there == row);
             popup.select(index.expect("the row"), &ctx);
             let shown = screen(&mut app, 80, 24);
-            let whole = format!("{what} (Settings → Encryption).");
+            let whole = format!("{what} (Settings → Encryption) first.");
             assert!(shown.contains(&whole), "{whole}: {shown}");
-            let shown = screen(&mut app, 41, 24);
-            assert!(shown.contains(what), "{what}: {shown}");
+            // Whole words also where the window is narrow and there are more rows below.
+            for (width, height) in [(41, 24), (36, 13)] {
+                let shown = screen(&mut app, width, height);
+                assert!(shown.contains(what), "{what}: {shown}");
+                assert_eq!(shown.contains("↓ more"), width == 36, "{shown}");
+            }
         }
     }
 

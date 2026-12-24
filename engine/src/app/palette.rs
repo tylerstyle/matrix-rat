@@ -177,6 +177,7 @@ impl App {
                 .room()
                 .and_then(|room| self.identities.banner(&room.id))
                 .map(crate::identity::Offer::from),
+            own_replaced: self.own_replaced(),
             has_last_room: self.last_room_index().is_some(),
             has_successor: self
                 .room()
