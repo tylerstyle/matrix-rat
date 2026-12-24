@@ -93,8 +93,9 @@ every event the rules are checked (every click target is on the screen and in it
 has the focus can be seen, a window shows its way out, `Esc` leads home, a button that asks to
 be pressed again stays where it is, the palette opens). What does not hold yet is in the
 table `KNOWN` there, each with its shortest input: the rule is off for exactly that, and a
-test fails when an entry holds after all, so that it is taken out. A finding that is not
-fixed at once goes into that table, not into `OPEN`. The steps of a case:
+test fails when an entry holds after all, so that it is taken out. A rule that is broken
+and not fixed at once goes into that table; a panic of the app goes into `OPEN`, as with
+the other targets. The steps of a case:
 
 ```sh
 STEPS=1 RUN="$(od -An -v -tx1 fuzz/regressions/app_events/<file>)" \
