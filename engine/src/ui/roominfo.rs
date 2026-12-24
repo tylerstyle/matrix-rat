@@ -3091,17 +3091,27 @@ fn draw_pill_buttons(
     buttons_width: usize,
     buttons: &[(&str, Click)],
 ) {
-    let mut x = rect.right().saturating_sub(buttons_width as u16);
+    let mut x = rect
+        .right()
+        .saturating_sub(buttons_width as u16)
+        .max(rect.x);
     for &(label, click) in buttons {
-        let w = width(label) as u16;
+        let avail = rect.right().saturating_sub(x);
+        if avail == 0 {
+            break;
+        }
+        let w = (width(label) as u16).min(avail);
         let button_rect = Rect::new(x, rect.y, w, 1);
         let id = hit(click);
         frame.render_widget(
-            Line::from(Span::styled(label, theme.style(Role::Pill))),
+            Line::from(Span::styled(
+                truncate(label, w as usize),
+                theme.style(Role::Pill),
+            )),
             button_rect,
         );
         app.hits.add(button_rect, id);
-        x += w + 1;
+        x = x.saturating_add(w).saturating_add(1);
     }
 }
 
@@ -4271,6 +4281,65 @@ fn draw_picture_subview(
     }
 }
 
+fn address_tag_text(entry: &crate::manage::AddressEntry) -> String {
+    let mut tags = Vec::new();
+    if entry.is_canonical {
+        tags.push("main");
+    }
+    if entry.is_alt {
+        tags.push("alt");
+    }
+    if entry.is_local {
+        tags.push("local");
+    }
+    if tags.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", tags.join("·"))
+    }
+}
+
+fn address_pills(
+    entry: &crate::manage::AddressEntry,
+    idx: usize,
+    own_hs: Option<&str>,
+    short: bool,
+) -> Vec<(&'static str, Click)> {
+    let local_on_own_hs =
+        entry.is_local && own_hs.is_none_or(|hs| entry.alias.ends_with(&format!(":{hs}")));
+    let mut pills = Vec::new();
+    if !entry.is_canonical {
+        pills.push((
+            if short { "[Main]" } else { "[Make main]" },
+            Click::AddressMakeMain(idx),
+        ));
+        if !entry.is_alt {
+            pills.push((
+                if short { "[Publish]" } else { "[Publish alt]" },
+                Click::AddressPublishAlt(idx),
+            ));
+        }
+    }
+    if entry.is_canonical || entry.is_alt {
+        pills.push(("[Unpublish]", Click::AddressUnpublish(idx)));
+    }
+    if local_on_own_hs {
+        pills.push((
+            if short { "[Delete]" } else { "[Delete local]" },
+            Click::AddressDeleteLocal(idx),
+        ));
+    }
+    pills
+}
+
+fn tight_pills_width(pills: &[(&str, Click)]) -> usize {
+    if pills.is_empty() {
+        0
+    } else {
+        pills.iter().map(|(l, _)| width(l)).sum::<usize>() + pills.len() - 1
+    }
+}
+
 #[expect(clippy::too_many_arguments)]
 fn draw_addresses_subview(
     frame: &mut Frame,
@@ -4451,52 +4520,34 @@ fn draw_addresses_subview(
             row(inner, y),
         );
     } else if avail > 0 {
-        let skip = if *selected >= avail {
-            *selected + 1 - avail
-        } else {
-            0
-        };
         let own_hs = details.own_homeserver.as_deref();
-        for (idx, entry) in entries.iter().enumerate().skip(skip).take(avail) {
+        let sel_pills = if can_edit && !busy {
+            address_pills(&entries[*selected], *selected, own_hs, false)
+        } else {
+            Vec::new()
+        };
+        let sel_pills_w: usize = sel_pills.iter().map(|(l, _)| width(l) + 1).sum();
+        let sel_tag_text = address_tag_text(&entries[*selected]);
+        let need_alias = width(&entries[*selected].alias).min(16);
+        let inline_ok =
+            sel_pills.is_empty() || 2 + need_alias + width(&sel_tag_text) + sel_pills_w <= room;
+        let extra_row = !inline_ok && avail >= 2;
+        let visible = if extra_row { avail - 1 } else { avail };
+        let skip = (*selected + 1).saturating_sub(visible);
+        for (idx, entry) in entries.iter().enumerate().skip(skip).take(visible) {
             let r = row(inner, y);
             let is_sel = idx == *selected;
             let row_hit = hit(Click::AddressRow(idx));
-            let mut tags = Vec::new();
-            if entry.is_canonical {
-                tags.push("main");
-            }
-            if entry.is_alt {
-                tags.push("alt");
-            }
-            if entry.is_local {
-                tags.push("local");
-            }
-            let tag_text = if tags.is_empty() {
-                String::new()
+            let tag_text = address_tag_text(entry);
+            let inline_pills = if is_sel && inline_ok {
+                sel_pills.as_slice()
             } else {
-                format!(" [{}]", tags.join("·"))
+                &[]
             };
-            let local_on_own_hs =
-                entry.is_local && own_hs.is_none_or(|hs| entry.alias.ends_with(&format!(":{hs}")));
-            let mut pills = Vec::new();
-            if can_edit && is_sel && !busy {
-                if !entry.is_canonical {
-                    pills.push(("[Make main]", Click::AddressMakeMain(idx)));
-                    if !entry.is_alt {
-                        pills.push(("[Publish alt]", Click::AddressPublishAlt(idx)));
-                    }
-                }
-                if entry.is_canonical || entry.is_alt {
-                    pills.push(("[Unpublish]", Click::AddressUnpublish(idx)));
-                }
-                if local_on_own_hs {
-                    pills.push(("[Delete local]", Click::AddressDeleteLocal(idx)));
-                }
-            }
-            let pills_w: usize = if pills.is_empty() {
+            let pills_w = if inline_pills.is_empty() {
                 0
             } else {
-                pills.iter().map(|(l, _)| width(l) + 1).sum()
+                sel_pills_w
             };
             let alias_room = (r.width as usize).saturating_sub(2 + width(&tag_text) + pills_w);
             let line_style = if is_sel {
@@ -4516,17 +4567,43 @@ fn draw_addresses_subview(
             );
             if !busy {
                 app.hits.add(r, row_hit);
-                if !pills.is_empty() {
-                    draw_pill_buttons(frame, app, theme, r, pills_w, &pills);
+                if !inline_pills.is_empty() {
+                    draw_pill_buttons(frame, app, theme, r, pills_w, inline_pills);
                 }
             }
             y += 1;
+            if is_sel && extra_row {
+                let btn_r = row(inner, y);
+                let short_pills = address_pills(entry, idx, own_hs, true);
+                let (pills, pill_rect) = if 2 + tight_pills_width(&sel_pills) <= room {
+                    (
+                        sel_pills.as_slice(),
+                        Rect::new(btn_r.x + 2, btn_r.y, btn_r.width.saturating_sub(2), 1),
+                    )
+                } else if 2 + tight_pills_width(&short_pills) <= room {
+                    (
+                        short_pills.as_slice(),
+                        Rect::new(btn_r.x + 2, btn_r.y, btn_r.width.saturating_sub(2), 1),
+                    )
+                } else {
+                    (short_pills.as_slice(), btn_r)
+                };
+                draw_pill_buttons(
+                    frame,
+                    app,
+                    theme,
+                    pill_rect,
+                    pill_rect.width as usize,
+                    pills,
+                );
+                y += 1;
+            }
         }
     }
 
     if confirm_on_status
         && info.busy.is_none()
-        && error.or(info.error.as_deref()).is_none()
+        && error.is_none()
         && let Some(msg) = confirm_msg.as_deref()
     {
         frame.render_widget(
@@ -5259,10 +5336,11 @@ mod tests {
         }
     }
 
-    fn render_setting_subview(
+    fn render_setting_subview_with_info_error(
         details: RoomDetails,
         subview: SettingSubview,
         platform: crate::platform::Platform,
+        info_error: Option<&str>,
         screen_w: u16,
         screen_h: u16,
     ) -> (App, Rect, Vec<String>) {
@@ -5272,6 +5350,7 @@ mod tests {
         let mut info = InfoPopup::new(&room.id, &room.name, room.kind);
         info.details = Some(details);
         info.setting_view = Some(subview);
+        info.error = info_error.map(str::to_owned);
         app.modal = Some(Modal::RoomInfo(Box::new(info)));
         let mut terminal = Terminal::new(TestBackend::new(screen_w, screen_h)).unwrap();
         terminal
@@ -5296,6 +5375,53 @@ mod tests {
             })
             .collect();
         (app, inner, lines)
+    }
+
+    fn render_setting_subview(
+        details: RoomDetails,
+        subview: SettingSubview,
+        platform: crate::platform::Platform,
+        screen_w: u16,
+        screen_h: u16,
+    ) -> (App, Rect, Vec<String>) {
+        render_setting_subview_with_info_error(details, subview, platform, None, screen_w, screen_h)
+    }
+
+    fn assert_subview_hits_inside(app: &App, inner: Rect, ctx: &str) {
+        let mut ids = Vec::new();
+        for i in 0..5 {
+            ids.push(hit(Click::SettingChoice(i)));
+            ids.push(hit(Click::SettingSlot(i)));
+            ids.push(hit(Click::AddressRow(i)));
+            ids.push(hit(Click::AddressMakeMain(i)));
+            ids.push(hit(Click::AddressPublishAlt(i)));
+            ids.push(hit(Click::AddressUnpublish(i)));
+            ids.push(hit(Click::AddressDeleteLocal(i)));
+        }
+        for row_idx in 0..PermAction::ALL.len() {
+            for &(level, _) in &PermAction::LEVELS {
+                ids.push(hit(Click::PermSet(row_idx, level)));
+            }
+        }
+        for target in [
+            InputTarget::RoomSettingEncrypt,
+            InputTarget::RoomSettingAvatar,
+            InputTarget::RoomSettingAlias,
+        ] {
+            ids.push(HitId::Input(target));
+            ids.push(HitId::InputLabel(target));
+        }
+        for id in ids {
+            if let Some(r) = app.hits.rect_of(id) {
+                assert!(
+                    r.x >= inner.x
+                        && r.right() <= inner.right()
+                        && r.y >= inner.y
+                        && r.bottom() <= inner.bottom(),
+                    "{ctx}: hit {id:?} rect {r:?} lies outside inner {inner:?}"
+                );
+            }
+        }
     }
 
     fn full_settings_details() -> RoomDetails {
@@ -5381,7 +5507,7 @@ mod tests {
 
                 // 1. JoinRule (first & last)
                 for (sel, needle) in [(0, "▸ Invite only"), (4, "▸ Space members")] {
-                    let (app, _, lines) = render_setting_subview(
+                    let (app, inner, lines) = render_setting_subview(
                         base.clone(),
                         SettingSubview::JoinRule { selected: sel },
                         Platform::Terminal,
@@ -5394,11 +5520,12 @@ mod tests {
                         app.hits.rect_of(hit(Click::SettingChoice(sel))).is_some(),
                         "JoinRule({sel}) missing hit {ctx}"
                     );
+                    assert_subview_hits_inside(&app, inner, &format!("JoinRule({sel}) {ctx}"));
                 }
 
                 // 2. GuestAccess (first & last)
                 for (sel, needle) in [(0, "▸ Forbidden"), (1, "▸ Can join")] {
-                    let (app, _, lines) = render_setting_subview(
+                    let (app, inner, lines) = render_setting_subview(
                         base.clone(),
                         SettingSubview::GuestAccess { selected: sel },
                         Platform::Terminal,
@@ -5411,11 +5538,12 @@ mod tests {
                         app.hits.rect_of(hit(Click::SettingChoice(sel))).is_some(),
                         "GuestAccess({sel}) missing hit {ctx}"
                     );
+                    assert_subview_hits_inside(&app, inner, &format!("GuestAccess({sel}) {ctx}"));
                 }
 
                 // 3. History (first & last)
                 for (sel, needle) in [(0, "▸ Shared"), (3, "▸ World readable")] {
-                    let (app, _, lines) = render_setting_subview(
+                    let (app, inner, lines) = render_setting_subview(
                         base.clone(),
                         SettingSubview::History { selected: sel },
                         Platform::Terminal,
@@ -5428,11 +5556,12 @@ mod tests {
                         app.hits.rect_of(hit(Click::SettingChoice(sel))).is_some(),
                         "History({sel}) missing hit {ctx}"
                     );
+                    assert_subview_hits_inside(&app, inner, &format!("History({sel}) {ctx}"));
                 }
 
                 // 4. JoinSpaces (populated first/last + empty)
                 for (sel, needle) in [(0, "Alpha Space"), (4, "Omega Space")] {
-                    let (app, _, lines) = render_setting_subview(
+                    let (app, inner, lines) = render_setting_subview(
                         base.clone(),
                         SettingSubview::JoinSpaces {
                             rule: RoomJoinRule::Restricted,
@@ -5459,9 +5588,10 @@ mod tests {
                         app.hits.rect_of(hit(Click::SettingSlot(1))).is_some(),
                         "JoinSpaces({sel}) Save hit {ctx}"
                     );
+                    assert_subview_hits_inside(&app, inner, &format!("JoinSpaces({sel}) {ctx}"));
                 }
                 {
-                    let (app, _, lines) = render_setting_subview(
+                    let (app, inner, lines) = render_setting_subview(
                         base.clone(),
                         SettingSubview::JoinSpaces {
                             rule: RoomJoinRule::KnockRestricted,
@@ -5483,11 +5613,12 @@ mod tests {
                         app.hits.rect_of(hit(Click::SettingSlot(1))).is_some(),
                         "JoinSpaces(empty) Save hit {ctx}"
                     );
+                    assert_subview_hits_inside(&app, inner, &format!("JoinSpaces(empty) {ctx}"));
                 }
 
                 // 5. ListConfirm
                 {
-                    let (app, _, lines) = render_setting_subview(
+                    let (app, inner, lines) = render_setting_subview(
                         base.clone(),
                         SettingSubview::ListConfirm {
                             focus: 1,
@@ -5507,11 +5638,12 @@ mod tests {
                         app.hits.rect_of(hit(Click::SettingSlot(1))).is_some(),
                         "ListConfirm hit {ctx}"
                     );
+                    assert_subview_hits_inside(&app, inner, &format!("ListConfirm {ctx}"));
                 }
 
                 // 6. UpgradeConfirm (top & bottom scroll)
                 for scroll in [0usize, usize::MAX] {
-                    let (app, _, lines) = render_setting_subview(
+                    let (app, inner, lines) = render_setting_subview(
                         base.clone(),
                         SettingSubview::UpgradeConfirm {
                             focus: 1,
@@ -5534,6 +5666,11 @@ mod tests {
                     assert!(
                         app.hits.rect_of(hit(Click::SettingSlot(1))).is_some(),
                         "UpgradeConfirm({scroll}) hit {ctx}"
+                    );
+                    assert_subview_hits_inside(
+                        &app,
+                        inner,
+                        &format!("UpgradeConfirm({scroll}) {ctx}"),
                     );
                 }
 
@@ -5595,6 +5732,7 @@ mod tests {
                             "EncryptConfirm inner.height=6 mismatch {ctx}:\n{text}"
                         );
                     }
+                    assert_subview_hits_inside(&app, inner, &format!("EncryptConfirm {ctx}"));
                 }
 
                 // 8. Picture (native & browser)
@@ -5604,7 +5742,7 @@ mod tests {
                 ] {
                     let mut details = base.clone();
                     details.avatar_url = has_pic.then(|| "mxc://example.org/pic".to_owned());
-                    let (app, _, lines) = render_setting_subview(
+                    let (app, inner, lines) = render_setting_subview(
                         details,
                         SettingSubview::Picture {
                             path: LineEdit::default(),
@@ -5636,6 +5774,11 @@ mod tests {
                         app.hits.rect_of(hit(Click::SettingSlot(1))).is_some(),
                         "Picture({platform:?}) slot hit {ctx}"
                     );
+                    assert_subview_hits_inside(
+                        &app,
+                        inner,
+                        &format!("Picture({platform:?}) {ctx}"),
+                    );
                 }
 
                 // 9. Addresses (editable, empty, confirm_delete, error+confirm_delete, read-only)
@@ -5656,16 +5799,45 @@ mod tests {
                         h,
                     );
                     let text = lines.join("\n");
-                    if sel == 0 || inner.width >= 57 {
-                        assert!(
-                            text.contains(expected),
-                            "Addresses({sel},{focus}) {ctx}:\n{text}"
-                        );
-                    }
+                    let row_r = app
+                        .hits
+                        .rect_of(hit(Click::AddressRow(sel)))
+                        .unwrap_or_else(|| panic!("Addresses({sel},{focus}) row hit {ctx}"));
+                    let row_line = &lines[(row_r.y - inner.y) as usize];
                     assert!(
-                        app.hits.rect_of(hit(Click::AddressRow(sel))).is_some(),
-                        "Addresses({sel},{focus}) row hit {ctx}"
+                        row_line.contains(expected),
+                        "Addresses({sel},{focus}) row {ctx} missing {expected}:\n{text}"
                     );
+                    assert_subview_hits_inside(
+                        &app,
+                        inner,
+                        &format!("Addresses({sel},{focus}) {ctx}"),
+                    );
+                    if sel == 3 && (w == 36 || w == 41) {
+                        let has_two_rows =
+                            inner.height == 5 || inner.height == 6 || inner.height >= 8;
+                        for click in [
+                            Click::AddressMakeMain(3),
+                            Click::AddressPublishAlt(3),
+                            Click::AddressDeleteLocal(3),
+                        ] {
+                            let pill_r = app.hits.rect_of(hit(click));
+                            if has_two_rows {
+                                let pr = pill_r.unwrap_or_else(|| {
+                                    panic!("Addresses(3,{focus}) missing {click:?} at {ctx} (inner={inner:?}):\n{text}")
+                                });
+                                assert!(
+                                    pr.y == row_r.y + 1 && pr.y < inner.bottom() - 1,
+                                    "Addresses(3,{focus}) {click:?} wrong row at {ctx} (row={row_r:?}, pill={pr:?}, inner={inner:?}):\n{text}"
+                                );
+                            } else {
+                                assert!(
+                                    pill_r.is_none(),
+                                    "Addresses(3,{focus}) unexpected inline {click:?} when avail==1 at {ctx} (inner={inner:?}):\n{text}"
+                                );
+                            }
+                        }
+                    }
                     if inner.height >= 4 || focus == 0 {
                         assert!(
                             app.hits
@@ -5686,7 +5858,7 @@ mod tests {
                     empty.canonical_alias = None;
                     empty.alt_aliases.clear();
                     empty.local_aliases.clear();
-                    let (app, _, lines) = render_setting_subview(
+                    let (app, inner, lines) = render_setting_subview(
                         empty,
                         SettingSubview::Addresses {
                             input: LineEdit::default(),
@@ -5712,6 +5884,7 @@ mod tests {
                             .is_some(),
                         "Addresses(empty) input hit {ctx}"
                     );
+                    assert_subview_hits_inside(&app, inner, &format!("Addresses(empty) {ctx}"));
                 }
                 for with_local_err in [false, true] {
                     let mut details = base.clone();
@@ -5737,15 +5910,21 @@ mod tests {
                         text.contains("Delete local"),
                         "Addresses(confirm,err={with_local_err}) {ctx}:\n{text}"
                     );
-                    if inner.width >= 57 {
-                        assert!(
-                            text.contains("#local"),
-                            "Addresses(confirm,err={with_local_err}) row {ctx}:\n{text}"
-                        );
-                    }
+                    let row_r = app
+                        .hits
+                        .rect_of(hit(Click::AddressRow(3)))
+                        .unwrap_or_else(|| {
+                            panic!("Addresses(confirm,err={with_local_err}) hit {ctx}")
+                        });
+                    let row_line = &lines[(row_r.y - inner.y) as usize];
                     assert!(
-                        app.hits.rect_of(hit(Click::AddressRow(3))).is_some(),
-                        "Addresses(confirm,err={with_local_err}) hit {ctx}"
+                        row_line.contains("#local"),
+                        "Addresses(confirm,err={with_local_err}) row {ctx}:\n{text}"
+                    );
+                    assert_subview_hits_inside(
+                        &app,
+                        inner,
+                        &format!("Addresses(confirm,err={with_local_err}) {ctx}"),
                     );
                     if with_local_err && inner.height >= 7 {
                         assert!(
@@ -5753,6 +5932,44 @@ mod tests {
                             "Addresses(confirm+err) lost local error {ctx}:\n{text}"
                         );
                     }
+                }
+                // Low 2: an older info.error must not hide confirm_delete in short windows.
+                {
+                    let (app, inner, lines) = render_setting_subview_with_info_error(
+                        base.clone(),
+                        SettingSubview::Addresses {
+                            input: LineEdit::default(),
+                            focus: 0,
+                            selected: 3,
+                            confirm_delete: Some("#local:example.org".into()),
+                            error: None,
+                            notice: None,
+                        },
+                        Platform::Terminal,
+                        Some("Old room error"),
+                        w,
+                        h,
+                    );
+                    let text = lines.join("\n");
+                    assert!(
+                        text.contains("Delete local"),
+                        "Addresses(confirm+old info.error) {ctx}:\n{text}"
+                    );
+                    let row_r = app
+                        .hits
+                        .rect_of(hit(Click::AddressRow(3)))
+                        .unwrap_or_else(|| {
+                            panic!("Addresses(confirm+old info.error) row hit {ctx}")
+                        });
+                    assert!(
+                        lines[(row_r.y - inner.y) as usize].contains("#local"),
+                        "Addresses(confirm+old info.error) row {ctx}:\n{text}"
+                    );
+                    assert_subview_hits_inside(
+                        &app,
+                        inner,
+                        &format!("Addresses(confirm+old info.error) {ctx}"),
+                    );
                 }
                 {
                     let mut ro = base.clone();
@@ -5782,6 +5999,7 @@ mod tests {
                         app.hits.rect_of(hit(Click::AddressRow(3))).is_some(),
                         "Addresses(ro) hit {ctx}"
                     );
+                    assert_subview_hits_inside(&app, inner, &format!("Addresses(ro) {ctx}"));
                     if inner.height >= 4 {
                         assert!(
                             text.contains("Alias fetch failed"),
@@ -5829,6 +6047,7 @@ mod tests {
                         save_rect.y < inner.bottom() - 1,
                         "Permissions({sel}) Save collided with status at {ctx} (inner={inner:?}, save={save_rect:?}):\n{text}"
                     );
+                    assert_subview_hits_inside(&app, inner, &format!("Permissions({sel}) {ctx}"));
                 }
                 {
                     let mut ro = base;
@@ -5839,7 +6058,7 @@ mod tests {
                         knock_restricted: true,
                     });
                     for sel in [0usize, 5] {
-                        let (app, _, lines) = render_setting_subview(
+                        let (app, inner, lines) = render_setting_subview(
                             ro.clone(),
                             SettingSubview::Permissions {
                                 draft: RoomPermissions::default(),
@@ -5858,6 +6077,11 @@ mod tests {
                         assert!(
                             app.hits.rect_of(hit(Click::SettingSlot(1))).is_some(),
                             "Permissions(ro,{sel}) Back hit {ctx}"
+                        );
+                        assert_subview_hits_inside(
+                            &app,
+                            inner,
+                            &format!("Permissions(ro,{sel}) {ctx}"),
                         );
                     }
                 }
