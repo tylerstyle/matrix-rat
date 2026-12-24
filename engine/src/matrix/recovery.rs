@@ -1225,10 +1225,12 @@ pub(super) mod tests {
     use matrix_sdk::config::SyncSettings;
     use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
 
-    use crate::matrix::verify::tests::{homeserver, new_account, trace, wait_for, worker_paths};
+    use crate::matrix::verify::tests::{
+        came, homeserver, new_account, trace, wait_for, worker_paths,
+    };
     use crate::matrix::{
         BackupStatus, DevicesCmd, DevicesEvent, Identity, MatrixCmd, MatrixEvent, MatrixHandle,
-        RecoveryStatus, SecretStoreMode, WorkerOptions, spawn_with,
+        RecoveryStatus, SecretStoreMode, Security, WorkerOptions, spawn_with,
     };
 
     /// A plain SDK client (like Element would be) logged in as a new device, synced once.
@@ -1253,8 +1255,20 @@ pub(super) mod tests {
 
     /// The worker's answer to the recovery request `request`.
     async fn answer(events: &mut crate::matrix::MatrixEventRx, request: u64) -> RecoveryOutcome {
+        answer_and_status(events, request, &mut None).await
+    }
+
+    /// As [`answer`], and keeps the last encryption status that came before it.
+    async fn answer_and_status(
+        events: &mut crate::matrix::MatrixEventRx,
+        request: u64,
+        status: &mut Option<Security>,
+    ) -> RecoveryOutcome {
         let mut got = None;
         wait_for(events, "the answer about recovery", |e| {
+            if let MatrixEvent::Security(now) = e {
+                *status = Some(*now);
+            }
             if let MatrixEvent::Devices(DevicesEvent::Recovery {
                 request: r,
                 outcome,
@@ -1317,19 +1331,20 @@ pub(super) mod tests {
         events: &mut crate::matrix::MatrixEventRx,
         password: &str,
     ) -> RecoveryKey {
+        let mut status = None;
         a.send(MatrixCmd::Devices(DevicesCmd::SetUpRecovery {
             request: 1,
             password: None,
         }));
         // Servers that follow MSC3967 (Continuwuity, Tuwunel) take the account's first
         // identity without a password; others ask for it.
-        let outcome = match answer(events, 1).await {
+        let outcome = match answer_and_status(events, 1, &mut status).await {
             RecoveryOutcome::NeedsPassword { rejected: false } => {
                 a.send(MatrixCmd::Devices(DevicesCmd::SetUpRecovery {
                     request: 2,
                     password: Some(Zeroizing::new("not the password".to_owned())),
                 }));
-                let outcome = answer(events, 2).await;
+                let outcome = answer_and_status(events, 2, &mut status).await;
                 assert!(
                     matches!(outcome, RecoveryOutcome::NeedsPassword { rejected: true }),
                     "{outcome:?}"
@@ -1338,7 +1353,7 @@ pub(super) mod tests {
                     request: 3,
                     password: Some(Zeroizing::new(password.to_owned())),
                 }));
-                answer(events, 3).await
+                answer_and_status(events, 3, &mut status).await
             }
             outcome => outcome,
         };
@@ -1349,15 +1364,25 @@ pub(super) mod tests {
         // As matrix-sdk writes it: 12 groups of four characters.
         assert_eq!(key.groups().count(), 12, "the key's groups");
         assert!(key.groups().all(|group| group.chars().count() == 4));
-        wait_for(events, "recovery ready, backing up", |e| {
-            matches!(e, MatrixEvent::Security(s)
-                if s.recovery == RecoveryStatus::Ready
-                    && s.backup == BackupStatus::Enabled
-                    && s.identity == Identity::Present
-                    && s.signing_keys
-                    && s.master_key)
-        })
-        .await;
+        let ready = |s: &Security| {
+            s.recovery == RecoveryStatus::Ready
+                && s.backup == BackupStatus::Enabled
+                && s.identity == Identity::Present
+                && s.signing_keys
+                && s.master_key
+        };
+        // The status is told once, as it changes: that can be before the answer.
+        if !status.as_ref().is_some_and(ready)
+            && !came(events, "recovery ready, backing up", |e| {
+                if let MatrixEvent::Security(now) = e {
+                    status = Some(*now);
+                }
+                status.as_ref().is_some_and(ready)
+            })
+            .await
+        {
+            panic!("recovery is not ready: {status:?}");
+        }
         key
     }
 
