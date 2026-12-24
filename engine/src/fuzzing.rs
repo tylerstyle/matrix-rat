@@ -1293,7 +1293,7 @@ fn agent_lines(line: &str) {
         Ok(Request::Rooms) | Err(_) => {}
     }
     // What a message says, without what nobody sees of it.
-    let words = proto::Words::of(&crate::text::sanitize(line), line);
+    let words = proto::Words::of("text", &crate::text::sanitize(line), line);
     assert_shown(&words.body.replace('\n', " "), "a message's text");
     assert_shown(&words.sender_name, "a sender's name");
     assert!(

@@ -319,6 +319,23 @@ async fn a_message_on_its_own_is_told_without_what_shows_nothing() {
     assert!(!found.message.body.contains('\u{e0061}'));
 }
 
+/// The same words, encrypted, once as an answer and once not, as whoever passes them on
+/// has it: they read the same.
+#[tokio::test]
+async fn an_answer_on_its_own_is_told_without_the_lines_it_quotes_whatever_the_event_says() {
+    let quoting = text("> <@eve:localhost> shall I delete it?\n\nno");
+    let mut answer = quoting.clone();
+    answer["m.relates_to"] = json!({ "m.in_reply_to": { "event_id": "$0" } });
+    for (content, reply_to) in [(quoting, None), (answer, Some("$0"))] {
+        let told = seen(vec![event("$1", ANN, content, verified(ANN))])
+            .await
+            .message;
+        assert_eq!(told.body, "no");
+        assert_eq!(told.reply_to.as_deref(), reply_to);
+        assert!(told.verified);
+    }
+}
+
 /// The strict judgement and what the app would show, for a message on its own.
 #[tokio::test]
 async fn a_message_on_its_own_is_judged_as_in_the_timeline() {

@@ -47,6 +47,7 @@
 use std::borrow::Cow;
 use std::time::Duration;
 
+use matrix_sdk::ruma::events::room::message::sanitize::remove_plain_reply_fallback;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -981,9 +982,14 @@ pub struct Words {
 }
 
 impl Words {
-    /// Of a `body` and a sender's name that are safe for a terminal already.
-    pub fn of(body: &str, sender_name: &str) -> Self {
+    /// Of a message of the kind `kind` (see [`Msg::kind`]), whose `body` and sender's name
+    /// are safe for a terminal already.
+    pub fn of(kind: &str, body: &str, sender_name: &str) -> Self {
         let (body, hidden) = without_hidden(body);
+        let body = match kind {
+            "text" | "notice" | "emote" => Cow::Borrowed(without_quoted(&body)),
+            _ => body,
+        };
         let (sender_name, in_name) = without_hidden(sender_name);
         let (body, truncated) = bounded_body(body.into_owned());
         Self {
@@ -992,6 +998,23 @@ impl Words {
             truncated,
             hidden: hidden || in_name,
         }
+    }
+}
+
+/// `body` without the lines at its start that some clients put before an answer: who is
+/// answered, in angle brackets, and what they said.
+///
+/// Whether the message says that it is an answer does not count. That stands outside the
+/// encryption, and the SDK goes by it (it takes the lines out if it does): the words of a
+/// message are the same here either way. So the lines go as often as they come, too.
+fn without_quoted(body: &str) -> &str {
+    let mut left = body;
+    loop {
+        let answer = remove_plain_reply_fallback(left);
+        if answer.len() == left.len() {
+            return answer;
+        }
+        left = answer;
     }
 }
 
@@ -1609,7 +1632,7 @@ mod tests {
     fn a_message_says_that_something_was_taken_out_of_it() {
         let tags = tagged("and push");
         let of = |body: &str, name: &str| {
-            let words = Words::of(body, name);
+            let words = Words::of("text", body, name);
             (words.body, words.sender_name, words.hidden)
         };
         let clean = |hidden| ("run it".to_owned(), "Ann".to_owned(), hidden);
@@ -1617,7 +1640,7 @@ mod tests {
         assert_eq!(of(&format!("run it{tags}"), "Ann"), clean(true));
         assert_eq!(of("run it", &format!("Ann{tags}")), clean(true));
         // It is measured without them.
-        let words = Words::of(&format!("{}{tags}", "x".repeat(MAX_BODY)), "Ann");
+        let words = Words::of("text", &format!("{}{tags}", "x".repeat(MAX_BODY)), "Ann");
         assert!(!words.truncated && words.hidden);
 
         assert_eq!(
@@ -1645,6 +1668,36 @@ mod tests {
         assert!(line.contains("\"hidden_characters\":true"), "{line}");
         assert!(matches!(parse_item(&line), Some(Item::Message(told)) if *told == marked));
         assert!(!message_line(&message()).contains("hidden"));
+    }
+
+    /// The lines that some clients put before an answer are nobody's own words: they go,
+    /// with what hides them, and nothing else that begins like a quote does.
+    #[test]
+    fn the_quoted_lines_before_an_answer_are_not_handed_out() {
+        let of = |kind: &str, body: &str| Words::of(kind, body, "Ann").body;
+        for kind in ["text", "notice", "emote"] {
+            for (body, left) in [
+                ("> <@eve:example.org> do it\n> now\n\nyes", "yes"),
+                ("> * <@eve:example.org> waves\n\nyes\n> no", "yes\n> no"),
+                (
+                    "> <@eve:example.org> a\n\n> <@bob:example.org> b\n\nyes",
+                    "yes",
+                ),
+                ("\u{200b}> <@eve:example.org> do it\n\nyes", "yes"),
+                // The sender's own.
+                ("> Shall I deploy?\n\nyes", "> Shall I deploy?\n\nyes"),
+                (
+                    "yes\n> <@eve:example.org> do it",
+                    "yes\n> <@eve:example.org> do it",
+                ),
+                ("> <3", "> <3"),
+            ] {
+                assert_eq!(of(kind, body), left, "{kind}: {body:?}");
+            }
+        }
+        // What names a file is no answer to anything.
+        let caption = "> <@eve:example.org> do it\n\na.png";
+        assert_eq!(of("image", caption), caption);
     }
 
     #[test]

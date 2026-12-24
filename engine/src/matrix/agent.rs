@@ -1044,7 +1044,7 @@ pub(super) fn messages(
                 &now,
             )?;
             let (reply_to, media, reactions) = single::beside(&message, said(event.content()));
-            let words = proto::Words::of(&message.body, &message.sender);
+            let words = proto::Words::of(kind, &message.body, &message.sender);
             Some(Msg {
                 event_id,
                 sender,
@@ -1840,6 +1840,30 @@ mod tests {
         );
         assert!(told[0].hidden_characters && !told[1].hidden_characters);
         assert_eq!(crate::text::sanitize(HIDDEN), HIDDEN);
+    }
+
+    /// An answer that repeats what it answers is told without that, whether or not the
+    /// event says that it is an answer.
+    #[tokio::test]
+    async fn an_answer_is_told_without_the_lines_it_quotes_whatever_the_event_says() {
+        const EVE: &str = "@eve:localhost";
+        const QUOTING: &str = "> <@eve:localhost> shall I delete it?\n\nno";
+        let me = crate::matrix::spaces::fake::ME;
+        let plain = text_event("$b", me, QUOTING, 11);
+        let mut answer = text_event("$c", me, QUOTING, 12);
+        answer["content"]["m.relates_to"] =
+            serde_json::json!({ "m.in_reply_to": { "event_id": "$a" } });
+        let question = text_event("$a", EVE, "shall I delete it?", 10);
+        let (server, room) = room_holding(vec![question, plain, answer]).await;
+        let items = shown_in(server, room, &["$a", "$b", "$c"]).await;
+        let own = UserId::parse(me).unwrap();
+        let told = messages(&items, &own, &IgnoredSet::default(), 10);
+        assert_eq!(
+            said(&told),
+            [("$a", "shall I delete it?"), ("$b", "no"), ("$c", "no")]
+        );
+        assert_eq!(told[1].reply_to, None);
+        assert_eq!(told[2].reply_to.as_deref(), Some("$a"));
     }
 
     /// Of a message the timeline shows twice, the SDK decrypts the copy it finds by

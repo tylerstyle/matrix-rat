@@ -275,7 +275,7 @@ fn told(vouched: &Vouched, encrypted: bool) -> Option<Msg> {
             &message.body
         }
     };
-    let words = proto::Words::of(text, &message.sender);
+    let words = proto::Words::of(kind, text, &message.sender);
     let (reply_to, media, reactions) = beside(message, content);
     Some(Msg {
         event_id: proto::clean_id(&message.id)?,
