@@ -315,6 +315,12 @@ impl HitMap {
             .map(|(rect, _)| *rect)
     }
 
+    /// Every registered `(rect, id)` pair in draw order (later entries sit on top).
+    #[cfg(test)]
+    pub(crate) fn entries(&self) -> &[(Rect, HitId)] {
+        &self.entries
+    }
+
     /// The pane under the pointer, looking through whatever lies on top of it.
     pub fn pane_at(&self, column: u16, row: u16) -> Option<Pane> {
         let position = Position::new(column, row);
