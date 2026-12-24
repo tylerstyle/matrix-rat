@@ -26,6 +26,8 @@ use crate::SanitizerConfig;
 pub struct Limits {
     /// Maximum input HTML length in bytes.
     pub max_input_bytes: usize,
+    /// Maximum number of attributes allowed on any single start or end tag.
+    pub max_attributes: usize,
     /// Maximum number of DOM nodes created during parsing.
     pub max_nodes: usize,
     /// Maximum element nesting depth below the document root.
@@ -38,6 +40,7 @@ impl Limits {
     /// Default limits for Matrix formatted message HTML.
     pub const DEFAULT: Self = Self {
         max_input_bytes: 128 * 1024,
+        max_attributes: 64,
         max_nodes: 4_096,
         max_depth: 128,
         max_output_bytes: 128 * 1024,
@@ -82,7 +85,9 @@ impl Html {
     /// If any limit is exceeded, parsing stops early and an empty `Html` with
     /// [`Self::limits_exceeded()`] returning `true` is returned.
     pub fn parse_with_limits(string: &str, limits: Limits) -> Self {
-        if string.len() > limits.max_input_bytes {
+        if string.len() > limits.max_input_bytes
+            || exceeds_tag_attribute_limit(string, limits.max_attributes)
+        {
             return Self::empty_exceeded(limits);
         }
 
@@ -300,6 +305,169 @@ impl Drop for Html {
     fn drop(&mut self) {
         clear_tree(&self.document);
     }
+}
+
+/// Linear quote-aware pre-scan that returns `true` if any start or end tag carries more
+/// than `max_attributes` attributes before `html5ever` tokenizes the input.
+fn exceeds_tag_attribute_limit(input: &str, max_attributes: usize) -> bool {
+    #[derive(Clone, Copy)]
+    enum State {
+        Data,
+        TagName,
+        BeforeAttrName,
+        AttrName,
+        AfterAttrName,
+        BeforeAttrValue,
+        AttrValueDoubleQuoted,
+        AttrValueSingleQuoted,
+        AttrValueUnquoted,
+    }
+
+    const fn is_html_space(b: u8) -> bool {
+        matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0C)
+    }
+
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    let mut state = State::Data;
+    let mut attrs = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        match state {
+            State::Data => {
+                if b == b'<' {
+                    if bytes.get(i + 1..i + 4) == Some(b"!--") {
+                        // HTML comments close at `<!-->`, `<!--->`, `-->`, or `--!>`.
+                        if bytes.get(i + 4) == Some(&b'>') {
+                            i += 5;
+                            continue;
+                        }
+                        if bytes.get(i + 4..i + 6) == Some(b"->") {
+                            i += 6;
+                            continue;
+                        }
+                        i += 4;
+                        let mut closed = false;
+                        while i < bytes.len() {
+                            if bytes.get(i..i + 3) == Some(b"-->") {
+                                i += 3;
+                                closed = true;
+                                break;
+                            }
+                            if bytes.get(i..i + 4) == Some(b"--!>") {
+                                i += 4;
+                                closed = true;
+                                break;
+                            }
+                            i += 1;
+                        }
+                        if !closed {
+                            break;
+                        }
+                        continue;
+                    }
+                    let next = bytes.get(i + 1).copied();
+                    if next.is_some_and(|c| c.is_ascii_alphabetic()) {
+                        state = State::TagName;
+                        attrs = 0;
+                        i += 2;
+                        continue;
+                    }
+                    if next == Some(b'/')
+                        && bytes.get(i + 2).copied().is_some_and(|c| c.is_ascii_alphabetic())
+                    {
+                        state = State::TagName;
+                        attrs = 0;
+                        i += 3;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+            State::TagName => {
+                if b == b'>' {
+                    state = State::Data;
+                } else if is_html_space(b) || b == b'/' {
+                    state = State::BeforeAttrName;
+                }
+                i += 1;
+            }
+            State::BeforeAttrName => {
+                if b == b'>' {
+                    state = State::Data;
+                } else if !is_html_space(b) && b != b'/' {
+                    attrs = attrs.saturating_add(1);
+                    if attrs > max_attributes {
+                        return true;
+                    }
+                    state = State::AttrName;
+                }
+                i += 1;
+            }
+            State::AttrName => {
+                if b == b'>' {
+                    state = State::Data;
+                } else if b == b'=' {
+                    state = State::BeforeAttrValue;
+                } else if b == b'/' {
+                    state = State::BeforeAttrName;
+                } else if is_html_space(b) {
+                    state = State::AfterAttrName;
+                }
+                i += 1;
+            }
+            State::AfterAttrName => {
+                if b == b'>' {
+                    state = State::Data;
+                } else if b == b'=' {
+                    state = State::BeforeAttrValue;
+                } else if b == b'/' {
+                    state = State::BeforeAttrName;
+                } else if !is_html_space(b) {
+                    attrs = attrs.saturating_add(1);
+                    if attrs > max_attributes {
+                        return true;
+                    }
+                    state = State::AttrName;
+                }
+                i += 1;
+            }
+            State::BeforeAttrValue => {
+                if b == b'>' {
+                    state = State::Data;
+                } else if b == b'"' {
+                    state = State::AttrValueDoubleQuoted;
+                } else if b == b'\'' {
+                    state = State::AttrValueSingleQuoted;
+                } else if !is_html_space(b) {
+                    state = State::AttrValueUnquoted;
+                }
+                i += 1;
+            }
+            State::AttrValueDoubleQuoted => {
+                if b == b'"' {
+                    state = State::BeforeAttrName;
+                }
+                i += 1;
+            }
+            State::AttrValueSingleQuoted => {
+                if b == b'\'' {
+                    state = State::BeforeAttrName;
+                }
+                i += 1;
+            }
+            State::AttrValueUnquoted => {
+                if b == b'>' {
+                    state = State::Data;
+                } else if is_html_space(b) {
+                    state = State::BeforeAttrName;
+                }
+                i += 1;
+            }
+        }
+    }
+    false
 }
 
 fn next_chunk(rest: &str) -> (&str, &str) {
@@ -877,6 +1045,7 @@ mod tests {
     fn input_limit_rejects_before_parsing() {
         let limits = Limits {
             max_input_bytes: 16,
+            max_attributes: 8,
             max_nodes: 32,
             max_depth: 16,
             max_output_bytes: 128,
@@ -901,9 +1070,54 @@ mod tests {
     }
 
     #[test]
+    fn attribute_limit_rejects_excess_attributes_and_allows_multiword_quoted_values() {
+        let limits = Limits {
+            max_input_bytes: 256,
+            max_attributes: 3,
+            max_nodes: 32,
+            max_depth: 16,
+            max_output_bytes: 256,
+        };
+
+        // Quoted attribute values with many words, `>`, `<`, `=`, `/` count as one attribute each.
+        let quoted_ok = concat!(
+            r#"<a title="one two three four five six > seven < eight = nine / ten" "#,
+            r#"data-mx-maths="a + b > c and d < e" "#,
+            r#"href="https://example.org/a/b/c">x</a>"#,
+        );
+        let ok = Html::parse_with_limits(quoted_ok, limits);
+        assert!(!ok.limits_exceeded());
+        assert_eq!(ok.to_string(), quoted_ok);
+
+        // Unquoted URL with slashes also counts as one attribute.
+        let unquoted = "<a href=https://example.org/a/b/c/d title='a b c d' rel=nofollow>x</a>";
+        assert!(!Html::parse_with_limits(unquoted, limits).limits_exceeded());
+
+        // Comments containing many words do not count, but tags after abrupt/normal comment ends do.
+        let in_comment = "<!-- <div a b c d e f> --><b>ok</b>";
+        assert!(!Html::parse_with_limits(in_comment, limits).limits_exceeded());
+
+        for over in [
+            r#"<div a="1" b="2" c="3" d="4">x</div>"#,
+            r#"<div a="1"b="2"c="3"d="4">x</div>"#,
+            "<div a b c d>x</div>",
+            "<div a/b/c/d>x</div>",
+            "</div a='1' b='2' c='3' d='4'>",
+            "<!--><div a b c d>x</div>",
+            "<!---><div a b c d>x</div>",
+            "<!-- c --!><div a b c d>x</div>",
+        ] {
+            let html = Html::parse_with_limits(over, limits);
+            assert!(html.limits_exceeded(), "{over}");
+            assert_eq!(html.to_string(), "", "{over}");
+        }
+    }
+
+    #[test]
     fn node_limit_stops_active_formatting_reconstruction() {
         let limits = Limits {
             max_input_bytes: 128,
+            max_attributes: 8,
             max_nodes: 10,
             max_depth: 16,
             max_output_bytes: 256,
@@ -934,6 +1148,7 @@ mod tests {
     fn depth_limit_rejects_nested_elements() {
         let limits = Limits {
             max_input_bytes: 128,
+            max_attributes: 8,
             max_nodes: 32,
             max_depth: 4,
             max_output_bytes: 256,
@@ -953,6 +1168,7 @@ mod tests {
     fn output_limit_returns_empty_string() {
         let limits = Limits {
             max_input_bytes: 128,
+            max_attributes: 8,
             max_nodes: 32,
             max_depth: 16,
             max_output_bytes: 40,
@@ -996,6 +1212,7 @@ mod tests {
     fn normal_html_within_limits_matches_upstream_output() {
         let limits = Limits {
             max_input_bytes: 128,
+            max_attributes: 8,
             max_nodes: 32,
             max_depth: 8,
             max_output_bytes: 128,

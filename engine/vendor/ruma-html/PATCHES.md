@@ -1,20 +1,23 @@
 # Local patches to vendored `ruma-html` (0.10.0)
 
 Vendored from the crates.io release 0.10.0 (`https://github.com/ruma/ruma`): `Cargo.toml`,
-`README.md`, `CHANGELOG.md`, and `src/`. Upstream declares `license = "MIT"` in
-`Cargo.toml` (no separate `LICENSE` file is included in the crates.io archive). Its upstream
-`[dev-dependencies]` (`assert_matches`, `strass`) and `tests/` integration suite are omitted
-so no extra crates are pulled into the workspace `Cargo.lock`; unit tests for the bounds live
-in `src/html.rs` and are also exercised from `engine/src/matrix/convert.rs`.
+`README.md`, `CHANGELOG.md`, and `src/`, with the upstream MIT license text added in
+`LICENSE` (the crates.io archive declares `license = "MIT"` in `Cargo.toml` without a
+standalone license file). Upstream `[dev-dependencies]` (`assert_matches`, `strass`) and
+`tests/` integration suite are omitted so no extra crates are pulled into the workspace
+`Cargo.lock`; unit tests for the bounds live in `src/html.rs` and are also exercised from
+`engine/src/matrix/convert.rs`.
 
-## 1. Input, node, depth, and output limits with iterative drop
+## 1. Input, attribute, node, depth, and output limits with iterative drop
 - **Files:** `src/html.rs`, `src/helpers.rs`, `src/sanitizer_config/clean.rs`
 - **What:**
-  - Adds `Limits` (`max_input_bytes`, `max_nodes`, `max_depth`, `max_output_bytes`) with
-    `Limits::DEFAULT` (`128 KiB`, `4_096` nodes, depth `128`, `128 KiB` output).
+  - Adds `Limits` (`max_input_bytes`, `max_attributes`, `max_nodes`, `max_depth`,
+    `max_output_bytes`) with `Limits::DEFAULT` (`128 KiB`, `64` attributes per tag,
+    `4_096` nodes, depth `128`, `128 KiB` output).
   - Adds `Html::parse_with_limits`, `Html::limits_exceeded`, and `sanitize_html_with_limits`;
     `Html::parse`, `sanitize_html`, and `remove_html_reply_fallback` delegate to `Limits::DEFAULT`.
-  - Rejects inputs over `max_input_bytes` before parsing.
+  - Rejects inputs over `max_input_bytes` or any single start/end tag carrying more than
+    `max_attributes` attributes (linear quote-aware pre-scan) before parsing.
   - Feeds input to `html5ever` in UTF-8-aligned slices split at `>` (up to 512 bytes) and checks
     the shared `exceeded` flag after each slice (and after `finish()`).
   - Tracks node count and per-node DOM depth in `TreeSink`, updating subtree depths iteratively.

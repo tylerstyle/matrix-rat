@@ -1506,12 +1506,14 @@ mod tests {
         assert_eq!(bounded_html_with_limit(Some(&over), 16), None);
 
         // Exercise patched `ruma-html` limits via `matrix_sdk::ruma::html` inside
-        // `cargo test --workspace`: input, nodes (incl. active formatting), depth, output.
+        // `cargo test --workspace`: input, attributes, nodes (incl. active formatting),
+        // depth, and output.
         let base = Limits {
-            max_input_bytes: 128,
+            max_input_bytes: 256,
+            max_attributes: 8,
             max_nodes: 32,
             max_depth: 16,
-            max_output_bytes: 128,
+            max_output_bytes: 256,
         };
         let too_long = Html::parse_with_limits(
             "<p>hello world from test</p>",
@@ -1522,6 +1524,19 @@ mod tests {
         );
         assert!(too_long.limits_exceeded());
         assert_eq!(too_long.to_string(), "");
+
+        let attr_cap = Limits {
+            max_attributes: 2,
+            ..base
+        };
+        let too_many_attrs = Html::parse_with_limits(r#"<a a="1" b="2" c="3">x</a>"#, attr_cap);
+        assert!(too_many_attrs.limits_exceeded());
+        assert_eq!(too_many_attrs.to_string(), "");
+        let multiword_attr = Html::parse_with_limits(
+            r#"<a title="one two three four" href="https://example.org">x</a>"#,
+            attr_cap,
+        );
+        assert!(!multiword_attr.limits_exceeded());
 
         let node_cap = Limits {
             max_nodes: 10,
