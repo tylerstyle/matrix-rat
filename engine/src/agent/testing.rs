@@ -103,6 +103,7 @@ pub fn message(event_id: &str, sender: &str, body: &str) -> Msg {
         edited: false,
         own: false,
         truncated: false,
+        hidden_characters: false,
         warning: None,
         verified: true,
         untrusted: None,

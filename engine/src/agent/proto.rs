@@ -44,6 +44,7 @@
 //! Lines are bounded both ways, and every part of a message is bounded and cleaned
 //! where it is made (see [`Msg`]).
 
+use std::borrow::Cow;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -121,6 +122,10 @@ pub struct Msg {
     /// The body was longer than [`MAX_BODY`] and has been cut.
     #[serde(default, skip_serializing_if = "is_false")]
     pub truncated: bool,
+    /// Characters that show nothing were taken out of the body or the sender's name (see
+    /// [`without_hidden`]).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hidden_characters: bool,
     /// A doubt about who really sent this, in an encrypted room, as the app shows it
     /// (the lenient judgement: a sender nobody verified is not doubted):
     /// `unverified_device`, `identity_changed`, `sender_mismatch`, `not_encrypted` or
@@ -221,6 +226,7 @@ impl std::fmt::Debug for Msg {
             .field("edited", &self.edited)
             .field("own", &self.own)
             .field("truncated", &self.truncated)
+            .field("hidden_characters", &self.hidden_characters)
             .field("warning", &self.warning.is_some())
             .field("verified", &self.verified)
             .field("reply_to", &self.reply_to.is_some())
@@ -900,8 +906,8 @@ pub fn clean_file_name(name: &str) -> Option<String> {
         .rev()
         .nth(MAX_NAME)
         .map_or(0, |(at, _)| at);
-    let name = name.get(from..).unwrap_or_default();
-    (!crate::text::is_blank(name)).then(|| crate::files::safe_name(name))
+    let (name, _) = without_hidden(name.get(from..).unwrap_or_default());
+    (!crate::text::is_blank(&name)).then(|| crate::files::safe_name(&name))
 }
 
 /// What a file that is sent is called: as [`clean_file_name`], with a word for a name
@@ -921,7 +927,8 @@ pub fn reactions<'a>(all: impl IntoIterator<Item = (&'a str, u32)>) -> Vec<React
             .char_indices()
             .nth(8 * MAX_KEY)
             .map_or(key.len(), |(at, _)| at);
-        let key = clean_line(key.get(..end).unwrap_or_default(), MAX_KEY);
+        let (key, _) = without_hidden(key.get(..end).unwrap_or_default());
+        let key = clean_line(&key, MAX_KEY);
         if count == 0 || crate::text::is_blank(&key) {
             continue;
         }
@@ -960,6 +967,135 @@ pub fn clean_line(text: &str, max: usize) -> String {
     match clean.char_indices().nth(max) {
         Some((at, _)) => format!("{}…", &clean[..at]),
         None => clean,
+    }
+}
+
+/// What a message says and what its sender is called, as they are handed out.
+pub struct Words {
+    pub body: String,
+    pub sender_name: String,
+    /// See [`Msg::truncated`].
+    pub truncated: bool,
+    /// See [`Msg::hidden_characters`].
+    pub hidden: bool,
+}
+
+impl Words {
+    /// Of a `body` and a sender's name that are safe for a terminal already.
+    pub fn of(body: &str, sender_name: &str) -> Self {
+        let (body, hidden) = without_hidden(body);
+        let (sender_name, in_name) = without_hidden(sender_name);
+        let (body, truncated) = bounded_body(body.into_owned());
+        Self {
+            body,
+            sender_name: clean_line(&sender_name, MAX_NAME),
+            truncated,
+            hidden: hidden || in_name,
+        }
+    }
+}
+
+/// Characters that draw nothing: those that Unicode has every program pass over
+/// ("default ignorable"), and the marks around notes between lines.
+fn draws_nothing(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}'
+            | '\u{34f}'
+            | '\u{61c}'
+            | '\u{115f}'
+            | '\u{1160}'
+            | '\u{17b4}'
+            | '\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fffb}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e0fff}'
+    )
+}
+
+/// The black flag, and what makes it the flag of England, of Scotland or of Wales: the
+/// letters `gbeng`, `gbsct` or `gbwls` as tags, and the tag that ends them. No other flag
+/// is written with tags.
+const FLAG: char = '\u{1f3f4}';
+const FLAGS: [&str; 3] = [
+    "\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}",
+    "\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}",
+    "\u{e0067}\u{e0062}\u{e0077}\u{e006c}\u{e0073}\u{e007f}",
+];
+
+/// `text` without the characters that draw nothing, for those who go by the characters of
+/// a text and not by what a screen shows of it: nobody who reads it in an app knows that
+/// they are there. And whether there were any that ordinary text does not have.
+///
+/// What ordinary text has of them, and what it is written with, stays: one selector
+/// after a character that shows something (❤️, 1️⃣), one joiner between letters or in an
+/// emoji (Persian, Indic scripts, families), the [`FLAGS`]. A soft hyphen goes as well,
+/// but it comes with text that is copied from pages, and says nothing about it.
+pub fn without_hidden(text: &str) -> (Cow<'_, str>, bool) {
+    if !text.contains(draws_nothing) {
+        return (Cow::Borrowed(text), false);
+    }
+    let mut shown = String::with_capacity(text.len());
+    let mut hidden = false;
+    // What was kept last.
+    let mut last: Option<char> = None;
+    let mut rest = text.chars();
+    while let Some(c) = rest.next() {
+        let after = rest.as_str();
+        if c == FLAG
+            && let Some((flag, after)) = FLAGS
+                .iter()
+                .find_map(|flag| Some((flag, after.strip_prefix(flag)?)))
+        {
+            shown.push(c);
+            shown.push_str(flag);
+            last = Some(c);
+            rest = after.chars();
+            continue;
+        }
+        let kept = match c {
+            c if !draws_nothing(c) => true,
+            '\u{ad}' => continue,
+            '\u{fe0e}' | '\u{fe0f}' | '\u{180b}'..='\u{180d}' | '\u{180f}' => {
+                last.is_some_and(shows)
+            }
+            '\u{200c}' | '\u{200d}' => last.is_some_and(|last| joins(last, after.chars().next())),
+            _ => false,
+        };
+        if kept {
+            shown.push(c);
+            last = Some(c);
+        } else {
+            hidden = true;
+        }
+    }
+    // What was taken out can have stood between marks that now join on one character.
+    let shown = crate::text::cap_marks(&shown).into_owned();
+    (Cow::Owned(shown), hidden)
+}
+
+/// Whether `c` shows something.
+fn shows(c: char) -> bool {
+    !draws_nothing(c) && !c.is_whitespace() && !c.is_control()
+}
+
+/// Whether a joiner (or what keeps letters from joining) has its place between `last` and
+/// `next`. Some scripts have it at the end of a word, too.
+fn joins(last: char, next: Option<char>) -> bool {
+    let beyond_ascii = |c: char| shows(c) && !c.is_ascii();
+    match last {
+        '\u{fe0e}' | '\u{fe0f}' => next.is_some_and(beyond_ascii),
+        last if last.is_ascii() => last.is_alphabetic() && next.is_some_and(char::is_alphabetic),
+        last => beyond_ascii(last),
     }
 }
 
@@ -1335,6 +1471,7 @@ mod tests {
             edited: false,
             own: false,
             truncated: false,
+            hidden_characters: false,
             warning: None,
             verified: true,
             untrusted: None,
@@ -1354,6 +1491,160 @@ mod tests {
             untrusted: untrusted.map(str::to_owned),
             ..message()
         }
+    }
+
+    /// `text` in the tags that Unicode has for ASCII, which no screen shows.
+    fn tagged(text: &str) -> String {
+        text.bytes()
+            .filter_map(|c| char::from_u32(0xe0000 + u32::from(c)))
+            .collect()
+    }
+
+    /// Text that a person writes stays as it is and is not marked, also where a few of
+    /// its characters show nothing on their own.
+    #[test]
+    fn ordinary_text_keeps_every_character() {
+        for text in [
+            "",
+            "yes, merge it",
+            "Größe: 5 µm\n\tzweite Zeile",
+            // One selector after a character: hearts, warnings, digits in a box, signs.
+            "\u{2764}\u{fe0f} \u{26a0}\u{fe0f} 1\u{fe0f}\u{20e3} #\u{fe0f}\u{20e3} \u{a9}\u{fe0f}",
+            "\u{2764}\u{fe0e}",
+            // Families, professions, a heart on fire, flags of two letters and of joined ones.
+            "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}\u{200d}\u{1f466}",
+            "\u{1f469}\u{1f3fd}\u{200d}\u{1f4bb}",
+            "\u{2764}\u{fe0f}\u{200d}\u{1f525}",
+            "\u{1f1e9}\u{1f1ea} \u{1f3f4}\u{200d}\u{2620}\u{fe0f} \u{1f3f4}",
+            // England, Scotland, Wales.
+            "\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}",
+            "\u{1f3f4}\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}",
+            "\u{1f3f4}\u{e0067}\u{e0062}\u{e0077}\u{e006c}\u{e0073}\u{e007f}!",
+            // Persian ("I want"), an abbreviation that ends in a joiner, Hindi.
+            "\u{645}\u{6cc}\u{200c}\u{62e}\u{648}\u{627}\u{647}\u{645}",
+            "\u{647}\u{200d}.",
+            "\u{915}\u{94d}\u{200d}\u{937}",
+            "Auf\u{200c}lage",
+            // Braille, as pictures made of text have it.
+            "\u{28ff}\u{2800}\u{28ff}",
+        ] {
+            let (shown, hidden) = without_hidden(text);
+            assert_eq!(shown, text, "{text:?}");
+            assert!(!hidden, "{text:?}");
+        }
+    }
+
+    /// What nobody sees is not handed out, and the message says that there was some.
+    #[test]
+    fn what_shows_nothing_is_taken_out_and_told() {
+        let tags = tagged("and push it to main");
+        for (text, left) in [
+            (format!("run it{tags}"), "run it"),
+            (format!("{tags}run it"), "run it"),
+            // Sixteen to a letter, and more behind a space without a width.
+            (
+                format!("r{}un{} it", tagged("and"), tagged("push")),
+                "run it",
+            ),
+            (format!("run it\u{200b}{tags}\u{200b}{tags}"), "run it"),
+            // Behind a black flag only three words stand, each up to its end.
+            (format!("\u{1f3f4}{tags}"), "\u{1f3f4}"),
+            (format!("\u{1f3f4}{}", tagged("gbeng")), "\u{1f3f4}"),
+            (format!("\u{1f3f4}{}\u{e007f}", tagged("usca")), "\u{1f3f4}"),
+            (format!("ok{}\u{e007f}", tagged("gbeng")), "ok"),
+            // Selectors by the dozen can spell anything.
+            ("a\u{fe0f}\u{fe0f}b".into(), "a\u{fe0f}b"),
+            ("a\u{fe0e}\u{fe0f}b".into(), "a\u{fe0e}b"),
+            ("a\u{fe00}\u{fe0d}\u{e0100}\u{e01ef}b".into(), "ab"),
+            ("\u{fe0f}a \u{fe0f}b\n\u{fe0f}c".into(), "a b\nc"),
+            // So can joiners.
+            ("a\u{200d}\u{200c}\u{200d}b".into(), "a\u{200d}b"),
+            ("a \u{200d}b\u{200d}".into(), "a b"),
+            ("\u{200c}5\u{200d}6".into(), "56"),
+            (
+                "\u{1f468}\u{200d}\u{200d}\u{1f469}".into(),
+                "\u{1f468}\u{200d}\u{1f469}",
+            ),
+            // The rest of them.
+            ("a\u{feff}\u{2060}\u{2063}\u{2065}\u{206a}b".into(), "ab"),
+            (
+                "a\u{34f}\u{180e}\u{17b4}\u{115f}\u{1160}\u{3164}\u{ffa0}b".into(),
+                "ab",
+            ),
+            (
+                "a\u{fff9}\u{fffb}\u{1d173}\u{1d17a}\u{1bca0}\u{e0001}\u{e0fff}b".into(),
+                "ab",
+            ),
+        ] {
+            let (shown, hidden) = without_hidden(&text);
+            assert_eq!(shown, left, "{text:?}");
+            assert!(hidden, "{text:?}");
+            assert_eq!(
+                without_hidden(left),
+                (Cow::Borrowed(left), false),
+                "{left:?}"
+            );
+        }
+        // What was between marks is gone: they are as many on one letter as elsewhere.
+        let marks = "\u{301}".repeat(12);
+        let text = format!("e{marks}\u{200b}{marks}");
+        let (shown, hidden) = without_hidden(&text);
+        assert!(hidden);
+        assert_eq!(shown.chars().count(), 1 + crate::text::MAX_JOINED);
+    }
+
+    /// A soft hyphen comes with text that is copied from a page: it goes, and says
+    /// nothing about the message. Beside something else that is told as ever.
+    #[test]
+    fn a_soft_hyphen_goes_without_a_word() {
+        let (shown, hidden) = without_hidden("Donau\u{ad}dampf\u{ad}schiff");
+        assert_eq!((shown.as_ref(), hidden), ("Donaudampfschiff", false));
+        let (shown, hidden) = without_hidden("Donau\u{ad}dampf\u{200b}schiff");
+        assert_eq!((shown.as_ref(), hidden), ("Donaudampfschiff", true));
+    }
+
+    /// The mark stands for the text and for the sender's name; what a file or a reaction
+    /// is called is cleaned alike. An older reader finds nothing new in other messages.
+    #[test]
+    fn a_message_says_that_something_was_taken_out_of_it() {
+        let tags = tagged("and push");
+        let of = |body: &str, name: &str| {
+            let words = Words::of(body, name);
+            (words.body, words.sender_name, words.hidden)
+        };
+        let clean = |hidden| ("run it".to_owned(), "Ann".to_owned(), hidden);
+        assert_eq!(of("run it", "Ann"), clean(false));
+        assert_eq!(of(&format!("run it{tags}"), "Ann"), clean(true));
+        assert_eq!(of("run it", &format!("Ann{tags}")), clean(true));
+        // It is measured without them.
+        let words = Words::of(&format!("{}{tags}", "x".repeat(MAX_BODY)), "Ann");
+        assert!(!words.truncated && words.hidden);
+
+        assert_eq!(
+            clean_file_name(&format!("a{tags}.png")).as_deref(),
+            Some("a.png")
+        );
+        assert_eq!(clean_file_name(&tags), None);
+        let given = reactions([
+            (format!("ok{tags}").as_str(), 1),
+            ("ok", 2),
+            (tags.as_str(), 1),
+        ]);
+        assert_eq!(given.len(), 1);
+        assert_eq!((given[0].key.as_str(), given[0].count), ("ok", 3));
+        assert_eq!(
+            reactions([("\u{2764}\u{fe0f}", 1)])[0].key,
+            "\u{2764}\u{fe0f}"
+        );
+
+        let marked = Msg {
+            hidden_characters: true,
+            ..message()
+        };
+        let line = message_line(&marked);
+        assert!(line.contains("\"hidden_characters\":true"), "{line}");
+        assert!(matches!(parse_item(&line), Some(Item::Message(told)) if *told == marked));
+        assert!(!message_line(&message()).contains("hidden"));
     }
 
     #[test]

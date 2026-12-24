@@ -429,6 +429,12 @@ const ANSWERS: &str = "which message that is, is never checked, whoever sent the
 /// And about what a message says of its file.
 const MEDIA: &str = "kind, bytes and mime are not checked";
 
+/// And about what nobody sees of a message.
+const HIDDEN: &str = "\"hidden_characters\": true on a message says that characters which \
+                      nobody sees were taken out of its text or its sender's name (text copied \
+                      from elsewhere can hold some): what is left is what people see of it, and \
+                      if that seems odd, ask.";
+
 /// And about what no look at the room has shown.
 const GAPS: &str = "\"gap\": true says that so much came since you last looked that not all of \
                     it was looked at: a message to you can stand before gap_before_event_id \
@@ -774,7 +780,7 @@ impl Server {
                      {{\"messages\":[…]}}; each message has event_id, sender, sender_name, \
                      timestamp_ms, kind, body, edited and own (sent by this account, by this \
                      or another agent). reply_to is the message it answers; {ANSWERS} media is \
-                     what the sender says about a file ({MEDIA}); reactions are {REACTIONS} \
+                     what the sender says about a file ({MEDIA}); reactions are {REACTIONS} {HIDDEN} \
                      Deleted messages and messages that could not be decrypted are listed \
                      as such. With before_event_id: the messages before that one instead, to \
                      read further back; that does not change what wait_for_message takes for \
@@ -817,7 +823,7 @@ impl Server {
                      {{\"status\":\"nothing new\",\"messages\":[]}}.{doubts} Nothing wakes you \
                      while you are not waiting: call it again to go on waiting. A reaction \
                      to a message does not end the wait. {GAPS} reply_to is the message that \
-                     one answers; {ANSWERS} {caution}"
+                     one answers; {ANSWERS} {HIDDEN} {caution}"
                 ),
                 "inputSchema": {
                     "type": "object",

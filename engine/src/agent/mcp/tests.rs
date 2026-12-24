@@ -3931,7 +3931,7 @@ async fn a_room_that_shows_nothing_any_more_is_not_told_as_quiet() {
 
 /// What tells the tools of these fields.
 #[tokio::test]
-async fn the_tools_say_what_a_gap_is() {
+async fn the_tools_say_what_a_gap_and_the_mark_of_a_message_mean() {
     let world = World::start("mcp-gap-told", Vec::new()).await;
     for from in [Some(ANN), None] {
         let mut session = Session::start(world.socket(), from);
@@ -3952,6 +3952,7 @@ async fn the_tools_say_what_a_gap_is() {
                 "\"gap\": true",
                 "gap_before_event_id",
                 "before_event_id set to",
+                "\"hidden_characters\": true",
             ] {
                 assert!(told.contains(field), "{tool}: {told}");
             }

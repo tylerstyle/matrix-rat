@@ -30,6 +30,7 @@ Output is one JSON object per line:
 - `kind` is `text`, `notice`, `emote`, `image`, `file`, `video`, `audio`, `voice`, `location`, `sticker`, `poll`, `redacted`, `undecryptable`, or `other`.
 - `own` marks messages sent by the bot account itself.
 - A body longer than 32 KiB is truncated and marked `"truncated":true`.
+- `"hidden_characters":true` marks a message that held characters nobody sees in an app (text copied from elsewhere can carry whole sentences of them). They are taken out of `body`, `sender_name` and the names of files and reactions, so that a program gets what a person sees. What ordinary text is written with stays and is not marked: emoji of several characters, joiners inside words, the flags of England, Scotland and Wales. A soft hyphen is taken out without the mark.
 - `reply_to` is the ID of the message this one answers, if it answers one. It is not checked, and `verified` does not cover it: the homeserver could name another message (see [Security notes](#security-notes)). When it matters which question was answered, go by the words.
 - `media` says that the message holds a file: `{"kind":"image","bytes":48213,"mime":"image/png"}`. Size and type are what the sender states, unchecked; either may be missing.
 - `reactions` lists what was reacted, ten keys at most: `[{"key":"👍","count":2,"from_user":false,"untrusted":"not_encrypted"}]`. `from_user` is always `false`: reactions are not encrypted, even in an encrypted room, so the homeserver could make one up (see [Security notes](#security-notes)).
@@ -196,7 +197,7 @@ Rejected messages from a `--from` account are not silently hidden: `mcp` returns
 
 ## Updating
 
-`mcp` and the commands talk to the `serve` that is running. After an update, restart `serve` as well: one older than 1.9 does not know replies, edits, reactions, reading back, downloads and sending files, and a command that needs them then says `Restart serve with version 1.9 or newer`. Everything else works with an older `serve`, and older commands work with a newer one.
+`mcp` and the commands talk to the `serve` that is running. After an update, restart `serve` as well: one older than 1.9 does not know replies, edits, reactions, reading back, downloads and sending files, and a command that needs them then says `Restart serve with version 1.9 or newer`. Everything else works with an older `serve`, and older commands work with a newer one. Messages are cleaned by `serve`: one older than 1.9.1 hands them out with the characters that nobody sees and without the mark for them.
 
 ---
 

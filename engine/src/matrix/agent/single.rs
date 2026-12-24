@@ -263,24 +263,25 @@ fn told(vouched: &Vouched, encrypted: bool) -> Option<Msg> {
     let untrusted = doubt_of(kind, original).or_else(|| edit.and_then(|info| doubt_of(kind, info)));
     let warning = shield_of(kind, original, encrypted)
         .or_else(|| edit.and_then(|info| shield_of(kind, info, encrypted)));
-    let text = match &vouched.said {
-        Said::Undecryptable => UtdWhy::NoKey.text().to_owned(),
+    let text: &str = match &vouched.said {
+        Said::Undecryptable => UtdWhy::NoKey.text(),
         Said::Message(_) | Said::Sticker | Said::Poll | Said::Redacted | Said::Unknown => {
-            message.body.clone()
+            &message.body
         }
     };
-    let (body, truncated) = proto::bounded_body(text);
+    let words = proto::Words::of(text, &message.sender);
     let (reply_to, media, reactions) = beside(message, content);
     Some(Msg {
         event_id: proto::clean_id(&message.id)?,
         sender: proto::clean_id(message.sender_id.as_deref()?)?,
-        sender_name: proto::clean_line(&message.sender, proto::MAX_NAME),
+        sender_name: words.sender_name,
         timestamp_ms: message.sent_at.unwrap_or_default(),
         kind: kind.to_owned(),
-        body,
+        body: words.body,
         edited: message.edited,
         own: message.own,
-        truncated,
+        truncated: words.truncated,
+        hidden_characters: words.hidden,
         warning: warning.map(|shield| super::warning(shield).to_owned()),
         verified: untrusted.is_none(),
         untrusted: untrusted.map(str::to_owned),

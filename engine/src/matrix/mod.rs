@@ -8680,6 +8680,7 @@ mod tests {
             edited: false,
             own: false,
             truncated: false,
+            hidden_characters: false,
             warning: None,
             verified: true,
             untrusted: None,

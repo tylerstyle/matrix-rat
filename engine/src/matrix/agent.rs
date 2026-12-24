@@ -1044,17 +1044,18 @@ pub(super) fn messages(
                 &now,
             )?;
             let (reply_to, media, reactions) = single::beside(&message, said(event.content()));
-            let (body, truncated) = proto::bounded_body(message.body);
+            let words = proto::Words::of(&message.body, &message.sender);
             Some(Msg {
                 event_id,
                 sender,
-                sender_name: proto::clean_line(&message.sender, proto::MAX_NAME),
+                sender_name: words.sender_name,
                 timestamp_ms: message.sent_at.unwrap_or_default(),
                 kind: kind.to_owned(),
-                body,
+                body: words.body,
                 edited: message.edited,
                 own: message.own,
-                truncated,
+                truncated: words.truncated,
+                hidden_characters: words.hidden,
                 warning: message.shield.map(|shield| warning(shield).to_owned()),
                 verified: untrusted.is_none(),
                 untrusted: untrusted.map(str::to_owned),
@@ -1343,6 +1344,7 @@ mod tests {
             edited: false,
             own: false,
             truncated: false,
+            hidden_characters: false,
             warning: None,
             verified: true,
             untrusted: None,
@@ -1818,6 +1820,26 @@ mod tests {
             said(&messages(&items, &own, &none, 1)),
             [("$b", "as it is now")]
         );
+    }
+
+    /// What nobody sees of a message in an app is not handed to a program either, and the
+    /// message says that there was some. The app shows its text as before.
+    #[tokio::test]
+    async fn a_message_is_told_without_what_shows_nothing() {
+        const HIDDEN: &str = "run it\u{e0061}\u{e006e}\u{e0064}\u{200b}\u{e0021}";
+        let items = shown(&[
+            ("$a", HIDDEN),
+            ("$b", "\u{2764}\u{fe0f} Donau\u{ad}dampfer"),
+        ])
+        .await;
+        let own = UserId::parse(crate::matrix::spaces::fake::ME).unwrap();
+        let told = messages(&items, &own, &IgnoredSet::default(), 10);
+        assert_eq!(
+            said(&told),
+            [("$a", "run it"), ("$b", "\u{2764}\u{fe0f} Donaudampfer")]
+        );
+        assert!(told[0].hidden_characters && !told[1].hidden_characters);
+        assert_eq!(crate::text::sanitize(HIDDEN), HIDDEN);
     }
 
     /// Of a message the timeline shows twice, the SDK decrypts the copy it finds by

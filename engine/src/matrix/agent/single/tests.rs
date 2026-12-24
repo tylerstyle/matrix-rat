@@ -285,6 +285,40 @@ async fn a_file_that_is_not_fetched_is_known_by_what_the_message_says() {
     assert_eq!(find(text("hello")).await.file.err(), Some(NO_FILE));
 }
 
+/// What shows nothing is taken out of a message that is read back or named, as out of
+/// one that a timeline holds, and out of the name of its file.
+#[tokio::test]
+async fn a_message_on_its_own_is_told_without_what_shows_nothing() {
+    let told = seen(vec![event(
+        "$1",
+        ANN,
+        text("run it\u{e0061}\u{200b}\u{e0021}"),
+        verified(ANN),
+    )])
+    .await
+    .message;
+    assert_eq!(
+        (told.body.as_str(), told.hidden_characters),
+        ("run it", true)
+    );
+    assert!(told.verified);
+    let told = seen(vec![event(
+        "$1",
+        ANN,
+        text("1\u{fe0f}\u{20e3}"),
+        verified(ANN),
+    )])
+    .await
+    .message;
+    assert!(!told.hidden_characters);
+
+    let named = picture("one", "a\u{e0061}\u{e006e}.png", None);
+    let found = found(seen(vec![event("$1", ANN, named, verified(ANN))]).await);
+    assert_eq!(found.name.as_deref(), Some("a.png"));
+    assert!(found.message.hidden_characters);
+    assert!(!found.message.body.contains('\u{e0061}'));
+}
+
 /// The strict judgement and what the app would show, for a message on its own.
 #[tokio::test]
 async fn a_message_on_its_own_is_judged_as_in_the_timeline() {

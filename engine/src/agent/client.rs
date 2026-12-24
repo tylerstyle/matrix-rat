@@ -975,6 +975,7 @@ mod tests {
             edited: false,
             own,
             truncated: false,
+            hidden_characters: false,
             warning: None,
             verified: true,
             untrusted: None,
