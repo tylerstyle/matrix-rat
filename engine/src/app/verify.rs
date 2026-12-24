@@ -576,7 +576,7 @@ mod tests {
 
     use super::*;
     use crate::action::Action;
-    use crate::matrix::{MatrixEvent, MatrixHandle, SasEmoji};
+    use crate::matrix::{MatrixEvent, MatrixHandle, Recovered, SasEmoji};
     use crate::ui;
     use crate::verify::{GUARD, KEYS_GRACE, KEYS_HERE, REQUEST_LASTS, TYPING_PAUSE};
 
@@ -2377,6 +2377,58 @@ mod tests {
         let note = app.toast.as_ref().map(|(text, _)| text.as_str());
         assert_eq!(note, Some("This device is now verified"));
         assert!(drain(&mut commands).is_empty());
+    }
+
+    /// The recovery key helps where the other device's signature does not come. The worker's
+    /// verification, the status and the answer to the key each have their word, one before the
+    /// other or not: the device is said to be verified once, and the history to be unlocked once.
+    #[test]
+    fn a_recovery_key_that_verifies_this_device_is_told_of_once() {
+        let words: [fn() -> MatrixEvent; 3] = [
+            || update(1, VerifyStage::Done),
+            || {
+                MatrixEvent::Security(Security {
+                    signing_keys: true,
+                    master_key: true,
+                    recovery: RecoveryStatus::Ready,
+                    ..without_keys()
+                })
+            },
+            || MatrixEvent::RecoverResult(Ok(Recovered::All)),
+        ];
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let (mut app, _, mut commands) = connected();
+            app.on_matrix(MatrixEvent::Security(unverified()));
+            app.on_matrix(update(1, compare()));
+            app.on_matrix(update(1, VerifyStage::Unsigned));
+            pause(&mut app);
+            app.verify_button(Button::RecoveryKey);
+            type_in(&mut app, "EsTx 1234");
+            app.on_event(key(KeyCode::Enter));
+            assert!(matches!(&app.modal, Some(Modal::Recovery(form)) if form.busy));
+            drain(&mut commands);
+            let mut notes = Vec::new();
+            for word in order {
+                app.toast = None;
+                app.on_matrix(words[word]());
+                notes.extend(app.toast.take().map(|(text, _)| text));
+            }
+            notes.sort();
+            assert_eq!(
+                notes,
+                ["Encrypted history unlocked", "This device is now verified"],
+                "{order:?}"
+            );
+            assert!(app.modal.is_none(), "{order:?}: {:?}", app.modal);
+            assert!(app.verify.flow.is_none(), "{order:?}");
+        }
     }
 
     /// Found on a phone held sideways, where a window has three rows: "Accept" and "Decline"
