@@ -76,6 +76,10 @@ pub fn draw_user_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut U
         UserVerifyStatus::Unverified => ("unverified", Role::Muted),
         UserVerifyStatus::Changed => ("identity changed — accept it or verify", Role::Error),
         UserVerifyStatus::Violation => ("verified identity changed — verify again", Role::Error),
+        UserVerifyStatus::Lapsed => (
+            "your verification no longer counts — verify again",
+            Role::Muted,
+        ),
         UserVerifyStatus::NoKeys => ("no encryption keys", Role::Muted),
         UserVerifyStatus::Unknown if info.loading => ("checking…", Role::Muted),
         UserVerifyStatus::Unknown => ("unknown", Role::Muted),

@@ -9,6 +9,9 @@
 //! room ([`crate::matrix::IdentityCmd::Watch`]) and lists the people with such a change.
 //! Accepting a new identity, or withdrawing a verification, is a decision about the
 //! person, not the room: it counts in every room at once.
+//!
+//! The people the user had verified are listed as well when the user's own identity was
+//! replaced: they are not verified any more, though nothing about them changed.
 
 use std::fmt;
 
@@ -33,9 +36,12 @@ pub enum Warning {
     /// The identity had not been verified: the new one is accepted, or the person is
     /// verified.
     Changed,
+    /// The verification does not count any more, and nothing is known of a change of theirs:
+    /// most likely the user's own identity was replaced. The person is verified again.
+    Lapsed,
 }
 
-/// Someone in the open room whose identity changed.
+/// Someone in the open room whose identity changed, or who is not verified any more.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ChangedPerson {
     pub user_id: String,
@@ -88,6 +94,9 @@ impl ChangedPerson {
 pub enum Banner<'a> {
     One(&'a ChangedPerson),
     Many(usize),
+    /// Nobody's identity is known to have changed, but so many people are not verified any
+    /// more.
+    Lapsed(usize),
 }
 
 /// Hand-written: the person's name stays out of logs.
@@ -96,6 +105,7 @@ impl fmt::Debug for Banner<'_> {
         match self {
             Self::One(person) => write!(f, "One({:?})", person.warning),
             Self::Many(count) => write!(f, "Many({count})"),
+            Self::Lapsed(count) => write!(f, "Lapsed({count})"),
         }
     }
 }
@@ -105,6 +115,7 @@ impl fmt::Debug for Banner<'_> {
 pub enum Offer {
     One { name: String, warning: Warning },
     Many(usize),
+    Lapsed(usize),
 }
 
 /// Hand-written: the person's name stays out of logs.
@@ -113,6 +124,7 @@ impl fmt::Debug for Offer {
         match self {
             Self::One { warning, .. } => write!(f, "One({warning:?})"),
             Self::Many(count) => write!(f, "Many({count})"),
+            Self::Lapsed(count) => write!(f, "Lapsed({count})"),
         }
     }
 }
@@ -125,6 +137,7 @@ impl From<Banner<'_>> for Offer {
                 warning: person.warning,
             },
             Banner::Many(count) => Self::Many(count),
+            Banner::Lapsed(count) => Self::Lapsed(count),
         }
     }
 }
@@ -185,16 +198,32 @@ impl fmt::Debug for Identities {
 
 impl Identities {
     /// The banner for `room_id`, if it is the watched room and someone there has a
-    /// changed identity.
+    /// changed identity, or is not verified any more. Those whose identity changed come
+    /// first, and only they are counted while there are any.
     pub fn banner(&self, room_id: &str) -> Option<Banner<'_>> {
         if self.watch.as_ref()?.room_id != room_id {
             return None;
         }
-        match (self.people.as_slice(), self.total) {
-            (_, 0) | ([], _) => None,
-            ([person], 1) => Some(Banner::One(person)),
-            (_, total) => Some(Banner::Many(total)),
+        let first = self.people.first()?;
+        let changed = match self.changed() {
+            // Everybody listed is one of them: so may be those there was no room for.
+            changed if changed == self.people.len() => self.total,
+            changed => changed,
+        };
+        match (changed, self.total) {
+            (_, 0) => None,
+            (0, 1) | (1, _) => Some(Banner::One(first)),
+            (0, total) => Some(Banner::Lapsed(total)),
+            (changed, _) => Some(Banner::Many(changed)),
         }
+    }
+
+    /// How many of the listed people have another identity than before.
+    pub fn changed(&self) -> usize {
+        self.people
+            .iter()
+            .filter(|person| person.warning != Warning::Lapsed)
+            .count()
     }
 
     /// Starts watching `room_id` under a new number, dropping what was found for the
@@ -280,7 +309,9 @@ impl Identities {
 pub fn done_note(name: &str, warning: Warning) -> String {
     match warning {
         Warning::Changed => format!("Accepted the new identity of {name}"),
-        Warning::VerifiedChanged => format!("Withdrew the verification of {name}"),
+        Warning::VerifiedChanged | Warning::Lapsed => {
+            format!("Withdrew the verification of {name}")
+        }
     }
 }
 
@@ -400,6 +431,29 @@ mod tests {
         assert_eq!(state.banner(ROOM), Some(Banner::Many(70)));
         assert!(state.listed(id, Vec::new(), 0));
         assert_eq!(state.banner(ROOM), None);
+    }
+
+    /// Whose verification lapsed with the user's own identity is not counted among those
+    /// whose identity changed.
+    #[test]
+    fn the_banner_counts_changed_identities_before_lapsed_verifications() {
+        let mut state = Identities::default();
+        let id = state.watch(ROOM.into());
+        let bob = person(BOB, "Bob", Warning::Changed);
+        let carol = person(CAROL, "Carol", Warning::VerifiedChanged);
+        let dave = person("@dave:example.org", "Dave", Warning::Lapsed);
+        let erin = person("@erin:example.org", "Erin", Warning::Lapsed);
+        assert!(state.listed(id, vec![dave.clone()], 1));
+        assert_eq!(state.banner(ROOM), Some(Banner::One(&dave)));
+        assert!(state.listed(id, vec![dave.clone(), erin.clone()], 2));
+        assert_eq!(state.banner(ROOM), Some(Banner::Lapsed(2)));
+        assert!(state.listed(id, vec![dave.clone()], 70));
+        assert_eq!(state.banner(ROOM), Some(Banner::Lapsed(70)));
+        assert!(state.listed(id, vec![bob.clone(), dave.clone(), erin.clone()], 3));
+        assert_eq!(state.banner(ROOM), Some(Banner::One(&bob)));
+        assert!(state.listed(id, vec![carol, bob, dave, erin], 4));
+        assert_eq!(state.banner(ROOM), Some(Banner::Many(2)));
+        assert_eq!(state.changed(), 2);
     }
 
     #[test]

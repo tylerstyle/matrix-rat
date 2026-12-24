@@ -2636,7 +2636,7 @@ mod tests {
         let in_use = came(&mut events, "the backup to be in use", |e| {
             match e {
                 MatrixEvent::RecoverResult(result) => {
-                    assert_eq!(*result, Ok(()));
+                    assert_eq!(*result, Ok(crate::matrix::Recovered::All));
                     recovered = true;
                 }
                 MatrixEvent::Security(s) => security = Some(*s),

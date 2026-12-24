@@ -124,7 +124,8 @@ pub enum Doubt {
     /// The user had verified them, and that no longer holds, as either of the two has another
     /// identity now. The SDK sends them no keys, whatever the user says.
     NoLongerVerified,
-    /// The server did not say in time which identity they have now.
+    /// The server did not say in time which identity they have now, or the store here does
+    /// not say whether it is another one than before.
     Unchecked,
 }
 
@@ -280,10 +281,13 @@ async fn known(room: &Room, user: &UserId) -> Result<Standing, CryptoStoreError>
     let key = key_of(&identity);
     let doubt = if identity.has_verification_violation() {
         Some(Doubt::NoLongerVerified)
-    } else if super::identity::changed_unaccepted(&client, user).await {
-        Some(Doubt::Changed(key.clone()))
     } else {
-        None
+        match super::identity::changed_unaccepted(&client, user).await {
+            Some(true) => Some(Doubt::Changed(key.clone())),
+            Some(false) => None,
+            // Nothing here says that it did not change.
+            None => Some(Doubt::Unchecked),
+        }
     };
     Ok(Standing {
         key: Some(key),
@@ -1661,7 +1665,8 @@ pub(in crate::matrix) mod tests {
                 let met = encryption.request_user_identity(carol).await;
                 assert!(met.unwrap().is_some());
             }
-            assert!(super::super::identity::changed_unaccepted(&client, carol).await);
+            let changed = super::super::identity::changed_unaccepted(&client, carol).await;
+            assert_eq!(changed, Some(true));
             // Stored anew, which the SDK tells as a change.
             let bob = <&UserId>::try_from(BOB).unwrap();
             let identity = encryption.get_user_identity(bob).await;
@@ -1671,6 +1676,16 @@ pub(in crate::matrix) mod tests {
         assert_eq!(result, Ok(PastShared::Given));
         assert_eq!(count(&server, is_to_device), 1);
         assert_eq!(doubt(&room, BOB).await, None);
+    }
+
+    /// The store can have an identity and not say whether it changed: that is no word of its
+    /// being the same. (Here it is the user's own, which it compares with nothing.)
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_identity_that_nothing_is_said_of_was_not_checked() {
+        let (_server, _client, room, _bobs) = alice_who_met_bob(1).await;
+        let own = known(&room, room.own_user_id()).await.unwrap();
+        assert!(own.key.is_some());
+        assert_eq!(own.doubt, Some(Doubt::Unchecked));
     }
 
     /// The second net, for a change that nobody told of in time.

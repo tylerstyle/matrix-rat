@@ -488,6 +488,7 @@ mod tests {
         Security {
             device,
             identity,
+            replaced: false,
             signing_keys: keys.0,
             master_key: keys.1,
             other_devices: true,

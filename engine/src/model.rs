@@ -348,7 +348,8 @@ pub enum UtdWhy {
     WithheldUnverified,
     /// The sender's device did not give this device the key.
     Withheld,
-    /// Refused here: the sender was verified once and their identity has changed.
+    /// Refused here: the sender was verified once and is not any more (their identity
+    /// changed, or the user's own did).
     SenderIdentityChanged,
     /// Refused here: the sending device is not signed by its owner.
     SenderDeviceUnsigned,
@@ -383,7 +384,7 @@ impl UtdWhy {
                 "Unable to decrypt: the sender's device did not share the key with this device"
             }
             Self::SenderIdentityChanged => {
-                "Not decrypted: the sender's verified identity has changed"
+                "Not decrypted: the sender is no longer verified, see their details"
             }
             Self::SenderDeviceUnsigned => {
                 "Not decrypted: sent from a device its owner has not verified"
@@ -485,7 +486,8 @@ impl fmt::Debug for Reader {
 pub enum Shield {
     /// Sent from a device its owner has not verified (or that is unknown).
     UnverifiedDevice,
-    /// The sender's identity changed after having been verified.
+    /// The sender was verified and is not any more: their identity changed, or the user's
+    /// own did.
     IdentityChanged,
     /// The sender named in the message is not the one who encrypted it.
     SenderMismatch,
@@ -501,7 +503,7 @@ impl Shield {
     pub fn label(self) -> &'static str {
         match self {
             Shield::UnverifiedDevice => "⚠ from an unverified device",
-            Shield::IdentityChanged => "⚠ sender's identity has changed",
+            Shield::IdentityChanged => "⚠ sender is no longer verified: see their details",
             Shield::SenderMismatch => "⚠ sent on the sender's behalf (not this room's bridge)",
             Shield::NotEncrypted => "not encrypted",
             Shield::Unconfirmed => "sender not confirmed",

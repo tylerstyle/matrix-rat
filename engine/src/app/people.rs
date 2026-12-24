@@ -9,8 +9,8 @@ use crate::input::{KeyCode, KeyModifiers};
 use crate::lineedit::EditKeys;
 use crate::manage::{Confirm, InfoRow};
 use crate::matrix::{
-    Change, ManageCmd, MatrixCmd, OwnProfile, OwnProfileAction, RoomMember, UserProfile, VerifyCmd,
-    fallback_localpart,
+    Change, ManageCmd, MatrixCmd, OwnProfile, OwnProfileAction, RoomMember, UserProfile,
+    UserVerifyStatus, VerifyCmd, fallback_localpart,
 };
 use crate::modal::Modal;
 use crate::model::MsgKind;
@@ -42,6 +42,11 @@ impl App {
             can_mention: self.room().is_some_and(|r| !r.is_pending()),
             is_self: self.user_id.as_deref() == Some(user_id),
             ignored: self.ignored_users.contains(user_id),
+            own_replaced: self.own_replaced(),
+            verify_refusal: self
+                .verify
+                .people_refusal(crate::time::Instant::now())
+                .map(crate::verify::PeopleRefusal::short),
         }
     }
 
@@ -324,20 +329,26 @@ impl App {
                 }
             }
         };
-        if let Some((user_id, ctx_room)) = refresh_args
-            && self.worker_live()
-        {
-            let req = self.next_user_info_request();
-            if let Some(Modal::UserInfo(popup)) = &mut self.modal {
-                popup.request = req;
-            }
-            self.send_matrix(MatrixCmd::FetchUserProfile {
-                request: req,
-                user_id,
-                room_id: ctx_room,
-            });
+        if let Some((user_id, ctx_room)) = refresh_args {
+            self.ask_user_info_again(user_id, ctx_room);
         }
         true
+    }
+
+    /// The open details are out of date: what they show stays until the answer.
+    pub(super) fn ask_user_info_again(&mut self, user_id: String, room_id: Option<String>) {
+        if !self.worker_live() {
+            return;
+        }
+        let request = self.next_user_info_request();
+        if let Some(Modal::UserInfo(popup)) = &mut self.modal {
+            popup.request = request;
+        }
+        self.send_matrix(MatrixCmd::FetchUserProfile {
+            request,
+            user_id,
+            room_id,
+        });
     }
 
     pub(super) fn escape_user_info(&mut self) {
@@ -648,26 +659,30 @@ impl App {
                         self.mention_user_in_composer(&user_id, &name);
                     }
                     UserAction::AcceptIdentity | UserAction::WithdrawVerification => {
-                        let warning = if action == UserAction::AcceptIdentity {
-                            Warning::Changed
-                        } else {
-                            Warning::VerifiedChanged
-                        };
-                        let person = {
+                        let (warning, person) = {
                             let Some(Modal::UserInfo(popup)) = &mut self.modal else {
                                 return;
+                            };
+                            // The one the details speak of.
+                            let warning = if action == UserAction::AcceptIdentity {
+                                Warning::Changed
+                            } else if popup.verify_status() == UserVerifyStatus::Lapsed {
+                                Warning::Lapsed
+                            } else {
+                                Warning::VerifiedChanged
                             };
                             popup.clear_subprompts();
                             popup.error = None;
                             popup.notice = None;
-                            ChangedPerson {
+                            let person = ChangedPerson {
                                 user_id: popup.user_id.clone(),
                                 name: crate::text::truncate(
                                     &sanitize_line(&popup.display_name()),
                                     crate::identity::NAME_MAX,
                                 ),
                                 warning,
-                            }
+                            };
+                            (warning, person)
                         };
                         if let Some(request) = self.resolve_identity(person)
                             && let Some(Modal::UserInfo(popup)) = &mut self.modal

@@ -1,0 +1,1706 @@
+//! Verifications between two devices of one account, with a small server in between that
+//! keeps the account's keys. Ours is a client as this app builds it, with the
+//! [`Verifier`]; the other device is moved by hand. And what becomes of the people the
+//! account had verified when its identity is replaced.
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use matrix_sdk::Client;
+use matrix_sdk::config::SyncSettings;
+use matrix_sdk::encryption::identities::UserIdentity;
+use matrix_sdk::ruma::api::client::keys::get_keys::v3::Response as KeysQueryResponse;
+use matrix_sdk::ruma::api::client::keys::upload_keys::v3::Response as KeysUploadResponse;
+use matrix_sdk::ruma::api::client::keys::upload_signatures::v3::Response as SignaturesResponse;
+use matrix_sdk::ruma::api::client::sync::sync_events::DeviceLists;
+use matrix_sdk::ruma::api::client::to_device::send_event_to_device::v3::Response as ToDeviceResponse;
+use matrix_sdk::ruma::events::key::verification::VerificationMethod;
+use matrix_sdk::ruma::events::secret::request::SecretName;
+use matrix_sdk::ruma::serde::Raw;
+use matrix_sdk::ruma::{RoomId, TransactionId, UserId, device_id, user_id};
+use matrix_sdk_base::crypto::secret_storage::SecretStorageKey;
+use matrix_sdk_base::crypto::types::requests::{
+    AnyIncomingResponse, AnyOutgoingRequest, OutgoingVerificationRequest, ToDeviceRequest,
+};
+use matrix_sdk_base::crypto::{
+    DecryptionSettings, EncryptionSyncChanges, OlmMachine, Sas, TrustRequirement, Verification,
+};
+use serde_json::{Value, json};
+
+use super::{
+    Answer, DeviceTrust, Identity, IdentityChecks, NoSignature, Security, SetUpOutcome,
+    THIS_DEVICE_FIRST, Target, UNPUBLISHED, Verifier, VerifyCmd, VerifyStage, VerifyUpdate,
+    no_signature, own_identity_verified, security, set_up_cross_signing, watch_security,
+};
+use crate::identity::Warning;
+use crate::matrix::crypto_handle::tests::{
+    FLOW, Side, Two, client_at, ours_at, room, session, them, them_on, up_to_the_emoji_with,
+};
+use crate::matrix::identity::{
+    Identities, IdentityCmd, IdentityEvent, OWN_REPLACED, Watch as IdentityWatch,
+};
+use crate::matrix::invite::tests::encryption;
+use crate::matrix::people::{UserVerifyStatus, lookup_verify_status};
+use crate::matrix::spaces::fake::{self, Reply};
+use crate::matrix::{MatrixEvent, MatrixEventRx, Recovered, RecoveryOutcome, recovery};
+
+fn me() -> &'static UserId {
+    user_id!("@me:localhost")
+}
+
+const OURS: &str = "OURS";
+const OTHER: &str = "OTHER";
+const THIRD: &str = "THIRD";
+
+/// What the server has of the account, and what waits there for our device.
+#[derive(Default)]
+struct Home {
+    devices: serde_json::Map<String, Value>,
+    /// `master_keys` and so on, each with the key itself.
+    identity: serde_json::Map<String, Value>,
+    /// It takes no identity without the account's password.
+    wants_password: bool,
+    /// It answers nothing any more.
+    down: bool,
+    /// It takes keys, and does not say which ones there are.
+    keeps_quiet: bool,
+    /// The account data, by its type.
+    data: serde_json::Map<String, Value>,
+    /// The keys of the other person, as the server answers with them.
+    them: Value,
+    /// The chat with them, for the next sync.
+    chat: Option<Value>,
+    for_us: Vec<Value>,
+    from_us: VecDeque<Value>,
+}
+
+impl Home {
+    /// The answer to who asks for the account's keys.
+    fn keys(&self) -> Value {
+        let mut answer = json!({ "device_keys": { me(): self.devices } });
+        for (kind, key) in &self.identity {
+            answer[kind] = json!({ me(): key });
+        }
+        for (kind, theirs) in self.them.as_object().into_iter().flatten() {
+            for (user, keys) in theirs.as_object().unwrap() {
+                answer[kind][user] = keys.clone();
+            }
+        }
+        answer
+    }
+
+    /// Takes our signature of the other person in.
+    fn sign_them(&mut self, signed: &Value) {
+        let them = room_with().1;
+        let master = &mut self.them["master_keys"][them.as_str()];
+        for object in signed[them.as_str()].as_object().into_iter().flatten() {
+            for (key, signature) in object.1["signatures"][me().as_str()].as_object().unwrap() {
+                master["signatures"][me().as_str()][key] = signature.clone();
+            }
+        }
+    }
+
+    fn sign(&mut self, signed: &Value) {
+        let Some(objects) = signed[me().as_str()].as_object() else {
+            return;
+        };
+        for (id, object) in objects {
+            let master = self.identity.get_mut("master_keys").filter(|key| {
+                let keys = key["keys"].as_object();
+                keys.is_some_and(|keys| keys.values().any(|key| key == id))
+            });
+            let Some(known) = self.devices.get_mut(id).or(master) else {
+                continue;
+            };
+            for (user, signatures) in object["signatures"].as_object().unwrap() {
+                for (key, signature) in signatures.as_object().unwrap() {
+                    known["signatures"][user][key] = signature.clone();
+                }
+            }
+        }
+    }
+
+    fn answer(&mut self, request: &fake::Request) -> Option<Value> {
+        let body = || serde_json::from_str::<Value>(&request.body).unwrap();
+        let path = request.path.as_str();
+        Some(if path.ends_with("/sync") {
+            let rooms = match self.chat.take() {
+                Some(chat) => json!({ "join": { room_with().0: chat } }),
+                None => json!({}),
+            };
+            // (Another name each time: the SDK takes no answer in twice.)
+            json!({
+                "next_batch": TransactionId::new(),
+                "rooms": rooms,
+                "to_device": { "events": std::mem::take(&mut self.for_us) },
+                "device_lists": { "changed": [me()] },
+                "device_one_time_keys_count": { "signed_curve25519": 50 },
+            })
+        } else if path.ends_with("/keys/query") {
+            self.keys()
+        } else if path.ends_with("/keys/upload") {
+            let keys = &body()["device_keys"];
+            if keys.is_object() {
+                self.devices.insert(OURS.to_owned(), keys.clone());
+            }
+            json!({ "one_time_key_counts": { "signed_curve25519": 50 } })
+        } else if path.ends_with("/keys/device_signing/upload") {
+            let mut keys = body();
+            for kind in ["master_key", "self_signing_key", "user_signing_key"] {
+                self.identity.insert(format!("{kind}s"), keys[kind].take());
+            }
+            json!({})
+        } else if path.ends_with("/signatures/upload") {
+            self.sign(&body());
+            self.sign_them(&body());
+            json!({ "failures": {} })
+        } else if path.ends_with("/members") {
+            json!({ "chunk": members() })
+        } else if request.method == "PUT" && path.contains("/send/") {
+            json!({ "event_id": "$sent:localhost" })
+        } else if let Some((_, rest)) = path.split_once("/sendToDevice/") {
+            let kind = rest.split('/').next().unwrap();
+            let to = &body()["messages"][me().as_str()];
+            for device in [OTHER, "*"] {
+                if to[device].is_object() {
+                    self.from_us
+                        .push_back(json!({ "type": kind, "sender": me(), "content": to[device] }));
+                }
+            }
+            json!({})
+        } else {
+            return None;
+        })
+    }
+}
+
+/// The server of `home`.
+async fn serving(home: &Arc<Mutex<Home>>) -> fake::Server {
+    let home = home.clone();
+    fake::Server::answering(
+        json!({}),
+        Box::new(move |request| {
+            let mut home = home.lock().unwrap();
+            let path = request.path.as_str();
+            if home.down || (home.keeps_quiet && path.ends_with("/keys/query")) {
+                return Some(Reply::Status(500, "{}".to_owned()));
+            }
+            if path.ends_with("/keys/device_signing/upload")
+                && home.wants_password
+                && !request.body.contains(PASSWORD)
+            {
+                let ways = json!({
+                    "flows": [{ "stages": ["m.login.password"] }],
+                    "params": {},
+                    "session": "uia-session",
+                });
+                return Some(Reply::Status(401, ways.to_string()));
+            }
+            let kept = path.split_once("/account_data/").map(|(_, kind)| kind);
+            if request.method == "GET"
+                && let Some(content) = kept.and_then(|kind| home.data.get(kind))
+            {
+                return Some(Reply::Json(content.to_string()));
+            }
+            if request.method == "GET" && (kept.is_some() || path.ends_with("/room_keys/version")) {
+                let nothing = json!({ "errcode": "M_NOT_FOUND", "error": "nothing there" });
+                return Some(Reply::Status(404, nothing.to_string()));
+            }
+            Some(Reply::Json(home.answer(request)?.to_string()))
+        }),
+    )
+    .await
+}
+
+const PASSWORD: &str = "the password";
+
+/// The chat with the other person, and who that is.
+fn room_with() -> (&'static RoomId, &'static UserId) {
+    (room(), user_id!("@them:localhost"))
+}
+
+fn members() -> Vec<Value> {
+    [me(), room_with().1]
+        .map(|user| {
+            let mut joined = fake::state(
+                "m.room.member",
+                user.as_str(),
+                json!({ "membership": "join" }),
+            );
+            joined["sender"] = json!(user);
+            joined["room_id"] = json!(room());
+            joined
+        })
+        .to_vec()
+}
+
+/// Makes an identity for the account on `machine` and gives it to the server, with the
+/// keys of that device, signed by it.
+async fn makes_the_identity(machine: &OlmMachine, home: &Mutex<Home>) {
+    let made = machine.bootstrap_cross_signing(true).await.unwrap();
+    let mut home = home.lock().unwrap();
+    if let Some(upload) = &made.upload_keys_req {
+        let AnyOutgoingRequest::KeysUpload(keys) = upload.request() else {
+            panic!("no upload of the device's keys");
+        };
+        if let Some(keys) = &keys.device_keys {
+            let keys = serde_json::to_value(keys).unwrap();
+            home.devices.insert(machine.device_id().to_string(), keys);
+        }
+    }
+    let identity = &made.upload_signing_keys_req;
+    let kinds = [
+        ("master_keys", &identity.master_key),
+        ("self_signing_keys", &identity.self_signing_key),
+        ("user_signing_keys", &identity.user_signing_key),
+    ];
+    for (kind, key) in kinds {
+        let key = serde_json::to_value(key.as_ref().unwrap()).unwrap();
+        home.identity.insert(kind.to_owned(), key);
+    }
+    home.sign(&serde_json::to_value(&made.upload_signatures_req.signed_keys).unwrap());
+}
+
+/// Two devices of one account.
+struct Pair {
+    client: Client,
+    home: Arc<Mutex<Home>>,
+    /// The other one.
+    other: OlmMachine,
+    /// A third one, which has no part in the verification.
+    third: OlmMachine,
+    /// The other one does not ask the server for keys.
+    behind: bool,
+    verifier: Verifier,
+    events: MatrixEventRx,
+    /// Everything the app was told, in order.
+    stages: Vec<VerifyUpdate>,
+    status: Vec<Security>,
+    failed: Vec<String>,
+    server: fake::Server,
+}
+
+impl Pair {
+    /// The account's identity is that of the device `owner`.
+    async fn new(owner: &str) -> Self {
+        let home = Arc::new(Mutex::new(Home::default()));
+        let server = serving(&home).await;
+        let (client, crypto, ours) = client_at(&server.url, me(), device_id!("OURS")).await;
+        let other = OlmMachine::new(me(), device_id!("OTHER")).await;
+        let third = OlmMachine::new(me(), device_id!("THIRD")).await;
+        let owner = [&ours, &other, &third]
+            .into_iter()
+            .find(|machine| machine.device_id() == owner)
+            .unwrap();
+        makes_the_identity(owner, &home).await;
+        let (tx, events) = crate::matrix::matrix_event_channel();
+        let verifier = Verifier::start(&client, &crypto, tx);
+        let mut pair = Self {
+            client,
+            home,
+            other,
+            third,
+            behind: false,
+            verifier,
+            events,
+            stages: Vec::new(),
+            status: Vec::new(),
+            failed: Vec::new(),
+            server,
+        };
+        // Each gets to know the other.
+        for _ in 0..3 {
+            pair.round().await;
+        }
+        pair
+    }
+
+    /// The server's answer to who asks for the account's keys.
+    fn keys(&self) -> KeysQueryResponse {
+        let keys = self.home.lock().unwrap().keys();
+        let of = |kind: &str| keys.get(kind).cloned().unwrap_or(json!({}));
+        let mut answer = KeysQueryResponse::new();
+        answer.device_keys = serde_json::from_value(of("device_keys")).unwrap();
+        answer.master_keys = serde_json::from_value(of("master_keys")).unwrap();
+        answer.self_signing_keys = serde_json::from_value(of("self_signing_keys")).unwrap();
+        answer.user_signing_keys = serde_json::from_value(of("user_signing_keys")).unwrap();
+        answer
+    }
+
+    /// The third device, which has the identity, signs `device`.
+    async fn the_third_signs(&self, device: &str) {
+        let (id, _) = self.third.query_keys_for_users([me()]);
+        self.third
+            .mark_request_as_sent(&id, AnyIncomingResponse::KeysQuery(&self.keys()))
+            .await
+            .unwrap();
+        let device = self.third.get_device(me(), device.into(), None).await;
+        let signed = device.unwrap().unwrap().verify().await.unwrap();
+        let signed = serde_json::to_value(&signed.signed_keys).unwrap();
+        self.home.lock().unwrap().sign(&signed);
+    }
+
+    /// The other device's `request` goes to ours, with the next sync.
+    async fn sends(&self, request: &ToDeviceRequest) {
+        for devices in request.messages.values() {
+            for (device, content) in devices {
+                if [OURS, "*"].contains(&device.to_string().as_str()) {
+                    self.home.lock().unwrap().for_us.push(json!({
+                        "type": request.event_type, "sender": me(), "content": content,
+                    }));
+                }
+            }
+        }
+        let sent = ToDeviceResponse::new();
+        self.other
+            .mark_request_as_sent(&request.txn_id, AnyIncomingResponse::ToDevice(&sent))
+            .await
+            .unwrap();
+    }
+
+    async fn sends_this(&self, request: OutgoingVerificationRequest) {
+        match request {
+            OutgoingVerificationRequest::ToDevice(request) => self.sends(&request).await,
+            OutgoingVerificationRequest::InRoom(_) => panic!("not between devices"),
+        }
+    }
+
+    /// Both devices sync once: what waits goes to and fro.
+    async fn round(&mut self) {
+        for waiting in self.other.outgoing_requests().await.unwrap() {
+            let id = waiting.request_id();
+            #[expect(clippy::wildcard_enum_match_arm, reason = "the rest is not looked at")]
+            match waiting.request() {
+                AnyOutgoingRequest::ToDeviceRequest(request) => self.sends(request).await,
+                AnyOutgoingRequest::KeysQuery(_) if self.behind => {}
+                AnyOutgoingRequest::KeysQuery(_) => {
+                    let answer = self.keys();
+                    self.other
+                        .mark_request_as_sent(id, AnyIncomingResponse::KeysQuery(&answer))
+                        .await
+                        .unwrap();
+                }
+                AnyOutgoingRequest::KeysUpload(request) => {
+                    if let Some(keys) = &request.device_keys {
+                        let keys = serde_json::to_value(keys).unwrap();
+                        let mut home = self.home.lock().unwrap();
+                        home.devices.insert(OTHER.to_owned(), keys);
+                    }
+                    let counts = json!({ "signed_curve25519": 50 });
+                    let answer = KeysUploadResponse::new(serde_json::from_value(counts).unwrap());
+                    self.other
+                        .mark_request_as_sent(id, AnyIncomingResponse::KeysUpload(&answer))
+                        .await
+                        .unwrap();
+                }
+                AnyOutgoingRequest::SignatureUpload(request) => {
+                    let signed = serde_json::to_value(&request.signed_keys).unwrap();
+                    self.home.lock().unwrap().sign(&signed);
+                    let answer = SignaturesResponse::new();
+                    self.other
+                        .mark_request_as_sent(id, AnyIncomingResponse::SignatureUpload(&answer))
+                        .await
+                        .unwrap();
+                }
+                _ => {}
+            }
+        }
+        self.client
+            .sync_once(SyncSettings::default())
+            .await
+            .unwrap();
+        let came: Vec<_> = self.home.lock().unwrap().from_us.drain(..).collect();
+        let mut changed = DeviceLists::new();
+        changed.changed.push(me().to_owned());
+        let changes = EncryptionSyncChanges {
+            to_device_events: came
+                .iter()
+                .map(|event| Raw::from_json_string(event.to_string()).unwrap())
+                .collect(),
+            changed_devices: &changed,
+            one_time_keys_counts: &serde_json::from_value(json!({ "signed_curve25519": 50 }))
+                .unwrap(),
+            unused_fallback_keys: None,
+            next_batch_token: None,
+        };
+        let settings = DecryptionSettings {
+            sender_device_trust_requirement: TrustRequirement::Untrusted,
+        };
+        self.other
+            .receive_sync_changes(changes, &settings)
+            .await
+            .unwrap();
+        // As the session's loop does it.
+        let request = self.verifier.next_incoming();
+        if let Ok(request) = tokio::time::timeout(Duration::from_millis(5), request).await {
+            self.verifier.on_incoming(request).await;
+        }
+        self.take_events();
+    }
+
+    fn take_events(&mut self) {
+        while let Ok(event) = self.events.try_recv() {
+            #[expect(clippy::wildcard_enum_match_arm, reason = "the rest is not looked at")]
+            match event {
+                MatrixEvent::Verification(update) => self.stages.push(update),
+                MatrixEvent::Security(status) => self.status.push(status),
+                MatrixEvent::ActionFailed(why) => self.failed.push(why),
+                _ => {}
+            }
+        }
+    }
+
+    /// Goes on until `there`.
+    async fn until(&mut self, what: &str, there: impl Fn(&Self) -> bool) {
+        let began = std::time::Instant::now();
+        while !there(self) {
+            assert!(
+                began.elapsed() < Duration::from_secs(40),
+                "never came to: {what}; {:?} {:?} {:?}",
+                self.stages,
+                self.status,
+                self.failed
+            );
+            self.round().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Until this device knows the account's own identity for sure, or no longer.
+    async fn until_own(&mut self, wanted: bool) {
+        for _ in 0..200 {
+            if own_identity_verified(&self.client).await == Some(wanted) {
+                return;
+            }
+            self.round().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the own identity never got there: {:?}", self.status);
+    }
+
+    /// The other person, with `keys`: in a chat with us, their keys known here.
+    async fn knows_them(&mut self, keys: Value) -> UserIdentity {
+        let mut chat = fake::joined(false, vec![encryption()]);
+        let events = chat["state"]["events"].as_array_mut().unwrap();
+        events.extend(members());
+        {
+            let mut home = self.home.lock().unwrap();
+            home.them = keys;
+            home.chat = Some(chat);
+        }
+        self.round().await;
+        self.they_are_looked_up().await
+    }
+
+    async fn they_are_looked_up(&self) -> UserIdentity {
+        let keys = self.client.encryption();
+        let them = keys.request_user_identity(room_with().1).await;
+        them.unwrap().expect("their identity")
+    }
+
+    /// Until the last word of `warnings` is that nobody (`None`), or only the other person,
+    /// has a warning, and which.
+    async fn warned(&mut self, warnings: &mut MatrixEventRx, wanted: Option<Warning>) {
+        let mut last = None;
+        for _ in 0..200 {
+            while let Ok(event) = warnings.try_recv() {
+                if let MatrixEvent::Identity(IdentityEvent::Changed { people, .. }) = event {
+                    last = Some(people.first().map(|person| person.warning));
+                }
+            }
+            if last == Some(wanted) {
+                return;
+            }
+            self.round().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("wanted {wanted:?}, was {last:?}");
+    }
+
+    /// Asks for the verification of the other person to be withdrawn: what is said.
+    async fn withdraws(
+        &self,
+        people: &mut Identities,
+        warnings: &mut MatrixEventRx,
+        warning: Warning,
+    ) -> Result<(), String> {
+        people.handle(IdentityCmd::Resolve {
+            request: 1,
+            user_id: room_with().1.to_string(),
+            warning,
+        });
+        let answer = async {
+            loop {
+                if let Some(MatrixEvent::Identity(IdentityEvent::Resolved { result, .. })) =
+                    warnings.recv().await
+                {
+                    return result;
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), answer)
+            .await
+            .expect("no answer")
+    }
+
+    fn stage(&self) -> Option<&VerifyStage> {
+        self.stages.last().map(|update| &update.stage)
+    }
+
+    async fn answers(&mut self, answer: Answer) {
+        let flow = self.stages.last().unwrap().flow;
+        self.verifier
+            .handle(VerifyCmd::Answer { flow, answer })
+            .await;
+    }
+
+    fn their_sas(&self) -> Option<Sas> {
+        let request = self
+            .other
+            .get_verification_requests(me())
+            .into_iter()
+            .find(|request| !request.is_cancelled())?;
+        match self
+            .other
+            .get_verification(me(), request.flow_id().as_str())
+        {
+            Some(Verification::SasV1(sas)) => Some(*sas),
+            Some(_) | None => None,
+        }
+    }
+
+    /// Our device asks as `command` says, the other one accepts, and both get as far as
+    /// the emoji.
+    async fn we_ask(&mut self, command: VerifyCmd) -> Sas {
+        self.verifier.handle(command).await;
+        self.until("the request arrives", |pair| {
+            !pair.other.get_verification_requests(me()).is_empty()
+        })
+        .await;
+        let request = self.other.get_verification_requests(me()).remove(0);
+        let ready = request
+            .accept_with_methods(vec![VerificationMethod::SasV1])
+            .unwrap();
+        self.sends_this(ready).await;
+        self.until("our device begins", |pair| pair.their_sas().is_some())
+            .await;
+        let sas = self.their_sas().unwrap();
+        self.sends_this(sas.accept().unwrap()).await;
+        self.up_to_the_emoji(sas).await
+    }
+
+    /// The other device asks ours, which accepts.
+    async fn they_ask(&mut self) -> Sas {
+        let ours = self.other.get_device(me(), device_id!("OURS"), None).await;
+        let (request, asked) = ours
+            .unwrap()
+            .unwrap()
+            .request_verification_with_methods(vec![VerificationMethod::SasV1]);
+        self.sends_this(asked).await;
+        self.until("the request arrives", |pair| {
+            pair.stage() == Some(&VerifyStage::Requested)
+        })
+        .await;
+        self.answers(Answer::Accept).await;
+        self.until("our device accepts", |_| request.is_ready())
+            .await;
+        let (sas, start) = request.start_sas().await.unwrap().unwrap();
+        self.sends_this(start).await;
+        self.up_to_the_emoji(sas).await
+    }
+
+    async fn up_to_the_emoji(&mut self, sas: Sas) -> Sas {
+        self.until("the emoji", |pair| {
+            matches!(pair.stage(), Some(VerifyStage::Compare { .. })) && sas.can_be_presented()
+        })
+        .await;
+        sas
+    }
+
+    /// The user of the other device says that they match.
+    async fn they_confirm(&self, sas: &Sas) {
+        let (requests, signature) = sas.confirm().await.unwrap();
+        for request in requests {
+            self.sends_this(request).await;
+        }
+        if let Some(signature) = signature {
+            let signed = serde_json::to_value(&signature.signed_keys).unwrap();
+            self.home.lock().unwrap().sign(&signed);
+        }
+    }
+
+    /// Both say that they match, and it goes on until the end.
+    async fn both_confirm(&mut self, sas: &Sas) {
+        self.answers(Answer::Match).await;
+        self.they_confirm(sas).await;
+        self.until("the end", |pair| {
+            pair.stage().is_some_and(VerifyStage::is_final)
+        })
+        .await;
+    }
+
+    /// How it ended: whose verification it was in the end, and the last stage.
+    fn ended(&self) -> (bool, String) {
+        let last = self.stages.last().unwrap();
+        assert!(last.own);
+        (last.this_device, format!("{:?}", last.stage))
+    }
+
+    /// Some more syncs, for what comes late: how this device is shown then.
+    async fn in_the_end(&mut self) -> DeviceTrust {
+        for _ in 0..40 {
+            self.round().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(self.failed.is_empty(), "{:?}", self.failed);
+        self.status.last().unwrap().device
+    }
+
+    /// Whether the account's identity was ever said to have been replaced.
+    fn was_replaced(&self) -> bool {
+        self.status.iter().any(|status| status.replaced)
+    }
+
+    /// Whether this device was ever shown as verified.
+    fn was_verified(&self) -> bool {
+        self.status
+            .iter()
+            .any(|status| status.device == DeviceTrust::Verified)
+    }
+}
+
+const THIS: bool = true;
+const THE_OTHER: bool = false;
+
+fn the_other() -> VerifyCmd {
+    VerifyCmd::RequestDevice {
+        device_id: OTHER.to_owned(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_verified_device_verifies_this_one() {
+    let mut pair = Pair::new(OTHER).await;
+    let sas = pair.we_ask(VerifyCmd::Request).await;
+    assert!(!pair.was_verified());
+    pair.both_confirm(&sas).await;
+    assert_eq!(pair.ended(), (THIS, "Done".to_owned()));
+    assert_eq!(pair.in_the_end().await, DeviceTrust::Verified);
+    assert!(!pair.was_replaced(), "{:?}", pair.status);
+    pair.verifier.abandon().await;
+}
+
+/// The same when the other one asks.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_verified_device_that_asks_verifies_this_one() {
+    let mut pair = Pair::new(OTHER).await;
+    let sas = pair.they_ask().await;
+    pair.both_confirm(&sas).await;
+    assert_eq!(pair.ended(), (THIS, "Done".to_owned()));
+    assert_eq!(pair.in_the_end().await, DeviceTrust::Verified);
+    assert!(!pair.was_replaced(), "{:?}", pair.status);
+    pair.verifier.abandon().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn this_verified_device_verifies_another() {
+    let mut pair = Pair::new(OURS).await;
+    let sas = pair.we_ask(the_other()).await;
+    pair.both_confirm(&sas).await;
+    assert_eq!(pair.ended(), (THE_OTHER, "Done".to_owned()));
+    assert_eq!(pair.in_the_end().await, DeviceTrust::Verified);
+    pair.verifier.abandon().await;
+}
+
+/// Two new devices compare emoji: neither knows the account's identity for sure.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_that_is_not_verified_does_not_verify_this_one() {
+    let mut pair = Pair::new(THIRD).await;
+    let sas = pair.they_ask().await;
+    pair.both_confirm(&sas).await;
+    assert_eq!(pair.ended(), (THIS, "Unconfirmed".to_owned()));
+    assert_eq!(pair.in_the_end().await, DeviceTrust::Unverified);
+    assert!(!pair.was_replaced(), "{:?}", pair.status);
+    pair.verifier.abandon().await;
+}
+
+/// The other one is signed, so it is asked, but never confirmed the identity itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn nor_does_a_signed_device_that_has_not_confirmed_the_identity() {
+    let mut pair = Pair::new(THIRD).await;
+    pair.the_third_signs(OTHER).await;
+    pair.round().await;
+    let sas = pair.we_ask(VerifyCmd::Request).await;
+    pair.both_confirm(&sas).await;
+    assert_eq!(pair.ended(), (THIS, "Unconfirmed".to_owned()));
+    assert_eq!(pair.in_the_end().await, DeviceTrust::Unverified);
+    assert!(!pair.was_replaced(), "{:?}", pair.status);
+    pair.verifier.abandon().await;
+}
+
+/// The identity was made anew, and the other device does not know that yet.
+#[tokio::test(flavor = "multi_thread")]
+async fn nor_does_one_that_knows_an_earlier_identity() {
+    let mut pair = Pair::new(OTHER).await;
+    pair.behind = true;
+    makes_the_identity(&pair.third, &pair.home).await;
+    pair.round().await;
+    let sas = pair.they_ask().await;
+    pair.both_confirm(&sas).await;
+    assert_eq!(pair.ended(), (THIS, "Unconfirmed".to_owned()));
+    assert_eq!(pair.in_the_end().await, DeviceTrust::Unverified);
+    assert!(!pair.was_replaced(), "{:?}", pair.status);
+    pair.verifier.abandon().await;
+}
+
+/// A signature by an identity that was not confirmed here says nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signature_alone_does_not_make_this_device_verified() {
+    let mut pair = Pair::new(THIRD).await;
+    pair.the_third_signs(OURS).await;
+    assert_eq!(pair.in_the_end().await, DeviceTrust::Unverified);
+    let own = pair.client.encryption().get_own_device().await;
+    assert!(own.unwrap().unwrap().is_cross_signed_by_owner());
+    assert!(!pair.was_verified(), "{:?}", pair.status);
+    assert!(!pair.was_replaced(), "{:?}", pair.status);
+    pair.verifier.abandon().await;
+}
+
+/// The other device goes away while the emoji are compared: nothing is left to trust.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_that_is_gone_at_the_end_is_not_verified() {
+    let mut pair = Pair::new(OURS).await;
+    let sas = pair.we_ask(the_other()).await;
+    pair.home.lock().unwrap().devices.remove(OTHER);
+    pair.round().await;
+    pair.both_confirm(&sas).await;
+    assert_eq!(pair.ended(), (THE_OTHER, "Unconfirmed".to_owned()));
+    pair.verifier.abandon().await;
+}
+
+/// The account's identity is replaced, by another device: this one says so, and that it is
+/// not verified, until it is verified again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaced_identity_is_said_until_this_device_is_verified_again() {
+    let mut pair = Pair::new(OURS).await;
+    assert_eq!(pair.in_the_end().await, DeviceTrust::Verified);
+    assert!(!pair.was_replaced(), "{:?}", pair.status);
+    makes_the_identity(&pair.other, &pair.home).await;
+    pair.until("the news", |pair| {
+        pair.status.last().is_some_and(|status| status.replaced)
+    })
+    .await;
+    let status = *pair.status.last().unwrap();
+    assert_eq!(status.device, DeviceTrust::Unverified);
+    assert_eq!(status.identity, Identity::Present);
+    let sas = pair.we_ask(VerifyCmd::Request).await;
+    pair.both_confirm(&sas).await;
+    assert_eq!(pair.ended(), (THIS, "Done".to_owned()));
+    assert_eq!(pair.in_the_end().await, DeviceTrust::Verified);
+    assert!(!pair.status.last().unwrap().replaced);
+    pair.verifier.abandon().await;
+}
+
+/// The room with the other person is the open one.
+fn watch() -> IdentityCmd {
+    IdentityCmd::Watch(Some(IdentityWatch {
+        id: 1,
+        room_id: room().to_string(),
+    }))
+}
+
+/// Someone we had verified is not verified any more once our own identity is replaced. That
+/// is not said to be a change of theirs, until theirs changes, too.
+#[tokio::test(flavor = "multi_thread")]
+async fn people_are_told_apart_from_our_own_replaced_identity() {
+    let mut pair = Pair::new(OURS).await;
+    let identity = pair.knows_them(them().await.published()).await;
+    let client = pair.client.clone();
+    let status = || lookup_verify_status(&client, room_with().1);
+    identity.verify().await.unwrap();
+    assert!(pair.they_are_looked_up().await.is_verified());
+    assert_eq!(status().await, UserVerifyStatus::Verified);
+
+    let (tx, mut warnings) = crate::matrix::matrix_event_channel();
+    let mut people = Identities::new(pair.client.clone(), tx);
+    people.handle(watch());
+    pair.warned(&mut warnings, None).await;
+
+    makes_the_identity(&pair.third, &pair.home).await;
+    pair.until_own(false).await;
+    assert_eq!(status().await, UserVerifyStatus::Lapsed);
+    // The room is open all the time.
+    pair.warned(&mut warnings, Some(Warning::Lapsed)).await;
+    // To withdraw it would be for good, and says nothing about them.
+    let refused = pair
+        .withdraws(&mut people, &mut warnings, Warning::Lapsed)
+        .await;
+    assert_eq!(refused, Err(OWN_REPLACED.to_owned()));
+    assert_eq!(status().await, UserVerifyStatus::Lapsed);
+
+    // This device knows the new one for sure: it has not signed them yet.
+    let own = pair.client.encryption().get_user_identity(me()).await;
+    own.unwrap().unwrap().verify().await.unwrap();
+    pair.until_own(true).await;
+    assert_eq!(status().await, UserVerifyStatus::Lapsed);
+    while let Ok(event) = warnings.try_recv() {
+        if let MatrixEvent::Identity(IdentityEvent::Changed { people, .. }) = event {
+            assert!(
+                people
+                    .iter()
+                    .all(|person| person.warning == Warning::Lapsed)
+            );
+        }
+    }
+
+    // Now they have another identity themselves.
+    pair.home.lock().unwrap().them = them().await.published();
+    pair.they_are_looked_up().await;
+    assert_eq!(status().await, UserVerifyStatus::Violation);
+    pair.warned(&mut warnings, Some(Warning::VerifiedChanged))
+        .await;
+    // Whoever was told before that only the verification lapsed is told this first.
+    let refused = pair
+        .withdraws(&mut people, &mut warnings, Warning::Lapsed)
+        .await;
+    assert!(refused.is_err());
+    assert_eq!(status().await, UserVerifyStatus::Violation);
+    let withdrawn = pair
+        .withdraws(&mut people, &mut warnings, Warning::VerifiedChanged)
+        .await;
+    assert_eq!(withdrawn, Ok(()));
+    pair.warned(&mut warnings, None).await;
+    people.stop();
+    pair.verifier.abandon().await;
+}
+
+/// A device that is not verified does not ask other people, nor invite them to a chat for it.
+/// And what else a verification of them needs.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_verified_device_with_the_keys_verifies_other_people() {
+    let mut pair = Pair::new(OTHER).await;
+    pair.knows_them(them().await.published()).await;
+    let user = room_with().1;
+    let missing = no_signature(&pair.client, user, true).await;
+    assert_eq!(missing, Some(NoSignature::ThisDevice));
+    let ask = VerifyCmd::RequestUser {
+        user_id: user.to_string(),
+    };
+    pair.verifier.handle(ask).await;
+    pair.until("the answer", |pair| {
+        pair.stage().is_some_and(VerifyStage::is_final)
+    })
+    .await;
+    let refused = VerifyStage::Cancelled {
+        reason: THIS_DEVICE_FIRST.to_owned(),
+    };
+    assert_eq!(pair.stage(), Some(&refused));
+    for request in pair.server.requests() {
+        for to_them in ["/createRoom", "/invite", "/send/"] {
+            assert!(!request.path.contains(to_them), "{}", request.path);
+        }
+    }
+    // The device knows the identity for sure now, but was not given the keys.
+    let own = pair.client.encryption().get_user_identity(me()).await;
+    own.unwrap().unwrap().verify().await.unwrap();
+    pair.until_own(true).await;
+    let missing = no_signature(&pair.client, user, true).await;
+    assert_eq!(missing, Some(NoSignature::Keys));
+    pair.verifier.abandon().await;
+
+    // With them, it takes somebody who has an identity.
+    let mut pair = Pair::new(OURS).await;
+    let missing = no_signature(&pair.client, user, true).await;
+    assert_eq!(missing, Some(NoSignature::Theirs));
+    pair.knows_them(them().await.published()).await;
+    assert_eq!(no_signature(&pair.client, user, true).await, None);
+    // And whose device vouches for it.
+    let missing = no_signature(&pair.client, user, false).await;
+    assert_eq!(missing, Some(NoSignature::TheirDevice));
+    for why in [
+        NoSignature::ThisDevice,
+        NoSignature::Keys,
+        NoSignature::Theirs,
+        NoSignature::TheirDevice,
+    ] {
+        assert!(why.reason("Bob").starts_with("You both confirmed, but "));
+    }
+    pair.verifier.abandon().await;
+}
+
+/// Not every app keeps the account's main key in its recovery. Then the recovery key opens the
+/// messages and brings the other keys, and this device still does not know the account's
+/// identity for sure: that is told apart, for the user to be told.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recovery_key_without_the_main_key_does_not_verify_this_device() {
+    for with_main_key in [false, true] {
+        let pair = Pair::new(OTHER).await;
+        let keys = pair.other.export_cross_signing_keys().await.unwrap();
+        let mut keys = keys.expect("the other device has the keys");
+        let kept = SecretStorageKey::new();
+        {
+            let mut home = pair.home.lock().unwrap();
+            let secrets = [
+                (
+                    SecretName::CrossSigningMasterKey,
+                    keys.master_key.take().filter(|_| with_main_key),
+                ),
+                (
+                    SecretName::CrossSigningSelfSigningKey,
+                    keys.self_signing_key.take(),
+                ),
+                (
+                    SecretName::CrossSigningUserSigningKey,
+                    keys.user_signing_key.take(),
+                ),
+            ];
+            for (name, secret) in secrets {
+                let Some(secret) = secret else {
+                    continue;
+                };
+                let locked = kept.encrypt(secret.clone().into_bytes(), &name);
+                let locked = json!({ "encrypted": { kept.key_id(): locked } });
+                home.data.insert(name.to_string(), locked);
+            }
+            let default = json!({ "key": kept.key_id() });
+            home.data
+                .insert("m.secret_storage.default_key".to_owned(), default);
+            let about = serde_json::to_value(kept.event_content()).unwrap();
+            home.data.insert(kept.event_type().to_string(), about);
+        }
+        let keys = pair.client.encryption();
+        keys.recovery().recover(&kept.to_base58()).await.unwrap();
+        let status = keys.cross_signing_status().await.unwrap();
+        assert!(status.has_self_signing && status.has_user_signing);
+        let expected = if with_main_key {
+            Recovered::All
+        } else {
+            Recovered::NotTheMainKey
+        };
+        assert_eq!(recovery::recovered(&pair.client).await, expected);
+        let now = security(&pair.client, me(), &mut IdentityChecks::default()).await;
+        assert_eq!(now.device == DeviceTrust::Verified, with_main_key);
+        pair.verifier.abandon().await;
+    }
+}
+
+/// What was looked at once the other person was verified, before anything changed again.
+#[derive(Debug, Clone, Copy)]
+enum Looked {
+    TheirDetails,
+    /// The room was open as they were verified.
+    RoomMeanwhile,
+    /// It was opened after that.
+    RoomLater,
+}
+
+/// This device saw them with the identity `first`, and then with another one, which was
+/// verified, and looked at as `looked` says.
+async fn verified_with_another_identity(
+    looked: Looked,
+) -> (Pair, Identities, MatrixEventRx, Value) {
+    let mut pair = Pair::new(OURS).await;
+    let (tx, mut warnings) = crate::matrix::matrix_event_channel();
+    let mut people = Identities::new(pair.client.clone(), tx);
+    let first = them().await.published();
+    pair.knows_them(first.clone()).await;
+    pair.home.lock().unwrap().them = them().await.published();
+    let identity = pair.they_are_looked_up().await;
+    if matches!(looked, Looked::RoomMeanwhile) {
+        people.handle(watch());
+        pair.warned(&mut warnings, Some(Warning::Changed)).await;
+    }
+    identity.verify().await.unwrap();
+    assert!(pair.they_are_looked_up().await.is_verified());
+    match looked {
+        Looked::TheirDetails => {
+            let status = lookup_verify_status(&pair.client, room_with().1).await;
+            assert_eq!(status, UserVerifyStatus::Verified);
+        }
+        Looked::RoomMeanwhile => pair.warned(&mut warnings, None).await,
+        Looked::RoomLater => {
+            people.handle(watch());
+            pair.warned(&mut warnings, None).await;
+        }
+    }
+    (pair, people, warnings, first)
+}
+
+const LOOKS: [Looked; 3] = [
+    Looked::TheirDetails,
+    Looked::RoomMeanwhile,
+    Looked::RoomLater,
+];
+
+/// What was verified is what a change is measured by, not what this device saw first: they are
+/// back at that one, and it is a change.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_person_back_at_an_identity_from_before_the_verification_has_changed_it() {
+    for looked in LOOKS {
+        let (mut pair, mut people, mut warnings, first) =
+            verified_with_another_identity(looked).await;
+        pair.home.lock().unwrap().them = first;
+        assert!(!pair.they_are_looked_up().await.is_verified());
+        let status = lookup_verify_status(&pair.client, room_with().1).await;
+        assert_eq!(status, UserVerifyStatus::Violation, "{looked:?}");
+        people.handle(watch());
+        pair.warned(&mut warnings, Some(Warning::VerifiedChanged))
+            .await;
+        people.stop();
+        pair.verifier.abandon().await;
+    }
+}
+
+/// And nothing is said of a change of theirs when only our own identity is replaced.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_person_verified_after_a_change_of_theirs_has_not_changed_with_our_own_identity() {
+    for looked in LOOKS {
+        let (mut pair, mut people, mut warnings, _) = verified_with_another_identity(looked).await;
+        makes_the_identity(&pair.third, &pair.home).await;
+        pair.until_own(false).await;
+        let status = lookup_verify_status(&pair.client, room_with().1).await;
+        assert_eq!(status, UserVerifyStatus::Lapsed, "{looked:?}");
+        people.handle(watch());
+        pair.warned(&mut warnings, Some(Warning::Lapsed)).await;
+        people.stop();
+        pair.verifier.abandon().await;
+    }
+}
+
+/// `theirs` and our verified device, up to the emoji, with a server that has the keys of
+/// both, after this device saw them with the keys `before`.
+async fn meets_at_the_server(
+    theirs: Side,
+    before: Option<Side>,
+) -> (Two, Arc<Mutex<Home>>, fake::Server) {
+    let home = Arc::new(Mutex::new(Home::default()));
+    let server = serving(&home).await;
+    let (client, handle, ours) = ours_at(&server.url).await;
+    {
+        let mut home = home.lock().unwrap();
+        let mut keys = ours.known_to_the_account();
+        home.devices = serde_json::from_value(keys["device_keys"][me().as_str()].take()).unwrap();
+        for kind in ["master_keys", "self_signing_keys", "user_signing_keys"] {
+            home.identity
+                .insert(kind.to_owned(), keys[kind][me().as_str()].take());
+        }
+        home.them = before.as_ref().unwrap_or(&theirs).published();
+        home.chat = Some(fake::joined(false, vec![encryption()]));
+    }
+    let joined = client.sync_once(SyncSettings::default()).await;
+    joined.unwrap();
+    if let Some(before) = before {
+        ours.meets(&before).await;
+        home.lock().unwrap().them = theirs.published();
+    }
+    let two = up_to_the_emoji_with((client, handle, ours), theirs).await;
+    (two, home, server)
+}
+
+/// How a verification of the other person ends here once both have said that the emoji match.
+async fn ends_with_them(two: &Two) -> VerifyStage {
+    let them = two.theirs.user;
+    let encryption = two.client.encryption();
+    let request = encryption.get_verification_request(them, FLOW).await;
+    let (tx, mut events) = crate::matrix::matrix_event_channel();
+    let mut verifier = Verifier::start(&two.client, &two.handle, tx);
+    verifier.launch(
+        Some(request.expect("the request")),
+        Target::User(them.to_owned()),
+    );
+    let their_mac = two.their_done_comes_first().await;
+    two.ours.gets(&their_mac).await;
+    let end = async {
+        loop {
+            // What waits to be sent goes with a sync.
+            let synced = two.client.sync_once(SyncSettings::default()).await;
+            synced.unwrap();
+            while let Ok(event) = events.try_recv() {
+                if let MatrixEvent::Verification(update) = event
+                    && update.stage.is_final()
+                {
+                    return update.stage;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let end = tokio::time::timeout(Duration::from_secs(40), end).await;
+    verifier.abandon().await;
+    end.expect("no end")
+}
+
+/// The comparison itself settles what they are compared with from then on.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_identity_that_was_compared_is_the_one_a_change_is_measured_by() {
+    let before = them_on("EARLIER").await;
+    let first = before.published();
+    let (two, home, _server) = meets_at_the_server(them().await, Some(before)).await;
+    assert_eq!(ends_with_them(&two).await, VerifyStage::Done);
+    home.lock().unwrap().them = first;
+    let them = two.theirs.user;
+    let keys = two.client.encryption();
+    let back = keys.request_user_identity(them).await.unwrap().unwrap();
+    assert!(!back.is_verified());
+    assert_eq!(
+        lookup_verify_status(&two.client, them).await,
+        UserVerifyStatus::Violation
+    );
+}
+
+/// Their device does not know their identity for sure, so it says nothing about it: what is in
+/// the way is over there, and verifying again changes nothing before that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_person_on_a_device_that_is_not_verified_itself_is_not_verified_by_it() {
+    let theirs = Side::unverified_them().await;
+    let (two, _home, _server) = meets_at_the_server(theirs, None).await;
+    let VerifyStage::Cancelled { reason } = ends_with_them(&two).await else {
+        panic!("not said to have verified nobody");
+    };
+    assert_eq!(
+        reason,
+        "You both confirmed, but the device @them:localhost used is not verified itself, so \
+         they do not count as verified. Once they have verified it, verify each other again."
+    );
+}
+
+/// A folder that goes with the test.
+struct Folder(std::path::PathBuf);
+
+impl Folder {
+    fn new(name: &str) -> Self {
+        let name = format!("matrix-rat-test-{name}-{}", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A client whose stores are in `dir`: the next one there goes on with what this one had.
+/// `known`: the server knows the device itself already, before anything is set up.
+async fn kept_in(dir: &std::path::Path, server: &str, known: bool) -> Client {
+    let client = Client::builder()
+        .homeserver_url(server)
+        .sqlite_store(dir, None)
+        .request_config(matrix_sdk::config::RequestConfig::new().disable_retry())
+        .build()
+        .await
+        .unwrap();
+    client
+        .restore_session(session(me(), device_id!("OURS")))
+        .await
+        .unwrap();
+    if known {
+        client.sync_once(SyncSettings::default()).await.unwrap();
+    }
+    client
+}
+
+/// How this device stands as it starts, the account's keys just fetched.
+async fn stands(client: &Client) -> (Identity, DeviceTrust, bool) {
+    let keys = client.encryption();
+    keys.request_user_identity(me()).await.unwrap();
+    says(client, &mut IdentityChecks::default()).await
+}
+
+/// What is said of it now.
+async fn says(client: &Client, checks: &mut IdentityChecks) -> (Identity, DeviceTrust, bool) {
+    let now = security(client, me(), checks).await;
+    (now.identity, now.device, now.replaced)
+}
+
+/// Sets encryption up here, from the one place or the other: whether it stopped for the
+/// password.
+async fn sets_up(client: &Client, with_recovery: bool, password: Option<&str>) -> bool {
+    if with_recovery {
+        let password = password.map(|password| password.to_owned().into());
+        let outcome = recovery::set_up(client, password).await;
+        matches!(outcome, RecoveryOutcome::NeedsPassword { .. })
+    } else {
+        let password = password.map(|password| password.to_owned().into());
+        let outcome = set_up_cross_signing(client, password).await;
+        matches!(outcome, SetUpOutcome::NeedsPassword { .. })
+    }
+}
+
+/// An identity was made here, and the server did not take it; then another app made the
+/// account's. That one replaces nothing: no device ever had the first. This also holds when
+/// matrix-rat was closed in between.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_identity_that_never_got_out_was_not_replaced() {
+    for (with_recovery, known) in [(false, true), (true, true), (false, false)] {
+        let home = Arc::new(Mutex::new(Home::default()));
+        home.lock().unwrap().wants_password = true;
+        let server = serving(&home).await;
+        let dir = Folder::new("never-out");
+        let client = kept_in(&dir.0, &server.url, known).await;
+        assert!(sets_up(&client, with_recovery, None).await);
+        // Asked again, it is not said to be done.
+        assert!(sets_up(&client, with_recovery, None).await);
+        let not_there = (Identity::Missing, DeviceTrust::Unverified, false);
+        assert_eq!(stands(&client).await, not_there, "device known: {known}");
+        drop(client);
+
+        let other = OlmMachine::new(me(), device_id!("OTHER")).await;
+        makes_the_identity(&other, &home).await;
+        let client = kept_in(&dir.0, &server.url, true).await;
+        let not_verified = (Identity::Present, DeviceTrust::Unverified, false);
+        assert_eq!(stands(&client).await, not_verified);
+        assert_eq!(stands(&client).await, not_verified);
+
+        // That is once: the one there is now is verified, and then replaced.
+        let own = client.encryption().get_user_identity(me()).await;
+        own.unwrap().unwrap().verify().await.unwrap();
+        let third = OlmMachine::new(me(), device_id!("THIRD")).await;
+        makes_the_identity(&third, &home).await;
+        let (_, _, replaced) = stands(&client).await;
+        assert!(replaced, "with recovery: {with_recovery}");
+    }
+}
+
+/// The server took it in the end: from then on it is the account's, and its replacement is one.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_identity_that_got_out_with_the_password_counts() {
+    for with_recovery in [false, true] {
+        let home = Arc::new(Mutex::new(Home::default()));
+        home.lock().unwrap().wants_password = true;
+        let server = serving(&home).await;
+        let dir = Folder::new("out-after-all");
+        let client = kept_in(&dir.0, &server.url, true).await;
+        assert!(sets_up(&client, with_recovery, None).await);
+        assert!(!sets_up(&client, with_recovery, Some(PASSWORD)).await);
+        drop(client);
+
+        let other = OlmMachine::new(me(), device_id!("OTHER")).await;
+        makes_the_identity(&other, &home).await;
+        let client = kept_in(&dir.0, &server.url, true).await;
+        let (_, _, replaced) = stands(&client).await;
+        assert!(replaced, "with recovery: {with_recovery}");
+    }
+}
+
+/// The state is asked for as matrix-rat starts, before a sync has brought anything: what the
+/// server has is told apart by its key then, not by there being one.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_identity_of_another_app_is_not_taken_for_the_one_made_here() {
+    for with_recovery in [false, true] {
+        let home = Arc::new(Mutex::new(Home::default()));
+        home.lock().unwrap().wants_password = true;
+        let server = serving(&home).await;
+        let dir = Folder::new("another-one");
+        // Its keys go up with the signature of the identity then, and come back so: only that
+        // the identity did not get out says that it is not verified.
+        let client = kept_in(&dir.0, &server.url, false).await;
+        assert!(sets_up(&client, with_recovery, None).await);
+        let not_there = (Identity::Missing, DeviceTrust::Unverified, false);
+        assert_eq!(stands(&client).await, not_there);
+        let device = client.encryption().get_own_device().await.unwrap();
+        assert!(device.unwrap().is_cross_signed_by_owner());
+        drop(client);
+
+        let other = OlmMachine::new(me(), device_id!("OTHER")).await;
+        makes_the_identity(&other, &home).await;
+        let client = kept_in(&dir.0, &server.url, false).await;
+        let mut checks = IdentityChecks::default();
+        let not_verified = (Identity::Present, DeviceTrust::Unverified, false);
+        assert_eq!(says(&client, &mut checks).await, not_verified, "at first");
+        client.sync_once(SyncSettings::default()).await.unwrap();
+        assert_eq!(says(&client, &mut checks).await, not_verified, "synced");
+    }
+}
+
+/// The server took the identity, and matrix-rat ended before that was noted: it is known by its
+/// key at the next start.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_identity_made_here_is_known_by_its_key() {
+    let home = Arc::new(Mutex::new(Home::default()));
+    let server = serving(&home).await;
+    let dir = Folder::new("known-by-its-key");
+    let client = kept_in(&dir.0, &server.url, true).await;
+    assert!(!sets_up(&client, false, None).await);
+    let store = client.state_store();
+    store.set_custom_value(UNPUBLISHED, vec![1]).await.unwrap();
+    drop(client);
+
+    let client = kept_in(&dir.0, &server.url, false).await;
+    let verified = (Identity::Present, DeviceTrust::Verified, false);
+    let mut checks = IdentityChecks::default();
+    assert_eq!(says(&client, &mut checks).await, verified);
+    let mark = client.state_store().get_custom_value(UNPUBLISHED).await;
+    assert_eq!(mark.unwrap(), None);
+}
+
+/// What the user hears of `client` while `home` is down at first, until `there`.
+async fn hears(
+    client: Client,
+    home: &Mutex<Home>,
+    there: impl Fn(&Security) -> bool,
+) -> Vec<Security> {
+    home.lock().unwrap().down = true;
+    let (tx, mut events) = crate::matrix::matrix_event_channel();
+    let watching = tokio::spawn(watch_security(client, tx, Arc::default(), Arc::default()));
+    let mut said: Vec<Security> = Vec::new();
+    let end = async {
+        while !said.last().is_some_and(&there) {
+            if let Some(MatrixEvent::Security(now)) = events.recv().await {
+                said.push(now);
+                // (What wakes it at the start anyway is over by then.)
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                home.lock().unwrap().down = false;
+            }
+        }
+    };
+    let end = tokio::time::timeout(Duration::from_secs(20), end).await;
+    watching.abort();
+    assert!(end.is_ok(), "{said:?}");
+    said
+}
+
+/// The server cannot be asked at the start whether it has the identity: nothing is said of this
+/// device until it can.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_is_not_called_verified_before_the_server_could_be_asked() {
+    let home = Arc::new(Mutex::new(Home::default()));
+    let server = serving(&home).await;
+    let dir = Folder::new("asked-later");
+    let client = kept_in(&dir.0, &server.url, true).await;
+    assert!(!sets_up(&client, false, None).await);
+    let store = client.state_store();
+    store.set_custom_value(UNPUBLISHED, vec![1]).await.unwrap();
+    let said = hears(client, &home, |now| now.device == DeviceTrust::Verified).await;
+    let mut said: Vec<_> = said.iter().map(|now| (now.device, now.identity)).collect();
+    said.dedup();
+    let unknown = (DeviceTrust::Unknown, Identity::Unknown);
+    assert_eq!(said, [unknown, (DeviceTrust::Verified, Identity::Present)]);
+}
+
+/// The same where nothing is known of an identity: it is asked for again, too.
+#[tokio::test(flavor = "multi_thread")]
+async fn whether_there_is_an_identity_is_asked_until_the_server_answers() {
+    let home = Arc::new(Mutex::new(Home::default()));
+    let other = OlmMachine::new(me(), device_id!("OTHER")).await;
+    makes_the_identity(&other, &home).await;
+    let server = serving(&home).await;
+    let dir = Folder::new("asked-until");
+    let client = kept_in(&dir.0, &server.url, false).await;
+    let said = hears(client, &home, |now| now.identity != Identity::Unknown).await;
+    assert_eq!(said.first().unwrap().identity, Identity::Unknown);
+    assert_eq!(said.last().unwrap().identity, Identity::Present);
+}
+
+/// Another app made the account's identity while ours waited for the password: it stays the
+/// account's, and it is said that there is one.
+#[tokio::test(flavor = "multi_thread")]
+async fn setting_up_goes_not_over_what_another_app_made() {
+    for with_recovery in [false, true] {
+        let home = Arc::new(Mutex::new(Home::default()));
+        home.lock().unwrap().wants_password = true;
+        let server = serving(&home).await;
+        let dir = Folder::new("not-over-another");
+        let client = kept_in(&dir.0, &server.url, true).await;
+        assert!(sets_up(&client, with_recovery, None).await);
+        let other = OlmMachine::new(me(), device_id!("OTHER")).await;
+        makes_the_identity(&other, &home).await;
+        let theirs = home.lock().unwrap().identity["master_keys"]["keys"].clone();
+        let password = || Some(PASSWORD.to_owned().into());
+        let said = if with_recovery {
+            match recovery::set_up(&client, password()).await {
+                RecoveryOutcome::Failed(said) => said,
+                other => panic!("{other:?}"),
+            }
+        } else {
+            match set_up_cross_signing(&client, password()).await {
+                SetUpOutcome::Failed(said) => said,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert!(said.contains("Another app"), "{said}");
+        {
+            let home = home.lock().unwrap();
+            assert_eq!(home.identity["master_keys"]["keys"], theirs);
+            assert!(home.data.is_empty(), "nothing of ours is kept there");
+        }
+        let (identity, _, replaced) = stands(&client).await;
+        assert_eq!((identity, replaced), (Identity::Present, false));
+    }
+}
+
+/// How often `server` was asked for what `path` ends with.
+fn asked(server: &fake::Server, path: &str) -> usize {
+    let requests = server.requests();
+    let same = requests
+        .iter()
+        .filter(|request| request.path.ends_with(path));
+    same.count()
+}
+
+/// While the server does not say what it has, nothing is uploaded: another app may have made
+/// the account's identity.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_set_up_while_the_server_does_not_say_what_it_has() {
+    for (with_recovery, password) in [
+        (false, None),
+        (false, Some(PASSWORD)),
+        (true, None),
+        (true, Some(PASSWORD)),
+    ] {
+        let home = Arc::new(Mutex::new(Home::default()));
+        home.lock().unwrap().wants_password = true;
+        let server = serving(&home).await;
+        let dir = Folder::new("not-asked");
+        let client = kept_in(&dir.0, &server.url, true).await;
+        assert!(sets_up(&client, with_recovery, None).await);
+        let other = OlmMachine::new(me(), device_id!("OTHER")).await;
+        makes_the_identity(&other, &home).await;
+        let theirs = home.lock().unwrap().identity["master_keys"]["keys"].clone();
+        home.lock().unwrap().keeps_quiet = true;
+        let before = asked(&server, "/keys/device_signing/upload");
+        let password = password.map(|password| password.to_owned().into());
+        let failed = if with_recovery {
+            let outcome = recovery::set_up(&client, password).await;
+            matches!(outcome, RecoveryOutcome::Failed(_))
+        } else {
+            let outcome = set_up_cross_signing(&client, password).await;
+            matches!(outcome, SetUpOutcome::Failed(_))
+        };
+        assert!(failed, "with recovery: {with_recovery}");
+        assert_eq!(asked(&server, "/keys/device_signing/upload"), before);
+        let there = home.lock().unwrap().identity["master_keys"]["keys"].clone();
+        assert_eq!(there, theirs);
+    }
+}
+
+/// The identity made here got out, and the answer was lost: with the password it is not
+/// uploaded once more.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_got_out_is_not_uploaded_again() {
+    let home = Arc::new(Mutex::new(Home::default()));
+    let server = serving(&home).await;
+    let dir = Folder::new("not-again");
+    let client = kept_in(&dir.0, &server.url, true).await;
+    assert!(!sets_up(&client, false, None).await);
+    for marked in [true, false] {
+        if marked {
+            let store = client.state_store();
+            store.set_custom_value(UNPUBLISHED, vec![1]).await.unwrap();
+        }
+        let before = asked(&server, "/keys/device_signing/upload");
+        let password = Some(PASSWORD.to_owned().into());
+        let outcome = set_up_cross_signing(&client, password).await;
+        assert!(matches!(outcome, SetUpOutcome::Done), "{outcome:?}");
+        assert_eq!(asked(&server, "/keys/device_signing/upload"), before);
+        let mark = client.state_store().get_custom_value(UNPUBLISHED).await;
+        assert_eq!(mark.unwrap(), None);
+    }
+}
+
+/// While the password was awaited, another app made the account's identity, and a sync brought
+/// it: ours is forgotten by then, and the password still does not put one over it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_password_comes_after_another_app_was_noticed() {
+    for with_recovery in [false, true] {
+        let home = Arc::new(Mutex::new(Home::default()));
+        home.lock().unwrap().wants_password = true;
+        let server = serving(&home).await;
+        let dir = Folder::new("noticed");
+        let client = kept_in(&dir.0, &server.url, true).await;
+        assert!(sets_up(&client, with_recovery, None).await);
+        let other = OlmMachine::new(me(), device_id!("OTHER")).await;
+        makes_the_identity(&other, &home).await;
+        let theirs = home.lock().unwrap().identity["master_keys"]["keys"].clone();
+        let not_verified = (Identity::Present, DeviceTrust::Unverified, false);
+        assert_eq!(stands(&client).await, not_verified);
+        let mark = client.state_store().get_custom_value(UNPUBLISHED).await;
+        assert_eq!(mark.unwrap(), None);
+
+        let password = Some(PASSWORD.to_owned().into());
+        let said = if with_recovery {
+            match recovery::set_up(&client, password).await {
+                RecoveryOutcome::Failed(said) => said,
+                other => panic!("{other:?}"),
+            }
+        } else {
+            match set_up_cross_signing(&client, password).await {
+                SetUpOutcome::Failed(said) => said,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert!(said.contains("Another app"), "{said}");
+        let there = home.lock().unwrap().identity["master_keys"]["keys"].clone();
+        assert_eq!(there, theirs);
+    }
+}
+
+/// The first time on a new account, nothing is asked before the upload that could fail.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_time_is_not_asked_about() {
+    let home = Arc::new(Mutex::new(Home::default()));
+    let server = serving(&home).await;
+    let dir = Folder::new("first-time");
+    let client = kept_in(&dir.0, &server.url, true).await;
+    let before = server.requests().len();
+    assert!(!sets_up(&client, false, None).await);
+    let requests = server.requests().split_off(before);
+    let upload = requests
+        .iter()
+        .position(|request| request.path.ends_with("/keys/device_signing/upload"))
+        .expect("the upload");
+    let queries = |request: &&fake::Request| request.path.ends_with("/keys/query");
+    // The SDK's own look at who there is.
+    assert_eq!(requests[..upload].iter().filter(queries).count(), 1);
+}
+
+/// What the server has of the identity made here is asked once for one status, and that answer
+/// is what both the device and the identity go by.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_answer_says_how_the_device_and_the_identity_stand() {
+    use DeviceTrust as D;
+    use Identity as I;
+    // Whether the server knew the device before counts for whether it is signed.
+    for known in [false, true] {
+        let home = Arc::new(Mutex::new(Home::default()));
+        home.lock().unwrap().wants_password = true;
+        let server = serving(&home).await;
+        let dir = Folder::new("one-answer");
+        let client = kept_in(&dir.0, &server.url, known).await;
+        assert!(sets_up(&client, false, None).await);
+        // (The device comes back as it is there.)
+        stands(&client).await;
+
+        let once = async |checks: &mut IdentityChecks| {
+            let before = asked(&server, "/keys/query");
+            let now = security(&client, me(), checks).await;
+            let asked = asked(&server, "/keys/query") - before;
+            (now, asked)
+        };
+        home.lock().unwrap().down = true;
+        let mut checks = IdentityChecks::default();
+        let (now, times) = once(&mut checks).await;
+        let device = if known { D::Unverified } else { D::Unknown };
+        assert_eq!((now.device, now.identity), (device, I::Unknown));
+        assert_eq!(times, 1, "not answered; device known: {known}");
+        home.lock().unwrap().down = false;
+        let (now, times) = once(&mut checks).await;
+        assert_eq!((now.device, now.identity), (D::Unverified, I::Missing));
+        assert_eq!(times, 1, "none there; device known: {known}");
+
+        // Another app's: what this device holds signs nothing for that one.
+        let other = OlmMachine::new(me(), device_id!("OTHER")).await;
+        makes_the_identity(&other, &home).await;
+        let (now, times) = once(&mut checks).await;
+        assert_eq!((now.device, now.identity), (D::Unverified, I::Present));
+        assert!(!now.signing_keys && !now.master_key && !now.replaced);
+        assert_eq!(times, 2, "it is fetched, too; device known: {known}");
+        let (again, times) = once(&mut checks).await;
+        assert_eq!((again.device, again.identity), (now.device, now.identity));
+        assert!(!again.signing_keys && !again.replaced);
+        assert_eq!(times, 0, "that is settled; device known: {known}");
+    }
+}
+
+/// No identity was made at all, since the server could not be asked first: then there is none
+/// that waits to get out.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_attempt_that_made_nothing_leaves_no_note() {
+    let home = Arc::new(Mutex::new(Home::default()));
+    let server = serving(&home).await;
+    let dir = Folder::new("made-nothing");
+    let client = kept_in(&dir.0, &server.url, true).await;
+    home.lock().unwrap().down = true;
+    let outcome = set_up_cross_signing(&client, None).await;
+    assert!(matches!(outcome, SetUpOutcome::Failed(_)), "{outcome:?}");
+    let made = client.encryption().get_user_identity(me()).await.unwrap();
+    assert!(made.is_none());
+    let mark = client.state_store().get_custom_value(UNPUBLISHED).await;
+    assert_eq!(mark.unwrap(), None);
+}
+
+/// Opening a room looks at each of its members once, and again when our own identity is another
+/// one: but at nobody while this device does not know that one for sure.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_members_of_a_room_are_looked_at_once() {
+    let mut pair = Pair::new(OTHER).await;
+    pair.knows_them(them().await.published()).await;
+    let chat = pair.client.get_room(room_with().0).unwrap();
+    let (tx, mut warnings) = crate::matrix::matrix_event_channel();
+    let mut people = Identities::new(pair.client.clone(), tx);
+    assert_eq!(people.still_to_look_at(&chat).await, 0, "not verified");
+    let knows_our_own = async |pair: &mut Pair| {
+        let own = pair.client.encryption().get_user_identity(me()).await;
+        own.unwrap().unwrap().verify().await.unwrap();
+        pair.until_own(true).await;
+    };
+    knows_our_own(&mut pair).await;
+    let everybody = people.still_to_look_at(&chat).await;
+    assert!(everybody > 0);
+
+    people.handle(watch());
+    pair.warned(&mut warnings, None).await;
+    let looks_at = async |pair: &mut Pair, people: &Identities, wanted: usize| {
+        for _ in 0..200 {
+            if people.still_to_look_at(&chat).await == wanted {
+                return;
+            }
+            pair.round().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("never {wanted} to look at");
+    };
+    looks_at(&mut pair, &people, 0).await;
+    people.handle(IdentityCmd::Watch(None));
+    for _ in 0..5 {
+        pair.round().await;
+        assert_eq!(people.still_to_look_at(&chat).await, 0, "once is enough");
+    }
+
+    // Our own is replaced while no room is open.
+    makes_the_identity(&pair.third, &pair.home).await;
+    pair.until_own(false).await;
+    assert_eq!(
+        people.still_to_look_at(&chat).await,
+        0,
+        "not verified again"
+    );
+    knows_our_own(&mut pair).await;
+    looks_at(&mut pair, &people, everybody).await;
+    people.stop();
+    pair.verifier.abandon().await;
+}
+
+/// They are verified while no room is watched, after they were looked at in one: what was
+/// verified counts all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_person_verified_while_no_room_is_watched_is_known_by_that_identity() {
+    let mut pair = Pair::new(OURS).await;
+    let (tx, mut warnings) = crate::matrix::matrix_event_channel();
+    let mut people = Identities::new(pair.client.clone(), tx);
+    let first = them().await.published();
+    pair.knows_them(first.clone()).await;
+    pair.home.lock().unwrap().them = them().await.published();
+    let identity = pair.they_are_looked_up().await;
+    people.handle(watch());
+    pair.warned(&mut warnings, Some(Warning::Changed)).await;
+    people.handle(IdentityCmd::Watch(None));
+    identity.verify().await.unwrap();
+    assert!(pair.they_are_looked_up().await.is_verified());
+    for _ in 0..5 {
+        pair.round().await;
+    }
+    people.handle(watch());
+    pair.warned(&mut warnings, None).await;
+    // And the identity that comes after it is noticed, with the graver words.
+    pair.home.lock().unwrap().them = first;
+    assert!(!pair.they_are_looked_up().await.is_verified());
+    pair.warned(&mut warnings, Some(Warning::VerifiedChanged))
+        .await;
+    people.stop();
+    pair.verifier.abandon().await;
+}

@@ -21,6 +21,12 @@ pub struct UserInfoCtx {
     pub can_mention: bool,
     pub is_self: bool,
     pub ignored: bool,
+    /// The user's own identity is another one than this device had verified
+    /// ([`crate::matrix::Security::replaced`]).
+    pub own_replaced: bool,
+    /// What to do before this device can verify another person, if it is known that it cannot
+    /// ([`crate::verify::VerifyState::people_refusal`]).
+    pub verify_refusal: Option<&'static str>,
 }
 
 /// Interactive actions available inside the User Info popup.
@@ -30,7 +36,8 @@ pub enum UserAction {
     Mention,
     /// Take the identity that changed as theirs (it had not been verified).
     AcceptIdentity,
-    /// Their verified identity changed: no longer take them as verified.
+    /// Their verified identity changed, or the verification does not count any more: no
+    /// longer take them as verified.
     WithdrawVerification,
     Verify,
     IgnoreToggle,
@@ -249,11 +256,16 @@ impl UserInfoPopup {
                 }
                 UserVerifyStatus::Verified
                 | UserVerifyStatus::Unverified
+                | UserVerifyStatus::Lapsed
                 | UserVerifyStatus::NoKeys
                 | UserVerifyStatus::Unknown => {}
             }
             if self.verify_status() != UserVerifyStatus::Verified {
                 rows.push(UserInfoRow::Action(UserAction::Verify));
+            }
+            // No change of theirs is known: verifying them again is what fits, and comes first.
+            if self.verify_status() == UserVerifyStatus::Lapsed {
+                rows.push(UserInfoRow::Action(UserAction::WithdrawVerification));
             }
             rows.push(UserInfoRow::Action(UserAction::IgnoreToggle));
         }
@@ -284,6 +296,9 @@ impl UserInfoPopup {
     ) -> Option<&'static str> {
         match action {
             UserAction::Mention => (!ctx.can_mention).then_some("Open a joined room to mention."),
+            UserAction::WithdrawVerification if ctx.connected && ctx.own_replaced => {
+                Some(crate::verify::PeopleRefusal::Unverified.short())
+            }
             UserAction::DirectChat
             | UserAction::IgnoreToggle
             | UserAction::Role
@@ -304,7 +319,7 @@ impl UserInfoPopup {
                 } else if self.verify_status() == UserVerifyStatus::NoKeys {
                     Some("This user has no encryption keys yet.")
                 } else {
-                    None
+                    ctx.verify_refusal
                 }
             }
         }
@@ -641,6 +656,8 @@ mod tests {
             can_mention: true,
             is_self: false,
             ignored: true,
+            own_replaced: false,
+            verify_refusal: None,
         };
         let rows = popup.rows(&ctx);
         assert_eq!(
@@ -689,6 +706,8 @@ mod tests {
             can_mention: false,
             is_self: true,
             ignored: false,
+            own_replaced: false,
+            verify_refusal: None,
         };
         assert_eq!(
             self_popup.rows(&self_ctx),

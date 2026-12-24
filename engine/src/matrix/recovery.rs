@@ -38,7 +38,10 @@ use matrix_sdk_base::crypto::vodozemac::{Ed25519PublicKey, Ed25519SecretKey};
 use zeroize::Zeroizing;
 
 use super::devices::password_offered;
-use super::verify::identity_published;
+use super::verify::{
+    OnServer, SET_UP_ELSEWHERE, identity_is_out, identity_not_made, making_identity, on_server,
+    own_identity_verified,
+};
 use crate::rt;
 
 // ----- what the UI sees ---------------------------------------------------------------
@@ -128,6 +131,29 @@ fn failed(what: &str, err: &(dyn std::error::Error + 'static)) -> RecoveryOutcom
     RecoveryOutcome::Failed(format!("{what}: {err}"))
 }
 
+/// What the recovery key brought this device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Recovered {
+    /// Whatever there is: with the account's main key this device counts as verified.
+    All,
+    /// The main key is not kept in the account's recovery (some apps keep it to themselves),
+    /// so this device still does not know the account's identity for sure.
+    NotTheMainKey,
+}
+
+/// To be asked once the recovery key was accepted.
+pub(super) async fn recovered(client: &Client) -> Recovered {
+    let status = client.encryption().cross_signing_status().await;
+    if status.is_some_and(|status| status.has_master)
+        || own_identity_verified(client).await != Some(false)
+    {
+        Recovered::All
+    } else {
+        tracing::info!("the account's recovery holds no main key");
+        Recovered::NotTheMainKey
+    }
+}
+
 const SET_UP_FAILED: &str = "Could not set up recovery";
 
 /// Sets up key backup and recovery: the cross-signing identity if the account has
@@ -206,15 +232,25 @@ async fn publish_identity(
     password: Option<Zeroizing<String>>,
 ) -> Result<(), RecoveryOutcome> {
     let encryption = client.encryption();
-    match identity_published(client, user_id).await {
-        Ok(true) => return Ok(()),
-        Ok(false) => {}
+    match on_server(client, user_id).await {
+        Ok(OnServer::Nothing) => {}
+        Ok(OnServer::Ours) => return Ok(()),
+        Ok(OnServer::Another) => {
+            return Err(RecoveryOutcome::Failed(SET_UP_ELSEWHERE.to_owned()));
+        }
         Err(err) => return Err(failed(SET_UP_FAILED, &err)),
     }
+    making_identity(client).await;
     // Servers that follow MSC3967 take the first identity without a password.
     let err = match encryption.bootstrap_cross_signing(None).await {
-        Ok(()) => return Ok(()),
-        Err(err) => err,
+        Ok(()) => {
+            identity_is_out(client).await;
+            return Ok(());
+        }
+        Err(err) => {
+            identity_not_made(client).await;
+            err
+        }
     };
     let Some(info) = err.as_uiaa_response() else {
         return Err(failed(SET_UP_FAILED, &err));
@@ -239,7 +275,10 @@ async fn publish_identity(
         .bootstrap_cross_signing(Some(AuthData::Password(auth)))
         .await
     {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            identity_is_out(client).await;
+            Ok(())
+        }
         Err(err)
             if err.as_uiaa_response().is_some()
                 || matches!(err.client_api_error_kind(), Some(ErrorKind::Forbidden)) =>

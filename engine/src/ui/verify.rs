@@ -13,7 +13,10 @@ use crate::modal::Modal;
 use crate::text::{width, wrap_at_spaces};
 use crate::theme::{Role, Theme};
 use crate::time::Instant;
-use crate::verify::{Button, Hint, PopupKind, VerifyPopup, VerifyState, describe, stuck};
+use crate::verify::{
+    Button, Hint, PeopleRefusal, PopupKind, REPLACED_ASKED, VerifyPopup, VerifyState, describe,
+    replaced, still_checking, stuck, unconfirmed,
+};
 
 const WIDTH: u16 = 66;
 /// Space between two emoji columns.
@@ -77,6 +80,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup_state: &mut Veri
         PopupKind::SetUp => set_up_body(state, popup_state),
         PopupKind::Status => status_body(state),
         PopupKind::KeysMissing => keys_missing_body(state, popup_state.buttons(state)),
+        PopupKind::Replaced => replaced_body(popup_state.buttons(state)),
         PopupKind::Flow => match &state.flow {
             Some(flow) => flow_body(flow, state, popup_state.buttons(state)),
             None => (
@@ -142,23 +146,44 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup_state: &mut Veri
     };
     let buttons = popup_state.buttons(state);
     let focused = popup_state.focused(state);
+    // Inside the border, as `popup` hands it back.
+    let inner_height = rect.height.saturating_sub(2);
+    let labels: Vec<&str> = buttons.iter().map(|b| b.label()).collect();
+    let placed = super::devices::button_rows(&labels, inner_width);
+    let btn_count = placed.last().map_or(1, |(r, _)| *r + 1).min(inner_height);
+    let paste_rows = u16::from(show_paste && inner_height >= 5);
+    let field_rows = |gap: u16| if has_field { 1 + gap } else { 0 };
+    let room_for = |gap: u16| {
+        inner_height.saturating_sub(2 * gap + btn_count + paste_rows + field_rows(gap)) as usize
+    };
+    // Where not all the words fit, no row is left blank: those around the words, the field and
+    // the buttons go first, then those between the words. What still does not fit is scrolled
+    // to.
+    let gap = u16::from(lines.len() <= room_for(1));
+    let page = room_for(gap);
+    if lines.len() > page {
+        lines.retain(|line| !line.spans.is_empty());
+    }
+    popup_state.page = page;
+    popup_state.most = lines.len().saturating_sub(page);
+    popup_state.scroll = popup_state.scroll.min(popup_state.most);
+    let scrolling = (popup_state.most > 0).then(|| {
+        let esc = footer.rsplit(" · ").next().unwrap_or(footer);
+        // In the field, the arrows go on to the buttons.
+        let keys = if has_field && popup_state.field_focused {
+            "PgUp/PgDn"
+        } else {
+            "↑↓"
+        };
+        format!("{keys} scroll · {esc}")
+    });
+    let footer = scrolling.as_deref().unwrap_or(footer);
     let inner = popup(frame, app, area, rect, &title, footer);
     let theme = &app.theme;
-    let labels: Vec<&str> = buttons.iter().map(|b| b.label()).collect();
-    let placed = super::devices::button_rows(&labels, inner.width as usize);
-    let btn_count = placed.last().map_or(1, |(r, _)| *r + 1).min(inner.height);
-    let paste_rows = u16::from(show_paste && inner.height >= 5);
-    let field_rows = |gap: u16| if has_field { 1 + gap } else { 0 };
-    // Where hardly a word would be left (a phone held sideways), the blank rows around the
-    // words, the field and the buttons go: who asks has to be read before "Accept".
-    let words = inner
-        .height
-        .saturating_sub(2 + btn_count + paste_rows + field_rows(1));
-    let gap = u16::from(words as usize >= lines.len().min(2));
     let buttons_row_idx = inner.height.saturating_sub(btn_count + gap + paste_rows);
     let body_stop = buttons_row_idx.saturating_sub(field_rows(gap));
     let mut body_drawn = 0u16;
-    for (n, line) in lines.into_iter().enumerate() {
+    for (n, line) in lines.into_iter().skip(popup_state.scroll).enumerate() {
         let at = row(inner, gap + n as u16);
         // Keep the last rows for the password field, buttons, and Paste text when space is short.
         if at.y >= inner.y + body_stop {
@@ -211,6 +236,15 @@ fn status_body(state: &VerifyState) -> (String, &'static str, Vec<Row>) {
         .into_iter()
         .map(|(label, value)| Row::Text(format!("{label:<15}{value}"), Role::Text))
         .collect();
+    if still_checking(&security) {
+        rows.push(Row::Blank);
+        rows.push(Row::Text(
+            "Your server has not said yet how your encryption stands. matrix-rat asks again by \
+             itself."
+                .to_owned(),
+            Role::Muted,
+        ));
+    }
     if stuck(&security) {
         rows.push(Row::Blank);
         rows.push(Row::Text(
@@ -279,6 +313,22 @@ fn keys_missing_body(state: &VerifyState, buttons: &[Button]) -> (String, &'stat
     )
 }
 
+fn replaced_body(buttons: &[Button]) -> (String, &'static str, Vec<Row>) {
+    let mut rows = Vec::new();
+    for text in replaced(buttons) {
+        if !rows.is_empty() {
+            rows.push(Row::Blank);
+        }
+        rows.push(Row::Text(text.to_owned(), Role::Text));
+    }
+    let footer = if buttons.len() > 1 {
+        "Tab move · Enter choose · Esc close"
+    } else {
+        "Enter or Esc close"
+    };
+    ("Your encryption identity".to_owned(), footer, rows)
+}
+
 fn set_up_body(state: &VerifyState, popup: &VerifyPopup) -> (String, &'static str, Vec<Row>) {
     let mut rows = vec![
         Row::Text(
@@ -334,7 +384,29 @@ fn flow_body(
     };
     let text = |text: String| Row::Text(text, Role::Text);
     let muted = |text: &str| Row::Text(text.to_owned(), Role::Muted);
+    let refused = state.request_refused(Instant::now());
     let rows = match &flow.stage {
+        VerifyStage::Requested
+            if flow.own && state.security.is_some_and(|security| security.replaced) =>
+        {
+            vec![
+                text(format!("Your device “{peer}” wants to verify this one.")),
+                Row::Blank,
+                text(REPLACED_ASKED.to_owned()),
+            ]
+        }
+        VerifyStage::Requested if refused.is_some() => vec![
+            text(format!("{peer} wants to verify you.")),
+            Row::Blank,
+            text(
+                refused
+                    .map(PeopleRefusal::long)
+                    .unwrap_or_default()
+                    .to_owned(),
+            ),
+            Row::Blank,
+            muted("You can also answer on another device of yours that is verified."),
+        ],
         VerifyStage::Requested => vec![
             text(match (flow.own, flow.this_device) {
                 (true, true) => format!("Your other device “{peer}” wants to verify this one."),
@@ -444,11 +516,15 @@ fn flow_body(
             };
             vec![Row::Text(headline, Role::StatusOk), Row::Blank, detail]
         }
+        VerifyStage::Unconfirmed => {
+            let (headline, detail) = unconfirmed(flow, buttons);
+            vec![text(headline), Row::Blank, muted(&detail)]
+        }
         VerifyStage::Cancelled { reason } => vec![Row::Text(format!("✕ {reason}"), Role::Error)],
     };
     let footer = if flow.stage.is_final() && buttons.len() > 1 {
         "Tab move · Enter choose · Esc close"
-    } else if flow.stage.is_final() || flow.stage == VerifyStage::Saving {
+    } else if flow.stage.is_final() || flow.stage == VerifyStage::Saving || refused.is_some() {
         "Enter or Esc close"
     } else if flow.stage == VerifyStage::Requested {
         "Tab move · Enter choose · Esc decline"
@@ -562,6 +638,14 @@ pub(super) fn status_notice(state: &VerifyState, modal: &Option<Modal>) -> Optio
                 "verify device",
                 Action::StartVerification,
             ),
+            Hint::Replaced => (
+                "⚠",
+                Role::Error,
+                "your identity was replaced",
+                "details",
+                "identity replaced",
+                Action::StartVerification,
+            ),
             Hint::KeysMissing => (
                 "⚠",
                 Role::Error,
@@ -590,8 +674,9 @@ pub(super) fn status_notice(state: &VerifyState, modal: &Option<Modal>) -> Optio
 }
 
 /// Adds the encryption hint to the status line, if there is one: a request waiting
-/// behind another popup, an unverified device, a verified one without the signing
-/// keys, or an account without cross-signing.
+/// behind another popup, an identity of the account that this device had not verified, an
+/// unverified device, a verified one without the signing keys, or an account without
+/// cross-signing.
 /// `area` is the free part of the status line.
 pub fn status_hint(
     state: &VerifyState,
@@ -689,6 +774,18 @@ mod tests {
         insta::assert_snapshot!("verify_compare_other_device", render(&mut app, 100, 24));
         app.on_matrix(update(VerifyStage::Done));
         insta::assert_snapshot!("verify_done", render(&mut app, 100, 24));
+        // The comparison went well, but verified nothing.
+        app.on_matrix(update(VerifyStage::Unconfirmed));
+        insta::assert_snapshot!("verify_unconfirmed", render(&mut app, 100, 24));
+        app.on_matrix(MatrixEvent::Verification(VerifyUpdate {
+            flow: 1,
+            peer: "Element Desktop (QWERTYUIOP)".into(),
+            own: true,
+            this_device: false,
+            peer_verified: false,
+            stage: VerifyStage::Unconfirmed,
+        }));
+        insta::assert_snapshot!("verify_unconfirmed_other_device", render(&mut app, 100, 24));
     }
 
     fn compare_stage() -> VerifyStage {
@@ -744,6 +841,27 @@ mod tests {
         app.verify.keys_warned = true;
         app.verify.done_at = crate::time::Instant::now().checked_sub(crate::verify::KEYS_GRACE);
         insta::assert_snapshot!("verify_done_keys_missing", render(&mut app, 100, 24));
+    }
+
+    #[test]
+    fn a_replaced_identity() {
+        use crate::modal::Modal;
+        use crate::verify::VerifyPopup;
+        let mut app = App::demo();
+        app.user_id = Some("@me:example.org".into());
+        app.on_matrix(MatrixEvent::Security(Security {
+            device: DeviceTrust::Unverified,
+            identity: Identity::Present,
+            replaced: true,
+            other_devices: true,
+            recovery: RecoveryStatus::NeedsKey,
+            ..Security::default()
+        }));
+        insta::assert_snapshot!("verify_replaced_hint", render(&mut app, 100, 8));
+        app.modal = Some(Modal::Verify(VerifyPopup::replaced()));
+        insta::assert_snapshot!("verify_replaced", render(&mut app, 100, 24));
+        app.on_matrix(update(VerifyStage::Requested));
+        insta::assert_snapshot!("verify_replaced_requested", render(&mut app, 100, 24));
     }
 
     #[test]

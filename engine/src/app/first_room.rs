@@ -586,7 +586,9 @@ mod tests {
             // The key was right.
             |app| {
                 app.on_event(press(KeyCode::Char('E')));
-                app.on_matrix(MatrixEvent::RecoverResult(Ok(())));
+                app.on_matrix(MatrixEvent::RecoverResult(Ok(
+                    crate::matrix::Recovered::All,
+                )));
                 assert!(app.modal.is_none());
             },
         ];

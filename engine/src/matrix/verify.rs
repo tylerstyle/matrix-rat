@@ -27,6 +27,7 @@ use matrix_sdk::ruma::api::client::uiaa::{
     AuthData, MatrixUserIdentifier, Password, UserIdentifier,
 };
 use matrix_sdk::ruma::api::error::ErrorKind;
+use matrix_sdk::ruma::encryption::CrossSigningKey;
 use matrix_sdk::ruma::events::key::verification::VerificationMethod;
 use matrix_sdk::ruma::events::key::verification::cancel::CancelCode;
 use matrix_sdk::ruma::events::key::verification::request::ToDeviceKeyVerificationRequestEvent;
@@ -46,6 +47,7 @@ use matrix_sdk::ruma::{
     DeviceId, MilliSecondsSinceUnixEpoch, OwnedDeviceId, OwnedUserId, TransactionId, UserId,
 };
 use matrix_sdk::{Client, Room, SendOutsideWasm};
+use matrix_sdk_base::crypto::types::MasterPubkey;
 use tokio::sync::Notify;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -57,10 +59,14 @@ use crate::text::sanitize_line;
 use crate::time::Instant;
 
 mod late;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod own;
 
 // ----- what the UI sees ---------------------------------------------------------------
 
-/// Whether this device is trusted by the account's own cross-signing identity.
+/// Whether this device is trusted by the account's own cross-signing identity, which counts
+/// once this device knows that identity for sure: compared with a device that does, or with
+/// its private key here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DeviceTrust {
     #[default]
@@ -98,6 +104,13 @@ pub enum BackupStatus {
 pub struct Security {
     pub device: DeviceTrust,
     pub identity: Identity,
+    /// The account's identity is another one than this device had verified, and that was
+    /// not verified since: it was reset, by the user or by somebody else. Never on a device
+    /// that has not verified any yet, nor where the one before was made here and is not known
+    /// to have reached the server ([`UNPUBLISHED`]). A store that an earlier matrix-rat left
+    /// in that state has no such note: there, another app may have made the first identity
+    /// the account ever had.
+    pub replaced: bool,
     /// This device holds the private self-signing and user-signing keys, so it can
     /// verify others. (The master key is not needed for that.)
     pub signing_keys: bool,
@@ -118,6 +131,7 @@ impl Default for Security {
         Self {
             device: DeviceTrust::Unknown,
             identity: Identity::Unknown,
+            replaced: false,
             signing_keys: false,
             master_key: false,
             other_devices: false,
@@ -170,16 +184,24 @@ pub enum VerifyStage {
     /// Both sides did; our signature on the other person is on its way to the server.
     /// Only there it lasts: the SDK holds it in memory until it is sent.
     Saving,
+    /// What was to be verified is: this device knows the account's own identity for sure,
+    /// or trusts the other device or person.
     Done,
+    /// Between two devices of the account: the comparison went well, but it did not verify
+    /// what it was for. This device still does not know the account's identity for sure
+    /// (the other one is not verified itself, or the identity is a new one), or it does not
+    /// know the other device any more.
+    Unconfirmed,
     /// Ended without success; `reason` is ready to show.
-    Cancelled {
-        reason: String,
-    },
+    Cancelled { reason: String },
 }
 
 impl VerifyStage {
     pub fn is_final(&self) -> bool {
-        matches!(self, Self::Done | Self::Cancelled { .. })
+        matches!(
+            self,
+            Self::Done | Self::Unconfirmed | Self::Cancelled { .. }
+        )
     }
 }
 
@@ -196,6 +218,7 @@ impl std::fmt::Debug for VerifyStage {
             Self::Confirmed => f.write_str("Confirmed"),
             Self::Saving => f.write_str("Saving"),
             Self::Done => f.write_str("Done"),
+            Self::Unconfirmed => f.write_str("Unconfirmed"),
             Self::Cancelled { .. } => f.write_str("Cancelled"),
         }
     }
@@ -242,6 +265,9 @@ pub enum Answer {
     Cancel,
     /// Our request is unanswered: withdraw it and send a new one.
     Retry,
+    /// This device cannot answer the request: it is left as it is, for another device of the
+    /// user, and nobody is told.
+    Leave,
 }
 
 pub enum VerifyCmd {
@@ -881,8 +907,17 @@ impl Verifier {
             .is_some_and(|r| !r.finished.load(Ordering::SeqCst) && !r.task.is_finished())
     }
 
+    /// This device was verified a moment ago, and the last verification still waits for what
+    /// its other device sends it then ([`await_own_signature`]).
+    fn keys_may_come(&self) -> bool {
+        self.running
+            .as_ref()
+            .is_some_and(|r| r.finished.load(Ordering::SeqCst) && !r.task.is_finished())
+    }
+
     pub async fn on_incoming(&mut self, incoming: Incoming) {
         let user_id = incoming.sender.clone();
+        let own = self.client.user_id() == Some(&*user_id);
         let Some(request) = self
             .client
             .encryption()
@@ -896,7 +931,6 @@ impl Verifier {
             // (nothing was sent to them yet). A request in a chat is looked at once more; any
             // other has to be sent again, and gets through once the keys are fetched.
             if incoming.fresh {
-                let own = self.client.user_id() == Some(&*user_id);
                 let hopeless = incoming.again || incoming.event.is_none();
                 if !incoming.again {
                     self.look_again(incoming, own);
@@ -923,9 +957,30 @@ impl Verifier {
         {
             return;
         }
+        if !own && own_identity_verified(&self.client).await == Some(false) {
+            // Not declined: it is over for the user's other devices then, too, and one of them
+            // may be verified.
+            tracing::info!("a verification request while this device is not verified");
+            let _ = self.events.send(MatrixEvent::ActionFailed(format!(
+                "{} asks to verify you, but this device is not verified itself. Answer on a \
+                 device that is, or verify this one and let them ask again.",
+                sanitize_line(user_id.as_str())
+            )));
+            return;
+        }
+        if !own && !self.keys_may_come() && !has_signing_keys(&self.client).await {
+            // The same: a comparison here would verify nobody.
+            tracing::info!("a verification request while this device lacks the signing keys");
+            let _ = self.events.send(MatrixEvent::ActionFailed(format!(
+                "{} asks to verify you, but this device lacks your signing keys. Answer on a \
+                 device that has them, or get them (Settings → Encryption) and let them ask \
+                 again.",
+                sanitize_line(user_id.as_str())
+            )));
+            return;
+        }
         if self.busy() {
             // One at a time. Say no rather than leave the sender waiting.
-            let own = self.client.user_id() == Some(&*user_id);
             tracing::info!(
                 own,
                 "declining a verification request while another one runs"
@@ -1265,23 +1320,49 @@ pub(super) async fn set_up_cross_signing(
         tracing::warn!(why = %crate::logsafe::kind(&err), "could not set up cross-signing");
         SetUpOutcome::Failed(format!("Could not set up encryption: {err}"))
     };
-    let first = match &password {
-        None => encryption.bootstrap_cross_signing_if_needed(None).await,
+    let Some(user_id) = client.user_id() else {
+        return SetUpOutcome::Failed("Not logged in".to_owned());
+    };
+    let there = match &password {
+        // Nothing more to ask, the first time: the SDK looks itself whether there is one.
+        None => made_here(client).await,
+        Some(_) => on_server(client, user_id).await.map(Some),
+    };
+    let again = match there {
+        Ok(None) => false,
+        Ok(Some(OnServer::Nothing)) => true,
+        Ok(Some(OnServer::Ours)) => {
+            refresh_own_keys(client).await;
+            return SetUpOutcome::Done;
+        }
+        Ok(Some(OnServer::Another)) => {
+            return SetUpOutcome::Failed(SET_UP_ELSEWHERE.to_owned());
+        }
+        Err(err) => return failed(err),
+    };
+    making_identity(client).await;
+    let first = if again {
         // An attempt before created the keys here already; upload those, and get the
         // server's session for the password along the way.
-        Some(_) => encryption.bootstrap_cross_signing(None).await,
+        encryption.bootstrap_cross_signing(None).await
+    } else {
+        encryption.bootstrap_cross_signing_if_needed(None).await
     };
     let err = match first {
         Ok(()) => {
             refresh_own_keys(client).await;
+            identity_is_out(client).await;
             return SetUpOutcome::Done;
         }
-        Err(err) => err,
+        Err(err) => {
+            identity_not_made(client).await;
+            err
+        }
     };
     let Some(info) = err.as_uiaa_response() else {
         return failed(err);
     };
-    let (Some(password), Some(user_id)) = (password, client.user_id()) else {
+    let Some(password) = password else {
         return SetUpOutcome::NeedsPassword { rejected: false };
     };
     let mut auth = Password::new(
@@ -1297,6 +1378,7 @@ pub(super) async fn set_up_cross_signing(
     {
         Ok(()) => {
             refresh_own_keys(client).await;
+            identity_is_out(client).await;
             SetUpOutcome::Done
         }
         Err(err) if err.as_uiaa_response().is_some() => {
@@ -1304,6 +1386,98 @@ pub(super) async fn set_up_cross_signing(
         }
         Err(err) => failed(err),
     }
+}
+
+/// Remembered in the SDK's store of this login from before the account's identity is made here
+/// until the server is known to have it. The SDK keeps an identity it made as one that is verified
+/// even when the server did not take it (it wanted a password, and matrix-rat was closed). If
+/// another one comes then, nothing was replaced: no device ever had the first.
+const UNPUBLISHED: &[u8] = b"matrix-rat.identity-unpublished";
+
+/// An identity is about to be made for the account, unless the store has one.
+pub(super) async fn making_identity(client: &Client) {
+    let Some(own) = client.user_id() else {
+        return;
+    };
+    if !matches!(client.encryption().get_user_identity(own).await, Ok(None)) {
+        return;
+    }
+    let store = client.state_store();
+    if let Err(err) = store.set_custom_value(UNPUBLISHED, vec![1]).await {
+        tracing::warn!(why = %crate::logsafe::kind(&err), "could not mark the identity as not published yet");
+    }
+}
+
+/// Making it failed: if that was before there was one, none waits to be published.
+pub(super) async fn identity_not_made(client: &Client) {
+    if let Some(own) = client.user_id()
+        && matches!(client.encryption().get_user_identity(own).await, Ok(None))
+    {
+        identity_is_out(client).await;
+    }
+}
+
+/// The account's identity on the server, next to the one this device knows for sure.
+pub(super) enum OnServer {
+    /// The account has none there yet.
+    Nothing,
+    /// The same one: if it was marked as [`UNPUBLISHED`], it is no more.
+    Ours,
+    /// Another one, which was fetched. A mark stays until that one took the place of the one
+    /// made here ([`own_identity_replaced`]).
+    Another,
+}
+
+/// Said when encryption was to be set up, and the account has an identity of another app by
+/// now.
+pub(super) const SET_UP_ELSEWHERE: &str = "Another app has set up encryption for your account \
+                                           meanwhile. Verify this device with it.";
+
+/// Asks the server about the identity that was made here, if it is not known to have reached
+/// it. `None`: it is, or none was made here.
+async fn made_here(client: &Client) -> matrix_sdk::Result<Option<OnServer>> {
+    match client.user_id() {
+        Some(user_id) if identity_unpublished(client).await => {
+            on_server(client, user_id).await.map(Some)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Asks the server for the account's identity, also before one is uploaded: never over another
+/// one, nor while it does not answer. Told apart by the key: that there is one does not say
+/// whose it is.
+pub(super) async fn on_server(client: &Client, user_id: &UserId) -> matrix_sdk::Result<OnServer> {
+    let Some(theirs) = published_master_key(client, user_id).await? else {
+        return Ok(OnServer::Nothing);
+    };
+    let ours = client.encryption().get_user_identity(user_id).await?;
+    let ours = ours.filter(|ours| ours.is_verified());
+    let ours = ours.and_then(|ours| ours.master_key().get_first_key());
+    let theirs = serde_json::from_str::<MasterPubkey>(theirs.json().get());
+    let theirs = theirs.ok().and_then(|theirs| theirs.get_first_key());
+    if ours.is_some() && ours == theirs {
+        identity_is_out(client).await;
+        return Ok(OnServer::Ours);
+    }
+    refresh_own_keys(client).await;
+    Ok(OnServer::Another)
+}
+
+/// The server has the identity that was made here, or there is none that it could have.
+pub(super) async fn identity_is_out(client: &Client) {
+    if !identity_unpublished(client).await {
+        return;
+    }
+    if let Err(err) = client.state_store().remove_custom_value(UNPUBLISHED).await {
+        tracing::warn!(why = %crate::logsafe::kind(&err), "could not mark the identity as published");
+    }
+}
+
+/// Whether the identity that was made here is not known to have reached the server.
+async fn identity_unpublished(client: &Client) -> bool {
+    let mark = client.state_store().get_custom_value(UNPUBLISHED).await;
+    matches!(mark, Ok(Some(_)))
 }
 
 /// Fetches this account's devices and identity from the server now. New signatures on
@@ -1492,6 +1666,10 @@ impl Flow {
         user_id: &UserId,
         answers: &mut UnboundedReceiver<Answer>,
     ) -> Result<VerificationRequest, String> {
+        // Only where that is known: while the store does not say, it may be all right.
+        if own_identity_verified(client).await == Some(false) {
+            return Err(THIS_DEVICE_FIRST.to_owned());
+        }
         // Before anybody is invited: whether there is something to verify at all.
         let mut identity = unless_cancelled(answers, identity_of(client, user_id)).await??;
         let (chat, made) = match client.get_dm_room(user_id) {
@@ -1622,12 +1800,14 @@ impl Flow {
             self.peer = sanitize_line(request.other_user_id().as_str());
         }
         // A device that is verified but lacks the signing keys gets them with a new
-        // verification: it is the one being verified then, too.
+        // verification: it is the one being verified then, too. So is one that is signed,
+        // but by an identity it has not confirmed.
         self.this_device = request.is_self_verification()
             && !(matches!(
                 client.encryption().get_own_device().await,
                 Ok(Some(device)) if device.is_cross_signed_by_owner()
-            ) && has_signing_keys(&client).await);
+            ) && has_signing_keys(&client).await
+                && own_identity_verified(&client).await == Some(true));
         while let Ended::Replaced(new) = self.follow(&client, &request, &mut answers).await {
             request = new;
         }
@@ -1673,9 +1853,9 @@ impl Flow {
                             return Ended::Replaced(new);
                         }
                     }
+                    // Or the worker let go of this verification.
+                    Some(Answer::Leave) | None => break,
                     Some(answer) => self.answer(request, sas.as_ref(), answer).await,
-                    // The worker let go of this verification.
-                    None => break,
                 },
                 () = rt::sleep(LOOK_AGAIN), if self.early.is_some() => {
                     if let Some(sas) = &sas {
@@ -1880,24 +2060,71 @@ impl Flow {
             }),
             // Shown once our confirmation is out (see `answer`), not as it is made.
             SasState::Confirmed => {}
-            SasState::Done { .. } => self.finish(client, sas.other_user_id()).await,
+            SasState::Done {
+                verified_identities,
+                ..
+            } if self.own => {
+                let own = sas.own_user_id();
+                let told = verified_identities
+                    .iter()
+                    .any(|identity| identity.user_id() == own);
+                self.finish_own(client, other.device_id(), told).await;
+            }
+            SasState::Done {
+                verified_identities,
+                ..
+            } => {
+                let user = sas.other_user_id();
+                let told = verified_identities
+                    .iter()
+                    .any(|identity| identity.user_id() == user);
+                self.finish(client, user, told).await;
+            }
             SasState::Cancelled(info) => self.show(VerifyStage::Cancelled {
                 reason: cancel_reason(&info),
             }),
         }
     }
 
+    /// Both of the user's devices have confirmed. That the comparison is over does not say
+    /// what came of it: the SDK leaves out an identity the other device did not vouch for
+    /// (`told`: it vouched for the account's), and a device that is gone or has other keys by
+    /// now. So the store is asked, for a moment: the SDK writes there just after it says that
+    /// the comparison is over.
+    async fn finish_own(&mut self, client: &Client, other: &DeviceId, told: bool) {
+        let verified = if self.this_device {
+            let known = move || async move { own_identity_verified(client).await == Some(true) };
+            told && noted(known).await
+        } else {
+            noted(move || own_device_trusted(client, other)).await
+        };
+        self.show(if verified {
+            VerifyStage::Done
+        } else {
+            tracing::info!(
+                this_device = self.this_device,
+                told,
+                "a comparison between our own devices verified nothing"
+            );
+            VerifyStage::Unconfirmed
+        });
+    }
+
     /// Both sides have confirmed. Another person counts as verified by our signature on
     /// their identity, which the SDK has made by now but keeps in memory until it is
     /// sent: if matrix-rat ended before, the verification would be lost without a word,
-    /// for every device of ours. So it is done once the server shows the signature.
-    async fn finish(&mut self, client: &Client, user: &UserId) {
-        if self.own || !signs(client, user).await {
-            self.show(VerifyStage::Done);
+    /// for every device of ours. So it is done once the server shows the signature. Where
+    /// the SDK has made none, they are not verified, and the user is told why: among the
+    /// reasons is that their device did not vouch for their identity (`told`: it did).
+    async fn finish(&mut self, client: &Client, user: &UserId, told: bool) {
+        if let Some(why) = no_signature(client, user, told).await {
+            let reason = why.reason(&self.peer);
+            self.show(VerifyStage::Cancelled { reason });
             return;
         }
         self.show(VerifyStage::Saving);
         let stage = if signature_arrived(client, user, &self.hurry).await {
+            super::identity::verified_here(client, user).await;
             VerifyStage::Done
         } else {
             tracing::warn!("the signature of a verification did not reach the server in time");
@@ -1942,7 +2169,7 @@ impl Flow {
             (Answer::Mismatch, Some(sas)) => sas.mismatch().await.map_err(|e| ("cancel", e)),
             (Answer::Match | Answer::Mismatch, None) => Ok(()),
             // Handled by `follow`.
-            (Answer::Retry, _) => Ok(()),
+            (Answer::Retry | Answer::Leave, _) => Ok(()),
             (Answer::Cancel, sas) => {
                 let result = match sas {
                     Some(sas) if !sas.is_done() => sas.cancel().await,
@@ -1962,19 +2189,110 @@ impl Flow {
     }
 }
 
-/// Whether a verification of `user` makes a signature of ours that can be seen: they have
-/// an identity, and this device has the key that signs people and trusts its own identity.
-async fn signs(client: &Client, user: &UserId) -> bool {
+/// Shown where another person was to be verified by a device that is not verified itself:
+/// they are verified by the account's identity, which this device has to know for sure.
+pub const THIS_DEVICE_FIRST: &str = "This device is not verified, so it cannot verify other \
+                                     people yet. Verify it first (Settings → Encryption).";
+
+/// Before each look at what a comparison between our own devices has changed in the store:
+/// some four seconds in all.
+const LOOKS_FOR_IT: [Duration; 7] = [
+    Duration::ZERO,
+    Duration::from_millis(50),
+    Duration::from_millis(100),
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+];
+
+/// Whether `there` holds now or in the next moments.
+async fn noted<F: Future<Output = bool>>(there: impl Fn() -> F) -> bool {
+    for delay in LOOKS_FOR_IT {
+        rt::sleep(delay).await;
+        if there().await {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether this device knows the account's own identity for sure: it compared it with a
+/// device that does, or holds its private key. `None` while the store has none or cannot be
+/// read.
+pub(super) async fn own_identity_verified(client: &Client) -> Option<bool> {
     let encryption = client.encryption();
+    let own = encryption.get_user_identity(client.user_id()?).await;
+    own.ok().flatten().map(|own| own.is_verified())
+}
+
+/// Whether this device trusts the account's device `device` now.
+async fn own_device_trusted(client: &Client, device: &DeviceId) -> bool {
     let Some(own) = client.user_id() else {
         return false;
     };
-    encryption
-        .cross_signing_status()
-        .await
-        .is_some_and(|status| status.has_user_signing)
-        && matches!(encryption.get_user_identity(own).await, Ok(Some(own)) if own.is_verified())
-        && matches!(encryption.get_user_identity(user).await, Ok(Some(_)))
+    matches!(
+        client.encryption().get_device(own, device).await,
+        Ok(Some(device)) if device.is_verified()
+    )
+}
+
+/// Why a verification of another person makes no signature of ours.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoSignature {
+    /// This device does not know the account's own identity for sure.
+    ThisDevice,
+    /// It lacks the key that signs people.
+    Keys,
+    /// The person has no identity that could be signed.
+    Theirs,
+    /// Their device did not say which one it is: it does not know it for sure itself.
+    TheirDevice,
+}
+
+impl NoSignature {
+    /// What the popup says when both sides have confirmed.
+    fn reason(self, peer: &str) -> String {
+        match self {
+            Self::ThisDevice => format!(
+                "You both confirmed, but this device is not verified, so {peer} does not count \
+                 as verified. Verify this device first, then them again."
+            ),
+            Self::Keys => format!(
+                "You both confirmed, but this device lacks your signing keys, so {peer} does \
+                 not count as verified. Get the keys first (Settings → Encryption), then verify \
+                 them again."
+            ),
+            Self::Theirs => format!(
+                "You both confirmed, but {peer} has no encryption identity yet, so only the \
+                 device they used counts as verified."
+            ),
+            Self::TheirDevice => format!(
+                "You both confirmed, but the device {peer} used is not verified itself, so they \
+                 do not count as verified. Once they have verified it, verify each other again."
+            ),
+        }
+    }
+}
+
+/// Whether anything keeps a verification of `user` from making a signature of ours that can
+/// be seen: they have an identity, which their device vouched for (`told`), and this device has
+/// the key that signs people and trusts its own identity.
+async fn no_signature(client: &Client, user: &UserId, told: bool) -> Option<NoSignature> {
+    let encryption = client.encryption();
+    if own_identity_verified(client).await != Some(true) {
+        return Some(NoSignature::ThisDevice);
+    }
+    let status = encryption.cross_signing_status().await;
+    if !status.is_some_and(|status| status.has_user_signing) {
+        return Some(NoSignature::Keys);
+    }
+    match encryption.get_user_identity(user).await {
+        // (Whoever is verified already stays it.)
+        Ok(Some(theirs)) if told || theirs.is_verified() => None,
+        Ok(Some(_)) => Some(NoSignature::TheirDevice),
+        _ => Some(NoSignature::Theirs),
+    }
 }
 
 /// How long the server has to show our signature of a person.
@@ -2323,9 +2641,14 @@ async fn watch_security(
                 }
             }
             _ = refresh.notified() => {}
+            () = rt::sleep(ASK_AGAIN), if checks.unasked => {}
         }
     }
 }
+
+/// While the server does not answer which identity the account has, it is asked again this
+/// often: nothing else may come that says so.
+const ASK_AGAIN: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 30_000 });
 
 /// What the server said about the account's cross-signing identity.
 #[derive(Default)]
@@ -2334,42 +2657,79 @@ struct IdentityChecks {
     confirmed_missing: bool,
     /// The identity this device created is on the server.
     published: bool,
+    /// This device is verified, and whatever was made here is not marked as
+    /// [`UNPUBLISHED`] any more.
+    out: bool,
+    /// The server did not answer which identity the account has.
+    unasked: bool,
 }
 
 /// Whether the server has the account's cross-signing identity. Asked directly, because
 /// the SDK keeps an identity it created locally even when the upload failed (a server
 /// that wants a password, and the user gave none).
-pub(super) async fn identity_published(
+async fn identity_published(client: &Client, user_id: &UserId) -> matrix_sdk::Result<bool> {
+    Ok(published_master_key(client, user_id).await?.is_some())
+}
+
+/// The main key of the account's identity, as the server gives it out.
+async fn published_master_key(
     client: &Client,
     user_id: &UserId,
-) -> matrix_sdk::Result<bool> {
+) -> matrix_sdk::Result<Option<Raw<CrossSigningKey>>> {
     use matrix_sdk::ruma::api::client::keys::get_keys;
     let mut request = get_keys::v3::Request::new();
     request.device_keys.insert(user_id.to_owned(), Vec::new());
-    let response = client.send(request).await?;
-    Ok(response.master_keys.contains_key(user_id))
+    let mut response = client.send(request).await?;
+    Ok(response.master_keys.remove(user_id))
 }
 
-async fn security(client: &Client, user_id: &UserId, checks: &mut IdentityChecks) -> Security {
-    let encryption = client.encryption();
-    let device = match encryption.get_own_device().await {
-        Ok(Some(device)) if device.is_cross_signed_by_owner() => DeviceTrust::Verified,
-        Ok(Some(_)) => DeviceTrust::Unverified,
-        _ => match encryption.verification_state().get() {
-            VerificationState::Verified => DeviceTrust::Verified,
-            VerificationState::Unverified => DeviceTrust::Unverified,
-            VerificationState::Unknown => DeviceTrust::Unknown,
-        },
+/// Whether the account's identity took the place of one this device had verified
+/// ([`Security::replaced`]). `false` while the store does not say. Was the one before made
+/// here and never published, it is forgotten: the account's is then one like any other that is
+/// not verified yet.
+pub(super) async fn own_identity_replaced(client: &Client) -> bool {
+    let Some(own) = client.user_id() else {
+        return false;
     };
-    let cross_signing = client.encryption().cross_signing_status().await;
-    let signing_keys = cross_signing
-        .as_ref()
-        .is_some_and(|status| status.has_self_signing && status.has_user_signing);
-    let master_key = cross_signing.is_some_and(|status| status.has_master);
-    let identity = match encryption.get_user_identity(user_id).await {
-        // Made here but maybe never uploaded: only the server can tell. (Once this
-        // device is signed by it, it is on the server.)
-        Ok(Some(_)) if signing_keys && device != DeviceTrust::Verified && !checks.published => {
+    let own = match client.encryption().get_user_identity(own).await {
+        Ok(Some(own)) if own.has_verification_violation() => own,
+        _ => return false,
+    };
+    if !identity_unpublished(client).await {
+        return true;
+    }
+    match own.withdraw_verification().await {
+        Ok(()) => identity_is_out(client).await,
+        Err(err) => {
+            tracing::warn!(why = %crate::logsafe::kind(&err), "could not forget an identity that was never published");
+        }
+    }
+    false
+}
+
+/// How this device stands, now that the account's identity has signed it: that counts once
+/// the identity itself is verified here. Unknown while the store does not say.
+async fn signed_device(client: &Client) -> DeviceTrust {
+    match own_identity_verified(client).await {
+        Some(true) => DeviceTrust::Verified,
+        Some(false) => DeviceTrust::Unverified,
+        None => DeviceTrust::Unknown,
+    }
+}
+
+/// Whether the account has an identity, where none is marked as [`UNPUBLISHED`]. `holds_keys`:
+/// this device has the signing keys of one, and is not signed by it.
+async fn known_identity(
+    client: &Client,
+    user_id: &UserId,
+    holds_keys: bool,
+    checks: &mut IdentityChecks,
+) -> Identity {
+    let encryption = client.encryption();
+    match encryption.get_user_identity(user_id).await {
+        // Made here but maybe never uploaded, by an earlier matrix-rat that did not mark it:
+        // only the server can tell.
+        Ok(Some(_)) if holds_keys && !checks.published => {
             match identity_published(client, user_id).await {
                 Ok(true) => {
                     checks.published = true;
@@ -2392,9 +2752,71 @@ async fn security(client: &Client, user_id: &UserId, checks: &mut IdentityChecks
                 checks.confirmed_missing = true;
                 Identity::Missing
             }
-            Err(_) => Identity::Unknown,
+            Err(_) => {
+                checks.unasked = true;
+                Identity::Unknown
+            }
         },
         Err(_) => Identity::Unknown,
+    }
+}
+
+async fn security(client: &Client, user_id: &UserId, checks: &mut IdentityChecks) -> Security {
+    let encryption = client.encryption();
+    let device = match encryption.get_own_device().await {
+        Ok(Some(device)) if device.is_cross_signed_by_owner() => signed_device(client).await,
+        Ok(Some(_)) => DeviceTrust::Unverified,
+        _ => match encryption.verification_state().get() {
+            VerificationState::Verified => signed_device(client).await,
+            VerificationState::Unverified => DeviceTrust::Unverified,
+            VerificationState::Unknown => DeviceTrust::Unknown,
+        },
+    };
+    let cross_signing = client.encryption().cross_signing_status().await;
+    let mut signing_keys = cross_signing
+        .as_ref()
+        .is_some_and(|status| status.has_self_signing && status.has_user_signing);
+    let mut master_key = cross_signing.is_some_and(|status| status.has_master);
+    // An identity made here may never have got out: only the server can tell. A device can be
+    // signed by it all the same, since the keys of one that was not known there yet go up on
+    // their own.
+    let to_ask = match device {
+        DeviceTrust::Verified => !checks.out,
+        DeviceTrust::Unverified | DeviceTrust::Unknown => signing_keys && !checks.published,
+    };
+    let made = if to_ask {
+        made_here(client).await
+    } else {
+        Ok(None)
+    };
+    checks.unasked = made.is_err();
+    let device = match (&made, device) {
+        (Ok(None | Some(OnServer::Ours)), DeviceTrust::Verified) => {
+            checks.out = true;
+            device
+        }
+        (Ok(Some(OnServer::Nothing | OnServer::Another)), DeviceTrust::Verified) => {
+            DeviceTrust::Unverified
+        }
+        (Err(_), DeviceTrust::Verified) => DeviceTrust::Unknown,
+        (_, DeviceTrust::Unverified | DeviceTrust::Unknown) => device,
+    };
+    let identity = match made {
+        Ok(Some(OnServer::Nothing)) => Identity::Missing,
+        Ok(Some(OnServer::Ours)) => {
+            checks.published = true;
+            Identity::Present
+        }
+        Ok(Some(OnServer::Another)) => {
+            // The keys here are those of the one that was made here.
+            (signing_keys, master_key) = (false, false);
+            Identity::Present
+        }
+        Err(_) => Identity::Unknown,
+        Ok(None) => {
+            let holds_keys = signing_keys && device != DeviceTrust::Verified;
+            known_identity(client, user_id, holds_keys, checks).await
+        }
     };
     let backup = match encryption.backups().state() {
         BackupState::Unknown => BackupStatus::Inactive,
@@ -2409,6 +2831,7 @@ async fn security(client: &Client, user_id: &UserId, checks: &mut IdentityChecks
     Security {
         device,
         identity,
+        replaced: identity == Identity::Present && own_identity_replaced(client).await,
         signing_keys,
         master_key,
         other_devices,
@@ -2445,11 +2868,16 @@ pub(super) async fn recovery_here(client: &Client) -> RecoveryStatus {
 pub(super) mod tests {
     use std::time::Duration;
 
+    use matrix_sdk::config::SyncSettings;
+    use matrix_sdk::encryption::identities::Device;
     use matrix_sdk::ruma::api::client::account::register::v3::Request as RegisterRequest;
     use matrix_sdk::ruma::api::client::uiaa::RegistrationToken;
+    use matrix_sdk::ruma::events::secret::request::{
+        RequestAction, SecretName, ToDeviceSecretRequestEvent,
+    };
 
     use super::*;
-    use crate::matrix::{MatrixCmd, MatrixHandle, spawn};
+    use crate::matrix::{DevicesCmd, DevicesEvent, MatrixCmd, MatrixHandle, SessionTrust, spawn};
     use crate::paths::Paths;
 
     /// Whether this device is verified, and recovery's state, keep no waker for the
@@ -2482,6 +2910,17 @@ pub(super) mod tests {
             "recovery's state kept {} wakers",
             recovery.kept()
         );
+    }
+
+    /// The SDK says that a comparison is over before it writes down what came of it.
+    #[tokio::test(start_paused = true)]
+    async fn what_the_store_learns_a_moment_late_still_counts() {
+        let began = tokio::time::Instant::now();
+        assert!(noted(|| async { began.elapsed() >= Duration::from_secs(3) }).await);
+        assert!(noted(|| async { true }).await);
+        let began = tokio::time::Instant::now();
+        assert!(!noted(|| async { false }).await);
+        assert!(began.elapsed() < Duration::from_secs(5));
     }
 
     /// A device's id is the other side's to choose, like its name: made safe to show.
@@ -2850,6 +3289,143 @@ pub(super) mod tests {
         // (There is no server here that could store it.)
         assert_eq!(next_update(&mut rx, "U").await.stage, VerifyStage::Saving);
         assert!(two.ours.trusts(&two.theirs).await);
+    }
+
+    /// A person is verified by the account's own identity. While this device has not
+    /// confirmed that, a comparison with them verifies nobody, and is not shown as if.
+    #[tokio::test]
+    async fn a_device_that_is_not_verified_verifies_nobody_else() {
+        use crate::matrix::crypto_handle::tests::{FLOW, ours_unverified, up_to_the_emoji_of};
+        let two = up_to_the_emoji_of(ours_unverified().await).await;
+        let them = two.theirs.user;
+        let encryption = two.client.encryption();
+        let request = encryption.get_verification_request(them, FLOW).await;
+        let request = request.expect("the request");
+        let (tx, mut rx) = crate::matrix::matrix_event_channel();
+        let mut verifier = Verifier::start(&two.client, &two.handle, tx);
+        verifier.launch(Some(request), Target::User(them.to_owned()));
+        let stage = next_update(&mut rx, "U").await.stage;
+        assert!(matches!(stage, VerifyStage::Compare { .. }), "{stage:?}");
+        let their_mac = two.their_done_comes_first().await;
+        two.ours.gets(&their_mac).await;
+        let stage = next_update(&mut rx, "U").await.stage;
+        let VerifyStage::Cancelled { reason } = stage else {
+            panic!("{stage:?}");
+        };
+        assert_eq!(
+            reason,
+            "You both confirmed, but this device is not verified, so @them:localhost does not \
+             count as verified. Verify this device first, then them again."
+        );
+    }
+
+    /// Their request is not taken up then, and not declined either: that would end it for
+    /// the user's other devices, too.
+    #[tokio::test]
+    async fn a_request_to_a_device_that_is_not_verified_is_left_to_the_others() {
+        use crate::matrix::crypto_handle::tests::{FLOW, ours_unverified, them};
+        let (client, handle, ours) = ours_unverified().await;
+        let theirs = them().await;
+        ours.meets(&theirs).await;
+        let (_, asked) = theirs.asks_for_real(&ours).await;
+        ours.gets(&asked).await;
+        let (tx, mut rx) = crate::matrix::matrix_event_channel();
+        let mut verifier = Verifier::start(&client, &handle, tx);
+        verifier
+            .on_incoming(Incoming {
+                sender: theirs.user.to_owned(),
+                flow_id: FLOW.to_owned(),
+                fresh: true,
+                event: None,
+                again: false,
+            })
+            .await;
+        let said = loop {
+            match rx.recv().await.expect("no more events") {
+                MatrixEvent::ActionFailed(said) => break said,
+                MatrixEvent::Verification(update) => panic!("{update:?}"),
+                _ => {}
+            }
+        };
+        assert_eq!(
+            said,
+            "@them:localhost asks to verify you, but this device is not verified itself. Answer \
+             on a device that is, or verify this one and let them ask again."
+        );
+        assert!(!verifier.busy());
+        let encryption = client.encryption();
+        let request = encryption.get_verification_request(theirs.user, FLOW).await;
+        assert!(matches!(
+            request.expect("the request").state(),
+            VerificationRequestState::Requested { .. }
+        ));
+    }
+
+    /// The same goes for a device that is verified and lacks the signing keys: a comparison
+    /// there verifies nobody. While the keys may still come, it does not say so.
+    #[tokio::test]
+    async fn a_request_to_a_device_without_the_signing_keys_is_left_to_the_others() {
+        use crate::matrix::crypto_handle::tests::{FLOW, ours_unverified, them};
+        let (client, handle, ours) = ours_unverified().await;
+        let encryption = client.encryption();
+        let own = encryption.get_user_identity(ours.user).await;
+        // (There is no server here for its signature.)
+        let _ = own.unwrap().unwrap().verify().await;
+        assert_eq!(own_identity_verified(&client).await, Some(true));
+        let theirs = them().await;
+        ours.meets(&theirs).await;
+        let (_, asked) = theirs.asks_for_real(&ours).await;
+        ours.gets(&asked).await;
+        let incoming = || Incoming {
+            sender: theirs.user.to_owned(),
+            flow_id: FLOW.to_owned(),
+            fresh: true,
+            event: None,
+            again: false,
+        };
+        let (tx, mut rx) = crate::matrix::matrix_event_channel();
+        let mut verifier = Verifier::start(&client, &handle, tx);
+        verifier.on_incoming(incoming()).await;
+        let said = loop {
+            match rx.recv().await.expect("no more events") {
+                MatrixEvent::ActionFailed(said) => break said,
+                MatrixEvent::Verification(update) => panic!("{update:?}"),
+                _ => {}
+            }
+        };
+        assert_eq!(
+            said,
+            "@them:localhost asks to verify you, but this device lacks your signing keys. Answer \
+             on a device that has them, or get them (Settings → Encryption) and let them ask \
+             again."
+        );
+        assert!(!verifier.busy());
+
+        // This device was verified a moment ago, and waits for them.
+        verifier.launch_for_test(std::future::pending());
+        let running = verifier.running.as_ref().unwrap();
+        running.finished.store(true, Ordering::SeqCst);
+        verifier.on_incoming(incoming()).await;
+        let update = next_update(&mut rx, "U").await;
+        assert_eq!(update.stage, VerifyStage::Requested);
+
+        // It is left to another device after all: this one is free for its own verification,
+        // and the other side is told nothing.
+        let leave = VerifyCmd::Answer {
+            flow: update.flow,
+            answer: Answer::Leave,
+        };
+        verifier.handle(leave).await;
+        while verifier.busy() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let asked = encryption.get_verification_request(theirs.user, FLOW).await;
+        let state = asked.expect("the request").state();
+        assert!(
+            matches!(state, VerificationRequestState::Requested { .. }),
+            "{state:?}"
+        );
+        verifier.abandon().await;
     }
 
     /// A server that takes requests and never answers does not hold up the end.
@@ -3465,9 +4041,9 @@ pub(super) mod tests {
         pair.shut_down().await;
     }
 
-    /// A plain SDK client (A) and a matrix-rat worker (B) on one new account, B verified
-    /// without the signing keys: the state the race leaves, but every time.
-    struct Unkeyed {
+    /// A plain SDK client (A) that has the account's signing keys, and a matrix-rat worker
+    /// (B), on one new account.
+    struct Beside {
         root: std::path::PathBuf,
         a: Client,
         a_sync: JoinHandle<()>,
@@ -3475,80 +4051,227 @@ pub(super) mod tests {
         recovery_key: Option<String>,
         b: MatrixHandle,
         b_events: crate::matrix::MatrixEventRx,
+        /// What B said last about how it stands.
+        b_status: Security,
     }
 
-    /// A sets up cross-signing (and recovery, if asked), B logs in, and A signs B's
-    /// device by hand (`Device::verify`), with no verification and so no keys sent.
-    async fn unkeyed(prefix: &str, recovery: bool) -> Unkeyed {
-        let (name, password) = new_account(prefix).await;
-        let root = std::env::temp_dir().join(format!("matrix-rat-{name}"));
-        let (a, a_sync) = plain_login(&name, &password).await;
-        let recovery_key = if recovery {
-            Some(
-                a.encryption()
-                    .recovery()
-                    .enable()
-                    .await
-                    .expect("recovery on A"),
-            )
-        } else {
-            None
-        };
-        let (b, mut b_events) = spawn(worker_paths(&root, "b"));
-        b.send(MatrixCmd::LoginPassword {
-            homeserver: homeserver(),
-            username: name,
-            password: password.into(),
-        });
-        wait_for(&mut b_events, "B unverified with A present", |e| {
-            matches!(e, MatrixEvent::Security(s)
-                if s.identity == Identity::Present
-                    && s.device == DeviceTrust::Unverified
-                    && s.other_devices)
-        })
-        .await;
-        let user_id = a.user_id().unwrap().to_owned();
-        let own = a.device_id().unwrap().to_owned();
-        let device = tokio::time::timeout(Duration::from_secs(30), async {
-            loop {
-                let devices = a.encryption().get_user_devices(&user_id).await.unwrap();
-                if let Some(device) = devices.devices().find(|d| d.device_id() != own) {
-                    return device;
-                }
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-        })
-        .await
-        .expect("A never saw B");
-        device.verify().await.expect("A signs B");
-        // Changed keys do not end a waiting sync request on Continuwuity 26.11, and its
-        // answer comes only once the 30 seconds of the next one are over as well: B may
-        // learn of the signature a whole minute later.
-        let mut status = None;
-        let limit = Duration::from_secs(100);
-        let verified = came_within(&mut b_events, "B verified", limit, |e| {
-            if let MatrixEvent::Security(s) = e
-                && s.device == DeviceTrust::Verified
-            {
-                status = Some(*s);
-            }
-            status.is_some()
-        })
-        .await;
-        assert!(verified, "B never learned that A signed it");
-        let status = status.unwrap();
-        assert!(crate::verify::keys_missing(&status), "{status:?}");
-        Unkeyed {
-            root,
-            a,
-            a_sync,
-            recovery_key,
-            b,
-            b_events,
+    impl Beside {
+        /// A sets up cross-signing (and recovery, if asked), and B logs in after it, and
+        /// after `before_b`, which gets the name and the password of the account.
+        async fn new<F: Future<Output = ()>>(
+            prefix: &str,
+            recovery: bool,
+            before_b: impl FnOnce(String, String) -> F,
+        ) -> Self {
+            let (name, password) = new_account(prefix).await;
+            let root = std::env::temp_dir().join(format!("matrix-rat-{name}"));
+            let (a, a_sync) = plain_login(&name, &password).await;
+            let recovery_key = if recovery {
+                let enabled = a.encryption().recovery().enable().await;
+                Some(enabled.expect("recovery on A"))
+            } else {
+                None
+            };
+            before_b(name.clone(), password.clone()).await;
+            let (b, b_events) = spawn(worker_paths(&root, "b"));
+            b.send(MatrixCmd::LoginPassword {
+                homeserver: homeserver(),
+                username: name,
+                password: password.into(),
+            });
+            let mut beside = Self {
+                root,
+                a,
+                a_sync,
+                recovery_key,
+                b,
+                b_events,
+                b_status: Security::default(),
+            };
+            beside
+                .stands("unverified with A present", |s| {
+                    s.identity == Identity::Present
+                        && s.device == DeviceTrust::Unverified
+                        && s.other_devices
+                })
+                .await;
+            beside
         }
-    }
 
-    impl Unkeyed {
+        /// Waits for an event of B's that the check accepts, and notes how B stands.
+        async fn wait(
+            &mut self,
+            what: &str,
+            mut check: impl FnMut(&MatrixEvent, &Security) -> bool,
+        ) {
+            // Changed keys do not end a waiting sync request on Continuwuity 26.11, and its
+            // answer comes only once the 30 seconds of the next one are over as well: B may
+            // learn of a signature a whole minute later.
+            let limit = Duration::from_secs(100);
+            let status = &mut self.b_status;
+            let came = came_within(&mut self.b_events, what, limit, |event| {
+                if let MatrixEvent::Security(now) = event {
+                    *status = *now;
+                }
+                check(event, status)
+            })
+            .await;
+            assert!(came, "B: timed out waiting for {what}: {:?}", self.b_status);
+        }
+
+        /// Waits until B stands as the check wants it.
+        async fn stands(&mut self, what: &str, check: impl Fn(&Security) -> bool) {
+            if !check(&self.b_status) {
+                self.wait(what, |_, status| check(status)).await;
+            }
+        }
+
+        /// This session in B's list of them, and whether B knows the identity behind the
+        /// signatures in it for sure.
+        fn listed(event: &MatrixEvent) -> Option<(crate::matrix::Session, bool)> {
+            match event {
+                MatrixEvent::Devices(DevicesEvent::List { list: Ok(list), .. }) => {
+                    let own = list.sessions.iter().find(|session| session.current)?;
+                    Some((own.clone(), list.vouched))
+                }
+                _ => None,
+            }
+        }
+
+        fn list_sessions(&self, watch: Option<u64>) {
+            self.b.send(MatrixCmd::Devices(DevicesCmd::Watch(watch)));
+        }
+
+        /// B's device as `client`, another one of the account, knows it, once it does.
+        async fn known_to(&mut self, client: &Client) -> Device {
+            self.list_sessions(Some(1));
+            let mut listed = None;
+            self.wait("its sessions", |event, _| {
+                listed = Self::listed(event);
+                listed.is_some()
+            })
+            .await;
+            self.list_sessions(None);
+            let (own, _) = listed.expect("just seen");
+            assert_eq!(own.trust, SessionTrust::Unverified);
+            let user_id = client.user_id().unwrap();
+            let device_id = OwnedDeviceId::from(own.device_id);
+            let encryption = client.encryption();
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    // Its sync may tell of B's keys much later.
+                    encryption.request_user_identity(user_id).await.unwrap();
+                    let device = encryption.get_device(user_id, &device_id).await;
+                    if let Some(device) = device.unwrap() {
+                        return device;
+                    }
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+            })
+            .await
+            .expect("B's keys never came")
+        }
+
+        /// A signs B's device by hand (`Device::verify`): the two compare nothing, and A
+        /// sends no keys. Returns once B has the signature, as its list of sessions says:
+        /// whether it knows the identity that made it for sure.
+        async fn signed_by_a(&mut self) -> bool {
+            let a = self.a.clone();
+            let device = self.known_to(&a).await;
+            self.list_sessions(Some(2));
+            device.verify().await.expect("A signs B");
+            let mut vouched = None;
+            self.wait("the signature of A", |event, _| {
+                vouched = Self::listed(event)
+                    .filter(|(own, _)| own.trust == SessionTrust::Verified)
+                    .map(|(_, vouched)| vouched);
+                vouched.is_some()
+            })
+            .await;
+            self.list_sessions(None);
+            vouched.expect("just seen")
+        }
+
+        /// B asks for a verification with `ask`, `other` answers it, and both say that they
+        /// match. Until B says so, nothing changes in how it stands. `other` confirms first,
+        /// the safe order (`Order::OldFirst`): if B's confirmation reaches it while its own is
+        /// on the way, its done can overtake that, and B then verifies nothing.
+        async fn compared_with(&mut self, other: &Client, ask: VerifyCmd) {
+            let confirmed = Arc::new(Notify::new());
+            let answering = tokio::spawn(answer_one_request(other.clone(), confirmed.clone()));
+            self.b.send(MatrixCmd::Verification(ask));
+            let before = self.b_status.device;
+            let run = async {
+                let mut answered = false;
+                loop {
+                    let update = match self.b_events.recv().await.expect("worker stopped") {
+                        MatrixEvent::Security(now) => {
+                            assert!(answered || now.device == before, "too early: {now:?}");
+                            self.b_status = now;
+                            continue;
+                        }
+                        MatrixEvent::Error(err) | MatrixEvent::ActionFailed(err) => panic!("{err}"),
+                        MatrixEvent::Verification(update) => update,
+                        _ => continue,
+                    };
+                    eprintln!("B: flow {} {:?}", update.flow, update.stage);
+                    // It is this device that is verified (again).
+                    assert!(update.own && update.this_device, "{update:?}");
+                    match update.stage {
+                        VerifyStage::Compare { .. } => {
+                            confirmed.notified().await;
+                            // B has the other side's confirmation by then.
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                            answered = true;
+                            self.b.send(MatrixCmd::Verification(VerifyCmd::Answer {
+                                flow: update.flow,
+                                answer: Answer::Match,
+                            }));
+                        }
+                        VerifyStage::Done => return,
+                        VerifyStage::Unconfirmed => panic!("it verified nothing"),
+                        VerifyStage::Cancelled { reason } => panic!("cancelled: {reason}"),
+                        _ => {}
+                    }
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(90), run)
+                .await
+                .expect("timed out during the verification");
+            tokio::time::timeout(Duration::from_secs(10), answering)
+                .await
+                .expect("the other device did not finish")
+                .expect("the other device failed");
+        }
+
+        /// The way out with another device: B asks A for a verification, and gets the
+        /// signing keys.
+        async fn verified_by_a(&mut self) {
+            let a = self.a.clone();
+            self.compared_with(&a, VerifyCmd::Request).await;
+            self.stands("the signing keys", with_keys).await;
+        }
+
+        /// The way out with the recovery key: it brings the signing keys and the backup key.
+        async fn recovered(&mut self) {
+            let key = self.recovery_key.take().expect("a recovery key");
+            self.stands("that it needs the recovery key", |s| {
+                s.recovery == RecoveryStatus::NeedsKey
+            })
+            .await;
+            self.b.send(MatrixCmd::Recover { key: key.into() });
+            let mut recovered = false;
+            self.wait("the signing keys and the backup", |event, status| {
+                match event {
+                    MatrixEvent::RecoverResult(Ok(_)) => recovered = true,
+                    MatrixEvent::RecoverResult(Err(err)) => panic!("recovery failed: {err}"),
+                    _ => {}
+                }
+                recovered && with_keys(status) && status.backup == BackupStatus::Enabled
+            })
+            .await;
+        }
+
         async fn shut_down(mut self) {
             self.b.send(MatrixCmd::Shutdown);
             while self.b_events.recv().await.is_some() {}
@@ -3557,106 +4280,125 @@ pub(super) mod tests {
         }
     }
 
-    /// The way out with another device: B, verified without the signing keys, asks
-    /// for a verification again, and gets them. B confirms first, the order with the
-    /// window (`Order::NewFirst`), on purpose: A trusts B already, so it answers B's
-    /// requests whatever the order.
+    /// B, signed by hand from A: it has the signature, and stays unverified, because it never
+    /// compared the identity that made it with anything.
+    async fn signed_by_hand(prefix: &str, recovery: bool) -> Beside {
+        let mut beside = Beside::new(prefix, recovery, |_, _| async {}).await;
+        assert!(!beside.signed_by_a().await, "B knows the identity for sure");
+        assert_eq!(beside.b_status.device, DeviceTrust::Unverified);
+        assert!(!beside.b_status.signing_keys, "{:?}", beside.b_status);
+        beside
+    }
+
+    /// A device that was only signed by hand is verified by a comparison, as any other.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver"]
+    async fn signed_by_hand_is_unverified_until_it_compared() {
+        trace();
+        let mut beside = signed_by_hand("ratbyhand", false).await;
+        beside.verified_by_a().await;
+        beside.shut_down().await;
+    }
+
+    /// The same with the recovery key.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver"]
+    async fn signed_by_hand_is_unverified_until_it_recovered() {
+        trace();
+        let mut beside = signed_by_hand("ratbyhandkey", true).await;
+        beside.recovered().await;
+        beside.shut_down().await;
+    }
+
+    /// B, verified without the signing keys: the state the race leaves, but every time. B
+    /// compares with a third device (C), which knows the account's identity for sure and has
+    /// none of the signing keys. A gets B's requests for them and refuses, for good, since it
+    /// does not trust B yet. Only then A signs B, by hand, and sends no keys with that.
+    async fn unkeyed(prefix: &str, recovery: bool) -> Beside {
+        let mut third = None;
+        let mut beside = Beside::new(prefix, recovery, |name, password| {
+            let third = &mut third;
+            async move {
+                let c = another_login(&name, &password).await;
+                let user_id = c.user_id().unwrap();
+                let identity = c.encryption().request_user_identity(user_id).await.unwrap();
+                let identity = identity.expect("the identity on C");
+                identity.verify().await.expect("C trusts the identity");
+                let status = c.encryption().cross_signing_status().await.unwrap();
+                assert!(!status.has_self_signing && !status.has_user_signing);
+                let c_sync = syncing(&c);
+                *third = Some((c, c_sync));
+            }
+        })
+        .await;
+        let (c, c_sync) = third.expect("C");
+        // The SDK has answered a request, or not, by when the handler for it runs.
+        let (tx, mut asked) = unbounded_channel();
+        beside
+            .a
+            .add_event_handler(move |ev: ToDeviceSecretRequestEvent| {
+                let tx = tx.clone();
+                async move {
+                    if let RequestAction::Request(wanted) = ev.content.action {
+                        let _ = tx.send(wanted.name);
+                    }
+                }
+            });
+        // C can only answer a device that it knows. (It is not signed itself, so a request
+        // to all the verified devices would not reach it.)
+        beside.known_to(&c).await;
+        let device_id = c.device_id().unwrap().to_string();
+        beside
+            .compared_with(&c, VerifyCmd::RequestDevice { device_id })
+            .await;
+        c_sync.abort();
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let mut open = vec![
+                SecretName::CrossSigningMasterKey,
+                SecretName::CrossSigningSelfSigningKey,
+                SecretName::CrossSigningUserSigningKey,
+                SecretName::RecoveryKey,
+            ];
+            while !open.is_empty() {
+                let name = asked.recv().await.expect("A stopped");
+                open.retain(|wanted| *wanted != name);
+            }
+        })
+        .await
+        .expect("B never asked A for the keys");
+        assert!(beside.signed_by_a().await, "B knows the identity");
+        beside
+            .stands("that it is verified", |s| s.device == DeviceTrust::Verified)
+            .await;
+        let status = &beside.b_status;
+        assert!(crate::verify::keys_missing(status), "{status:?}");
+        beside
+    }
+
+    /// B, verified without the signing keys, asks for a verification again, and gets them.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs a local homeserver"]
     async fn verified_without_keys_verify_again() {
         trace();
-        let mut unkeyed = unkeyed("ratagain", false).await;
-        let b_confirmed = Arc::new(Notify::new());
-        let answering = tokio::spawn(answer_one_request(
-            unkeyed.a.clone(),
-            Some(b_confirmed.clone()),
-            None,
-        ));
-        unkeyed.b.send(MatrixCmd::Verification(VerifyCmd::Request));
-        let mut keys = false;
-        let run = async {
-            loop {
-                let update = match unkeyed.b_events.recv().await.expect("worker stopped") {
-                    MatrixEvent::Security(s) => {
-                        keys = with_keys(&s);
-                        continue;
-                    }
-                    MatrixEvent::Error(err) | MatrixEvent::ActionFailed(err) => panic!("{err}"),
-                    MatrixEvent::Verification(update) => update,
-                    _ => continue,
-                };
-                eprintln!("B: flow {} {:?}", update.flow, update.stage);
-                // It is this device that is verified (again).
-                assert!(update.own && update.this_device, "{update:?}");
-                match update.stage {
-                    VerifyStage::Compare { .. } => {
-                        unkeyed.b.send(MatrixCmd::Verification(VerifyCmd::Answer {
-                            flow: update.flow,
-                            answer: Answer::Match,
-                        }));
-                    }
-                    VerifyStage::Confirmed => b_confirmed.notify_one(),
-                    VerifyStage::Done => return,
-                    VerifyStage::Cancelled { reason } => panic!("cancelled: {reason}"),
-                    _ => {}
-                }
-            }
-        };
-        tokio::time::timeout(Duration::from_secs(90), run)
-            .await
-            .expect("timed out during the verification");
-        tokio::time::timeout(Duration::from_secs(10), answering)
-            .await
-            .expect("A did not finish")
-            .expect("A failed");
-        if !keys {
-            wait_for(
-                &mut unkeyed.b_events,
-                "B with the signing keys",
-                |e| matches!(e, MatrixEvent::Security(s) if with_keys(s)),
-            )
-            .await;
-        }
-        unkeyed.shut_down().await;
+        let mut beside = unkeyed("ratagain", false).await;
+        beside.verified_by_a().await;
+        beside.shut_down().await;
     }
 
-    /// The way out with the recovery key: it brings the signing keys and the backup key.
+    /// The same with the recovery key.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs a local homeserver"]
     async fn verified_without_keys_recovery_key() {
         trace();
-        let mut unkeyed = unkeyed("ratrecover", true).await;
-        let key = unkeyed.recovery_key.take().expect("a recovery key");
-        unkeyed.b.send(MatrixCmd::Recover { key: key.into() });
-        let (mut recovered, mut keys, mut backup) = (false, false, false);
-        wait_for(
-            &mut unkeyed.b_events,
-            "B recovered, with the signing keys and the backup",
-            |e| {
-                match e {
-                    MatrixEvent::RecoverResult(Ok(())) => recovered = true,
-                    MatrixEvent::RecoverResult(Err(err)) => panic!("recovery failed: {err}"),
-                    MatrixEvent::Security(s) => {
-                        keys = with_keys(s);
-                        backup = s.backup == BackupStatus::Enabled;
-                    }
-                    _ => {}
-                }
-                recovered && keys && backup
-            },
-        )
-        .await;
-        unkeyed.shut_down().await;
+        let mut beside = unkeyed("ratrecover", true).await;
+        beside.recovered().await;
+        beside.shut_down().await;
     }
 
     /// The other device as a plain SDK client (like Element would be): answers one
-    /// verification request and confirms the emoji: once `go` is notified, if given.
-    /// Notifies `confirmed` once its confirmation is out.
-    async fn answer_one_request(
-        client: Client,
-        go: Option<Arc<Notify>>,
-        confirmed: Option<Arc<Notify>>,
-    ) {
+    /// verification request and confirms the emoji. Notifies `confirmed` once its
+    /// confirmation is out.
+    async fn answer_one_request(client: Client, confirmed: Arc<Notify>) {
         let (tx, mut rx) = unbounded_channel();
         client.add_event_handler(move |ev: ToDeviceKeyVerificationRequestEvent| {
             let tx = tx.clone();
@@ -3688,14 +4430,9 @@ pub(super) mod tests {
         loop {
             match sas.state() {
                 SasState::KeysExchanged { .. } if !answered => {
-                    if let Some(go) = &go {
-                        go.notified().await;
-                    }
                     sas.confirm().await.expect("confirm");
                     answered = true;
-                    if let Some(confirmed) = &confirmed {
-                        confirmed.notify_one();
-                    }
+                    confirmed.notify_one();
                 }
                 SasState::Done { .. } => return,
                 SasState::Cancelled(info) => panic!("cancelled: {}", info.reason()),
@@ -3714,7 +4451,6 @@ pub(super) mod tests {
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs a local homeserver"]
     async fn history_unlocks_after_verification() {
-        use matrix_sdk::config::SyncSettings;
         use matrix_sdk::ruma::api::client::room::create_room::v3::Request as CreateRoom;
         use matrix_sdk::ruma::events::InitialStateEvent;
         use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
@@ -3782,11 +4518,7 @@ pub(super) mod tests {
         });
         // A confirms first, B a moment later: the safe order, `Order::OldFirst`.
         let a_confirmed = Arc::new(Notify::new());
-        let answering = tokio::spawn(answer_one_request(
-            a.clone(),
-            None,
-            Some(a_confirmed.clone()),
-        ));
+        let answering = tokio::spawn(answer_one_request(a.clone(), a_confirmed.clone()));
 
         // Device B: matrix-rat. The message is there but cannot be read.
         let root = std::env::temp_dir().join(format!("matrix-rat-history-{stamp}"));
@@ -3909,7 +4641,24 @@ pub(super) mod tests {
         name: &str,
         password: &str,
     ) -> (Client, JoinHandle<()>) {
-        use matrix_sdk::config::SyncSettings;
+        let client = another_login(name, password).await;
+        assert_eq!(
+            set_up_cross_signing(&client, Some(password.to_owned().into())).await,
+            SetUpOutcome::Done
+        );
+        let syncing = syncing(&client);
+        (client, syncing)
+    }
+
+    fn syncing(client: &Client) -> JoinHandle<()> {
+        let client = client.clone();
+        tokio::spawn(async move {
+            let _ = client.sync(SyncSettings::default()).await;
+        })
+    }
+
+    /// A plain SDK client logged in to the account, and no more than that: it has synced once.
+    async fn another_login(name: &str, password: &str) -> Client {
         let client = Client::builder()
             .homeserver_url(homeserver())
             .build()
@@ -3925,17 +4674,7 @@ pub(super) mod tests {
             .sync_once(SyncSettings::default())
             .await
             .expect("sync");
-        assert_eq!(
-            set_up_cross_signing(&client, Some(password.to_owned().into())).await,
-            SetUpOutcome::Done
-        );
-        let syncing = tokio::spawn({
-            let client = client.clone();
-            async move {
-                let _ = client.sync(SyncSettings::default()).await;
-            }
-        });
-        (client, syncing)
+        client
     }
 
     /// An encrypted direct chat from `client` with `user`.

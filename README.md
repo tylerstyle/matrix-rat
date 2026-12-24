@@ -507,6 +507,15 @@ messages still reach them. Ask them another way first; then accept the new ident
 verify them again. The decision is about the person, so it counts in every room at once.
 The palette (`Ctrl-P`) offers the same while a room warns.
 
+**When your own encryption identity was replaced** (most often because you reset it with
+another app), the people you had verified are not verified any more, though it is not them who
+changed anything. For them the room says `"⚠ Bob: your verification no longer counts"` with
+`" Details "`, and the status line says `"⚠ your identity was replaced — details"`. Verify this
+device again first, then the people. **Withdraw verification** waits until this device is
+verified again. If somebody's identity did change meanwhile, the room says that instead. (To
+tell the two apart, matrix-rat has to have seen them verified once: as it happened, in an open
+room, or in their details.)
+
 **Sessions and keys** live in the settings (`F2`) and the command palette (`Ctrl-P`):
 
 - **Sessions** lists where your account is logged in, with a warning for every session
@@ -1338,7 +1347,8 @@ There is no command that lists or removes profiles; a profile is its two folders
   account's signing keys (some apps keep the master key to themselves). Resetting your
   whole encryption identity (when every device and the recovery key are lost) is done
   in another app, such as Element.
-- **Your recovery key opens your encrypted history** and confirms new devices as yours:
+- **Your recovery key opens your encrypted history** and confirms new devices as yours (if
+  your account's main key is kept with it, see "When this device counts as verified"):
   keep it away from the devices it protects. matrix-rat shows it once and wipes it from
   its own memory when its page closes. If the server asks you to log in again while it
   is on screen (an expired session), it comes back after that login; if the session
@@ -1407,6 +1417,33 @@ There is no command that lists or removes profiles; a profile is its two folders
   identity only stops the warning, in every room; it does not verify the person. The
   open room is watched when it is encrypted, and it lists at most 50 people by name (the
   rest are counted).
+- **When this device counts as verified:** once it knows your account's identity for sure,
+  from a comparison with a device that is verified itself, or from your recovery key, if your
+  account's main key is kept with it. (Some apps keep that key to themselves. Then the recovery
+  key opens your encrypted history, matrix-rat says that the main key was not there, and this
+  device still has to be verified with one that is.) That the server shows it as signed is not
+  enough. If the emoji match but the other device is not verified, or your encryption was reset
+  a short time ago, matrix-rat says that the comparison did not confirm your account's identity,
+  and this device stays unverified: verify it again with a device that is verified, or enter
+  your recovery key. While your server does not say which identity your account has, the
+  settings show "checking…": it is asked again every half minute, and nothing is set up over an
+  answer that is missing.
+- **Verifying other people** takes a device that is verified itself and has your signing keys.
+  Any other says so instead of asking them; when somebody asks you meanwhile, answer on a device
+  that is verified, or verify this one and let them ask again. The same goes for the other side:
+  if the device they used is not verified itself, they do not count as verified, and matrix-rat
+  says so.
+- **"⚠ your identity was replaced — details"** in the status line ("⚠ identity replaced" where
+  there is less room): your account has another encryption identity than the one this device had
+  verified. If you neither reset it nor set up encryption in another app, someone else may have
+  access to your account: look at your sessions and change your password before you verify
+  anything. If it was you, verify this device again: with a device that is verified, or with your
+  new recovery key. It does not show on a device that has not been verified yet, with one
+  exception: encryption was being set up here with matrix-rat 1.9.0 or older, that was broken off
+  (at the password, say), and then another app set it up. There, too, it goes once this device is
+  verified. (matrix-rat never sets encryption up over what another app has set up meanwhile: it
+  says so, and this device is to be verified with that app.) In a small window the text scrolls,
+  with `↑`/`↓`, `PgUp`/`PgDn` or the wheel.
 - **"⚠ keys missing — fix"** in the status line: this device is verified, but it did not
   get your signing keys, so it cannot verify your other devices or other people, and
   older encrypted messages may stay locked. That can happen, rarely, when the new device

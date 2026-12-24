@@ -121,11 +121,11 @@ pub use emotes::{CustomEmoji, EmoteCatalog, MAX_SHORTCODE_LEN, StickerItem, is_v
 #[cfg(test)]
 pub use grant::CodeData;
 pub use grant::{GrantEnd, GrantStep, GrantSupport};
-pub use identity::{IdentityCmd, IdentityEvent, Watch as IdentityWatch};
+pub use identity::{IdentityCmd, IdentityEvent, OWN_REPLACED, Watch as IdentityWatch};
 #[cfg(test)]
 pub use invite::IdentityKey;
 pub use invite::{Doubt, InviteFailed, LOOK as PAST_LOOK, PastMessages, PastShared};
-pub use recovery::{RecoveryKey, RecoveryOutcome};
+pub use recovery::{Recovered, RecoveryKey, RecoveryOutcome};
 // For `crate::logsafe`, which turns it into a word for the log.
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use keyring::KeyringError;
@@ -167,8 +167,8 @@ pub use upload::OutgoingFile;
 // For the app, which does not record yet: so far only tests make one.
 pub use upload::VoiceMeta;
 pub use verify::{
-    Answer, BackupStatus, DeviceTrust, Identity, SasEmoji, Security, SetUpOutcome, VerifyCmd,
-    VerifyStage, VerifyUpdate,
+    Answer, BackupStatus, DeviceTrust, Identity, SasEmoji, Security, SetUpOutcome,
+    THIS_DEVICE_FIRST, VerifyCmd, VerifyStage, VerifyUpdate,
 };
 
 use std::time::Duration;
@@ -1292,7 +1292,7 @@ pub enum MatrixEvent {
     Rooms(Vec<RoomSummary>),
     Recovery(RecoveryStatus),
     /// Outcome of [`MatrixCmd::Recover`]: `Err` carries a message for the user.
-    RecoverResult(Result<(), String>),
+    RecoverResult(Result<Recovered, String>),
     /// The complete, current content of the open room's timeline.
     Timeline {
         room_id: String,
@@ -4505,16 +4505,17 @@ impl Worker {
                     }
                     Some(MatrixCmd::Recover { key }) => {
                         // Can take a while (downloads keys); must not block the loop.
-                        let recovery = client.encryption().recovery();
+                        let client = client.clone();
                         let events = self.events.clone();
                         let then = devices.after_recovery(RecoveryKey::typed(&key));
                         while session_tasks.try_join_next().is_some() {}
                         session_tasks.spawn(async move {
                             let recovered = run_guarded_recover(events.clone(), async move {
-                                recovery
-                                    .recover(key.trim())
-                                    .await
-                                    .map_err(|err| err.to_string())
+                                let recovery = client.encryption().recovery();
+                                match recovery.recover(key.trim()).await {
+                                    Ok(()) => Ok(recovery::recovered(&client).await),
+                                    Err(err) => Err(err.to_string()),
+                                }
                             })
                             .await;
                             if recovered {
@@ -4797,7 +4798,7 @@ impl Worker {
 /// Panic-guarded wrapper for `MatrixCmd::Recover`: whether the key was accepted.
 async fn run_guarded_recover(
     events: crate::matrix::MatrixEventTx,
-    work: impl std::future::Future<Output = Result<(), String>>,
+    work: impl std::future::Future<Output = Result<Recovered, String>>,
 ) -> bool {
     let events_fail = events.clone();
     let recovered = std::sync::atomic::AtomicBool::new(false);
@@ -9123,12 +9124,20 @@ mod tests {
         let events = [
             MatrixEvent::Identity(IdentityEvent::Changed {
                 watch: 2,
-                people: vec![ChangedPerson::new(
-                    "@bob:example.org".into(),
-                    Some("Bob Secret"),
-                    true,
-                    Warning::Changed,
-                )],
+                people: vec![
+                    ChangedPerson::new(
+                        "@bob:example.org".into(),
+                        Some("Bob Secret"),
+                        true,
+                        Warning::Changed,
+                    ),
+                    ChangedPerson::new(
+                        "@bob2:example.org".into(),
+                        Some("Bob Secret"),
+                        true,
+                        Warning::Lapsed,
+                    ),
+                ],
                 total: 3,
             }),
             MatrixEvent::Identity(IdentityEvent::Resolved {
@@ -9151,7 +9160,7 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("Identity(Changed(watch 2, 1 of 3))"),
+            text.contains("Identity(Changed(watch 2, 2 of 3))"),
             "{text}"
         );
         // A page of history that failed says which request, and nothing of why.
@@ -13708,7 +13717,11 @@ mod tests {
         assert!(!recovered, "nothing is fetched after it");
         // Fetching what was caught while logged out follows a key that was accepted, and
         // only that; its own panic is told as well.
-        for (result, goes_on) in [(Ok(()), true), (Err("no".to_owned()), false)] {
+        for (result, goes_on) in [
+            (Ok(Recovered::All), true),
+            (Ok(Recovered::NotTheMainKey), true),
+            (Err("no".to_owned()), false),
+        ] {
             let recovered = super::run_guarded_recover(tx.clone(), async { result }).await;
             assert_eq!(recovered, goes_on);
             assert!(matches!(rx.try_recv(), Ok(MatrixEvent::RecoverResult(_))));

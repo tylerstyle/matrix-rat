@@ -239,7 +239,7 @@ pub(super) mod tests {
     use matrix_sdk::ruma::events::MessageLikeEventContent;
     use matrix_sdk::ruma::events::key::verification::VerificationMethod;
     use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
-    use matrix_sdk::ruma::{EventId, device_id, room_id, user_id};
+    use matrix_sdk::ruma::{DeviceId, EventId, device_id, room_id, user_id};
     use matrix_sdk_base::crypto::types::requests::{
         AnyIncomingResponse, AnyOutgoingRequest, OutgoingVerificationRequest, RoomMessageRequest,
     };
@@ -277,6 +277,7 @@ pub(super) mod tests {
                 "device_keys": { user: { device: keys.device_keys } },
                 "master_keys": { user: identity.master_key },
                 "self_signing_keys": { user: identity.self_signing_key },
+                "user_signing_keys": { user: identity.user_signing_key },
             });
             Self {
                 user,
@@ -284,6 +285,38 @@ pub(super) mod tests {
                 machine,
                 published,
             }
+        }
+
+        /// The account's identity was made on another device, and `machine` has not confirmed
+        /// it: it only saw it on the server.
+        async fn unverified(user: &'static UserId, machine: OlmMachine) -> Self {
+            let other = OlmMachine::new(user, device_id!("OTHER")).await;
+            let mut published = Self::new(user, other).await.published;
+            let waiting = machine.outgoing_requests().await.unwrap();
+            let keys = waiting
+                .iter()
+                .find_map(|waiting| match waiting.request() {
+                    AnyOutgoingRequest::KeysUpload(keys) => Some(keys),
+                    _ => None,
+                })
+                .expect("an upload of the device's keys");
+            let device = machine.device_id().as_str();
+            published["device_keys"][user.as_str()][device] =
+                serde_json::to_value(&keys.device_keys).unwrap();
+            let side = Self {
+                user,
+                one_time: serde_json::to_value(&keys.one_time_keys).unwrap(),
+                machine,
+                published,
+            };
+            side.meets(&side).await;
+            side
+        }
+
+        /// The other person, on a device they have not verified.
+        pub async fn unverified_them() -> Self {
+            let them = user_id!("@them:localhost");
+            Self::unverified(them, OlmMachine::new(them, device_id!("THEIRS")).await).await
         }
 
         /// Asks the server for the keys of `other`.
@@ -294,6 +327,10 @@ pub(super) mod tests {
             answer.device_keys = serde_json::from_value(keys("device_keys")).unwrap();
             answer.master_keys = serde_json::from_value(keys("master_keys")).unwrap();
             answer.self_signing_keys = serde_json::from_value(keys("self_signing_keys")).unwrap();
+            if other.user == self.user {
+                answer.user_signing_keys =
+                    serde_json::from_value(keys("user_signing_keys")).unwrap();
+            }
             self.machine
                 .mark_request_as_sent(&id, AnyIncomingResponse::KeysQuery(&answer))
                 .await
@@ -345,9 +382,19 @@ pub(super) mod tests {
                 .unwrap();
         }
 
-        /// What a server answers when asked for the keys of this side.
-        pub fn published(&self) -> Value {
+        /// What a server has of this side, for the devices of its own account.
+        pub fn known_to_the_account(&self) -> Value {
             self.published.clone()
+        }
+
+        /// What a server answers somebody else who asks for the keys of this side.
+        pub fn published(&self) -> Value {
+            let mut published = self.published.clone();
+            published
+                .as_object_mut()
+                .unwrap()
+                .remove("user_signing_keys");
+            published
         }
 
         /// The request to verify each other, for `other`, whom this side meets for it.
@@ -499,6 +546,28 @@ pub(super) mod tests {
 
     /// Our side at `server`: a client as this app builds it, which knows nobody yet.
     pub(in crate::matrix) async fn ours_at(server: &str) -> (Client, CryptoHandle, Side) {
+        let me = user_id!("@me:localhost");
+        let (client, handle, machine) = client_at(server, me, device_id!("OURS")).await;
+        let ours = Side::new(me, machine).await;
+        (client, handle, ours)
+    }
+
+    /// The same, but this device is not verified.
+    pub(in crate::matrix) async fn ours_unverified() -> (Client, CryptoHandle, Side) {
+        let me = user_id!("@me:localhost");
+        let (client, handle, machine) =
+            client_at("http://127.0.0.1:1", me, device_id!("OURS")).await;
+        let ours = Side::unverified(me, machine).await;
+        (client, handle, ours)
+    }
+
+    /// A client as this app builds it, just logged in as `user`: its account may have an
+    /// identity, this device has no keys of it. With the machine inside.
+    pub(in crate::matrix) async fn client_at(
+        server: &str,
+        user: &UserId,
+        device: &DeviceId,
+    ) -> (Client, CryptoHandle, OlmMachine) {
         let (store, handle) =
             CryptoHandle::share(matrix_sdk_base::crypto::store::MemoryStore::new());
         let stores = StoreConfig::new(CrossProcessLockConfig::SingleProcess).crypto_store(store);
@@ -506,33 +575,49 @@ pub(super) mod tests {
             .homeserver_url(server)
             .request_config(RequestConfig::new().disable_retry());
         let (client, handle) = handle.build(builder, stores).await.unwrap();
-        let me = user_id!("@me:localhost");
-        let session = matrix_sdk::AuthSession::Matrix(MatrixSession {
+        client.restore_session(session(user, device)).await.unwrap();
+        let inner = handle.inner.as_ref().and_then(Weak::upgrade).unwrap();
+        let machine = inner.olm_machine().await.clone().unwrap();
+        (client, handle, machine)
+    }
+
+    /// The login of `user` on `device`.
+    pub(in crate::matrix) fn session(user: &UserId, device: &DeviceId) -> matrix_sdk::AuthSession {
+        matrix_sdk::AuthSession::Matrix(MatrixSession {
             meta: matrix_sdk::SessionMeta {
-                user_id: me.to_owned(),
-                device_id: device_id!("OURS").to_owned(),
+                user_id: user.to_owned(),
+                device_id: device.to_owned(),
             },
             tokens: SessionTokens {
                 access_token: "token".into(),
                 refresh_token: None,
             },
-        });
-        client.restore_session(session).await.unwrap();
-        let inner = handle.inner.as_ref().and_then(Weak::upgrade).unwrap();
-        let machine = inner.olm_machine().await.clone().unwrap();
-        let ours = Side::new(me, machine).await;
-        (client, handle, ours)
+        })
     }
 
     /// The other person.
     pub(in crate::matrix) async fn them() -> Side {
+        them_on("THEIRS").await
+    }
+
+    /// The same, on the device `device`, and with an identity made there.
+    pub(in crate::matrix) async fn them_on(device: &str) -> Side {
         let them = user_id!("@them:localhost");
-        Side::new(them, OlmMachine::new(them, device_id!("THEIRS")).await).await
+        Side::new(them, OlmMachine::new(them, device.into()).await).await
     }
 
     pub(in crate::matrix) async fn up_to_the_emoji_at(server: &str) -> Two {
-        let (client, handle, ours) = ours_at(server).await;
-        let theirs = them().await;
+        up_to_the_emoji_of(ours_at(server).await).await
+    }
+
+    pub(in crate::matrix) async fn up_to_the_emoji_of(ours: (Client, CryptoHandle, Side)) -> Two {
+        up_to_the_emoji_with(ours, them().await).await
+    }
+
+    pub(in crate::matrix) async fn up_to_the_emoji_with(
+        (client, handle, ours): (Client, CryptoHandle, Side),
+        theirs: Side,
+    ) -> Two {
         let (me, them) = (ours.user, theirs.user);
         ours.meets(&theirs).await;
         theirs.meets(&ours).await;
