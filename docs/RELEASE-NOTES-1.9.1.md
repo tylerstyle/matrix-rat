@@ -35,8 +35,9 @@ all of them, and older versions most.
   up encryption opens that page for your approval, never asks for a password, and goes on once you
   have approved.
 - **Encryption that another app set up meanwhile is never overwritten.**
-- **After your recovery key was entered**, matrix-rat no longer says that this device is not
-  verified, only because the server was slow.
+- **Your recovery key verifies this device, however fast you enter it.** If it came before the
+  device's own keys had reached the server, the device stayed "not verified" although the key was
+  right.
 - **The list of people whose identity changed** stays right while it is open: an answer goes to the
   person you saw, and one who changes again is asked about again.
 
