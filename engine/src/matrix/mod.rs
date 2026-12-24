@@ -3980,6 +3980,8 @@ impl Worker {
         // What a command started and left running here (a recovery, a report): it
         // holds the client, so it ends with the session.
         let mut session_tasks = rt::JoinSet::new();
+        // Once a session: whether this device is signed ([`recovery::sign_after_start`]).
+        let mut looked_at_signature = false;
         // The doctor's measuring of the stores, which a newer request replaces.
         let mut measuring: Option<rt::AbortHandle> = None;
         // An answer of the server taken in. One listener for the whole loop, made anew
@@ -4178,6 +4180,12 @@ impl Worker {
                         let now = crate::time::Instant::now();
                         last_sync_response = now;
                         retry.answered(now);
+                        // The server has this device's own keys by now, or is just getting
+                        // them.
+                        if !looked_at_signature && !sync_paused && !self.is_fenced() {
+                            looked_at_signature = true;
+                            session_tasks.spawn(recovery::sign_after_start(client.clone()));
+                        }
                     }
                     // Running, and no answer for long: the request hangs (a black-holed
                     // network, a hung server, a 429 with a long wait). Counted and told as a
