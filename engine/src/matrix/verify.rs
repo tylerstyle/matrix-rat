@@ -1826,7 +1826,7 @@ impl Flow {
                 });
                 match self.request(&client, &mut answers).await {
                     Ok(request) => request,
-                    Err(reason) => return self.show(VerifyStage::Cancelled { reason }),
+                    Err(reason) => return self.not_sent(&client, reason).await,
                 }
             }
         };
@@ -1967,9 +1967,37 @@ impl Flow {
         match self.request(client, answers).await {
             Ok(new) => Some(new),
             Err(reason) => {
-                self.show(VerifyStage::Cancelled { reason });
+                self.not_sent(client, reason).await;
                 None
             }
+        }
+    }
+
+    /// Our request did not come about, for `reason`. One to our own devices that could not be
+    /// sent is open in the SDK (0.21) all the same, which would take the next one for a second
+    /// one at the same time and end both. So it is cancelled before this is over, and the
+    /// other devices are told as far as that is possible: it may have reached them, and only
+    /// the server's answer was lost.
+    async fn not_sent(&mut self, client: &Client, reason: String) {
+        let mut open = Vec::new();
+        if let (Some(own), Target::Own | Target::Device(_)) = (client.user_id(), &self.target) {
+            let encryption = client.encryption();
+            for flow in self.crypto.asked(own).await {
+                open.extend(encryption.get_verification_request(own, &flow).await);
+            }
+        }
+        let cancelling = open.iter().map(VerificationRequest::cancel);
+        let telling = rt::timeout(HURRY, futures::future::join_all(cancelling));
+        pin_mut!(telling);
+        // The SDK marks them as cancelled at the first step, before it sends anything.
+        let told = tokio::select! {
+            biased;
+            _ = &mut telling => true,
+            () = std::future::ready(()) => false,
+        };
+        self.show(VerifyStage::Cancelled { reason });
+        if !told {
+            let _ = telling.await;
         }
     }
 

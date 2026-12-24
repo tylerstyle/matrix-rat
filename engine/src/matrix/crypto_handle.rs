@@ -157,6 +157,23 @@ impl CryptoHandle {
         }
     }
 
+    /// The requests of this device to `user` that are still open, by their ids.
+    pub(super) async fn asked(&self, user: &UserId) -> Vec<String> {
+        let Some(inner) = self.inner.as_ref().and_then(Weak::upgrade) else {
+            return Vec::new();
+        };
+        let machine = inner.olm_machine().await;
+        let requests = machine
+            .as_ref()
+            .map(|machine| machine.get_verification_requests(user));
+        requests
+            .into_iter()
+            .flatten()
+            .filter(|request| request.we_started() && !request.is_done() && !request.is_cancelled())
+            .map(|request| request.flow_id().as_str().to_owned())
+            .collect()
+    }
+
     /// Whether a verification with `user` is going on. The SDK ends it when it is told of
     /// another request of theirs, and that one with it.
     pub(super) async fn verifies(&self, user: &UserId) -> bool {

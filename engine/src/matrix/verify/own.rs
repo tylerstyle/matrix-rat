@@ -27,6 +27,7 @@ use matrix_sdk_base::crypto::types::requests::{
 };
 use matrix_sdk_base::crypto::{
     DecryptionSettings, EncryptionSyncChanges, OlmMachine, Sas, TrustRequirement, Verification,
+    VerificationRequest,
 };
 use serde_json::{Value, json};
 
@@ -71,6 +72,8 @@ struct Home {
     wants_approval: Option<Value>,
     /// It answers nothing any more.
     down: bool,
+    /// It passes messages between devices on, and its answers are lost on the way.
+    loses_answers: bool,
     /// It takes keys, and does not say which ones there are.
     keeps_quiet: bool,
     /// The account data, by its type.
@@ -209,6 +212,10 @@ async fn serving(home: &Arc<Mutex<Home>>) -> fake::Server {
             let mut home = home.lock().unwrap();
             let path = request.path.as_str();
             if home.down || (home.keeps_quiet && path.ends_with("/keys/query")) {
+                return Some(Reply::Status(500, "{}".to_owned()));
+            }
+            if home.loses_answers && path.contains("/sendToDevice/") {
+                home.answer(request);
                 return Some(Reply::Status(500, "{}".to_owned()));
             }
             if path.ends_with("/keys/device_signing/upload")
@@ -591,12 +598,14 @@ impl Pair {
             .await;
     }
 
+    /// The request that is open on the other device.
+    fn asked(&self) -> Option<VerificationRequest> {
+        let requests = self.other.get_verification_requests(me());
+        requests.into_iter().find(|request| !request.is_cancelled())
+    }
+
     fn their_sas(&self) -> Option<Sas> {
-        let request = self
-            .other
-            .get_verification_requests(me())
-            .into_iter()
-            .find(|request| !request.is_cancelled())?;
+        let request = self.asked()?;
         match self
             .other
             .get_verification(me(), request.flow_id().as_str())
@@ -610,11 +619,9 @@ impl Pair {
     /// the emoji.
     async fn we_ask(&mut self, command: VerifyCmd) -> Sas {
         self.verifier.handle(command).await;
-        self.until("the request arrives", |pair| {
-            !pair.other.get_verification_requests(me()).is_empty()
-        })
-        .await;
-        let request = self.other.get_verification_requests(me()).remove(0);
+        self.until("the request arrives", |pair| pair.asked().is_some())
+            .await;
+        let request = self.asked().unwrap();
         let ready = request
             .accept_with_methods(vec![VerificationMethod::SasV1])
             .unwrap();
@@ -769,6 +776,38 @@ async fn this_verified_device_verifies_another() {
     assert_eq!(pair.ended(), (THE_OTHER, "Done".to_owned()));
     assert_eq!(pair.in_the_end().await, DeviceTrust::Verified);
     pair.verifier.abandon().await;
+}
+
+/// A request that could not be sent, or whose sending was not confirmed, is over at once, and
+/// the next one is not taken for a second one at the same time.
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_request_that_was_not_sent_the_next_one_counts() {
+    for arrived in [false, true] {
+        let mut pair = Pair::new(OTHER).await;
+        {
+            let mut home = pair.home.lock().unwrap();
+            (home.down, home.loses_answers) = (!arrived, arrived);
+        }
+        pair.verifier.handle(VerifyCmd::Request).await;
+        let over = async {
+            while !pair.stage().is_some_and(VerifyStage::is_final) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                pair.take_events();
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), over)
+            .await
+            .expect("it is never over");
+        assert_eq!(pair.ended(), (THIS, "Cancelled".to_owned()));
+        {
+            let mut home = pair.home.lock().unwrap();
+            (home.down, home.loses_answers) = (false, false);
+        }
+        let sas = pair.we_ask(VerifyCmd::Request).await;
+        pair.both_confirm(&sas).await;
+        assert_eq!(pair.ended(), (THIS, "Done".to_owned()), "{arrived}");
+        pair.verifier.abandon().await;
+    }
 }
 
 /// Two new devices compare emoji: neither knows the account's identity for sure.
