@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use matrix_sdk::authentication::matrix::MatrixSession;
 use matrix_sdk::authentication::oauth::{ClientId, OAuthSession, UserSession};
-use matrix_sdk::config::SyncSettings;
+use matrix_sdk::config::{StoreConfig, SyncSettings};
 use matrix_sdk::encryption::identities::UserIdentity;
 use matrix_sdk::ruma::api::client::keys::get_keys::v3::Response as KeysQueryResponse;
 use matrix_sdk::ruma::api::client::keys::upload_keys::v3::Response as KeysUploadResponse;
@@ -21,6 +21,7 @@ use matrix_sdk::ruma::events::secret::request::SecretName;
 use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{RoomId, TransactionId, UserId, device_id, user_id};
 use matrix_sdk::{AuthSession, Client};
+use matrix_sdk_base::cross_process_lock::CrossProcessLockConfig;
 use matrix_sdk_base::crypto::secret_storage::SecretStorageKey;
 use matrix_sdk_base::crypto::types::requests::{
     AnyIncomingResponse, AnyOutgoingRequest, OutgoingVerificationRequest, ToDeviceRequest,
@@ -38,8 +39,10 @@ use super::{
     set_up_cross_signing, watch_security,
 };
 use crate::identity::{IdentityKey, Warning};
+use crate::matrix::crypto_handle::CryptoHandle;
 use crate::matrix::crypto_handle::tests::{
-    FLOW, Side, Two, client_at, ours_at, room, session, them, them_on, up_to_the_emoji_with,
+    FLOW, Side, Two, client_at, client_on, ours_at, room, session, them, them_on,
+    up_to_the_emoji_with,
 };
 use crate::matrix::identity::{
     Identities, IdentityCmd, IdentityEvent, OWN_REPLACED, Watch as IdentityWatch, kept,
@@ -71,6 +74,8 @@ struct Home {
     devices: serde_json::Map<String, Value>,
     /// `master_keys` and so on, each with the key itself.
     identity: serde_json::Map<String, Value>,
+    /// Who is in the chat is said a moment later than asked.
+    members_late: bool,
     /// It takes no identity without the account's password.
     wants_password: bool,
     /// It takes no identity before that was approved, and what it names for it.
@@ -252,6 +257,9 @@ async fn serving(home: &Arc<Mutex<Home>>) -> fake::Server {
             {
                 return Some(refused);
             }
+            if home.members_late && path.ends_with("/members") {
+                return Some(Reply::Late(home.answer(request)?.to_string()));
+            }
             if home.loses_answers && path.contains("/sendToDevice/") {
                 home.answer(request);
                 return Some(Reply::Status(500, "{}".to_owned()));
@@ -374,7 +382,32 @@ impl Pair {
     async fn new(owner: &str) -> Self {
         let home = Arc::new(Mutex::new(Home::default()));
         let server = serving(&home).await;
-        let (client, crypto, ours) = client_at(&server.url, me(), device_id!("OURS")).await;
+        let ours = client_at(&server.url, me(), device_id!("OURS")).await;
+        Self::of(ours, home, server, owner).await
+    }
+
+    /// The same, with stores in `dir` that have the fewest connections there can be: one to
+    /// write, and one to read.
+    async fn on_one_connection(dir: &std::path::Path, owner: &str) -> Self {
+        let home = Arc::new(Mutex::new(Home::default()));
+        let server = serving(&home).await;
+        let config = matrix_sdk::SqliteStoreConfig::new(dir).pool_max_size(2);
+        let state = matrix_sdk::SqliteStateStore::open_with_config(&config).await;
+        let crypto = matrix_sdk::SqliteCryptoStore::open_with_config(&config).await;
+        let (crypto, handle) = CryptoHandle::share(crypto.unwrap());
+        let stores = StoreConfig::new(CrossProcessLockConfig::SingleProcess)
+            .state_store(state.unwrap())
+            .crypto_store(crypto);
+        let ours = client_on(stores, handle, &server.url, me(), device_id!("OURS")).await;
+        Self::of(ours, home, server, owner).await
+    }
+
+    async fn of(
+        (client, crypto, ours): (Client, CryptoHandle, OlmMachine),
+        home: Arc<Mutex<Home>>,
+        server: fake::Server,
+        owner: &str,
+    ) -> Self {
         let other = OlmMachine::new(me(), device_id!("OTHER")).await;
         let third = OlmMachine::new(me(), device_id!("THIRD")).await;
         let owner = [&ours, &other, &third]
@@ -2510,6 +2543,62 @@ async fn a_person_who_changed_while_our_own_was_another_is_looked_at_again_in_an
 #[tokio::test(flavor = "multi_thread")]
 async fn a_person_who_changed_while_our_own_was_another_is_looked_at_again_when_a_room_opens() {
     changes_while_our_own_identity_is_another(false).await;
+}
+
+/// Our own identity is known for sure and becomes another one, over and over, while the chat with
+/// the other person is watched; `meanwhile` comes before each time. Nothing may wait for good for
+/// what the watch has begun and does not go on with, neither the sync nor the watch itself.
+async fn goes_on_while_our_own_changes(mut pair: Pair, meanwhile: impl Fn(&Pair)) {
+    pair.knows_them(them().await.published()).await;
+    let (tx, mut warnings) = crate::matrix::matrix_event_channel();
+    let mut people = Identities::new(pair.client.clone(), tx);
+    people.handle(watch());
+    pair.warned(&mut warnings, None).await;
+    let goes_on = async {
+        for _ in 0..3 {
+            meanwhile(&pair);
+            pair.knows_our_own().await;
+            meanwhile(&pair);
+            makes_the_identity(&pair.third, &pair.home).await;
+            pair.until_own(false).await;
+        }
+        // And the list is still kept.
+        pair.home.lock().unwrap().them = them().await.published();
+        pair.they_are_looked_up().await;
+        pair.warned(&mut warnings, Some(Warning::Changed)).await;
+    };
+    let went_on = tokio::time::timeout(Duration::from_secs(60), goes_on).await;
+    assert!(went_on.is_ok(), "all of them wait");
+    people.stop();
+    pair.verifier.abandon().await;
+}
+
+/// A store has one connection to read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_watched_room_keeps_no_connection_that_the_others_wait_for() {
+    let dir = Folder::new("one-connection");
+    let pair = Pair::on_one_connection(&dir.0, OTHER).await;
+    goes_on_while_our_own_changes(pair, |_| {}).await;
+}
+
+/// The SDK asks for the members of the room, once for all who want them, and the answer takes a
+/// moment. In that time more people come than any channel between the SDK and the watch holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_watched_room_waits_for_no_list_of_members_that_it_asked_for_itself() {
+    let pair = Pair::new(OTHER).await;
+    pair.home.lock().unwrap().members_late = true;
+    let chat = |pair: &Pair| {
+        let chat = pair.client.get_room(room_with().0).unwrap();
+        chat.mark_members_missing();
+        let crowd = (0..100).map(|n| {
+            let user = format!("@crowd{n}:localhost");
+            let mut joined = fake::state("m.room.member", &user, json!({ "membership": "join" }));
+            joined["sender"] = json!(user);
+            joined
+        });
+        pair.home.lock().unwrap().chat = Some(fake::joined(false, crowd.collect()));
+    };
+    goes_on_while_our_own_changes(pair, chat).await;
 }
 
 /// They are verified while no room is watched, after they were looked at in one: what was

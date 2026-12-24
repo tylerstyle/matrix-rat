@@ -608,6 +608,17 @@ pub(super) mod tests {
         let (store, handle) =
             CryptoHandle::share(matrix_sdk_base::crypto::store::MemoryStore::new());
         let stores = StoreConfig::new(CrossProcessLockConfig::SingleProcess).crypto_store(store);
+        client_on(stores, handle, server, user, device).await
+    }
+
+    /// The same, on `stores`, among them the crypto store `handle` came with.
+    pub(in crate::matrix) async fn client_on(
+        stores: StoreConfig,
+        handle: CryptoHandle,
+        server: &str,
+        user: &UserId,
+        device: &DeviceId,
+    ) -> (Client, CryptoHandle, OlmMachine) {
         let builder = Client::builder()
             .homeserver_url(server)
             .request_config(RequestConfig::new().disable_retry());

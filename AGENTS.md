@@ -44,6 +44,7 @@ fails on until each is fixed (or listed in its `OPEN` with an ignored test namin
 ## Key Rules & Safety
 - **Exact `matrix-sdk` pins**: `matrix-sdk`, `matrix-sdk-ui`, `matrix-sdk-base`, and `matrix-sdk-indexeddb` are pinned (`=0.21.0`) because minor releases break APIs; do not loosen carelessly.
 - **No blocking calls in async/UI code**: Respect `clippy.toml` bans (including `Room::display_name`); justify rare exceptions with `#[expect(..., reason = "...")]`.
+- **No half-polled SDK streams**: A stream or future of the SDK that reads the store is polled by a task of its own, never kept half polled in a `select!` while another branch awaits: it keeps the store's few connections and locks, and everything that wants them waits for good (see `Changes` in `engine/src/matrix/identity.rs`).
 - **No concurrent profile sharing**: Interactive `matrix-rat` and `matrix-rat serve` cannot share `--profile` simultaneously; stop `serve` before opening that profile interactively.
 - **Privacy & security**: Never log message content, typed text, secrets, IDs, paths, addresses, keywords, or raw SDK/server error text in logs or `Debug` output (use `logsafe.rs`, hand-written `Debug`, and extend the privacy tests). Never use `--allow-unverified` in agent MCP configs and never bind agents to direct chats.
 - **Fix findings before release**: Every verified review finding (including lows) and unexplained test failure gets fixed before merge or release. Every bug fix gets a test that fails without it.
