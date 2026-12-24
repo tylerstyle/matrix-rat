@@ -95,16 +95,30 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup_state: &mut Veri
     let show_paste = app.platform.is_browser() && has_field;
 
     // Lay the body out for the inner width first, to know how tall the popup must be:
-    // border, top padding, body, (blank and password field), gap, buttons, padding (or Paste text).
+    // border, top padding, body, (blank and password field), gap, wrapped buttons, padding (or Paste text).
     let inner_width = WIDTH.min(area.width.saturating_sub(2)).saturating_sub(4) as usize;
+    let btn_rows = |btns: &[Button]| -> u16 {
+        let labels: Vec<&str> = btns.iter().map(|b| b.label()).collect();
+        super::devices::button_rows(&labels, inner_width)
+            .last()
+            .map_or(1, |(r, _)| *r + 1)
+    };
+    let compare_btn_rows = btn_rows(&[Button::Match, Button::Mismatch]);
+    let initial_btn_rows = if comparing {
+        compare_btn_rows
+    } else {
+        btn_rows(popup_state.buttons(state))
+    };
     let theme = &app.theme;
     let (mut lines, complete) = layout(rows, theme, inner_width);
-    let height = |lines: &[Line]| {
-        lines.len() as u16 + 6 + if has_field { 2 } else { 0 } + u16::from(show_paste)
+    let height = |lines: &[Line], btn_count: u16| {
+        lines.len() as u16 + 5 + btn_count + if has_field { 2 } else { 0 } + u16::from(show_paste)
     };
-    let mut rect = centered(area, WIDTH, height(&lines));
-    // Everything there is to compare must be on screen before "They match" is offered.
-    let shown = comparing && complete && rect.is_some_and(|rect| rect.height == height(&lines));
+    let mut rect = centered(area, WIDTH, height(&lines, initial_btn_rows));
+    // Everything there is to compare (plus the answer buttons) must fit before "They match" is offered.
+    let shown = comparing
+        && complete
+        && rect.is_some_and(|rect| rect.height == height(&lines, initial_btn_rows));
     if comparing && !shown {
         (lines, _) = layout(
             vec![Row::Text(
@@ -116,7 +130,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup_state: &mut Veri
             theme,
             inner_width,
         );
-        rect = centered(area, WIDTH, height(&lines));
+        rect = centered(area, WIDTH, height(&lines, btn_rows(&[Button::Cancel])));
     }
     if shown && !popup_state.compare_shown {
         // The buttons change from Cancel to the answers: a moment before they count.
@@ -130,13 +144,18 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup_state: &mut Veri
     let focused = popup_state.focused(state);
     let inner = popup(frame, app, area, rect, &title, footer);
     let theme = &app.theme;
+    let labels: Vec<&str> = buttons.iter().map(|b| b.label()).collect();
+    let placed = super::devices::button_rows(&labels, inner.width as usize);
+    let btn_count = placed.last().map_or(1, |(r, _)| *r + 1).min(inner.height);
     let paste_rows = u16::from(show_paste && inner.height >= 5);
     let field_rows = |gap: u16| if has_field { 1 + gap } else { 0 };
     // Where hardly a word would be left (a phone held sideways), the blank rows around the
     // words, the field and the buttons go: who asks has to be read before "Accept".
-    let words = inner.height.saturating_sub(3 + paste_rows + field_rows(1));
+    let words = inner
+        .height
+        .saturating_sub(2 + btn_count + paste_rows + field_rows(1));
     let gap = u16::from(words as usize >= lines.len().min(2));
-    let buttons_row_idx = inner.height.saturating_sub(1 + gap + paste_rows);
+    let buttons_row_idx = inner.height.saturating_sub(btn_count + gap + paste_rows);
     let body_stop = buttons_row_idx.saturating_sub(field_rows(gap));
     let mut body_drawn = 0u16;
     for (n, line) in lines.into_iter().enumerate() {
@@ -164,17 +183,22 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup_state: &mut Veri
         }
     }
 
-    let buttons_row = row(inner, buttons_row_idx);
-    let mut x = buttons_row.x;
-    for &choice in buttons {
+    for (&choice, (row_off, col_off)) in buttons.iter().zip(placed) {
+        let y = buttons_row_idx + row_off;
+        if y >= inner.height {
+            break;
+        }
         let label = choice.label();
-        let w = (width(label) as u16).min(buttons_row.right().saturating_sub(x));
-        let rect = Rect::new(x, buttons_row.y, w, buttons_row.height);
+        let x = inner.x.saturating_add(col_off);
+        let w = (width(label) as u16).min(inner.right().saturating_sub(x));
+        if w == 0 {
+            continue;
+        }
+        let rect = Rect::new(x, inner.y + y, w, 1);
         let action = Action::Verify(choice);
         let has_focus = focused == Some(choice);
         button(frame, theme, rect, label, has_focus);
         app.hits.add(rect, HitId::Do(action));
-        x += w + 2;
     }
     if paste_rows == 1 {
         draw_paste_text(frame, app, row(inner, inner.height - 1));
@@ -784,5 +808,53 @@ mod tests {
         let screen = render(&mut app, 100, 24);
         assert!(!screen.contains("secret"));
         insta::assert_snapshot!("verify_set_up_password", screen);
+    }
+
+    #[test]
+    fn narrow_and_short_verify_buttons_wrap_without_truncation() {
+        use crate::action::Action;
+        use crate::modal::Modal;
+        use crate::ui::hit::HitId;
+        use crate::verify::{Button, VerifyPopup};
+
+        for (w, h) in [(36u16, 23u16), (41, 23), (41, 12), (41, 8)] {
+            let mut app = App::demo();
+            app.user_id = Some("@me:example.org".into());
+            app.on_matrix(MatrixEvent::Security(without_keys()));
+            app.modal = Some(Modal::Verify(VerifyPopup::keys_missing()));
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            terminal
+                .draw(|frame| crate::ui::draw(frame, &mut app))
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            for btn in [Button::VerifyAgain, Button::RecoveryKey, Button::Close] {
+                let r = app
+                    .hits
+                    .last_rect_of(HitId::Do(Action::Verify(btn)))
+                    .unwrap_or_else(|| panic!("{w}x{h}: missing {btn:?}"));
+                let drawn: String = (r.x..r.right()).map(|x| buf[(x, r.y)].symbol()).collect();
+                assert_eq!(drawn, btn.label(), "{w}x{h}: {btn:?}");
+            }
+        }
+
+        let mut app = App::demo();
+        app.user_id = Some("@me:example.org".into());
+        app.on_matrix(update(VerifyStage::Compare {
+            emoji: Vec::new(),
+            decimals: (123, 456, 789),
+        }));
+        let mut terminal = Terminal::new(TestBackend::new(36, 23)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        for btn in [Button::Match, Button::Mismatch] {
+            let r = app
+                .hits
+                .last_rect_of(HitId::Do(Action::Verify(btn)))
+                .unwrap_or_else(|| panic!("compare 36x23: missing {btn:?}"));
+            let drawn: String = (r.x..r.right()).map(|x| buf[(x, r.y)].symbol()).collect();
+            assert_eq!(drawn, btn.label(), "compare 36x23: {btn:?}");
+        }
     }
 }

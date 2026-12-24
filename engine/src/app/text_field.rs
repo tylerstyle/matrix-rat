@@ -21,7 +21,7 @@ use crate::palette::Pick;
 use crate::people::OwnProfilePopup;
 use crate::saved::{RemindForm, Stage as SavedStage};
 use crate::time::Instant;
-use crate::ui::hit::InputTarget;
+use crate::ui::hit::{HitId, InputTarget};
 
 /// The text target a shell's own text field mirrors: what it holds, where its caret
 /// is, and what it is for. From [`App::text_focus`]; compared with what the field shows
@@ -951,6 +951,15 @@ impl App {
                         "Save",
                         Done,
                     );
+                }
+                let has_members = info
+                    .details
+                    .as_ref()
+                    .is_some_and(|d| !d.members.is_empty() || d.members_loading);
+                let filter_shown = self.hits.rect_of(HitId::Overlay).is_none()
+                    || self.hits.rect_of(HitId::Input(T::InfoFilter)).is_some();
+                if info.busy.is_some() || !has_members || !filter_shown {
+                    return None;
                 }
                 line_when(
                     T::InfoFilter,
@@ -2400,7 +2409,15 @@ mod tests {
                 hook: None,
             },
             Case {
-                setup: |app| info(app).confirm = Some(Confirm::Leave),
+                setup: |app| {
+                    let info = info(app);
+                    info.details = Some(crate::matrix::RoomDetails {
+                        name: "Room".into(),
+                        members: vec![crate::matrix::RoomMember::default()],
+                        ..crate::matrix::RoomDetails::default()
+                    });
+                    info.confirm = Some(Confirm::Leave);
+                },
                 kind: SEARCH,
                 label: "Filter",
                 text: "",
@@ -3797,6 +3814,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn tapping_member_filter_clears_open_confirmation_on_another_row() {
+        let (mut app, _commands) = demo();
+        app.set_platform(crate::platform::Platform::Browser);
+        info(&mut app).details = Some(crate::matrix::RoomDetails {
+            name: "Room".into(),
+            members: vec![crate::matrix::RoomMember::default()],
+            ..crate::matrix::RoomDetails::default()
+        });
+        info(&mut app).select(InfoRow::Leave);
+        info(&mut app).confirm = Some(Confirm::Leave);
+        draw_at(&mut app, 80, 50);
+        let cell = app
+            .hits
+            .rect_of(HitId::Input(InputTarget::InfoFilter))
+            .expect("filter on screen");
+        press(&mut app, crate::input::MouseButton::Left, (cell.x, cell.y));
+        assert!(matches!(info(&mut app).current(), Some(InfoRow::Member(_))));
+        assert_eq!(info(&mut app).confirm, None);
+    }
+
     /// The caret the composer last had survives the keyboard closing, a tap on a message
     /// and the composer's menu (a long press), and "Line break" there goes in at it, not at
     /// the start of the draft.
@@ -4280,10 +4318,74 @@ mod tests {
 
         // RoomInfo filter: blind filter disables Select.
         let (mut app, _commands) = demo();
-        let _ = info(&mut app);
+        info(&mut app).details = Some(crate::matrix::RoomDetails {
+            name: "Room".into(),
+            members: vec![crate::matrix::RoomMember::default()],
+            ..crate::matrix::RoomDetails::default()
+        });
         assert!(app.text_focus().unwrap().submit_enabled());
         edit(&mut app, "zzzz-no-member-matches", 22);
         assert!(!app.text_focus().unwrap().submit_enabled());
+
+        // RoomInfo filter: hidden when details are absent or Members filter is off-screen.
+        let (mut app, _commands) = demo();
+        app.set_platform(crate::platform::Platform::Browser);
+        app.set_key_bar(true);
+        let _ = info(&mut app);
+        draw_at(&mut app, 36, 23);
+        assert!(app.text_focus().is_none());
+        info(&mut app).details = Some(crate::matrix::RoomDetails {
+            name: "Room".into(),
+            topic: "Long topic to push members below the fold on a phone.".into(),
+            members: (0..4)
+                .map(|i| crate::matrix::RoomMember {
+                    user_id: format!("@u{i}:example.org"),
+                    name: format!("User {i}"),
+                    ..crate::matrix::RoomMember::default()
+                })
+                .collect(),
+            ..crate::matrix::RoomDetails::default()
+        });
+        draw_at(&mut app, 36, 23);
+        assert!(app.text_focus().is_none());
+        info(&mut app).select(InfoRow::Member(0));
+        draw_at(&mut app, 36, 23);
+        assert_eq!(app.text_focus().map(|f| f.label()), Some("Filter"));
+
+        // Tapping Members filter on a tall phone keeps the filter in view and focused
+        // when the viewport shrinks (soft keyboard opening).
+        let (mut app, _commands) = demo();
+        app.set_platform(crate::platform::Platform::Browser);
+        app.set_key_bar(true);
+        info(&mut app).details = Some(crate::matrix::RoomDetails {
+            name: "Room".into(),
+            topic: "Long topic to push members below the fold when the keyboard opens.".into(),
+            members: (0..4)
+                .map(|i| crate::matrix::RoomMember {
+                    user_id: format!("@u{i}:example.org"),
+                    name: format!("User {i}"),
+                    ..crate::matrix::RoomMember::default()
+                })
+                .collect(),
+            ..crate::matrix::RoomDetails::default()
+        });
+        draw_at(&mut app, 41, 39);
+        let filter_cell = app
+            .hits
+            .rect_of(HitId::Input(InputTarget::InfoFilter))
+            .expect("Members filter visible at 41x39");
+        press(
+            &mut app,
+            crate::input::MouseButton::Left,
+            (filter_cell.x, filter_cell.y),
+        );
+        draw_at(&mut app, 41, 18);
+        assert!(
+            app.hits
+                .rect_of(HitId::Input(InputTarget::InfoFilter))
+                .is_some()
+        );
+        assert_eq!(app.text_focus().map(|f| f.label()), Some("Filter"));
 
         // Ignored users filter: empty matches disable Unignore.
         let (mut app, _commands) = demo();

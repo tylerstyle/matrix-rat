@@ -294,7 +294,9 @@ impl Drop for MotionWatch {
 pub(crate) struct ViewportWatch {
     viewport: VisualViewport,
     pins: Cell<viewport::PinTracker>,
+    keyboard: Cell<viewport::KeyboardTracker>,
     kbd_open: Cell<bool>,
+    push_back: Cell<viewport::PushBack>,
 }
 
 impl ViewportWatch {
@@ -311,9 +313,20 @@ impl ViewportWatch {
         change
     }
 
-    /// Updates `body.mr-kbd-open` only when the soft-keyboard-open boolean changes.
+    /// Updates `body.mr-kbd-open` only when the soft-keyboard-open boolean changes, and
+    /// scrolls the page back where the browser pushed it up for nothing
+    /// ([`viewport::KeyboardTracker::pushed_up`]); its `scroll` and `resize` bring the pin.
     fn sync_kbd_open(&self, metrics: viewport::VisualViewportMetrics) -> bool {
-        let open = viewport::soft_keyboard_open(dom::layout_viewport_height(), metrics);
+        let sample = dom::keyboard_sample(metrics);
+        let mut keyboard = self.keyboard.get();
+        let open = keyboard.update(sample);
+        self.keyboard.set(keyboard);
+        let mut push_back = self.push_back.get();
+        let scroll_back = push_back.take(keyboard.pushed_up(sample));
+        self.push_back.set(push_back);
+        if scroll_back {
+            dom::reset_page_scroll();
+        }
         if self.kbd_open.replace(open) == open {
             return false;
         }
@@ -371,14 +384,17 @@ pub(crate) fn install_viewport() -> Result<Option<Rc<ViewportWatch>>, &'static s
     let initial_metrics = dom::visual_viewport_metrics(&viewport);
     let initial = viewport::viewport_pin(initial_metrics);
     dom::apply_viewport_pin(initial);
-    let initial_kbd = viewport::soft_keyboard_open(dom::layout_viewport_height(), initial_metrics);
+    let mut keyboard = viewport::KeyboardTracker::default();
+    let initial_kbd = keyboard.update(dom::keyboard_sample(initial_metrics));
     if initial_kbd {
         dom::set_kbd_open(true);
     }
     let watch = Rc::new(ViewportWatch {
         viewport: viewport.clone(),
         pins: Cell::new(viewport::PinTracker::new(initial)),
+        keyboard: Cell::new(keyboard),
         kbd_open: Cell::new(initial_kbd),
+        push_back: Cell::new(viewport::PushBack::default()),
     });
 
     on(&window, "resize", {
