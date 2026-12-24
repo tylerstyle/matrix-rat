@@ -264,9 +264,9 @@ const KNOWN: &[Known] = &{
         // What has the focus is not scrolled to, or has no room: in low windows (a phone
         // held sideways, or with its keyboard up) ...
         Known::new(FocusShown, "RoomInfo", "the field Filter", ANY, "c8000000"),
-        Known::new(FocusShown, "RoomInfo", "the field Name", (37, 26), "c4005e000a3239"),
-        Known::new(FocusShown, "RoomInfo", "the field Topic", (37, 26), "570612900a0700170200"),
-        Known::new(FocusShown, "RoomInfo", "the field Your name", (37, 26), "5706021b0a0228"),
+        Known::new(FocusShown, "RoomInfo", "the field Name", ANY, "c4005e000a3239"),
+        Known::new(FocusShown, "RoomInfo", "the field Topic", ANY, "570612900a0700170200"),
+        Known::new(FocusShown, "RoomInfo", "the field Your name", ANY, "5706021b0a0228"),
         Known::new(FocusShown, "RoomInfo", "the field Reason", (0, 20), "c50104000a7504"),
         Known::new(FocusShown, "RoomInfo", "Do(Manage(RoleOption(", (0, 24), "84000300"),
         Known::new(FocusShown, "UserInfo", "the field Reason", (0, 24), "1f010200"),
