@@ -1238,4 +1238,45 @@ mod tests {
         assert!(out.contains("ok"));
         assert!(!out.contains("deep"));
     }
+
+    #[test]
+    fn allowed_schemes_are_checked_regardless_of_other_attributes() {
+        let config = SanitizerConfig::compat();
+        for disallowed in [
+            r#"<a class="note" href="example:target">link</a>"#,
+            r#"<a href="example:target" class="note">link</a>"#,
+            r#"<a title="note" href="example:target">link</a>"#,
+            r#"<a href="example:target" title="note">link</a>"#,
+        ] {
+            let html = Html::parse(disallowed);
+            html.sanitize_with(&config);
+            assert_eq!(html.to_string(), "link", "{disallowed}");
+        }
+        for allowed in [
+            r#"<a class="note" href="https://example.org">link</a>"#,
+            r#"<a href="https://example.org" class="note">link</a>"#,
+            r#"<a title="note" href="https://example.org">link</a>"#,
+            r#"<a href="https://example.org" title="note">link</a>"#,
+        ] {
+            let html = Html::parse(allowed);
+            html.sanitize_with(&config);
+            assert_eq!(
+                html.to_string(),
+                r#"<a href="https://example.org">link</a>"#,
+                "{allowed}"
+            );
+        }
+        for bad_img in [
+            r#"<img alt="pic" src="https://example.org/pic.png">"#,
+            r#"<img src="https://example.org/pic.png" alt="pic">"#,
+        ] {
+            let html = Html::parse(bad_img);
+            html.sanitize_with(&config);
+            assert_eq!(html.to_string(), "", "{bad_img}");
+        }
+        let ok_img = r#"<img alt="pic" src="mxc://example.org/pic">"#;
+        let html = Html::parse(ok_img);
+        html.sanitize_with(&config);
+        assert_eq!(html.to_string(), ok_img);
+    }
 }
