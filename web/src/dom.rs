@@ -722,6 +722,21 @@ pub(crate) fn keyboard_sample(metrics: VisualViewportMetrics) -> KeyboardSample 
         metrics,
         text_focused: text_control_focused(),
         screen: screen.map(|(width, height)| (f64::from(width), f64::from(height))),
+        scroll_y: window()
+            .and_then(|window| window.scroll_y().ok())
+            .unwrap_or(0.0),
+    }
+}
+
+/// Scrolls the page back to its start if the browser moved it, without firing `resize`.
+pub(crate) fn reset_page_scroll() {
+    let Some(window) = window() else {
+        return;
+    };
+    let x = window.scroll_x().unwrap_or(0.0);
+    let y = window.scroll_y().unwrap_or(0.0);
+    if x != 0.0 || y != 0.0 {
+        window.scroll_to_with_x_and_y(0.0, 0.0);
     }
 }
 

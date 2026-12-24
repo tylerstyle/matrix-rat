@@ -296,6 +296,7 @@ pub(crate) struct ViewportWatch {
     pins: Cell<viewport::PinTracker>,
     keyboard: Cell<viewport::KeyboardTracker>,
     kbd_open: Cell<bool>,
+    push_back: Cell<viewport::PushBack>,
 }
 
 impl ViewportWatch {
@@ -312,11 +313,19 @@ impl ViewportWatch {
         change
     }
 
-    /// Updates `body.mr-kbd-open` only when the soft-keyboard-open boolean changes.
+    /// Updates `body.mr-kbd-open` only when the soft-keyboard-open boolean changes, and
+    /// scrolls the page back where the browser pushed it up for nothing
+    /// ([`viewport::KeyboardTracker::pushed_up`]); its `scroll` and `resize` bring the pin.
     fn sync_kbd_open(&self, metrics: viewport::VisualViewportMetrics) -> bool {
+        let sample = dom::keyboard_sample(metrics);
         let mut keyboard = self.keyboard.get();
-        let open = keyboard.update(dom::keyboard_sample(metrics));
+        let open = keyboard.update(sample);
         self.keyboard.set(keyboard);
+        let mut push_back = self.push_back.get();
+        if push_back.take(keyboard.pushed_up(sample)) {
+            dom::reset_page_scroll();
+        }
+        self.push_back.set(push_back);
         if self.kbd_open.replace(open) == open {
             return false;
         }
@@ -384,6 +393,7 @@ pub(crate) fn install_viewport() -> Result<Option<Rc<ViewportWatch>>, &'static s
         pins: Cell::new(viewport::PinTracker::new(initial)),
         keyboard: Cell::new(keyboard),
         kbd_open: Cell::new(initial_kbd),
+        push_back: Cell::new(viewport::PushBack::default()),
     });
 
     on(&window, "resize", {

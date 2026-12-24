@@ -273,7 +273,7 @@ impl VideoOut {
         {
             let weak = Rc::downgrade(shell);
             let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
-                reset_scroll_only();
+                dom::reset_page_scroll();
                 if let Some(shell) = weak.upgrade()
                     && let Some(video) = shell.video()
                 {
@@ -300,7 +300,7 @@ impl VideoOut {
                         video.in_fullscreen.set(true);
                     }
                 } else if video.in_fullscreen.replace(false) {
-                    reset_scroll_only();
+                    dom::reset_page_scroll();
                     video.sync_viewport_if_changed(true);
                 }
             });
@@ -745,7 +745,7 @@ impl VideoOut {
             let _ = Url::revoke_object_url(&silent);
         }
         if was_active {
-            reset_scroll_only();
+            dom::reset_page_scroll();
             self.sync_viewport_if_changed(exited_fullscreen);
         }
     }
@@ -776,7 +776,7 @@ impl VideoOut {
             let _ = self.overlay.remove_attribute("aria-hidden");
             let _ = self.overlay.remove_attribute("inert");
             self.restore_prev_focus();
-            reset_scroll_only();
+            dom::reset_page_scroll();
             return;
         };
 
@@ -814,7 +814,7 @@ impl VideoOut {
             let _ = self.overlay.set_attribute("aria-hidden", "true");
             let _ = self.overlay.set_attribute("inert", "");
             // Leave `in_fullscreen` set until `fullscreenchange` fires so its
-            // handler runs `reset_scroll_only()` and re-pins the viewport outside `draw`.
+            // handler runs `dom::reset_page_scroll()` and re-pins the viewport outside `draw`.
             let _ = exit_fullscreen_if_inside(&self.overlay, &self.player);
             self.blur_if_focused_inside();
         }
@@ -932,18 +932,6 @@ fn exit_fullscreen_if_inside(overlay: &HtmlElement, player: &HtmlVideoElement) -
 fn current_viewport_pin() -> Option<Option<viewport::ViewportPin>> {
     let vv = dom::window()?.visual_viewport()?;
     Some(viewport::viewport_pin(dom::visual_viewport_metrics(&vv)))
-}
-
-/// Resets window scroll to `(0, 0)` only when actually scrolled, without firing `resize`.
-fn reset_scroll_only() {
-    let Some(window) = dom::window() else {
-        return;
-    };
-    let sx = window.scroll_x().unwrap_or(0.0);
-    let sy = window.scroll_y().unwrap_or(0.0);
-    if sx != 0.0 || sy != 0.0 {
-        window.scroll_to_with_x_and_y(0.0, 0.0);
-    }
 }
 
 impl Shell {
