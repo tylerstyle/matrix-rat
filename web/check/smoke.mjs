@@ -22110,7 +22110,6 @@ if (sessionUrl && part("phone-live")) {
   const R_ALPHA = "Phone Alpha";
   const R_BETA = "Phone Beta";
   const R_CLOBBY = "C Lobby";
-  const R_GONE = "Phone Gone";
 
   let aTmp = null;
   let bTmp = null;
@@ -23169,12 +23168,29 @@ if (sessionUrl && part("phone-live")) {
     );
     const insert = (page, text) => page.cmd("Input.insertText", { text });
     const keysHere = "This device has its keys now";
+    const KEYS_CHECK =
+      "phone-live: the window for the recovery key says that the keys have come, and what is still being typed goes nowhere";
+    const devicesOfC = async () => {
+      const answer = await cs("GET", "/_matrix/client/v3/devices", cTmp.access_token);
+      return (answer?.json?.devices ?? []).map((device) => device.device_id);
+    };
+    const removeDevicesOfC = async (devices) => {
+      const path = "/_matrix/client/v3/delete_devices";
+      const asked = await cs("POST", path, cTmp.access_token, { devices });
+      if (asked.ok || !asked.json?.session) return asked.ok;
+      const auth = {
+        type: "m.login.password", identifier: { type: "m.id.user", user: cUser },
+        password: phPass, session: asked.json.session,
+      };
+      return (await cs("POST", path, cTmp.access_token, { devices, auth })).ok;
+    };
     const step9 = {};
     try {
       eventListeners.push(keysEntry);
       await cPage.cmd("Fetch.enable", {
         patterns: [{ urlPattern: "*/sendToDevice/m.room.encrypted/*", requestStage: "Request" }],
       });
+      const devicesBefore = await devicesOfC();
       dPage = await Page.open("phone-d", null, 390, 844);
       await setPhoneMetrics(dPage, 390, 844);
       await loginViaUi(dPage, cUser, phPass, false);
@@ -23237,20 +23253,16 @@ if (sessionUrl && part("phone-live")) {
       step9.nothingLeft = !/qwqw|EsTx|qqq/.test(left9);
       step9.sent = sentCount() - sentBefore;
       step9.activeAfter = activeAfter;
-      ok("phone-live: the window for the recovery key says that the keys have come, and what is still being typed goes nowhere",
+      ok(KEYS_CHECK,
         step9.offered && step9.asked && step9.incoming && step9.emoji && step9.verified && step9.window &&
         step9.typed && step9.held > 0 && step9.keysHere && activeAfter !== "field-text" && step9.stays &&
         step9.closed && step9.nothingLeft && step9.sent === 0,
         JSON.stringify(step9));
 
-      // A message is being written, the last word still open in the keyboard, when the room goes:
-      // left on another device.
-      const goneId = (await cs("POST", "/_matrix/client/v3/createRoom", cTmp.access_token, {
-        name: R_GONE, preset: "private_chat",
-      }))?.json?.room_id ?? null;
-      if (goneId) secrets.push(goneId);
-      const gone = { room: !!goneId, opened: await openRoomOn(dPage, R_GONE) };
-      gone.focused = await focusComposer(dPage, true);
+      // A message is being written, the last word still open in the keyboard, when another
+      // device logs this one out: the login form opens, and the field is another one.
+      const ended = { room: await openRoomOn(dPage, R_CLOBBY) };
+      ended.focused = await focusComposer(dPage, true);
       await insert(dPage, "meet me ");
       const compose = (text) => dPage.cmd("Input.imeSetComposition", {
         text, selectionStart: text.length, selectionEnd: text.length,
@@ -23258,30 +23270,33 @@ if (sessionUrl && part("phone-live")) {
       let word = "wxw";
       await compose(word);
       await sleep(150);
-      gone.written = (await fieldValues(dPage)).includes("meet me wxw");
+      ended.written = (await fieldValues(dPage)).includes("meet me wxw");
       const sentHere = sentCount();
-      const leaving = cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(goneId)}/leave`,
-        cTmp.access_token, {}).catch(() => {});
-      gone.moved = false;
-      for (let i = 0; i < 100 && !gone.moved; i++) {
+      // (Whatever the app asks for just then is refused, with the sync.)
+      expectedFailures.push({ under: "/_matrix/client/", status: 401, after: KEYS_CHECK });
+      const phones = (await devicesOfC()).filter((id) => !devicesBefore.includes(id));
+      const removing = removeDevicesOfC(phones);
+      ended.moved = false;
+      for (let i = 0; i < 100 && !ended.moved; i++) {
         word += "xw";
         await compose(word);
         await sleep(120);
-        gone.moved = !(await dPage.text()).includes(R_GONE);
+        ended.moved = (await dPage.text()).includes("Log in to Matrix");
       }
-      await leaving;
+      ended.removed = await removing;
       await compose(`${word}xw`);
       await insert(dPage, `${word}xw`);
       await sleep(1400);
-      // One more key after the pause: the page's field holds nothing of what was before.
+      // One more key after the pause: the page's field holds that, and nothing of before.
       await insert(dPage, "z");
       await sleep(300);
-      gone.field = (await fieldValues(dPage)).length;
-      gone.nothingLeft = !/meet me|xwxw/.test(`${await fieldValues(dPage)}|${await dPage.text()}`);
-      gone.sent = sentCount() - sentHere;
-      ok("phone-live: a message does not go on in the room that is shown when its own is gone, and the page's field holds nothing of it",
-        gone.room && gone.opened && gone.focused && gone.written && gone.moved && gone.nothingLeft && gone.sent === 0,
-        JSON.stringify(gone));
+      ended.goesOn = (await fieldValues(dPage)).includes("z");
+      ended.nothingLeft = !/meet me|xwxw/.test(`${await fieldValues(dPage)}|${await dPage.text()}`);
+      ended.sent = sentCount() - sentHere;
+      ok("phone-live: a message does not go on in the login form that opens as the session ends, and the page's field holds nothing of it",
+        ended.room && ended.focused && ended.written && phones.length === 1 && ended.removed && ended.moved &&
+        ended.goesOn && ended.nothingLeft && ended.sent === 0,
+        JSON.stringify(ended));
     } finally {
       await releaseKeys();
       await cPage.cmd("Fetch.disable").catch(() => {});
