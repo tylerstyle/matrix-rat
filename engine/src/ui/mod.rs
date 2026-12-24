@@ -1,5 +1,7 @@
 //! Drawing. Each frame also rebuilds the hit map used for mouse handling.
 
+#[cfg(any(test, feature = "fuzzing"))]
+mod asked;
 pub(crate) mod attach;
 mod audio;
 mod collect;
@@ -51,6 +53,9 @@ pub(crate) use status::sync_status_label;
 #[cfg(test)]
 pub(crate) use status::timeline_open_hint;
 pub use timeline::RowCache;
+
+#[cfg(any(test, feature = "fuzzing"))]
+pub(crate) use asked::question_words;
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};

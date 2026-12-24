@@ -52,6 +52,7 @@ impl Screen {
         let mut app = super::random::demo();
         app.is_demo = false;
         app.matrix = Some(handle);
+        app.user_id = Some("@alice:example.org".into());
         app.set_platform(Platform::Browser);
         app.set_key_bar(width < 60 || height <= 12);
         let mut screen = Self {
@@ -374,6 +375,88 @@ fn log_out(size: (u16, u16), unsent: bool, backup: BackupStatus, selected: Setti
         "{what}: {sent:?}\n{}",
         screen.text()
     );
+}
+
+/// Pressed on the last line of the list, with the account's name out of sight below it: the
+/// question that would stand on that line is with the words then.
+#[test]
+fn log_out_asks_where_it_can_be_read_at_every_height() {
+    let mut below = 0;
+    for width in [36, 41, 45, 52, 60, 80] {
+        for height in 8..=70 {
+            let mut screen = Screen::new((width, height));
+            let menu = SettingsMenu::select_on(Setting::Theme, false, Platform::Browser);
+            screen.app.modal = Some(Modal::Settings(menu));
+            screen.draw();
+            let Some((column, row)) = screen.find("Log out") else {
+                continue;
+            };
+            let target = screen.app.hits.at(column, row);
+            below += usize::from(screen.app.hits.at(column, row + 1) != target);
+            screen.tap((column, row));
+            assert_eq!(
+                ui::question_words(&screen.app).as_deref(),
+                Some("Enter again logs out · Esc stays")
+            );
+            let text = screen.text();
+            let words: Vec<&str> = text
+                .split([' ', '│', '"', '\n', '▲', '▼'])
+                .filter(|word| !word.is_empty())
+                .collect();
+            assert!(
+                words.join(" ").contains("Enter again logs out · Esc stays"),
+                "{width}x{height}\n{text}"
+            );
+        }
+    }
+    assert!(below > 0);
+}
+
+/// Where the settings have no line for the question, it is not asked, and a second tap does
+/// not log out.
+#[test]
+fn log_out_does_not_ask_where_it_cannot_be_read() {
+    let mut screen = Screen::new((22, 8));
+    let menu = SettingsMenu::select_on(Setting::Logout, false, Platform::Browser);
+    screen.app.modal = Some(Modal::Settings(menu));
+    screen.draw();
+    let at = screen.find("Log out").unwrap();
+    for _ in 0..3 {
+        screen.tap(at);
+        assert_eq!(ui::question_words(&screen.app), None, "{}", screen.text());
+    }
+    let sent = screen.sent();
+    assert!(!sent.iter().any(|cmd| matches!(cmd, MatrixCmd::Logout)));
+    // With more room it is asked as anywhere.
+    screen.resize((22, 23));
+    let at = screen.find("Log out").unwrap();
+    screen.tap(at);
+    assert!(ui::question_words(&screen.app).is_some());
+}
+
+/// Another button than the one that asks is no answer: the question about an address goes,
+/// and is not there again when the change is through.
+#[test]
+fn a_question_about_an_address_goes_when_something_else_is_pressed() {
+    let mut screen = Screen::open(
+        (41, 23),
+        "extra: room info addresses confirm populated",
+        |_| (),
+    );
+    assert!(ui::question_words(&screen.app).is_some());
+    let other = HitId::Do(Action::Manage(Click::AddressUnpublish(0)));
+    let rect = screen.app.hits.rect_of(other);
+    let Some(rect) = rect else {
+        panic!("{}", screen.text());
+    };
+    screen.tap((rect.x, rect.y));
+    assert_eq!(screen.sent().len(), 1);
+    let Some(Modal::RoomInfo(info)) = &mut screen.app.modal else {
+        panic!("room info");
+    };
+    assert!(info.busy.take().is_some());
+    screen.draw();
+    assert_eq!(ui::question_words(&screen.app), None, "{}", screen.text());
 }
 
 /// The entry of the open menu that is selected.

@@ -1464,9 +1464,12 @@ impl Words {
 /// The most rows a hint or a question takes.
 const MOST_HINT_ROWS: usize = 4;
 
+/// The sign that the list goes on below what is shown of it.
+const MORE: &str = " ↓ more";
+
 /// The sign that a list of `total` lines goes on after the first `listed_to`.
 pub(super) fn more_after(listed_to: usize, total: usize) -> &'static str {
-    if listed_to < total { " ↓ more" } else { "" }
+    if listed_to < total { MORE } else { "" }
 }
 
 /// Where the row that asks stands, and the question `prompt` beside it, in a window of
@@ -1485,7 +1488,7 @@ pub(super) fn ask(
         return None;
     }
     let stay = stay.unwrap_or_else(|| {
-        let lines = wrap_hint_with_more(prompt, room, " ↓ more", MOST_HINT_ROWS).len();
+        let lines = wrap_hint_with_more(prompt, room, MORE, MOST_HINT_ROWS).len();
         let rows = usize::from(height) - rows_of(lines);
         let first = scroll::to_show(scroll, line..line + 1, rows, total);
         Stay {
@@ -1494,41 +1497,45 @@ pub(super) fn ask(
             blank: 0,
         }
     });
-    // With the sign beside the question if there is room for both.
-    let place = |beside: bool| {
-        let mut words = Words {
-            lines: Vec::new(),
-            top: height,
-            listed: usize::from(height),
-            more: "",
-        };
-        for _ in 0..3 {
-            let more = if beside { words.more } else { "" };
-            let lines = wrap_hint_with_more(prompt, room, more, MOST_HINT_ROWS).len();
-            let rows = scroll::question_rows(height, stay.row..stay.row + 1, lines);
-            // Above the row, it leaves the last line to the sign.
-            let at_the_end = rows.end == height;
-            let end = if at_the_end {
-                rows.start
-            } else {
-                (height - 1).max(stay.row + 1)
-            };
-            let more = if at_the_end && beside { words.more } else { "" };
-            words.lines = wrap_hint_with_more(prompt, room, more, rows.len());
-            words.top = rows.start;
-            words.listed = usize::from(end);
-            words.more = if end < height && (beside || !at_the_end) {
-                more_after(stay.first + usize::from(end - stay.blank.min(end)), total)
-            } else {
+    let goes_on = |listed: u16| {
+        let lines = usize::from(listed.saturating_sub(stay.blank));
+        more_after(stay.first + lines, total)
+    };
+    let pressed = || stay.row..stay.row + 1;
+    // On the last rows, where the last one has `sign` at its end; or right above the row, and
+    // the sign has the last row to itself. `None` with a sign where the list ends.
+    let place = |sign: &'static str| {
+        let lines = wrap_hint_with_more(prompt, room, sign, MOST_HINT_ROWS).len();
+        let rows = scroll::question_rows(height, pressed(), lines);
+        if rows.end == height {
+            let more = if sign.is_empty() {
                 ""
+            } else {
+                goes_on(rows.start)
             };
+            return (more == sign).then(|| Words {
+                lines: wrap_hint_with_more(prompt, room, sign, rows.len()),
+                top: rows.start,
+                listed: usize::from(rows.start),
+                more,
+            });
         }
-        words
+        let mut lines = wrap_hint_with_more(prompt, room, "", MOST_HINT_ROWS);
+        if lines.len() > usize::from(stay.row) {
+            lines = wrap_hint_with_more(prompt, room, "", usize::from(stay.row));
+        }
+        let listed = (height - 1).max(stay.row + 1);
+        Some(Words {
+            top: stay.row - lines.len() as u16,
+            lines,
+            listed: usize::from(listed),
+            more: if listed < height { goes_on(listed) } else { "" },
+        })
     };
     let keys = confirm_keys(prompt);
-    [true, false]
+    [MORE, ""]
         .into_iter()
-        .map(place)
+        .filter_map(place)
         .find(|words| words.lines.join(" ").starts_with(keys))
         .map(|words| (stay, words))
 }
@@ -2173,7 +2180,7 @@ fn wrap_hint_with_more(text: &str, room: usize, more: &str, max_rows: usize) -> 
 
 /// The question that is open, if any. The keys come first, up to the `·`: a narrow
 /// window may cut the explanation, never them (see `confirm_keys`).
-fn confirm_prompt(info: &InfoPopup) -> Option<String> {
+pub(super) fn confirm_prompt(info: &InfoPopup) -> Option<String> {
     let name = |user_id: &String| {
         info.details
             .iter()
@@ -3380,6 +3387,9 @@ pub(super) fn role_chooser_rows(chooser: &RoleChooser, room: usize) -> usize {
     2 + role_lines(chooser, room).len()
 }
 
+/// What is asked before the last admin gives it up; the end of the line may be cut.
+pub(super) const LAST_ADMIN: &str = "Last admin! Press Enter again";
+
 /// Inline role picker drawn on the last `rows` rows of `area` in Room Info and User Info.
 /// In a low window the line above it goes first; then the options scroll, and the heading
 /// goes where the chosen one needs its row. What is asked about the last admin takes the
@@ -3409,10 +3419,7 @@ pub(super) fn draw_role_chooser(
     let top = area.bottom() - shown as u16;
     if heading && top > area.y {
         let (head, role) = if chooser.confirm_last_admin {
-            (
-                "Last admin! Press Enter again to demote yourself.".to_owned(),
-                Role::Error,
-            )
+            (format!("{LAST_ADMIN} to demote yourself."), Role::Error)
         } else {
             (
                 format!("Change role for {}", sanitize_line(&chooser.name)),
@@ -4505,6 +4512,9 @@ fn tight_pills_width(pills: &[(&str, Click)]) -> usize {
     }
 }
 
+/// The end of the question before an address goes, by itself where the whole has no room.
+pub(super) const SHORT_CONFIRM: &str = "Del or click again to confirm.";
+
 #[expect(clippy::too_many_arguments)]
 fn draw_addresses_subview(
     frame: &mut Frame,
@@ -4598,9 +4608,8 @@ fn draw_addresses_subview(
             }
             at
         };
-    const SHORT_CONFIRM: &str = "Del or click again to confirm.";
-    let confirm_full = confirm_delete
-        .map(|target| format!("Delete local {target}? Press Del or click again to confirm."));
+    let confirm_full =
+        confirm_delete.map(|target| format!("Delete local {target}? Press {SHORT_CONFIRM}"));
     let confirm_line1 = |target: &str| {
         if room >= 15 {
             format!("Delete local {}?", truncate(target, room - 14))
@@ -4832,7 +4841,6 @@ fn draw_addresses_subview(
 
     if let Some(msg) = confirm_status_text
         && info.busy.is_none()
-        && error.is_none()
     {
         frame.render_widget(
             Line::from(Span::styled(msg, confirm_style)),
@@ -5150,6 +5158,72 @@ mod tests {
             line(&[Some("A"), Some("B"), Some("C")], 2).as_deref(),
             Some("A, B (+3)")
         );
+    }
+
+    /// A question that is open can be read, on the last rows or right above its own row,
+    /// which is in sight to be pressed again. It is withdrawn only where neither place has
+    /// the rows for it.
+    #[test]
+    fn a_question_can_be_read_beside_its_row_at_every_size() {
+        const WIDEST: u16 = 48;
+        const HIGHEST: u16 = 8;
+        let theme = Theme::builtin(crate::theme::DEFAULT_THEME).unwrap();
+        let backend = TestBackend::new(WIDEST, HIGHEST);
+        let mut terminal = Terminal::new(backend).unwrap();
+        for prompt in [
+            "Enter again to start one, Esc to stay · no chat with Bob yet; they get an invitation",
+            "Del again to remove, Esc to keep · Bob will be out of the room",
+            "Confirm unignore, Esc to stay · Bob's messages will show again",
+            "Enter again to leave, Esc to stay",
+        ] {
+            let keys = confirm_keys(prompt);
+            for (room, height) in (8..=WIDEST).flat_map(|w| (2..=HIGHEST).map(move |h| (w, h))) {
+                let rows = 0..height;
+                for (row, blank) in rows.flat_map(|row| [(row, 0), (row, row.min(1))]) {
+                    // What the list has below the row, from nothing to more than fits.
+                    for below in [0, 1, 2, 3, 9] {
+                        let stay = Stay {
+                            row,
+                            first: if blank > 0 { 0 } else { 3 },
+                            blank,
+                        };
+                        let line = stay.first + usize::from(row - blank);
+                        let total = line + 1 + below;
+                        let at = format!("{room}x{height}, {stay:?} of {total}, {prompt}");
+                        let list = (line, stay.first, total);
+                        let Some((stayed, words)) =
+                            ask(prompt, room.into(), height, Some(stay), list)
+                        else {
+                            let needed = wrap_words(keys, room.into()).len();
+                            let side = usize::from(row.max(height - row - 1));
+                            assert!(needed + 1 > side.min(MOST_HINT_ROWS), "withdrawn: {at}");
+                            continue;
+                        };
+                        assert_eq!(stayed, stay, "{at}");
+                        assert!(usize::from(row) < words.listed, "{at}");
+                        let on = words.rows();
+                        assert!(on.end == height || on.end == row, "a gap: {on:?}, {at}");
+                        assert!(!on.contains(&row), "covered: {on:?}, {at}");
+                        // Above its row, the sign stands wherever the list goes on.
+                        if on.end == row && words.listed < usize::from(height) {
+                            let shown = stay.first + words.listed - usize::from(blank);
+                            assert_eq!(words.more, more_after(shown, total), "{at}");
+                        }
+                        let inner = Rect::new(0, 0, room, height);
+                        let drawn = terminal
+                            .draw(|frame| draw_words(frame, &theme, inner, &words, Role::Error))
+                            .unwrap();
+                        let text: Vec<String> = on
+                            .map(|y| (0..room).map(|x| drawn.buffer[(x, y)].symbol()).collect())
+                            .collect();
+                        let text = text.join(" ");
+                        let text: Vec<&str> = text.split_whitespace().collect();
+                        let read = text.join(" ");
+                        assert!(read.starts_with(keys), "{read:?}, {at}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -6175,8 +6249,9 @@ mod tests {
                         );
                     }
                 }
-                // Low 2: an older info.error must not hide confirm_delete in short windows.
-                {
+                // An error, of the room before or in this window since, does not hide the
+                // question in short windows.
+                for error in [None, Some("Could not publish it")] {
                     let (app, inner, lines) = render_setting_subview_with_info_error(
                         base.clone(),
                         SettingSubview::Addresses {
@@ -6184,7 +6259,7 @@ mod tests {
                             focus: 0,
                             selected: 3,
                             confirm_delete: Some("#local:example.org".into()),
-                            error: None,
+                            error: error.map(str::to_owned),
                             notice: None,
                         },
                         Platform::Terminal,

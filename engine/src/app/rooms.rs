@@ -2940,6 +2940,10 @@ impl App {
             info.error = None;
             info.notice = None;
             info.wait_for(Pending::Change(change), busy);
+            // Whatever is changed now, a question about an address was not answered by it.
+            if let Some(SettingSubview::Addresses { confirm_delete, .. }) = &mut info.setting_view {
+                *confirm_delete = None;
+            }
         }
         self.manage(cmd)
     }
@@ -2955,9 +2959,15 @@ impl App {
                 *error = Some(message);
                 *notice = None;
             }
-            Some(SettingSubview::Addresses { error, notice, .. }) => {
+            Some(SettingSubview::Addresses {
+                confirm_delete,
+                error,
+                notice,
+                ..
+            }) => {
                 *error = Some(message);
                 *notice = None;
+                *confirm_delete = None;
             }
             Some(SettingSubview::Permissions { error, .. }) => *error = Some(message),
             Some(SettingSubview::UpgradeConfirm { error, .. }) => *error = Some(message),
