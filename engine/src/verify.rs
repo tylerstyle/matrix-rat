@@ -316,6 +316,8 @@ pub fn unconfirmed(flow: &VerifyUpdate, buttons: &[Button]) -> (String, String) 
 
 /// What to say while the other device has not signed this one after a comparison that went well
 /// ([`VerifyStage::Unsigned`]): the headline and what to do. `buttons`: the ones shown with it.
+/// The minute is the SDK's (0.21): a comparison of which the other device hears nothing for
+/// longer than that is over for it, and it signs nothing.
 pub fn unsigned(flow: &VerifyUpdate, buttons: &[Button]) -> (String, String) {
     let peer = &flow.peer;
     let way = match (
@@ -330,8 +332,8 @@ pub fn unsigned(flow: &VerifyUpdate, buttons: &[Button]) -> (String, String) {
     (
         format!("Not verified yet: your device “{peer}” has not confirmed this one."),
         format!(
-            "The emoji matched. “{peer}” may have lost its connection just then: once it is \
-             back, this can still turn into “verified” by itself. If it does not, {way}"
+            "The emoji matched. “{peer}” may have lost its connection just then: if it is back \
+             within a minute, this can still turn into “verified” by itself. Otherwise, {way}"
         ),
     )
 }
