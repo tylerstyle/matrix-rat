@@ -558,7 +558,7 @@ impl App {
     }
 
     /// The name of a room or space, from wherever it is known.
-    fn name_of(&self, id: &str) -> Option<String> {
+    pub(super) fn name_of(&self, id: &str) -> Option<String> {
         if let Some(room) = self.rooms.iter().find(|room| room.id == id) {
             return Some(room.name.clone());
         }
@@ -868,8 +868,10 @@ mod tests {
         sent(commands).iter().map(ManageCmd::describe).collect()
     }
 
+    /// The answer comes, and the user reads it.
     fn answer(app: &mut App, event: ManageEvent) {
         app.on_matrix(MatrixEvent::Manage(event));
+        app.after_a_pause();
     }
 
     fn info(app: &App) -> &InfoPopup {

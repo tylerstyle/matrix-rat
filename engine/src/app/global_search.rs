@@ -1290,6 +1290,7 @@ mod tests {
             done: true,
             note: None,
         });
+        app.after_a_pause();
         while rx.try_recv().is_ok() {}
         app.on_event(key_event(KeyCode::Enter, KeyModifiers::NONE));
         let mut cmds = Vec::new();

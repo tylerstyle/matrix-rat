@@ -218,6 +218,9 @@ pub enum Action {
     /// Open the local crash note saved from a previous run (`Modal::CrashNote`).
     /// Offered only when a valid crash note exists.
     ShowCrashNote,
+    /// Open what has to be read (`Modal::Toast`) and waits until nothing is typed any more.
+    /// Offered only while something waits.
+    ReadNotice,
     /// Restart the stopped Matrix connection worker immediately (resets the automatic
     /// restart budget). Offered in the command palette and status-bar pill when the
     /// worker stopped unexpectedly.
@@ -402,6 +405,7 @@ impl Action {
             // About the app and the terminal, not about a room.
             | Action::Doctor
             | Action::ShowCrashNote
+            | Action::ReadNotice
             | Action::RestartWorker
             | Action::ApplyUpdate
             // Calls can ring session-wide (even across rooms or when chat is closed).

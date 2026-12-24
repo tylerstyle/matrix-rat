@@ -1361,6 +1361,7 @@ pub(super) mod fake {
     }
 
     /// A test's own answer to a request.
+    #[derive(Clone)]
     pub enum Reply {
         Json(String),
         /// An error: its status and the body (`errcode` and `error`).
@@ -1369,6 +1370,8 @@ pub(super) mod fake {
         Moved(String),
         /// No answer, ever: a server that has gone quiet.
         Never,
+        /// The connection ends before there is one.
+        Cut,
         /// Worked out at once, but a moment on its way.
         Late(String),
     }
@@ -1420,6 +1423,7 @@ pub(super) mod fake {
                             }
                             Some(Reply::Status(status, body)) => (status, body),
                             Some(Reply::Never) => return std::future::pending().await,
+                            Some(Reply::Cut) => return,
                             Some(Reply::Late(body)) => {
                                 tokio::time::sleep(std::time::Duration::from_millis(300)).await;
                                 (200, body)

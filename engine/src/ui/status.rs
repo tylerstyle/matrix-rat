@@ -3,6 +3,7 @@ use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 
 use super::hit::{Button, HitId};
+use super::verify::StatusNotice;
 use crate::action::{Action, Dir, Pane};
 use crate::app::{App, AudioView, UpdateBanner, UploadBar};
 use crate::keymap::Context;
@@ -150,8 +151,7 @@ fn prefix_width(app: &App, right: u16) -> usize {
     let mut verify_spans = vec![Span::raw(" ".repeat(cols))];
     let mut scratch_hits = super::hit::HitMap::default();
     super::verify::status_hint(
-        &app.verify,
-        &app.modal,
+        what_waits(app),
         &app.theme,
         &mut scratch_hits,
         Rect::new(0, 0, right, 1),
@@ -467,6 +467,25 @@ fn render_full_row_worker_stopped(frame: &mut Frame, app: &mut App, area: Rect) 
     crate::ui::draw_line(frame.buffer_mut(), row_rect, &Line::from(spans));
 }
 
+/// What the status line offers to open: a verification that runs, then something that has to be
+/// read and waits until nothing is typed any more, then what this device lacks.
+fn what_waits(app: &App) -> Option<StatusNotice> {
+    let verify = super::verify::status_notice(&app.verify, &app.modal);
+    let runs =
+        verify.is_some_and(|notice| notice.action == Action::Verify(crate::verify::Button::Show));
+    if runs || !app.notice_waits() {
+        return verify;
+    }
+    Some(StatusNotice {
+        mark: "◆",
+        mark_role: Role::StatusKey,
+        text: "notice waiting",
+        verb: "read",
+        short: "read notice",
+        action: Action::ReadNotice,
+    })
+}
+
 /// Returns `Some(FullWidthNotice)` when a status-line notice (verification/encryption
 /// hint, recording, DND, due reminder, or browser page note) would be cut off by the
 /// right-side buttons, following the same rule as [`full_width_toast`]: buttons give way
@@ -481,7 +500,7 @@ fn full_width_notice(app: &App, area_width: u16, max_rows: u16) -> Option<FullWi
     let full = usize::from(area_width);
     let inner_w = full.saturating_sub(usize::from(full >= 3) * 2).max(1);
 
-    if let Some(notice) = super::verify::status_notice(&app.verify, &app.modal) {
+    if let Some(notice) = what_waits(app) {
         let needed_with_buttons = prefix_before_verify(app, right) + notice.short_width();
         if needed_with_buttons <= usize::from(right) {
             return None;
@@ -713,8 +732,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         spans.push(Span::styled(format!("{note}  "), theme.style(Role::Banner)));
     }
     super::verify::status_hint(
-        &app.verify,
-        &app.modal,
+        what_waits(app),
         theme,
         &mut app.hits,
         Rect::new(area.x, area.y, right - area.x, 1),
@@ -1589,7 +1607,7 @@ fn browser_phone_items(app: &App) -> Vec<ActivityItem> {
             hit: None,
         });
     }
-    if let Some(notice) = super::verify::status_notice(&app.verify, &app.modal) {
+    if let Some(notice) = what_waits(app) {
         let segs = vec![
             (format!("{} ", notice.mark), notice.mark_role),
             (notice.short.to_owned(), Role::StatusKey),
@@ -1723,7 +1741,7 @@ fn browser_monitor_items(app: &App) -> Vec<ActivityItem> {
             hit: None,
         });
     }
-    if let Some(notice) = super::verify::status_notice(&app.verify, &app.modal) {
+    if let Some(notice) = what_waits(app) {
         let long = vec![
             (format!("{} ", notice.mark), notice.mark_role),
             (format!("{} — ", notice.text), Role::Status),
@@ -1847,9 +1865,8 @@ fn monitor_notice_layout(app: &App, area_width: u16, max_rows: u16) -> Option<Fu
     if app.toast.is_some() || app.banner() != UpdateBanner::None || area_width == 0 {
         return None;
     }
-    let has_notice = app.status_note().is_some()
-        || show_crash_pill(app)
-        || super::verify::status_notice(&app.verify, &app.modal).is_some();
+    let has_notice =
+        app.status_note().is_some() || show_crash_pill(app) || what_waits(app).is_some();
     if !has_notice {
         return None;
     }
@@ -1868,7 +1885,7 @@ fn monitor_notice_layout(app: &App, area_width: u16, max_rows: u16) -> Option<Fu
         return Some(FullWidthNotice::WithPrefix);
     }
     let inner_w = full.saturating_sub(usize::from(full >= 3) * 2).max(1);
-    if let Some(notice) = super::verify::status_notice(&app.verify, &app.modal) {
+    if let Some(notice) = what_waits(app) {
         let full_text = format!("{} {}", notice.mark, notice.short);
         return Some(FullWidthNotice::Wrapped {
             mark: Some((notice.mark, notice.mark_role)),

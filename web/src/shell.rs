@@ -1604,6 +1604,15 @@ impl Shell {
         }
     }
 
+    /// The user tapped the page's own text field.
+    pub(crate) fn field_tapped(&self) {
+        if !self.stopped()
+            && let Ok(mut app) = self.app.try_borrow_mut()
+        {
+            app.field_tapped();
+        }
+    }
+
     /// Updates hybrid-device pointer modality from `PointerEvent.pointerType` (`"touch"`
     /// vs `"mouse"`), immediately switching `#field` between `Overlay` and `Hidden` (in
     /// `FieldMode::Auto`) without touching the grid key bar.
@@ -1863,16 +1872,27 @@ impl Shell {
     }
 
     /// Mirrors `App::text_focus()` into `#field` without holding the `App` borrow while
-    /// touching the DOM (since `.focus()` may fire synchronous DOM listeners).
+    /// touching the DOM (since `.focus()` may fire synchronous DOM listeners). What the field
+    /// holds is written anew, also in the middle of a composition, with `force_sync` and when
+    /// it was typed for another place or went nowhere (`App::take_field_stale`, asked here for
+    /// every caller).
     fn sync_field(&self, gesture: GestureFocus, force_sync: bool) {
         if !self.field.active() && !self.field.has_secret_dirty() {
             return;
         }
-        let (focus, phone_enter_sends) = self.app.try_borrow().map_or((None, false), |app| {
-            (app.text_focus(), app.phone_enter_sends())
-        });
-        self.field
-            .sync(focus.as_ref(), gesture, force_sync, phone_enter_sends);
+        let (focus, stale, phone_enter_sends) =
+            self.app
+                .try_borrow_mut()
+                .map_or((None, false, false), |mut app| {
+                    let stale = app.take_field_stale();
+                    (app.text_focus(), stale, app.phone_enter_sends())
+                });
+        self.field.sync(
+            focus.as_ref(),
+            gesture,
+            force_sync || stale,
+            phone_enter_sends,
+        );
     }
 
     /// Whether the app handles `key` in its current screen (docs/WEB-PHASE-2.md §2).
