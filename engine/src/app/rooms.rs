@@ -6018,6 +6018,47 @@ mod tests {
         find(&text, "No longer verified. Verify them again, or withdraw");
     }
 
+    /// The window opens by itself, and can do so between two words: a space or a letter is
+    /// for what is being written, and closes nothing.
+    #[test]
+    fn a_window_that_opened_by_itself_is_not_closed_by_going_on_to_write() {
+        let is_open = |app: &App| matches!(app.modal, Some(Modal::Toast(_)));
+        let (mut app, mut terminal, mut commands) = connected();
+        let tell = |app: &mut App, commands: &mut UnboundedReceiver<MatrixCmd>| {
+            inviting(app, commands, PastMessages::Shareable);
+            type_text(app, ERIN);
+            app.on_event(key(KeyCode::Enter));
+            app.on_event(key(KeyCode::Esc));
+            hands_off(app);
+            invited(app, ERIN, Err(doubtful(another_identity())));
+            assert!(is_open(app));
+        };
+        tell(&mut app, &mut commands);
+        type_text(&mut app, "the q");
+        assert!(is_open(&app));
+        seen(&mut app);
+        type_text(&mut app, "the q");
+        assert!(is_open(&app));
+        assert!(app.composer.is_empty());
+        app.on_event(key(KeyCode::Enter));
+        assert!(app.modal.is_none());
+        tell(&mut app, &mut commands);
+        seen(&mut app);
+        app.on_event(key(KeyCode::Esc));
+        assert!(app.modal.is_none());
+        tell(&mut app, &mut commands);
+        seen(&mut app);
+        find(&screen(&mut app, &mut terminal), "Enter · Esc close");
+        app.on_event(click(0, 0));
+        assert!(app.modal.is_none());
+        // One that the user opened closes with these too.
+        for close in [' ', 'q'] {
+            app.modal = Some(Modal::Toast(ToastPopup::new("a note")));
+            app.on_event(key(KeyCode::Char(close)));
+            assert!(app.modal.is_none(), "{close:?}");
+        }
+    }
+
     /// One line, and no question: it holds for whoever is let in.
     #[test]
     fn above_the_join_requests_a_line_says_that_the_past_can_be_read() {
