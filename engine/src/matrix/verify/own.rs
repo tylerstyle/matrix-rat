@@ -1210,6 +1210,61 @@ async fn a_recovery_key_without_the_main_key_does_not_verify_this_device() {
     }
 }
 
+/// A recovery key that does not do is answered with what is wrong with it, in the few words its
+/// window has room for on a narrow screen.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_wrong_with_a_recovery_key_is_said_in_plain_words() {
+    let pair = Pair::new(OTHER).await;
+    let kept = SecretStorageKey::new();
+    let keys = pair.other.export_cross_signing_keys().await.unwrap();
+    let main = keys.unwrap().master_key.take().unwrap();
+    let name = SecretName::CrossSigningMasterKey;
+    let locked = kept.encrypt(main.into_bytes(), &name);
+    let unlock = async |typed: &str| {
+        let said = recovery::unlock(&pair.client, &recovery::RecoveryKey::typed(typed)).await;
+        said.unwrap_err()
+    };
+    assert_eq!(
+        unlock(&kept.to_base58()).await,
+        "Your account has no recovery set up."
+    );
+    {
+        let mut home = pair.home.lock().unwrap();
+        let default = json!({ "key": kept.key_id() });
+        home.data
+            .insert("m.secret_storage.default_key".to_owned(), default);
+        let about = serde_json::to_value(kept.event_content()).unwrap();
+        home.data.insert(kept.event_type().to_string(), about);
+        let locked = json!({ "encrypted": { kept.key_id(): locked } });
+        home.data.insert(name.to_string(), locked);
+    }
+    let right = kept.to_base58();
+    let mut mistyped = right.clone();
+    let last = mistyped.pop().unwrap();
+    mistyped.push(if last == 'a' { 'b' } else { 'a' });
+    for no_key in ["EsTc 1234", "correct horse battery staple", "", &mistyped] {
+        assert_eq!(unlock(no_key).await, recovery::NOT_A_KEY, "{no_key}");
+    }
+    let another = SecretStorageKey::new().to_base58();
+    assert_eq!(unlock(&another).await, recovery::WRONG_KEY);
+    // The account has another identity by now, and its recovery still keeps the old one.
+    makes_the_identity(&pair.third, &pair.home).await;
+    assert_eq!(unlock(&right).await, recovery::KEY_OF_OLD_IDENTITY);
+    pair.home.lock().unwrap().down = true;
+    assert_eq!(
+        unlock(&right).await,
+        "Could not unlock your history: the server has a problem; try again later"
+    );
+    for said in [
+        recovery::NOT_A_KEY,
+        recovery::WRONG_KEY,
+        recovery::KEY_OF_OLD_IDENTITY,
+    ] {
+        assert!(crate::text::wrap_at_spaces(said, 30).len() <= 3, "{said}");
+    }
+    pair.verifier.abandon().await;
+}
+
 /// What was looked at once the other person was verified, before anything changed again.
 #[derive(Debug, Clone, Copy)]
 enum Looked {

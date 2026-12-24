@@ -17,8 +17,7 @@ use matrix_sdk::encryption::VerificationState;
 use matrix_sdk::encryption::backups::BackupState;
 use matrix_sdk::encryption::identities::UserIdentity;
 use matrix_sdk::encryption::verification::{
-    CancelInfo, SasState, SasVerification, Verification, VerificationRequest,
-    VerificationRequestState,
+    SasState, SasVerification, Verification, VerificationRequest, VerificationRequestState,
 };
 use matrix_sdk::event_handler::{EventHandlerHandle, RawEvent};
 use matrix_sdk::ruma::api::client::state::get_state_event_for_key;
@@ -1351,12 +1350,8 @@ pub(super) async fn set_up_cross_signing(
     client: &Client,
     password: Option<Secret>,
 ) -> SetUpOutcome {
-    let failed = |err: matrix_sdk::Error| {
-        // Logged here, while the error is still a value: the text for the user can
-        // name the server and the account.
-        tracing::warn!(why = %crate::logsafe::kind(&err), "could not set up cross-signing");
-        SetUpOutcome::Failed(format!("Could not set up encryption: {err}"))
-    };
+    let failed =
+        |err: matrix_sdk::Error| SetUpOutcome::Failed(could_not("set up encryption", &err));
     let Some(user_id) = client.user_id() else {
         return SetUpOutcome::Failed("Not logged in".to_owned());
     };
@@ -1650,12 +1645,9 @@ impl Flow {
         self.last.as_ref().is_some_and(VerifyStage::is_final)
     }
 
-    /// The user is told the error in full; the log only gets its kind.
     fn fail(&mut self, what: &'static str, err: impl std::error::Error + 'static) {
-        tracing::warn!(flow = self.id, why = %crate::logsafe::kind(&err), "verification: could not {what}");
-        let _ = self.events.send(MatrixEvent::ActionFailed(format!(
-            "Could not {what}: {err}"
-        )));
+        let told = could_not(what, &err);
+        let _ = self.events.send(MatrixEvent::ActionFailed(told));
     }
 
     fn set_peer(
@@ -1717,7 +1709,7 @@ impl Flow {
             // popup is closed by then, and nothing more is done.
             None => match rt::timeout(super::requests::STEP, client.create_dm(user_id)).await {
                 Ok(Ok(chat)) => (chat, true),
-                Ok(Err(err)) => return Err(format!("Could not start a chat with them: {err}")),
+                Ok(Err(err)) => return Err(could_not("start a chat with them", &err)),
                 Err(_) => return Err("Starting a chat with them timed out".to_owned()),
             },
         };
@@ -1733,7 +1725,7 @@ impl Flow {
         identity
             .request_verification_with_methods(vec![VerificationMethod::SasV1])
             .await
-            .map_err(|err| format!("Could not send the verification request: {err}"))
+            .map_err(|err| could_not("send the verification request", &err))
     }
 
     /// Waits until `user_id` is in `chat`, inviting them if they are not (`invited`: they
@@ -1775,7 +1767,7 @@ impl Flow {
                 Ok(Ok(_)) => {
                     unless_cancelled(answers, super::invite::invite_alone(chat, user_id))
                         .await?
-                        .map_err(|err| format!("Could not invite them to your chat: {err}"))?;
+                        .map_err(|err| could_not("invite them to your chat", &err))?;
                     invited = true;
                 }
                 // It may answer the next time.
@@ -2081,7 +2073,7 @@ impl Flow {
                 }
             }
             VerificationRequestState::Cancelled(info) => self.show(VerifyStage::Cancelled {
-                reason: cancel_reason(&info, self.said_no),
+                reason: cancel_reason(info.cancel_code(), info.cancelled_by_us(), self.said_no),
             }),
         }
     }
@@ -2165,7 +2157,7 @@ impl Flow {
                 self.finish(client, user, told).await;
             }
             SasState::Cancelled(info) => self.show(VerifyStage::Cancelled {
-                reason: cancel_reason(&info, self.said_no),
+                reason: cancel_reason(info.cancel_code(), info.cancelled_by_us(), self.said_no),
             }),
         }
     }
@@ -2426,7 +2418,7 @@ async fn request_own(client: &Client) -> Result<VerificationRequest, String> {
     let identity = encryption
         .get_user_identity(&user_id)
         .await
-        .map_err(|err| format!("Could not read the encryption store: {err}"))?
+        .map_err(|err| could_not("read the encryption store", &err))?
         .ok_or_else(|| {
             "Your account has no cross-signing keys yet, so there is nothing to verify against"
                 .to_owned()
@@ -2444,7 +2436,7 @@ async fn request_own(client: &Client) -> Result<VerificationRequest, String> {
     identity
         .request_verification_with_methods(vec![VerificationMethod::SasV1])
         .await
-        .map_err(|err| format!("Could not send the request: {err}"))
+        .map_err(|err| could_not("send the request", &err))
 }
 
 /// Sends a verification request to one of the user's devices. Returns it with a name
@@ -2464,7 +2456,7 @@ async fn request_device(
         .encryption()
         .get_device(&user_id, device_id)
         .await
-        .map_err(|err| format!("Could not read the encryption store: {err}"))?
+        .map_err(|err| could_not("read the encryption store", &err))?
         .ok_or_else(|| {
             "That session has no encryption keys (or they are not known here yet), so it \
              cannot be verified"
@@ -2474,7 +2466,7 @@ async fn request_device(
     let request = device
         .request_verification_with_methods(vec![VerificationMethod::SasV1])
         .await
-        .map_err(|err| format!("Could not send the request: {err}"))?;
+        .map_err(|err| could_not("send the request", &err))?;
     Ok((request, label))
 }
 
@@ -2522,7 +2514,7 @@ async fn identity_of(client: &Client, user_id: &UserId) -> Result<UserIdentity, 
     )
     .await
     .map_err(|_| "Looking up that user's encryption keys timed out.".to_owned())?
-    .map_err(|err| format!("Could not fetch that user's encryption keys: {err}"))?
+    .map_err(|err| could_not("fetch that user's encryption keys", &err))?
     .ok_or_else(|| {
         "That user has no encryption keys yet, so there is nothing to verify.".to_owned()
     })
@@ -2638,6 +2630,15 @@ fn device_label(name: Option<&str>, device: &DeviceId) -> String {
     }
 }
 
+/// "Could not …: …" for the user, in words of ours ([`Why::in_words`]). The log gets the kind.
+///
+/// [`Why::in_words`]: crate::logsafe::Why::in_words
+fn could_not(what: &'static str, err: &(dyn std::error::Error + 'static)) -> String {
+    let why = crate::logsafe::kind(err);
+    tracing::warn!(%why, "verification: could not {what}");
+    format!("Could not {what}: {}", why.in_words())
+}
+
 /// Shown when a request is over here because it was answered on another device.
 const ANSWERED_ELSEWHERE: &str = "Another of your devices answered the request";
 
@@ -2654,13 +2655,11 @@ const TWO_AT_ONCE: &str = "There were two requests at the same time, and they en
 
 /// `said_no`: the user ended it here. If it was ended here and not by them, the SDK (0.21) did
 /// that, as it does with two requests at once.
-fn cancel_reason(info: &CancelInfo, said_no: bool) -> String {
+fn cancel_reason(code: &CancelCode, by_us: bool, said_no: bool) -> String {
     #[expect(clippy::wildcard_enum_match_arm, reason = "foreign ruma CancelCode")]
-    match info.cancel_code() {
+    match code {
         CancelCode::Timeout => "Timed out: nobody answered in time".to_owned(),
-        CancelCode::User if !info.cancelled_by_us() => {
-            "The other side cancelled the verification".to_owned()
-        }
+        CancelCode::User if !by_us => "The other side cancelled the verification".to_owned(),
         CancelCode::User if said_no => "You cancelled the verification".to_owned(),
         CancelCode::User => TWO_AT_ONCE.to_owned(),
         CancelCode::MismatchedSas => {
@@ -2669,8 +2668,20 @@ fn cancel_reason(info: &CancelInfo, said_no: bool) -> String {
                 .to_owned()
         }
         CancelCode::Accepted => ANSWERED_ELSEWHERE.to_owned(),
-        // Worded by the SDK, but it ends up on screen: keep it harmless anyway.
-        _ => format!("Cancelled: {}", sanitize_line(info.reason())),
+        CancelCode::KeyMismatch | CancelCode::UserMismatch | CancelCode::MismatchedCommitment => {
+            "The keys of the two sides did not fit together. Nothing was verified; if this \
+             keeps happening, someone may be interfering."
+                .to_owned()
+        }
+        CancelCode::UnknownMethod => {
+            "The other app cannot compare emoji. Nothing was verified.".to_owned()
+        }
+        CancelCode::UnknownTransaction => {
+            "The other side does not know of this verification any more. Verify again.".to_owned()
+        }
+        // What the other app wrote about it, or the SDK, is for programmers.
+        _ => "The two apps did not understand each other. Nothing was verified; verify again."
+            .to_owned(),
     }
 }
 
@@ -2998,6 +3009,42 @@ pub(super) mod tests {
     use super::*;
     use crate::matrix::{MatrixCmd, MatrixHandle, spawn};
     use crate::paths::Paths;
+
+    /// Whatever ended a verification, the user reads why in our own words, and that they
+    /// cancelled it only if they did.
+    #[test]
+    fn why_a_verification_ended_is_said_in_plain_words() {
+        for (code, expected) in [
+            ("m.timeout", "Timed out: nobody answered in time"),
+            ("m.accepted", ANSWERED_ELSEWHERE),
+            ("m.key_mismatch", "someone may be interfering"),
+            ("m.user_mismatch", "someone may be interfering"),
+            ("m.mismatched_commitment", "someone may be interfering"),
+            ("m.mismatched_sas", "The emoji did not match"),
+            ("m.unknown_method", "cannot compare emoji"),
+            (
+                "m.unknown_transaction",
+                "does not know of this verification",
+            ),
+            ("m.unexpected_message", "did not understand each other"),
+            ("m.invalid_message", "did not understand each other"),
+            ("org.example.words", "did not understand each other"),
+        ] {
+            for by_us in [false, true] {
+                let said = cancel_reason(&CancelCode::from(code), by_us, false);
+                assert!(said.contains(expected), "{code}: {said}");
+                assert!(!said.contains("Cancelled:"), "{code}: {said}");
+                assert!(!said.contains("org.example"), "{code}: {said}");
+            }
+        }
+        let user = |by_us, said_no| cancel_reason(&CancelCode::User, by_us, said_no);
+        assert_eq!(user(true, true), "You cancelled the verification");
+        assert_eq!(user(true, false), TWO_AT_ONCE);
+        assert_eq!(
+            user(false, false),
+            "The other side cancelled the verification"
+        );
+    }
 
     /// Whether this device is verified, and recovery's state, keep no waker for the
     /// security watch's turns for other things (each change of anyone's devices), as

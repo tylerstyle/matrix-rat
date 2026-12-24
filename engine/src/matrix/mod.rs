@@ -4489,15 +4489,12 @@ impl Worker {
                         // Can take a while (downloads keys); must not block the loop.
                         let client = client.clone();
                         let events = self.events.clone();
-                        let then = devices.after_recovery(RecoveryKey::typed(&key));
+                        let key = RecoveryKey::typed(&key);
+                        let then = devices.after_recovery(key.clone());
                         while session_tasks.try_join_next().is_some() {}
                         session_tasks.spawn(async move {
                             let recovered = run_guarded_recover(events.clone(), async move {
-                                let recovery = client.encryption().recovery();
-                                match recovery.recover(key.trim()).await {
-                                    Ok(()) => Ok(recovery::recovered(&client).await),
-                                    Err(err) => Err(err.to_string()),
-                                }
+                                recovery::unlock(&client, &key).await
                             })
                             .await;
                             if recovered {

@@ -1567,7 +1567,12 @@ async fn export_keys(
         })
         .await;
     drop(passphrase);
-    let result = result.map_err(|err| format!("Could not export the keys: {err}"));
+    let result = result.map_err(|err| {
+        format!(
+            "Could not export the keys: {}",
+            crate::logsafe::kind(&err).in_words()
+        )
+    });
     let count = count.load(Ordering::Relaxed);
     let target = path.clone();
     // Whatever came of it, the staging folder is cleared away there too (on drop).
@@ -1612,7 +1617,10 @@ fn import_error(err: &RoomKeyImportError) -> String {
         RoomKeyImportError::Io(err) | RoomKeyImportError::Export(KeyExportError::Io(err)) => {
             format!("Could not read the file: {err}")
         }
-        other => format!("Could not import the keys: {other}"),
+        other => format!(
+            "Could not import the keys: {}",
+            crate::logsafe::kind(other).in_words()
+        ),
     }
 }
 

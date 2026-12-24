@@ -16,6 +16,7 @@ use std::path::Path;
 
 use futures::StreamExt;
 use matrix_sdk::encryption::recovery::{Recovery, RecoveryError, RecoveryState};
+use matrix_sdk::encryption::secret_storage::{ImportError, SecretStorageError};
 use matrix_sdk::ruma::api::client::backup::get_latest_backup_info;
 use matrix_sdk::ruma::api::client::discovery::get_authorization_server_metadata::v1::AccountManagementActionData;
 use matrix_sdk::ruma::api::client::keys::get_keys;
@@ -31,7 +32,9 @@ use matrix_sdk::ruma::events::{EventContentFromType, GlobalAccountDataEventType}
 use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{OwnedUserId, UserId};
 use matrix_sdk::{AuthApi, Client};
-use matrix_sdk_base::crypto::secret_storage::{AesHmacSha2EncryptedData, SecretStorageKey};
+use matrix_sdk_base::crypto::secret_storage::{
+    AesHmacSha2EncryptedData, DecodeError, SecretStorageKey,
+};
 use matrix_sdk_base::crypto::store::types::BackupDecryptionKey;
 use matrix_sdk_base::crypto::types::RoomKeyBackupInfo;
 use matrix_sdk_base::crypto::vodozemac::{Ed25519PublicKey, Ed25519SecretKey};
@@ -124,11 +127,13 @@ impl std::fmt::Debug for RecoveryOutcome {
 
 // ----- setting up ---------------------------------------------------------------------
 
-/// Logged here as a kind, while the error is still a value; the text for the user can
-/// name the server and the account.
+/// Logged here as a kind; the user reads it in words of ours ([`Why::in_words`]).
+///
+/// [`Why::in_words`]: crate::logsafe::Why::in_words
 fn failed(what: &str, err: &(dyn std::error::Error + 'static)) -> RecoveryOutcome {
-    tracing::warn!(why = %crate::logsafe::kind(err), "{what}");
-    RecoveryOutcome::Failed(format!("{what}: {err}"))
+    let why = crate::logsafe::kind(err);
+    tracing::warn!(%why, "{what}");
+    RecoveryOutcome::Failed(format!("{what}: {}", why.in_words()))
 }
 
 /// What the recovery key brought this device.
@@ -152,6 +157,73 @@ pub(super) async fn recovered(client: &Client) -> Recovered {
         tracing::info!("the account's recovery holds no main key");
         Recovered::NotTheMainKey
     }
+}
+
+/// Opens the account's recovery with the key, and brings what it keeps to this device.
+pub(super) async fn unlock(client: &Client, key: &RecoveryKey) -> Result<Recovered, String> {
+    let recovery = client.encryption().recovery();
+    match recovery.recover(key.as_str()).await {
+        Ok(()) => Ok(recovered(client).await),
+        Err(err) => Err(not_unlocked(&err)),
+    }
+}
+
+/// The text is no key at all.
+pub(super) const NOT_A_KEY: &str = "That is not a recovery key: characters are missing or wrong.";
+/// A key or a passphrase, and not the account's.
+pub(super) const WRONG_KEY: &str =
+    "That recovery key or passphrase does not fit. Your account may have a newer one.";
+/// It opens the account's recovery, and what that keeps is of an identity before this one.
+pub(super) const KEY_OF_OLD_IDENTITY: &str =
+    "That key is for your account's former identity. Verify this device with another one.";
+const NO_RECOVERY: &str = "Your account has no recovery set up.";
+const DAMAGED_RECOVERY: &str =
+    "Your account's recovery is damaged, or made in a way this app does not know.";
+
+/// Why the recovery key did not do, in words a person can act on. They have to fit into the
+/// three lines its window has for them on a narrow screen.
+fn not_unlocked(err: &RecoveryError) -> String {
+    let why = crate::logsafe::kind(err);
+    tracing::warn!(%why, "the recovery key did not do");
+    let said = match err {
+        RecoveryError::SecretStorage(SecretStorageError::SecretStorageKey(err)) => match err {
+            // A passphrase is only tried where the account has one, and then fails as a key
+            // that does not fit.
+            DecodeError::Prefix(..)
+            | DecodeError::Parity(..)
+            | DecodeError::Base58(_)
+            | DecodeError::Base64(_)
+            | DecodeError::KeyLength(..) => NOT_A_KEY,
+            DecodeError::Mac(_) => WRONG_KEY,
+            DecodeError::MacLength(..)
+            | DecodeError::IvLength(..)
+            | DecodeError::UnsupportedAlgorithm(_)
+            | DecodeError::KdfIterationCount(_) => DAMAGED_RECOVERY,
+        },
+        RecoveryError::SecretStorage(SecretStorageError::ImportError { error, .. }) => {
+            match error {
+                ImportError::MismatchedPublicKeys => KEY_OF_OLD_IDENTITY,
+                ImportError::Sdk(err) => return not_unlocked_for(crate::logsafe::kind(err)),
+                ImportError::Json(_) | ImportError::Key(_) | ImportError::Decryption(_) => {
+                    DAMAGED_RECOVERY
+                }
+            }
+        }
+        RecoveryError::SecretStorage(SecretStorageError::MissingKeyInfo { key_id: None }) => {
+            NO_RECOVERY
+        }
+        RecoveryError::SecretStorage(
+            SecretStorageError::MissingKeyInfo { .. } | SecretStorageError::Json(_),
+        ) => DAMAGED_RECOVERY,
+        RecoveryError::SecretStorage(_)
+        | RecoveryError::Sdk(_)
+        | RecoveryError::BackupExistsOnServer => return not_unlocked_for(why),
+    };
+    said.to_owned()
+}
+
+fn not_unlocked_for(why: crate::logsafe::Why) -> String {
+    format!("Could not unlock your history: {}", why.in_words())
 }
 
 const SET_UP_FAILED: &str = "Could not set up recovery";
