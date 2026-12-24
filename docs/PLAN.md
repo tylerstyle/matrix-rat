@@ -74,7 +74,7 @@ package `matrix-rat-web`, pinned by hash. GitHub mirrors branches and tags only.
 
 ## 3. How it is built
 
-About 434,000 lines of Rust with its tests, in a Cargo workspace since 1.2.0: the package
+About 500,000 lines of Rust with its tests, in a Cargo workspace since 1.2.0: the package
 `matrix-rat` at the root is the terminal app (`src/main.rs`, the command line),
 `matrix-rat-engine` in `engine/` the library with everything else, which also builds for the
 browser, and `matrix-rat-web` in `web/` the browser's page around it. Before, one package: a binary crate up to 1.0.3, in 1.1 a library and the binary (945
@@ -93,8 +93,10 @@ tests and 369 headless browser checks; 2809 and 101 at 1.7.0, with 45 tests of t
 release workflow and 375 headless browser checks; 3528 and 99 at 1.8.0, with 51 tests of the browser build's tools,
 29 of the release workflow, 9 of the fuzz runner, 20 of the typing measurement and 422 headless browser checks
 (13 more around a deliberate crash), and 14 fuzz targets run 30 minutes each before the release;
-@PLANTESTS@;
-besides 14 measurements that are run by hand).
+4152 and 122 at 1.9.0, with 52 tests of the browser build's tools, 29 of the release workflow, 10 of the fuzz
+runner, 20 of the typing measurement and 474 headless browser checks (13 more around a deliberate crash), and 17
+fuzz targets run 30 minutes each before the release;
+besides 16 measurements that are run by hand, 14 at 1.8.0).
 
 **Stack.** `matrix-sdk`, `matrix-sdk-ui` and `matrix-sdk-base` 0.21.0 (0.20.1 in 1.8.0, 0.20.0 up to 1.7.0, 0.19.1 up to 1.0.3),
 and in the browser since 1.5.0 `matrix-sdk-indexeddb` too, all pinned exactly (every

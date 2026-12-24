@@ -88,6 +88,10 @@ used it.
 - **Menus over a picture** cover only what they lie on. Before, the whole picture vanished.
 - **On a narrow screen** the list of your sessions shows names in full and every button, and
   the settings of a room are found in the command palette (`Ctrl-P`) by their names.
+- **With the phone held sideways,** very flat windows keep the lines that matter. Before, "Sign
+  out" or "Accept" could be there without the session or the person it was about. Upright, every
+  button for a room's addresses can be reached now, and the warning before encryption is turned on
+  can be read to its end.
 - **While it starts** you see a start screen in your theme's colours and "Connecting…" instead
   of an empty page. The mouse pointer shows what can be clicked, scrollbars are slimmer, and the
   page keeps clear of camera notches and rounded corners.
@@ -114,7 +118,9 @@ used it.
 - **Verifying somebody you have no chat with yet** got stuck, because matrix-rat asked before they
   had joined the new chat. It now says that they have to accept the invitation first, and asks
   them once they are in. In a chat just made, the other person could also be left without the key
-  to your messages; they get it now.
+  to your messages; they get it now. The other way round, their request showed only as text, with
+  nothing to accept, if it arrived a moment before its key. matrix-rat now asks you as soon as the
+  key is there.
 - **Your recovery key and the browser's password manager** (browser app). If you logged in with a
   password and typed the recovery key next, Chrome could offer to save the key as a password.
   The key has a field of its own now. **If you ever tapped "Save" there, delete that entry in
@@ -129,6 +135,8 @@ used it.
 - **A login being saved is finished** even if you press `Esc` or quit in that moment. Before, it
   could be cut off halfway. The login screen also warns when an address starts with `http://`,
   where others on the network can read your password.
+- **A login stopped with `Esc`** right after the password was sent left a session without keys in
+  your list of sessions. matrix-rat now logs it out again.
 - **New messages after a fresh login** were counted too low on servers like Continuwuity, and
   mentions among them were missing.
 - **Inviting from a device that is not verified** works in encrypted rooms with an open history.
@@ -140,6 +148,8 @@ used it.
   the next message. The README says how to let `Ctrl-Q` through screen.
 - **Reloading the page** opens the room you were in, with what you were writing. Before, it
   opened the topmost room.
+- **While you search in a room,** a phone's menu button, `Ctrl-P` and `F2` open the command palette
+  and the settings. They did nothing before.
 - **A second browser tab** taking over no longer leaves a false crash note behind.
 
 ## Good to know
@@ -151,8 +161,13 @@ used it.
 - **Not yet:** calls.
 - **Limits for GIFs:** on phones up to 4 MiB each, in desktop browsers 10 MiB, in the terminal
   20 MiB. In terminals such as WezTerm, and inside tmux, zellij or screen, they stand still.
-- **Size of the browser app:** @SIZE@
-- **Testing:** @TESTS@
+- **Size of the browser app:** the first visit loads 5.17 MiB (4.91 MiB with 1.8.0), or 7.38 MiB
+  from a server that compresses on the fly (6.97 MiB). Later visits start from the browser's
+  cache.
+- **Testing:** 4,152 unit tests, 122 tests against a real homeserver (all of them on Continuwuity
+  and on Tuwunel), 474 checks in a headless browser and 13 more around a deliberate crash, and
+  17 fuzz targets run for 30 minutes each. What they found is fixed. Two rounds on an Android
+  phone found most of the small things listed above.
 
 ## For packagers and server operators
 
