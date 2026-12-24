@@ -12,9 +12,10 @@
 # Each target is a run of fuzz/run.sh with --keep-going, which puts what is new into
 # fuzz/regressions/<target>/ and keeps its logs in fuzz/work/. At the end comes a line
 # for each target and the list of what was found.
-# The exit status is that of run.sh: 1 when anything new was found, 3 when the build failed
-# or a run failed without a case that shows why, 2 for a usage error, 0 for a quiet night. Stopped by a
-# signal, it stops its runs and ends with 130 or 143.
+#
+# The exit status is that of run.sh: 0 for a quiet night, 1 when anything new was found,
+# 2 for a usage error, 3 when the build failed or a run failed without a case that shows
+# why. Stopped by a signal, it stops its runs and ends with 130 or 143.
 set -euo pipefail
 
 usage() {
