@@ -40,7 +40,7 @@ use crate::matrix::crypto_handle::tests::{
     FLOW, Side, Two, client_at, ours_at, room, session, them, them_on, up_to_the_emoji_with,
 };
 use crate::matrix::identity::{
-    Identities, IdentityCmd, IdentityEvent, OWN_REPLACED, Watch as IdentityWatch,
+    Identities, IdentityCmd, IdentityEvent, OWN_REPLACED, Watch as IdentityWatch, kept,
 };
 use crate::matrix::invite::tests::encryption;
 use crate::matrix::people::{self, UserVerifyStatus};
@@ -396,6 +396,25 @@ impl Pair {
         self.home.lock().unwrap().sign(&signed);
     }
 
+    /// The keys of the other person `theirs`, signed by the other device, which has the
+    /// identity. (Ours sees nothing of it yet.)
+    async fn the_other_signs(&self, theirs: Value) -> Value {
+        let them = room_with().1;
+        self.home.lock().unwrap().them = theirs;
+        let (id, _) = self.other.query_keys_for_users([me(), them]);
+        self.other
+            .mark_request_as_sent(&id, AnyIncomingResponse::KeysQuery(&self.keys()))
+            .await
+            .unwrap();
+        let identity = self.other.get_identity(them, None).await.unwrap();
+        let identity = identity.and_then(|identity| identity.other()).unwrap();
+        let signed = identity.verify().await.unwrap();
+        let signed = serde_json::to_value(&signed.signed_keys).unwrap();
+        let mut home = self.home.lock().unwrap();
+        home.sign_them(&signed);
+        std::mem::take(&mut home.them)
+    }
+
     /// The other device's `request` goes to ours, with the next sync.
     async fn sends(&self, request: &ToDeviceRequest) {
         for devices in request.messages.values() {
@@ -532,6 +551,26 @@ impl Pair {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         panic!("the own identity never got there: {:?}", self.status);
+    }
+
+    /// This device verifies the account's own identity, whichever that is now.
+    async fn knows_our_own(&mut self) {
+        let own = self.client.encryption().get_user_identity(me()).await;
+        own.unwrap().unwrap().verify().await.unwrap();
+        self.until_own(true).await;
+    }
+
+    /// Until `people` have so many members of the chat still to look at.
+    async fn looks_at(&mut self, people: &Identities, wanted: usize) {
+        let chat = self.client.get_room(room_with().0).unwrap();
+        for _ in 0..200 {
+            if people.still_to_look_at(&chat).await == wanted {
+                return;
+            }
+            self.round().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("never {wanted} to look at");
     }
 
     /// The other person, with `keys`: in a chat with us, their keys known here.
@@ -2065,28 +2104,13 @@ async fn the_members_of_a_room_are_looked_at_once() {
     let (tx, mut warnings) = crate::matrix::matrix_event_channel();
     let mut people = Identities::new(pair.client.clone(), tx);
     assert_eq!(people.still_to_look_at(&chat).await, 0, "not verified");
-    let knows_our_own = async |pair: &mut Pair| {
-        let own = pair.client.encryption().get_user_identity(me()).await;
-        own.unwrap().unwrap().verify().await.unwrap();
-        pair.until_own(true).await;
-    };
-    knows_our_own(&mut pair).await;
+    pair.knows_our_own().await;
     let everybody = people.still_to_look_at(&chat).await;
     assert!(everybody > 0);
 
     people.handle(watch());
     pair.warned(&mut warnings, None).await;
-    let looks_at = async |pair: &mut Pair, people: &Identities, wanted: usize| {
-        for _ in 0..200 {
-            if people.still_to_look_at(&chat).await == wanted {
-                return;
-            }
-            pair.round().await;
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        panic!("never {wanted} to look at");
-    };
-    looks_at(&mut pair, &people, 0).await;
+    pair.looks_at(&people, 0).await;
     people.handle(IdentityCmd::Watch(None));
     for _ in 0..5 {
         pair.round().await;
@@ -2101,10 +2125,76 @@ async fn the_members_of_a_room_are_looked_at_once() {
         0,
         "not verified again"
     );
-    knows_our_own(&mut pair).await;
-    looks_at(&mut pair, &people, everybody).await;
+    pair.knows_our_own().await;
+    pair.looks_at(&people, everybody).await;
     people.stop();
     pair.verifier.abandon().await;
+}
+
+/// Our own identity is another one for a while, and then the one from before again. Somebody
+/// changed theirs meanwhile, and another device of ours had verified the new one, too: that is
+/// what counts from then on. So when our own is replaced once more, theirs is not said to have
+/// changed. `open`: a room with them is, all the time.
+async fn changes_while_our_own_identity_is_another(open: bool) {
+    let mut pair = Pair::new(OTHER).await;
+    let first = pair.the_other_signs(them().await.published()).await;
+    let second = pair.the_other_signs(them().await.published()).await;
+    pair.behind = true;
+    pair.knows_them(first).await;
+    pair.knows_our_own().await;
+    assert!(pair.they_are_looked_up().await.is_verified());
+    let (tx, mut warnings) = crate::matrix::matrix_event_channel();
+    let mut people = Identities::new(pair.client.clone(), tx);
+    people.handle(watch());
+    pair.warned(&mut warnings, None).await;
+    pair.looks_at(&people, 0).await;
+    if !open {
+        people.handle(IdentityCmd::Watch(None));
+    }
+
+    let ours = pair.home.lock().unwrap().identity.clone();
+    makes_the_identity(&pair.third, &pair.home).await;
+    let another = pair.home.lock().unwrap().identity.clone();
+    pair.until_own(false).await;
+    pair.until("nobody counts as looked at", |_| people.looked_at() == 0)
+        .await;
+    pair.home.lock().unwrap().them = second;
+    assert!(!pair.they_are_looked_up().await.is_verified());
+    if open {
+        pair.warned(&mut warnings, Some(Warning::VerifiedChanged))
+            .await;
+    }
+
+    pair.home.lock().unwrap().identity = ours;
+    let keys = pair.client.encryption();
+    keys.request_user_identity(me()).await.unwrap();
+    pair.knows_our_own().await;
+    assert!(pair.they_are_looked_up().await.is_verified());
+    if !open {
+        people.handle(watch());
+    }
+    pair.warned(&mut warnings, None).await;
+    let began = std::time::Instant::now();
+    while !kept(&pair.client, room_with().1).await {
+        assert!(began.elapsed() < Duration::from_secs(20), "not looked at");
+        pair.round().await;
+    }
+
+    pair.home.lock().unwrap().identity = another;
+    pair.until_own(false).await;
+    pair.warned(&mut warnings, Some(Warning::Lapsed)).await;
+    people.stop();
+    pair.verifier.abandon().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_person_who_changed_while_our_own_was_another_is_looked_at_again_in_an_open_room() {
+    changes_while_our_own_identity_is_another(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_person_who_changed_while_our_own_was_another_is_looked_at_again_when_a_room_opens() {
+    changes_while_our_own_identity_is_another(false).await;
 }
 
 /// They are verified while no room is watched, after they were looked at in one: what was
