@@ -79,15 +79,16 @@ impl App {
     }
 
     /// A button of the verification popup, clicked or chosen with Enter. It only counts
-    /// if the popup shows it right now, and (but for Close) not in the first moment
-    /// after the buttons appeared or changed.
+    /// if the popup shows it right now, and not in the first moment after the buttons appeared
+    /// or changed. (Close does then, too, but not where a field was a moment ago.)
     pub(super) fn verify_button(&mut self, button: Button) {
         let allowed = match (&self.modal, button) {
             // From the status line.
             (_, Button::Show) => true,
             (Some(Modal::Verify(popup)), _) => {
                 popup.buttons(&self.verify).contains(&button)
-                    && (button == Button::Close || popup.armed())
+                    && (popup.armed()
+                        || button == Button::Close && popup.kind.in_place_of_a_field().is_none())
             }
             _ => false,
         };
@@ -231,6 +232,14 @@ impl App {
         let Some(Modal::Verify(popup)) = &mut self.modal else {
             return;
         };
+        if popup.kind.in_place_of_a_field().is_some()
+            && (matches!(
+                code,
+                KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Delete
+            ) || code == KeyCode::Enter && !popup.armed())
+        {
+            return popup.still_typed();
+        }
         let state = &self.verify;
         let typing = popup.field_focused && popup.has_field(state);
         #[expect(
@@ -288,6 +297,10 @@ impl App {
 
     pub(super) fn on_verify_paste(&mut self, text: &str) {
         if let Some(Modal::Verify(popup)) = &mut self.modal
+            && popup.kind.in_place_of_a_field().is_some()
+        {
+            popup.still_typed();
+        } else if let Some(Modal::Verify(popup)) = &mut self.modal
             && popup.field_focused
             && popup.has_field(&self.verify)
             && let Some(password) = &mut popup.password
@@ -376,17 +389,20 @@ impl App {
         {
             self.show_toast("This device is now verified");
         }
-        // Verifying brought the keys; the recovery prompt has nothing left to do.
+        // Verifying brought the keys, or another app set encryption up: nothing is left to type.
+        // The window stays until the user closes it, and says so in place of its field; what was
+        // typed is wiped with the field. Closed here, it would leave what is still being typed to
+        // whatever is behind it.
         if security.recovery == RecoveryStatus::Ready
             && matches!(&self.modal, Some(Modal::Recovery(form)) if !form.busy)
         {
-            self.modal = None;
+            self.open_modal(Modal::Verify(VerifyPopup::keys_here()));
         }
         if security.identity == Identity::Present
             && !self.verify.setting_up
             && matches!(&self.modal, Some(Modal::Verify(popup)) if popup.kind == PopupKind::SetUp)
         {
-            self.modal = None;
+            self.open_modal(Modal::Verify(VerifyPopup::set_up_elsewhere()));
         }
         // The keys came, or the new identity is verified: what is left to show is the status.
         if let Some(Modal::Verify(popup)) = &mut self.modal
@@ -498,7 +514,7 @@ mod tests {
     use crate::action::Action;
     use crate::matrix::{MatrixEvent, MatrixHandle, SasEmoji};
     use crate::ui;
-    use crate::verify::{GUARD, KEYS_GRACE, TYPING_PAUSE};
+    use crate::verify::{GUARD, KEYS_GRACE, KEYS_HERE, TYPING_PAUSE};
 
     fn key(code: KeyCode) -> InputEvent {
         InputEvent::Key(KeyEvent::new(code, KeyModifiers::NONE))
@@ -513,11 +529,9 @@ mod tests {
         })
     }
 
-    fn connected() -> (
-        App,
-        Terminal<TestBackend>,
-        tokio::sync::mpsc::UnboundedReceiver<MatrixCmd>,
-    ) {
+    type Commands = tokio::sync::mpsc::UnboundedReceiver<MatrixCmd>;
+
+    fn connected() -> (App, Terminal<TestBackend>, Commands) {
         let mut app = App::demo();
         let (handle, commands) = MatrixHandle::for_test();
         app.matrix = Some(handle);
@@ -1563,14 +1577,109 @@ mod tests {
             }
         }
         redraw(&mut app, &mut terminal);
-        // Recovery done by verifying: a reopened recovery prompt closes by itself.
+        // Recovery done by verifying: a reopened recovery prompt says so.
         app.modal = Some(Modal::Recovery(RecoveryForm::default()));
         app.on_matrix(MatrixEvent::Security(Security {
             device: DeviceTrust::Verified,
             recovery: RecoveryStatus::Ready,
             ..unverified()
         }));
-        assert!(app.modal.is_none());
+        assert_eq!(popup_kind(&app), Some(PopupKind::KeysHere));
+    }
+
+    /// Types `text`, a key at a time.
+    fn type_in(app: &mut App, text: &str) {
+        for c in text.chars() {
+            app.on_event(key(KeyCode::Char(c)));
+        }
+    }
+
+    /// Nothing that was typed or pasted is anywhere but in the window it was meant for: the
+    /// message box is empty, nothing went out, and no screen shows it.
+    fn nothing_went_out(app: &App, commands: &mut Commands, screen: &str) {
+        assert_eq!(app.composer.text(), "");
+        assert_eq!(drain(commands), Vec::<String>::new());
+        assert!(
+            !screen.contains("staple") && !screen.contains("horse"),
+            "{screen}"
+        );
+    }
+
+    /// The recovery key is being typed as this device gets its keys after all (the other device
+    /// sent them late): the window stays, says so, and takes nothing more.
+    #[test]
+    fn a_window_with_a_recovery_key_in_it_stays_until_the_user_closes_it() {
+        let (mut app, mut terminal, mut commands) = connected();
+        app.on_matrix(MatrixEvent::Security(without_keys()));
+        // From the status line to the window that asks for the key.
+        let screen = redraw(&mut app, &mut terminal);
+        let (col, row) = find(&screen, "keys missing");
+        app.on_event(click(col + 2, row));
+        let screen = redraw(&mut app, &mut terminal);
+        let (col, row) = find(&screen, " Enter recovery key ");
+        wait_guard(&mut app);
+        app.on_event(click(col + 2, row));
+        assert!(matches!(app.modal, Some(Modal::Recovery(_))));
+        type_in(&mut app, "correct horse ");
+        app.on_matrix(MatrixEvent::Security(Security {
+            signing_keys: true,
+            master_key: true,
+            recovery: RecoveryStatus::Ready,
+            ..without_keys()
+        }));
+        app.on_matrix(MatrixEvent::Recovery(RecoveryStatus::Ready));
+        // The rest of it, and the Enter after it.
+        type_in(&mut app, "battery staple");
+        app.on_event(key(KeyCode::Enter));
+        let screen = redraw(&mut app, &mut terminal);
+        nothing_went_out(&app, &mut commands, &screen);
+        find(&screen, KEYS_HERE);
+        // Pasted a moment too late, with an Enter of its own.
+        wait_guard(&mut app);
+        app.on_event(InputEvent::Paste("correct horse battery staple\n".into()));
+        app.on_event(key(KeyCode::Enter));
+        let screen = redraw(&mut app, &mut terminal);
+        nothing_went_out(&app, &mut commands, &screen);
+        find(&screen, KEYS_HERE);
+        // Read, and closed.
+        wait_guard(&mut app);
+        app.on_event(key(KeyCode::Enter));
+        assert!(app.modal.is_none(), "{:?}", app.modal);
+        nothing_went_out(&app, &mut commands, "");
+    }
+
+    /// The account password is being typed as another app sets up encryption: the same.
+    #[test]
+    fn a_window_with_the_account_password_in_it_stays_until_the_user_closes_it() {
+        let (mut app, mut terminal, mut commands) = connected();
+        app.on_matrix(MatrixEvent::Security(Security {
+            identity: Identity::Missing,
+            ..unverified()
+        }));
+        app.perform(Action::StartVerification);
+        app.on_matrix(MatrixEvent::CrossSigningSetUp(
+            SetUpOutcome::NeedsPassword { rejected: false },
+        ));
+        type_in(&mut app, "correct-horse");
+        app.on_matrix(MatrixEvent::Security(unverified()));
+        type_in(&mut app, "-battery-staple");
+        app.on_event(key(KeyCode::Enter));
+        let screen = redraw(&mut app, &mut terminal);
+        nothing_went_out(&app, &mut commands, &screen);
+        find(
+            &screen,
+            "Another app has set up encryption for your account",
+        );
+        find(&screen, "Verify this device with it.");
+        assert!(!screen.contains("Password"), "{screen}");
+        // A click where "Set up" was a moment ago presses nothing either.
+        let (col, row) = find(&screen, " Close ");
+        app.on_event(click(col + 1, row));
+        assert!(matches!(app.modal, Some(Modal::Verify(_))));
+        wait_guard(&mut app);
+        app.on_event(click(col + 1, row));
+        assert!(app.modal.is_none(), "{:?}", app.modal);
+        nothing_went_out(&app, &mut commands, "");
     }
 
     /// Found on a phone held sideways, where a window has three rows: "Accept" and "Decline"

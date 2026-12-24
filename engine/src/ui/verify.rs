@@ -81,6 +81,9 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup_state: &mut Veri
         PopupKind::Status => status_body(state),
         PopupKind::KeysMissing => keys_missing_body(state, popup_state.buttons(state)),
         PopupKind::Replaced => replaced_body(popup_state.buttons(state)),
+        // The titles of the windows they take the place of.
+        PopupKind::SetUpElsewhere => in_place_body("Set up encryption", popup_state.kind),
+        PopupKind::KeysHere => in_place_body("Unlock encrypted history", popup_state.kind),
         PopupKind::Flow => match &state.flow {
             Some(flow) => flow_body(flow, state, popup_state.buttons(state)),
             None => (
@@ -362,6 +365,16 @@ fn set_up_body(state: &VerifyState, popup: &VerifyPopup) -> (String, &'static st
         "Set up encryption".to_owned(),
         "Tab move · Enter choose · Esc close",
         rows,
+    )
+}
+
+/// Why there is nothing to type any more in the window called `title`.
+fn in_place_body(title: &str, kind: PopupKind) -> (String, &'static str, Vec<Row>) {
+    let words = kind.in_place_of_a_field().unwrap_or_default();
+    (
+        title.to_owned(),
+        "Enter or Esc close",
+        vec![Row::Text(words.to_owned(), Role::Text)],
     )
 }
 

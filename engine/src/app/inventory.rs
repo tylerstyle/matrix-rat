@@ -2694,6 +2694,18 @@ fn extra_sweep_fixtures() -> Vec<Fixture> {
             backdrop_ignored: true,
         },
         Fixture {
+            name: "extra: verify in place of the password",
+            setup: |app| app.modal = Some(Modal::Verify(VerifyPopup::set_up_elsewhere())),
+            has_esc_footer: true,
+            backdrop_ignored: true,
+        },
+        Fixture {
+            name: "extra: verify in place of the recovery key",
+            setup: |app| app.modal = Some(Modal::Verify(VerifyPopup::keys_here())),
+            has_esc_footer: true,
+            backdrop_ignored: true,
+        },
+        Fixture {
             name: "extra: sessions sign out password",
             setup: |app| {
                 app.modal = Some(Modal::Sessions(Box::new(SessionsPopup {

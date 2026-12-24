@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use crate::lineedit::LineEdit;
 use crate::matrix::{
-    BackupStatus, DeviceTrust, Identity, RecoveryStatus, Security, THIS_DEVICE_FIRST, VerifyStage,
-    VerifyUpdate,
+    BackupStatus, DeviceTrust, Identity, RecoveryStatus, SET_UP_ELSEWHERE, Security,
+    THIS_DEVICE_FIRST, VerifyStage, VerifyUpdate,
 };
 use crate::time::Instant;
 
@@ -460,6 +460,25 @@ pub enum PopupKind {
     /// The account's identity is another one than this device had verified: what that
     /// means, before anything is verified.
     Replaced,
+    /// In place of the offer to set encryption up, once another app has done it.
+    SetUpElsewhere,
+    /// In place of the question for the recovery key, once this device has its keys.
+    KeysHere,
+}
+
+/// Said in place of the question for the recovery key, once this device has its keys.
+pub const KEYS_HERE: &str = "This device has its keys now: no recovery key is needed.";
+
+impl PopupKind {
+    /// What stands where a field was, when there is nothing left to type in it. What is still
+    /// being typed for that field presses nothing here ([`VerifyPopup::still_typed`]).
+    pub fn in_place_of_a_field(self) -> Option<&'static str> {
+        match self {
+            Self::SetUpElsewhere => Some(SET_UP_ELSEWHERE),
+            Self::KeysHere => Some(KEYS_HERE),
+            Self::Flow | Self::SetUp | Self::Status | Self::KeysMissing | Self::Replaced => None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -536,6 +555,20 @@ impl VerifyPopup {
         Self::new(PopupKind::Replaced)
     }
 
+    pub fn set_up_elsewhere() -> Self {
+        Self::new(PopupKind::SetUpElsewhere)
+    }
+
+    pub fn keys_here() -> Self {
+        Self::new(PopupKind::KeysHere)
+    }
+
+    /// Something was typed that was meant for the field that was here: the button counts only
+    /// after a pause.
+    pub fn still_typed(&mut self) {
+        self.armed_at = Instant::now();
+    }
+
     /// The buttons changed: start the guard time again and forget the focus. The words are
     /// others, too: they begin at the top.
     pub fn rearm(&mut self) {
@@ -560,7 +593,7 @@ impl VerifyPopup {
         match self.kind {
             PopupKind::SetUp if state.setting_up => &[],
             PopupKind::SetUp => &[B::SetUp, B::Close],
-            PopupKind::Status => &[B::Close],
+            PopupKind::Status | PopupKind::SetUpElsewhere | PopupKind::KeysHere => &[B::Close],
             PopupKind::KeysMissing | PopupKind::Replaced => {
                 fix_buttons(&state.security.unwrap_or_default())
             }
