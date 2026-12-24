@@ -6546,6 +6546,7 @@ impl App {
             Action::MessageDetails => self.open_message_details(),
             Action::Doctor => self.open_doctor(),
             Action::ShowCrashNote => self.open_crash_note(),
+            Action::ReadNotice => self.read_notice(),
             Action::RestartWorker => self.request_worker_restart(),
             Action::ApplyUpdate => self.apply_update(),
             Action::OpenCall => self.open_call(),
@@ -17266,6 +17267,7 @@ mod tests {
             (Action::ForwardMessage, true),
             (Action::Doctor, false),
             (Action::ShowCrashNote, false),
+            (Action::ReadNotice, false),
             (Action::ArchiveRoom, false),
             (Action::OpenGallery, false),
         ] {

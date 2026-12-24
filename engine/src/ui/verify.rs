@@ -686,20 +686,19 @@ pub(super) fn status_notice(state: &VerifyState, modal: &Option<Modal>) -> Optio
     })
 }
 
-/// Adds the encryption hint to the status line, if there is one: a request waiting
-/// behind another popup, an identity of the account that this device had not verified, an
+/// Adds `notice` to the status line, if there is one: something to read that waits, or what
+/// [`status_notice`] says, a request waiting behind another popup, an identity of the account that this device had not verified, an
 /// unverified device, a verified one without the signing keys, or an account without
 /// cross-signing.
 /// `area` is the free part of the status line.
-pub fn status_hint(
-    state: &VerifyState,
-    modal: &Option<Modal>,
+pub(super) fn status_hint(
+    notice: Option<StatusNotice>,
     theme: &Theme,
     hits: &mut HitMap,
     area: Rect,
     spans: &mut Vec<Span<'static>>,
 ) {
-    let Some(notice) = status_notice(state, modal) else {
+    let Some(notice) = notice else {
         return;
     };
     let start = area.x + spans.iter().map(|s| width(&s.content) as u16).sum::<u16>();

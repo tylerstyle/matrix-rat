@@ -2783,11 +2783,26 @@ impl App {
         self.dirty = true;
     }
 
-    /// [`Self::open_note`] at the next moment that suits. While the user is typing, the window
-    /// would take their keys, and while another one is open, its place: so this is a toast
-    /// then, and the window comes after it.
+    /// Something that has to be read waits, and could be read now: the status line says so, and
+    /// opens it ([`Action::ReadNotice`]).
+    pub(crate) fn notice_waits(&self) -> bool {
+        !self.tell_later.is_empty() && self.nothing_open()
+    }
+
+    /// The user wants to read what waits, whatever is typed: that stays where it is.
+    pub(super) fn read_notice(&mut self) {
+        if self.nothing_open()
+            && let Some(text) = self.tell_later.pop_front()
+        {
+            self.open_modal(Modal::Toast(ToastPopup::new(text)));
+        }
+    }
+
+    /// [`Self::open_note`] at the next moment that suits. Over something that is typed the
+    /// window would take the next keys, and while another one is open, its place: so this is a
+    /// toast then, the status line announces it, and the window comes after it.
     fn tell_until_read(&mut self, text: &str) {
-        if self.nothing_open() && !self.verify.typing() {
+        if self.nothing_open() && !self.verify.typing() && !self.something_typed() {
             self.open_note(text);
             return;
         }
@@ -2806,6 +2821,7 @@ impl App {
     pub(super) fn tell_later_tick(&mut self) {
         if !self.tell_later.is_empty()
             && !self.verify.typing()
+            && !self.something_typed()
             && self.nothing_open()
             && let Some(text) = self.tell_later.pop_front()
         {
@@ -5964,6 +5980,77 @@ mod tests {
             panic!("nothing is told: {:?}", app.modal)
         };
         assert_eq!(told.text.matches(ERIN).count(), 1, "{}", told.text);
+    }
+
+    /// Whoever pauses in the middle of a message goes on with it: the window comes once it is
+    /// sent, or when the user asks for it, and then the message stays.
+    #[test]
+    fn what_has_to_be_read_waits_until_the_message_is_sent_or_the_user_opens_it() {
+        #[derive(Debug, PartialEq)]
+        enum Way {
+            Sent,
+            Click,
+            Keys,
+        }
+        for way in [Way::Sent, Way::Click, Way::Keys] {
+            let (mut app, _, mut commands) = connected();
+            let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            inviting(&mut app, &mut commands, PastMessages::Shareable);
+            type_text(&mut app, ERIN);
+            app.on_event(key(KeyCode::Enter));
+            app.on_event(key(KeyCode::Esc));
+            assert!(app.modal.is_none());
+            app.focus = crate::app::Pane::Composer;
+            type_text(&mut app, "shall we meet at ");
+            hands_off(&mut app);
+            invited(&mut app, ERIN, Ok(PastShared::Changed));
+            app.on_tick();
+            assert!(app.modal.is_none(), "{:?}", app.modal);
+            assert!(toast(&app).starts_with(ERIN), "{}", toast(&app));
+            // The note is over, and the window still waits: it is announced.
+            app.toast = None;
+            app.on_tick();
+            assert!(app.modal.is_none(), "{:?}", app.modal);
+            let text = screen(&mut app, &mut terminal);
+            find(&text, "◆ read notice");
+            type_text(&mut app, "eight?");
+            assert_eq!(app.composer.text(), "shall we meet at eight?");
+            match way {
+                Way::Sent => {
+                    app.on_event(key(KeyCode::Enter));
+                    assert!(app.composer.is_empty());
+                    app.on_tick();
+                    assert!(app.modal.is_none(), "still typing");
+                    hands_off(&mut app);
+                    app.on_tick();
+                }
+                Way::Click => {
+                    let (col, row) = find(&text, "read notice");
+                    app.on_event(click(col + 1, row));
+                }
+                Way::Keys => {
+                    app.on_event(InputEvent::Key(KeyEvent::new(
+                        KeyCode::Char('p'),
+                        KeyModifiers::CONTROL,
+                    )));
+                    type_text(&mut app, "waiting notice");
+                    app.on_event(key(KeyCode::Enter));
+                }
+            }
+            let Some(Modal::Toast(told)) = &app.modal else {
+                panic!("{way:?}: nothing is told: {:?}", app.modal)
+            };
+            assert!(told.text.starts_with(ERIN));
+            seen(&mut app);
+            app.on_event(key(KeyCode::Esc));
+            assert!(app.modal.is_none());
+            // Once, and the message is still there.
+            let text = screen(&mut app, &mut terminal);
+            assert!(!text.contains("read notice"), "{text}");
+            if way != Way::Sent {
+                assert_eq!(app.composer.text(), "shall we meet at eight?");
+            }
+        }
     }
 
     /// The worker could not find out: that is what is said, wherever it is said.
