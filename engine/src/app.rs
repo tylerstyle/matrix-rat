@@ -6764,9 +6764,15 @@ impl App {
             }
             // The key was meant for the window before it.
             Some(Modal::Toast(popup)) if popup.just_opened() => {}
-            Some(Modal::Recovery(_)) => {
+            Some(Modal::Recovery(form)) => {
+                // Closed while the key is at work, that goes on, and its end is told.
+                let under_way = form.busy;
                 self.modal = None;
-                self.show_toast("Encrypted history stays locked until you enter the key");
+                self.show_toast(if under_way {
+                    "Still unlocking your encrypted history: you will be told how it went"
+                } else {
+                    "Encrypted history stays locked until you enter the key"
+                });
                 self.maybe_open_startup_target();
             }
             Some(Modal::Settings(menu)) if menu.editing.is_some() => {
@@ -12205,6 +12211,39 @@ mod tests {
         assert!(app.modal.is_none());
         pause_typing(&mut app);
         assert!(app.modal.is_none(), "{:?}", app.modal);
+    }
+
+    /// The worker can be a while at it (it sees to it that this device is signed): the window
+    /// can be closed and the app quit meanwhile, and what came of the key is told all the same.
+    #[test]
+    fn the_recovery_key_popup_can_be_closed_while_the_key_is_at_work() {
+        for (result, told) in [
+            (Ok(Recovered::All), "Encrypted history unlocked"),
+            (Err("bad key".to_owned()), "Recovery failed: bad key"),
+        ] {
+            let (mut app, mut terminal, mut commands) = connected();
+            app.on_matrix(MatrixEvent::Recovery(RecoveryStatus::NeedsKey));
+            app.open_modal(Modal::Recovery(RecoveryForm::default()));
+            type_text(&mut app, "EsTc 1234");
+            app.on_event(key(KeyCode::Enter));
+            assert!(matches!(&app.modal, Some(Modal::Recovery(form)) if form.busy));
+            drain(&mut commands);
+            app.on_event(key(KeyCode::Esc));
+            assert!(app.modal.is_none(), "{:?}", app.modal);
+            redraw(&mut app, &mut terminal);
+            find(&terminal, "Still unlocking your encrypted history");
+            app.on_matrix(MatrixEvent::RecoverResult(result));
+            assert!(app.modal.is_none(), "{:?}", app.modal);
+            redraw(&mut app, &mut terminal);
+            find(&terminal, told);
+        }
+        // Quitting from the window itself.
+        let (mut app, _terminal, _commands) = connected();
+        app.open_modal(Modal::Recovery(RecoveryForm::default()));
+        type_text(&mut app, "EsTc 1234");
+        app.on_event(key(KeyCode::Enter));
+        app.on_event(key_mod(KeyCode::Char('q'), KeyModifiers::CONTROL));
+        assert!(app.should_quit);
     }
 
     /// The names of the commands sent, without what they are about.

@@ -147,8 +147,119 @@ pub enum Recovered {
     NotTheMainKey,
 }
 
-/// To be asked once the recovery key was accepted.
+/// How long before each try to get this device signed, once the recovery key was accepted
+/// or a session has started. The first sync, with which its own keys go up, is under way or
+/// done by then.
+const SIGN_PAUSES: [Duration; 4] = [
+    Duration::ZERO,
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+];
+
+/// All of these together, also when the server does not answer.
+const SIGN_TIME: Duration = Duration::from_secs(15);
+
+/// Whether this device is signed by the account's identity, as other people see it. Where
+/// it is not, but holds the self-signing key, it is signed now: one try after each of
+/// `pauses`, all within `limit`. Costs nothing on a device that is signed, or cannot sign.
+///
+/// `Recovery::recover` signs this device too, but takes no notice of what the server says
+/// to that (matrix-sdk 0.21, `SecretStore::import_secrets`). A server that does not have
+/// this device's keys yet has nothing to put the signature on, and drops it. They go up
+/// with the first sync; a recovery key that is entered next to it can be faster. The SDK does
+/// not make the signature again by itself then.
+pub(super) async fn signed_here(client: &Client, pauses: &[Duration], limit: Duration) -> bool {
+    let encryption = client.encryption();
+    let Some(user) = client.user_id() else {
+        return false;
+    };
+    let signed = async || {
+        matches!(
+            encryption.get_own_device().await,
+            Ok(Some(device)) if device.is_cross_signed_by_owner()
+        )
+    };
+    // What the server has of this account's keys goes into the store. The SDK lets go of the
+    // signing keys here that are not those of the account's identity then.
+    let ask = async || {
+        let asked = encryption.request_user_identity(user).await;
+        if let Err(err) = &asked {
+            tracing::warn!(why = %crate::logsafe::kind(err), "could not fetch our own keys");
+        }
+        asked.is_ok()
+    };
+    let can_sign = async || {
+        let status = encryption.cross_signing_status().await;
+        status.is_some_and(|status| status.has_self_signing)
+    };
+    if signed().await {
+        return true;
+    }
+    let work = async {
+        let mut out = false;
+        for pause in pauses {
+            rt::sleep(*pause).await;
+            if !can_sign().await {
+                return false;
+            }
+            // An identity that was made here and is not on the server signs nothing yet.
+            if !out {
+                match on_server(client, user).await {
+                    Ok(OnServer::Nothing) => return false,
+                    Ok(OnServer::Ours | OnServer::Another) => out = true,
+                    Err(err) => {
+                        tracing::warn!(why = %crate::logsafe::kind(&err), "could not look for the account's identity");
+                        continue;
+                    }
+                }
+            }
+            // First whether it is only the news that is missing: an answer that was asked
+            // for before the signature was there can come in after it. And nothing is signed
+            // while it is not known which identity the account has now.
+            if !ask().await {
+                continue;
+            }
+            if signed().await {
+                return true;
+            }
+            if !can_sign().await {
+                return false;
+            }
+            let Ok(Some(device)) = encryption.get_own_device().await else {
+                continue;
+            };
+            if device.verify().await.is_err() {
+                tracing::warn!("could not sign this device");
+                continue;
+            }
+            if ask().await && signed().await {
+                return true;
+            }
+        }
+        false
+    };
+    rt::timeout(limit, work).await.unwrap_or(false)
+}
+
+/// To be run once a session, in the background, after the first answer of the sync: signs
+/// this device where only that is missing. It holds the key for it and has no signature when
+/// the server dropped the one that was made with the recovery key, or while encryption was
+/// set up. Nothing is asked of the server on a device that is signed, or lacks the key.
+pub(super) async fn sign_after_start(client: Client) {
+    let work = async move {
+        if !signed_here(&client, &SIGN_PAUSES, SIGN_TIME).await {
+            tracing::info!("the account's identity has not signed this device");
+        }
+    };
+    crate::reply_guard::run_or_reply_on_panic("recovery::sign_after_start", work, || {}).await;
+}
+
+/// To be asked once the recovery key was accepted. Sees to it that this device is signed.
 pub(super) async fn recovered(client: &Client) -> Recovered {
+    if !signed_here(client, &SIGN_PAUSES, SIGN_TIME).await {
+        tracing::warn!("this device is not signed after the recovery");
+    }
     let status = client.encryption().cross_signing_status().await;
     if status.is_some_and(|status| status.has_master)
         || own_identity_verified(client).await != Some(false)

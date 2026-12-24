@@ -643,19 +643,24 @@ impl Catcher {
         }
     }
 
-    /// Whether this device may put a stored device up: one that is not signed by the
-    /// account's identity would be left out by everyone who writes to verified devices.
-    async fn may_create(&self) -> Result<(), Stopped> {
-        let encryption = self.client.encryption();
-        let signs = encryption
+    /// Whether this device holds the account's self-signing key. It does not after the
+    /// identity was made anew elsewhere: the SDK lets go of the keys of the one before.
+    async fn signs(&self) -> bool {
+        self.client
+            .encryption()
             .cross_signing_status()
             .await
-            .is_some_and(|status| status.has_self_signing);
-        let verified = matches!(
-            encryption.get_own_device().await,
-            Ok(Some(device)) if device.is_cross_signed_by_owner()
-        );
-        if signs && verified {
+            .is_some_and(|status| status.has_self_signing)
+    }
+
+    /// Whether this device may put a stored device up: one that is not signed by the
+    /// account's identity would be left out by everyone who writes to verified devices.
+    /// Where only the signature of this device is missing, it is made now.
+    async fn may_create(&self) -> Result<(), Stopped> {
+        let limit = self.limits.request;
+        if self.signs().await
+            && super::recovery::signed_here(&self.client, &[Duration::ZERO], limit).await
+        {
             Ok(())
         } else {
             Err(Stopped::NotVerified)
@@ -663,13 +668,15 @@ impl Catcher {
     }
 
     /// Whether the account's identity is known not to have signed this device: it was made
-    /// anew elsewhere. (A device that only lacks the signing keys is still the account's.)
+    /// anew elsewhere. (A device that only lacks the signing keys is still the account's, and
+    /// so is one that has them and only lacks the signature.)
     async fn disowned(&self) -> bool {
         let encryption = self.client.encryption();
         let Some(user) = self.client.user_id() else {
             return false;
         };
-        matches!(encryption.get_user_identity(user).await, Ok(Some(_)))
+        !self.signs().await
+            && matches!(encryption.get_user_identity(user).await, Ok(Some(_)))
             && matches!(
                 encryption.get_own_device().await,
                 Ok(Some(device)) if !device.is_cross_signed_by_owner()
