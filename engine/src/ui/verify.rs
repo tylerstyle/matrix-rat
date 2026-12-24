@@ -15,7 +15,7 @@ use crate::theme::{Role, Theme};
 use crate::time::Instant;
 use crate::verify::{
     Button, Hint, PeopleRefusal, PopupKind, REPLACED_ASKED, VerifyPopup, VerifyState, describe,
-    replaced, stuck, unconfirmed,
+    replaced, still_checking, stuck, unconfirmed,
 };
 
 const WIDTH: u16 = 66;
@@ -236,6 +236,15 @@ fn status_body(state: &VerifyState) -> (String, &'static str, Vec<Row>) {
         .into_iter()
         .map(|(label, value)| Row::Text(format!("{label:<15}{value}"), Role::Text))
         .collect();
+    if still_checking(&security) {
+        rows.push(Row::Blank);
+        rows.push(Row::Text(
+            "Your server has not said yet how your encryption stands. matrix-rat asks again by \
+             itself."
+                .to_owned(),
+            Role::Muted,
+        ));
+    }
     if stuck(&security) {
         rows.push(Row::Blank);
         rows.push(Row::Text(

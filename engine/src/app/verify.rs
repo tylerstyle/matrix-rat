@@ -9,7 +9,9 @@ use crate::matrix::{
 };
 use crate::modal::{Modal, RecoveryForm};
 use crate::time::Instant;
-use crate::verify::{Button, PeopleRefusal, PopupKind, VerifyPopup, end_note, keys_missing, stuck};
+use crate::verify::{
+    Button, PeopleRefusal, PopupKind, VerifyPopup, end_note, keys_missing, still_checking, stuck,
+};
 
 impl App {
     /// The verification popup is showing the running verification.
@@ -60,8 +62,11 @@ impl App {
                 self.open_modal(Modal::Verify(VerifyPopup::keys_missing()));
             }
             (_, DeviceTrust::Verified) => self.open_modal(Modal::Verify(VerifyPopup::status())),
-            // Nothing can vouch for this device: explain instead of asking nobody.
-            _ if stuck(&security) => self.open_modal(Modal::Verify(VerifyPopup::status())),
+            // Nothing can vouch for this device, or it is not known yet what it needs: explain
+            // instead of asking nobody.
+            _ if stuck(&security) || still_checking(&security) => {
+                self.open_modal(Modal::Verify(VerifyPopup::status()));
+            }
             _ if !security.other_devices && security.recovery == RecoveryStatus::NeedsKey => {
                 // No device to verify with, but the recovery key does the same job.
                 self.open_modal(Modal::Recovery(RecoveryForm::default()));
@@ -823,6 +828,38 @@ mod tests {
             for word in words {
                 find(&screen, word);
             }
+        }
+    }
+
+    /// While it is not known how this device stands, no other device is asked to verify it: the
+    /// status says so, and shows the answer when it comes.
+    #[test]
+    fn nothing_is_asked_of_other_devices_while_the_status_is_not_known() {
+        for (identity, device) in [
+            (Identity::Unknown, DeviceTrust::Unknown),
+            (Identity::Unknown, DeviceTrust::Unverified),
+            (Identity::Present, DeviceTrust::Unknown),
+        ] {
+            let (mut app, mut terminal, mut commands) = connected();
+            app.on_matrix(MatrixEvent::Security(Security {
+                identity,
+                device,
+                other_devices: true,
+                ..Security::default()
+            }));
+            drain(&mut commands);
+            app.perform(Action::StartVerification);
+            assert_eq!(drain(&mut commands), Vec::<String>::new());
+            let screen = redraw(&mut app, &mut terminal);
+            find(&screen, "checking…");
+            assert!(words(&screen).contains(
+                "Your server has not said yet how your encryption stands. \
+                 matrix-rat asks again by itself."
+            ));
+            app.on_matrix(MatrixEvent::Security(unverified()));
+            let screen = redraw(&mut app, &mut terminal);
+            find(&screen, "not verified");
+            assert!(!screen.contains("has not said yet"), "{screen}");
         }
     }
 

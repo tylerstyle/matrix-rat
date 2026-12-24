@@ -325,6 +325,16 @@ pub fn end_note(flow: &VerifyUpdate) -> Option<String> {
     }
 }
 
+/// It is not known yet how this device stands, or whether the account has an identity: there
+/// is nothing to ask of another device ("checking…" in the settings).
+pub fn still_checking(security: &Security) -> bool {
+    match security.identity {
+        Identity::Missing => false,
+        Identity::Present => security.device == DeviceTrust::Unknown,
+        Identity::Unknown => security.device != DeviceTrust::Verified,
+    }
+}
+
 /// The value the settings menu shows on its encryption row.
 pub fn setting_text(security: Option<Security>) -> &'static str {
     let Some(security) = security else {
@@ -352,11 +362,9 @@ pub fn describe(security: &Security) -> [(&'static str, &'static str); 4] {
     };
     let identity = match security.identity {
         Identity::Present if security.replaced => "replaced since this device verified it",
+        Identity::Present if security.device != DeviceTrust::Verified => "set up",
         Identity::Present if security.signing_keys => "set up, and this device can verify others",
-        Identity::Present if keys_missing(security) => {
-            "set up, but this device lacks the signing keys"
-        }
-        Identity::Present => "set up",
+        Identity::Present => "set up, but this device lacks the signing keys",
         Identity::Missing => "not set up",
         Identity::Unknown => "checking…",
     };
@@ -954,6 +962,50 @@ mod tests {
             Some(Hint::Pending { requested: true })
         );
         assert_eq!(state.hint(true, now), Some(Hint::NotSetUp));
+    }
+
+    /// What is not known yet is said to be so in every line, and only a verified device is
+    /// said to verify others.
+    #[test]
+    fn while_the_server_has_not_answered_no_line_claims_more_than_another() {
+        let mut security = Security {
+            identity: Identity::Unknown,
+            device: DeviceTrust::Unknown,
+            signing_keys: true,
+            ..Security::default()
+        };
+        for identity in [Identity::Missing, Identity::Present, Identity::Unknown] {
+            for device in [
+                DeviceTrust::Verified,
+                DeviceTrust::Unverified,
+                DeviceTrust::Unknown,
+            ] {
+                let any = Security {
+                    identity,
+                    device,
+                    ..security
+                };
+                assert_eq!(
+                    setting_text(Some(any)) == "checking…",
+                    still_checking(&any),
+                    "{any:?}"
+                );
+            }
+        }
+        assert!(still_checking(&security));
+        let rows = describe(&security);
+        assert_eq!(rows[0], ("This device", "checking…"));
+        assert_eq!(rows[1], ("Cross-signing", "checking…"));
+        security.identity = Identity::Present;
+        for device in [DeviceTrust::Unknown, DeviceTrust::Unverified] {
+            security.device = device;
+            assert_eq!(describe(&security)[1], ("Cross-signing", "set up"));
+        }
+        security.device = DeviceTrust::Verified;
+        assert_eq!(
+            describe(&security)[1],
+            ("Cross-signing", "set up, and this device can verify others")
+        );
     }
 
     fn without_keys() -> Security {
