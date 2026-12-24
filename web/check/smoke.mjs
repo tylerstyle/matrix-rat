@@ -23010,7 +23010,8 @@ if (sessionUrl && part("phone-live")) {
       step9.offered = await dPage.waitText("Unlock encrypted history", 25000);
       await dPage.key("Escape", "Escape", 27);
       await dPage.waitGone("Unlock encrypted history", 5000);
-      step9.asked = await openPaletteAndPick(dPage, "verify device", "Verify device");
+      // (On a phone the entry is cut after its first word.)
+      step9.asked = await openPaletteAndPick(dPage, "verify device", "Encryption");
       step9.incoming = await cPage.waitFor(
         (t) => t.includes("Accept") && t.includes("Decline"), "the request of the phone", 30000);
       await pressOn(cPage, "Accept", false);
