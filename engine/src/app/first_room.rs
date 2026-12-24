@@ -1,10 +1,13 @@
-//! The room the app opens by itself after a start that had none to open again: the topmost
-//! one. The lists that come while the server's first answer is taken in are parts of the
-//! whole, in an order that is not the last one yet. The first of them opens a room all the
-//! same, so that there is something to see; once the answer is in, the room that is on top
-//! then takes its place, unless the user did anything meanwhile. Until that is settled the
-//! room counts as nobody's choice: no receipt says it was read, and the browser does not
-//! remember it for a reload.
+//! The room the app opens by itself after a login: the topmost one. The lists that come
+//! while the server's first answer is taken in are parts of the whole, in an order that is
+//! not the last one yet. The first of them opens a room all the same, so that there is
+//! something to see; once the answer is in, the room that is on top then takes its place,
+//! unless the user did anything meanwhile. Until that is settled the room counts as
+//! nobody's choice: no receipt says it was read, and the browser does not remember it for a
+//! reload.
+//!
+//! Not at a start with a saved session: its first list comes from the store and is whole,
+//! and the room it opens is the one the user begins to write in.
 
 use std::time::Duration;
 
@@ -16,11 +19,55 @@ use crate::time::Instant;
 /// longer: it may well be read by now.
 const FIRST_ROOM_MOST: Duration = Duration::from_secs(5);
 
+/// Whether the topmost room may still take the place of the first one the app picked.
+#[derive(Clone, Copy, Default)]
+pub(super) enum FirstRoom {
+    /// No: the session is a saved one, or it is settled which room is open.
+    #[default]
+    Stays,
+    /// No, and a login changes nothing about it: the session ended with a room open, and
+    /// the login is one again to the same session, whose list is whole.
+    StaysAfterLogin,
+    /// A login in this run opened the session, and no room is open yet.
+    AfterLogin,
+    /// The pick is open since then, and may change.
+    Open(Instant),
+}
+
+impl FirstRoom {
+    /// The session wants a login again. `room_open`: a room was open until then.
+    pub(super) fn login_again_asked(&mut self, room_open: bool) {
+        *self = if room_open {
+            Self::StaysAfterLogin
+        } else {
+            Self::Stays
+        };
+    }
+
+    /// A login opened the session that begins now ([`MatrixEvent::NewLogin`]).
+    ///
+    /// [`MatrixEvent::NewLogin`]: crate::matrix::MatrixEvent::NewLogin
+    pub(super) fn logged_in(&mut self) {
+        *self = match self {
+            Self::StaysAfterLogin => Self::Stays,
+            Self::Stays | Self::AfterLogin | Self::Open(_) => Self::AfterLogin,
+        };
+    }
+}
+
 impl App {
-    /// A list of rooms opened one by itself, with none open before. `again`: the one that
-    /// was open at the last start, which stays.
+    /// A list of rooms came with none open before, and opened one by itself (an empty list
+    /// opens none). `again`: the one that was open at the last start, which stays.
     pub(super) fn first_room_opened(&mut self, again: bool) {
-        self.first_room = (!again && !self.unread.settled()).then(Instant::now);
+        if self.rooms.is_empty() {
+            return;
+        }
+        let after_login = matches!(self.first_room, FirstRoom::AfterLogin | FirstRoom::Open(_));
+        self.first_room = if after_login && !again && !self.unread.settled() {
+            FirstRoom::Open(Instant::now())
+        } else {
+            FirstRoom::Stays
+        };
     }
 
     /// Whether the open room is the app's own pick and another may still take its place:
@@ -28,8 +75,7 @@ impl App {
     /// too). Text or files in the composer keep the room, and one that anything else opened
     /// is no pick of the app's.
     pub(super) fn first_room_may_change(&self) -> bool {
-        self.first_room
-            .is_some_and(|since| since.elapsed() < FIRST_ROOM_MOST)
+        matches!(self.first_room, FirstRoom::Open(since) if since.elapsed() < FIRST_ROOM_MOST)
             && self.auto_opened
             && !self.unread.settled()
             && self.pending_jump.is_none()
@@ -65,7 +111,8 @@ impl App {
 
     /// The open room stays, whatever comes to the top of the list.
     pub(super) fn keep_first_room(&mut self) {
-        if self.first_room.take().is_some() {
+        if matches!(self.first_room, FirstRoom::Open(_)) {
+            self.first_room = FirstRoom::Stays;
             // Drawn again: receipts wait for a frame that shows what is read.
             self.dirty = true;
         }
@@ -134,14 +181,34 @@ mod tests {
 
     type Started = (App, UnboundedReceiver<MatrixCmd>);
 
-    /// Logged in a moment ago, with no list of rooms yet.
-    fn started() -> Started {
+    fn new_app() -> Started {
         let (handle, commands) = MatrixHandle::for_test();
-        let mut app = App::new(&Config::default(), std::path::PathBuf::new(), Some(handle));
+        let app = App::new(&Config::default(), std::path::PathBuf::new(), Some(handle));
+        (app, commands)
+    }
+
+    /// The session begins, with no list of rooms yet.
+    fn session_begins(app: &mut App) {
         app.on_matrix(MatrixEvent::LoggedIn {
             user_id: "@me:example.org".to_owned(),
         });
         app.on_matrix(MatrixEvent::Sync(SyncStatus::Synced));
+    }
+
+    /// A start with a saved session.
+    fn started() -> Started {
+        let (mut app, commands) = new_app();
+        session_begins(&mut app);
+        (app, commands)
+    }
+
+    /// Logged in a moment ago, on the login screen.
+    fn logged_in() -> Started {
+        let (mut app, commands) = new_app();
+        app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+        app.on_event(press(KeyCode::Tab));
+        app.on_matrix(MatrixEvent::NewLogin);
+        session_begins(&mut app);
         (app, commands)
     }
 
@@ -263,7 +330,7 @@ mod tests {
     /// R6).
     #[test]
     fn after_a_login_the_topmost_room_opens_once_the_first_answer_is_in() {
-        let (mut app, mut commands) = started();
+        let (mut app, mut commands) = logged_in();
         // In the middle of the server's first answer: a part of the rooms.
         app.on_matrix(MatrixEvent::Rooms(vec![room("!a", "Empty Room")]));
         assert_eq!(app.open_room_id(), Some("!a"));
@@ -295,11 +362,102 @@ mod tests {
         assert!(asked_for(&mut commands).is_empty());
     }
 
+    /// The first list comes from the store and is whole. The user looks at the room it opens
+    /// and is about to write in it: no news of the order takes it away.
+    #[test]
+    fn at_a_start_with_a_saved_session_the_first_room_stays_whatever_comes_after() {
+        let (mut app, mut commands) = started();
+        let mut terminal = terminal(100, 30);
+        app.on_matrix(MatrixEvent::Rooms(vec![
+            room("!a", "Alpha"),
+            room("!b", "Beta"),
+        ]));
+        assert_eq!(app.open_room_id(), Some("!a"));
+        assert_eq!(app.room_to_remember(), Some("!a"), "at once");
+        // Nothing unread in it: what is on screen is read at once, too.
+        app.on_matrix(messages(&app, &["one"]));
+        app.no_unread_line();
+        draw(&mut app, &mut terminal);
+        let seen = sent(&mut commands);
+        assert!(seen.contains(&"MarkRead(!a)".to_owned()), "{seen:?}");
+        // The order changes with the server's answer, and once more after it.
+        list(&mut app, &["!b", "!a"]);
+        caught_up(&mut app);
+        assert_eq!(app.open_room_id(), Some("!a"));
+        list(&mut app, &["!c", "!b", "!a"]);
+        assert_eq!(app.open_room_id(), Some("!a"));
+        app.on_event(press(KeyCode::Char('x')));
+        assert_eq!(app.open_room_id(), Some("!a"));
+        assert_eq!(app.composer.text(), "x");
+        assert!(asked_for(&mut commands).is_empty());
+    }
+
+    /// A blocked start that opens the saved session after "Try again" had no login either,
+    /// also when one before it ended before any room was there.
+    #[test]
+    fn the_login_screen_alone_makes_no_login() {
+        let (mut app, _commands) = logged_in();
+        app.on_matrix(MatrixEvent::Blocked {
+            hold: crate::matrix::Hold::Unreadable,
+            reason: "not now".to_owned(),
+        });
+        session_begins(&mut app);
+        list(&mut app, &["!a"]);
+        caught_up(&mut app);
+        list(&mut app, &["!b", "!a"]);
+        assert_eq!(app.open_room_id(), Some("!a"));
+    }
+
+    /// The session ended while a room was open, and the login goes on with it (the same
+    /// device and store): its list is whole. Where no room was open, as at a start that asks
+    /// for the login, and after a login as a new device, the first room may change.
+    #[test]
+    fn a_login_again_keeps_the_first_room_if_one_was_open_before() {
+        fn need_reauth() -> MatrixEvent {
+            MatrixEvent::NeedReauth {
+                target: crate::matrix::ReauthTarget {
+                    homeserver: "https://example.org".to_owned(),
+                    user_id: "@me:example.org".to_owned(),
+                    device_id: "DEVICE".to_owned(),
+                    kind: crate::matrix::ReauthKind::Password,
+                    client_id: None,
+                },
+                reason: "expired".to_owned(),
+            }
+        }
+        let opened_after = |mut app: App, asked: Vec<MatrixEvent>| {
+            for event in asked {
+                app.on_matrix(event);
+            }
+            app.on_matrix(MatrixEvent::NewLogin);
+            session_begins(&mut app);
+            list(&mut app, &["!a", "!c"]);
+            caught_up(&mut app);
+            list(&mut app, &["!b", "!a", "!c"]);
+            app.open_room_id().unwrap().to_owned()
+        };
+        let with_a_room = || {
+            let (mut app, commands) = started();
+            list(&mut app, &["!c", "!a"]);
+            assert!(app.open_room_id().is_some());
+            (app, commands)
+        };
+        let (app, _commands) = with_a_room();
+        assert_eq!(opened_after(app, vec![need_reauth()]), "!a");
+        let (app, _commands) = new_app();
+        assert_eq!(opened_after(app, vec![need_reauth()]), "!b");
+        // "Log out" on that form, or a session that ended for good: a new login.
+        let new_login = MatrixEvent::NeedLogin { reason: None };
+        let (app, _commands) = with_a_room();
+        let asked = vec![need_reauth(), MatrixEvent::LoggedOut, new_login];
+        assert_eq!(opened_after(app, asked), "!b");
+    }
+
     /// The first list can also come after the word that the answer is in, and the time in
     /// which the order settles ends by itself, before a tick says so.
     #[test]
     fn the_room_follows_the_order_only_until_it_has_settled() {
-        let (mut app, _commands) = started();
+        let (mut app, _commands) = logged_in();
         caught_up(&mut app);
         list(&mut app, &["!a"]);
         list(&mut app, &["!b", "!a"]);
@@ -309,9 +467,9 @@ mod tests {
         assert_eq!(app.open_room_id(), Some("!b"));
 
         // A server that takes long: a room that was open for a while is not taken away.
-        let (mut app, mut commands) = started();
+        let (mut app, mut commands) = logged_in();
         list(&mut app, &["!a"]);
-        app.first_room = Instant::now().checked_sub(FIRST_ROOM_MOST);
+        app.first_room = FirstRoom::Open(Instant::now().checked_sub(FIRST_ROOM_MOST).unwrap());
         caught_up(&mut app);
         list(&mut app, &["!b", "!a"]);
         assert_eq!(app.open_room_id(), Some("!a"));
@@ -335,7 +493,7 @@ mod tests {
             })
         };
         let opened_after = |event: InputEvent| {
-            let (mut app, _commands) = started();
+            let (mut app, _commands) = logged_in();
             let mut terminal = terminal(100, 30);
             list(&mut app, &["!a"]);
             draw(&mut app, &mut terminal);
@@ -382,7 +540,7 @@ mod tests {
 
     #[test]
     fn a_room_nobody_chose_is_not_read_and_not_remembered() {
-        let (mut app, mut commands) = started();
+        let (mut app, mut commands) = logged_in();
         let mut terminal = terminal(100, 30);
         app.on_matrix(MatrixEvent::Rooms(vec![unread("!a", "Alpha", 2)]));
         app.on_matrix(messages(&app, &["one", "two"]));
@@ -424,7 +582,7 @@ mod tests {
     /// same, and what the user does ends the wait.
     #[test]
     fn a_room_the_user_uses_is_read_and_remembered_at_once() {
-        let (mut app, mut commands) = started();
+        let (mut app, mut commands) = logged_in();
         let mut terminal = terminal(100, 30);
         list(&mut app, &["!a"]);
         caught_up(&mut app);
@@ -444,7 +602,7 @@ mod tests {
     #[test]
     fn unsent_text_and_files_stay_with_their_room() {
         // A stored draft of the room is in the composer: the room stays, with it.
-        let (mut app, mut commands) = started();
+        let (mut app, mut commands) = logged_in();
         list(&mut app, &["!a"]);
         app.on_matrix(draft("!a", "half"));
         assert_eq!(app.composer.text(), "half");
@@ -456,7 +614,7 @@ mod tests {
         assert_eq!(app.room_to_remember(), Some("!a"));
 
         // So does one that got the text that was typed before any room was there.
-        let (mut early, _commands) = started();
+        let (mut early, _commands) = logged_in();
         early.on_event(press(KeyCode::Char('x')));
         list(&mut early, &["!a"]);
         caught_up(&mut early);
@@ -465,7 +623,7 @@ mod tests {
         assert_eq!(early.composer.text(), "x");
 
         // And one that files were dropped on.
-        let (mut files, _commands) = started();
+        let (mut files, _commands) = logged_in();
         list(&mut files, &["!a"]);
         let taken = files.attach_files(vec![crate::upload::Chosen {
             source: crate::files::Source::Path("notes.txt".into()),
@@ -479,7 +637,7 @@ mod tests {
         assert_eq!(files.attachments().len(), 1);
 
         // The store's answers come after the change: each draft waits in its own room.
-        let (mut late, mut late_commands) = started();
+        let (mut late, mut late_commands) = logged_in();
         list(&mut late, &["!a"]);
         caught_up(&mut late);
         list(&mut late, &["!b", "!a"]);
@@ -498,7 +656,7 @@ mod tests {
 
     #[test]
     fn a_remembered_room_opens_and_stays_whatever_the_order() {
-        let (mut app, mut commands) = started();
+        let (mut app, mut commands) = logged_in();
         app.set_reopen_room("!a".to_owned());
         list(&mut app, &["!c", "!a"]);
         assert_eq!(app.open_room_id(), Some("!a"));
@@ -509,7 +667,7 @@ mod tests {
         assert_eq!(asked_for(&mut commands), ["OpenRoom(!a)"]);
 
         // One that is not there any more is as none.
-        let (mut app, _commands) = started();
+        let (mut app, _commands) = logged_in();
         app.set_reopen_room("!gone".to_owned());
         list(&mut app, &["!a"]);
         caught_up(&mut app);
@@ -526,7 +684,7 @@ mod tests {
             |app| app.set_startup_target(Some("https://matrix.to/#/!n:example.org".to_owned())),
         ];
         for ask in asks {
-            let (mut app, mut commands) = started();
+            let (mut app, mut commands) = logged_in();
             // As in the app, which waits some seconds for a room that is not listed yet.
             app.startup_room_wait = Duration::from_secs(3600);
             ask(&mut app);
@@ -544,7 +702,7 @@ mod tests {
             );
         }
         // A notification of the very room that is open: chosen now.
-        let (mut app, _commands) = started();
+        let (mut app, _commands) = logged_in();
         list(&mut app, &["!a"]);
         app.on_matrix(MatrixEvent::NoticeClicked {
             room_id: "!a".to_owned(),
@@ -557,7 +715,7 @@ mod tests {
 
     #[test]
     fn a_closed_chat_and_a_connection_that_restarts_open_no_other_room() {
-        let (mut app, mut commands) = started();
+        let (mut app, mut commands) = logged_in();
         list(&mut app, &["!a"]);
         app.on_event(press(KeyCode::Esc));
         assert!(app.chat_closed());
@@ -567,7 +725,7 @@ mod tests {
         assert_eq!(asked_for(&mut commands), ["OpenRoom(!a)"]);
 
         // The user only reads; much later the session starts again.
-        let (mut app, mut commands) = started();
+        let (mut app, mut commands) = logged_in();
         list(&mut app, &["!a"]);
         caught_up(&mut app);
         settled(&mut app);
@@ -589,7 +747,7 @@ mod tests {
             category: RoomCategory::Invite,
             ..room("!i", "Invited")
         };
-        let (mut app, mut commands) = started();
+        let (mut app, mut commands) = logged_in();
         let mut terminal = terminal(100, 30);
         assert!(!draw(&mut app, &mut terminal).contains("No rooms yet"));
         app.on_matrix(MatrixEvent::Rooms(Vec::new()));
@@ -623,7 +781,7 @@ mod tests {
     #[test]
     fn on_a_phone_what_is_on_screen_stays_the_chat_or_the_list() {
         for focus in [Pane::Composer, Pane::Sidebar] {
-            let (mut app, _commands) = started();
+            let (mut app, _commands) = logged_in();
             let mut terminal = terminal(40, 30);
             app.on_matrix(MatrixEvent::Rooms(vec![room("!a", "Alpha")]));
             app.set_focus(focus);

@@ -823,9 +823,9 @@ pub struct App {
     next_gen: u64,
     /// The open room was picked by the app, not by the user.
     auto_opened: bool,
-    /// Since when the first room the app picked is open, while the topmost one may still
-    /// take its place (see `first_room`).
-    first_room: Option<Instant>,
+    /// Whether the topmost room may still take the place of the first one the app picked
+    /// (see `first_room`).
+    first_room: first_room::FirstRoom,
     /// The room to pick with the first list of rooms, if it is in it (see
     /// `set_reopen_room`).
     reopen_room: Option<String>,
@@ -1494,7 +1494,7 @@ impl App {
             generation: 0,
             next_gen: 0,
             auto_opened: true,
-            first_room: None,
+            first_room: Default::default(),
             reopen_room: None,
             chat_closed: false,
             esc_closes_chat: true,
@@ -4321,6 +4321,7 @@ impl App {
         self.active = 0;
         // The next session starts as every one does: its first room opens by itself.
         self.chat_closed = false;
+        self.first_room = Default::default();
         self.active_from = None;
         self.mention_from = None;
         self.room_history.clear();
@@ -7174,8 +7175,10 @@ impl App {
                 // The same login goes on after it (the form keeps the account): a
                 // recovery key on screen is shown again then, as it cannot be later.
                 let shown_key = self.take_shown_recovery_key();
+                let room_open = self.open_room_id().is_some();
                 self.stash_for_session_reset(true);
                 self.reset_session();
+                self.first_room.login_again_asked(room_open);
                 self.devices.pending_key = shown_key;
                 let form = LoginForm::reauth(target, reason).browser_login(self.browser_login);
                 self.open_modal(Modal::Login(form));
@@ -7274,6 +7277,7 @@ impl App {
                 }
                 self.dirty = true;
             }
+            MatrixEvent::NewLogin => self.first_room.logged_in(),
             MatrixEvent::LoggedIn { user_id } => {
                 let first_login = self.user_id.is_none();
                 let restarted = !first_login || self.worker_restarted || self.session_restarting;

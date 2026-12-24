@@ -790,7 +790,9 @@ pub async fn restore(_paths: &Paths, options: &WorkerOptions) -> RestoreOutcome 
     let outcome = restore_here(options).await;
     if matches!(
         outcome,
-        RestoreOutcome::Restored(_) | RestoreOutcome::Running { .. }
+        RestoreOutcome::Restored(_)
+            | RestoreOutcome::Running { .. }
+            | RestoreOutcome::LoggedIn { .. }
     ) {
         forget_back();
         if let Some(local) = PageStorage::local() {
@@ -876,7 +878,7 @@ async fn restore_here(options: &WorkerOptions) -> RestoreOutcome {
             // A login that got far may have made its stores before it failed.
             changed = true;
             match finish_redirect(&local, pending, &search, options).await {
-                Ok((session, notice)) => return RestoreOutcome::Running { session, notice },
+                Ok((session, notice)) => return RestoreOutcome::LoggedIn { session, notice },
                 Err(note) => {
                     keep_typed(reauth, typed);
                     Some(join(kept, &note))
