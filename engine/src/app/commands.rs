@@ -389,7 +389,7 @@ impl App {
                 self.open_info(self.open_index(), Some(InfoRow::Leave));
                 // Typing the command was the first step; the question is the second.
                 if let Some(Modal::RoomInfo(info)) = &mut self.modal {
-                    info.confirm = Some(Confirm::Leave);
+                    info.ask(Confirm::Leave);
                 }
                 Ok(false)
             }
@@ -1230,7 +1230,7 @@ mod tests {
             app.on_event(key(KeyCode::Enter));
             assert!(sent(&mut commands).iter().any(|command| matches!(
                 command,
-                MatrixCmd::Manage(ManageCmd::Invite { room_id, user_id, share: true })
+                MatrixCmd::Manage(ManageCmd::Invite { room_id, user_id, share: true, .. })
                     if room_id == ROOM && user_id == "@dave:example.org"
             )));
             assert!(matches!(&app.modal, Some(Modal::New(popup)) if popup.busy.is_some()));

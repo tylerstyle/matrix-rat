@@ -36,7 +36,7 @@ use tokio::sync::{Notify, watch};
 
 use super::MatrixEvent;
 use super::access::{KnownRules, RoomAllow, RoomGuestAccess};
-use super::invite::{InviteFailed, PastMessages, PastShared};
+use super::invite::{Doubt, InviteFailed, PastMessages, PastShared};
 use super::spaces::{SpaceDetails, SpaceEdit};
 use crate::model::RoomPower;
 use crate::picture_metadata::Metadata;
@@ -108,12 +108,23 @@ pub enum ManageCmd {
         request: u64,
         room_id: String,
     },
+    /// Find out whether there is something to tell the user before this person is sent the
+    /// keys to the room's past. Answered with [`ManageEvent::PersonChecked`].
+    CheckPerson {
+        request: u64,
+        room_id: String,
+        user_id: String,
+    },
     /// Invite someone. Answered with [`ManageEvent::Invited`].
     Invite {
+        request: u64,
         room_id: String,
         user_id: String,
         /// Send them the keys to past messages first, where the room's can be shared.
         share: bool,
+        /// What the user was told about the person, and wants to share despite. The worker
+        /// looks for itself, and shares nothing if it finds anything else.
+        despite: Option<Doubt>,
     },
     /// Remove someone from the room, with an optional reason. Answered with
     /// [`ManageEvent::Done`], like the rest but for the few that say otherwise.
@@ -180,6 +191,7 @@ pub enum ManageCmd {
     /// Accept an incoming knock request by inviting the user, with past messages where
     /// they can be shared. Answered with [`ManageEvent::Invited`].
     AcceptKnock {
+        request: u64,
         room_id: String,
         user_id: String,
     },
@@ -315,6 +327,7 @@ impl ManageCmd {
             Self::Info { .. } => "Info",
             Self::StopInfo => "StopInfo",
             Self::PastMessages { .. } => "PastMessages",
+            Self::CheckPerson { .. } => "CheckPerson",
             Self::Invite { .. } => "Invite",
             Self::Kick { .. } => "Kick",
             Self::Ban { .. } => "Ban",
@@ -379,9 +392,16 @@ impl ManageCmd {
             | Self::CreateLocalAlias { room_id, .. }
             | Self::DeleteLocalAlias { room_id, .. }
             | Self::SetPermissions { room_id, .. } => vec![room(room_id)],
-            Self::Invite { room_id, share, .. } => {
-                vec![room(room_id), Some(format!("share: {share}"))]
-            }
+            Self::Invite {
+                room_id,
+                share,
+                despite,
+                ..
+            } => vec![
+                room(room_id),
+                Some(format!("share: {share}")),
+                despite.as_ref().map(|doubt| format!("despite: {doubt:?}")),
+            ],
             Self::Kick {
                 room_id, reason: r, ..
             }
@@ -460,6 +480,9 @@ impl ManageCmd {
             Self::FollowTombstone { request, room_id }
             | Self::Upgrade { request, room_id }
             | Self::PastMessages { request, room_id }
+            | Self::CheckPerson {
+                request, room_id, ..
+            }
             | Self::Access { request, room_id } => {
                 vec![Some(format!("request {request}")), room(room_id)]
             }
@@ -520,9 +543,13 @@ pub enum ManageEvent {
     },
     /// What someone invited to the room could read of its past.
     PastMessages { request: u64, past: PastMessages },
+    /// What there is to tell the user before the person asked about is sent the keys to
+    /// past messages, if anything.
+    PersonChecked { request: u64, doubt: Option<Doubt> },
     /// Someone was invited, or not: by [`ManageCmd::Invite`] or [`ManageCmd::AcceptKnock`],
     /// as `change` says.
     Invited {
+        request: u64,
         room_id: String,
         user_id: String,
         change: Change,
@@ -578,6 +605,9 @@ impl std::fmt::Debug for ManageEvent {
             }
             Self::PastMessages { request, past } => {
                 write!(f, "PastMessages(request {request}, {past:?})")
+            }
+            Self::PersonChecked { request, doubt } => {
+                write!(f, "PersonChecked(request {request}, {doubt:?})")
             }
             Self::Invited { change, result, .. } => write!(f, "Invited({change:?}, {result:?})"),
             Self::Info { result, .. } => match result {
@@ -963,6 +993,9 @@ pub struct RoomDetails {
     pub admin_count: usize,
     /// Pending incoming requests to join (filtered to those the viewer can act on).
     pub knock_requests: Vec<RoomKnockRequest>,
+    /// Whoever comes in now can read what was written before: by the keys they are sent, or
+    /// because the room is not encrypted. Never of a space, which has no messages.
+    pub newcomers_read_past: bool,
     /// Joined members first, then invited, then banned; highest role first.
     pub members: Vec<RoomMember>,
     /// The member list is still being fetched.
@@ -1440,11 +1473,33 @@ impl Manager {
                     },
                 );
             }
+            ManageCmd::CheckPerson {
+                request,
+                room_id,
+                user_id,
+            } => {
+                self.spawn_guarded_task(
+                    "manage::check_person",
+                    async move {
+                        let doubt = match room(&client, &room_id) {
+                            Ok(room) => super::invite::doubt(&room, &user_id).await,
+                            Err(_) => Some(Doubt::Unchecked),
+                        };
+                        emit(ManageEvent::PersonChecked { request, doubt });
+                    },
+                    ManageEvent::PersonChecked {
+                        request,
+                        doubt: Some(Doubt::Unchecked),
+                    },
+                );
+            }
             ManageCmd::Invite {
+                request,
                 room_id,
                 user_id,
                 share,
-            } => self.spawn_invitation(room_id, user_id, "invite", Change::Invite, share),
+                despite,
+            } => self.spawn_invitation(request, Change::Invite, room_id, user_id, share, despite),
             ManageCmd::Kick {
                 room_id,
                 user_id,
@@ -1487,15 +1542,14 @@ impl Manager {
                     move |r, u| async move { r.unban_user(&u, clean.as_deref()).await },
                 );
             }
-            // One click, so the room's own setting decides: who may read the past gets it.
-            // The answer says that they did.
-            ManageCmd::AcceptKnock { room_id, user_id } => self.spawn_invitation(
+            // One click, so the room's own setting decides: who may read the past gets it,
+            // which the line above the requests says before, and the answer after. Only where
+            // there is something to say about the person does it stop to ask.
+            ManageCmd::AcceptKnock {
+                request,
                 room_id,
                 user_id,
-                "accept that join request",
-                Change::AcceptKnock,
-                true,
-            ),
+            } => self.spawn_invitation(request, Change::AcceptKnock, room_id, user_id, true, None),
             ManageCmd::DeclineKnock { room_id, user_id } => {
                 self.spawn_member_action(
                     room_id,
@@ -2009,20 +2063,29 @@ impl Manager {
         );
     }
 
+    /// `change`: whether this accepts what `user_id` asked for, to join.
+    ///
     /// Without a budget around it: see [`super::invite::invite`], which bounds what can be.
     fn spawn_invitation(
         &mut self,
+        request: u64,
+        change: Change,
         room_id: String,
         user_id: String,
-        what: &'static str,
-        change: Change,
         share: bool,
+        despite: Option<Doubt>,
     ) {
+        let what = if change == Change::AcceptKnock {
+            "accept that join request"
+        } else {
+            "invite"
+        };
         let client = self.client.clone();
         let events = self.events.clone();
         let refresh = self.refresh.clone();
         let budget = self.task_budget;
         let fallback = ManageEvent::Invited {
+            request,
             room_id: room_id.clone(),
             user_id: user_id.clone(),
             change,
@@ -2032,12 +2095,21 @@ impl Manager {
             "manage::invite",
             None,
             async move {
-                let result =
-                    super::invite::invite(&client, &room_id, &user_id, what, share, budget).await;
+                let result = super::invite::invite(
+                    &client,
+                    &room_id,
+                    &user_id,
+                    what,
+                    share,
+                    despite.as_ref(),
+                    budget,
+                )
+                .await;
                 if result.is_ok() {
                     bump_refresh(&refresh, &room_id);
                 }
                 let _ = events.send(MatrixEvent::Manage(ManageEvent::Invited {
+                    request,
                     room_id,
                     user_id,
                     change,
@@ -2357,7 +2429,9 @@ fn too_slow(mut fallback: ManageEvent) -> ManageEvent {
         // Runs without a budget.
         ManageEvent::Invited { .. } => None,
         // Its requests have limits of their own, far shorter than the budget.
-        ManageEvent::Access { .. } | ManageEvent::PastMessages { .. } => None,
+        ManageEvent::Access { .. }
+        | ManageEvent::PastMessages { .. }
+        | ManageEvent::PersonChecked { .. } => None,
         ManageEvent::NoDirectChat { .. } | ManageEvent::Gone { .. } => None,
     };
     if let Some(text) = text {
@@ -3132,6 +3206,13 @@ async fn head(
         Some(RoomNotificationMode::Mute) => Some(NotifyLevel::Mute),
         None => None,
     };
+    // The store knows all of this by now, unless the encryption could not be found out.
+    let newcomers_read_past = encrypted.is_some()
+        && !room.is_space()
+        && matches!(
+            super::invite::past_messages(room).await,
+            PastMessages::Shareable | PastMessages::Open
+        );
     let own_pl = levels.map(|l| l.for_user(own));
     let own_is_creator = matches!(own_pl, Some(UserPowerLevel::Infinite));
     let own_power_level = own_pl.map_or(0, numeric_level);
@@ -3188,6 +3269,7 @@ async fn head(
         } else {
             Vec::new()
         },
+        newcomers_read_past,
         tombstoned: room.is_tombstoned(),
         version: room
             .version()
@@ -4077,6 +4159,90 @@ pub(super) mod tests {
         assert_eq!(inviting::count(&server, inviting::is_to_device), 1);
     }
 
+    /// Accepting is one click. It stops only where there is something to say about the
+    /// person, and the popup's question gets the same answer.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_join_request_is_accepted_with_the_past_unless_the_identity_changed() {
+        use crate::matrix::invite::tests as inviting;
+        use crate::matrix::spaces::fake;
+
+        for changed in [false, true] {
+            let bobs = inviting::Bobs::new(2).await;
+            let answering = bobs.clone();
+            let (server, client, room) =
+                inviting::alice_in(vec![inviting::encryption()], None, move |request| {
+                    answering.answer(request)
+                })
+                .await;
+            let encryption = client.encryption();
+            encryption.bootstrap_cross_signing(None).await.unwrap();
+            inviting::say(&room, "before").await;
+            inviting::meet_bob(&client).await;
+            if changed {
+                bobs.now_has(1);
+            }
+            let settings = client.notification_settings().await;
+            let space_service = Arc::new(SpaceService::new(client.clone()).await);
+            let (events, mut received) = crate::matrix::matrix_event_channel();
+            let mut manager = Manager::new(
+                client.clone(),
+                events,
+                crate::matrix::people::OwnRoomNames::default(),
+                Arc::new(Notify::new()),
+                Arc::new(watch::Sender::new(0)),
+                LeftRooms::default(),
+                settings.clone(),
+                Arc::new(Notify::new()),
+                space_service,
+            );
+            manager.handle(ManageCmd::CheckPerson {
+                request: 7,
+                room_id: inviting::ROOM.into(),
+                user_id: inviting::BOB.into(),
+            });
+            let doubt = match next_manage(&mut received).await {
+                ManageEvent::PersonChecked { request: 7, doubt } => doubt,
+                other => panic!("expected the answer, got {other:?}"),
+            };
+            assert_eq!(matches!(doubt, Some(Doubt::Changed(_))), changed);
+            manager.handle(ManageCmd::AcceptKnock {
+                request: 8,
+                room_id: inviting::ROOM.into(),
+                user_id: inviting::BOB.into(),
+            });
+            let result = match next_manage(&mut received).await {
+                ManageEvent::Invited {
+                    request: 8,
+                    change: Change::AcceptKnock,
+                    result,
+                    ..
+                } => result,
+                other => panic!("expected the acceptance, got {other:?}"),
+            };
+            let sent = inviting::count(&server, inviting::is_to_device);
+            if changed {
+                assert_eq!(result.unwrap_err().doubt, doubt);
+                assert_eq!(sent, 0);
+            } else {
+                assert_eq!(result, Ok(PastShared::Given));
+                assert_eq!(sent, 1);
+            }
+            // And the room's details say beforehand that the past goes along.
+            let details = head(&room, &settings, None, None, &[]).await;
+            assert!(details.newcomers_read_past);
+            manager.stop();
+        }
+        // Not where the room shows newcomers only what comes after them.
+        for (shown, reads) in [("joined", false), ("invited", false), ("shared", true)] {
+            let history = serde_json::json!({ "history_visibility": shown });
+            let state = vec![fake::state("m.room.history_visibility", "", history)];
+            let (_server, client, room) = inviting::alice_in(state, None, |_| None).await;
+            let settings = client.notification_settings().await;
+            let details = head(&room, &settings, None, None, &[]).await;
+            assert_eq!(details.newcomers_read_past, reads, "{shown}");
+        }
+    }
+
     #[tokio::test]
     async fn an_invitation_to_a_chat_left_before_is_the_chat_with_that_person() {
         let chat = room_id!("!asked:localhost");
@@ -4356,14 +4522,43 @@ pub(super) mod tests {
         let text = format!("{command:?}");
         assert!(!text.contains("Secret") && !text.contains("heist"));
         let command = ManageCmd::Invite {
+            request: 7,
             room_id: "!r:example.org".into(),
             user_id: "@bob:example.org".into(),
             share: true,
+            despite: None,
         };
         assert!(!format!("{command:?}").contains("bob"));
         // Not even which room; tests can still ask for that.
         assert_eq!(format!("{command:?}"), "Invite(share: true)");
         assert_eq!(command.describe(), "Invite(!r:example.org, share: true)");
+        // Nor which identity somebody has: only that there was something to say about it.
+        let changed = || Doubt::Changed(super::super::IdentityKey::for_test("bobs secret key"));
+        let command = ManageCmd::Invite {
+            request: 7,
+            room_id: "!r:example.org".into(),
+            user_id: "@bob:example.org".into(),
+            share: true,
+            despite: Some(changed()),
+        };
+        assert_eq!(
+            format!("{command:?}"),
+            "Invite(share: true, despite: Changed(IdentityKey))"
+        );
+        let command = ManageCmd::CheckPerson {
+            request: 3,
+            room_id: "!secret:example.org".into(),
+            user_id: "@bob:example.org".into(),
+        };
+        assert_eq!(format!("{command:?}"), "CheckPerson(request 3)");
+        let event = ManageEvent::PersonChecked {
+            request: 3,
+            doubt: Some(changed()),
+        };
+        assert_eq!(
+            format!("{event:?}"),
+            "PersonChecked(request 3, Some(Changed(IdentityKey)))"
+        );
         let command = ManageCmd::PastMessages {
             request: 2,
             room_id: "!secret:example.org".into(),
@@ -4371,17 +4566,19 @@ pub(super) mod tests {
         assert_eq!(format!("{command:?}"), "PastMessages(request 2)");
         // Who was invited where, and what the server said, stay out as well.
         let event = ManageEvent::Invited {
+            request: 7,
             room_id: "!secret:example.org".into(),
             user_id: "@bob:example.org".into(),
             change: Change::Invite,
             result: Err(InviteFailed {
                 text: "Not invited. bob is secret".into(),
                 sharing: true,
+                doubt: Some(changed()),
             }),
         };
         assert_eq!(
             format!("{event:?}"),
-            "Invited(Invite, Err(InviteFailed(sharing: true)))"
+            "Invited(Invite, Err(InviteFailed(sharing: true, Changed(IdentityKey))))"
         );
         let command = ManageCmd::Join {
             request: 0,
@@ -4390,6 +4587,7 @@ pub(super) mod tests {
         };
         assert!(!format!("{command:?}").contains("secret"));
         let command = ManageCmd::AcceptKnock {
+            request: 3,
             room_id: "!r:example.org".into(),
             user_id: "@bob:example.org".into(),
         };
@@ -4646,9 +4844,11 @@ pub(super) mod tests {
 
         // Invite bob: he is listed as invited, after us.
         manage(ManageCmd::Invite {
+            request: 1,
             room_id: room_id.clone(),
             user_id: bob_id.clone(),
             share: true,
+            despite: None,
         });
         done(&mut events, Change::Invite).await;
         let details = info(&mut events, &room_id, |d| d.members.len() == 2).await;
@@ -6013,6 +6213,7 @@ pub(super) mod tests {
             assert_eq!(knock.reason.as_deref(), Some("let me in please"));
 
             alice.manage(ManageCmd::AcceptKnock {
+                request: 13,
                 room_id: room_id.clone(),
                 user_id: bob_id.clone(),
             });
@@ -6192,9 +6393,11 @@ pub(super) mod tests {
             cleanup_rooms.push(room_id.clone());
 
             alice.manage(ManageCmd::Invite {
+                request: 1,
                 room_id: room_id.clone(),
                 user_id: bob_id,
                 share: true,
+                despite: None,
             });
             done(&mut alice.events, Change::Invite).await;
 
@@ -6453,9 +6656,11 @@ pub(super) mod tests {
             cleanup_rooms.push(room_id.clone());
 
             alice.manage(ManageCmd::Invite {
+                request: 1,
                 room_id: space_id.clone(),
                 user_id: bob_id,
                 share: true,
+                despite: None,
             });
             done(&mut alice.events, Change::Invite).await;
             let join = |request, target: &str| ManageCmd::Join {

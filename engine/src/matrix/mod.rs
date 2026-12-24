@@ -76,9 +76,11 @@ mod upload;
 mod verify;
 use stores::measure_stores;
 
-pub use access::{AllowLock, RoomAllow, RoomGuestAccess};
 #[cfg(test)]
-pub use access::{AllowedSpace, KnownRules};
+pub use access::AllowedSpace;
+#[cfg(any(test, feature = "fuzzing"))]
+pub use access::KnownRules;
+pub use access::{AllowLock, RoomAllow, RoomGuestAccess};
 #[cfg(not(target_family = "wasm"))]
 pub use agent::{
     AgentCmd, AgentEvent, FileToSend, Found, HeldFile, MAX_WATCHED as AGENT_MAX_WATCHED,
@@ -112,7 +114,7 @@ pub use devices::{
 #[cfg(test)]
 pub use directory::PreviewJoinRule;
 pub use directory::{DirectoryPage, PreviewMembership, PublicRoom, RoomPreview};
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzzing"))]
 pub use emotes::EmotePack;
 pub(crate) use emotes::clean_shortcode;
 pub use emotes::{CustomEmoji, EmoteCatalog, MAX_SHORTCODE_LEN, StickerItem, is_valid_mxc};
@@ -120,13 +122,15 @@ pub use emotes::{CustomEmoji, EmoteCatalog, MAX_SHORTCODE_LEN, StickerItem, is_v
 pub use grant::CodeData;
 pub use grant::{GrantEnd, GrantStep, GrantSupport};
 pub use identity::{IdentityCmd, IdentityEvent, OWN_REPLACED, Watch as IdentityWatch};
-pub use invite::{InviteFailed, LOOK as PAST_LOOK, PastMessages, PastShared};
+#[cfg(test)]
+pub use invite::IdentityKey;
+pub use invite::{Doubt, InviteFailed, LOOK as PAST_LOOK, PastMessages, PastShared};
 pub use recovery::{Recovered, RecoveryKey, RecoveryOutcome};
 // For `crate::logsafe`, which turns it into a word for the log.
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use keyring::KeyringError;
 pub use keywords::{KeywordsCmd, KeywordsEvent, MAX_KEYWORDS, shown_keywords};
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzzing"))]
 pub use manage::RoomSettingsPower;
 pub use manage::{
     Change, ManageCmd, ManageEvent, MemberRole, NotifyLevel, RoomDetails, RoomHistory,
@@ -1241,9 +1245,9 @@ pub enum MatrixEvent {
         reason: String,
     },
     LoginFailed(String),
-    /// The login the user stopped ([`MatrixCmd::CancelLogin`]) had begun to be saved, and
-    /// is finished: [`Self::LoggedIn`] or [`Self::LoginFailed`] follows. One that was
-    /// stopped in time ends without a word.
+    /// The login the user stopped ([`MatrixCmd::CancelLogin`]) had begun to be saved, or
+    /// failed and is being logged out again, and is finished: [`Self::LoggedIn`] or
+    /// [`Self::LoginFailed`] follows. One that was stopped in time ends without a word.
     LoginTooLateToStop,
     /// Whether the session's refreshed tokens are saved: `false` when a save failed
     /// (the worker tries again every [`TOKENS_RETRY`] until one works), `true` once one
@@ -1264,6 +1268,9 @@ pub enum MatrixEvent {
         homeserver: Option<String>,
         again: bool,
     },
+    /// A login (also one again, to a session that had ended) opened the session that
+    /// [`Self::LoggedIn`] tells of next. A saved session opened again comes without it.
+    NewLogin,
     LoggedIn {
         user_id: String,
     },
@@ -1760,6 +1767,7 @@ impl MatrixEvent {
                     Some(format!("again: {again}")),
                 ],
             ),
+            Self::NewLogin => ("NewLogin", vec![]),
             Self::LoggedIn { user_id } => ("LoggedIn", vec![id(user_id)]),
             Self::EarlierStores(count) => ("EarlierStores", vec![Some(count.to_string())]),
             Self::LoggedOut => ("LoggedOut", vec![]),
@@ -2216,8 +2224,8 @@ pub struct MatrixHandle {
 }
 
 impl MatrixHandle {
-    /// A handle whose commands can be inspected, for tests.
-    #[cfg(test)]
+    /// A handle whose commands can be inspected, for tests and the fuzzers.
+    #[cfg(any(test, feature = "fuzzing"))]
     pub fn for_test() -> (Self, UnboundedReceiver<MatrixCmd>) {
         let (commands, receiver) = unbounded_channel();
         (
@@ -2824,8 +2832,16 @@ impl Worker {
                             }
                             continue;
                         }
-                        // A session restored with something to say (in the browser also a
-                        // login by the browser that came back).
+                        // A login by the browser that came back.
+                        #[cfg(target_family = "wasm")]
+                        session::RestoreOutcome::LoggedIn { session, notice } => {
+                            self.emit(MatrixEvent::NewLogin);
+                            if !self.run_active_session(session, notice, &mut pending).await {
+                                return;
+                            }
+                            continue;
+                        }
+                        // A session restored with something to say.
                         session::RestoreOutcome::Running { session, notice } => {
                             if !self.run_active_session(session, notice, &mut pending).await {
                                 return;
@@ -2925,6 +2941,8 @@ impl Worker {
                 }
                 None => unreachable!(),
             };
+            // Every way to here is a login.
+            self.emit(MatrixEvent::NewLogin);
             if !self
                 .run_active_session(active, post_notice, &mut pending)
                 .await
@@ -3506,7 +3524,7 @@ impl Worker {
                 }
                 saving::Through::Ended(Err(err)) => {
                     tracing::warn!(why = %crate::logsafe::kind_any(&err), "login failed");
-                    let _ = events.send(MatrixEvent::LoginFailed(format!("{err:#}")));
+                    let _ = events.send(MatrixEvent::LoginFailed(saving.words(&err)));
                 }
                 // By the user: nothing to report.
                 saving::Through::Stopped => {}
@@ -11502,6 +11520,77 @@ mod tests {
         drop(turn);
         end.await;
         assert!(writes.turn().await.is_none());
+    }
+
+    /// The app has to tell the two apart: after a login the first lists of rooms are parts
+    /// of the whole, and at a start with a saved session the first one is whole.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_login_is_told_before_its_session_and_a_saved_session_comes_without_one() {
+        use std::sync::atomic::Ordering;
+
+        let server = MockMatrixServer::start(false).await;
+        let root =
+            std::env::temp_dir().join(format!("matrix-rat-new-login-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = Paths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            log_dir: root.join("log"),
+            runtime_dir: root.join("run"),
+            profile: "newlogin".into(),
+        };
+        paths.create_dirs().unwrap();
+        // What came until the session was synced, as far as it says how that began.
+        let begun = async |events: &mut crate::matrix::MatrixEventRx| {
+            let mut seen = Vec::new();
+            tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    match events.recv().await.expect("worker stopped") {
+                        MatrixEvent::LoginFailed(e) | MatrixEvent::Error(e) => panic!("{e}"),
+                        MatrixEvent::NewLogin => seen.push("login"),
+                        MatrixEvent::LoggedIn { .. } => seen.push("session"),
+                        MatrixEvent::Sync(SyncStatus::Synced) => return,
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("no sync");
+            seen
+        };
+
+        let (handle, mut events) =
+            spawn_with(paths.clone(), WorkerOptions::agent(SecretStoreMode::File));
+        handle.send(MatrixCmd::LoginPassword {
+            homeserver: server.base_url.clone(),
+            username: "alice".into(),
+            password: String::from("pw").into(),
+        });
+        assert_eq!(begun(&mut events).await, ["login", "session"]);
+        handle.send(MatrixCmd::Shutdown);
+        while events.recv().await.is_some() {}
+
+        let (handle, mut events) =
+            spawn_with(paths.clone(), WorkerOptions::agent(SecretStoreMode::File));
+        assert_eq!(begun(&mut events).await, ["session"]);
+
+        // A login again to the same session is one, too.
+        server.expire_soft.store(true, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while !matches!(
+                events.recv().await.expect("worker stopped"),
+                MatrixEvent::NeedReauth { .. }
+            ) {}
+        })
+        .await
+        .expect("no login was asked for");
+        handle.send(MatrixCmd::ReauthPassword {
+            password: String::from("pw").into(),
+        });
+        assert_eq!(begun(&mut events).await, ["login", "session"]);
+        handle.send(MatrixCmd::Shutdown);
+        while events.recv().await.is_some() {}
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test(flavor = "multi_thread")]

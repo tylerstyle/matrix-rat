@@ -306,7 +306,7 @@ impl HitMap {
 
     /// The topmost (last-registered) rectangle for `id`, useful when nested popups
     /// register the same hit kind twice in one frame.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fuzzing"))]
     pub fn last_rect_of(&self, id: HitId) -> Option<Rect> {
         self.entries
             .iter()
@@ -316,7 +316,7 @@ impl HitMap {
     }
 
     /// Every registered `(rect, id)` pair in draw order (later entries sit on top).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fuzzing"))]
     pub(crate) fn entries(&self) -> &[(Rect, HitId)] {
         &self.entries
     }

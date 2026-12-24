@@ -1,5 +1,7 @@
 //! Application state and input handling. The event loop is the shell's (`shell::terminal`).
 
+#[cfg(all(test, not(target_family = "wasm")))]
+mod again;
 mod attach;
 mod big_upload;
 mod catching;
@@ -16,12 +18,13 @@ mod emoji_browser;
 mod emotes;
 mod external_editor;
 mod files;
+mod first_room;
 mod fs_query;
 mod gallery;
 pub mod global_search;
 pub(crate) mod grant;
 mod identity;
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzzing"))]
 mod inventory;
 mod keybinds;
 mod keywords;
@@ -42,6 +45,8 @@ mod poll;
 mod previews;
 mod push;
 mod qr_login;
+#[cfg(all(any(test, feature = "fuzzing"), not(target_family = "wasm")))]
+pub(crate) mod random;
 mod recovery;
 mod replaced;
 mod rooms;
@@ -825,6 +830,9 @@ pub struct App {
     next_gen: u64,
     /// The open room was picked by the app, not by the user.
     auto_opened: bool,
+    /// Whether the topmost room may still take the place of the first one the app picked
+    /// (see `first_room`).
+    first_room: first_room::FirstRoom,
     /// The room to pick with the first list of rooms, if it is in it (see
     /// `set_reopen_room`).
     reopen_room: Option<String>,
@@ -1006,6 +1014,9 @@ pub struct App {
     /// [`TOAST_LONG_TIME`].
     pub(crate) toast_truncated: bool,
     pub(crate) toast_room: Option<(String, Instant)>,
+    /// Said as a toast while the user was typing or in another window, and to be said again
+    /// in windows that stay, at the next pause ([`App::tell_until_read`]).
+    pub(crate) tell_later: std::collections::VecDeque<String>,
     pub(crate) screen: Rect,
     pub(crate) should_quit: bool,
     pub(crate) suspend_requested: bool,
@@ -1493,6 +1504,7 @@ impl App {
             generation: 0,
             next_gen: 0,
             auto_opened: true,
+            first_room: Default::default(),
             reopen_room: None,
             chat_closed: false,
             esc_closes_chat: true,
@@ -1576,6 +1588,7 @@ impl App {
             toast: None,
             toast_truncated: false,
             toast_room: None,
+            tell_later: Default::default(),
             screen: Rect::default(),
             should_quit: false,
             suspend_requested: false,
@@ -2596,7 +2609,7 @@ impl App {
     /// The room currently open at the bottom of its main timeline (not scrolled up,
     /// not detached, not viewing a thread, and not covered by a modal/help/viewer), so
     /// returning to a visible tab clears notifications only when the newest main-timeline
-    /// messages are actually in view.
+    /// messages are actually in view. Not one that the app may still change for another.
     pub fn open_room_at_main_bottom(&self) -> Option<&str> {
         if self.chat_closed
             || self.modal.is_some()
@@ -2606,6 +2619,7 @@ impl App {
             || self.timeline.scroll != 0
             || self.timeline.detached
             || self.thread_open()
+            || self.first_room_may_change()
         {
             return None;
         }
@@ -3534,9 +3548,8 @@ impl App {
                     self.forget_what_the_account_kept();
                     self.show_toast("Logging out…");
                 } else {
-                    menu.confirm_logout = true;
                     // The question does not wait for the answer.
-                    menu.logout_asked = Some(request);
+                    menu.ask_logout(request);
                     self.devices.next_request = request;
                     self.send_matrix(MatrixCmd::Devices(
                         crate::matrix::DevicesCmd::CatchesAfterLogout { request },
@@ -3544,6 +3557,15 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Whether messages may be caught after a logout: not where it is known that they are not.
+    pub(crate) fn may_catch(&self) -> bool {
+        use crate::matrix::Catching;
+        !matches!(
+            self.devices.catching,
+            Some(Catching::Off | Catching::Unsupported)
+        )
     }
 
     /// What the "Log out" of the login screen (of a session to log in to again) says:
@@ -3720,6 +3742,8 @@ impl App {
         // A jump to a message that is still on its way would take the view
         // somewhere else afterwards.
         self.cancel_pending_jump();
+        // Also if it is the room the app opened by itself: it is wanted now.
+        self.keep_first_room();
         match self.modal {
             Some(Modal::Search(_)) => self.close_search(),
             Some(Modal::GlobalSearch(_)) => self.close_global_search(),
@@ -4317,6 +4341,7 @@ impl App {
         self.active = 0;
         // The next session starts as every one does: its first room opens by itself.
         self.chat_closed = false;
+        self.first_room = Default::default();
         self.active_from = None;
         self.mention_from = None;
         self.room_history.clear();
@@ -4332,6 +4357,7 @@ impl App {
         self.session_unsaved = false;
         self.earlier_stores = 0;
         self.verify = Default::default();
+        self.tell_later.clear();
         self.logged_out = true;
         self.spaces.clear();
         self.space = None;
@@ -5486,8 +5512,9 @@ impl App {
             return;
         }
         // Where the "new" line goes is read from the room's first messages after
-        // opening it; a receipt sent before that would move what it is read from.
-        if self.unread_line_pending() {
+        // opening it; a receipt sent before that would move what it is read from. And a
+        // room the app may still change for another was not chosen to be read.
+        if self.unread_line_pending() || self.first_room_may_change() {
             return;
         }
         let newest = self.messages().iter().rev().find_map(|m| match &m.item {
@@ -6058,7 +6085,10 @@ impl App {
             Action::Back => self.back(),
             Action::CloseChat => self.leave_for_room_list(),
             Action::PageUp => {
-                self.timeline.scroll += self.timeline.page.saturating_sub(1).max(1);
+                // At the oldest message already, it may stand at the most there is until the
+                // next draw.
+                let step = self.timeline.page.saturating_sub(1).max(1);
+                self.timeline.scroll = self.timeline.scroll.saturating_add(step);
                 self.timeline.older_armed = true;
             }
             Action::PageDown => {
@@ -6716,6 +6746,8 @@ impl App {
                     form.escape();
                 }
             }
+            // The key was meant for the window before it.
+            Some(Modal::Toast(popup)) if popup.just_opened() => {}
             Some(Modal::Recovery(_)) => {
                 self.modal = None;
                 self.show_toast("Encrypted history stays locked until you enter the key");
@@ -7105,15 +7137,19 @@ impl App {
             Some(Modal::CrashNote(_)) => self.on_crash_note_key(code, mods),
             Some(Modal::Collect(_)) => self.on_collect_key(code, mods),
             Some(Modal::Gallery(_)) => self.on_gallery_key(code, mods),
-            Some(Modal::Toast(_)) => {
-                if matches!(
-                    (code, mods),
-                    (
-                        KeyCode::Esc | KeyCode::Enter | KeyCode::Char(' ' | 'q'),
-                        KeyModifiers::NONE
-                    )
-                ) {
-                    self.modal = None;
+            Some(Modal::Toast(popup)) => {
+                let page = popup.page.saturating_sub(1).max(1) as isize;
+                match (code, mods) {
+                    (KeyCode::Enter | KeyCode::Char(' ' | 'q'), KeyModifiers::NONE) => {
+                        self.close_modal();
+                    }
+                    (KeyCode::Up, _) => popup.scroll_by(-1),
+                    (KeyCode::Down, _) => popup.scroll_by(1),
+                    (KeyCode::PageUp, _) => popup.scroll_by(-page),
+                    (KeyCode::PageDown, _) => popup.scroll_by(page),
+                    (KeyCode::Home, _) => popup.scroll = 0,
+                    (KeyCode::End, _) => popup.scroll = usize::MAX,
+                    _ => {}
                 }
             }
             None => {}
@@ -7169,8 +7205,10 @@ impl App {
                 // The same login goes on after it (the form keeps the account): a
                 // recovery key on screen is shown again then, as it cannot be later.
                 let shown_key = self.take_shown_recovery_key();
+                let room_open = self.open_room_id().is_some();
                 self.stash_for_session_reset(true);
                 self.reset_session();
+                self.first_room.login_again_asked(room_open);
                 self.devices.pending_key = shown_key;
                 let form = LoginForm::reauth(target, reason).browser_login(self.browser_login);
                 self.open_modal(Modal::Login(form));
@@ -7269,6 +7307,7 @@ impl App {
                 }
                 self.dirty = true;
             }
+            MatrixEvent::NewLogin => self.first_room.logged_in(),
             MatrixEvent::LoggedIn { user_id } => {
                 let first_login = self.user_id.is_none();
                 let restarted = !first_login || self.worker_restarted || self.session_restarting;
@@ -7337,6 +7376,7 @@ impl App {
             MatrixEvent::CaughtUp => {
                 self.caught_up = true;
                 self.unread.caught_up();
+                self.follow_first_room();
             }
             MatrixEvent::SyncTrouble(trouble) => self.sync_trouble = Some(trouble),
             MatrixEvent::Sync(status) => {
@@ -7368,6 +7408,7 @@ impl App {
                 self.open_pending_room();
                 self.search_check_room();
                 self.maybe_open_startup_target();
+                self.follow_first_room();
                 self.tell_interrupted_uploads();
             }
             // News of a session that has ended must not ask the next one for its key.
@@ -8041,6 +8082,9 @@ impl App {
                     .or_else(|| self.rooms.iter().position(|room| !room.is_pending()))
                     .unwrap_or(0);
                 reopened = again;
+                if open_id.is_none() {
+                    self.first_room_opened(again.is_some());
+                }
                 self.timeline = TimelineState::default();
                 if matches!(self.compose_mode, ComposeMode::Edit(_)) {
                     self.end_edit();
@@ -8160,7 +8204,9 @@ impl App {
     // ----- input ---------------------------------------------------------------------
 
     pub fn on_event(&mut self, event: InputEvent) {
+        self.show_open_field(&event);
         self.typing_from = Some(self.composer_mark());
+        self.first_room_used(&event);
         match event {
             InputEvent::Key(key) if key.kind != KeyEventKind::Release => {
                 self.on_key(key);
@@ -9147,9 +9193,8 @@ impl App {
                             && !self.recovery_key_shown()
                         {
                             self.composer.set_selection(None);
-                            self.modal = Some(Modal::Toast(crate::modal::ToastPopup {
-                                text: text.clone(),
-                            }));
+                            let text = text.clone();
+                            self.modal = Some(Modal::Toast(crate::modal::ToastPopup::new(text)));
                             self.dirty = true;
                         }
                     }
@@ -9295,6 +9340,7 @@ impl App {
                     | Modal::Collect(_)
                     | Modal::Gallery(_)
                     | Modal::Verify(_)
+                    | Modal::Toast(_)
             )
         ) {
             let delta = amount.delta(2);
@@ -9326,6 +9372,7 @@ impl App {
                 Some(Modal::CrashNote(_)) => self.scroll_crash_note(delta),
                 Some(Modal::Collect(_)) => self.scroll_collect(delta),
                 Some(Modal::Gallery(_)) => self.scroll_gallery(delta),
+                Some(Modal::Toast(popup)) => popup.scroll_by(delta),
                 // Row by row: the list follows the selected row. Not while a
                 // value is being typed.
                 Some(Modal::Settings(menu)) if menu.editing.is_none() => {
@@ -9619,6 +9666,7 @@ impl App {
         self.tick_fs_queries();
         self.older_retry_tick(crate::time::Instant::now());
         self.verify_tick();
+        self.tell_later_tick();
         // Also after a window closed by itself (`on_event` sees the others close).
         self.gallery_back();
         self.end_lost_gallery_walk();
@@ -9633,6 +9681,7 @@ impl App {
         self.tick_global_search();
         self.release_count_notices(COUNT_NOTICE_WAIT);
         self.save_idle_draft(drafts::IDLE);
+        self.first_room_tick();
         self.settle_unread_line();
         let over = self.toast.as_ref().is_some_and(|(text, since)| {
             let long = self.toast_truncated || crate::text::width(text) > TOAST_SHORT;
@@ -12109,7 +12158,10 @@ mod tests {
 
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         redraw(&mut app, &mut terminal);
-        find(&terminal, "It is too late to stop");
+        find(
+            &terminal,
+            "This login cannot be stopped any more; it is over in",
+        );
         assert!(!screen_text(&terminal).contains("Esc cancel"));
         // No key and no button does anything until it is done.
         assert!(!app.has_dismissible_overlay());
@@ -12121,7 +12173,14 @@ mod tests {
         app.perform(Action::LoginQr);
         assert!(names_sent(&mut commands).is_empty());
         redraw(&mut app, &mut terminal);
-        find(&terminal, "It is too late to stop");
+        find(
+            &terminal,
+            "This login cannot be stopped any more; it is over in",
+        );
+        let mut phone = Terminal::new(TestBackend::new(36, 23)).unwrap();
+        redraw(&mut app, &mut phone);
+        find(&phone, "This login cannot be stopped");
+        find(&phone, "any more; it is over in a");
 
         app.on_matrix(MatrixEvent::LoggedIn {
             user_id: "@alice:example.org".into(),
@@ -12450,6 +12509,28 @@ mod tests {
             !screen_text(&terminal).contains("No messages yet"),
             "an empty room it is not"
         );
+    }
+
+    /// On a phone the room list covers the chat: how far it is scrolled is only set right
+    /// when it is drawn again. PageUp before that still ends at the oldest message.
+    #[test]
+    fn jump_to_the_oldest_and_page_up_under_the_room_list_end_at_the_oldest_message() {
+        let (mut app, _, _commands) = connected();
+        let mut terminal = Terminal::new(TestBackend::new(41, 23)).unwrap();
+        let messages: Vec<Message> = (0..80)
+            .map(|n| remote(&n.to_string(), "ann", &format!("message no. {n}.")))
+            .collect();
+        app.on_matrix(timeline(&app, messages));
+        redraw(&mut app, &mut terminal);
+        find(&terminal, "message no. 79.");
+        app.set_focus(Pane::Sidebar);
+        redraw(&mut app, &mut terminal);
+        assert!(!screen_text(&terminal).contains("message no."));
+        app.perform(Action::JumpToOldest);
+        app.perform(Action::PageUp);
+        app.set_focus(Pane::Composer);
+        redraw(&mut app, &mut terminal);
+        find(&terminal, "message no. 0.");
     }
 
     /// In a room with more than a screen of messages, older history that could not be
@@ -17329,6 +17410,26 @@ mod tests {
         shown.push(view);
         shown.push(format!("{app:?} {:?}", app.text_focus()));
 
+        // An invitation, with something to say about the identity of the person in it.
+        let mut invitation = crate::manage::NewPopup::new(crate::manage::Stage::Invite);
+        invitation.room = Some((
+            "!hidden-room:private.example".into(),
+            "Secret Garden".into(),
+        ));
+        invitation.user = LineEdit::from("@bob:private.example");
+        invitation.past = Some(crate::matrix::PastMessages::Shareable);
+        invitation.set_doubt(
+            "@bob:private.example".into(),
+            crate::matrix::Doubt::Changed(crate::matrix::IdentityKey::for_test("Hush")),
+        );
+        app.modal = Some(Modal::New(Box::new(invitation)));
+        shown.push(format!("{app:?} {:?}", app.text_focus()));
+        // And what became of one, waiting to be told.
+        app.tell_later
+            .push_back("@bob:private.example: Identity changed".into());
+        shown.push(format!("{app:?}"));
+        app.tell_later.clear();
+
         // A waiting voice note, a draft playback, and a running recording with private
         // folders/commands: none of them leak into Debug.
         app.modal = None;
@@ -17498,9 +17599,7 @@ mod tests {
         assert!(!app.has_dismissible_overlay());
 
         // Toast modal counts as dismissible.
-        app.open_modal(Modal::Toast(crate::modal::ToastPopup {
-            text: "hello".to_owned(),
-        }));
+        app.open_modal(Modal::Toast(crate::modal::ToastPopup::new("hello")));
         assert!(app.has_dismissible_overlay());
         app.close_modal();
         assert!(!app.has_dismissible_overlay());

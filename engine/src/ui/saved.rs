@@ -272,12 +272,48 @@ fn draw_form(frame: &mut Frame, app: &mut App, area: Rect, state: &mut SavedPopu
         return;
     }
     let room = inner.width as usize;
+    // Too low for all: what is chosen is in sight, and an error has the last row.
+    let shown = inner.height - u16::from(form.error.is_some());
+    let counts: Vec<usize> = Preset::ALL
+        .iter()
+        .zip(&preset_whens)
+        .map(|(preset, when)| preset_line_count(preset.label(), when, room))
+        .collect();
+    let typed_line = 1 + counts.iter().sum::<usize>();
+    let chosen = match form.selected {
+        RemindForm::TYPED => typed_line..typed_line + 1,
+        RemindForm::CLEAR => typed_line + 2..typed_line + 2 + clear_rows,
+        preset => {
+            let before = 1 + counts.iter().take(preset).sum::<usize>();
+            before..before + counts.get(preset).copied().unwrap_or(1)
+        }
+    };
+    let total = typed_line + 2 + clear_rows;
+    let mut rows = shown as usize;
+    let mut first = crate::scroll::to_show(0, chosen.clone(), rows, total);
+    // What is typed goes into the field whatever is chosen: it is in sight as well, on the
+    // last row where its own is not.
+    let apart = !(first..first + rows).contains(&typed_line);
+    if apart {
+        rows -= 1;
+        first = crate::scroll::to_show(0, chosen, rows, total);
+    }
+    // Counted from the question on; the first ones may be out of sight.
+    let line_at = |line: u16| {
+        let line = usize::from(line);
+        let at = if apart && line == typed_line {
+            Some(rows)
+        } else {
+            line.checked_sub(first).filter(|line| *line < rows)
+        };
+        at.map_or(Rect::default(), |line| row(inner, line as u16))
+    };
     frame.render_widget(
         Line::from(Span::styled(
             "Remind me of this message:",
             theme.style(Role::Muted),
         )),
-        row(inner, 0),
+        line_at(0),
     );
     let mark = |selected: bool| {
         Span::styled(
@@ -296,10 +332,7 @@ fn draw_form(frame: &mut Frame, app: &mut App, area: Rect, state: &mut SavedPopu
     for (index, (preset, when)) in Preset::ALL.iter().zip(&preset_whens).enumerate() {
         let selected = form.selected == index;
         if 2 + width(preset.label()) + width(when) <= room {
-            if y >= inner.height {
-                break;
-            }
-            let at = row(inner, y);
+            let at = line_at(y);
             crate::ui::draw_line(
                 frame.buffer_mut(),
                 at,
@@ -318,10 +351,7 @@ fn draw_form(frame: &mut Frame, app: &mut App, area: Rect, state: &mut SavedPopu
             let last_idx = wrapped.len().saturating_sub(1);
             let mut when_placed = when_trimmed.is_empty();
             for (line_i, (prefix, part)) in wrapped.into_iter().enumerate() {
-                if y >= inner.height {
-                    break;
-                }
-                let at = row(inner, y);
+                let at = line_at(y);
                 let mut spans = vec![
                     Span::styled(prefix.clone(), theme.style(Role::TitleFocused)),
                     Span::styled(part.clone(), choice_style(selected)),
@@ -342,10 +372,7 @@ fn draw_form(frame: &mut Frame, app: &mut App, area: Rect, state: &mut SavedPopu
             }
             if !when_placed {
                 for (prefix, part) in super::wrap_choice("  ", when_trimmed, room) {
-                    if y >= inner.height {
-                        break;
-                    }
-                    let at = row(inner, y);
+                    let at = line_at(y);
                     crate::ui::draw_line(
                         frame.buffer_mut(),
                         at,
@@ -362,8 +389,9 @@ fn draw_form(frame: &mut Frame, app: &mut App, area: Rect, state: &mut SavedPopu
     }
 
     let typed = form.selected == RemindForm::TYPED;
-    let cursor = if y < inner.height {
-        let at = row(inner, y);
+    let at = line_at(y);
+    y += 1;
+    let cursor = if at.height > 0 {
         crate::ui::draw_line(frame.buffer_mut(), at, &Line::from(mark(typed)));
         app.hits.add(at, HitId::ReminderChoice(RemindForm::TYPED));
         let (cursor, input) = field(
@@ -377,30 +405,24 @@ fn draw_form(frame: &mut Frame, app: &mut App, area: Rect, state: &mut SavedPopu
         );
         app.hits.add(at, HitId::InputLabel(InputTarget::Reminder));
         app.hits.add(input, HitId::Input(InputTarget::Reminder));
-        y += 1;
         cursor
     } else {
         None
     };
-    if y < inner.height {
-        frame.render_widget(
-            Line::from(Span::styled(
-                truncate(&format!("  e.g. {WHEN_FORMS}"), room),
-                theme.style(Role::Muted),
-            )),
-            row(inner, y),
-        );
-        y += 1;
-    }
+    frame.render_widget(
+        Line::from(Span::styled(
+            truncate(&format!("  e.g. {WHEN_FORMS}"), room),
+            theme.style(Role::Muted),
+        )),
+        line_at(y),
+    );
+    y += 1;
 
     if form.has_reminder {
         let selected = form.selected == RemindForm::CLEAR;
         let prefix_str = if selected { "› " } else { "  " };
         for (prefix, part) in super::wrap_choice(prefix_str, "no reminder", room) {
-            if y >= inner.height {
-                break;
-            }
-            let at = row(inner, y);
+            let at = line_at(y);
             crate::ui::draw_line(
                 frame.buffer_mut(),
                 at,
@@ -413,15 +435,13 @@ fn draw_form(frame: &mut Frame, app: &mut App, area: Rect, state: &mut SavedPopu
             y += 1;
         }
     }
-    if let Some(error) = &form.error
-        && y < inner.height
-    {
+    if let Some(error) = &form.error {
         frame.render_widget(
             Line::from(Span::styled(
                 truncate(&sanitize_line(error), room),
                 theme.style(Role::Error),
             )),
-            row(inner, y),
+            row(inner, y.min(shown)),
         );
     }
     if let Some(cursor) = cursor.filter(|_| typed) {

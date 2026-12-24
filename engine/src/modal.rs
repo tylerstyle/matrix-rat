@@ -6,6 +6,8 @@ use crate::emoji;
 use crate::lineedit::LineEdit;
 use crate::matrix::{CustomEmoji, EmoteCatalog, Hold, ReauthKind, ReauthTarget, StickerItem};
 use crate::qr_login::QrLogin;
+use crate::time::Instant;
+use crate::verify::GUARD;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct ReauthInfo {
@@ -144,10 +146,10 @@ impl LoginForm {
     }
 
     /// What the form says when Esc came too late ([`Self::too_late_to_stop`]).
-    const TOO_LATE: &str = "It is too late to stop: this login is being saved…";
+    const TOO_LATE: &str = "This login cannot be stopped any more; it is over in a moment.";
 
-    /// The login the user stopped had begun to be saved, and is finished (the form is
-    /// under way again: Esc had given it back).
+    /// The login the user stopped had begun to be saved, or failed and is being logged out
+    /// again, and is finished (the form is under way again: Esc had given it back).
     pub fn stopped_too_late(&mut self) {
         self.code = None;
         self.browser_url = None;
@@ -793,7 +795,7 @@ impl EmojiPicker {
         Self::build(react_to, recent.to_vec(), custom, custom_targets, skin_tone)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fuzzing"))]
     pub fn for_reaction(index: usize, message_id: String) -> Self {
         Self::open(
             Some((index, message_id)),
@@ -2109,6 +2111,8 @@ pub struct SettingsMenu {
     pub show_theme_pair: bool,
     /// Where the app runs; determines which rows are shown.
     pub platform: crate::platform::Platform,
+    /// How it was drawn last: the row that asks before a logout stays where it was.
+    pub drawn: Option<crate::scroll::Drawn>,
 }
 
 impl SettingsMenu {
@@ -2172,6 +2176,15 @@ impl SettingsMenu {
         }
         self.stay_logged_in();
         self.editing = None;
+    }
+
+    /// Asks before a logout; `request` asks the worker what goes with the question.
+    pub fn ask_logout(&mut self, request: u64) {
+        self.confirm_logout = true;
+        self.logout_asked = Some(request);
+        if let Some(drawn) = &mut self.drawn {
+            drawn.asked = None;
+        }
     }
 
     /// Withdraws the question of a logout, with what was asked for it.
@@ -3415,10 +3428,54 @@ impl std::fmt::Debug for CrashNotePopup {
     }
 }
 
-/// Full text of a truncated status-line toast opened by tapping the phone status bar.
+/// Text in a window of its own, until it is closed: the whole of a status-line toast that was
+/// cut off, opened by tapping it, or something that must not pass by unread, which opens by
+/// itself.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ToastPopup {
     pub text: String,
+    /// When it opened, if it did so by itself: it closes only [`GUARD`] after that, so that a
+    /// key meant for what was there before does not close it unread.
+    unasked: Option<Instant>,
+    /// First row shown, where the text has more than fit ([`Self::page`]).
+    pub scroll: usize,
+    /// Rows shown at once (set by the UI renderer).
+    pub page: usize,
+}
+
+impl ToastPopup {
+    /// Opened by the user.
+    pub fn new(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            unasked: None,
+            scroll: 0,
+            page: 0,
+        }
+    }
+
+    /// Opened by itself.
+    pub fn unasked(text: impl Into<String>) -> Self {
+        Self {
+            unasked: Some(Instant::now()),
+            ..Self::new(text)
+        }
+    }
+
+    /// Nobody can have read it yet.
+    pub fn just_opened(&self) -> bool {
+        self.unasked.is_some_and(|since| since.elapsed() < GUARD)
+    }
+
+    pub fn scroll_by(&mut self, lines: isize) {
+        self.scroll = self.scroll.saturating_add_signed(lines);
+    }
+
+    /// The guard time is over.
+    #[cfg(test)]
+    pub fn settle(&mut self) {
+        self.unasked = None;
+    }
 }
 
 /// Hand-written: toast text stays out of debug logs.
@@ -3659,7 +3716,6 @@ pub(crate) mod tests {
         new.dir_query = typed("#secret:example.org");
         new.room = Some(("!secret-room:example.org".into(), "Secret Room".into()));
         new.error = Some("secret.example.org refused".into());
-        new.inviting = Some("@alice:secret.example.org".into());
 
         let info = crate::manage::InfoPopup::new(
             "!secret-room:example.org",
@@ -3942,9 +3998,9 @@ pub(crate) mod tests {
                 .collect(),
                 crate::gallery::Walk::Start,
             ))),
-            Modal::Toast(ToastPopup {
-                text: "alice said a secret thing that did not fit on one row".into(),
-            }),
+            Modal::Toast(ToastPopup::unasked(
+                "alice said a secret thing that did not fit on one row",
+            )),
             Modal::CrashNote(CrashNotePopup::new(
                 crate::crash::CrashNote::parse(&crate::crash::format_note(
                     crate::platform::Platform::Terminal,

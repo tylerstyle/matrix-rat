@@ -470,6 +470,32 @@ pub(crate) enum Readers {
 static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[cfg(not(target_family = "wasm"))]
+/// The numbers of the writes under way in this program: their new files are no leftovers
+/// ([`remove_written_halves`]).
+static UNDER_WAY: std::sync::Mutex<std::collections::BTreeSet<u64>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+#[cfg(not(target_family = "wasm"))]
+/// One write under way, by its number; over when dropped.
+struct UnderWay(u64);
+
+#[cfg(not(target_family = "wasm"))]
+impl UnderWay {
+    fn begin() -> Self {
+        let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        crate::locks::lock_or_recover(&UNDER_WAY).insert(n);
+        Self(n)
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl Drop for UnderWay {
+    fn drop(&mut self) {
+        crate::locks::lock_or_recover(&UNDER_WAY).remove(&self.0);
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
 /// Writes `bytes` to a new file next to `path` and puts it in `path`'s place in one
 /// step. The new file's name is this write's own (`<name>.<pid>-<n>.new`), so two
 /// programs saving one file at once (two profiles, one configuration) never write into
@@ -480,9 +506,9 @@ pub(crate) fn write_whole(path: &Path, bytes: &[u8], readers: Readers) -> io::Re
     let name = path
         .file_name()
         .ok_or_else(|| io::Error::other("no file name"))?;
-    let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let write = UnderWay::begin();
     let mut temporary = name.to_os_string();
-    temporary.push(format!(".{}-{n}.new", std::process::id()));
+    temporary.push(format!(".{}-{}.new", std::process::id(), write.0));
     let temporary = path.with_file_name(temporary);
     // A leftover of a program that had this one's number before: its mode is not known.
     let _ = std::fs::remove_file(&temporary);
@@ -515,7 +541,10 @@ pub(crate) fn write_whole(path: &Path, bytes: &[u8], readers: Readers) -> io::Re
 
 #[cfg(not(target_family = "wasm"))]
 /// Removes what [`write_whole`] left of `file` when it was cut short
-/// (`<name>.<pid>-<n>.new`). Best effort.
+/// (`<name>.<pid>-<n>.new`): files only, no link and no folder, and none this program is
+/// writing now. Another program's number says nothing: after a restart of the system any
+/// program may have it. So this is for files one program at a time writes, as the lock
+/// has it for a profile's, or for a file that is going away. Best effort.
 pub(crate) fn remove_written_halves(file: &Path) {
     let (Some(dir), Some(name)) = (file.parent(), file.file_name().and_then(|n| n.to_str())) else {
         return;
@@ -524,27 +553,39 @@ pub(crate) fn remove_written_halves(file: &Path) {
         return;
     };
     for entry in entries.flatten() {
-        let half = entry.file_name().to_str().is_some_and(|found| {
-            found
-                .strip_prefix(name)
-                .and_then(|rest| rest.strip_prefix('.'))
-                .and_then(|rest| rest.strip_suffix(".new"))
-                .and_then(|rest| rest.split_once('-'))
-                .is_some_and(|(pid, n)| {
-                    !pid.is_empty()
-                        && !n.is_empty()
-                        && pid.bytes().chain(n.bytes()).all(|b| b.is_ascii_digit())
-                })
-        });
-        if half {
+        let left = entry
+            .file_name()
+            .to_str()
+            .and_then(|found| written_half(name, found))
+            .is_some_and(|(pid, n)| {
+                pid.parse() != Ok(std::process::id())
+                    || !n
+                        .parse()
+                        .is_ok_and(|n: u64| crate::locks::lock_or_recover(&UNDER_WAY).contains(&n))
+            });
+        // The entry's own kind: a link is not followed.
+        if left && entry.file_type().is_ok_and(|kind| kind.is_file()) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
+/// The program's and the write's number in the name [`write_whole`] gives a new file of
+/// `name`; `None` for any other name.
+fn written_half<'a>(name: &str, found: &'a str) -> Option<(&'a str, &'a str)> {
+    let (pid, n) = found
+        .strip_prefix(name)?
+        .strip_prefix('.')?
+        .strip_suffix(".new")?
+        .split_once('-')?;
+    let number = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    (number(pid) && number(n)).then_some((pid, n))
+}
+
 /// In memory, for the tests of what the app keeps: a handle that shares its
 /// contents, so a test can look at what the app it was given wrote.
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzzing"))]
 #[derive(Clone, Default)]
 pub struct MemStorage {
     kept: std::rc::Rc<std::cell::RefCell<MemKept>>,
@@ -553,14 +594,14 @@ pub struct MemStorage {
 /// What a [`MemStorage`] keeps: the values by name, and apart from them what was set
 /// aside, by the name it was set aside from and its label (`label`, `label.1`…), so
 /// no value's name (a theme `a.b`) is taken for something set aside.
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzzing"))]
 #[derive(Default)]
 struct MemKept {
     entries: std::collections::BTreeMap<String, Vec<u8>>,
     asides: std::collections::BTreeMap<(String, String), Vec<u8>>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzzing"))]
 impl MemStorage {
     fn name(key: &Key) -> String {
         match key {
@@ -573,6 +614,7 @@ impl MemStorage {
     }
 
     /// Every name kept (asides as `<key>.<label>`), in order.
+    #[cfg(test)]
     pub fn names(&self) -> Vec<String> {
         let kept = self.kept.borrow();
         let mut names: Vec<String> = kept.entries.keys().cloned().collect();
@@ -593,7 +635,7 @@ impl MemStorage {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzzing"))]
 impl Storage for MemStorage {
     fn read(&self, key: &Key) -> Result<Option<Vec<u8>>> {
         Ok(self.kept.borrow().entries.get(&Self::name(key)).cloned())
@@ -989,6 +1031,56 @@ mod tests {
         std::fs::write(config.join("config.toml.mine.new"), b"x").unwrap();
         files.remove(&Key::Config, Removal::All).unwrap();
         assert!(config.join("config.toml.mine.new").exists());
+    }
+
+    /// Only what a write cut short left goes: files of that very name, of whatever
+    /// program, and none this program is writing.
+    #[test]
+    fn a_sweep_takes_left_halves_only() {
+        let dir = Dir::new("storage-sweep");
+        let file = dir.0.join("session.json");
+        let own = std::process::id();
+        let writing = UnderWay::begin();
+        let now = format!("session.json.{own}-{}.new", writing.0);
+        // The number of a program that surely runs, and of this one from an earlier run.
+        let parent = format!("session.json.{}-0.new", std::os::unix::process::parent_id());
+        let earlier = format!("session.json.{own}-{}.new", u64::MAX);
+        for name in [&now, &parent, &earlier, "session.json.4242-7.new"] {
+            std::fs::write(dir.0.join(name), b"half").unwrap();
+        }
+        let stays = [
+            "other.json.4242-7.new",
+            "session.json",
+            "session.json.4242-.new",
+            "session.json.4242-7.new.mine",
+            "session.json.4242-7a.new",
+            "session.json.new",
+            "session.jsonx.4242-7.new",
+        ];
+        for name in stays {
+            std::fs::write(dir.0.join(name), b"mine").unwrap();
+        }
+        std::fs::create_dir(dir.0.join("session.json.4242-8.new")).unwrap();
+        std::os::unix::fs::symlink(
+            dir.0.join("other.json.4242-7.new"),
+            dir.0.join("session.json.4242-9.new"),
+        )
+        .unwrap();
+
+        remove_written_halves(&file);
+        let mut left: Vec<String> = stays.map(str::to_owned).to_vec();
+        left.extend([
+            now.clone(),
+            "session.json.4242-8.new".to_owned(),
+            "session.json.4242-9.new".to_owned(),
+        ]);
+        left.sort();
+        assert_eq!(names(&dir.0), left);
+
+        // The write over, its file is a leftover as any other.
+        drop(writing);
+        remove_written_halves(&file);
+        assert!(!dir.0.join(now).exists());
     }
 
     /// Two programs saving the shared configuration at once (two profiles): the file is

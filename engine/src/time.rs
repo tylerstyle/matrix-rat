@@ -5,9 +5,17 @@
 //! such clock (`std::time::Instant::now` panics there), so `web_time`, which reads
 //! `performance.now()` and `Date.now()`, stands in. Use these, never `std::time::Instant`
 //! or `std::time::SystemTime`; `Duration` is the same everywhere and stays in `std::time`.
+//!
+//! The tests and the fuzzers are built with an `Instant` of our own around `std`'s
+//! ([`given`]): it is the same clock, unless a run asks for one that it moves on itself.
 
+#[cfg(all(not(target_family = "wasm"), not(any(test, feature = "fuzzing"))))]
+pub use std::time::Instant;
 #[cfg(not(target_family = "wasm"))]
-pub use std::time::{Instant, SystemTime, UNIX_EPOCH};
+pub use std::time::{SystemTime, UNIX_EPOCH};
+
+#[cfg(all(not(target_family = "wasm"), any(test, feature = "fuzzing")))]
+pub use given::Instant;
 
 #[cfg(target_family = "wasm")]
 pub use web_time::{Instant, SystemTime, UNIX_EPOCH};
@@ -48,6 +56,10 @@ impl Zone {
 
     /// Now, on this zone's clock.
     pub fn now(&self) -> ZonedDateTime {
+        #[cfg(all(not(target_family = "wasm"), any(test, feature = "fuzzing")))]
+        if let Some(now) = given::wall() {
+            return self.at(now);
+        }
         self.at(Timestamp::now())
     }
 
@@ -113,12 +125,170 @@ mod local {
     use jiff::tz::TimeZone;
     use jiff::{Timestamp, ZonedDateTime, civil};
 
+    /// The system's; Coordinated Universal Time with a clock that was given, so that a run
+    /// is the same on every machine.
+    fn zone() -> TimeZone {
+        #[cfg(any(test, feature = "fuzzing"))]
+        if super::given::wall().is_some() {
+            return TimeZone::UTC;
+        }
+        TimeZone::system()
+    }
+
     pub(super) fn at(at: Timestamp) -> ZonedDateTime {
-        at.to_zoned_datetime(TimeZone::system())
+        at.to_zoned_datetime(zone())
     }
 
     pub(super) fn earliest(wall: civil::DateTime) -> Option<Timestamp> {
-        super::earliest_in(&TimeZone::system(), wall)
+        super::earliest_in(&zone(), wall)
+    }
+}
+
+/// The clock of the tests and the fuzzers: `std`'s, until a run on this thread starts one
+/// of its own ([`GivenClock`]), which stands still but for what the run adds to it. The
+/// same steps then take the same time on every machine, a busy one too. Never in the app.
+#[cfg(all(not(target_family = "wasm"), any(test, feature = "fuzzing")))]
+pub(crate) mod given {
+    use std::cell::Cell;
+    use std::ops::{Add, AddAssign, Sub, SubAssign};
+    use std::sync::OnceLock;
+    use std::time::Duration;
+
+    use jiff::Timestamp;
+
+    thread_local! {
+        /// How far the clock of this thread's run has gone; `None` without one.
+        static GONE: Cell<Option<Duration>> = const { Cell::new(None) };
+    }
+
+    /// Where a given clock starts, for `Instant`: any moment will do, the same one for the
+    /// whole program.
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+
+    /// Where it starts, for dates: 2026-12-16 12:00 UTC, in milliseconds.
+    const WALL_START: i64 = 1_797_422_400_000;
+
+    /// The moment on the given clock's calendar, if this thread has one.
+    pub(super) fn wall() -> Option<Timestamp> {
+        let gone = i64::try_from(GONE.get()?.as_millis()).ok()?;
+        Timestamp::from_millisecond(WALL_START.checked_add(gone)?).ok()
+    }
+
+    /// A clock for a run on this thread, until it is dropped (after a panic too).
+    pub(crate) struct GivenClock(());
+
+    impl GivenClock {
+        pub(crate) fn start() -> Self {
+            GONE.set(Some(Duration::ZERO));
+            Self(())
+        }
+
+        /// Time passes.
+        pub(crate) fn pass(&self, time: Duration) {
+            GONE.set(GONE.get().map(|gone| gone.saturating_add(time)));
+        }
+    }
+
+    /// Whether this thread is in such a run, which is to be the same on every machine.
+    pub(crate) fn running() -> bool {
+        GONE.get().is_some()
+    }
+
+    impl Drop for GivenClock {
+        fn drop(&mut self) {
+            GONE.set(None);
+        }
+    }
+
+    /// `std::time::Instant`, but for `now` and `elapsed`, which go by the given clock of
+    /// this thread, if it has one.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct Instant(std::time::Instant);
+
+    impl Instant {
+        #[must_use]
+        pub fn now() -> Self {
+            Self(match GONE.get() {
+                Some(gone) => *START.get_or_init(std::time::Instant::now) + gone,
+                None => std::time::Instant::now(),
+            })
+        }
+
+        #[must_use]
+        pub fn elapsed(&self) -> Duration {
+            Self::now().saturating_duration_since(*self)
+        }
+
+        #[must_use]
+        pub fn duration_since(&self, earlier: Self) -> Duration {
+            self.0.duration_since(earlier.0)
+        }
+
+        #[must_use]
+        pub fn saturating_duration_since(&self, earlier: Self) -> Duration {
+            self.0.saturating_duration_since(earlier.0)
+        }
+
+        #[must_use]
+        pub fn checked_duration_since(&self, earlier: Self) -> Option<Duration> {
+            self.0.checked_duration_since(earlier.0)
+        }
+
+        #[must_use]
+        pub fn checked_add(&self, time: Duration) -> Option<Self> {
+            self.0.checked_add(time).map(Self)
+        }
+
+        #[must_use]
+        pub fn checked_sub(&self, time: Duration) -> Option<Self> {
+            self.0.checked_sub(time).map(Self)
+        }
+    }
+
+    impl Add<Duration> for Instant {
+        type Output = Self;
+        fn add(self, time: Duration) -> Self {
+            Self(self.0 + time)
+        }
+    }
+
+    impl AddAssign<Duration> for Instant {
+        fn add_assign(&mut self, time: Duration) {
+            self.0 += time;
+        }
+    }
+
+    impl Sub<Duration> for Instant {
+        type Output = Self;
+        fn sub(self, time: Duration) -> Self {
+            Self(self.0 - time)
+        }
+    }
+
+    impl SubAssign<Duration> for Instant {
+        fn sub_assign(&mut self, time: Duration) {
+            self.0 -= time;
+        }
+    }
+
+    impl Sub for Instant {
+        type Output = Duration;
+        fn sub(self, earlier: Self) -> Duration {
+            self.0 - earlier.0
+        }
+    }
+
+    /// For tokio's timers (`crate::rt`).
+    impl From<Instant> for tokio::time::Instant {
+        fn from(at: Instant) -> Self {
+            at.0.into()
+        }
+    }
+
+    impl From<std::time::Instant> for Instant {
+        fn from(at: std::time::Instant) -> Self {
+            Self(at)
+        }
     }
 }
 
@@ -197,6 +367,31 @@ mod tests {
             .to_zoned_datetime(TimeZone::UTC)
             .unwrap()
             .timestamp()
+    }
+
+    /// The clock of a run on given time stands still but for what the run adds, dates and
+    /// times go by it, and once it is dropped the machine's clock is back.
+    #[test]
+    fn a_given_clock_moves_only_when_it_is_told_to() {
+        use std::time::Duration;
+        let clock = given::GivenClock::start();
+        let began = Instant::now();
+        assert_eq!(
+            Zone::Local.now().datetime(),
+            date(2026, 12, 16).at(12, 0, 0, 0)
+        );
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(began.elapsed(), Duration::ZERO);
+        clock.pass(Duration::from_secs(13 * 60 * 60));
+        assert_eq!(began.elapsed(), Duration::from_secs(13 * 60 * 60));
+        assert_eq!(
+            Zone::Local.now().datetime(),
+            date(2026, 12, 17).at(1, 0, 0, 0)
+        );
+        drop(clock);
+        let began = Instant::now();
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(began.elapsed() >= Duration::from_millis(5));
     }
 
     #[test]

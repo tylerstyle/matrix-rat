@@ -10,11 +10,13 @@ use matrix_sdk::ruma::{EventId, MatrixToUri, MatrixUri, RoomAliasId, RoomId, Ser
 
 use crate::lineedit::{EditOutcome, LineEdit};
 use crate::matrix::{
-    AllowLock, MemberRole, NotifyLevel, RoomAllow, RoomDetails, RoomGuestAccess, RoomImagePackInfo,
-    RoomJoinRule, RoomKnockRequest, RoomMember, RoomPermissions, SpaceChild,
+    AllowLock, Doubt, MemberRole, NotifyLevel, RoomAllow, RoomDetails, RoomGuestAccess,
+    RoomImagePackInfo, RoomJoinRule, RoomKnockRequest, RoomMember, RoomPermissions, SpaceChild,
 };
 use crate::model::RoomKind;
+use crate::scroll::Drawn;
 use crate::time::Instant;
+use crate::verify::GUARD;
 
 // ----- addresses ---------------------------------------------------------------------
 
@@ -475,6 +477,10 @@ pub fn invited_text(accepted: bool, past: crate::matrix::PastShared) -> &'static
         (false, PastShared::Unsure) => {
             "Invitation sent · past messages shared, if they have a verified device"
         }
+        (false, PastShared::Changed) => {
+            "Invitation sent · past messages shared, but their identity changed meanwhile: ask \
+             them whether they reset it"
+        }
         (false, PastShared::No) => "Invitation sent",
         (true, PastShared::Given) => "Join request accepted · past messages shared",
         (true, PastShared::NoVerifiedDevice) => {
@@ -483,6 +489,10 @@ pub fn invited_text(accepted: bool, past: crate::matrix::PastShared) -> &'static
         (true, PastShared::Unsure) => {
             "Join request accepted · past messages shared, if they have a verified device"
         }
+        (true, PastShared::Changed) => {
+            "Join request accepted · past messages shared, but their identity changed meanwhile: \
+             ask them whether they reset it"
+        }
         (true, PastShared::No) => "Join request accepted",
     }
 }
@@ -490,6 +500,29 @@ pub fn invited_text(accepted: bool, past: crate::matrix::PastShared) -> &'static
 /// Said when past messages were to be shared and the room turned out not to allow it any
 /// more: its settings can change while the popup is open.
 pub const INVITED_WITHOUT: &str = "Invitation sent · past messages could not be shared";
+
+/// Said above the requests to join a room whose past newcomers can read.
+pub const ACCEPTED_READ_PAST: &str = "Whoever you accept can read what was written before.";
+
+/// What is known of the person in the field of an invitation, before they are sent the keys
+/// to past messages.
+#[derive(Clone)]
+pub struct PersonCheck {
+    /// Whom this is about.
+    user_id: String,
+    /// Number of the question, until it is answered.
+    request: Option<u64>,
+    /// What there is to say about them; it turned the switch off.
+    doubt: Option<Doubt>,
+    /// What the switch said before that, which holds for everybody else.
+    share_usual: bool,
+    /// When this was said: the switch and the button take nothing for a moment
+    /// ([`crate::verify::GUARD`]), so that a key meant for the switch as it was does not
+    /// turn it on again.
+    since: Instant,
+    /// What there is to say was on screen when the popup was drawn last.
+    on_screen: bool,
+}
 
 /// Action button inside the Room Preview screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -628,11 +661,11 @@ pub struct NewPopup {
     /// When it was asked for last.
     pub past_asked: Option<Instant>,
     /// Send the keys to past messages along. On, as the room's own setting says, until the
-    /// user turns it off.
+    /// user turns it off, or there is something to say about the person first
+    /// ([`Self::doubt`]): then it takes the user to turn it on again.
     pub share_past: bool,
-    /// The person whose invitation is awaited: an answer about someone invited before,
-    /// from a popup closed since, is not this one's.
-    pub inviting: Option<String>,
+    /// What is known of the person in the field, once the worker was asked.
+    pub check: Option<PersonCheck>,
     /// Number of the request whose answer is awaited; answers to others are not ours.
     pub request: Option<u64>,
     /// Type-ahead user search matches shown under the user ID field.
@@ -732,7 +765,7 @@ impl NewPopup {
             past_request: None,
             past_asked: None,
             share_past: true,
-            inviting: None,
+            check: None,
             request: None,
             user_results: Vec::new(),
             user_selected: None,
@@ -813,9 +846,16 @@ impl NewPopup {
             (Stage::Create | Stage::CreateSpace, Self::ACCESS) => self.public = !self.public,
             (Stage::Create, Self::EXTRA) if !self.public => self.encrypted = !self.encrypted,
             (Stage::Invite, Self::SHARE) if self.share_offered() => {
-                self.share_past = !self.share_past;
-                // What failed was failing to share: not the news any more.
-                self.error = None;
+                if self.just_doubted() {
+                    return true;
+                }
+                // Only somebody who can read why it is off has been told.
+                if self.share_past || self.doubt_on_screen() {
+                    self.share_past = !self.share_past;
+                }
+                // What failed was failing to share: not the news any more. What there is to
+                // say about the person stays, whichever way the switch is.
+                self.error = self.doubt().map(|doubt| doubt.reason().to_owned());
             }
             _ => return false,
         }
@@ -824,7 +864,146 @@ impl NewPopup {
 
     /// Whether the user has a say in sharing past messages with the person invited.
     pub fn share_offered(&self) -> bool {
+        self.past_shareable() && !matches!(self.doubt(), Some(Doubt::NoLongerVerified))
+    }
+
+    /// Whether the room's past could go along with this invitation.
+    fn past_shareable(&self) -> bool {
         self.stage == Stage::Invite && self.past == Some(crate::matrix::PastMessages::Shareable)
+    }
+
+    /// What there is to say about the person in the field before the past is shared with them.
+    pub fn doubt(&self) -> Option<&Doubt> {
+        self.check.as_ref()?.doubt.as_ref()
+    }
+
+    /// What there is to say about the person is what the popup says now.
+    pub fn says_doubt(&self) -> bool {
+        self.busy.is_none()
+            && self.doubt().is_some_and(|doubt| {
+                let said = self.error.as_deref();
+                said.is_some_and(|said| said.contains(doubt.headline()))
+            })
+    }
+
+    /// Something was said about the person only a moment ago.
+    pub fn just_doubted(&self) -> bool {
+        self.check
+            .as_ref()
+            .is_some_and(|check| check.doubt.is_some() && check.since.elapsed() < GUARD)
+    }
+
+    /// Nothing there is to say about the person is missing on the screen.
+    fn doubt_on_screen(&self) -> bool {
+        self.check
+            .as_ref()
+            .is_none_or(|check| check.doubt.is_none() || check.on_screen)
+    }
+
+    /// The popup was drawn with these `lines` of its message in view.
+    pub fn message_drawn(&mut self, lines: &[String]) {
+        if let Some(check) = &mut self.check
+            && let Some(doubt) = &check.doubt
+        {
+            check.on_screen = lines.join(" ").contains(doubt.headline());
+        }
+    }
+
+    /// The guard time is over.
+    #[cfg(test)]
+    pub fn settle(&mut self) {
+        if let Some(check) = &mut self.check
+            && let Some(before) = check.since.checked_sub(GUARD)
+        {
+            check.since = before;
+        }
+    }
+
+    /// The person in the field, if the past could go to them and nobody asked yet how they
+    /// stand.
+    pub fn person_to_check(&self) -> Option<String> {
+        if !self.past_shareable() || self.busy.is_some() {
+            return None;
+        }
+        let user_id = parse_user(self.user.as_str()).ok()?;
+        (!self.is_checked(&user_id)).then_some(user_id)
+    }
+
+    fn is_checked(&self, user_id: &str) -> bool {
+        self.check
+            .as_ref()
+            .is_some_and(|check| check.user_id == user_id)
+    }
+
+    /// The worker was asked about `user_id`, with this number.
+    pub fn check_asked(&mut self, user_id: String, request: u64) {
+        self.forget_person();
+        self.check = Some(PersonCheck {
+            user_id,
+            request: Some(request),
+            doubt: None,
+            share_usual: self.share_past,
+            since: Instant::now(),
+            on_screen: false,
+        });
+    }
+
+    /// The worker's answer to the question `request`. One about somebody who is no longer in
+    /// the field is dropped, and so is one that comes when the invitation is on its way: the
+    /// worker has looked again for that.
+    pub fn answer_check(&mut self, request: u64, doubt: Option<Doubt>) {
+        if self.busy.is_some() {
+            return;
+        }
+        let Some(check) = &mut self.check else {
+            return;
+        };
+        if check.request != Some(request) {
+            return;
+        }
+        check.request = None;
+        if let Some(doubt) = doubt {
+            let user_id = check.user_id.clone();
+            self.error = Some(doubt.reason().to_owned());
+            self.set_doubt(user_id, doubt);
+        }
+    }
+
+    /// There is something to say about `user_id`, the person in the field: the past is not
+    /// shared with them unless the user turns it on now.
+    pub fn set_doubt(&mut self, user_id: String, doubt: Doubt) {
+        self.forget_person();
+        self.check = Some(PersonCheck {
+            user_id,
+            request: None,
+            doubt: Some(doubt),
+            share_usual: self.share_past,
+            since: Instant::now(),
+            on_screen: false,
+        });
+        self.share_past = false;
+        self.focus = self.focus.min(self.slots() - 1);
+    }
+
+    /// The field was typed into. What was said of one person says nothing of the next.
+    pub fn person_edited(&mut self) {
+        match parse_user(self.user.as_str()) {
+            // A space more, or the like: what was said still holds.
+            Ok(user_id) if self.is_checked(&user_id) => {
+                if let Some(doubt) = self.doubt() {
+                    self.error = Some(doubt.reason().to_owned());
+                }
+            }
+            _ => self.forget_person(),
+        }
+    }
+
+    fn forget_person(&mut self) {
+        if let Some(check) = self.check.take()
+            && check.doubt.is_some()
+        {
+            self.share_past = check.share_usual;
+        }
     }
 
     /// What the person invited will be able to read of the past, in a line for the popup.
@@ -877,6 +1056,8 @@ impl NewPopup {
         self.stage = stage;
         self.focus = 0;
         self.error = None;
+        // Its reason went with the error.
+        self.forget_person();
         self.clear_user_search();
         if stage != Stage::Preview {
             self.preview_loading = false;
@@ -1618,6 +1799,8 @@ pub struct RoleChooser {
     pub admin_count: usize,
     pub options: Vec<(i64, &'static str)>,
     pub selected: usize,
+    /// First line of the options shown, where not all of them fit (as of the last draw).
+    pub scroll: usize,
     pub confirm_last_admin: bool,
 }
 
@@ -1654,6 +1837,7 @@ impl RoleChooser {
             admin_count,
             options,
             selected,
+            scroll: 0,
             confirm_last_admin: false,
         }
     }
@@ -1671,10 +1855,14 @@ impl RoleChooser {
         self.options.get(self.selected).copied()
     }
 
+    /// Chooses an option. The one that asks to be chosen again still asks: this may be the
+    /// second time.
     pub fn select(&mut self, index: usize) -> bool {
         if index < self.options.len() {
+            if index != self.selected {
+                self.confirm_last_admin = false;
+            }
             self.selected = index;
-            self.confirm_last_admin = false;
             true
         } else {
             false
@@ -1692,6 +1880,9 @@ pub enum Pending {
     /// A direct chat to open, by the number of the request.
     Chat(u64),
     Change(crate::matrix::Change),
+    /// Someone who asked to join to be let in, by the number of the request: the next one
+    /// can be accepted while this answer is still to come.
+    Accept(u64),
     Leave,
     /// A change of a space, by the number of the request.
     Space(u64),
@@ -1928,6 +2119,8 @@ pub struct InfoPopup {
     pub page: usize,
     /// Ask the next draw to bring the selected row into view.
     pub reveal: bool,
+    /// How it was drawn last: a row that asks stays where it was.
+    pub drawn: Option<Drawn>,
     /// Whether the collapsible Room settings section above Members is expanded.
     pub settings_open: bool,
     /// Active Room Settings sub-dialog (JoinRule / History / EncryptConfirm / Picture / Addresses / Permissions).
@@ -1983,6 +2176,7 @@ impl InfoPopup {
             scroll: 0,
             page: 10,
             reveal: true,
+            drawn: None,
             settings_open: false,
             setting_view: None,
             listed: Asked::default(),
@@ -2038,6 +2232,18 @@ impl InfoPopup {
     pub fn wait_for(&mut self, pending: Pending, label: &'static str) {
         self.busy = Some(label);
         self.pending = Some(pending);
+    }
+
+    /// Asks `question` about the selected row. It stands alone: what was open to be chosen
+    /// or typed there closes.
+    pub fn ask(&mut self, question: Confirm) {
+        self.ban_prompt = None;
+        self.role_chooser = None;
+        self.confirm = Some(question);
+        self.reveal = true;
+        if let Some(drawn) = &mut self.drawn {
+            drawn.asked = None;
+        }
     }
 
     /// Ends the wait if `answer` is the one waited for.
@@ -2353,6 +2559,13 @@ impl InfoPopup {
         } else {
             None
         }
+    }
+
+    /// What accepting a request to join gives away, in a line for above them.
+    pub fn accepting_shares(&self) -> Option<&'static str> {
+        let details = self.details.as_ref()?;
+        (details.newcomers_read_past && details.knock_requests.iter().any(|req| req.acceptable))
+            .then_some(ACCEPTED_READ_PAST)
     }
 
     pub fn selected_knock_request(&self) -> Option<&RoomKnockRequest> {
@@ -2674,6 +2887,7 @@ impl InfoPopup {
         }
         self.scroll = (self.scroll as isize + lines).max(0) as usize;
         self.reveal = false;
+        self.drawn = None;
     }
 
     /// How leaving is called for this kind of room.
@@ -3089,6 +3303,21 @@ mod tests {
         assert_eq!(form.name.len(), NAME_MAX - 1);
         form.topic.insert(&"y".repeat(FIELD_MAX + 10));
         assert_eq!(form.topic.len(), FIELD_MAX);
+    }
+
+    #[test]
+    fn a_popup_opened_anew_keeps_nothing_that_was_said_of_a_person() {
+        let mut popup = NewPopup::new(Stage::Invite);
+        popup.past = Some(crate::matrix::PastMessages::Shareable);
+        popup.user.set("@bob:example.org");
+        popup.set_doubt("@bob:example.org".into(), Doubt::NoLongerVerified);
+        assert!(!popup.share_offered());
+        popup.go(Stage::Invite);
+        assert_eq!(popup.doubt(), None);
+        assert!(popup.share_offered());
+        assert!(popup.share_past);
+        // And whoever is in the field is asked about again.
+        assert_eq!(popup.person_to_check().as_deref(), Some("@bob:example.org"));
     }
 
     #[test]

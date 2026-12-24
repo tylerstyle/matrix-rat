@@ -2,6 +2,7 @@
 # Runs the fuzzers (fuzz/README.md), inside `nix-shell fuzz/shell.nix`:
 #
 #   fuzz/run.sh <target|all> <seconds> [--keep-going]
+#   fuzz/run.sh --build        # build every target and run none (for fuzz/nightly.sh)
 #
 # Each target runs for <seconds>, starting from its seeds (fuzz/corpus/<target>/) and what
 # earlier runs found (fuzz/work/<target>/, not in git), within a memory limit and a time
@@ -13,7 +14,8 @@
 # Without --keep-going a target stops at its first finding. With it, the target runs in
 # a child process that is started again after each finding, so one run collects them all;
 # it finds the same fault many times over, so of the cases that fail at one place (the
-# file and line of the panic, or the kind: a timeout, too much memory) only the smallest
+# file and line of the panic, what the target calls it in a line `finding: ...`, or the
+# kind: a timeout, too much memory) only the smallest
 # is kept, and none for a place a case in regressions/ already fails at. What an earlier
 # run left in fuzz/artifacts/<target>/ is removed before the target runs again.
 #
@@ -25,17 +27,23 @@
 set -euo pipefail
 
 usage() {
-  echo "usage: $(basename "$0") <target|all> <seconds> [--keep-going]" >&2
+  echo "usage: $(basename "$0") <target|all> <seconds> [--keep-going], or --build" >&2
   exit 2
 }
-[ $# -ge 2 ] || usage
-which=$1
-seconds=$2
 keep_going=0
-[ "${3:-}" = --keep-going ] && keep_going=1
-[ $# -le 3 ] || usage
-# At least a second: libFuzzer takes 0 as no limit at all.
-case "$seconds" in '' | *[!0-9]* | 0*) usage ;; esac
+if [ "${1:-}" = --build ]; then
+  [ $# = 1 ] || usage
+  which=all
+  seconds=
+else
+  [ $# -ge 2 ] || usage
+  which=$1
+  seconds=$2
+  [ "${3:-}" = --keep-going ] && keep_going=1
+  [ $# -le 3 ] || usage
+  # At least a second: libFuzzer takes 0 as no limit at all.
+  case "$seconds" in '' | *[!0-9]* | 0*) usage ;; esac
+fi
 
 cd "$(dirname "$0")/.."
 command -v cargo-fuzz >/dev/null || {
@@ -62,6 +70,7 @@ if [ "$which" = all ]; then
 else
   cargo fuzz build "${flags[@]}" "$which"
 fi
+[ -n "$seconds" ] || exit 0
 bin_dir="${CARGO_TARGET_DIR:-fuzz/target}/$(rustc -vV | sed -n 's/^host: //p')/release"
 
 # Where one case fails, in the limits of its target's run: the place of its panic (the
@@ -69,6 +78,9 @@ bin_dir="${CARGO_TARGET_DIR:-fuzz/target}/$(rustc -vV | sed -n 's/^host: //p')/r
 fails_at() {
   local out place
   out=$("$bin_dir/$1" -timeout="$timeout" -rss_limit_mb=2048 "$2" 2>&1) && { echo passes; return; }
+  # A target whose one rule can be broken in many ways says which, in a line of its own.
+  place=$(printf '%s\n' "$out" | grep -m1 '^finding: ' | cut -c10-200) || true
+  [ -z "$place" ] || { echo "$place"; return; }
   # No panic (a timeout, too much memory) is a place too: grep finds nothing then.
   place=$(printf '%s\n' "$out" | grep -m1 -o 'panicked at [^ ]*' | sed 's/^panicked at //; s/:$//; s|^.*/engine/|engine/|') || true
   if [ -n "$place" ]; then echo "$place"
@@ -94,6 +106,8 @@ for target in $targets; do
     # A string of at most 166 characters, and a small picture.
     blurhash) timeout=2 max_len=4096 ;;
     keys | osc11) timeout=2 max_len=256 ;;
+    # A frame after each of at most eighty events (MOST_BYTES in engine/src/app/random.rs).
+    app_events) timeout=5 max_len=244 ;;
     *) timeout=2 max_len=65536 ;;
   esac
   options=(

@@ -28,6 +28,7 @@ use crate::matrix::auth::{https_or_loopback, names_this_machine};
 use crate::matrix::grant::{CodeData, PATIENCE};
 use crate::matrix::qr_login::{Left, QrLoginEnd, QrLoginStep};
 use crate::matrix::requests::STEP;
+use crate::matrix::saving::LOGOUT_CLOSING;
 use crate::rt;
 
 /// Whether the login goes on, as the worker says.
@@ -64,7 +65,7 @@ impl Default for Times {
             patience: PATIENCE,
             keys: Duration::from_secs(2 * 60),
             log_out: Duration::from_secs(10),
-            log_out_closing: Duration::from_millis(1500),
+            log_out_closing: LOGOUT_CLOSING,
             rename: Duration::from_secs(5),
         }
     }
@@ -234,6 +235,14 @@ fn may_go_on(start: &Url, now: &Url) -> bool {
     https_or_loopback(now) && (names_this_machine(start) || !names_this_machine(now))
 }
 
+/// Whether the token of a login that began at `start` may be sent to `at`, where the
+/// server says a login ends: by the same rule as for the login itself, so a server
+/// elsewhere does not get one sent to this machine. Where the user typed `http://`
+/// (`plain_http`), the login went over it, and its end may, too.
+fn may_be_told(start: &Url, plain_http: bool, at: &Url) -> bool {
+    may_go_on(start, at) || (plain_http && at.scheme() == "http" && !names_this_machine(at))
+}
+
 /// What sends the requests of a login by code. The SDK takes the homeserver the other
 /// device names before it asks anybody, so a login that did not begin on this machine
 /// sends nothing over plain http, whatever is named.
@@ -244,9 +253,11 @@ fn http_client(start: &Url) -> reqwest::ClientBuilder {
 /// What logs a login's device out: it sends a token, so only to the very address the
 /// server named, never on to one that address answers with.
 fn revoking_client(start: &Url) -> reqwest::Result<reqwest::Client> {
-    http_client(start)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
+    revoking(http_client(start))
+}
+
+fn revoking(client: reqwest::ClientBuilder) -> reqwest::Result<reqwest::Client> {
+    client.redirect(reqwest::redirect::Policy::none()).build()
 }
 
 /// What the account service is told of this app. The device code is what this login uses;
@@ -367,33 +378,8 @@ impl<'a> Stores<'a> {
 
     /// `None` before the server gave the client its tokens: there is nothing to end.
     async fn way_out(&self, times: &Times) -> Option<WayOut> {
-        let oauth = self.client.oauth();
-        let client_id = oauth.client_id()?.to_string();
-        let tokens = self.client.session_tokens()?;
-        // Either ends the login, but an access token may have run out by now (some last
-        // minutes only), and a server may answer for one it no longer knows as for one it
-        // has ended. A refresh token lasts as long as the login, and every server has to
-        // take it here. Never both: once the first has ended the login, a server may
-        // refuse the second.
-        let (kind, token) = match tokens.refresh_token {
-            Some(token) => ("refresh_token", token),
-            None => ("access_token", tokens.access_token),
-        };
-        // Asked for when the login registered, at the server it goes on at; so this is
-        // no request, but nothing depends on that.
-        let known = rt::timeout(times.log_out_closing, oauth.cached_server_metadata()).await;
-        let at = match known {
-            Ok(Ok(metadata)) => Some(metadata.revocation_endpoint),
-            Ok(Err(_)) | Err(_) => None,
-        };
-        Some(WayOut {
-            http: self.revoking.clone(),
-            start: self.start.clone(),
-            at,
-            client_id,
-            kind,
-            token: Zeroizing::new(token),
-        })
+        let (http, start) = (self.revoking.clone(), self.start.clone());
+        WayOut::of(&self.client, http, start, false, times.log_out_closing).await
     }
 
     /// Ends a login that is not kept: its device is logged out if it has its tokens, its
@@ -408,7 +394,7 @@ impl<'a> Stores<'a> {
     ) -> NotLoggedIn {
         // Whatever step was shown last: the tokens can have come since.
         let left = match self.way_out(times).await {
-            Some(way_out) => way_out.left(stop, times).await,
+            Some(way_out) => way_out.left(out_of_time(stop, times)).await,
             None if approving => Left::IfApproved,
             None => Left::Nothing,
         };
@@ -480,7 +466,7 @@ impl<'a> Stores<'a> {
             Err(err) => {
                 not_saved(&err);
                 let left = match way_out {
-                    Some(way_out) => way_out.left(stop, times).await,
+                    Some(way_out) => way_out.left(out_of_time(stop, times)).await,
                     None => Left::Device,
                 };
                 delete(&dir).await;
@@ -546,12 +532,33 @@ async fn delete(dir: &Path) -> bool {
 /// How long to wait before the server is asked once more to log a device out.
 const ASK_AGAIN: Duration = Duration::from_secs(1);
 
+/// Logs the login by the browser of `client` out again, within `most`: what may be left
+/// of its device. `None`: the server has given it no tokens. The login may have begun on
+/// plain http, as the user typed it: then the server may end it there, too.
+pub(super) async fn end_browser_login(client: &Client, most: Duration) -> Option<Left> {
+    let start = client.homeserver();
+    let plain_http = start.scheme() == "http";
+    let built = revoking(super::http_client(!plain_http));
+    let out_of_time = rt::sleep(most);
+    let http = match built {
+        Ok(http) => http,
+        Err(err) => {
+            tracing::warn!(why = %crate::logsafe::kind(&err), "could not log out a device");
+            return client.session_tokens().map(|_| Left::Device);
+        }
+    };
+    let way_out = WayOut::of(client, http, start, plain_http, most).await?;
+    Some(way_out.left(out_of_time).await)
+}
+
 /// What logs a login's device out again: read while its client is still open, of use
 /// once that is closed, too. It holds a token, so it has no `Debug`.
 struct WayOut {
     http: reqwest::Client,
     /// Where the login began.
     start: Url,
+    /// The user typed that address with `http://`.
+    plain_http: bool,
     /// Where the server ends a login; not known only if it no longer said so.
     at: Option<Url>,
     client_id: String,
@@ -561,9 +568,48 @@ struct WayOut {
 }
 
 impl WayOut {
-    /// Logs the device out: what may be left of it.
-    async fn left(&self, stop: &mut watch::Receiver<Stop>, times: &Times) -> Left {
-        if self.log_out(stop, times).await {
+    /// Of the login of `client`: `None` before the server gave it its tokens, for there is
+    /// nothing to end. `most`: how long the server's address for it may take to be known.
+    async fn of(
+        client: &Client,
+        http: reqwest::Client,
+        start: Url,
+        plain_http: bool,
+        most: Duration,
+    ) -> Option<Self> {
+        let oauth = client.oauth();
+        let client_id = oauth.client_id()?.to_string();
+        let tokens = client.session_tokens()?;
+        // Either ends the login, but an access token may have run out by now (some last
+        // minutes only), and a server may answer for one it no longer knows as for one it
+        // has ended. A refresh token lasts as long as the login, and every server has to
+        // take it here. Never both: once the first has ended the login, a server may
+        // refuse the second.
+        let (kind, token) = match tokens.refresh_token {
+            Some(token) => ("refresh_token", token),
+            None => ("access_token", tokens.access_token),
+        };
+        // Asked for when the login registered, at the server it goes on at; so this is
+        // no request, but nothing depends on that.
+        let known = rt::timeout(most, oauth.cached_server_metadata()).await;
+        let at = match known {
+            Ok(Ok(metadata)) => Some(metadata.revocation_endpoint),
+            Ok(Err(_)) | Err(_) => None,
+        };
+        Some(Self {
+            http,
+            start,
+            plain_http,
+            at,
+            client_id,
+            kind,
+            token: Zeroizing::new(token),
+        })
+    }
+
+    /// Logs the device out, until `out_of_time`: what may be left of it.
+    async fn left(&self, out_of_time: impl Future<Output = ()>) -> Left {
+        if self.log_out(out_of_time).await {
             Left::Nothing
         } else {
             Left::Device
@@ -574,10 +620,9 @@ impl WayOut {
     /// request (RFC 7009), but always with the access token, not over http, which is how
     /// a server on this machine is reached, and once: a login that waited for people has
     /// asked often, and "too many requests" is not the end here.
-    async fn log_out(&self, stop: &mut watch::Receiver<Stop>, times: &Times) -> bool {
-        // By the same rule as for the login itself: a server elsewhere does not get a
-        // token sent to this machine.
-        let Some(at) = self.at.as_ref().filter(|at| may_go_on(&self.start, at)) else {
+    async fn log_out(&self, out_of_time: impl Future<Output = ()>) -> bool {
+        let told = |at: &&Url| may_be_told(&self.start, self.plain_http, at);
+        let Some(at) = self.at.as_ref().filter(told) else {
             tracing::warn!("no address to log out a device whose login was not completed");
             return false;
         };
@@ -586,7 +631,7 @@ impl WayOut {
                 Ok(()) => return true,
                 Err(why) => why,
             },
-            () = out_of_time(stop, times) => crate::logsafe::TIMED_OUT,
+            () = out_of_time => crate::logsafe::TIMED_OUT,
         };
         tracing::warn!(%why, "could not log out a device whose login was not completed");
         false
