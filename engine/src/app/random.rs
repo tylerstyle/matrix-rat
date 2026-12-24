@@ -263,7 +263,6 @@ const KNOWN: &[Known] = &{
         Known::new(ListShown, "Keybinds Conflict", "a row", (0, 16), "eb010300000000"),
         // What has the focus is not scrolled to, or has no room: in low windows (a phone
         // held sideways, or with its keyboard up) ...
-        Known::new(FocusShown, "RoomInfo", "the field Filter", ANY, "c8000000"),
         Known::new(FocusShown, "RoomInfo", "the field Name", ANY, "c4005e000a3239"),
         Known::new(FocusShown, "RoomInfo", "the field Topic", ANY, "570612900a0700170200"),
         Known::new(FocusShown, "RoomInfo", "the field Your name", ANY, "5706021b0a0228"),
@@ -287,9 +286,6 @@ const KNOWN: &[Known] = &{
         Known::new(FocusShown, "OwnProfile", "Input(OwnProfileAvatar)", (0, 20), "900100000a0300160200"),
         Known::new(FocusShown, "OwnProfile", "the field Avatar file", (0, 20), "fd0002000a0001160300"),
         // ... and in narrow ones.
-        Known::new(FocusShown, "Verify", "Do(Verify(Close))", (46, 0), "d8000000"),
-        Known::new(FocusShown, "Verify", "Do(Verify(RecoveryKey))", (24, 0), "6b00e200000100"),
-        Known::new(FocusShown, "Login", "Do(LoginLogout)", (32, 0), "d6018e000a6a0f"),
         Known::new(FocusShown, "Settings", "the field ", (32, 0), "e8009a000a5d2b"),
         Known::new(FocusShown, "PollForm", "the field Answer", (25, 0), "6d00ee00"),
         Known::new(FocusShown, "ReasonConfirm", "ReasonConfirmBtn(", (24, 0), "30001600000000"),
