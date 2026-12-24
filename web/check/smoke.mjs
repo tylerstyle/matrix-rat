@@ -4347,6 +4347,67 @@ if (part("viewport")) {
       const overGone = await settled(kept(812));
       ok("safe-area insets: a keyboard over the layout leaves no margin above it",
         over.ok && overGone.ok, JSON.stringify({ over, overGone }));
+
+      // Safari in a tab, with the numbers measured on an iPhone: the layout makes room for the
+      // keyboard (714 -> 384), and then the browser scrolls the page by 98 to show the field.
+      // The visual viewport ends with the page, at 286, and nothing is drawn below it: an empty
+      // strip of 98. The page scrolls itself back. Chrome has nothing to scroll here, so the
+      // page is told what an iPhone says; `scrollTo` puts it right, as a finger does there.
+      await safePage.cmd("Emulation.setSafeAreaInsetsOverride", {
+        insets: { top: 0, bottom: 0, left: 0, right: 0 },
+      });
+      const moveUp = (by, height) => safePage.eval(`(() => {
+        const vv = window.visualViewport;
+        const own = (what, name, get) => Object.defineProperty(what, name, { configurable: true, get });
+        window.__movedUp = ${by};
+        window.__backs = 0;
+        // The window's own, so they are put back and not only taken away.
+        window.__scrolling = ['scrollY', 'scrollTo'].map((name) => [name, Object.getOwnPropertyDescriptor(window, name)]);
+        own(window, 'scrollY', () => window.__movedUp);
+        own(vv, 'offsetTop', () => window.__movedUp);
+        own(vv, 'height', () => ${height} - window.__movedUp);
+        window.scrollTo = () => {
+          window.__backs++;
+          window.__movedUp = 0;
+          setTimeout(() => vv.dispatchEvent(new Event('scroll')), 0);
+        };
+        vv.dispatchEvent(new Event('scroll'));
+      })()`);
+      const asChrome = () => safePage.eval(`(() => {
+        const vv = window.visualViewport;
+        delete vv.offsetTop; delete vv.height;
+        for (const [name, was] of window.__scrolling) {
+          delete window[name];
+          if (was) Object.defineProperty(window, name, was);
+        }
+        const backs = window.__backs;
+        delete window.__movedUp; delete window.__backs; delete window.__scrolling;
+        vv.dispatchEvent(new Event('resize'));
+        return backs;
+      })()`);
+      const plain = (height) => (s) => s.height === height && !s.open;
+      await phoneSize(402, 714);
+      const tabBefore = await settled((s) => s.typing && plain(714)(s));
+      await phoneSize(402, 384);
+      const tabOpen = await settled(free(384));
+      await moveUp(98, 384);
+      const tabBack = await settled((s) => s.visual === 384 && free(384)(s));
+      const tabBacks = await asChrome();
+      await phoneSize(402, 714);
+      const tabGone = await settled(plain(714));
+      ok("a page that Safari moves up after it made room for the keyboard scrolls itself back",
+        tabBefore.ok && tabOpen.ok && tabBack.ok && tabBacks === 1 && tabGone.ok,
+        JSON.stringify({ tabBefore, tabOpen, tabBack, tabBacks, tabGone }));
+
+      // Where the keyboard only covers the page, the scroll is what shows the field: it stays.
+      await moveUp(330, 714);
+      const coverOpen = await settled((s) => s.visual === 384 && free(384)(s));
+      await sleep(600);
+      const coverBacks = await asChrome();
+      const coverGone = await settled(plain(714));
+      ok("a page that is scrolled under a keyboard covering it keeps that scroll",
+        coverOpen.ok && coverBacks === 0 && coverGone.ok,
+        JSON.stringify({ coverOpen, coverBacks, coverGone }));
     }
   } finally {
     await safePage.cmd("Emulation.setSafeAreaInsetsOverride", {

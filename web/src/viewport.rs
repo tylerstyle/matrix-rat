@@ -117,6 +117,9 @@ pub struct KeyboardSample {
     pub text_focused: bool,
     /// Width and height of the screen, in either order (iOS never turns them), if known.
     pub screen: Option<(f64, f64)>,
+    /// How far the page is scrolled down (`window.scrollY`). Nothing in it scrolls the page
+    /// itself, so only the browser does ([`KeyboardTracker::pushed_up`]).
+    pub scroll_y: f64,
 }
 
 impl KeyboardSample {
@@ -150,6 +153,12 @@ pub struct KeyboardTracker {
     low: Option<f64>,
 }
 
+/// Whether `height` misses so much of `full`, which may be the whole screen's, that the
+/// browser's bars alone cannot be the reason.
+fn lower_by_a_keyboard(full: f64, height: f64) -> bool {
+    height < full * KEYBOARD_SCREEN_SHARE && full - height >= KEYBOARD_OPEN_THRESHOLD_PX
+}
+
 impl KeyboardTracker {
     /// Takes the next sample and says whether the keyboard is open. A pinch-zoomed page and
     /// invalid values never count as open, and leave what is known as it is.
@@ -159,6 +168,43 @@ impl KeyboardTracker {
         }
         self.follow(sample);
         self.low.is_some() || soft_keyboard_open(sample.layout_h, sample.metrics)
+    }
+
+    /// Whether the browser pushed the page up although the page made room for the keyboard
+    /// itself, for a sample already taken ([`KeyboardTracker::update`]).
+    ///
+    /// Safari on iOS, in a tab, scrolls the page to show the focused field when the keyboard
+    /// opens, by the height its own bars need. The layout viewport has followed
+    /// `interactive-widget=resizes-content` by then, so the page ends within the window: the
+    /// visual viewport stops there, and an empty strip as high as the scroll stays above the
+    /// keyboard. Scrolled back, the visual viewport has the layout viewport's height again.
+    /// Where the browser shrinks only the visual viewport, the scroll is what shows the
+    /// field, and [`viewport_pin`]'s offset follows it.
+    pub fn pushed_up(&self, sample: KeyboardSample) -> bool {
+        self.low.is_some()
+            && sample.scroll_y.is_finite()
+            && sample.scroll_y >= 1.0
+            && viewport_pin(sample.metrics).is_some()
+            && self.made_room(sample)
+    }
+
+    /// Whether the layout viewport is lower by a keyboard than the page was without one.
+    /// `full` may be the screen's height (turned while typing), so the browser's bars must
+    /// not pass for a keyboard ([`KEYBOARD_SCREEN_SHARE`]).
+    fn made_room(&self, sample: KeyboardSample) -> bool {
+        sample.layout_h.is_finite()
+            && sample.layout_h > 0.0
+            && lower_by_a_keyboard(self.full, sample.layout_h)
+    }
+
+    /// The height the keyboard leaves: of the visual viewport, or of the layout viewport
+    /// where that made room and a push ([`Self::pushed_up`]) hides a part of it.
+    fn height_left(&self, sample: KeyboardSample) -> f64 {
+        if self.made_room(sample) {
+            sample.metrics.height.max(sample.layout_h)
+        } else {
+            sample.metrics.height
+        }
     }
 
     /// Whether `height` says that the keyboard is gone, which left `low` at the least.
@@ -177,13 +223,12 @@ impl KeyboardTracker {
                 Some(screen) => {
                     self.full = screen;
                     (sample.text_focused || self.low.is_some())
-                        && height < screen * KEYBOARD_SCREEN_SHARE
-                        && screen - height >= KEYBOARD_OPEN_THRESHOLD_PX
+                        && lower_by_a_keyboard(screen, height)
                 }
                 // A part of the screen: an open keyboard stays open unless the height is back.
                 None => self.low.is_some_and(|low| !self.is_back(low, height)),
             };
-            self.low = open.then_some(height);
+            self.low = open.then(|| self.height_left(sample));
             if !open {
                 self.full = height;
             }
@@ -193,6 +238,7 @@ impl KeyboardTracker {
             // Open until the height comes back, not until the focus goes: the keyboard's way
             // down takes a moment, and another field may take the focus before it is gone.
             Some(low) => {
+                let height = self.height_left(sample);
                 if self.is_back(low, height) {
                     self.low = None;
                     self.full = height;
@@ -203,12 +249,38 @@ impl KeyboardTracker {
             None if sample.text_focused => {
                 self.full = self.full.max(height);
                 if self.full - height >= KEYBOARD_OPEN_THRESHOLD_PX {
-                    self.low = Some(height);
+                    self.low = Some(self.height_left(sample));
                 }
             }
             // No keyboard without a text field: a window made lower, a split screen.
             None => self.full = height,
         }
+    }
+}
+
+/// How often in a row a page that was pushed up is scrolled back before it is left alone
+/// (the pin's offset then shows what the browser shows). The push can come more than once
+/// while the keyboard moves; a browser that insists must not be asked on every beat.
+pub const PUSH_BACK_TRIES: u8 = 8;
+
+/// Counts the tries to scroll a pushed page back ([`KeyboardTracker::pushed_up`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PushBack {
+    tries: u8,
+}
+
+impl PushBack {
+    /// Whether to scroll the page back now. A page that is not pushed starts the count anew.
+    pub fn take(&mut self, pushed_up: bool) -> bool {
+        if !pushed_up {
+            self.tries = 0;
+            return false;
+        }
+        if self.tries >= PUSH_BACK_TRIES {
+            return false;
+        }
+        self.tries += 1;
+        true
     }
 }
 
@@ -678,7 +750,116 @@ mod tests {
             metrics: vv(width, height, 0.0, 0.0, 1.0),
             text_focused,
             screen: Some((402.0, 874.0)),
+            scroll_y: 0.0,
         }
+    }
+
+    /// The same with the page moved up by `by`, which hides as much of the visual viewport.
+    fn moved_up(width: f64, height: f64, by: f64) -> KeyboardSample {
+        KeyboardSample {
+            metrics: vv(width, height - by, by, 0.0, 1.0),
+            scroll_y: by,
+            ..resized(width, height, true)
+        }
+    }
+
+    #[test]
+    fn a_page_moved_up_after_it_made_room_is_scrolled_back() {
+        // Measured in a tab of Safari on an iPhone: 714 px without the keyboard; with it a
+        // layout viewport of 384, scrolled by 98, and a visual viewport of 286 at 98.
+        // Scrolled back by hand, the visual viewport has 384 again.
+        let mut keyboard = KeyboardTracker::default();
+        keyboard.update(resized(402.0, 714.0, false));
+        assert!(!keyboard.pushed_up(resized(402.0, 714.0, false)));
+        assert!(keyboard.update(moved_up(402.0, 384.0, 98.0)));
+        assert!(keyboard.pushed_up(moved_up(402.0, 384.0, 98.0)));
+        assert!(keyboard.update(resized(402.0, 384.0, true)));
+        assert!(!keyboard.pushed_up(resized(402.0, 384.0, true)));
+        // What the move hid does not count as the keyboard's: a lower keyboard still is one,
+        // and its end is seen as ever.
+        assert!(keyboard.update(resized(402.0, 428.0, true)));
+        assert!(keyboard.update(moved_up(402.0, 428.0, 98.0)));
+        assert!(keyboard.pushed_up(moved_up(402.0, 428.0, 98.0)));
+        assert!(!keyboard.update(resized(402.0, 714.0, false)));
+        // Moved while the phone is turned.
+        assert!(keyboard.update(moved_up(402.0, 384.0, 98.0)));
+        assert!(keyboard.update(moved_up(874.0, 150.0, 40.0)));
+        assert!(keyboard.pushed_up(moved_up(874.0, 150.0, 40.0)));
+        assert!(!keyboard.update(resized(874.0, 340.0, true)));
+    }
+
+    #[test]
+    fn a_page_that_made_no_room_or_is_zoomed_keeps_its_scroll() {
+        // The keyboard covers the page, and the scroll is what shows the field.
+        let over = KeyboardSample {
+            layout_h: 714.0,
+            metrics: vv(402.0, 384.0, 330.0, 0.0, 1.0),
+            scroll_y: 330.0,
+            ..resized(402.0, 714.0, true)
+        };
+        let mut keyboard = KeyboardTracker::default();
+        keyboard.update(resized(402.0, 714.0, false));
+        assert!(keyboard.update(over));
+        assert!(!keyboard.pushed_up(over));
+
+        let mut keyboard = KeyboardTracker::default();
+        keyboard.update(resized(402.0, 714.0, false));
+        assert!(keyboard.update(resized(402.0, 384.0, true)));
+        for sample in [
+            KeyboardSample {
+                metrics: vv(201.0, 143.0, 98.0, 0.0, 2.0),
+                ..moved_up(402.0, 384.0, 98.0)
+            },
+            KeyboardSample {
+                scroll_y: f64::NAN,
+                ..moved_up(402.0, 384.0, 98.0)
+            },
+            KeyboardSample {
+                layout_h: f64::NAN,
+                ..moved_up(402.0, 384.0, 98.0)
+            },
+            KeyboardSample {
+                scroll_y: 0.4,
+                ..resized(402.0, 384.0, true)
+            },
+        ] {
+            assert!(!keyboard.pushed_up(sample), "{sample:?}");
+        }
+        // Turned while typing, there and back: only the screen's height is known then, and the
+        // browser's bars, which the layout leaves out too, are not the keyboard.
+        let turned = |width: f64, layout_h: f64, height: f64| KeyboardSample {
+            layout_h,
+            metrics: vv(width, height, layout_h - height, 0.0, 1.0),
+            scroll_y: layout_h - height,
+            ..resized(width, height, true)
+        };
+        let mut keyboard = KeyboardTracker::default();
+        keyboard.update(resized(402.0, 714.0, false));
+        assert!(keyboard.update(turned(402.0, 714.0, 384.0)));
+        assert!(keyboard.update(turned(874.0, 340.0, 150.0)));
+        assert!(!keyboard.pushed_up(turned(874.0, 340.0, 150.0)));
+        assert!(keyboard.update(turned(402.0, 714.0, 384.0)));
+        assert!(!keyboard.pushed_up(turned(402.0, 714.0, 384.0)));
+        assert!(!keyboard.update(resized(402.0, 714.0, true)));
+        assert!(!keyboard.update(resized(402.0, 714.0, false)));
+        // Without a keyboard nothing is scrolled, whatever moved the page.
+        let mut keyboard = KeyboardTracker::default();
+        keyboard.update(resized(402.0, 714.0, false));
+        keyboard.update(resized(402.0, 384.0, false));
+        assert!(!keyboard.pushed_up(moved_up(402.0, 384.0, 98.0)));
+    }
+
+    #[test]
+    fn a_browser_that_insists_on_its_scroll_is_left_alone_until_it_ends() {
+        let mut back = PushBack::default();
+        assert!(!back.take(false));
+        for _ in 0..PUSH_BACK_TRIES {
+            assert!(back.take(true));
+        }
+        assert!(!back.take(true));
+        assert!(!back.take(true));
+        assert!(!back.take(false));
+        assert!(back.take(true));
     }
 
     #[test]
@@ -792,6 +973,7 @@ mod tests {
             metrics: vv(390.0, height, 0.0, 0.0, scale),
             text_focused: false,
             screen: None,
+            scroll_y: 0.0,
         };
         assert!(!keyboard.update(over(844.0, 1.0)));
         assert!(keyboard.update(over(440.0, 1.0)));
