@@ -1134,6 +1134,7 @@ pub fn without_hidden(text: &str) -> (Cow<'_, str>, bool) {
             shown.push(c);
             shown.push_str(flag);
             last = Some(c);
+            word = last;
             before = last;
             rest = after.chars();
             continue;
@@ -1857,6 +1858,11 @@ mod tests {
             ("a\u{200b}b", "ab"),
             ("a\u{e0100}b", "ab"),
             ("\u{6771}\u{e0100}\u{e0101}", "\u{6771}"),
+            // (What stands before a flag does not stand before what follows it.)
+            (
+                "\u{0e01}\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}\u{200b}ok",
+                "\u{0e01}\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}ok",
+            ),
         ] {
             let (shown, hidden) = without_hidden(text);
             assert_eq!(shown, left, "{text:?}");
