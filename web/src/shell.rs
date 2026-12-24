@@ -2423,7 +2423,9 @@ impl Shell {
             // where `devicePixelRatio` changes without dispatching `MediaQueryList.change`.
             self.on_dpr_change();
         }
-        self.sync_field(gesture, force_sync);
+        // What the page's field holds was typed for another place, or went nowhere.
+        let stale = self.app.borrow_mut().take_field_stale();
+        self.sync_field(gesture, force_sync || stale);
     }
 
     /// After the work: a frame if the app changed, a timer for the earliest search

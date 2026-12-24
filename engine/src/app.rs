@@ -55,6 +55,7 @@ mod thread;
 mod thread_list;
 mod title;
 mod transcode;
+mod typed;
 mod unread;
 mod verify;
 mod video;
@@ -862,6 +863,12 @@ pub struct App {
     /// (a discarded message, the editor's) nor for the draft another conversation brings
     /// along. `None` outside input, and once text was put back.
     typing_from: Option<(u64, u64)>,
+    /// Where the user's last input left the keys (`typed`).
+    keys_went: Option<typed::KeysWent>,
+    /// An edit went nowhere, and where the keys went when [`Self::take_field_stale`] was asked
+    /// last.
+    edit_dropped: bool,
+    field_place: Option<typed::Place>,
     pub(crate) typing_notices: bool,
     pub(crate) read_receipts: bool,
     /// No notifications for now, whatever the mode says.
@@ -1506,6 +1513,9 @@ impl App {
             edit_stash: None,
             typing_sent: None,
             typing_from: None,
+            keys_went: None,
+            edit_dropped: false,
+            field_place: None,
             typing_notices: true,
             read_receipts: true,
             do_not_disturb: false,
@@ -3930,7 +3940,7 @@ impl App {
             self.toast_room = None;
         }
         self.stash_sent_drafts_for_restart();
-        let rescue = self.clear_in_flight_for_restart();
+        let rescue = self.by_itself(Self::clear_in_flight_for_restart);
         self.worker_crashing = false;
         self.worker_restarted = true;
         self.worker_restart_requested = false;
@@ -3977,7 +3987,7 @@ impl App {
         self.matrix = None;
         self.session_restarting = false;
         self.stash_sent_drafts_for_restart();
-        let _ = self.clear_in_flight_for_restart();
+        let _ = self.by_itself(Self::clear_in_flight_for_restart);
         self.worker_crashing = false;
         self.worker_restarted = true;
         self.worker_restart_requested = false;
@@ -4331,7 +4341,11 @@ impl App {
         self.recovery_due = false;
         self.session_unsaved = false;
         self.earlier_stores = 0;
-        self.verify = Default::default();
+        // (Not that the user is typing: none of it is for the login form that opens now.)
+        self.verify = crate::verify::VerifyState {
+            last_key: self.verify.last_key,
+            ..Default::default()
+        };
         self.logged_out = true;
         self.spaces.clear();
         self.space = None;
@@ -5317,11 +5331,12 @@ impl App {
                 || self.user_id.is_none()
                 || !self.rooms_received
                 || self.modal.is_some()
-                || self.recovery_due)
+                || self.recovery_due && (self.verify.typing() || !self.something_typed()))
         {
             // The wait for a missing room does not run behind a login or another
             // popup (nor before the recovery key popup that waits for a pause in the
-            // typing): it starts again when the way is clear.
+            // typing; one that waits for a draft to be sent would hold it up too long): it
+            // starts again when the way is clear.
             self.startup_missing_since = None;
             return;
         }
@@ -7123,10 +7138,16 @@ impl App {
     // ----- Matrix events -------------------------------------------------------------
 
     pub fn on_matrix(&mut self, event: MatrixEvent) {
-        self.on_matrix_event(event);
-        // A room the answer opened (a join, an upgrade, a link) may have been opened
-        // from a replaced room kept in the list only while it was open.
-        self.hide_left_replaced();
+        let clicked = matches!(event, MatrixEvent::NoticeClicked { .. });
+        self.by_itself(|app| {
+            app.on_matrix_event(event);
+            // A room the answer opened (a join, an upgrade, a link) may have been opened
+            // from a replaced room kept in the list only while it was open.
+            app.hide_left_replaced();
+        });
+        if clicked {
+            self.keys_moved_by_user();
+        }
     }
 
     fn on_matrix_event(&mut self, event: MatrixEvent) {
@@ -8160,6 +8181,11 @@ impl App {
     // ----- input ---------------------------------------------------------------------
 
     pub fn on_event(&mut self, event: InputEvent) {
+        let input = self.input_kind(&event);
+        if self.drops_typed(input) {
+            return self.wipe_typed(event);
+        }
+        let before = self.keys_place();
         self.typing_from = Some(self.composer_mark());
         match event {
             InputEvent::Key(key) if key.kind != KeyEventKind::Release => {
@@ -8267,6 +8293,7 @@ impl App {
         // opened it may still look rooms up by their place in the list.
         self.hide_left_replaced();
         self.typing_from = None;
+        self.note_keys_went(input, &before);
     }
 
     /// Mirrors a non-collapsed DOM text selection (or clears it) in the focused composer
@@ -9611,6 +9638,10 @@ impl App {
     }
 
     pub fn on_tick(&mut self) {
+        self.by_itself(Self::tick);
+    }
+
+    fn tick(&mut self) {
         // The browser has its own (page shown again, back online).
         if !self.platform.is_browser() {
             self.clock_tick(Instant::now(), crate::time::SystemTime::now());
@@ -12007,6 +12038,51 @@ mod tests {
         assert!(app.modal.is_none());
     }
 
+    /// Nor does it open over a message that is not sent yet, however long the pause. A room given
+    /// on the command line does not wait for that.
+    #[test]
+    fn the_recovery_key_is_asked_for_once_the_message_is_sent() {
+        let (mut app, _terminal, mut commands) = connected();
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:example.org".into(),
+        });
+        app.on_matrix(MatrixEvent::Rooms(vec![
+            summary("!a:example.org", "Alpha", RoomCategory::Room, 0),
+            summary("!b:example.org", "Beta", RoomCategory::Room, 0),
+        ]));
+        type_text(&mut app, "shall we meet at ");
+        pause_typing(&mut app);
+        app.on_matrix(MatrixEvent::Recovery(RecoveryStatus::NeedsKey));
+        app.on_tick();
+        assert!(app.modal.is_none(), "{:?}", app.modal);
+        type_text(&mut app, "eight?");
+        assert_eq!(app.composer.text(), "shall we meet at eight?");
+        drain(&mut commands);
+        app.on_event(key(KeyCode::Enter));
+        assert!(app.composer.is_empty());
+        let sent = drain(&mut commands);
+        assert!(!sent.iter().any(|command| command == "Recover"), "{sent:?}");
+        pause_typing(&mut app);
+        assert!(matches!(app.modal, Some(Modal::Recovery(_))));
+
+        let (mut app, _terminal, _commands) = connected();
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:example.org".into(),
+        });
+        app.on_matrix(MatrixEvent::Rooms(vec![
+            summary("!a:example.org", "Alpha", RoomCategory::Room, 0),
+            summary("!b:example.org", "Beta", RoomCategory::Room, 0),
+        ]));
+        type_text(&mut app, "a draft");
+        app.on_matrix(MatrixEvent::Recovery(RecoveryStatus::NeedsKey));
+        app.startup_target = Some("!b:example.org".into());
+        app.maybe_open_startup_target();
+        assert_eq!(app.room_id().as_deref(), Some("!a:example.org"));
+        app.verify.last_key = None;
+        app.maybe_open_startup_target();
+        assert_eq!(app.room_id().as_deref(), Some("!b:example.org"));
+    }
+
     /// An Enter (or a click on Unlock) right as the popup opened by itself was meant
     /// for what was there before: it sends nothing. After the guard time it does.
     #[test]
@@ -12208,6 +12284,7 @@ mod tests {
             },
             reason: "Your session expired.".into(),
         });
+        app.after_a_pause();
         type_text(&mut app, "ignored");
         app.on_event(key(KeyCode::Enter));
         assert!(matches!(
@@ -15763,6 +15840,7 @@ mod tests {
         ));
         assert!(app.thread_open());
         assert!(app.timeline.detached);
+        app.after_a_pause();
         app.on_event(key(KeyCode::End));
         assert!(app.thread_open());
         assert!(!app.timeline.detached);

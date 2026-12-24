@@ -4589,8 +4589,10 @@ mod tests {
         answer(app, ManageEvent::Opened { request, result });
     }
 
+    /// The answer comes, and the user reads it.
     fn answer(app: &mut App, event: ManageEvent) {
         app.on_matrix(MatrixEvent::Manage(event));
+        app.after_a_pause();
     }
 
     /// Joining by address: Ctrl-N's "Join a room" with `address` typed, the room's
@@ -6442,6 +6444,7 @@ mod tests {
             [ManageCmd::StopInfo]
         ));
         // While we are leaving ourselves, the answer closes it, with the name.
+        app.after_a_pause();
         app.perform(Action::OpenRoom(0));
         app.perform(Action::LeaveRoom);
         app.on_event(key(KeyCode::Enter));
@@ -7747,6 +7750,7 @@ mod tests {
         find(&text, "Pending knocks");
         find(&text, "asked to join this room");
         find(&text, "Withdraw");
+        app.after_a_pause();
 
         // Trying to invite / toggle favourite / open search on pending knock is refused.
         app.open_new(Stage::Invite);
@@ -9459,6 +9463,7 @@ mod tests {
             room_id: ROOM.into(),
             result: Ok(Box::new(has_pic)),
         }));
+        app.after_a_pause();
         if let Some(Modal::RoomInfo(i)) = &mut app.modal {
             i.select(InfoRow::Setting(RoomSetting::Picture));
         }

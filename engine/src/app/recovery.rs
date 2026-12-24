@@ -27,6 +27,10 @@ const KEY_COPIED: &str = "Copied. Paste it where you keep it safe, then copy som
 const KEY_NOT_COPIED: &str = "The key could not be copied. Save it as a .txt file, or write \
                               it down.";
 
+/// The new key is there, but something is typed.
+const KEY_WAITS_FOR_TEXT: &str =
+    "Your recovery key is ready: it is shown once your text is sent or cleared.";
+
 fn today() -> String {
     crate::time::Zone::Local
         .now()
@@ -69,6 +73,10 @@ impl App {
     /// ahead, so that a request that hangs never keeps the user in.
     pub(super) fn recovery_holds_leaving(&mut self, how: Leave) -> bool {
         if self.recovery_key_shown() || self.devices.pending_key.is_some() {
+            // It waited only for what is typed: whoever wants to leave is to see it now.
+            if self.modal.is_none() && !self.help_open {
+                self.show_pending_key();
+            }
             self.show_toast(SAVE_FIRST);
             return true;
         }
@@ -473,6 +481,12 @@ impl App {
                     None
                 }
                 KeyCode::Enter => form.focused(),
+                // No character is a shortcut here: it was meant for what was there before the
+                // offer opened, and so is the Enter after it.
+                KeyCode::Char(_) => {
+                    form.rearm();
+                    None
+                }
                 _ => None,
             },
             KeysStage::Key(shown) => match &mut shown.save {
@@ -574,17 +588,22 @@ impl App {
                 // Whatever became of the popup meanwhile: this is the one chance to see
                 // the key.
                 let shown = ShownKey::new(key, reset, old_key_left);
+                let typed = self.something_typed();
                 match &mut self.modal {
                     Some(Modal::Keys(popup)) => {
                         popup.stage = KeysStage::Key(shown);
                         popup.focus = None;
                     }
                     // Nothing open: shown at once.
-                    None if !self.help_open => {
+                    None if !self.help_open && !typed => {
                         self.devices.pending_key = Some(shown);
                         self.show_pending_key();
                     }
-                    // The tick shows it once nothing else is open.
+                    // The tick shows it once nothing else is open and nothing is typed.
+                    None if !self.help_open => {
+                        self.devices.pending_key = Some(shown);
+                        self.show_toast(KEY_WAITS_FOR_TEXT);
+                    }
                     _ => {
                         self.devices.pending_key = Some(shown);
                         self.show_toast(
@@ -704,7 +723,7 @@ impl App {
 
     /// Called a few times a second, and when the worker says this device needs the
     /// recovery key: opens the popup that asks for it, once a session. It waits until
-    /// the user pauses typing (what they type would go into its key field, and an Enter
+    /// nothing is typed any more (what they type would go into its key field, and an Enter
     /// would send it as a key), and until nothing else is open, the help included: it
     /// never takes the place of the login form or of another popup (the emoji picker
     /// has a search field of its own). Its Unlock counts only after the guard time.
@@ -713,6 +732,7 @@ impl App {
             || self.recovery_prompted
             || self.logged_out
             || self.verify.typing()
+            || self.something_typed()
             || self.modal.is_some()
             || self.help_open
         {
@@ -724,14 +744,15 @@ impl App {
     }
 
     /// Called a few times a second: shows a recovery key that came while another popup
-    /// was open, and the hint to set up recovery, once nothing else is open and the
-    /// user is not typing.
+    /// was open or something was typed, and the hint to set up recovery, once nothing else is
+    /// open and nothing is typed any more.
     pub(super) fn recovery_tick(&mut self) {
         if self.modal.is_some()
             || self.help_open
             || !self.worker_live()
             || self.logged_out
             || self.user_id.is_none()
+            || self.something_typed()
         {
             return;
         }

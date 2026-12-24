@@ -2036,6 +2036,7 @@ mod tests {
             stage: VerifyStage::Waiting,
         }));
         assert!(matches!(app.modal, Some(Modal::Verify(_))));
+        app.after_a_pause();
         app.on_event(key(KeyCode::Esc));
 
         // Opening a Verified user hides "Verify user" and preserves non-Verify selection.

@@ -1221,6 +1221,7 @@ pub fn field_focus_plan(
 ) -> FieldFocusPlan {
     if !after.is_some_and(|target| target.focused)
         || should_blur_after_gesture(before, after, gesture, was_dom_focused)
+        || secret_field_went(before, after, gesture)
     {
         FieldFocusPlan::Release
     } else if should_focus_after_gesture(before, after, gesture, was_dom_focused) {
@@ -1230,6 +1231,19 @@ pub fn field_focus_plan(
     } else {
         FieldFocusPlan::StayClosed
     }
+}
+
+/// Whether the app took a field for a secret away by itself, and shows another field now. The
+/// focus does not go on to that one: what the keyboard still sends was typed for the secret.
+fn secret_field_went(
+    before: Option<FieldTarget>,
+    after: Option<FieldTarget>,
+    gesture: GestureFocus,
+) -> bool {
+    let secret = |target: Option<FieldTarget>| {
+        target.is_some_and(|target| matches!(target.kind, TextKind::Secret { .. }))
+    };
+    matches!(gesture, GestureFocus::None) && secret(before) && !secret(after)
 }
 
 impl FieldFocusPlan {
@@ -3556,6 +3570,48 @@ mod tests {
             field_focus_plan(Some(COMPOSER), None, TAP_OTHER, true),
             FieldFocusPlan::Release
         );
+    }
+
+    /// What the keyboard still sends was typed for the secret, not for the field that is there
+    /// now.
+    #[test]
+    fn the_focus_does_not_go_on_by_itself_from_a_secret_to_another_field() {
+        let secret = |kind| FieldTarget {
+            kind,
+            label: "Recovery key",
+            focused: true,
+            auto_focus: true,
+        };
+        let name = FieldTarget {
+            kind: TextKind::Line(LineKind::Username),
+            label: "Username",
+            focused: true,
+            auto_focus: true,
+        };
+        for kind in [TextKind::ACCOUNT_PASSWORD, TextKind::PASSPHRASE] {
+            for after in [COMPOSER, name] {
+                let (before, after) = (Some(secret(kind)), Some(after));
+                assert_eq!(
+                    field_focus_plan(before, after, GestureFocus::None, true),
+                    FieldFocusPlan::Release
+                );
+                // The user's own way there keeps the keyboard open.
+                assert_eq!(
+                    field_focus_plan(before, after, GestureFocus::Preserve, true),
+                    FieldFocusPlan::Focus
+                );
+            }
+            // From one secret to the next in the same form, and to where it was.
+            assert_ne!(
+                field_focus_plan(
+                    Some(secret(kind)),
+                    Some(secret(TextKind::PASSPHRASE)),
+                    GestureFocus::None,
+                    true
+                ),
+                FieldFocusPlan::Release
+            );
+        }
     }
 
     #[test]

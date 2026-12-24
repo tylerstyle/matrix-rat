@@ -3359,6 +3359,45 @@ pub(super) mod tests {
         find(&screen(&mut app, &mut terminal), "EsTx Test Key1");
     }
 
+    /// The key page has shortcuts of its own (`c`, `s`): it does not open over a message that is
+    /// being written. Whoever wants to leave meanwhile is shown it at once.
+    #[test]
+    fn a_recovery_key_that_comes_over_a_draft_waits_until_it_is_sent() {
+        for leaves in [false, true] {
+            let (mut app, mut terminal, mut commands) = without_recovery();
+            app.perform(Action::Devices(Click::SetUpRecovery));
+            app.on_event(key(KeyCode::Enter));
+            let (request, _) = sent_recovery(&mut commands).expect("set up asked for");
+            app.on_event(key(KeyCode::Esc));
+            app.on_event(key(KeyCode::Esc));
+            assert!(app.modal.is_none());
+            app.perform(Action::Focus(crate::app::Pane::Composer));
+            for c in "see you".chars() {
+                app.on_event(key(KeyCode::Char(c)));
+            }
+            app.after_a_pause();
+            app.on_matrix(recovery(request, done(false)));
+            app.on_tick();
+            assert!(app.modal.is_none(), "{:?}", app.modal);
+            find(
+                &screen(&mut app, &mut terminal),
+                "shown once your text is sent or cleared",
+            );
+            if leaves {
+                app.perform(Action::Quit);
+                assert!(!app.should_quit);
+                assert_eq!(toast(&app), super::super::recovery::SAVE_FIRST);
+            } else {
+                app.on_event(key(KeyCode::Enter));
+                assert!(app.composer.is_empty());
+                app.on_tick();
+            }
+            assert!(shown_key(&mut app).is_some(), "leaves: {leaves}");
+            assert!(app.devices.pending_key.is_none());
+            find(&screen(&mut app, &mut terminal), "EsTx Test Key1");
+        }
+    }
+
     /// On a phone (41×23 with the touch key bar, 36×24 with it and without), every
     /// button of the steps of recovery shows whole, and a tap on it reaches it: the
     /// words give way where the screen is short.

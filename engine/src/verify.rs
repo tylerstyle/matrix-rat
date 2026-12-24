@@ -19,6 +19,9 @@ pub const GUARD: Duration = Duration::from_millis(700);
 /// paused this long, instead of taking over the keyboard mid-sentence.
 pub const TYPING_PAUSE: Duration = Duration::from_secs(2);
 
+/// A verification request is over this long after it came, also for the other side.
+pub const REQUEST_LASTS: Duration = Duration::from_secs(10 * 60);
+
 /// After this device's verification ends, its other device sends the signing keys it
 /// lacks; that normally takes seconds. Only when they have not come this long after
 /// does the app say they are missing.
@@ -38,8 +41,10 @@ pub struct VerifyState {
     pub setting_up: bool,
     /// When the user last pressed a key anywhere in the app.
     pub last_key: Option<Instant>,
-    /// A request came in while the user was typing; its popup opens at the next pause.
+    /// A request came in while something was typed; its popup opens once nothing is.
     pub deferred: bool,
+    /// When the first news of `flow` came.
+    pub came_at: Option<Instant>,
     /// When a verification of this device last reached Done. A new one of this device clears
     /// it. Until [`KEYS_GRACE`] after it, missing signing keys are not mentioned.
     pub done_at: Option<Instant>,
@@ -123,6 +128,17 @@ impl VerifyState {
             _ if self.keys_missing(now) => Some(Hint::KeysMissing),
             _ => None,
         }
+    }
+
+    /// A request that nobody has answered here is over by now, whether or not the worker has
+    /// said so.
+    pub fn ran_out(&self, now: Instant) -> bool {
+        self.flow
+            .as_ref()
+            .is_some_and(|flow| flow.stage == VerifyStage::Requested)
+            && self
+                .came_at
+                .is_some_and(|came| now.saturating_duration_since(came) >= REQUEST_LASTS)
     }
 
     /// Why this device cannot verify another person now. Only what is known: nothing while the
@@ -470,8 +486,7 @@ pub enum PopupKind {
 pub const KEYS_HERE: &str = "This device has its keys now: no recovery key is needed.";
 
 impl PopupKind {
-    /// What stands where a field was, when there is nothing left to type in it. What is still
-    /// being typed for that field presses nothing here ([`VerifyPopup::still_typed`]).
+    /// What stands where a field was, when there is nothing left to type in it.
     pub fn in_place_of_a_field(self) -> Option<&'static str> {
         match self {
             Self::SetUpElsewhere => Some(SET_UP_ELSEWHERE),
@@ -497,8 +512,12 @@ pub struct VerifyPopup {
     /// Set by the last draw: every emoji (or digit) of the comparison is on screen.
     /// Until then "They match" is not offered.
     pub compare_shown: bool,
-    /// When the buttons last appeared or changed; see [`GUARD`].
+    /// When the buttons last appeared or changed, or something was typed that no field here
+    /// takes; see [`GUARD`].
     pub armed_at: Instant,
+    /// Close waits for the guard time, too: what is typed is meant for a field that is not
+    /// here (any more).
+    pub close_waits: bool,
     /// The first line of the words that is on screen.
     pub scroll: usize,
     /// Set by the last draw: the last line that can be the first (0 where all of them fit),
@@ -529,6 +548,7 @@ impl VerifyPopup {
             password_error: None,
             compare_shown: false,
             armed_at: Instant::now(),
+            close_waits: kind.in_place_of_a_field().is_some(),
             scroll: 0,
             most: 0,
             page: 0,
@@ -563,16 +583,24 @@ impl VerifyPopup {
         Self::new(PopupKind::KeysHere)
     }
 
-    /// Something was typed that was meant for the field that was here: the button counts only
-    /// after a pause.
+    /// Something was typed that no field here takes: it was meant for what was there before this
+    /// popup, and so is the Enter after it. The buttons count after a moment without it.
     pub fn still_typed(&mut self) {
         self.armed_at = Instant::now();
+        self.close_waits = true;
+    }
+
+    /// Whether `button` counts now, clicked or chosen with Enter. (Close does at once, but for
+    /// [`Self::close_waits`].)
+    pub fn takes(&self, button: Button) -> bool {
+        self.armed() || button == Button::Close && !self.close_waits
     }
 
     /// The buttons changed: start the guard time again and forget the focus. The words are
     /// others, too: they begin at the top.
     pub fn rearm(&mut self) {
         self.armed_at = Instant::now();
+        self.close_waits = self.kind.in_place_of_a_field().is_some();
         self.focus = None;
         self.scroll = 0;
     }

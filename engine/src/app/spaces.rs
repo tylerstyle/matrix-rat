@@ -868,8 +868,10 @@ mod tests {
         sent(commands).iter().map(ManageCmd::describe).collect()
     }
 
+    /// The answer comes, and the user reads it.
     fn answer(app: &mut App, event: ManageEvent) {
         app.on_matrix(MatrixEvent::Manage(event));
+        app.after_a_pause();
     }
 
     fn info(app: &App) -> &InfoPopup {

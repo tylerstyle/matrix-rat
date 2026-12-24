@@ -220,14 +220,16 @@ You need an existing Matrix account; matrix-rat does not register new ones.
    With another device at hand that is logged in, **Log in with a QR code** needs neither
    a password nor a recovery key (see below).
 2. **Unlock your history:** if you use encryption elsewhere, matrix-rat asks for your
-   **recovery key** (or recovery passphrase), at the first pause in your typing, so that
-   nothing you type ends up in it. Entering it also verifies this device. No key
+   **recovery key** (or recovery passphrase), but not while you type or a message is not sent
+   yet, so that nothing you type ends up in it. Entering it also verifies this device. No key
    at hand? Click "⚠ unverified device — verify" in the status line and compare emoji with
    another of your devices. Press "They match" on the other device first, then on the
    new one: the emoji screen reminds you. An account with no key backup at all is
    offered one once, after login ("Not now" puts the offer away for that login; it is
    in **Settings → Key backup** any time).
-3. **Chat:** pick a room with the mouse or `Ctrl-K`, type, press `Enter`.
+3. **Chat:** pick a room with the mouse or `Ctrl-K`, type, press `Enter`. If the screen changes by
+   itself while you type (the session ended, or you were removed from the room), what you still
+   type goes nowhere until you pause for a second or click, so that it never ends up somewhere else.
 
 `Esc` stops a login with a password or by the browser. Once matrix-rat has begun to save it,
 it is too late for that: the login is finished, and the login screen says so. Closing the app

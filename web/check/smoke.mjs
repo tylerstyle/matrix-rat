@@ -21939,6 +21939,7 @@ if (sessionUrl && part("phone-live")) {
   const R_ALPHA = "Phone Alpha";
   const R_BETA = "Phone Beta";
   const R_CLOBBY = "C Lobby";
+  const R_GONE = "Phone Gone";
 
   let aTmp = null;
   let bTmp = null;
@@ -21949,6 +21950,7 @@ if (sessionUrl && part("phone-live")) {
   let cLobbyId = null;
   let aPage = null;
   let cPage = null;
+  let dPage = null;
 
   try {
     aTmp = await registerAndLogin(aUser, phPass, "smoke phone setup A");
@@ -22952,7 +22954,165 @@ if (sessionUrl && part("phone-live")) {
       !!autoPopup && verifyShortOk && aCompare && cCompare &&
       sasMatched && aDone && cDone && postVerifySync && stillVerified,
       JSON.stringify({ cSync: cLogin.synced, cRec: cRecSetup.why, whoisReady, cRequested, inviteListed, sawSyncCount, sawUnknownSyncCount, heldEncSyncCount, utdSeen, popupBeforeKey, autoPopup, verifyShortOk, aCompare, cCompare, aNamesLen: aNames.length, cNamesLen: cNames.length, sasMatched, aDone, cDone, postVerifySync, stillVerified }));
+
+    // --- 9. What is typed goes only where it was meant to go ---
+    // ph_c logs in on a phone as well and verifies it with emoji. The signing keys its other
+    // device sends then are held until half of a recovery key is typed.
+    info("phone-live: step 9 (typing on after the app moved the keys)");
+    const heldKeys = [];
+    let holdKeys = true;
+    const keysEntry = {
+      method: "Fetch.requestPaused",
+      predicate: (data) => data.sessionId === cPage.sessionId,
+      resolve: (params) => {
+        eventListeners.push(keysEntry);
+        if (holdKeys) heldKeys.push(params.requestId);
+        else cPage.cmd("Fetch.continueRequest", { requestId: params.requestId }).catch(() => {});
+      },
+    };
+    const releaseKeys = async () => {
+      holdKeys = false;
+      for (const requestId of heldKeys.splice(0)) {
+        await cPage.cmd("Fetch.continueRequest", { requestId }).catch(() => {});
+      }
+    };
+    const sentCount = () =>
+      networkUrls.filter((url) => /\/rooms\/[^/]+\/send\/m\.room\.(message|encrypted)\//.test(url)).length;
+    // Buttons count a moment after they appeared.
+    const pressOn = async (page, needle, useTouch) => {
+      await sleep(1200);
+      const pt = await findCenter(page, needle);
+      if (!pt) return false;
+      if (useTouch) await page.tap(pt[0], pt[1], touchId());
+      else await page.click(pt[0], pt[1]);
+      return true;
+    };
+    const untilEmoji = (page, useTouch) => pollEval(async () => {
+      const t = await page.text();
+      if (t.includes("They match")) return true;
+      if (t.includes("Compare emoji")) await pressOn(page, "Compare emoji", useTouch);
+      return false;
+    }, 40000, 300);
+    const fieldValues = (page) => page.eval(
+      "[...document.querySelectorAll('#field textarea, #field input')].map((el) => el.value).join('|')",
+    );
+    const insert = (page, text) => page.cmd("Input.insertText", { text });
+    const keysHere = "This device has its keys now";
+    const step9 = {};
+    try {
+      eventListeners.push(keysEntry);
+      await cPage.cmd("Fetch.enable", {
+        patterns: [{ urlPattern: "*/sendToDevice/m.room.encrypted/*", requestStage: "Request" }],
+      });
+      dPage = await Page.open("phone-d", null, 390, 844);
+      await setPhoneMetrics(dPage, 390, 844);
+      await loginViaUi(dPage, cUser, phPass, false);
+      step9.offered = await dPage.waitText("Unlock encrypted history", 25000);
+      await dPage.key("Escape", "Escape", 27);
+      await dPage.waitGone("Unlock encrypted history", 5000);
+      step9.asked = await openPaletteAndPick(dPage, "verify device", "Verify device");
+      step9.incoming = await cPage.waitFor(
+        (t) => t.includes("Accept") && t.includes("Decline"), "the request of the phone", 30000);
+      await pressOn(cPage, "Accept", false);
+      const emoji = await Promise.all([untilEmoji(dPage, true), untilEmoji(cPage, false)]);
+      step9.emoji = emoji.every(Boolean);
+      await pressOn(dPage, "They match", true);
+      await pressOn(cPage, "They match", false);
+      step9.verified = await dPage.waitText("is now verified", 30000);
+      await dPage.key("Escape", "Escape", 27);
+      await cPage.key("Escape", "Escape", 27);
+      // The window for the recovery key, and half of a key.
+      await dPage.waitGone("is now verified", 5000);
+      if (!(await dPage.text()).includes("Unlock encrypted history")) {
+        await openPaletteAndPick(dPage, "key backup", "Key backup");
+        await dPage.waitText("Enter recovery key", 10000);
+        await pressOn(dPage, "Enter recovery key", true);
+      }
+      step9.window = await dPage.waitText("Unlock encrypted history", 10000);
+      const keyField = await dPage.find("Recovery key");
+      if (keyField) await dPage.tap(keyField[0] + 40, keyField[1], touchId());
+      await sleep(150);
+      await insert(dPage, "EsTx 1234 ");
+      step9.typed = (await fieldValues(dPage)).includes("EsTx 1234");
+      step9.held = heldKeys.length;
+      const sentBefore = sentCount();
+      // It is typed on while the keys arrive, and after.
+      await releaseKeys();
+      step9.keysHere = false;
+      for (let i = 0; i < 100 && !step9.keysHere; i++) {
+        await insert(dPage, "q");
+        await sleep(120);
+        step9.keysHere = (await dPage.text()).includes(keysHere);
+      }
+      const activeAfter = await dPage.eval("document.activeElement?.id ?? ''");
+      await insert(dPage, "qwqw");
+      await dPage.type("qwqw");
+      await dPage.key("Enter", "Enter", 13);
+      await sleep(1400);
+      await insert(dPage, "q");
+      await dPage.type("q");
+      await sleep(200);
+      step9.stays = (await dPage.text()).includes(keysHere);
+      await pressOn(dPage, " Close ", true);
+      step9.closed = await dPage.waitGone(keysHere, 5000);
+      await sleep(300);
+      const left9 = `${await fieldValues(dPage)}|${await dPage.text()}`;
+      step9.nothingLeft = !/qwqw|EsTx|qqq/.test(left9);
+      step9.sent = sentCount() - sentBefore;
+      step9.activeAfter = activeAfter;
+      ok("phone-live: the window for the recovery key says that the keys have come, and what is still being typed goes nowhere",
+        step9.offered && step9.asked && step9.incoming && step9.emoji && step9.verified && step9.window &&
+        step9.typed && step9.held > 0 && step9.keysHere && activeAfter !== "field-text" && step9.stays &&
+        step9.closed && step9.nothingLeft && step9.sent === 0,
+        JSON.stringify(step9));
+
+      // A message is being written, the last word still open in the keyboard, when the room goes:
+      // left on another device.
+      const goneId = (await cs("POST", "/_matrix/client/v3/createRoom", cTmp.access_token, {
+        name: R_GONE, preset: "private_chat",
+      }))?.json?.room_id ?? null;
+      if (goneId) secrets.push(goneId);
+      const gone = { room: !!goneId, opened: await openRoomOn(dPage, R_GONE) };
+      gone.focused = await focusComposer(dPage, true);
+      await insert(dPage, "meet me ");
+      const compose = (text) => dPage.cmd("Input.imeSetComposition", {
+        text, selectionStart: text.length, selectionEnd: text.length,
+      });
+      let word = "wxw";
+      await compose(word);
+      await sleep(150);
+      gone.written = (await fieldValues(dPage)).includes("meet me wxw");
+      const sentHere = sentCount();
+      const leaving = cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(goneId)}/leave`,
+        cTmp.access_token, {}).catch(() => {});
+      gone.moved = false;
+      for (let i = 0; i < 100 && !gone.moved; i++) {
+        word += "xw";
+        await compose(word);
+        await sleep(120);
+        gone.moved = !(await dPage.text()).includes(R_GONE);
+      }
+      await leaving;
+      await compose(`${word}xw`);
+      await insert(dPage, `${word}xw`);
+      await sleep(1400);
+      // One more key after the pause: the page's field holds nothing of what was before.
+      await insert(dPage, "z");
+      await sleep(300);
+      gone.field = (await fieldValues(dPage)).length;
+      gone.nothingLeft = !/meet me|xwxw/.test(`${await fieldValues(dPage)}|${await dPage.text()}`);
+      gone.sent = sentCount() - sentHere;
+      ok("phone-live: a message does not go on in the room that is shown when its own is gone, and the page's field holds nothing of it",
+        gone.room && gone.opened && gone.focused && gone.written && gone.moved && gone.nothingLeft && gone.sent === 0,
+        JSON.stringify(gone));
+    } finally {
+      await releaseKeys();
+      await cPage.cmd("Fetch.disable").catch(() => {});
+      const at = eventListeners.indexOf(keysEntry);
+      if (at >= 0) eventListeners.splice(at, 1);
+    }
   } finally {
+    if (dPage) await dPage.close().catch(() => {});
     if (cPage) await cPage.close().catch(() => {});
     if (aPage) await aPage.close().catch(() => {});
     for (const [tok, rooms] of [
