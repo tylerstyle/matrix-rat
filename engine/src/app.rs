@@ -16,6 +16,7 @@ mod emoji_browser;
 mod emotes;
 mod external_editor;
 mod files;
+mod first_room;
 mod fs_query;
 mod gallery;
 pub mod global_search;
@@ -822,6 +823,9 @@ pub struct App {
     next_gen: u64,
     /// The open room was picked by the app, not by the user.
     auto_opened: bool,
+    /// Whether the topmost room may still take the place of the first one the app picked
+    /// (see `first_room`).
+    first_room: first_room::FirstRoom,
     /// The room to pick with the first list of rooms, if it is in it (see
     /// `set_reopen_room`).
     reopen_room: Option<String>,
@@ -1490,6 +1494,7 @@ impl App {
             generation: 0,
             next_gen: 0,
             auto_opened: true,
+            first_room: Default::default(),
             reopen_room: None,
             chat_closed: false,
             esc_closes_chat: true,
@@ -2593,7 +2598,7 @@ impl App {
     /// The room currently open at the bottom of its main timeline (not scrolled up,
     /// not detached, not viewing a thread, and not covered by a modal/help/viewer), so
     /// returning to a visible tab clears notifications only when the newest main-timeline
-    /// messages are actually in view.
+    /// messages are actually in view. Not one that the app may still change for another.
     pub fn open_room_at_main_bottom(&self) -> Option<&str> {
         if self.chat_closed
             || self.modal.is_some()
@@ -2603,6 +2608,7 @@ impl App {
             || self.timeline.scroll != 0
             || self.timeline.detached
             || self.thread_open()
+            || self.first_room_may_change()
         {
             return None;
         }
@@ -3717,6 +3723,8 @@ impl App {
         // A jump to a message that is still on its way would take the view
         // somewhere else afterwards.
         self.cancel_pending_jump();
+        // Also if it is the room the app opened by itself: it is wanted now.
+        self.keep_first_room();
         match self.modal {
             Some(Modal::Search(_)) => self.close_search(),
             Some(Modal::GlobalSearch(_)) => self.close_global_search(),
@@ -4314,6 +4322,7 @@ impl App {
         self.active = 0;
         // The next session starts as every one does: its first room opens by itself.
         self.chat_closed = false;
+        self.first_room = Default::default();
         self.active_from = None;
         self.mention_from = None;
         self.room_history.clear();
@@ -5483,8 +5492,9 @@ impl App {
             return;
         }
         // Where the "new" line goes is read from the room's first messages after
-        // opening it; a receipt sent before that would move what it is read from.
-        if self.unread_line_pending() {
+        // opening it; a receipt sent before that would move what it is read from. And a
+        // room the app may still change for another was not chosen to be read.
+        if self.unread_line_pending() || self.first_room_may_change() {
             return;
         }
         let newest = self.messages().iter().rev().find_map(|m| match &m.item {
@@ -7166,8 +7176,10 @@ impl App {
                 // The same login goes on after it (the form keeps the account): a
                 // recovery key on screen is shown again then, as it cannot be later.
                 let shown_key = self.take_shown_recovery_key();
+                let room_open = self.open_room_id().is_some();
                 self.stash_for_session_reset(true);
                 self.reset_session();
+                self.first_room.login_again_asked(room_open);
                 self.devices.pending_key = shown_key;
                 let form = LoginForm::reauth(target, reason).browser_login(self.browser_login);
                 self.open_modal(Modal::Login(form));
@@ -7266,6 +7278,7 @@ impl App {
                 }
                 self.dirty = true;
             }
+            MatrixEvent::NewLogin => self.first_room.logged_in(),
             MatrixEvent::LoggedIn { user_id } => {
                 let first_login = self.user_id.is_none();
                 let restarted = !first_login || self.worker_restarted || self.session_restarting;
@@ -7334,6 +7347,7 @@ impl App {
             MatrixEvent::CaughtUp => {
                 self.caught_up = true;
                 self.unread.caught_up();
+                self.follow_first_room();
             }
             MatrixEvent::SyncTrouble(trouble) => self.sync_trouble = Some(trouble),
             MatrixEvent::Sync(status) => {
@@ -7365,6 +7379,7 @@ impl App {
                 self.open_pending_room();
                 self.search_check_room();
                 self.maybe_open_startup_target();
+                self.follow_first_room();
                 self.tell_interrupted_uploads();
             }
             // News of a session that has ended must not ask the next one for its key.
@@ -8032,6 +8047,9 @@ impl App {
                     .or_else(|| self.rooms.iter().position(|room| !room.is_pending()))
                     .unwrap_or(0);
                 reopened = again;
+                if open_id.is_none() {
+                    self.first_room_opened(again.is_some());
+                }
                 self.timeline = TimelineState::default();
                 if matches!(self.compose_mode, ComposeMode::Edit(_)) {
                     self.end_edit();
@@ -8152,6 +8170,7 @@ impl App {
 
     pub fn on_event(&mut self, event: InputEvent) {
         self.typing_from = Some(self.composer_mark());
+        self.first_room_used(&event);
         match event {
             InputEvent::Key(key) if key.kind != KeyEventKind::Release => {
                 self.on_key(key);
@@ -9622,6 +9641,7 @@ impl App {
         self.tick_global_search();
         self.release_count_notices(COUNT_NOTICE_WAIT);
         self.save_idle_draft(drafts::IDLE);
+        self.first_room_tick();
         self.settle_unread_line();
         let toast_limit = if self.toast_truncated {
             TOAST_TRUNCATED_TIME
