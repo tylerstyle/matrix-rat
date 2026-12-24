@@ -9,7 +9,7 @@ use crate::matrix::{
 };
 use crate::modal::{Modal, RecoveryForm};
 use crate::time::Instant;
-use crate::verify::{Button, PopupKind, VerifyPopup, end_note, keys_missing, stuck};
+use crate::verify::{Button, PeopleRefusal, PopupKind, VerifyPopup, end_note, keys_missing, stuck};
 
 impl App {
     /// The verification popup is showing the running verification.
@@ -109,8 +109,8 @@ impl App {
                 self.show_toast(offline_reason);
                 None
             }
-            // (Their request came before it was known.)
-            Button::Accept | Button::Start
+            // (Their request came before it was known, or it became so meanwhile.)
+            Button::Accept | Button::Start | Button::Match
                 if self.verify.person_refused(Instant::now()).is_some() =>
             {
                 if let Some(why) = self.verify.person_refused(Instant::now()) {
@@ -236,6 +236,22 @@ impl App {
             // Space never chooses a button: it is too easy to type by accident.
             KeyCode::Enter if typing => Some(Button::SetUp),
             KeyCode::Enter => popup.focused(state),
+            KeyCode::Up if popup.most > 0 && !typing => {
+                popup.scroll_by(-1);
+                None
+            }
+            KeyCode::Down if popup.most > 0 && !typing => {
+                popup.scroll_by(1);
+                None
+            }
+            KeyCode::PageUp => {
+                popup.scroll_by(-(popup.page.max(1) as isize));
+                None
+            }
+            KeyCode::PageDown => {
+                popup.scroll_by(popup.page.max(1) as isize);
+                None
+            }
             KeyCode::Tab | KeyCode::Down => {
                 popup.step(state, 1);
                 None
@@ -300,12 +316,14 @@ impl App {
     }
 
     /// When the grace time after this device's verification is over and the signing
-    /// keys are still missing, the status line and the Done screen say so: they are
-    /// redrawn now, with nothing else happening. Once per verification.
+    /// keys are still missing, the status line and the Done screen say so, and the request of
+    /// a person can only be closed: they are redrawn now, with nothing else happening. Once per
+    /// verification.
     fn keys_tick(&mut self, now: Instant) {
+        let refused = self.verify.request_refused(now) == Some(PeopleRefusal::KeysMissing);
         if self.verify.keys_warned
             || self.verify.done_at.is_none()
-            || !self.verify.keys_missing(now)
+            || !(refused || self.verify.keys_missing(now))
         {
             return;
         }
@@ -314,7 +332,7 @@ impl App {
         if let Some(Modal::Verify(popup)) = &mut self.modal
             && popup.kind == PopupKind::Flow
         {
-            // The Done screen gets buttons: a moment before they count.
+            // The Done screen gets buttons, the request loses them: a moment before they count.
             popup.rearm();
         }
     }
@@ -384,8 +402,9 @@ impl App {
         }
         self.verify.newest = update.flow;
         let same_flow = self.verify.flow.as_ref().map(|f| f.flow) == Some(update.flow);
-        // (The keys that this device waits for come during one with another person, too.)
-        if !same_flow && update.own {
+        // (The keys that this device waits for come during one with another person or another
+        // device, too.)
+        if !same_flow && update.own && update.this_device {
             self.verify.done_at = None;
             self.verify.keys_warned = false;
         }
@@ -805,6 +824,187 @@ mod tests {
                 find(&screen, word);
             }
         }
+    }
+
+    /// The words of the open popup, without its frame: one space between two of them.
+    fn words(screen: &str) -> String {
+        let bar = |c: char| "│╭╮╰╯─\"".contains(c);
+        let parts = screen.lines().map(|line| {
+            let line = line.trim_matches(bar);
+            // What is behind it shows left and right of it, where there is room.
+            line.split('│')
+                .max_by_key(|part| part.trim().len())
+                .unwrap_or_default()
+        });
+        let parts: Vec<&str> = parts.flat_map(str::split_whitespace).collect();
+        parts.join(" ")
+    }
+
+    /// The warning, whole, in every small window, and the rest within reach: the words scroll,
+    /// and the footer says so. Where there is room for all of it, nothing does.
+    #[test]
+    fn a_small_window_shows_the_whole_warning_and_scrolls_to_the_rest() {
+        let (mut app, _terminal, _commands) = connected();
+        app.on_matrix(MatrixEvent::Security(Security {
+            replaced: true,
+            ..unverified()
+        }));
+        for (width, height, scrolls) in [
+            (80, 24, false),
+            (80, 12, false),
+            (80, 10, true),
+            (41, 14, true),
+            (36, 24, false),
+        ] {
+            app.modal = None;
+            app.perform(Action::StartVerification);
+            let mut small = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let screen = redraw(&mut app, &mut small);
+            let [_, warning, after] =
+                crate::verify::replaced(&[Button::VerifyAgain, Button::RecoveryKey, Button::Close]);
+            assert!(
+                words(&screen).contains(warning),
+                "{width}x{height}: {screen}"
+            );
+            find(&screen, " Close ");
+            find(&screen, "Esc close");
+            assert_eq!(screen.contains("↑↓ scroll"), scrolls, "{screen}");
+            let end = "the people you had verified.";
+            assert!(after.ends_with(end));
+            assert_eq!(!words(&screen).contains(end), scrolls, "{screen}");
+            if !scrolls {
+                continue;
+            }
+            for _ in 0..30 {
+                app.on_event(key(KeyCode::Down));
+            }
+            let screen = redraw(&mut app, &mut small);
+            assert!(words(&screen).contains(end), "{width}x{height}: {screen}");
+            find(&screen, " Close ");
+            // No further than its end: one step back is seen at once.
+            app.on_event(key(KeyCode::Up));
+            assert_ne!(redraw(&mut app, &mut small), screen);
+            let (column, row) = find(&screen, " Close ");
+            app.on_event(InputEvent::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            }));
+            assert_eq!(redraw(&mut app, &mut small), screen, "with the wheel");
+        }
+    }
+
+    /// While the password is typed, the arrows go on to the buttons as always: the page keys
+    /// scroll, and that is what the footer says.
+    #[test]
+    fn beside_the_password_the_page_keys_scroll() {
+        let (mut app, _terminal, _commands) = connected();
+        app.on_matrix(MatrixEvent::Security(Security {
+            identity: Identity::Missing,
+            ..unverified()
+        }));
+        app.perform(Action::StartVerification);
+        app.on_matrix(MatrixEvent::CrossSigningSetUp(
+            SetUpOutcome::NeedsPassword { rejected: false },
+        ));
+        let mut small = Terminal::new(TestBackend::new(41, 14)).unwrap();
+        let first = redraw(&mut app, &mut small);
+        find(&first, "PgUp/PgDn scroll");
+        find(&first, " Password ");
+        app.on_event(key(KeyCode::PageDown));
+        app.on_event(key(KeyCode::Char('x')));
+        let screen = redraw(&mut app, &mut small);
+        assert!(set_up_popup(&app).scroll > 0, "{screen}");
+        assert_eq!(set_up_popup(&app).password.as_deref(), Some("x"));
+        app.on_event(key(KeyCode::Down));
+        assert!(!set_up_popup(&app).field_focused);
+        find(&redraw(&mut app, &mut small), "↑↓ scroll");
+    }
+
+    /// The keys had their time while a person's request was open, and did not come: the popup
+    /// changes at that moment, on the screen too, and a key meant for "Accept" accepts nothing.
+    #[test]
+    fn a_request_that_is_refused_once_the_keys_are_overdue_says_so_at_once() {
+        let (mut app, mut terminal, mut commands) = connected();
+        app.on_matrix(MatrixEvent::Security(unverified()));
+        app.on_matrix(update(1, VerifyStage::Done));
+        app.on_matrix(MatrixEvent::Security(without_keys()));
+        let MatrixEvent::Verification(mut asked) = asked_by_a_person() else {
+            unreachable!();
+        };
+        asked.flow = 2;
+        app.on_matrix(MatrixEvent::Verification(asked));
+        app.perform(Action::Verify(Button::Show));
+        let screen = redraw(&mut app, &mut terminal);
+        find(&screen, " Accept ");
+        wait_guard(&mut app);
+        app.on_event(key(KeyCode::Left));
+        app.on_tick();
+        app.dirty = false;
+        app.on_tick();
+        assert!(!app.dirty, "nothing is new yet");
+
+        app.verify.done_at = Instant::now().checked_sub(KEYS_GRACE);
+        app.on_tick();
+        assert!(app.dirty, "the popup is drawn again");
+        assert!(matches!(&app.modal, Some(Modal::Verify(popup)) if !popup.armed()));
+        let screen = redraw(&mut app, &mut terminal);
+        find(&screen, "lacks your signing keys");
+        // That is once.
+        app.dirty = false;
+        app.on_tick();
+        assert!(!app.dirty);
+        drain(&mut commands);
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(drain(&mut commands), ["Verification(Answer(2, Leave))"]);
+    }
+
+    /// This device stops being verified while the emoji of a person are compared: that they
+    /// match would verify nobody any more, and is not sent.
+    #[test]
+    fn a_match_counts_only_while_this_device_can_verify_people() {
+        let (mut app, _terminal, mut commands) = connected();
+        let ready = Security {
+            signing_keys: true,
+            ..without_keys()
+        };
+        app.on_matrix(MatrixEvent::Security(ready));
+        let MatrixEvent::Verification(mut comparing) = asked_by_a_person() else {
+            unreachable!();
+        };
+        comparing.stage = compare();
+        app.on_matrix(MatrixEvent::Verification(comparing));
+        app.on_matrix(MatrixEvent::Security(unverified()));
+        app.verify_button_for_test(Button::Match);
+        assert!(drain(&mut commands).is_empty());
+        let said = app.toast.as_ref().map(|(text, _)| text.as_str());
+        assert_eq!(said, Some(crate::matrix::THIS_DEVICE_FIRST));
+        app.on_matrix(MatrixEvent::Security(ready));
+        app.verify_button_for_test(Button::Match);
+        assert_eq!(drain(&mut commands), ["Verification(Answer(1, Match))"]);
+    }
+
+    /// This device was verified a moment ago and now verifies another one of the user's: its
+    /// own keys still have their time to come.
+    #[test]
+    fn verifying_another_device_does_not_end_the_wait_for_the_keys() {
+        let (mut app, _terminal, _commands) = connected();
+        app.on_matrix(update(1, VerifyStage::Done));
+        app.on_matrix(MatrixEvent::Security(without_keys()));
+        let MatrixEvent::Verification(mut other) = update(2, VerifyStage::Requested) else {
+            unreachable!();
+        };
+        other.this_device = false;
+        app.on_matrix(MatrixEvent::Verification(other.clone()));
+        other.stage = VerifyStage::Cancelled {
+            reason: "over".into(),
+        };
+        app.on_matrix(MatrixEvent::Verification(other));
+        assert!(!app.verify.keys_missing(Instant::now()));
+        // One of this device itself does: it begins anew.
+        app.on_matrix(update(3, VerifyStage::Requested));
+        assert!(app.verify.done_at.is_none());
     }
 
     /// Someone asked before it was known that this device is not verified: their request is

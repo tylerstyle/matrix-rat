@@ -40,7 +40,7 @@ pub struct VerifyState {
     pub last_key: Option<Instant>,
     /// A request came in while the user was typing; its popup opens at the next pause.
     pub deferred: bool,
-    /// When a verification of this device last reached Done. A new verification clears
+    /// When a verification of this device last reached Done. A new one of this device clears
     /// it. Until [`KEYS_GRACE`] after it, missing signing keys are not mentioned.
     pub done_at: Option<Instant>,
     /// The screen was redrawn once for the end of that grace time.
@@ -226,8 +226,8 @@ pub fn replaced(buttons: &[Button]) -> [&'static str; 3] {
     [
         "Your account has another encryption identity than the one this device had verified.",
         "If you neither reset it nor set up encryption in another app, someone else may have \
-         access to your account. Before you verify anything, look at your sessions (Settings → \
-         Sessions) and change your password.",
+         access to your account. First look at your sessions (Settings → Sessions) and change \
+         your password.",
         match (
             buttons.contains(&Button::VerifyAgain),
             buttons.contains(&Button::RecoveryKey),
@@ -472,6 +472,12 @@ pub struct VerifyPopup {
     pub compare_shown: bool,
     /// When the buttons last appeared or changed; see [`GUARD`].
     pub armed_at: Instant,
+    /// The first line of the words that is on screen.
+    pub scroll: usize,
+    /// Set by the last draw: the last line that can be the first (0 where all of them fit),
+    /// and how many are on screen.
+    pub most: usize,
+    pub page: usize,
 }
 
 /// Never prints the password.
@@ -496,6 +502,9 @@ impl VerifyPopup {
             password_error: None,
             compare_shown: false,
             armed_at: Instant::now(),
+            scroll: 0,
+            most: 0,
+            page: 0,
         }
     }
 
@@ -519,10 +528,17 @@ impl VerifyPopup {
         Self::new(PopupKind::Replaced)
     }
 
-    /// The buttons changed: start the guard time again and forget the focus.
+    /// The buttons changed: start the guard time again and forget the focus. The words are
+    /// others, too: they begin at the top.
     pub fn rearm(&mut self) {
         self.armed_at = Instant::now();
         self.focus = None;
+        self.scroll = 0;
+    }
+
+    /// Moves the words, where they do not fit.
+    pub fn scroll_by(&mut self, lines: isize) {
+        self.scroll = self.scroll.saturating_add_signed(lines).min(self.most);
     }
 
     /// Clicks and Enter count (the guard time is over).

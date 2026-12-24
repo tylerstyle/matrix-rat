@@ -146,23 +146,44 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup_state: &mut Veri
     };
     let buttons = popup_state.buttons(state);
     let focused = popup_state.focused(state);
+    // Inside the border, as `popup` hands it back.
+    let inner_height = rect.height.saturating_sub(2);
+    let labels: Vec<&str> = buttons.iter().map(|b| b.label()).collect();
+    let placed = super::devices::button_rows(&labels, inner_width);
+    let btn_count = placed.last().map_or(1, |(r, _)| *r + 1).min(inner_height);
+    let paste_rows = u16::from(show_paste && inner_height >= 5);
+    let field_rows = |gap: u16| if has_field { 1 + gap } else { 0 };
+    let room_for = |gap: u16| {
+        inner_height.saturating_sub(2 * gap + btn_count + paste_rows + field_rows(gap)) as usize
+    };
+    // Where not all the words fit, no row is left blank: those around the words, the field and
+    // the buttons go first, then those between the words. What still does not fit is scrolled
+    // to.
+    let gap = u16::from(lines.len() <= room_for(1));
+    let page = room_for(gap);
+    if lines.len() > page {
+        lines.retain(|line| !line.spans.is_empty());
+    }
+    popup_state.page = page;
+    popup_state.most = lines.len().saturating_sub(page);
+    popup_state.scroll = popup_state.scroll.min(popup_state.most);
+    let scrolling = (popup_state.most > 0).then(|| {
+        let esc = footer.rsplit(" · ").next().unwrap_or(footer);
+        // In the field, the arrows go on to the buttons.
+        let keys = if has_field && popup_state.field_focused {
+            "PgUp/PgDn"
+        } else {
+            "↑↓"
+        };
+        format!("{keys} scroll · {esc}")
+    });
+    let footer = scrolling.as_deref().unwrap_or(footer);
     let inner = popup(frame, app, area, rect, &title, footer);
     let theme = &app.theme;
-    let labels: Vec<&str> = buttons.iter().map(|b| b.label()).collect();
-    let placed = super::devices::button_rows(&labels, inner.width as usize);
-    let btn_count = placed.last().map_or(1, |(r, _)| *r + 1).min(inner.height);
-    let paste_rows = u16::from(show_paste && inner.height >= 5);
-    let field_rows = |gap: u16| if has_field { 1 + gap } else { 0 };
-    // Where hardly a word would be left (a phone held sideways), the blank rows around the
-    // words, the field and the buttons go: who asks has to be read before "Accept".
-    let words = inner
-        .height
-        .saturating_sub(2 + btn_count + paste_rows + field_rows(1));
-    let gap = u16::from(words as usize >= lines.len().min(2));
     let buttons_row_idx = inner.height.saturating_sub(btn_count + gap + paste_rows);
     let body_stop = buttons_row_idx.saturating_sub(field_rows(gap));
     let mut body_drawn = 0u16;
-    for (n, line) in lines.into_iter().enumerate() {
+    for (n, line) in lines.into_iter().skip(popup_state.scroll).enumerate() {
         let at = row(inner, gap + n as u16);
         // Keep the last rows for the password field, buttons, and Paste text when space is short.
         if at.y >= inner.y + body_stop {

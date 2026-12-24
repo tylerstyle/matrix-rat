@@ -1411,7 +1411,8 @@ There is no command that lists or removes profiles; a profile is its two folders
   exception: encryption was being set up here with matrix-rat 1.9.0 or older, that was broken off
   (at the password, say), and then another app set it up. There, too, it goes once this device is
   verified. (matrix-rat never sets encryption up over what another app has set up meanwhile: it
-  says so, and this device is to be verified with that app.)
+  says so, and this device is to be verified with that app.) In a small window the text scrolls,
+  with `↑`/`↓`, `PgUp`/`PgDn` or the wheel.
 - **"⚠ keys missing — fix"** in the status line: this device is verified, but it did not
   get your signing keys, so it cannot verify your other devices or other people, and
   older encrypted messages may stay locked. That can happen, rarely, when the new device

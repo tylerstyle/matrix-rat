@@ -9294,6 +9294,7 @@ impl App {
                     | Modal::CrashNote(_)
                     | Modal::Collect(_)
                     | Modal::Gallery(_)
+                    | Modal::Verify(_)
             )
         ) {
             let delta = amount.delta(2);
@@ -9319,6 +9320,7 @@ impl App {
                 Some(Modal::Threads(_)) => self.scroll_threads(delta),
                 Some(Modal::Keywords(_)) => self.scroll_keywords(delta),
                 Some(Modal::Identities(popup)) => popup.scroll_by(delta),
+                Some(Modal::Verify(popup)) => popup.scroll_by(delta),
                 Some(Modal::Saved(_)) => self.scroll_saved(delta),
                 Some(Modal::Doctor(_)) => self.scroll_doctor(delta),
                 Some(Modal::CrashNote(_)) => self.scroll_crash_note(delta),
