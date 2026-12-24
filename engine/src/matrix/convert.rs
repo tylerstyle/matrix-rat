@@ -8,7 +8,7 @@ use std::sync::Arc;
 use jiff::ZonedDateTime;
 use matrix_sdk::ruma::events::StateEventContentChange;
 use matrix_sdk::ruma::events::room::message::{
-    AudioMessageEventContent, LocationMessageEventContent, MessageType,
+    AudioMessageEventContent, FormattedBody, LocationMessageEventContent, MessageType,
 };
 use matrix_sdk::ruma::events::room::{ImageInfo as RumaImageInfo, MediaSource};
 use matrix_sdk::ruma::{MilliSecondsSinceUnixEpoch, OwnedUserId, UInt, UserId};
@@ -27,6 +27,21 @@ use crate::model::{
 };
 use crate::text::{sanitize, sanitize_line};
 use crate::time::Zone;
+
+/// Maximum formatted HTML payload accepted from an incoming message event.
+///
+/// Larger payloads (or empty strings left after sanitization stops at its limit) fall
+/// back to the message's plain `body`.
+pub(super) const MAX_MESSAGE_HTML_BYTES: usize = 128 * 1024;
+
+pub(super) fn bounded_html(formatted: Option<&FormattedBody>) -> Option<String> {
+    bounded_html_with_limit(formatted, MAX_MESSAGE_HTML_BYTES)
+}
+
+fn bounded_html_with_limit(formatted: Option<&FormattedBody>, max_bytes: usize) -> Option<String> {
+    let body = formatted?.body.as_str();
+    (!body.is_empty() && body.len() <= max_bytes).then(|| body.to_owned())
+}
 
 /// The messages of `items`, every one made afresh: what [`Reuse::convert`] gives too,
 /// which the worker uses. For tests and measurements.
@@ -706,16 +721,16 @@ pub(super) fn event_message(
                     message.body = match msg.msgtype() {
                         MessageType::Emote(c) => {
                             message.kind = MsgKind::Emote;
-                            message.html = c.formatted.as_ref().map(|f| f.body.clone());
+                            message.html = bounded_html(c.formatted.as_ref());
                             c.body.clone()
                         }
                         MessageType::Text(c) => {
-                            message.html = c.formatted.as_ref().map(|f| f.body.clone());
+                            message.html = bounded_html(c.formatted.as_ref());
                             c.body.clone()
                         }
                         MessageType::Notice(c) => {
                             message.kind = MsgKind::Notice;
-                            message.html = c.formatted.as_ref().map(|f| f.body.clone());
+                            message.html = bounded_html(c.formatted.as_ref());
                             c.body.clone()
                         }
                         MessageType::ServerNotice(c) => {
@@ -1471,6 +1486,94 @@ mod tests {
         let lineage =
             crate::replaced::Lineage::read(own, None, Some(own), Some("@alice:example.org"));
         assert_eq!(lineage.predecessor, None);
+    }
+
+    #[test]
+    fn bounded_html_drops_empty_and_oversized_and_falls_back_to_plain_body() {
+        use matrix_sdk::ruma::html::{Html, HtmlSanitizerMode, Limits, RemoveReplyFallback};
+
+        assert_eq!(bounded_html_with_limit(None, 32), None);
+        let empty = FormattedBody::html("");
+        assert_eq!(bounded_html_with_limit(Some(&empty), 32), None);
+
+        let small = FormattedBody::html("<p><b>hi</b></p>");
+        assert_eq!(
+            bounded_html_with_limit(Some(&small), 32),
+            Some("<p><b>hi</b></p>".to_owned())
+        );
+
+        let over = FormattedBody::html("<p>this formatted body is too long</p>");
+        assert_eq!(bounded_html_with_limit(Some(&over), 16), None);
+
+        // Exercise patched `ruma-html` limits via `matrix_sdk::ruma::html` inside
+        // `cargo test --workspace`: input, nodes (incl. active formatting), depth, output.
+        let base = Limits {
+            max_input_bytes: 128,
+            max_nodes: 32,
+            max_depth: 16,
+            max_output_bytes: 128,
+        };
+        let too_long = Html::parse_with_limits(
+            "<p>hello world from test</p>",
+            Limits {
+                max_input_bytes: 12,
+                ..base
+            },
+        );
+        assert!(too_long.limits_exceeded());
+        assert_eq!(too_long.to_string(), "");
+
+        let node_cap = Limits {
+            max_nodes: 10,
+            ..base
+        };
+        let too_many_nodes =
+            Html::parse_with_limits("<p><b><i>a</p><p>b</p><p>c</p><p>d</p>", node_cap);
+        assert!(too_many_nodes.limits_exceeded());
+        assert_eq!(too_many_nodes.to_string(), "");
+        for edge in ["</p></p></p></p>", "<b><i><a>x</b>y</i>z</a>"] {
+            let tight = Html::parse_with_limits(
+                edge,
+                Limits {
+                    max_nodes: 3,
+                    ..base
+                },
+            );
+            assert!(tight.limits_exceeded(), "{edge}");
+            assert_eq!(tight.to_string(), "", "{edge}");
+        }
+
+        let depth_cap = Limits {
+            max_depth: 4,
+            ..base
+        };
+        let too_deep =
+            Html::parse_with_limits("<b><b><b><b><b><b>hi</b></b></b></b></b></b>", depth_cap);
+        assert!(too_deep.limits_exceeded());
+        assert_eq!(too_deep.to_string(), "");
+        let ok_depth = Html::parse_with_limits("<b><b><b><b>hi</b></b></b></b>", depth_cap);
+        assert!(!ok_depth.limits_exceeded());
+        assert_eq!(ok_depth.to_string(), "<b><b><b><b>hi</b></b></b></b>");
+
+        // End-to-end: sanitizer output limit returns empty string -> bounded_html returns
+        // None -> Rich::of displays plain fallback instead of a blank message.
+        let output_cap = Limits {
+            max_output_bytes: 24,
+            ..base
+        };
+        let sanitized = matrix_sdk::ruma::html::sanitize_html_with_limits(
+            r#"<p><a href="https://example.org/long">x</a></p><p>y</p>"#,
+            HtmlSanitizerMode::Compat,
+            RemoveReplyFallback::Yes,
+            output_cap,
+        );
+        assert_eq!(sanitized, "");
+        let fb = FormattedBody::html(sanitized);
+        let kept = bounded_html(Some(&fb));
+        assert_eq!(kept, None);
+        let rich = crate::rich::Rich::of(kept.as_deref(), "plain fallback");
+        let text: String = rich.all_segments().map(|s| s.text.as_str()).collect();
+        assert_eq!(text, "plain fallback");
     }
 
     #[test]
