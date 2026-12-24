@@ -343,8 +343,11 @@ pub(super) async fn invite(
             Ok(updates) => updates,
             Err(err) => return Err(not_shared(what, &err)),
         };
-        // Looked at again too: the popup may have said nothing about them yet.
-        let before = standing(&room, &user, LOOK.min(budget)).await;
+        // Looked at again too: the popup may have said nothing about them yet. Somebody can be
+        // invited a second time, to be given the past.
+        let limit = LOOK.min(budget);
+        let (before, was_in) =
+            futures::join!(standing(&room, &user, limit), is_in(&room, &user, limit));
         if let Some(doubt) = before.doubt
             && despite != Some(&doubt)
         {
@@ -354,10 +357,9 @@ pub(super) async fn invite(
         let sharing = room.invite_user_by_id(&user);
         let (result, changed) = match watched(sharing, updates, &user, before.as_ref()).await {
             Watched::Done { result, changed } => (result, changed),
-            Watched::Stopped(doubt) => return Err(InviteFailed::doubtful(doubt)),
-            // It may have been at its last step.
-            Watched::StoppedFromOutside(doubt) => {
-                if !is_in(&room, &user).await {
+            // It may have been at its last step: the server knows whether it was taken.
+            Watched::Stopped(doubt) => {
+                if was_in || !is_in(&room, &user, limit).await {
                     return Err(InviteFailed::doubtful(doubt));
                 }
                 room.mark_members_missing();
@@ -411,11 +413,10 @@ enum Watched {
         result: matrix_sdk::Result<()>,
         changed: bool,
     },
-    /// Given up on, because the SDK itself was told of another identity when it asked for
-    /// the person's keys: before it sent them, and before it invited.
+    /// Given up on, because of another identity. When the SDK itself was told of it, as it
+    /// asked for the person's keys, nothing went out. But something else can have asked, as a
+    /// sync does, and then `sharing` may have been anywhere.
     Stopped(Doubt),
-    /// The same, but something else asked, as a sync does: `sharing` may have been anywhere.
-    StoppedFromOutside(Doubt),
 }
 
 /// Runs `sharing`, the SDK's invitation with past messages, for as long as the identity of
@@ -440,7 +441,7 @@ async fn watched(
     let mut updates = std::pin::pin!(updates);
     std::future::poll_fn(move |cx| {
         if let Some(doubt) = another_identity(updates.as_mut(), cx, user, before) {
-            return Poll::Ready(Watched::StoppedFromOutside(doubt));
+            return Poll::Ready(Watched::Stopped(doubt));
         }
         let step = sharing.as_mut().poll(cx);
         let doubt = another_identity(updates.as_mut(), cx, user, before);
@@ -483,14 +484,15 @@ fn another_identity(
     None
 }
 
-/// Whether the server has `user` as invited to the room, or in it. Not known: no.
-async fn is_in(room: &Room, user: &UserId) -> bool {
+/// Whether the server has `user` as invited to the room, or in it. Not known within
+/// `limit`: no.
+async fn is_in(room: &Room, user: &UserId, limit: Duration) -> bool {
     let request = get_state_event_for_key::v3::Request::new(
         room.room_id().to_owned(),
         StateEventType::RoomMember,
         user.to_string(),
     );
-    match rt::timeout(LOOK, room.client().send(request)).await {
+    match rt::timeout(limit, room.client().send(request)).await {
         Ok(Ok(answer)) => matches!(
             answer
                 .into_content()
@@ -672,6 +674,9 @@ pub(super) fn went_in(before: RoomState, room: &Room, err: &matrix_sdk::Error) -
 }
 
 #[cfg(test)]
+mod on_a_server;
+
+#[cfg(test)]
 pub(in crate::matrix) mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -782,6 +787,13 @@ pub(in crate::matrix) mod tests {
 
     fn is_invitation(request: &Request) -> bool {
         request.method == "POST" && request.path.ends_with(&format!("/rooms/{ROOM}/invite"))
+    }
+
+    /// The question whether Bob is in the room, or invited.
+    fn is_membership(request: &Request) -> bool {
+        request
+            .path
+            .ends_with(&format!("/rooms/{ROOM}/state/m.room.member/{BOB}"))
     }
 
     fn is_upload(request: &Request) -> bool {
@@ -1287,12 +1299,14 @@ pub(in crate::matrix) mod tests {
         for arrived in [true, false] {
             let bobs = Bobs::new(2).await;
             let answering = bobs.clone();
+            let out = AtomicBool::new(false);
             let (server, client, _room) = alice_with_a_past(None, move |request| {
                 if is_invitation(request) {
+                    out.store(true, Ordering::SeqCst);
                     return Some(Reply::Late("{}".into()));
                 }
-                if request.path.contains("/state/m.room.member/") {
-                    return Some(if arrived {
+                if is_membership(request) {
+                    return Some(if arrived && out.load(Ordering::SeqCst) {
                         Reply::Json(json!({ "membership": "invite" }).to_string())
                     } else {
                         error(404, "M_NOT_FOUND")
@@ -1321,13 +1335,61 @@ pub(in crate::matrix) mod tests {
         }
     }
 
+    /// Which of the two asked, the SDK or a sync beside it, cannot be told from the news: so
+    /// the server is asked each time before it is said that nobody was invited.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn whoever_heard_of_the_change_the_server_says_whether_the_invitation_went_out() {
+        for (before, after, invited) in [
+            (None, None, false),
+            (None, Some("invite"), true),
+            (None, Some("join"), true),
+            (None, Some("leave"), false),
+            // Invited some time ago: that says nothing of this one.
+            (Some("invite"), Some("invite"), false),
+        ] {
+            let bobs = Bobs::new(2).await;
+            let answering = bobs.clone();
+            let uploaded = AtomicBool::new(false);
+            let (server, client, _room) = alice_with_a_past(None, move |request| {
+                if is_upload(request) {
+                    uploaded.store(true, Ordering::SeqCst);
+                }
+                if is_membership(request) {
+                    let now = uploaded.load(Ordering::SeqCst);
+                    return Some(match if now { after } else { before } {
+                        Some(known) => Reply::Json(json!({ "membership": known }).to_string()),
+                        None => error(404, "M_NOT_FOUND"),
+                    });
+                }
+                answering.answer(request)
+            })
+            .await;
+            meet_bob(&client).await;
+            bobs.next_on_upload.store(true, Ordering::SeqCst);
+            let result = invite(&client, ROOM, BOB, "invite", true, None, BUDGET).await;
+            let shown = format!("{before:?}, {after:?}: {result:?}");
+            assert_eq!(result == Ok(PastShared::Changed), invited, "{shown}");
+            if let Err(failed) = result {
+                assert!(matches!(failed.doubt, Some(Doubt::Changed(_))), "{shown}");
+            }
+            let asked = |which: fn(&Request) -> bool| {
+                let requests = server.requests();
+                let at = requests.iter().position(is_upload).unwrap();
+                requests[at..].iter().filter(|r| which(r)).count()
+            };
+            let known_already = usize::from(before.is_some());
+            assert_eq!(asked(is_membership), 1 - known_already, "{shown}");
+            assert_eq!(asked(is_to_device), 0, "{shown}");
+        }
+    }
+
     /// The same while the file goes up: nothing went to anyone.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_identity_that_changes_during_the_upload_stops_it_there() {
         let bobs = Bobs::new(2).await;
         let answering = bobs.clone();
         let (server, client, _room) = alice_with_a_past(None, move |request| {
-            if request.path.contains("/state/m.room.member/") {
+            if is_membership(request) {
                 return Some(error(404, "M_NOT_FOUND"));
             }
             is_upload(request)
@@ -1734,190 +1796,5 @@ pub(in crate::matrix) mod tests {
         // One that is refused is a failure as before.
         let (_server, _client, room) = invited_to_a_chat(Some((403, "M_FORBIDDEN"))).await;
         assert!(join(&room).await.is_err());
-    }
-
-    /// End-to-end against a local homeserver that registers with a token: Ann writes in an
-    /// encrypted room with an open history and invites Bob with past messages and Carol
-    /// without. Bob reads the old message without a restart, Carol does not, and both read
-    /// the next one.
-    #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "needs a local homeserver"]
-    async fn bob_invited_with_past_messages_reads_them_and_carol_invited_without_does_not() {
-        use matrix_sdk::config::SyncSettings;
-        use matrix_sdk::ruma::api::client::room::create_room::v3::Request as CreateRoom;
-        use matrix_sdk::ruma::api::client::uiaa::{AuthData, Password, UserIdentifier};
-        use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
-        use matrix_sdk::ruma::events::room::history_visibility::RoomHistoryVisibilityEventContent;
-        use matrix_sdk::ruma::events::{EmptyStateKey, InitialStateEvent};
-        use matrix_sdk_ui::timeline::RoomExt as _;
-
-        const PASSWORD: &str = "pass1234";
-
-        /// A new account, its device verified by its own identity, syncing.
-        async fn account(name: &str) -> (Client, tokio::task::JoinHandle<()>) {
-            let homeserver = std::env::var("MATRIX_RAT_TEST_HOMESERVER")
-                .unwrap_or_else(|_| "http://127.0.0.1:6167".into());
-            let token =
-                std::env::var("MATRIX_RAT_TEST_REG_TOKEN").unwrap_or_else(|_| "devtoken".into());
-            let client = crate::matrix::collect::tests::register_and_login_test_user(
-                &homeserver,
-                name,
-                PASSWORD,
-                &token,
-                false,
-            )
-            .await;
-            client.sync_once(SyncSettings::default()).await.unwrap();
-            let encryption = client.encryption();
-            if let Err(err) = encryption.bootstrap_cross_signing(None).await {
-                let asked = err
-                    .as_uiaa_response()
-                    .expect("cross-signing")
-                    .session
-                    .clone();
-                let user = UserIdentifier::Matrix(
-                    matrix_sdk::ruma::api::client::uiaa::MatrixUserIdentifier::new(name.to_owned()),
-                );
-                let mut password = Password::new(user, PASSWORD.to_owned());
-                password.session = asked;
-                encryption
-                    .bootstrap_cross_signing(Some(AuthData::Password(password)))
-                    .await
-                    .unwrap();
-            }
-            let syncing = client.clone();
-            let sync = tokio::spawn(async move {
-                let _ = syncing.sync(SyncSettings::default()).await;
-            });
-            (client, sync)
-        }
-
-        /// The texts `client` can read in the room now, the older ones asked for.
-        async fn readable(client: &Client, room_id: &RoomId) -> Vec<String> {
-            let room = client.get_room(room_id).unwrap();
-            let timeline = room.timeline().await.unwrap();
-            let _ = timeline.paginate_backwards(50).await;
-            timeline
-                .items()
-                .await
-                .iter()
-                .filter_map(|item| Some(item.as_event()?.content().as_message()?.body().to_owned()))
-                .collect()
-        }
-
-        /// Waits until `client` reads `wanted` in the room.
-        async fn reads(client: &Client, room_id: &RoomId, wanted: &str) -> bool {
-            tokio::time::timeout(Duration::from_secs(30), async {
-                loop {
-                    if readable(client, room_id).await.iter().any(|t| t == wanted) {
-                        return;
-                    }
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                }
-            })
-            .await
-            .is_ok()
-        }
-
-        /// Accepts the invitation to the room once the sync tells of it.
-        async fn accept(client: &Client, room_id: &RoomId) {
-            tokio::time::timeout(Duration::from_secs(30), async {
-                loop {
-                    if let Some(room) = client.get_room(room_id)
-                        && room.state() == RoomState::Invited
-                    {
-                        return join(&room).await.unwrap();
-                    }
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-            })
-            .await
-            .expect("no invitation came");
-        }
-
-        let suffix = format!(
-            "{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_millis()
-        );
-        let (ann, ann_sync) = account(&format!("past_a_{suffix}")).await;
-        let (bob, bob_sync) = account(&format!("past_b_{suffix}")).await;
-        let (carol, carol_sync) = account(&format!("past_c_{suffix}")).await;
-
-        let mut create = CreateRoom::new();
-        create.initial_state = vec![
-            InitialStateEvent::new(
-                EmptyStateKey,
-                RoomEncryptionEventContent::with_recommended_defaults(),
-            )
-            .to_raw_any(),
-            InitialStateEvent::new(
-                EmptyStateKey,
-                RoomHistoryVisibilityEventContent::new(HistoryVisibility::Shared),
-            )
-            .to_raw_any(),
-        ];
-        let room = ann.create_room(create).await.unwrap();
-        let room_id = room.room_id().to_owned();
-        tokio::time::timeout(Duration::from_secs(30), async {
-            while past_messages(&room).await != PastMessages::Shareable {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        })
-        .await
-        .expect("the room's history cannot be shared");
-        say(&room, "the old message").await;
-
-        let id = |client: &Client| client.user_id().unwrap().to_string();
-        assert_eq!(
-            invite(
-                &ann,
-                room_id.as_str(),
-                &id(&bob),
-                "invite",
-                true,
-                None,
-                BUDGET
-            )
-            .await,
-            Ok(PastShared::Given)
-        );
-        assert_eq!(
-            invite(
-                &ann,
-                room_id.as_str(),
-                &id(&carol),
-                "invite",
-                false,
-                None,
-                BUDGET
-            )
-            .await,
-            Ok(PastShared::No)
-        );
-        accept(&bob, &room_id).await;
-        accept(&carol, &room_id).await;
-        assert!(reads(&bob, &room_id, "the old message").await);
-
-        say(&room, "the next message").await;
-        assert!(reads(&bob, &room_id, "the next message").await);
-        assert!(reads(&carol, &room_id, "the next message").await);
-        // By now she has all she will get.
-        let hers = readable(&carol, &room_id).await;
-        assert!(
-            !hers.iter().any(|text| text == "the old message"),
-            "{hers:?}"
-        );
-
-        for sync in [ann_sync, bob_sync, carol_sync] {
-            sync.abort();
-        }
-        for client in [&ann, &bob, &carol] {
-            let _ = client.get_room(&room_id).unwrap().leave().await;
-            let _ = client.matrix_auth().logout().await;
-        }
     }
 }
