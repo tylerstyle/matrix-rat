@@ -29,3 +29,13 @@ standalone license file). Upstream `[dev-dependencies]` (`assert_matches`, `stra
   - Serializes through a `BoundedWriter` in `Display for Html`, returning an empty string without
     panicking when `max_output_bytes` or any parse limit is exceeded.
   - Skips `SanitizerConfig::clean` and child traversal when `limits_exceeded()` is true.
+
+## 2. Check allowed schemes across all attributes (upstream fix)
+- **Files:** `src/sanitizer_config/clean.rs`, `src/html.rs`
+- **What:**
+  - Backports the upstream `ruma/ruma` `main` fix in `SanitizerConfig::node_action`: when an
+    attribute has no allowed-scheme rule, `continue` checking the remaining attributes instead of
+    returning `NodeAction::None` early.
+  - Adds a unit test in `src/html.rs` verifying that allowed and disallowed URI schemes on `<a>`
+    and `<img>` are enforced regardless of other attributes (`class`, `title`, `alt`) or their
+    order.
