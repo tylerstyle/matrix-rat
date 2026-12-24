@@ -204,6 +204,21 @@ async fn an_address_that_does_not_say_whether_it_is_a_homeserver_is_not_waited_f
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_address_that_hides_its_server_or_is_of_another_kind_is_not_shown_as_one_to_type() {
+    for named in [
+        "http://matrix.example@127.0.0.1:1",
+        "http://matrix.example:x@127.0.0.1:1",
+        "ftp://127.0.0.1:1",
+    ] {
+        let (_server, front) = https_naming(named, || Some(not_found())).await;
+        let login = discover_within(LoginAt::Typed(&front.url), Duration::from_secs(5)).await;
+        let shown = refused(login);
+        assert!(shown.contains("address (http://), so"), "{named}: {shown}");
+        assert!(shown.contains("your server's address"), "{named}: {shown}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_servers_settings_are_not_fetched_over_plain_http() {
     // Nor is the server asked that is named there.
     let any = server(|_| None).await;

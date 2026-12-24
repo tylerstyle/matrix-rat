@@ -272,6 +272,12 @@ impl LoginAt<'_> {
         match self {
             Self::Typed(_) => PlainHttp::Typed {
                 at: at
+                    .filter(|url| {
+                        // One to type, that shows whose server it is.
+                        url.scheme() == "http"
+                            && url.username().is_empty()
+                            && url.password().is_none()
+                    })
                     .map(|url| url.as_str().trim_end_matches('/').to_owned())
                     .filter(|at| at.len() <= PlainHttp::SHOWN_MOST),
             },
@@ -284,7 +290,7 @@ impl LoginAt<'_> {
 /// Its text is for the login screen; the log has [`crate::logsafe::PLAIN_HTTP`] for it.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum PlainHttp {
-    /// `at`: that address, where the server's settings name it.
+    /// `at`: that address, where the server's settings name one that can be typed.
     Typed {
         at: Option<String>,
     },
