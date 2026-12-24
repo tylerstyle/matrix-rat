@@ -17,9 +17,10 @@ pub const KEYBOARD_OPEN_THRESHOLD_PX: f64 = 120.0;
 
 /// The part of the screen's height below which a page as wide as the screen is taken to
 /// have a soft keyboard under it, when it is first seen at that width with a text field
-/// focused (turned while typing). Browser bars alone leave more than four fifths, the
-/// flattest keyboard (a tablet held upright) about 70 %.
-const KEYBOARD_SCREEN_SHARE: f64 = 0.75;
+/// focused (turned while typing). Browser bars alone leave more than four fifths, except on
+/// a small phone held sideways, where they stay below [`KEYBOARD_OPEN_THRESHOLD_PX`]; the
+/// flattest keyboard (a large tablet held upright) leaves about three quarters.
+const KEYBOARD_SCREEN_SHARE: f64 = 0.78;
 
 /// Fixed chrome heights (in CSS pixels) around `#term` inside `body`.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -160,34 +161,43 @@ impl KeyboardTracker {
         self.low.is_some() || soft_keyboard_open(sample.layout_h, sample.metrics)
     }
 
+    /// Whether `height` says that the keyboard is gone, which left `low` at the least.
+    fn is_back(&self, low: f64, height: f64) -> bool {
+        height - low >= KEYBOARD_OPEN_THRESHOLD_PX
+            || self.full - height < KEYBOARD_OPEN_THRESHOLD_PX
+    }
+
     fn follow(&mut self, sample: KeyboardSample) {
         let height = sample.metrics.height;
         if (sample.metrics.width - self.width).abs() > 0.5 {
-            // Turned, or a window of another size: the height before says nothing here.
+            // Turned, or a window of another size.
             self.width = sample.metrics.width;
-            let typing = sample.text_focused || self.low.is_some();
-            self.low = match sample.screen_height() {
-                Some(screen) if typing && height < screen * KEYBOARD_SCREEN_SHARE => Some(height),
-                Some(_) => None,
-                None => self.low.map(|_| height),
+            let open = match sample.screen_height() {
+                // As wide as the screen: its height says what is missing.
+                Some(screen) => {
+                    self.full = screen;
+                    (sample.text_focused || self.low.is_some())
+                        && height < screen * KEYBOARD_SCREEN_SHARE
+                        && screen - height >= KEYBOARD_OPEN_THRESHOLD_PX
+                }
+                // A part of the screen: an open keyboard stays open unless the height is back.
+                None => self.low.is_some_and(|low| !self.is_back(low, height)),
             };
-            self.full = match (self.low, sample.screen_height()) {
-                (None, _) => height,
-                (Some(_), Some(screen)) => screen,
-                (Some(_), None) => self.full.max(height + KEYBOARD_OPEN_THRESHOLD_PX),
-            };
+            self.low = open.then_some(height);
+            if !open {
+                self.full = height;
+            }
             return;
         }
         match self.low {
             // Open until the height comes back, not until the focus goes: the keyboard's way
             // down takes a moment, and another field may take the focus before it is gone.
             Some(low) => {
-                let low = low.min(height);
-                let back = height - low >= KEYBOARD_OPEN_THRESHOLD_PX
-                    || self.full - height < KEYBOARD_OPEN_THRESHOLD_PX;
-                self.low = (!back).then_some(low);
-                if back {
+                if self.is_back(low, height) {
+                    self.low = None;
                     self.full = height;
+                } else {
+                    self.low = Some(low.min(height));
                 }
             }
             None if sample.text_focused => {
@@ -737,6 +747,41 @@ mod tests {
         assert!(!keyboard.update(resized(500.0, 700.0, true)));
         // Another width without a keyboard is no reason to see one.
         assert!(!keyboard.update(resized(700.0, 300.0, true)));
+    }
+
+    #[test]
+    fn a_keyboard_that_goes_while_the_window_gets_another_width_is_gone() {
+        let mut keyboard = KeyboardTracker::default();
+        keyboard.update(resized(600.0, 700.0, false));
+        assert!(keyboard.update(resized(600.0, 400.0, true)));
+        assert!(!keyboard.update(resized(620.0, 700.0, false)));
+        assert!(!keyboard.update(resized(620.0, 700.0, true)));
+        assert!(keyboard.update(resized(620.0, 400.0, true)));
+        // Also when the height does not come back in full.
+        assert!(!keyboard.update(resized(640.0, 560.0, true)));
+    }
+
+    #[test]
+    fn browser_bars_on_a_small_phone_held_sideways_are_no_keyboard() {
+        let small = |width: f64, height: f64| KeyboardSample {
+            screen: Some((360.0, 800.0)),
+            ..resized(width, height, true)
+        };
+        let mut keyboard = KeyboardTracker::default();
+        assert!(!keyboard.update(small(360.0, 700.0)));
+        for _ in 0..3 {
+            assert!(!keyboard.update(small(800.0, 260.0)));
+        }
+        // A large tablet held upright has a flat keyboard, seen when it is turned.
+        let tablet = |width: f64, height: f64| KeyboardSample {
+            screen: Some((1024.0, 1366.0)),
+            ..resized(width, height, true)
+        };
+        let mut keyboard = KeyboardTracker::default();
+        assert!(!keyboard.update(tablet(1366.0, 1000.0)));
+        assert!(keyboard.update(tablet(1366.0, 560.0)));
+        assert!(keyboard.update(tablet(1024.0, 1026.0)));
+        assert!(!keyboard.update(tablet(1024.0, 1342.0)));
     }
 
     #[test]
