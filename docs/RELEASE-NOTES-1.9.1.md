@@ -30,14 +30,15 @@ all of them, and older versions most.
   settings, with what to check first. If you had verified people, their rooms say that it was not
   they who changed anything.
 - **Verifying works in more cases, and says what went wrong in the others**: which device to use,
-  that the other side does not count as verified, or that the request was answered elsewhere.
+  that the other side does not count as verified, or that the request was answered elsewhere. A new
+  device says "verified" only once the other one has confirmed it.
 - **"Try again" after an approval works.** If you logged in through your server's web page, setting
   up encryption opens that page for your approval, never asks for a password, and goes on once you
   have approved.
 - **Encryption that another app set up meanwhile is never overwritten.**
 - **Your recovery key verifies this device, however fast you enter it.** If it came before the
   device's own keys had reached the server, the device stayed "not verified" although the key was
-  right.
+  right. A device this happened to is put right shortly after the next start, by itself.
 - **The list of people whose identity changed** stays right while it is open: an answer goes to the
   person you saw, and one who changes again is asked about again.
 
