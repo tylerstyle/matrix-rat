@@ -802,12 +802,22 @@ fn deadline_expired(deadline: Option<std::time::Instant>) -> bool {
     deadline.is_some_and(|limit| std::time::Instant::now() >= limit)
 }
 
+/// Number of read bytes/calls between clock checks in [`DeadlineCursor`].
+/// `jpeg-decoder` reads one byte at a time (`read_u8`), so amortizing the clock query
+/// over 4,096 reads avoids doubling decode time while still stopping promptly once the
+/// deadline passes.
+#[cfg(any(not(target_family = "wasm"), test, feature = "bench-pictures"))]
+const DEADLINE_CHECK_STRIDE: usize = 4096;
+
 /// Byte-slice reader that fails with [`std::io::ErrorKind::TimedOut`] once `deadline`
-/// has passed.
+/// has passed. Checks the clock on the first read and then every
+/// [`DEADLINE_CHECK_STRIDE`] bytes/reads.
 #[cfg(any(not(target_family = "wasm"), test, feature = "bench-pictures"))]
 struct DeadlineCursor<'a> {
     inner: Cursor<&'a [u8]>,
     deadline: Option<std::time::Instant>,
+    /// Remaining read/seek budget before the next clock check (`0` checks immediately).
+    until_check: usize,
 }
 
 #[cfg(any(not(target_family = "wasm"), test, feature = "bench-pictures"))]
@@ -816,25 +826,32 @@ impl<'a> DeadlineCursor<'a> {
         Self {
             inner: Cursor::new(bytes),
             deadline,
+            until_check: 0,
         }
     }
 
-    fn check(&self) -> std::io::Result<()> {
-        if deadline_expired(self.deadline) {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                TIMED_OUT_REASON,
-            ))
-        } else {
-            Ok(())
+    fn check(&mut self, work: usize) -> std::io::Result<()> {
+        if self.deadline.is_none() {
+            return Ok(());
         }
+        if self.until_check == 0 {
+            if deadline_expired(self.deadline) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    TIMED_OUT_REASON,
+                ));
+            }
+            self.until_check = DEADLINE_CHECK_STRIDE;
+        }
+        self.until_check = self.until_check.saturating_sub(work.max(1));
+        Ok(())
     }
 }
 
 #[cfg(any(not(target_family = "wasm"), test, feature = "bench-pictures"))]
 impl std::io::Read for DeadlineCursor<'_> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.check()?;
+        self.check(buf.len())?;
         self.inner.read(buf)
     }
 }
@@ -842,11 +859,12 @@ impl std::io::Read for DeadlineCursor<'_> {
 #[cfg(any(not(target_family = "wasm"), test, feature = "bench-pictures"))]
 impl std::io::BufRead for DeadlineCursor<'_> {
     fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
-        self.check()?;
+        self.check(1)?;
         self.inner.fill_buf()
     }
 
     fn consume(&mut self, amt: usize) {
+        self.until_check = self.until_check.saturating_sub(amt);
         self.inner.consume(amt);
     }
 }
@@ -854,7 +872,7 @@ impl std::io::BufRead for DeadlineCursor<'_> {
 #[cfg(any(not(target_family = "wasm"), test, feature = "bench-pictures"))]
 impl std::io::Seek for DeadlineCursor<'_> {
     fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
-        self.check()?;
+        self.check(1)?;
         self.inner.seek(pos)
     }
 }
@@ -1059,31 +1077,38 @@ fn decode_with_limits_within(
         })?;
     let too_large = decode_limits.too_large_reason;
     if reader.format() == Some(ImageFormat::Jpeg) {
-        match jpeg_exceeds_scan_limit(bytes, MAX_JPEG_SCANS) {
-            Ok(false) => {}
-            Ok(true) | Err(()) => return Err("the file is damaged".to_owned()),
-        }
-        let mut probe = jpeg_decoder::Decoder::new(DeadlineCursor::new(bytes, deadline));
-        if let Err(err) = probe.read_info() {
-            if matches!(err, jpeg_decoder::Error::Io(io) if io.kind() == std::io::ErrorKind::TimedOut)
-                || deadline_expired(deadline)
-            {
-                return Err(TIMED_OUT_REASON.to_owned());
-            }
-        } else if let Some(info) = probe.info() {
-            let (w, h) = (u32::from(info.width), u32::from(info.height));
-            if w > max.0.saturating_mul(2)
-                || h > max.1.saturating_mul(2)
-                || decode_limits.exceeds_dimensions(w, h)
-            {
-                match decode_jpeg_scaled(bytes, max, decode_limits, deadline) {
-                    Ok(decoded) => return Ok(decoded),
-                    Err(JpegScaledError::TooLarge) => return Err(too_large.to_owned()),
-                    Err(JpegScaledError::Damaged) => return Err("the file is damaged".to_owned()),
-                    Err(JpegScaledError::TimedOut) => return Err(TIMED_OUT_REASON.to_owned()),
-                    Err(JpegScaledError::Fallback) => {
-                        if decode_limits.exceeds_dimensions(w, h) {
-                            return Err(too_large.to_owned());
+        let allow_scaled = match jpeg_exceeds_scan_limit(bytes, MAX_JPEG_SCANS) {
+            Ok(false) => true,
+            Ok(true) => return Err("the file is damaged".to_owned()),
+            // A malformed or truncated marker segment skips `jpeg-decoder` and lets
+            // `ImageReader` (whose decoder enforces its own 100-scan limit) decide.
+            Err(()) => false,
+        };
+        if allow_scaled {
+            let mut probe = jpeg_decoder::Decoder::new(DeadlineCursor::new(bytes, deadline));
+            if let Err(err) = probe.read_info() {
+                if matches!(err, jpeg_decoder::Error::Io(io) if io.kind() == std::io::ErrorKind::TimedOut)
+                    || deadline_expired(deadline)
+                {
+                    return Err(TIMED_OUT_REASON.to_owned());
+                }
+            } else if let Some(info) = probe.info() {
+                let (w, h) = (u32::from(info.width), u32::from(info.height));
+                if w > max.0.saturating_mul(2)
+                    || h > max.1.saturating_mul(2)
+                    || decode_limits.exceeds_dimensions(w, h)
+                {
+                    match decode_jpeg_scaled(bytes, max, decode_limits, deadline) {
+                        Ok(decoded) => return Ok(decoded),
+                        Err(JpegScaledError::TooLarge) => return Err(too_large.to_owned()),
+                        Err(JpegScaledError::Damaged) => {
+                            return Err("the file is damaged".to_owned());
+                        }
+                        Err(JpegScaledError::TimedOut) => return Err(TIMED_OUT_REASON.to_owned()),
+                        Err(JpegScaledError::Fallback) => {
+                            if decode_limits.exceeds_dimensions(w, h) {
+                                return Err(too_large.to_owned());
+                            }
                         }
                     }
                 }
@@ -2664,5 +2689,63 @@ mod tests {
                 .as_deref(),
             Some(TIMED_OUT_REASON)
         );
+    }
+
+    #[test]
+    fn deadline_cursor_checks_immediately_and_aborts_within_one_stride_after_expiry() {
+        use std::io::Read as _;
+
+        let data = vec![0x42u8; DEADLINE_CHECK_STRIDE * 3];
+        let past = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(1))
+            .unwrap_or_else(std::time::Instant::now);
+        let mut expired = DeadlineCursor::new(&data, Some(past));
+        let mut one = [0u8; 1];
+        assert_eq!(
+            expired.read(&mut one).unwrap_err().kind(),
+            std::io::ErrorKind::TimedOut
+        );
+
+        let future = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let mut cursor = DeadlineCursor::new(&data, Some(future));
+        // First read succeeds before expiry.
+        assert_eq!(cursor.read(&mut one).unwrap(), 1);
+        // Once the deadline passes mid-stream, byte-at-a-time reads fail within one stride.
+        cursor.deadline = Some(past);
+        let mut reads_after_expiry = 0usize;
+        loop {
+            match cursor.read(&mut one) {
+                Ok(1) => {
+                    reads_after_expiry += 1;
+                    assert!(
+                        reads_after_expiry <= DEADLINE_CHECK_STRIDE,
+                        "deadline not enforced within one stride"
+                    );
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::TimedOut => break,
+                other => panic!("unexpected read result: {other:?}"),
+            }
+        }
+        assert!(reads_after_expiry < DEADLINE_CHECK_STRIDE);
+    }
+
+    #[test]
+    fn jpeg_with_truncated_trailing_segment_falls_through_to_image_reader() {
+        let mut jpg = Vec::new();
+        DynamicImage::ImageRgb8(RgbImage::from_pixel(32, 32, image::Rgb([40, 120, 200])))
+            .write_to(&mut Cursor::new(&mut jpg), ImageFormat::Jpeg)
+            .unwrap();
+        // Pad 16 bytes past the last MCU's bit buffer, then place an unstuffed marker
+        // with an out-of-bounds length before EOI: `jpeg_exceeds_scan_limit` returns
+        // `Err(())`, so decoding skips `jpeg-decoder` and lets `ImageReader` decode it.
+        let eoi = jpg.len() - 2;
+        assert_eq!(jpg.get(eoi..), Some(&[0xFF, 0xD9][..]));
+        let mut trailer = vec![0u8; 16];
+        trailer.extend_from_slice(&[0xFF, 0xE1, 0xFF, 0xFF]);
+        jpg.splice(eoi..eoi, trailer);
+        assert_eq!(jpeg_exceeds_scan_limit(&jpg, MAX_JPEG_SCANS), Err(()));
+        let decoded = decode(&jpg, THUMBNAIL_PIXELS)
+            .expect("truncated trailing marker should skip jpeg-decoder and reach ImageReader");
+        assert_eq!(decoded.original, (32, 32));
     }
 }

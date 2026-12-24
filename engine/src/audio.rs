@@ -360,8 +360,8 @@ impl Player {
 
     /// The program, its arguments (the file last), and the speed actually applied.
     /// `socket`: where mpv opens its control socket (left out for other players).
-    /// `mpv` always receives `--access-references=no`, `--ytdl=no`, `--autoload-files=no`,
-    /// and `--speed=<v>` after any user arguments (overriding user config or custom flags).
+    /// `mpv` always receives `--access-references=no`, `--autoload-files=no`, and
+    /// `--speed=<v>` after any user arguments (overriding user config or custom flags).
     /// `ffplay` receives `-protocol_whitelist file` (unless already the last whitelist)
     /// and appends `,atempo=<v>` to the last user `-af` (or adds `-af atempo=<v>`) when
     /// not `1×`. No shell is involved.
@@ -379,7 +379,6 @@ impl Player {
         let mut applied = PlaybackSpeed::X1;
         if self.kind == Kind::Mpv {
             args.push(OsString::from("--access-references=no"));
-            args.push(OsString::from("--ytdl=no"));
             args.push(OsString::from("--autoload-files=no"));
             if let Some(socket) = socket {
                 let mut arg = OsString::from("--input-ipc-server=");

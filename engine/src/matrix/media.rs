@@ -87,6 +87,10 @@ const FAILED: &str = "could not be loaded";
 /// Server name `matrix-sdk`'s send queue uses for locally cached media before upload
 /// (`matrix_sdk::media::LOCAL_MXC_SERVER_NAME`, private in `matrix-sdk` 0.20.0).
 const LOCAL_SEND_QUEUE_SERVER: &str = "send-queue.localhost";
+/// Reserved synthetic server name for verified encrypted media entries cached in the SDK
+/// media store under a SHA-256 digest of `(url, ciphertext_sha256, key, iv)`. Refused as
+/// an incoming network `mxc://` server name (RFC 2606 `.invalid` TLD).
+const VERIFIED_MEDIA_CACHE_SERVER: &str = "verified-media.invalid";
 
 /// Shared browser in-memory download budget (128 MiB, tracked in 1 MiB permits) across
 /// concurrent picture fetches, browser file saves, in-memory audio, video downloads, and
@@ -972,8 +976,9 @@ enum Piece {
 /// it if needed, piece by piece: never more than `limit` bytes, given up after `idle`
 /// without progress ([`PROGRESS`] bytes). The file appears under its name only when it is complete (and, if it
 /// was encrypted, its hash checked); one given up leaves nothing behind. An unencrypted
-/// file in the SDK's media store, or a local send-queue echo, is taken from there; remote
-/// encrypted files are always fetched, decrypted, and hash-checked.
+/// file in the SDK's media store, a local send-queue echo, or a verified encrypted entry
+/// (keyed by address, ciphertext hash, key, and IV) is taken from there; otherwise the
+/// remote file is streamed, decrypted, and hash-checked.
 #[cfg(not(target_family = "wasm"))]
 async fn save_to_dir(
     client: &Client,
@@ -997,15 +1002,23 @@ async fn save_to_dir(
         MediaSource::Plain(uri) => uri,
         MediaSource::Encrypted(file) => &file.url,
     };
+    if is_verified_media_cache_uri(uri) {
+        return Err(FAILED_DOWNLOAD.to_owned());
+    }
     let local = is_local_send_queue_uri(uri);
-    let use_cache = matches!(source, MediaSource::Plain(_)) || local;
-    if use_cache {
-        let request = MediaRequestParameters {
+    let cache_request = if local || matches!(source, MediaSource::Plain(_)) {
+        Some(MediaRequestParameters {
             source: source.clone(),
             format: MediaFormat::File,
-        };
+        })
+    } else if let MediaSource::Encrypted(file) = source {
+        verified_media_cache_request(file)
+    } else {
+        None
+    };
+    if let Some(request) = &cache_request {
         let kept = match client.media_store().lock().await {
-            Ok(store) => store.get_media_content(&request).await.ok().flatten(),
+            Ok(store) => store.get_media_content(request).await.ok().flatten(),
             Err(_) => None,
         };
         if let Some(bytes) = kept {
@@ -2405,6 +2418,9 @@ fn media_url(
     thumbnail: Option<Thumb>,
     authenticated: bool,
 ) -> Result<Url, Refused> {
+    if is_verified_media_cache_uri(uri) {
+        return Err(Refused::Failed);
+    }
     let (server, id) = uri.parts().map_err(|_| Refused::Failed)?;
     let kind = if thumbnail.is_some() {
         "thumbnail"
@@ -2466,6 +2482,56 @@ fn is_local_send_queue_uri(uri: &MxcUri) -> bool {
         .is_ok_and(|server| server == LOCAL_SEND_QUEUE_SERVER)
 }
 
+/// Whether `uri` uses the reserved synthetic server name [`VERIFIED_MEDIA_CACHE_SERVER`].
+fn is_verified_media_cache_uri(uri: &MxcUri) -> bool {
+    uri.server_name().is_ok_and(|server| {
+        server
+            .host()
+            .eq_ignore_ascii_case(VERIFIED_MEDIA_CACHE_SERVER)
+    })
+}
+
+/// Derives a synthetic cache key bound to an encrypted file's address, ciphertext SHA-256
+/// digest, AES key, and IV (each length-prefixed, hashed with SHA-256). Only the one-way
+/// digest enters the synthetic URI; key and IV never appear in keys or logs.
+fn verified_media_cache_request(
+    file: &matrix_sdk::ruma::events::room::EncryptedFile,
+) -> Option<MediaRequestParameters> {
+    use std::fmt::Write as _;
+
+    use matrix_sdk::ruma::events::room::{EncryptedFileHashAlgorithm, EncryptedFileInfo};
+    use sha2::{Digest, Sha256};
+
+    let EncryptedFileInfo::V2(v2) = &file.info else {
+        return None;
+    };
+    let sha256 = file
+        .hashes
+        .get(&EncryptedFileHashAlgorithm::Sha256)?
+        .as_bytes();
+    let mut hasher = Sha256::new();
+    let update = |h: &mut Sha256, part: &[u8]| {
+        h.update((part.len() as u64).to_be_bytes());
+        h.update(part);
+    };
+    update(&mut hasher, b"matrix-rat-verified-media-v2");
+    update(&mut hasher, file.url.as_str().as_bytes());
+    update(&mut hasher, sha256);
+    update(&mut hasher, v2.k.as_bytes());
+    update(&mut hasher, v2.iv.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    let uri =
+        matrix_sdk::ruma::OwnedMxcUri::from(format!("mxc://{VERIFIED_MEDIA_CACHE_SERVER}/{hex}"));
+    Some(MediaRequestParameters {
+        source: MediaSource::Plain(uri),
+        format: MediaFormat::File,
+    })
+}
+
 /// Fetches a file (or, for an unencrypted one, a thumbnail of `thumbnail` pixels) of
 /// at most `limit` bytes. The SDK's own download reads a body of any size into memory
 /// and into its cache before we get to see it, so the transfer is done here; only
@@ -2519,31 +2585,42 @@ async fn get_within(
         MediaSource::Plain(uri) => uri,
         MediaSource::Encrypted(file) => &file.url,
     };
+    if is_verified_media_cache_uri(uri) {
+        return Err(Refused::Failed);
+    }
     let local = is_local_send_queue_uri(uri);
-    // The SDK media store keys entries only by `(mxc_uri, MediaFormat)`. Remote encrypted
-    // sources skip the store so every read is decrypted and SHA-256 verified; local
-    // send-queue echoes exist only in the store and keep reading from it.
-    let use_cache = matches!(source, MediaSource::Plain(_)) || local;
-    let request = MediaRequestParameters {
-        source: source.clone(),
-        format: match thumbnail {
-            // Send-queue local echoes are cached only as `MediaFormat::File`, even for
-            // thumbnails (`matrix_sdk::Media::get_media_content` applies the same rule).
-            Some(thumb) if !local => MediaFormat::Thumbnail(MediaThumbnailSettings::with_method(
-                if thumb.crop {
-                    Method::Crop
-                } else {
-                    Method::Scale
+    // The SDK media store keys raw entries only by `(mxc_uri, MediaFormat)`. Remote
+    // encrypted sources use a synthetic key bound to `(url, ciphertext_sha256, key, iv)`
+    // populated only after decryption and SHA-256 verification succeed; local send-queue
+    // echoes exist only in the store under their `send-queue.localhost` URI.
+    let cache_request = if local {
+        Some(MediaRequestParameters {
+            source: source.clone(),
+            format: MediaFormat::File,
+        })
+    } else {
+        match source {
+            MediaSource::Plain(_) => Some(MediaRequestParameters {
+                source: source.clone(),
+                format: match thumbnail {
+                    Some(thumb) => MediaFormat::Thumbnail(MediaThumbnailSettings::with_method(
+                        if thumb.crop {
+                            Method::Crop
+                        } else {
+                            Method::Scale
+                        },
+                        UInt::from(thumb.width),
+                        UInt::from(thumb.height),
+                    )),
+                    None => MediaFormat::File,
                 },
-                UInt::from(thumb.width),
-                UInt::from(thumb.height),
-            )),
-            _ => MediaFormat::File,
-        },
+            }),
+            MediaSource::Encrypted(file) => verified_media_cache_request(file),
+        }
     };
-    if use_cache
+    if let Some(request) = &cache_request
         && let Ok(store) = client.media_store().lock().await
-        && let Ok(Some(bytes)) = store.get_media_content(&request).await
+        && let Ok(Some(bytes)) = store.get_media_content(request).await
     {
         return if bytes.len() as u64 > limit {
             Err(Refused::TooLarge(Some(bytes.len() as u64)))
@@ -2576,12 +2653,12 @@ async fn get_within(
         }
     };
     if cache
-        && use_cache
         && cacheable(bytes.len())
+        && let Some(request) = &cache_request
         && let Ok(store) = client.media_store().lock().await
     {
         let _ = store
-            .add_media_content(&request, bytes.clone(), IgnoreMediaRetentionPolicy::No)
+            .add_media_content(request, bytes.clone(), IgnoreMediaRetentionPolicy::No)
             .await;
     }
     Ok(bytes)
@@ -2597,7 +2674,7 @@ pub(super) async fn fetch_encrypted(
     file: &matrix_sdk::ruma::events::room::EncryptedFile,
     limit: u64,
 ) -> Result<Vec<u8>, Refused> {
-    if is_local_send_queue_uri(&file.url) {
+    if is_local_send_queue_uri(&file.url) || is_verified_media_cache_uri(&file.url) {
         return Err(Refused::Failed);
     }
     let url = media_url(client, &file.url, None, true)?;
@@ -5777,6 +5854,324 @@ mod tests {
             .is_err()
         );
         assert!(!dir.join("tampered.bin").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn verified_encrypted_media_cache_keys_and_reserved_uri() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use matrix_sdk::ruma::events::room::{
+            EncryptedFile, EncryptedFileHashAlgorithm, EncryptedFileHashes, EncryptedFileInfo,
+            V2EncryptedFileInfo,
+        };
+        use matrix_sdk::ruma::mxc_uri;
+        use matrix_sdk_base::crypto::AttachmentEncryptor;
+
+        let plain: Vec<u8> = (0..1500u32).map(|n| (n % 239) as u8).collect();
+        let mut input = std::io::Cursor::new(plain.clone());
+        let mut encryptor = AttachmentEncryptor::new(&mut input);
+        let mut ciphertext = Vec::new();
+        encryptor.read_to_end(&mut ciphertext).unwrap();
+        let keys = encryptor.finish();
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let hits_bg = hits.clone();
+        let body_bg = ciphertext.clone();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut socket, _)) = listener.accept().await {
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let body = body_bg.clone();
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match socket.read(&mut buf).await {
+                            Ok(n) if n > 0 => req.extend_from_slice(&buf[..n]),
+                            _ => return,
+                        }
+                    }
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(&body).await;
+                });
+            }
+        });
+        let client = Client::builder()
+            .homeserver_url(format!("http://{address}"))
+            .build()
+            .await
+            .unwrap();
+
+        let uri = mxc_uri!("mxc://example.org/verified-photo").to_owned();
+        let enc_file = EncryptedFile::new(
+            uri.clone(),
+            keys.encryption_info.clone(),
+            keys.hashes.clone(),
+        );
+        let encrypted = MediaSource::Encrypted(Box::new(enc_file.clone()));
+        let verified_req = verified_media_cache_request(&enc_file).expect("v2 encrypted key");
+
+        // `cache = false` fetches and verifies without populating the verified store entry.
+        let got_uncached = get_within(
+            &client,
+            &encrypted,
+            None,
+            10_000,
+            None,
+            false,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(got_uncached, Ok(plain.clone()));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            client
+                .media_store()
+                .lock()
+                .await
+                .unwrap()
+                .get_media_content(&verified_req)
+                .await
+                .unwrap(),
+            None
+        );
+
+        // Fetching with `cache = true` populates the verified store entry once.
+        let got = get_within(
+            &client,
+            &encrypted,
+            None,
+            10_000,
+            None,
+            true,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(got, Ok(plain.clone()));
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        // Second `get_within` and `save_to_dir` hit the verified store with zero HTTP requests.
+        let got_again = get_within(
+            &client,
+            &encrypted,
+            None,
+            10_000,
+            None,
+            true,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(got_again, Ok(plain.clone()));
+
+        let dir = std::env::temp_dir().join(format!(
+            "matrix-rat-verified-cache-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let saved = save_to_dir(
+            &client,
+            &encrypted,
+            dir.clone(),
+            "photo.bin".to_owned(),
+            10_000,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&saved).unwrap(), plain);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            2,
+            "second get and save_to_dir must hit the verified media cache without HTTP"
+        );
+
+        // Same URI with a different ciphertext hash, key, or IV must miss the verified cache.
+        let EncryptedFileInfo::V2(v2) = &keys.encryption_info else {
+            panic!("expected V2 encrypted file info");
+        };
+        let mut alt_hash_bytes: [u8; 32] = keys
+            .hashes
+            .get(&EncryptedFileHashAlgorithm::Sha256)
+            .unwrap()
+            .as_bytes()
+            .try_into()
+            .unwrap();
+        alt_hash_bytes[0] ^= 0xFF;
+        let diff_hash = EncryptedFile::new(
+            uri.clone(),
+            keys.encryption_info.clone(),
+            EncryptedFileHashes::with_sha256(alt_hash_bytes),
+        );
+
+        let orig_k: [u8; 32] = v2.k.as_bytes().try_into().unwrap();
+        let orig_iv: [u8; 16] = v2.iv.as_bytes().try_into().unwrap();
+        let mut alt_k = orig_k;
+        alt_k[0] ^= 0xFF;
+        let diff_key = EncryptedFile::new(
+            uri.clone(),
+            EncryptedFileInfo::V2(V2EncryptedFileInfo::encode(alt_k, orig_iv)),
+            keys.hashes.clone(),
+        );
+
+        let mut alt_iv = orig_iv;
+        alt_iv[0] ^= 0xFF;
+        let diff_iv = EncryptedFile::new(
+            uri.clone(),
+            EncryptedFileInfo::V2(V2EncryptedFileInfo::encode(orig_k, alt_iv)),
+            keys.hashes.clone(),
+        );
+
+        assert_ne!(
+            verified_media_cache_request(&diff_hash).unwrap().uri(),
+            verified_req.uri()
+        );
+        assert_ne!(
+            verified_media_cache_request(&diff_key).unwrap().uri(),
+            verified_req.uri()
+        );
+        assert_ne!(
+            verified_media_cache_request(&diff_iv).unwrap().uri(),
+            verified_req.uri()
+        );
+
+        // Changing hash misses the cache, downloads from server, fails verification, and stores nothing.
+        let before_diff_hash_hits = hits.load(Ordering::SeqCst);
+        let diff_hash_req = verified_media_cache_request(&diff_hash).unwrap();
+        assert_eq!(
+            get_within(
+                &client,
+                &MediaSource::Encrypted(Box::new(diff_hash)),
+                None,
+                10_000,
+                None,
+                true,
+                Duration::from_secs(5),
+            )
+            .await,
+            Err(Refused::Failed)
+        );
+        assert!(hits.load(Ordering::SeqCst) > before_diff_hash_hits);
+        assert_eq!(
+            client
+                .media_store()
+                .lock()
+                .await
+                .unwrap()
+                .get_media_content(&diff_hash_req)
+                .await
+                .unwrap(),
+            None
+        );
+
+        // Changing key or IV misses the cache (re-fetches and decrypts to different bytes,
+        // never returning the original cached plaintext).
+        let before_diff_key_hits = hits.load(Ordering::SeqCst);
+        let got_diff_key = get_within(
+            &client,
+            &MediaSource::Encrypted(Box::new(diff_key)),
+            None,
+            10_000,
+            None,
+            true,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert!(hits.load(Ordering::SeqCst) > before_diff_key_hits);
+        assert_ne!(got_diff_key, plain);
+
+        let before_diff_iv_hits = hits.load(Ordering::SeqCst);
+        let got_diff_iv = get_within(
+            &client,
+            &MediaSource::Encrypted(Box::new(diff_iv)),
+            None,
+            10_000,
+            None,
+            true,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert!(hits.load(Ordering::SeqCst) > before_diff_iv_hits);
+        assert_ne!(got_diff_iv, plain);
+
+        // A plain (or encrypted) message naming the reserved verified-media server name is
+        // refused before any store lookup or HTTP call, even when that exact key is cached.
+        let before_reserved_hits = hits.load(Ordering::SeqCst);
+        let reserved_plain = verified_req.source.clone();
+        assert_eq!(
+            get_within(
+                &client,
+                &reserved_plain,
+                None,
+                10_000,
+                None,
+                true,
+                Duration::from_secs(5),
+            )
+            .await,
+            Err(Refused::Failed)
+        );
+        assert!(
+            save_to_dir(
+                &client,
+                &reserved_plain,
+                dir.clone(),
+                "reserved.bin".to_owned(),
+                10_000,
+                Duration::from_secs(5),
+            )
+            .await
+            .is_err()
+        );
+        let upper_reserved = MediaSource::Plain(matrix_sdk::ruma::OwnedMxcUri::from(
+            verified_req
+                .uri()
+                .as_str()
+                .replace(VERIFIED_MEDIA_CACHE_SERVER, "VERIFIED-MEDIA.INVALID"),
+        ));
+        let upper_req = MediaRequestParameters {
+            source: upper_reserved.clone(),
+            format: MediaFormat::File,
+        };
+        assert_eq!(
+            get_within(
+                &client,
+                &upper_reserved,
+                None,
+                10_000,
+                None,
+                true,
+                Duration::from_secs(5),
+            )
+            .await,
+            Err(Refused::Failed)
+        );
+        assert_eq!(
+            client
+                .media_store()
+                .lock()
+                .await
+                .unwrap()
+                .get_media_content(&upper_req)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            before_reserved_hits,
+            "reserved verified-media URIs must never trigger HTTP requests"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

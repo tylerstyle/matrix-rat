@@ -172,7 +172,6 @@ mod tests {
                 "--save-position-on-quit=no",
                 "--resume-playback=no",
                 "--access-references=no",
-                "--ytdl=no",
                 "--autoload-files=no",
                 "--input-ipc-server=/run/user/1000/matrix-rat/default-audio/ipc-0123.sock",
                 "--speed=1",
@@ -260,7 +259,6 @@ mod tests {
             [
                 "--volume=60",
                 "--access-references=no",
-                "--ytdl=no",
                 "--autoload-files=no",
                 "--input-ipc-server=/s.sock",
                 "--speed=1",
@@ -331,7 +329,6 @@ mod tests {
             [
                 "--speed=1.25",
                 "--access-references=no",
-                "--ytdl=no",
                 "--autoload-files=no",
                 "--input-ipc-server=/tmp/x/ipc.sock",
                 "--speed=1",
@@ -350,7 +347,6 @@ mod tests {
             [
                 "--volume=60",
                 "--access-references=no",
-                "--ytdl=no",
                 "--autoload-files=no",
                 "--input-ipc-server=/tmp/x/ipc.sock",
                 "--speed=2",
@@ -461,17 +457,15 @@ mod tests {
 
         // Custom mpv flags attempting to re-enable references are overridden later on argv.
         let mpv_custom = args_of(
-            "mpv --access-references=yes --ytdl=yes --autoload-files=yes",
+            "mpv --access-references=yes --autoload-files=yes",
             PlaybackSpeed::X1,
         );
         assert_eq!(
             mpv_custom,
             [
                 "--access-references=yes",
-                "--ytdl=yes",
                 "--autoload-files=yes",
                 "--access-references=no",
-                "--ytdl=no",
                 "--autoload-files=no",
                 "--input-ipc-server=/tmp/x/ipc.sock",
                 "--speed=1",
@@ -479,10 +473,14 @@ mod tests {
             ]
         );
         let mpv_auto = args_of("auto", PlaybackSpeed::X1);
-        for flag in ["--access-references=no", "--ytdl=no", "--autoload-files=no"] {
+        for flag in ["--access-references=no", "--autoload-files=no"] {
             let pos = mpv_auto.iter().position(|a| a == flag).expect(flag);
             assert!(pos < mpv_auto.len() - 1, "{flag} must precede file");
         }
+        assert!(
+            !mpv_auto.iter().any(|a| a.starts_with("--ytdl")),
+            "--ytdl is Lua-conditional in mpv and fatal in builds without Lua"
+        );
 
         // Custom ffplay with a broader whitelist gets `-protocol_whitelist file` appended
         // before the file; an exact trailing whitelist is not duplicated.
