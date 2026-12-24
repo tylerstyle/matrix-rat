@@ -8166,24 +8166,8 @@ impl App {
     // ----- input ---------------------------------------------------------------------
 
     pub fn on_event(&mut self, event: InputEvent) {
+        self.show_open_field(&event);
         self.typing_from = Some(self.composer_mark());
-        // After a look around with the wheel a field may be out of sight that still has the
-        // keys. What is done next brings it back.
-        let acts = match &event {
-            InputEvent::Mouse(mouse) => matches!(mouse.kind, MouseEventKind::Down(_)),
-            InputEvent::Scroll { .. } | InputEvent::FocusGained | InputEvent::FocusLost => false,
-            InputEvent::Key(key) => key.kind != KeyEventKind::Release,
-            InputEvent::Paste(_)
-            | InputEvent::Edit { .. }
-            | InputEvent::Shell(_)
-            | InputEvent::Resize(..) => true,
-        };
-        if acts
-            && let Some(Modal::RoomInfo(info)) = &mut self.modal
-            && info.editing.is_some()
-        {
-            info.reveal = true;
-        }
         match event {
             InputEvent::Key(key) if key.kind != KeyEventKind::Release => {
                 self.on_key(key);

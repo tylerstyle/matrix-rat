@@ -9,7 +9,7 @@ use super::{
 };
 use crate::action::{Action, Pane};
 use crate::files::Source;
-use crate::input::{KeyCode, KeyModifiers};
+use crate::input::{InputEvent, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
 use crate::lineedit::{EditKeys, LineEdit};
 use crate::manage::{
     BanPrompt, BrowseTarget, Click, Confirm, DIR_FALLBACK, FIELD_MAX, INVITED_WITHOUT, InfoPopup,
@@ -1334,6 +1334,27 @@ impl App {
     pub(super) fn manage_scroll(&mut self, lines: isize) {
         if let Some(Modal::RoomInfo(info)) = &mut self.modal {
             info.scroll_by(lines);
+        }
+    }
+
+    /// After a look around with the wheel, or in a window of a new size, the field that is
+    /// open in the room info may be out of sight, and still has the keys. What is done next
+    /// brings it back.
+    pub(super) fn show_open_field(&mut self, event: &InputEvent) {
+        let acts = match event {
+            InputEvent::Mouse(mouse) => matches!(mouse.kind, MouseEventKind::Down(_)),
+            InputEvent::Scroll { .. } | InputEvent::FocusGained | InputEvent::FocusLost => false,
+            InputEvent::Key(key) => key.kind != KeyEventKind::Release,
+            InputEvent::Paste(_)
+            | InputEvent::Edit { .. }
+            | InputEvent::Shell(_)
+            | InputEvent::Resize(..) => true,
+        };
+        if acts
+            && let Some(Modal::RoomInfo(info)) = &mut self.modal
+            && info.editing.is_some()
+        {
+            info.reveal = true;
         }
     }
 
