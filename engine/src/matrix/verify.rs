@@ -3759,6 +3759,8 @@ pub(super) mod tests {
     /// matrix-rat workers on one new account: `a` with cross-signing set up (and
     /// verified), `b` freshly logged in and unverified, and `a` aware of `b`.
     struct Pair {
+        /// The account's name.
+        name: String,
         root: std::path::PathBuf,
         a: MatrixHandle,
         a_events: crate::matrix::MatrixEventRx,
@@ -3825,7 +3827,7 @@ pub(super) mod tests {
         let (b, mut b_events) = spawn(worker_paths(&root, "b"));
         b.send(MatrixCmd::LoginPassword {
             homeserver: homeserver(),
-            username: name,
+            username: name.clone(),
             password: password.into(),
         });
         wait_for(&mut b_events, "B unverified with A present", |e| {
@@ -3844,6 +3846,7 @@ pub(super) mod tests {
         )
         .await;
         Pair {
+            name,
             root,
             a,
             a_events,
@@ -5093,6 +5096,101 @@ pub(super) mod tests {
         v_sync.abort();
         w_sync.abort();
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// `v` asks the account of the pair for verification, until both devices show it: either
+    /// may not know V's device yet and then ignores the request. Returns the request and the
+    /// numbers that A and B have for it.
+    async fn ask_both(
+        v: &Client,
+        u_id: &UserId,
+        pair: &mut Pair,
+    ) -> (VerificationRequest, u64, u64) {
+        for _ in 0..6 {
+            let request = request_user(v, u_id).await;
+            let (mut on_a, mut on_b) = (None, None);
+            let look = async {
+                loop {
+                    let (device, open, event) = tokio::select! {
+                        event = pair.a_events.recv() => ("A", &mut on_a, event),
+                        event = pair.b_events.recv() => ("B", &mut on_b, event),
+                    };
+                    let MatrixEvent::Verification(update) = event.expect("worker stopped") else {
+                        continue;
+                    };
+                    eprintln!("{device}: flow {} {:?}", update.flow, update.stage);
+                    match update.stage {
+                        VerifyStage::Requested => *open = Some(update.flow),
+                        // One from before, which was withdrawn.
+                        _ if *open == Some(update.flow) => *open = None,
+                        _ => {}
+                    }
+                }
+            };
+            let _ = tokio::time::timeout(Duration::from_secs(12), look).await;
+            assert!(!request.is_cancelled(), "nobody answered it");
+            if let (Some(on_a), Some(on_b)) = (on_a, on_b) {
+                return (request, on_a, on_b);
+            }
+            let _ = request.cancel().await;
+        }
+        panic!("A and B never showed V's request at the same time");
+    }
+
+    /// Someone asks an account with two verified devices, and both show it. Answered on one, it
+    /// is over on the other, whose buttons do nothing to it any more. Closed on one, it waits on
+    /// the other; and to decline it on one is to decline it.
+    /// `cargo test answered_on_one -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver"]
+    async fn a_request_is_answered_on_one_of_two_devices() {
+        trace();
+        let mut pair = pair("ratboth").await;
+        pair.b.send(MatrixCmd::Verification(VerifyCmd::Request));
+        pair.finish(Order::OldFirst).await;
+        let (v, v_sync) = plain_client("ratbothv").await;
+        let server = v.user_id().unwrap().server_name().to_owned();
+        let u_id = UserId::parse(format!("@{}:{server}", pair.name)).unwrap();
+        let chat = direct_chat(&v, &u_id).await;
+        accept_invitations(&pair.a, &mut pair.a_events, &[chat].into()).await;
+        let answer = |device: &MatrixHandle, flow, answer| {
+            device.send(MatrixCmd::Verification(VerifyCmd::Answer { flow, answer }));
+        };
+
+        // Answered on A: B says so.
+        let (request, on_a, on_b) = ask_both(&v, &u_id, &mut pair).await;
+        answer(&pair.a, on_a, Answer::Accept);
+        let requester = tokio::spawn(run_requester(request));
+        let gone = next_update(&mut pair.b_events, "B").await;
+        let reason = ANSWERED_ELSEWHERE.to_owned();
+        assert_eq!(gone.stage, VerifyStage::Cancelled { reason });
+        answer(&pair.b, on_b, Answer::Cancel);
+        loop {
+            match next_update(&mut pair.a_events, "A").await.stage {
+                VerifyStage::Compare { .. } => answer(&pair.a, on_a, Answer::Match),
+                VerifyStage::Done => break,
+                VerifyStage::Cancelled { reason } => panic!("cancelled: {reason}"),
+                _ => {}
+            }
+        }
+        requester.await.expect("V failed");
+
+        // Closed on B, declined on A.
+        let (request, on_a, on_b) = ask_both(&v, &u_id, &mut pair).await;
+        answer(&pair.b, on_b, Answer::Leave);
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(!request.is_cancelled(), "B cancelled it for all");
+        answer(&pair.a, on_a, Answer::Cancel);
+        let declined = async {
+            while !request.is_cancelled() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(15), declined)
+            .await
+            .expect("V never heard that A declined");
+        pair.shut_down().await;
+        v_sync.abort();
     }
 
     /// A list of members fetched while the server was still making the chat counts as the
