@@ -1,0 +1,28 @@
+---
+source: engine/src/ui/verify.rs
+expression: "render(&mut app, 100, 24)"
+---
+"╭ 1 Rooms ────────── + ╮╭ 2 #rust ─────────────────────────────────────────────────────────────────╮"
+"│ Filter rooms…        ││  Yes — startup is instant now. Room previews come straight from disk.   ││"
+"│ ○ Unread  ○ People   ││   👍 2   🎉 1                                                           ││" Hidden by multi-width symbols: [(29, " "), (36, " ")]
+"│ Favourites           ││· Back-pagination also survives restarts, which is a big deal for large  ││"
+"│▌R  rust        ╭ Your encryption identity ──────────────────────────────────────╮verything from ││"
+"│ M  matrix-rat  │                                                                │               ┃│"
+"│ People         │ Your account has another encryption identity than the one this │───────────────┃│"
+"│ B  bob         │ device had verified.                                           │               ┃│"
+"│ C  carol       │                                                                │               ┃│"
+"│ Rooms          │ If you reset it yourself, verify this device again: with a     │               ┃│"
+"│ D  design      │ device that is verified, or with your new recovery key. After  │               ┃│"
+"│ N  nixos       │ that, verify again the people you had verified.                │?              ┃│"
+"│ O  off-topic   │                                                                │               ┃│"
+"│                │ If you did not, someone else may have access to your account.  │               ┃│"
+"│                │ Before you verify anything, look at your sessions (Settings →  │               ┃│"
+"│                │ Sessions) and change your password.                            │               ┃│"
+"│                │                                                                │               ┃│"
+"│                │  Verify again    Enter recovery key    Close                   │               ┃│"
+"│                │                                                                │               ┃│"
+"│                ╰─────────────────────────── Tab move · Enter choose · Esc close ╯────────────────╯"
+"│                      │╭ 3 Message ─────────────────────────────────────────────────────── M  me ─╮"
+"│                      ││ Type a message…                                                    📎 🙂 │" Hidden by multi-width symbols: [(94, " "), (97, " ")]
+"╰──────────────────────╯╰──────────────────────────────────────────────────────────────────────────╯"
+" ● demo data  ⚠ identity replaced  Enter send     Ctrl-P palette  F1 help  F2 settings  F3 rat-dark "

@@ -53,6 +53,8 @@ impl App {
         let security = self.verify.security.unwrap_or_default();
         match (security.identity, security.device) {
             (Identity::Missing, _) => self.open_modal(Modal::Verify(VerifyPopup::set_up())),
+            // First what it means; the ways to verify this device are right there.
+            _ if security.replaced => self.open_modal(Modal::Verify(VerifyPopup::replaced())),
             // Verified, but the signing keys did not come: the ways to get them.
             _ if keys_missing(&security) => {
                 self.open_modal(Modal::Verify(VerifyPopup::keys_missing()));
@@ -324,10 +326,10 @@ impl App {
         {
             self.modal = None;
         }
-        // The keys came: what is left to show is the status.
-        if !keys_missing(&security)
-            && let Some(Modal::Verify(popup)) = &mut self.modal
-            && popup.kind == PopupKind::KeysMissing
+        // The keys came, or the new identity is verified: what is left to show is the status.
+        if let Some(Modal::Verify(popup)) = &mut self.modal
+            && (popup.kind == PopupKind::KeysMissing && !keys_missing(&security)
+                || popup.kind == PopupKind::Replaced && !security.replaced)
         {
             popup.kind = PopupKind::Status;
             popup.rearm();
@@ -429,6 +431,7 @@ mod tests {
     use ratatui::backend::TestBackend;
 
     use super::*;
+    use crate::action::Action;
     use crate::matrix::{MatrixEvent, MatrixHandle, SasEmoji};
     use crate::ui;
     use crate::verify::{GUARD, KEYS_GRACE, TYPING_PAUSE};
@@ -678,6 +681,60 @@ mod tests {
         );
     }
 
+    /// The status line says that the identity was replaced; asked about it, the app explains
+    /// before anything is verified, and the ways to do that are there.
+    #[test]
+    fn a_replaced_identity_is_explained_before_anything_is_verified() {
+        let (mut app, mut terminal, mut commands) = connected();
+        let security = |replaced, device| Security {
+            replaced,
+            device,
+            ..unverified()
+        };
+        app.on_matrix(MatrixEvent::Security(security(
+            true,
+            DeviceTrust::Unverified,
+        )));
+        let screen = redraw(&mut app, &mut terminal);
+        find(&screen, "⚠ identity replaced");
+        app.perform(Action::StartVerification);
+        assert!(drain(&mut commands).is_empty());
+        let screen = redraw(&mut app, &mut terminal);
+        find(&screen, "If you reset it yourself");
+        find(&screen, "If you did not");
+        wait_guard(&mut app);
+        app.on_event(key(KeyCode::BackTab));
+        app.on_event(key(KeyCode::BackTab));
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(drain(&mut commands), ["Verification(Request)"]);
+        // Another device asks meanwhile: the same goes for that.
+        app.on_matrix(update(1, VerifyStage::Requested));
+        app.perform(Action::Verify(Button::Show));
+        let screen = redraw(&mut app, &mut terminal);
+        find(&screen, "Accept only if you reset it yourself");
+        // Verified elsewhere while the explanation is open: it makes way for the status.
+        app.on_matrix(update(
+            1,
+            VerifyStage::Cancelled {
+                reason: "over".into(),
+            },
+        ));
+        app.modal = None;
+        app.perform(Action::StartVerification);
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::Verify(popup)) if popup.kind == PopupKind::Replaced
+        ));
+        app.on_matrix(MatrixEvent::Security(security(
+            false,
+            DeviceTrust::Verified,
+        )));
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::Verify(popup)) if popup.kind == PopupKind::Status
+        ));
+    }
+
     #[test]
     fn a_request_does_not_interrupt_typing() {
         let (mut app, mut terminal, mut commands) = connected();
@@ -724,23 +781,23 @@ mod tests {
         assert!(!screen.contains("They match"), "{screen}");
         assert!(!screen.contains("Elephant"), "{screen}");
         wait_guard(&mut app);
-        app.perform(crate::action::Action::Verify(Button::Match));
+        app.perform(Action::Verify(Button::Match));
         assert!(drain(&mut commands).is_empty());
         // Too narrow for the popup at all: the same.
         let mut narrow = Terminal::new(TestBackend::new(20, 40)).unwrap();
         let screen = redraw(&mut app, &mut narrow);
         assert!(!screen.contains("They match"), "{screen}");
         wait_guard(&mut app);
-        app.perform(crate::action::Action::Verify(Button::Match));
+        app.perform(Action::Verify(Button::Match));
         assert!(drain(&mut commands).is_empty());
         // Big enough: the answers appear, after the guard time.
         let mut big = Terminal::new(TestBackend::new(100, 30)).unwrap();
         let screen = redraw(&mut app, &mut big);
         find(&screen, "They match");
-        app.perform(crate::action::Action::Verify(Button::Match));
+        app.perform(Action::Verify(Button::Match));
         assert!(drain(&mut commands).is_empty());
         wait_guard(&mut app);
-        app.perform(crate::action::Action::Verify(Button::Match));
+        app.perform(Action::Verify(Button::Match));
         assert_eq!(drain(&mut commands), ["Verification(Answer(1, Match))"]);
         // Shrunk again: gone again.
         let screen = redraw(&mut app, &mut short);
@@ -835,7 +892,7 @@ mod tests {
             other_devices: false,
             ..unverified()
         }));
-        app.perform(crate::action::Action::StartVerification);
+        app.perform(Action::StartVerification);
         assert!(matches!(app.modal, Some(Modal::Recovery(_))));
         assert!(drain(&mut commands).is_empty());
         app.modal = None;
@@ -849,7 +906,7 @@ mod tests {
             app.setting_value(crate::modal::Setting::Encryption),
             "not verified, Enter for details"
         );
-        app.perform(crate::action::Action::StartVerification);
+        app.perform(Action::StartVerification);
         let screen = redraw(&mut app, &mut terminal);
         find(&screen, "No other device of yours can vouch");
         assert!(drain(&mut commands).is_empty());
@@ -862,7 +919,7 @@ mod tests {
             backup: crate::matrix::BackupStatus::Enabled,
             ..unverified()
         }));
-        app.perform(crate::action::Action::StartVerification);
+        app.perform(Action::StartVerification);
         let screen = redraw(&mut app, &mut terminal);
         find(&screen, "this device can verify others");
         find(&screen, "Key backup");
@@ -882,7 +939,7 @@ mod tests {
             app.setting_value(crate::modal::Setting::Encryption),
             "not set up, Enter to set up"
         );
-        app.perform(crate::action::Action::StartVerification);
+        app.perform(Action::StartVerification);
         assert_eq!(set_up_popup(&app).kind, PopupKind::SetUp);
         assert!(drain(&mut commands).is_empty());
         // Enter alone closes (the focus is on Close); Set up must be chosen.
@@ -950,7 +1007,7 @@ mod tests {
     fn asking_again_keeps_the_same_verification() {
         let (mut app, mut terminal, mut commands) = connected();
         app.on_matrix(MatrixEvent::Security(unverified()));
-        app.perform(crate::action::Action::StartVerification);
+        app.perform(Action::StartVerification);
         assert_eq!(drain(&mut commands), ["Verification(Request)"]);
         app.on_matrix(update(1, VerifyStage::Waiting));
         let screen = redraw(&mut app, &mut terminal);
@@ -1113,7 +1170,7 @@ mod tests {
             identity: Identity::Missing,
             ..unverified()
         }));
-        app.perform(crate::action::Action::StartVerification);
+        app.perform(Action::StartVerification);
         app.on_matrix(MatrixEvent::CrossSigningSetUp(
             SetUpOutcome::NeedsPassword { rejected: false },
         ));
@@ -1133,7 +1190,7 @@ mod tests {
             identity: Identity::Missing,
             ..unverified()
         }));
-        app.perform(crate::action::Action::StartVerification);
+        app.perform(Action::StartVerification);
         wait_guard(&mut app);
         app.on_event(key(KeyCode::Left));
         app.on_event(key(KeyCode::Enter));
@@ -1211,7 +1268,7 @@ mod tests {
         assert!(drain(&mut commands).is_empty());
 
         // Verify again: a new verification of this device.
-        app.perform(crate::action::Action::StartVerification);
+        app.perform(Action::StartVerification);
         let screen = redraw(&mut app, &mut terminal);
         let (col, row) = find(&screen, "Verify again");
         app.on_event(click(col + 2, row));
@@ -1222,7 +1279,7 @@ mod tests {
         assert!(app.modal.is_none());
 
         // Enter recovery key: the recovery form.
-        app.perform(crate::action::Action::StartVerification);
+        app.perform(Action::StartVerification);
         wait_guard(&mut app);
         app.on_event(key(KeyCode::Left));
         app.on_event(key(KeyCode::Enter));
@@ -1231,7 +1288,7 @@ mod tests {
 
         // The keys come while the popup is open: it shows the status instead.
         app.modal = None;
-        app.perform(crate::action::Action::StartVerification);
+        app.perform(Action::StartVerification);
         assert_eq!(popup_kind(&app), Some(PopupKind::KeysMissing));
         app.on_matrix(MatrixEvent::Security(Security {
             signing_keys: true,
@@ -1254,7 +1311,7 @@ mod tests {
         let (mut app, mut terminal, mut commands) = connected();
         stop_typing(&mut app);
         app.on_matrix(MatrixEvent::Security(unverified()));
-        app.perform(crate::action::Action::StartVerification);
+        app.perform(Action::StartVerification);
         assert_eq!(drain(&mut commands), ["Verification(Request)"]);
         app.on_matrix(update(1, VerifyStage::Waiting));
         app.on_matrix(update(1, compare()));

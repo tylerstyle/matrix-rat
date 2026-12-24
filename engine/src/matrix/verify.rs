@@ -102,6 +102,10 @@ pub enum BackupStatus {
 pub struct Security {
     pub device: DeviceTrust,
     pub identity: Identity,
+    /// The account's identity is another one than this device had verified, and that was
+    /// not verified since: it was reset, by the user or by somebody else. Never on a device
+    /// that has not verified any yet.
+    pub replaced: bool,
     /// This device holds the private self-signing and user-signing keys, so it can
     /// verify others. (The master key is not needed for that.)
     pub signing_keys: bool,
@@ -122,6 +126,7 @@ impl Default for Security {
         Self {
             device: DeviceTrust::Unknown,
             identity: Identity::Unknown,
+            replaced: false,
             signing_keys: false,
             master_key: false,
             other_devices: false,
@@ -2442,6 +2447,18 @@ pub(super) async fn identity_published(
     Ok(response.master_keys.contains_key(user_id))
 }
 
+/// Whether the account's identity took the place of one this device had verified
+/// ([`Security::replaced`]). `false` while the store does not say.
+pub(super) async fn own_identity_replaced(client: &Client) -> bool {
+    let Some(own) = client.user_id() else {
+        return false;
+    };
+    matches!(
+        client.encryption().get_user_identity(own).await,
+        Ok(Some(own)) if own.has_verification_violation()
+    )
+}
+
 /// How this device stands, now that the account's identity has signed it: that counts once
 /// the identity itself is verified here. Unknown while the store does not say.
 async fn signed_device(client: &Client) -> DeviceTrust {
@@ -2511,6 +2528,7 @@ async fn security(client: &Client, user_id: &UserId, checks: &mut IdentityChecks
     Security {
         device,
         identity,
+        replaced: identity == Identity::Present && own_identity_replaced(client).await,
         signing_keys,
         master_key,
         other_devices,

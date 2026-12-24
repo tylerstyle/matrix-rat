@@ -14,7 +14,8 @@ use crate::text::{width, wrap_at_spaces};
 use crate::theme::{Role, Theme};
 use crate::time::Instant;
 use crate::verify::{
-    Button, Hint, PopupKind, VerifyPopup, VerifyState, describe, stuck, unconfirmed,
+    Button, Hint, PopupKind, REPLACED_ASKED, VerifyPopup, VerifyState, describe, replaced, stuck,
+    unconfirmed,
 };
 
 const WIDTH: u16 = 66;
@@ -79,6 +80,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup_state: &mut Veri
         PopupKind::SetUp => set_up_body(state, popup_state),
         PopupKind::Status => status_body(state),
         PopupKind::KeysMissing => keys_missing_body(state, popup_state.buttons(state)),
+        PopupKind::Replaced => replaced_body(popup_state.buttons(state)),
         PopupKind::Flow => match &state.flow {
             Some(flow) => flow_body(flow, state, popup_state.buttons(state)),
             None => (
@@ -257,6 +259,22 @@ fn keys_missing_body(state: &VerifyState, buttons: &[Button]) -> (String, &'stat
     )
 }
 
+fn replaced_body(buttons: &[Button]) -> (String, &'static str, Vec<Row>) {
+    let mut rows = Vec::new();
+    for text in replaced(buttons) {
+        if !rows.is_empty() {
+            rows.push(Row::Blank);
+        }
+        rows.push(Row::Text(text.to_owned(), Role::Text));
+    }
+    let footer = if buttons.len() > 1 {
+        "Tab move · Enter choose · Esc close"
+    } else {
+        "Enter or Esc close"
+    };
+    ("Your encryption identity".to_owned(), footer, rows)
+}
+
 fn set_up_body(state: &VerifyState, popup: &VerifyPopup) -> (String, &'static str, Vec<Row>) {
     let mut rows = vec![
         Row::Text(
@@ -313,6 +331,15 @@ fn flow_body(
     let text = |text: String| Row::Text(text, Role::Text);
     let muted = |text: &str| Row::Text(text.to_owned(), Role::Muted);
     let rows = match &flow.stage {
+        VerifyStage::Requested
+            if flow.own && state.security.is_some_and(|security| security.replaced) =>
+        {
+            vec![
+                text(format!("Your device “{peer}” wants to verify this one.")),
+                Row::Blank,
+                text(REPLACED_ASKED.to_owned()),
+            ]
+        }
         VerifyStage::Requested => vec![
             text(match (flow.own, flow.this_device) {
                 (true, true) => format!("Your other device “{peer}” wants to verify this one."),
@@ -544,6 +571,14 @@ pub(super) fn status_notice(state: &VerifyState, modal: &Option<Modal>) -> Optio
                 "verify device",
                 Action::StartVerification,
             ),
+            Hint::Replaced => (
+                "⚠",
+                Role::Error,
+                "your identity was replaced",
+                "details",
+                "identity replaced",
+                Action::StartVerification,
+            ),
             Hint::KeysMissing => (
                 "⚠",
                 Role::Error,
@@ -572,8 +607,9 @@ pub(super) fn status_notice(state: &VerifyState, modal: &Option<Modal>) -> Optio
 }
 
 /// Adds the encryption hint to the status line, if there is one: a request waiting
-/// behind another popup, an unverified device, a verified one without the signing
-/// keys, or an account without cross-signing.
+/// behind another popup, an identity of the account that this device had not verified, an
+/// unverified device, a verified one without the signing keys, or an account without
+/// cross-signing.
 /// `area` is the free part of the status line.
 pub fn status_hint(
     state: &VerifyState,
@@ -738,6 +774,27 @@ mod tests {
         app.verify.keys_warned = true;
         app.verify.done_at = crate::time::Instant::now().checked_sub(crate::verify::KEYS_GRACE);
         insta::assert_snapshot!("verify_done_keys_missing", render(&mut app, 100, 24));
+    }
+
+    #[test]
+    fn a_replaced_identity() {
+        use crate::modal::Modal;
+        use crate::verify::VerifyPopup;
+        let mut app = App::demo();
+        app.user_id = Some("@me:example.org".into());
+        app.on_matrix(MatrixEvent::Security(Security {
+            device: DeviceTrust::Unverified,
+            identity: Identity::Present,
+            replaced: true,
+            other_devices: true,
+            recovery: RecoveryStatus::NeedsKey,
+            ..Security::default()
+        }));
+        insta::assert_snapshot!("verify_replaced_hint", render(&mut app, 100, 8));
+        app.modal = Some(Modal::Verify(VerifyPopup::replaced()));
+        insta::assert_snapshot!("verify_replaced", render(&mut app, 100, 24));
+        app.on_matrix(update(VerifyStage::Requested));
+        insta::assert_snapshot!("verify_replaced_requested", render(&mut app, 100, 24));
     }
 
     #[test]

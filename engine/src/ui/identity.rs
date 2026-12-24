@@ -25,7 +25,15 @@ const MOST_ROWS: usize = 12;
 const INTRO: &str = "These people have a new encryption identity. They may have reset it \
                      themselves, or someone may be listening in. Messages still reach them. \
                      Ask them another way; then accept the new identity, or verify them.";
+/// Said instead where nobody's identity changed.
+const INTRO_LAPSED: &str = "You had verified these people, and that no longer counts: most likely \
+                            because your own encryption identity was replaced. Theirs did not \
+                            change. Verify them again, once this device is verified itself.";
+/// Added where only some of them are of that kind.
+const SOME_LAPSED: &str = " Where it says “verify again”, only your verification does not count \
+                           any more.";
 const WAS_VERIFIED: &str = " (was verified)";
+const VERIFY_AGAIN: &str = " (verify again)";
 
 /// What the banner can say, and its button.
 struct Wording {
@@ -131,6 +139,14 @@ fn wordings(banner: Banner<'_>) -> (&str, Vec<Wording>) {
                         withdraw("'s identity changed", WITHDRAW),
                     ]
                 }
+                Warning::Lapsed => [": your verification no longer counts", ": verify again"]
+                    .into_iter()
+                    .map(|after| Wording {
+                        after: after.into(),
+                        button: DETAILS,
+                        action: Action::IdentityChanges,
+                    })
+                    .collect(),
             };
             (person.name.as_str(), wordings)
         }
@@ -148,13 +164,35 @@ fn wordings(banner: Banner<'_>) -> (&str, Vec<Wording>) {
                 ],
             )
         }
+        Banner::Lapsed(count) => {
+            let details = |after: String| Wording {
+                after,
+                button: DETAILS,
+                action: Action::IdentityChanges,
+            };
+            (
+                "",
+                vec![
+                    details(format!(
+                        "Your verification of {count} people no longer counts"
+                    )),
+                    details(format!("Verify {count} people again")),
+                ],
+            )
+        }
     }
 }
 
 pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, state: &mut IdentitiesPopup) {
     let inner_width = WIDTH.min(area.width.saturating_sub(2)).saturating_sub(4) as usize;
-    let intro = wrap(INTRO, inner_width.max(1));
     let listed = app.identities.people.len();
+    let changed = app.identities.changed();
+    let intro = match (changed, listed) {
+        (0, 1..) => INTRO_LAPSED.to_owned(),
+        _ if changed < listed => format!("{INTRO}{SOME_LAPSED}"),
+        _ => INTRO.to_owned(),
+    };
+    let intro = wrap(&intro, inner_width.max(1));
     let more = app.identities.total.saturating_sub(listed);
     let rows = listed.clamp(1, MOST_ROWS);
     // The explanation and a blank line, the list, what is not listed, the status line.
@@ -168,6 +206,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, state: &mut Ide
     let footer = match selected {
         Some(Warning::Changed) => "Enter accept · i details · Esc close",
         Some(Warning::VerifiedChanged) => "Enter withdraw · i details · Esc close",
+        Some(Warning::Lapsed) => "Enter details · Esc close",
         None => "Esc close",
     };
     let inner = popup(frame, app, area, rect, "Identity changes", footer);
@@ -285,6 +324,7 @@ fn draw_row(
     let label = match person.warning {
         Warning::Changed => ACCEPT,
         Warning::VerifiedChanged => WITHDRAW,
+        Warning::Lapsed => DETAILS,
     };
     let button_w = width(label) as u16;
     let shows_button = at.width >= button_w + 12;
@@ -294,9 +334,10 @@ fn draw_row(
         at.width
     };
     let room = (text_w as usize).saturating_sub(2);
-    let tag = match person.warning {
-        Warning::Changed => "",
-        Warning::VerifiedChanged => WAS_VERIFIED,
+    let (tag, tag_role) = match person.warning {
+        Warning::Changed => ("", Role::Error),
+        Warning::VerifiedChanged => (WAS_VERIFIED, Role::Error),
+        Warning::Lapsed => (VERIFY_AGAIN, Role::Muted),
     };
     let style = theme.style(if selected {
         Role::TitleFocused
@@ -317,7 +358,7 @@ fn draw_row(
     let left = room.saturating_sub(width(&name) + width(tag));
     spans.push(Span::styled(name, style));
     if !tag.is_empty() {
-        spans.push(Span::styled(tag, theme.style(Role::Error)));
+        spans.push(Span::styled(tag, theme.style(tag_role)));
     }
     // The ID tells apart two people of one name, where there is room for it (and the
     // name does not carry it already).
@@ -346,7 +387,7 @@ fn status_text(identities: &Identities, state: &IdentitiesPopup) -> (String, Rol
     {
         let text = match person.warning {
             Warning::Changed => "Accepting…",
-            Warning::VerifiedChanged => "Withdrawing…",
+            Warning::VerifiedChanged | Warning::Lapsed => "Withdrawing…",
         };
         return (text.to_owned(), Role::Muted);
     }
@@ -460,5 +501,39 @@ mod tests {
         assert!(hits.rect_of(HitId::Do(Action::IdentityChanges)).is_some());
         let (narrow, _) = line(Banner::Many(3), 34);
         assert!(narrow.contains("3 identities changed"), "{narrow}");
+    }
+
+    /// Nothing of theirs changed: the banner and the list say what lapsed, and lead to where
+    /// they are verified again.
+    #[test]
+    fn a_lapsed_verification_is_not_worded_as_a_changed_identity() {
+        let bob = "@bob:example.org";
+        let bob = ChangedPerson::new(bob.into(), Some("Bob"), false, Warning::Lapsed);
+        let (wide, hits) = line(Banner::One(&bob), 80);
+        assert!(
+            wide.contains("⚠ Bob: your verification no longer counts"),
+            "{wide}"
+        );
+        assert!(wide.contains(" Details "), "{wide}");
+        assert!(hits.rect_of(HitId::Do(Action::IdentityChanges)).is_some());
+        assert!(
+            hits.rect_of(HitId::Do(Action::WithdrawVerification))
+                .is_none()
+        );
+        let (narrow, _) = line(Banner::One(&bob), 36);
+        assert!(narrow.contains("⚠ Bob: verify again"), "{narrow}");
+        let (wide, _) = line(Banner::Lapsed(3), 80);
+        assert!(
+            wide.contains("⚠ Your verification of 3 people no longer counts"),
+            "{wide}"
+        );
+        let (narrow, _) = line(Banner::Lapsed(3), 36);
+        assert!(narrow.contains("⚠ Verify 3 people again"), "{narrow}");
+        let row = list_row(&bob, 70);
+        assert!(
+            row.contains("Bob (verify again) · @bob:example.org"),
+            "{row}"
+        );
+        assert!(row.contains(" Details "), "{row}");
     }
 }

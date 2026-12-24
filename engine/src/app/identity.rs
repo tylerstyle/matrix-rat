@@ -4,7 +4,9 @@
 use super::App;
 use crate::identity::{Banner, ChangedPerson, Click, IdentitiesPopup, Pending, Warning, done_note};
 use crate::input::{KeyCode, KeyModifiers};
-use crate::matrix::{IdentityCmd, IdentityEvent, IdentityWatch, MatrixCmd, UserVerifyStatus};
+use crate::matrix::{
+    IdentityCmd, IdentityEvent, IdentityWatch, MatrixCmd, OWN_REPLACED, UserVerifyStatus,
+};
 use crate::modal::Modal;
 use crate::people::UserPending;
 
@@ -109,9 +111,18 @@ impl App {
         self.show_toast(note);
     }
 
+    /// The user's own identity is another one than this device had verified: what to think
+    /// of other people's cannot be told before that is settled.
+    pub(super) fn own_replaced(&self) -> bool {
+        self.verify
+            .security
+            .is_some_and(|security| security.replaced)
+    }
+
     /// Asks the worker to accept the person's new identity or withdraw their
     /// verification. Returns the request, or `None` where it was not sent: one for
-    /// them is under way already, or there is no account.
+    /// them is under way already, there is no account, or the user's own identity comes
+    /// first.
     pub(super) fn resolve_identity(&mut self, person: ChangedPerson) -> Option<u64> {
         if self.is_demo() {
             self.show_toast(super::rooms::NO_ACCOUNT);
@@ -119,6 +130,10 @@ impl App {
         }
         if !self.worker_live() {
             self.show_toast("Not connected; try again once reconnected");
+            return None;
+        }
+        if person.warning != Warning::Changed && self.own_replaced() {
+            self.show_toast(OWN_REPLACED);
             return None;
         }
         let request = self.next_request();
@@ -154,7 +169,7 @@ impl App {
                 let person = person.clone();
                 self.resolve_identity(person);
             }
-            Some(Banner::One(_) | Banner::Many(_)) => self.open_identities(),
+            Some(Banner::One(_) | Banner::Many(_) | Banner::Lapsed(_)) => self.open_identities(),
             None => self.show_toast(NOBODY),
         }
     }
@@ -184,10 +199,12 @@ impl App {
         popup.select(index, count);
         let person = self.identities.people[index].clone();
         match click {
-            Click::Resolve(_) => {
+            // (Verified again is what someone needs whose verification lapsed: that begins in
+            // their details.)
+            Click::Resolve(_) if person.warning != Warning::Lapsed => {
                 self.resolve_identity(person);
             }
-            Click::Details(_) => {
+            Click::Resolve(_) | Click::Details(_) => {
                 let room_id = self.identities.watch.as_ref().map(|w| w.room_id.clone());
                 self.modal = None;
                 self.open_user_info(person.user_id, room_id, Some(person.name));
@@ -602,6 +619,13 @@ mod tests {
             )),
             "{entries:?}"
         );
+        // Nothing of hers changed: only the list.
+        listed(&mut app, vec![person(CAROL, "Carol", Warning::Lapsed)]);
+        let offers: Vec<Action> = offered(&app)
+            .into_iter()
+            .map(|(action, _)| action)
+            .collect();
+        assert_eq!(offers, [Action::IdentityChanges]);
     }
 
     #[test]
@@ -733,6 +757,124 @@ mod tests {
         assert_eq!(app.identities.banner(&open_room(&app)), None);
     }
 
+    /// The user's own identity was replaced: nobody else is said to have changed theirs, and
+    /// what is offered is to verify them again. To withdraw a verification waits until this
+    /// device is verified again.
+    #[test]
+    fn a_verification_that_lapsed_is_not_taken_for_a_changed_identity() {
+        let replaced = |replaced| {
+            MatrixEvent::Security(crate::matrix::Security {
+                device: crate::matrix::DeviceTrust::Unverified,
+                identity: crate::matrix::Identity::Present,
+                other_devices: true,
+                replaced,
+                ..Default::default()
+            })
+        };
+        let (mut app, mut commands) = connected();
+        app.on_tick();
+        app.on_matrix(replaced(true));
+        listed(&mut app, vec![person(CAROL, "Carol", Warning::Lapsed)]);
+        identity_commands(&mut commands);
+        let shown = screen(&mut app, 100, 30);
+        assert!(
+            shown.contains("Carol: your verification no longer counts"),
+            "{shown}"
+        );
+        assert!(!shown.contains("identity changed"), "{shown}");
+        // Nothing to accept or withdraw at a press: the list, and from there her details.
+        app.perform(Action::WithdrawVerification);
+        assert!(matches!(app.modal, Some(Modal::Identities(_))));
+        app.modal = None;
+        screen(&mut app, 100, 30);
+        click(&mut app, HitId::Do(Action::IdentityChanges));
+        let shown = screen(&mut app, 100, 30);
+        assert!(shown.contains("(verify again)"), "{shown}");
+        assert!(
+            !shown.contains("Withdraw") && !shown.contains("Accept"),
+            "{shown}"
+        );
+        assert!(!shown.contains("new encryption identity"), "{shown}");
+        key(&mut app, KeyCode::Enter);
+        assert!(matches!(&app.modal, Some(Modal::UserInfo(popup)) if popup.user_id == CAROL));
+        assert!(identity_commands(&mut commands).is_empty());
+        app.modal = None;
+
+        details_of(&mut app, CAROL, "Carol", UserVerifyStatus::Lapsed);
+        let withdraw = UserInfoRow::Action(UserAction::WithdrawVerification);
+        let place = |app: &App, action| {
+            let Some(Modal::UserInfo(popup)) = &app.modal else {
+                panic!("no details");
+            };
+            let rows = popup.rows(&app.user_info_ctx(CAROL));
+            rows.iter()
+                .position(|row| *row == UserInfoRow::Action(action))
+        };
+        assert!(
+            place(&app, UserAction::Verify) < place(&app, UserAction::WithdrawVerification),
+            "to verify her comes first"
+        );
+        let shown = screen(&mut app, 100, 30);
+        assert!(
+            shown.contains("your verification no longer counts"),
+            "{shown}"
+        );
+        assert!(!shown.contains("identity changed"), "{shown}");
+        app.activate_user_info_row(withdraw);
+        assert!(identity_commands(&mut commands).is_empty());
+        let reason = |app: &App| {
+            let Some(Modal::UserInfo(popup)) = &app.modal else {
+                panic!("no details");
+            };
+            popup
+                .action_disabled_reason(UserAction::WithdrawVerification, &app.user_info_ctx(CAROL))
+        };
+        assert_eq!(reason(&app), Some(OWN_REPLACED));
+        // This device is verified again.
+        app.on_matrix(replaced(false));
+        assert_eq!(reason(&app), None);
+        app.activate_user_info_row(withdraw);
+        assert_eq!(identity_commands(&mut commands).len(), 1);
+    }
+
+    /// Somebody's identity did change meanwhile: theirs is what the banner is about, but not
+    /// to be withdrawn before the user's own is settled.
+    #[test]
+    fn a_verification_is_not_withdrawn_while_the_own_identity_is_replaced() {
+        let (mut app, mut commands) = connected();
+        app.on_tick();
+        app.on_matrix(MatrixEvent::Security(crate::matrix::Security {
+            device: crate::matrix::DeviceTrust::Unverified,
+            identity: crate::matrix::Identity::Present,
+            replaced: true,
+            ..Default::default()
+        }));
+        listed(
+            &mut app,
+            vec![
+                person(CAROL, "Carol", Warning::VerifiedChanged),
+                person(BOB, "Bob", Warning::Lapsed),
+            ],
+        );
+        identity_commands(&mut commands);
+        let shown = screen(&mut app, 100, 30);
+        assert!(
+            shown.contains("Carol's verified identity changed"),
+            "{shown}"
+        );
+        click(&mut app, HitId::Do(Action::WithdrawVerification));
+        assert!(identity_commands(&mut commands).is_empty());
+        assert_eq!(
+            app.toast.as_ref().map(|(text, _)| text.as_str()),
+            Some(OWN_REPLACED)
+        );
+        // The list says what is what.
+        app.perform(Action::IdentityChanges);
+        let shown = screen(&mut app, 100, 30);
+        assert!(shown.contains("Carol (was verified)"), "{shown}");
+        assert!(shown.contains("Bob (verify again)"), "{shown}");
+    }
+
     /// The worker refused (Bob had been verified meanwhile and changed again): the
     /// details say why, and nothing is taken as done.
     #[test]
@@ -840,6 +982,7 @@ mod tests {
                 let action = match warning {
                     Warning::Changed => Action::AcceptIdentity,
                     Warning::VerifiedChanged => Action::WithdrawVerification,
+                    Warning::Lapsed => Action::IdentityChanges,
                 };
                 let button = app
                     .hits

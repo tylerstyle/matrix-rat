@@ -42,6 +42,7 @@ impl App {
             can_mention: self.room().is_some_and(|r| !r.is_pending()),
             is_self: self.user_id.as_deref() == Some(user_id),
             ignored: self.ignored_users.contains(user_id),
+            own_replaced: self.own_replaced(),
         }
     }
 

@@ -5638,6 +5638,7 @@ mod tests {
             app.verify.security = Some(Security {
                 device: DeviceTrust::Unverified,
                 identity: Identity::Missing,
+                replaced: false,
                 signing_keys: false,
                 master_key: false,
                 other_devices: false,

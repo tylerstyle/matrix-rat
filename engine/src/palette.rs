@@ -1811,17 +1811,21 @@ fn action_enabled(action: Action, ctx: &PaletteContext) -> bool {
         Action::IdentityChanges => ctx.identity.is_some(),
         Action::AcceptIdentity => !matches!(
             ctx.identity,
-            None | Some(Offer::One {
-                warning: Warning::VerifiedChanged,
-                ..
-            })
+            None | Some(
+                Offer::One {
+                    warning: Warning::VerifiedChanged | Warning::Lapsed,
+                    ..
+                } | Offer::Lapsed(_)
+            )
         ),
         Action::WithdrawVerification => !matches!(
             ctx.identity,
-            None | Some(Offer::One {
-                warning: Warning::Changed,
-                ..
-            })
+            None | Some(
+                Offer::One {
+                    warning: Warning::Changed | Warning::Lapsed,
+                    ..
+                } | Offer::Lapsed(_)
+            )
         ),
         Action::Identity(_) => false,
         Action::LastRoom => ctx.has_last_room,
@@ -2234,10 +2238,11 @@ fn action_meta<'a>(
                 }) => Cow::Owned(format!("Accept {}'s new identity", palette_name(name))),
                 Some(
                     Offer::One {
-                        warning: Warning::VerifiedChanged,
+                        warning: Warning::VerifiedChanged | Warning::Lapsed,
                         ..
                     }
-                    | Offer::Many(_),
+                    | Offer::Many(_)
+                    | Offer::Lapsed(_),
                 )
                 | None => Cow::Borrowed(description),
             },
@@ -2254,10 +2259,11 @@ fn action_meta<'a>(
                 )),
                 Some(
                     Offer::One {
-                        warning: Warning::Changed,
+                        warning: Warning::Changed | Warning::Lapsed,
                         ..
                     }
-                    | Offer::Many(_),
+                    | Offer::Many(_)
+                    | Offer::Lapsed(_),
                 )
                 | None => Cow::Borrowed(description),
             },

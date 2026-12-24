@@ -116,7 +116,7 @@ pub use emotes::{CustomEmoji, EmoteCatalog, MAX_SHORTCODE_LEN, StickerItem, is_v
 #[cfg(test)]
 pub use grant::CodeData;
 pub use grant::{GrantEnd, GrantStep, GrantSupport};
-pub use identity::{IdentityCmd, IdentityEvent, Watch as IdentityWatch};
+pub use identity::{IdentityCmd, IdentityEvent, OWN_REPLACED, Watch as IdentityWatch};
 pub use invite::{InviteFailed, LOOK as PAST_LOOK, PastMessages, PastShared};
 pub use recovery::{RecoveryKey, RecoveryOutcome};
 // For `crate::logsafe`, which turns it into a word for the log.
@@ -9037,12 +9037,20 @@ mod tests {
         let events = [
             MatrixEvent::Identity(IdentityEvent::Changed {
                 watch: 2,
-                people: vec![ChangedPerson::new(
-                    "@bob:example.org".into(),
-                    Some("Bob Secret"),
-                    true,
-                    Warning::Changed,
-                )],
+                people: vec![
+                    ChangedPerson::new(
+                        "@bob:example.org".into(),
+                        Some("Bob Secret"),
+                        true,
+                        Warning::Changed,
+                    ),
+                    ChangedPerson::new(
+                        "@bob2:example.org".into(),
+                        Some("Bob Secret"),
+                        true,
+                        Warning::Lapsed,
+                    ),
+                ],
                 total: 3,
             }),
             MatrixEvent::Identity(IdentityEvent::Resolved {
@@ -9065,7 +9073,7 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("Identity(Changed(watch 2, 1 of 3))"),
+            text.contains("Identity(Changed(watch 2, 2 of 3))"),
             "{text}"
         );
         // A page of history that failed says which request, and nothing of why.

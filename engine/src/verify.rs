@@ -54,6 +54,8 @@ pub enum Hint {
         requested: bool,
     },
     Unverified,
+    /// The account's identity is another one than this device had verified.
+    Replaced,
     /// This device is verified but lacks the signing keys.
     KeysMissing,
     /// The account has no cross-signing identity yet.
@@ -77,6 +79,7 @@ impl VerifyState {
         let security = self.security?;
         match (security.identity, security.device) {
             (Identity::Missing, _) => Some(Hint::NotSetUp),
+            _ if security.replaced => Some(Hint::Replaced),
             (Identity::Present, DeviceTrust::Unverified) => Some(Hint::Unverified),
             _ if self.keys_missing(now) => Some(Hint::KeysMissing),
             _ => None,
@@ -143,6 +146,44 @@ fn fix_buttons(security: &Security) -> &'static [Button] {
         (false, false) => &[B::Close],
     }
 }
+
+/// What the popup says of an identity of the user's own account that is not the one this
+/// device had verified ([`Security::replaced`]). Most often the user did that: so it begins
+/// with that, and only then says what to do otherwise. `buttons`: the ones shown with it.
+pub fn replaced(buttons: &[Button]) -> [&'static str; 3] {
+    [
+        "Your account has another encryption identity than the one this device had verified.",
+        match (
+            buttons.contains(&Button::VerifyAgain),
+            buttons.contains(&Button::RecoveryKey),
+        ) {
+            (true, true) => {
+                "If you reset it yourself, verify this device again: with a device that is \
+                 verified, or with your new recovery key. After that, verify again the people \
+                 you had verified."
+            }
+            (true, false) => {
+                "If you reset it yourself, verify this device again, with a device that is \
+                 verified. After that, verify again the people you had verified."
+            }
+            (false, true) => {
+                "If you reset it yourself, verify this device again: enter your new recovery \
+                 key. After that, verify again the people you had verified."
+            }
+            (false, false) => {
+                "If you reset it yourself, verify this device again: start a verification of \
+                 this session on the device where you did that. After that, verify again the \
+                 people you had verified."
+            }
+        },
+        "If you did not, someone else may have access to your account. Before you verify \
+         anything, look at your sessions (Settings → Sessions) and change your password.",
+    ]
+}
+
+/// The same for a request of another device that comes meanwhile.
+pub const REPLACED_ASKED: &str = "Your account's encryption identity was replaced since this \
+                                  device verified it. Accept only if you reset it yourself.";
 
 /// What to say when a comparison between two of the user's devices verified nothing
 /// ([`VerifyStage::Unconfirmed`]): the headline and what to do. There are harmless reasons
@@ -218,6 +259,7 @@ pub fn setting_text(security: Option<Security>) -> &'static str {
     };
     match (security.identity, security.device) {
         (Identity::Missing, _) => "not set up, Enter to set up",
+        _ if security.replaced => "your identity was replaced, Enter for details",
         _ if keys_missing(&security) => "verified, but without the signing keys, Enter to fix",
         (_, DeviceTrust::Verified) => "this device is verified",
         (Identity::Present, DeviceTrust::Unverified) if stuck(&security) => {
@@ -236,6 +278,7 @@ pub fn describe(security: &Security) -> [(&'static str, &'static str); 4] {
         DeviceTrust::Unknown => "checking…",
     };
     let identity = match security.identity {
+        Identity::Present if security.replaced => "replaced since this device verified it",
         Identity::Present if security.signing_keys => "set up, and this device can verify others",
         Identity::Present if keys_missing(security) => {
             "set up, but this device lacks the signing keys"
@@ -322,7 +365,7 @@ impl Button {
     }
 }
 
-/// Which of four things the popup shows.
+/// Which of these things the popup shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PopupKind {
     /// The running verification (`VerifyState::flow`).
@@ -333,6 +376,9 @@ pub enum PopupKind {
     Status,
     /// This device is verified but lacks the signing keys: the ways to get them.
     KeysMissing,
+    /// The account's identity is another one than this device had verified: what that
+    /// means, before anything is verified.
+    Replaced,
 }
 
 #[derive(Clone)]
@@ -396,6 +442,10 @@ impl VerifyPopup {
         Self::new(PopupKind::KeysMissing)
     }
 
+    pub fn replaced() -> Self {
+        Self::new(PopupKind::Replaced)
+    }
+
     /// The buttons changed: start the guard time again and forget the focus.
     pub fn rearm(&mut self) {
         self.armed_at = Instant::now();
@@ -414,7 +464,9 @@ impl VerifyPopup {
             PopupKind::SetUp if state.setting_up => &[],
             PopupKind::SetUp => &[B::SetUp, B::Close],
             PopupKind::Status => &[B::Close],
-            PopupKind::KeysMissing => fix_buttons(&state.security.unwrap_or_default()),
+            PopupKind::KeysMissing | PopupKind::Replaced => {
+                fix_buttons(&state.security.unwrap_or_default())
+            }
             PopupKind::Flow if state.keys_warning(Instant::now()) => {
                 fix_buttons(&state.security.unwrap_or_default())
             }
@@ -635,6 +687,66 @@ mod tests {
         });
         assert!(!format!("{offer:?}").contains("hunter2"));
         assert!(!format!("{:?}", offer.password).contains("hunter2"));
+    }
+
+    /// A replaced identity goes before everything but a verification that runs, wherever the
+    /// status is told; the words begin with the user having done it.
+    #[test]
+    fn a_replaced_identity_is_told_wherever_the_status_is() {
+        use Button as B;
+        let now = Instant::now();
+        let mut security = Security {
+            identity: Identity::Present,
+            device: DeviceTrust::Unverified,
+            replaced: true,
+            other_devices: true,
+            recovery: RecoveryStatus::NeedsKey,
+            ..Security::default()
+        };
+        let mut state = VerifyState {
+            security: Some(security),
+            ..Default::default()
+        };
+        assert_eq!(state.hint(false, now), Some(Hint::Replaced));
+        assert_eq!(
+            setting_text(Some(security)),
+            "your identity was replaced, Enter for details"
+        );
+        assert!(
+            describe(&security)
+                .iter()
+                .any(|(_, value)| *value == "replaced since this device verified it")
+        );
+        let popup = VerifyPopup::replaced();
+        assert_eq!(
+            popup.buttons(&state),
+            [B::VerifyAgain, B::RecoveryKey, B::Close]
+        );
+        assert_eq!(popup.focused(&state), Some(B::Close));
+        for (other_devices, recovery) in [
+            (true, RecoveryStatus::NeedsKey),
+            (true, RecoveryStatus::NotSetUp),
+            (false, RecoveryStatus::NeedsKey),
+            (false, RecoveryStatus::NotSetUp),
+        ] {
+            security.other_devices = other_devices;
+            security.recovery = recovery;
+            state.security = Some(security);
+            let buttons = popup.buttons(&state);
+            let [_, reset, otherwise] = replaced(buttons);
+            assert!(reset.starts_with("If you reset it yourself, verify this device again"));
+            assert_eq!(
+                reset.contains("recovery key"),
+                buttons.contains(&B::RecoveryKey)
+            );
+            assert!(otherwise.starts_with("If you did not,"));
+        }
+        // A request that waits comes first.
+        state.flow = flow(VerifyStage::Requested).flow;
+        assert_eq!(
+            state.hint(false, now),
+            Some(Hint::Pending { requested: true })
+        );
     }
 
     #[test]

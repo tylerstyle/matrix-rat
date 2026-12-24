@@ -479,6 +479,12 @@ messages still reach them. Ask them another way first; then accept the new ident
 verify them again. The decision is about the person, so it counts in every room at once.
 The palette (`Ctrl-P`) offers the same while a room warns.
 
+**When your own encryption identity was replaced** (most often because you reset it with
+another app), the people you had verified are not verified any more, though nothing about them
+changed. For them the room says `"⚠ Bob: your verification no longer counts"` with `" Details "`,
+and the status line says `"⚠ your identity was replaced — details"`. Verify this device again
+first, then the people. **Withdraw verification** waits until this device is verified again.
+
 **Sessions and keys** live in the settings (`F2`) and the command palette (`Ctrl-P`):
 
 - **Sessions** lists where your account is logged in, with a warning for every session
@@ -1377,6 +1383,12 @@ There is no command that lists or removes profiles; a profile is its two folders
   not verified, or your encryption was reset a short time ago, matrix-rat says that the
   comparison did not confirm your account's identity, and this device stays unverified:
   verify it again with a device that is verified, or enter your recovery key.
+- **"⚠ your identity was replaced — details"** in the status line ("⚠ identity replaced" where
+  there is less room): your account has another encryption identity than the one this device had
+  verified. It never shows on a device that has not been verified yet. If you reset it yourself,
+  verify this device again: with a device that is verified, or with your new recovery key. If you
+  did not, someone else may have access to your account: look at your sessions and change your
+  password before you verify anything.
 - **"⚠ keys missing — fix"** in the status line: this device is verified, but it did not
   get your signing keys, so it cannot verify your other devices or other people, and
   older encrypted messages may stay locked. That can happen, rarely, when the new device

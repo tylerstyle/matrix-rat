@@ -1447,6 +1447,7 @@ pub(super) mod tests {
         Security {
             device,
             identity: Identity::Present,
+            replaced: false,
             signing_keys: device == DeviceTrust::Verified,
             master_key: device == DeviceTrust::Verified,
             other_devices: true,

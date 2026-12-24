@@ -81,6 +81,9 @@ pub enum UserVerifyStatus {
     Changed,
     /// Their identity changed after it had been verified.
     Violation,
+    /// They were verified and are not any more, but their identity is the one this device
+    /// saw first: it is the user's own that changed.
+    Lapsed,
     NoKeys,
     #[default]
     Unknown,
@@ -1797,7 +1800,7 @@ async fn find_member_avatar(
         .1
 }
 
-async fn lookup_verify_status(client: &Client, target: &UserId) -> UserVerifyStatus {
+pub(super) async fn lookup_verify_status(client: &Client, target: &UserId) -> UserVerifyStatus {
     let enc = client.encryption();
     let existing = match enc.get_user_identity(target).await {
         Ok(Some(identity)) => Some(identity),
@@ -1811,11 +1814,16 @@ async fn lookup_verify_status(client: &Client, target: &UserId) -> UserVerifySta
     let Some(identity) = existing else {
         return UserVerifyStatus::NoKeys;
     };
+    let changed = super::identity::changed_unaccepted(client, target).await;
     if identity.has_verification_violation() {
-        UserVerifyStatus::Violation
+        if changed == Some(false) {
+            UserVerifyStatus::Lapsed
+        } else {
+            UserVerifyStatus::Violation
+        }
     } else if identity.is_verified() {
         UserVerifyStatus::Verified
-    } else if super::identity::changed_unaccepted(client, target).await {
+    } else if changed == Some(true) {
         UserVerifyStatus::Changed
     } else {
         UserVerifyStatus::Unverified
