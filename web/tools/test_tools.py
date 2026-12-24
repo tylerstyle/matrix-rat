@@ -1756,7 +1756,7 @@ function runScaffold({
     return el;
   };
   const ids = [
-    "bar", "bar-update", "bar-update-text", "bar-reload", "splash",
+    "term", "bar", "bar-update", "bar-update-text", "bar-reload", "splash",
     "field", "field-text", "field-line", "field-secret",
     "video-overlay", "video-player",
     "overlay", "overlay-text", "overlay-note", "overlay-hint",
@@ -1899,6 +1899,8 @@ function runScaffold({
     api: windowObj.__mrCrashOverlay,
     windowObj,
     byId: (id) => attrsMap.get(id),
+    localStorage,
+    sessionStorage,
     storage,
     sessionStore,
     consoleLogs,
@@ -2351,6 +2353,87 @@ async function checkBarReload() {
   assert.ok(byId("overlay-hint").textContent.includes("copy it now"), byId("overlay-hint").textContent);
 }
 
+// 6b. What the app had drawn goes when it stops, however it stops. A login that then ends in
+//     another tab (its record is gone, or the whole storage) loads the stopped page again;
+//     a page that still runs waits for its stop; nothing else in the storage does it.
+{
+  const gone = (run) => ({ storageArea: run.localStorage, key: "mr.session", newValue: null });
+  const stops = {
+    clean: (run) => run.api.markCleanStopped(),
+    teardown: (run) => run.api.teardown(),
+    trap: (run) => run.api.recordTrap("js-error"),
+  };
+  for (const [name, stop] of Object.entries(stops)) {
+    const run = runScaffold();
+    run.byId("term").textContent = "what a room said";
+    run.sessionStore.set("mr.open_room", "a room's ID");
+    stop(run);
+    assert.strictEqual(run.byId("term").textContent, "", name);
+    for (const other of [
+      { storageArea: run.localStorage, key: "mr.session", newValue: "{}" },
+      { storageArea: run.localStorage, key: "mr.passphrase", newValue: null },
+      { storageArea: run.sessionStorage, key: "mr.session", newValue: null },
+      { storageArea: run.sessionStorage, key: null, newValue: null },
+    ]) {
+      run.windowObj.dispatchEvent("storage", other);
+    }
+    assert.strictEqual(run.getReloadCount(), 0, name);
+    assert.ok(run.sessionStore.has("mr.open_room"), name + ": the login lives");
+    run.windowObj.dispatchEvent("storage", gone(run));
+    assert.strictEqual(run.getReloadCount(), 1, name);
+    assert.strictEqual(run.sessionStore.get("mr.logged_out_elsewhere"), "1", name);
+    assert.ok(!run.sessionStore.has("mr.open_room"), name + ": the login ended");
+  }
+
+  const emptied = runScaffold();
+  emptied.api.markCleanStopped();
+  emptied.windowObj.dispatchEvent("storage", { storageArea: emptied.localStorage, key: null, newValue: null });
+  assert.strictEqual(emptied.getReloadCount(), 1);
+
+  for (const [name, stop] of Object.entries(stops)) {
+    const run = runScaffold();
+    run.byId("term").textContent = "what a room said";
+    run.windowObj.dispatchEvent("storage", gone(run));
+    assert.strictEqual(run.getReloadCount(), 0, name + ": it still runs");
+    assert.strictEqual(run.byId("term").textContent, "what a room said", name);
+    stop(run);
+    assert.strictEqual(run.getReloadCount(), 1, name);
+  }
+
+  const demo = runScaffold({ search: "?demo" });
+  demo.api.markCleanStopped();
+  demo.windowObj.dispatchEvent("storage", gone(demo));
+  assert.strictEqual(demo.getReloadCount(), 0);
+
+  // Without a place for the mark the page still loads again (and then starts).
+  const full = runScaffold({ failSessionStorage: true });
+  full.api.markCleanStopped();
+  full.windowObj.dispatchEvent("storage", gone(full));
+  assert.strictEqual(full.getReloadCount(), 1);
+}
+
+// 6c. The start that this leads to says why the page stopped, and leaves no mark.
+{
+  const run = runScaffold({ hasSession: false });
+  assert.strictEqual(run.api.showLoggedOutElsewhere(), false);
+  assert.strictEqual(run.byId("overlay").hidden, true);
+  run.sessionStore.set("mr.logged_out_elsewhere", "1");
+  assert.strictEqual(run.api.showLoggedOutElsewhere(), true);
+  assert.strictEqual(run.sessionStore.has("mr.logged_out_elsewhere"), false);
+  assert.strictEqual(run.byId("overlay").hidden, false);
+  assert.strictEqual(
+    run.byId("overlay-text").textContent,
+    "matrix-rat was logged out in another tab or window; this page stopped. Reload to use it here.",
+  );
+  assert.strictEqual(run.byId("overlay-link").hidden, false);
+  assert.strictEqual(run.byId("overlay-link").textContent, "Reload");
+  assert.strictEqual(run.byId("splash").hidden, true);
+  assert.strictEqual(run.storage.has("mr.crash_note"), false);
+  // Stopped cleanly: a late error of the browser's changes nothing of it.
+  assert.strictEqual(run.api.recordTrap("js-error"), false);
+  assert.strictEqual(run.storage.has("mr.crash_note"), false);
+}
+
 Promise.all([checkBarReload(), checkRegisterStop()]).catch((err) => { console.error(err); process.exit(1); });
 
 // 7. "Copy unsent draft" copies the text the module left on the button (a property,
@@ -2423,6 +2506,61 @@ Promise.all([checkBarReload(), checkRegisterStop()]).catch((err) => { console.er
             capture_output=True,
             text=True,
             env=env,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, msg=f"stdout={res.stdout}\nstderr={res.stderr}")
+
+    def test_the_loader_starts_nothing_after_a_logout_in_another_tab(self) -> None:
+        """The start a stopped page's own reload leads to: the overlay's words, no app."""
+        node = shutil.which("node")
+        self.assertIsNotNone(node, "node must be on PATH")
+        shell = (Path(post_build.__file__).resolve().parents[1] / "src/shell.rs").read_text(encoding="utf-8")
+        self.assertIn(f'const OPEN_ROOM_KEY: &str = "{post_build.OPEN_ROOM_STORAGE_KEY}";', shell)
+        wrapped = post_build.wrap_loader("globalThis.__started += 1;\n")
+        harness = r"""
+const assert = require("assert");
+const vm = require("vm");
+
+async function start(mark) {
+  const els = new Map();
+  const byId = (id) => {
+    if (!els.has(id)) {
+      els.set(id, { id, hidden: true, textContent: "", value: "", setAttribute() {}, getAttribute() { return null; },
+        removeAttribute() {}, addEventListener() {}, focus() {}, blur() {} });
+    }
+    return els.get(id);
+  };
+  const storage = (entries) => {
+    const map = new Map(entries);
+    return { map, getItem: (k) => map.get(k) ?? null, setItem: (k, v) => map.set(k, String(v)), removeItem: (k) => map.delete(k) };
+  };
+  const sessionStorage = storage(mark ? [["mr.logged_out_elsewhere", "1"]] : []);
+  const ctx = {
+    __started: 0,
+    window: { addEventListener() {} },
+    document: { getElementById: byId, querySelector: () => null, querySelectorAll: () => [] },
+    localStorage: storage([]),
+    sessionStorage,
+    console: { log() {} },
+    location: { href: "https://example.invalid/app/", search: "" },
+    navigator: {},
+    WebAssembly,
+  };
+  vm.runInNewContext(process.env.WRAPPED_JS, ctx);
+  await new Promise((r) => setImmediate(r));
+  return { started: ctx.__started, overlay: !byId("overlay").hidden, marks: sessionStorage.map.size };
+}
+
+(async () => {
+  assert.deepStrictEqual(await start(false), { started: 1, overlay: false, marks: 0 });
+  assert.deepStrictEqual(await start(true), { started: 0, overlay: true, marks: 0 });
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+        res = subprocess.run(
+            [node, "-e", harness],
+            capture_output=True,
+            text=True,
+            env=dict(os.environ, WRAPPED_JS=wrapped),
             check=False,
         )
         self.assertEqual(res.returncode, 0, msg=f"stdout={res.stdout}\nstderr={res.stderr}")

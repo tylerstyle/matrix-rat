@@ -21049,9 +21049,10 @@ if (part("browser-crash-safety")) {
   }
 }
 
-// --- 9. The end of a session: a freeze, a logout ----------------------------------
+// --- 9. The end of a session: a freeze, a logout, another tab's --------------------
 // Tokens refreshed while the page was frozen are in the record once it runs again; the
-// notifications go with the login (and only with it).
+// notifications go with the login (and only with it); a tab that stopped shows nothing of
+// the chat any more, and lets go of all it held when the login ends in the other tab.
 if (sessionUrl && part("session-end")) {
   const homeserver = new URL(sessionUrl).origin;
   const inOldDocument = "window.__endOld === 1";
@@ -21162,7 +21163,8 @@ if (sessionUrl && part("session-end")) {
     }
     const roomName = `End ${Date.now() % 100000}`;
     const marker = `end-known-message-${Date.now()}`;
-    secret(marker);
+    const draft = `end-unsent-draft-${Date.now()}`;
+    secret(marker, draft);
     const api = (method, path, body) => fetch(`${homeserver}/_matrix/client/v3/${path}`, {
       method,
       headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
@@ -21245,15 +21247,32 @@ if (sessionUrl && part("session-end")) {
     ok("session-end: notifications stay at a start with the session, with one that cannot be read, and with one to log in to again",
       shown === 3 && Object.values(stay).every((count) => count === 3), JSON.stringify({ shown, ...stay }));
 
-    // 9c. Another tab takes the session over.
+    // 9c. Another tab takes the session over: the stopped tab offers what was being
+    //     written, and the page holds none of the chat's text.
+    await afterStart(tabA, "bob");
+    const roomAgain = await openRoom(tabA, roomName, marker);
+    await tabA.key("3", "Digit3", 51, 1);
+    await sleep(100);
+    await tabA.type(draft);
+    const typed = await tabA.waitText(draft, 5000);
     tabB = await Page.open("end-b", sessionUrl, 1280, 800, "dark", tabA.browserContextId);
     const choice = await tabB.waitOverlay((o) => o.shown && o.button === "Use here", "Use here");
     if (choice?.button === "Use here") await tabB.clickOverlayButton();
-    await tabB.waitFor((t) => isSyncedScreen(t), "the session in the other tab", 60000);
-    await afterStart(tabB, "bob");
-    await tabA.waitOverlay((o) => o.shown && o.text.includes("this page stopped"), "the first tab's stop");
+    const running = (await tabB.waitFor((t) => isSyncedScreen(t), "the session in the other tab", 60000)) &&
+      (await afterStart(tabB, "bob"));
+    const stopped = await tabA.waitOverlay((o) => o.shown && o.text.includes("this page stopped"), "the first tab's stop");
+    const left = `(() => ({ term: document.getElementById('term').textContent.length,
+      marker: document.body.textContent.includes(${JSON.stringify(marker)}),
+      draft: !document.getElementById('overlay-draft').hidden }))()`;
+    const afterStop = await tabA.eval(left);
+    ok("session-end: a tab that stopped keeps nothing of the chat on the page, and offers the unsent draft",
+      roomAgain && typed && running && !!stopped?.shown && afterStop.term === 0 && !afterStop.marker && afterStop.draft,
+      JSON.stringify({ roomAgain, typed, running, stopped: !!stopped?.shown, ...afterStop }));
+    await tabA.screenshot("end-stopped.png");
+
     // 9d. The logout in the other tab.
     const shownAgain = await showNotifications(tabB);
+    await tabA.eval("window.__endOld = 1");
     await tabB.eval(`(() => {
       window.__endOld = 1;
       const orig = ServiceWorkerRegistration.prototype.getNotifications;
@@ -21284,6 +21303,19 @@ if (sessionUrl && part("session-end")) {
     ok("session-end: a logout closes every notification of the app's, a reminder's too",
       shownAgain >= 3 && loggedOut && askedAtLogout && leftAfterLogout === 0,
       JSON.stringify({ shownAgain, loggedOut, askedAtLogout, leftAfterLogout }));
+    const tabAReloaded = await reloaded(tabA, 10000);
+    const said = await tabA.waitOverlay((o) => o.shown && o.text.includes("logged out in another tab"), "the logout's word", 10000);
+    const afterEnd = await tabA.eval(left);
+    // Neither the mark of that reload nor the room this tab had open.
+    const leftKeys = await tabA.eval("Object.keys(sessionStorage).filter((k) => k.startsWith('mr.'))");
+    await sleep(1000);
+    const overlayB = await tabB.overlay();
+    ok("session-end: the logout loads the stopped tab again: no draft on offer, and the tab that logged out has the login screen",
+      tabAReloaded && !!said?.shown && said.text === "matrix-rat was logged out in another tab or window; this page stopped. Reload to use it here." &&
+        said.linkText === "Reload" && said.button === null && !said.grid &&
+        afterEnd.term === 0 && !afterEnd.marker && !afterEnd.draft && leftKeys.length === 0 && !overlayB.shown,
+      JSON.stringify({ tabAReloaded, text: said?.text, ...afterEnd, leftKeys, otherTab: overlayB.shown ? overlayB.text : null }));
+    await tabA.screenshot("end-logged-out-elsewhere.png");
 
     // 9e. Notifications that outlived the logout (the page was gone before the browser
     //     had listed them): the next start without a session closes them.
