@@ -1,8 +1,8 @@
 //! Where a login and a saved session send what they send: over https alone, unless the
 //! user typed `http://`.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use serde_json::json;
 use tokio::sync::mpsc::unbounded_channel;
@@ -346,5 +346,82 @@ async fn a_login_again_on_https_goes_to_no_plain_http_address_and_the_session_is
         panic!("the session does not open");
     };
     end(&paths, active).await;
+    remove(&paths);
+}
+
+/// A homeserver on plain http with a login by the browser, whose page is at `page`
+/// (`None`: at the server itself).
+async fn with_login_page(page: Option<&str>) -> fake::Server {
+    let base: Arc<OnceLock<String>> = Arc::default();
+    let (at, page) = (base.clone(), page.map(str::to_owned));
+    let server = server(move |request| {
+        let base = at.get()?;
+        if request.path == "/oauth/register" {
+            return Some(Reply::Json(json!({ "client_id": "rat" }).to_string()));
+        }
+        let page = page.clone().unwrap_or(format!("{base}/oauth/authorize"));
+        request.path.ends_with("/auth_metadata").then(|| {
+            let metadata = json!({
+                "issuer": base,
+                "authorization_endpoint": page,
+                "token_endpoint": format!("{base}/oauth/token"),
+                "registration_endpoint": format!("{base}/oauth/register"),
+                "revocation_endpoint": format!("{base}/oauth/revoke"),
+                "response_types_supported": ["code"],
+                "response_modes_supported": ["query", "fragment"],
+                "grant_types_supported": ["authorization_code", "refresh_token"],
+                "code_challenge_methods_supported": ["S256"],
+            });
+            Reply::Json(metadata.to_string())
+        })
+    })
+    .await;
+    let _ = base.set(server.url.clone());
+    server
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_page_that_is_no_safe_web_address_is_not_opened() {
+    let paths = temp_paths("page-refused");
+    for page in [
+        "file:///tmp/x",
+        "smb://files.example.net/x",
+        "ssh://example.net/x",
+        "http://matrix.example.org@example.net/authorize",
+        &format!("https://example.net/{}", "a".repeat(4096)),
+    ] {
+        let server = with_login_page(Some(page)).await;
+        let (events, mut told) = unbounded_channel();
+        let login = by_browser(&paths, &server.url, &events);
+        let login = tokio::time::timeout(Duration::from_secs(20), login).await;
+        let Err(err) = login.unwrap_or_else(|_| panic!("it waits for {page}")) else {
+            panic!("it logged in with {page}");
+        };
+        assert_eq!(format!("{err:#}"), BAD_LOGIN_PAGE);
+        assert!(told.try_recv().is_err(), "{page} is opened");
+    }
+    remove(&paths);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_login_page_of_a_homeserver_on_plain_http_may_be_on_plain_http_as_well() {
+    let paths = temp_paths("page-opened");
+    for page in [
+        None,
+        Some("http://login.example.org/authorize"),
+        Some("https://account.example.org/authorize"),
+    ] {
+        let server = with_login_page(page).await;
+        let (events, mut told) = unbounded_channel();
+        let opened = tokio::select! {
+            _ = by_browser(&paths, &server.url, &events) => panic!("it ended by itself"),
+            opened = tokio::time::timeout(Duration::from_secs(20), told.recv()) => opened,
+        };
+        let Ok(Some(MatrixEvent::BrowserLoginUrl(opened))) = opened else {
+            panic!("no page is opened: {page:?}");
+        };
+        let page = page.map_or(format!("{}/oauth/authorize", server.url), str::to_owned);
+        assert!(opened.starts_with(&format!("{page}?")), "{opened}");
+    }
     remove(&paths);
 }

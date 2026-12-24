@@ -2494,6 +2494,12 @@ fn browser_metadata(redirect_uri: &Url) -> Result<Raw<ClientMetadata>> {
     }])
 }
 
+/// Said when the server names a page to log in on that is not opened.
+const BAD_LOGIN_PAGE: &str = "the login page this homeserver names is not a web address \
+     that is safe to open, so it was not opened";
+
+/// The login of `client` at `at`, up to its tokens. The page to approve it on is told to
+/// the app, which opens it, only if it is one to open ([`super::grant::approval_address`]).
 async fn run_oauth_login(
     client: &Client,
     at: LoginAt<'_>,
@@ -2528,7 +2534,11 @@ async fn run_oauth_login(
         .build()
         .await
         .map_err(|err| at.failed(&err, format!("could not start browser login: {err}")))?;
-    let _ = events.send(MatrixEvent::BrowserLoginUrl(authorization.url.to_string()));
+    // A homeserver on plain http may have its login page there as well.
+    let plain_http = client.homeserver().scheme() == "http";
+    let page = super::grant::approval_address(&authorization.url, plain_http)
+        .ok_or_else(|| anyhow!(BAD_LOGIN_PAGE))?;
+    let _ = events.send(MatrixEvent::BrowserLoginUrl(page));
 
     let query = redirect.await;
     let query = query.ok_or_else(|| anyhow!("the browser did not complete the login"))?;
