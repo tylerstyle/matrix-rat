@@ -341,8 +341,8 @@ impl App {
                 }
                 let share = popup.share_offered() && popup.share_past;
                 let busy = if share {
-                    "Sharing past messages, then inviting. This can take a while. Closed, it \
-                     goes on, and tells you if it has to ask."
+                    "Sharing past messages, then inviting. This can take a while. You can \
+                     close this: it goes on by itself, and tells you if it has to ask."
                 } else {
                     "Inviting…"
                 };
@@ -6001,7 +6001,7 @@ mod tests {
         assert!(!new_popup(&app).share_past);
     }
 
-    /// The popup says "closed, it goes on, and tells you if it has to ask".
+    /// The popup says that it goes on when closed, and tells if it has to ask.
     #[test]
     fn an_invitation_that_stops_after_its_popup_was_closed_is_told_until_it_was_read() {
         let said = format!("{ERIN} is not invited yet. Identity changed.");
