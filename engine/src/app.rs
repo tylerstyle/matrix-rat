@@ -11997,7 +11997,7 @@ mod tests {
 
     /// The user paused typing (rather than waiting for it), and the tick saw it.
     fn pause_typing(app: &mut App) {
-        app.verify.last_key = Instant::now().checked_sub(crate::verify::TYPING_PAUSE);
+        app.after_a_pause();
         app.on_tick();
     }
 
