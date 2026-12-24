@@ -171,7 +171,7 @@ async fn bob_invited_with_past_messages_reads_them_and_carol_invited_without_doe
             &ann.client,
             room_id.as_str(),
             &person.id,
-            "invite",
+            Asked::Invite,
             share,
             None,
             BUDGET,
@@ -341,6 +341,8 @@ impl Alice {
             request,
             room_id,
             user_id,
+            share: true,
+            despite: None,
         });
         self.answer(asked).await
     }
@@ -422,10 +424,17 @@ async fn bob_reset_his_identity(asks_to_join: bool) {
     }
     .unwrap_err();
     assert!(matches!(failed.doubt, Some(Doubt::Changed(_))));
+    let not_yet = if asks_to_join {
+        format!("{} is not let in yet.", bob.id)
+    } else {
+        "Not invited yet.".to_owned()
+    };
     assert_eq!(
         failed.text,
-        "Identity changed: ask them. Most people reset it themselves. Make sure before you share \
-         past messages. Not invited yet."
+        format!(
+            "Identity changed: ask them. Most people reset it themselves. Make sure before you \
+             share past messages. {not_yet}"
+        )
     );
     assert_eq!(alice.doubts(&bob).await, failed.doubt);
     assert!(bob.got_nothing(&alice.room_id).await);
@@ -477,14 +486,14 @@ async fn is_refused(ann: &Person, room: &Room, bob: &mut Person) {
     for (despite, text) in [
         (
             None,
-            "No longer verified. Verify them again, or withdraw the verification, to share \
-             past messages. Not invited yet.",
+            "No longer verified. Their identity or yours changed: verify them again, or withdraw \
+             the verification in their User info, to share past messages. Not invited yet.",
         ),
         (
             Some(&Doubt::NoLongerVerified),
-            "Not invited. Past messages could not be shared: your verification of this person \
-             no longer counts. Verify them again, withdraw the verification, or turn sharing \
-             off.",
+            "Not invited. Past messages could not be shared: their identity or yours changed \
+             since you verified them. Verify them again or withdraw the verification in their User \
+             info, or turn sharing off.",
         ),
     ] {
         let failed = invite_with_the_past(ann, room, bob, despite).await;
@@ -504,7 +513,7 @@ async fn invite_with_the_past(
         &ann.client,
         room_id,
         &bob.id,
-        "invite",
+        Asked::Invite,
         true,
         despite,
         BUDGET,
