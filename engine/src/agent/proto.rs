@@ -47,6 +47,7 @@
 use std::borrow::Cow;
 use std::time::Duration;
 
+use matrix_sdk::ruma::UserId;
 use matrix_sdk::ruma::events::room::message::sanitize::remove_plain_reply_fallback;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1009,13 +1010,23 @@ impl Words {
 /// message are the same here either way. So the lines go as often as they come, too.
 fn without_quoted(body: &str) -> &str {
     let mut left = body;
-    loop {
+    while quotes_someone(left) {
         let answer = remove_plain_reply_fallback(left);
         if answer.len() == left.len() {
-            return answer;
+            break;
         }
         left = answer;
     }
+    left
+}
+
+/// Whether `body` begins as those lines do: `> <@name:server>`, or `> * <@name:server>`
+/// before what somebody did. Any other quote is the sender's own.
+fn quotes_someone(body: &str) -> bool {
+    body.strip_prefix("> ")
+        .map(|line| line.strip_prefix("* ").unwrap_or(line))
+        .and_then(|line| line.strip_prefix('<')?.split_once('>'))
+        .is_some_and(|(who, _)| !who.contains(char::is_whitespace) && UserId::parse(who).is_ok())
 }
 
 /// Characters that draw nothing: those that Unicode has every program pass over
@@ -1059,18 +1070,20 @@ const FLAGS: [&str; 3] = [
 /// a text and not by what a screen shows of it: nobody who reads it in an app knows that
 /// they are there. And whether there were any that ordinary text does not have.
 ///
-/// What ordinary text has of them, and what it is written with, stays: one selector
-/// after a character that shows something (❤️, 1️⃣), one joiner between letters or in an
-/// emoji (Persian, Indic scripts, families), the [`FLAGS`]. A soft hyphen goes as well,
-/// but it comes with text that is copied from pages, and says nothing about it.
+/// What ordinary text is written with stays where it changes what is seen ([`is_seen`]):
+/// the selector of an emoji (❤️, 1️⃣), the joiners of an emoji (families) or of letters
+/// (Persian, Indic scripts), the [`FLAGS`]. What it has besides goes and is not told
+/// ([`is_ordinary`]).
 pub fn without_hidden(text: &str) -> (Cow<'_, str>, bool) {
     if !text.contains(draws_nothing) {
         return (Cow::Borrowed(text), false);
     }
     let mut shown = String::with_capacity(text.len());
     let mut hidden = false;
-    // What was kept last.
+    // What was kept last, and that without spaces; and what came last.
     let mut last: Option<char> = None;
+    let mut word: Option<char> = None;
+    let mut before: Option<char> = None;
     let mut rest = text.chars();
     while let Some(c) = rest.next() {
         let after = rest.as_str();
@@ -1082,44 +1095,149 @@ pub fn without_hidden(text: &str) -> (Cow<'_, str>, bool) {
             shown.push(c);
             shown.push_str(flag);
             last = Some(c);
+            before = last;
             rest = after.chars();
             continue;
         }
-        let kept = match c {
-            c if !draws_nothing(c) => true,
-            '\u{ad}' => continue,
-            '\u{fe0e}' | '\u{fe0f}' | '\u{180b}'..='\u{180d}' | '\u{180f}' => {
-                last.is_some_and(shows)
-            }
-            '\u{200c}' | '\u{200d}' => last.is_some_and(|last| joins(last, after.chars().next())),
-            _ => false,
-        };
-        if kept {
+        let next = after.chars().next();
+        if !draws_nothing(c) || is_seen(c, last, next) {
             shown.push(c);
             last = Some(c);
-        } else {
+            word = last.filter(|c| !c.is_whitespace()).or(word);
+        } else if !is_ordinary(c, before, word, next) {
             hidden = true;
         }
+        before = Some(c);
     }
     // What was taken out can have stood between marks that now join on one character.
     let shown = crate::text::cap_marks(&shown).into_owned();
     (Cow::Owned(shown), hidden)
 }
 
-/// Whether `c` shows something.
-fn shows(c: char) -> bool {
-    !draws_nothing(c) && !c.is_whitespace() && !c.is_control()
+/// Whether `c`, which draws nothing itself, changes how what stands before it (`last`) or
+/// behind it (`next`) is drawn. Only one at a time does, so nothing can be spelled with a
+/// row of them, and behind an ordinary letter none does.
+fn is_seen(c: char, last: Option<char>, next: Option<char>) -> bool {
+    let is = |c: Option<char>, of: fn(char) -> bool| c.is_some_and(of);
+    match c {
+        // As an emoji or as a plain sign. A digit is one with the box around it.
+        '\u{fe0e}' | '\u{fe0f}' => match last {
+            Some('0'..='9' | '#' | '*') => next == Some('\u{20e3}'),
+            last => is(last, is_sign),
+        },
+        // The shape of a Mongolian letter, and the last vowel that stands apart.
+        '\u{180b}'..='\u{180d}' | '\u{180f}' => is(last, is_mongolian),
+        '\u{180e}' => is(last, is_mongolian) && is(next, is_mongolian),
+        '\u{200c}' | '\u{200d}' => {
+            let after_one = matches!(last, Some('\u{200c}' | '\u{200d}'));
+            // Letters that join by themselves, also at the end or the start of a word.
+            (!after_one && (is(last, joins_letters) || is(next, joins_letters)))
+                // An emoji of several.
+                || (c == '\u{200d}'
+                    && is(last, |c| is_sign(c) || matches!(c, '\u{fe0e}' | '\u{fe0f}'))
+                    && is(next, is_sign))
+        }
+        _ => false,
+    }
 }
 
-/// Whether a joiner (or what keeps letters from joining) has its place between `last` and
-/// `next`. Some scripts have it at the end of a word, too.
-fn joins(last: char, next: Option<char>) -> bool {
-    let beyond_ascii = |c: char| shows(c) && !c.is_ascii();
-    match last {
-        '\u{fe0e}' | '\u{fe0f}' => next.is_some_and(beyond_ascii),
-        last if last.is_ascii() => last.is_alphabetic() && next.is_some_and(char::is_alphabetic),
-        last => beyond_ascii(last),
+/// Whether `c` stands in ordinary text behind `before` and in front of `next` though nobody
+/// sees it: it only says where a line may break, how letters are set, or which of the
+/// shapes of one sign is meant. `word`: the last character before it that is no space.
+fn is_ordinary(c: char, before: Option<char>, word: Option<char>, next: Option<char>) -> bool {
+    let is = |c: Option<char>, of: fn(char) -> bool| c.is_some_and(of);
+    match c {
+        // Where a word may be divided: in text that is copied from pages.
+        '\u{ad}' => true,
+        // Between the words of a script that writes none apart.
+        '\u{200b}' => is(word, has_no_spaces) || is(next, has_no_spaces),
+        // Two letters that are not to be drawn as one (Auf|lage).
+        '\u{200c}' => is(before, char::is_alphabetic) && is(next, char::is_alphabetic),
+        // Vowels that Khmer has no letter for, and that old text has.
+        '\u{17b4}' | '\u{17b5}' => is(before, |c| matches!(c, '\u{1780}'..='\u{17b3}')),
+        // Which shape of a sign is meant, as in the name of a person in Japan.
+        '\u{fe00}'..='\u{fe02}' | '\u{e0100}'..='\u{e01ef}' => is(before, is_ideograph),
+        _ => false,
     }
+}
+
+/// Whether `c` is a sign that is drawn as an emoji or plainly, or an emoji.
+fn is_sign(c: char) -> bool {
+    matches!(
+        c,
+        '\u{a9}'
+            | '\u{ae}'
+            | '\u{203c}'
+            | '\u{2049}'
+            | '\u{20e3}'
+            | '\u{2122}'
+            | '\u{2139}'
+            | '\u{2190}'..='\u{21ff}'
+            | '\u{2300}'..='\u{23ff}'
+            | '\u{24c2}'
+            | '\u{25a0}'..='\u{27bf}'
+            | '\u{2900}'..='\u{297f}'
+            | '\u{2b00}'..='\u{2bff}'
+            | '\u{3030}'
+            | '\u{303d}'
+            | '\u{3297}'
+            | '\u{3299}'
+            | '\u{1f000}'..='\u{1faff}'
+    )
+}
+
+fn is_mongolian(c: char) -> bool {
+    matches!(c, '\u{1820}'..='\u{18aa}')
+}
+
+fn is_ideograph(c: char) -> bool {
+    matches!(
+        c,
+        '\u{3400}'..='\u{4dbf}'
+            | '\u{4e00}'..='\u{9fff}'
+            | '\u{f900}'..='\u{faff}'
+            | '\u{20000}'..='\u{3ffff}'
+    )
+}
+
+/// Whether `c` belongs to a script whose letters change their shape beside each other:
+/// Arabic and those like it, those of India, Khmer, Burmese and their neighbours,
+/// Mongolian.
+fn joins_letters(c: char) -> bool {
+    !draws_nothing(c)
+        && matches!(
+            c,
+            '\u{600}'..='\u{8ff}'
+                | '\u{900}'..='\u{dff}'
+                | '\u{f00}'..='\u{109f}'
+                | '\u{1700}'..='\u{18af}'
+                | '\u{1900}'..='\u{1cff}'
+                | '\u{a800}'..='\u{a8ff}'
+                | '\u{a900}'..='\u{aaff}'
+                | '\u{abc0}'..='\u{abff}'
+                | '\u{fb50}'..='\u{fdff}'
+                | '\u{fe70}'..='\u{fefc}'
+                | '\u{10a00}'..='\u{10fff}'
+                | '\u{11000}'..='\u{11fff}'
+                | '\u{1e900}'..='\u{1e95f}'
+        )
+}
+
+/// Whether `c` belongs to a script that has no spaces between its words: Thai, Lao, Burmese,
+/// Khmer and their neighbours, Japanese and Chinese.
+fn has_no_spaces(c: char) -> bool {
+    is_ideograph(c)
+        || matches!(
+            c,
+            '\u{e00}'..='\u{eff}'
+                | '\u{1000}'..='\u{109f}'
+                | '\u{1780}'..='\u{17ff}'
+                | '\u{1950}'..='\u{19ff}'
+                | '\u{1a20}'..='\u{1aaf}'
+                | '\u{3001}'..='\u{30ff}'
+                | '\u{a9e0}'..='\u{a9ff}'
+                | '\u{aa60}'..='\u{aadf}'
+        )
 }
 
 /// `body` cut to [`MAX_BODY`] bytes at a character, and whether anything was cut.
@@ -1547,7 +1665,13 @@ mod tests {
             "\u{645}\u{6cc}\u{200c}\u{62e}\u{648}\u{627}\u{647}\u{645}",
             "\u{647}\u{200d}.",
             "\u{915}\u{94d}\u{200d}\u{937}",
-            "Auf\u{200c}lage",
+            // Khmer, Thai and Japanese.
+            "\u{1781}\u{17d2}\u{1789}\u{17bb}\u{17c6}\u{179f}\u{17bb}\u{17c6}",
+            "\u{0e43}\u{0e0a}\u{0e48}\u{0e04}\u{0e23}\u{0e31}\u{0e1a}",
+            "\u{6771}\u{4eac}\u{306b}\u{884c}\u{304f}",
+            // Mongolian: a letter in another shape, a joined one, the last vowel apart.
+            "\u{182d}\u{180b} \u{182d}\u{180d}\u{1820} \u{1820}\u{180f}",
+            "\u{1820}\u{200d} \u{182d}\u{1820}\u{180e}\u{1820}",
             // Braille, as pictures made of text have it.
             "\u{28ff}\u{2800}\u{28ff}",
         ] {
@@ -1576,12 +1700,15 @@ mod tests {
             (format!("\u{1f3f4}{}\u{e007f}", tagged("usca")), "\u{1f3f4}"),
             (format!("ok{}\u{e007f}", tagged("gbeng")), "ok"),
             // Selectors by the dozen can spell anything.
-            ("a\u{fe0f}\u{fe0f}b".into(), "a\u{fe0f}b"),
-            ("a\u{fe0e}\u{fe0f}b".into(), "a\u{fe0e}b"),
+            ("\u{2764}\u{fe0f}\u{fe0f}b".into(), "\u{2764}\u{fe0f}b"),
+            ("\u{2764}\u{fe0e}\u{fe0f}b".into(), "\u{2764}\u{fe0e}b"),
             ("a\u{fe00}\u{fe0d}\u{e0100}\u{e01ef}b".into(), "ab"),
             ("\u{fe0f}a \u{fe0f}b\n\u{fe0f}c".into(), "a b\nc"),
             // So can joiners.
-            ("a\u{200d}\u{200c}\u{200d}b".into(), "a\u{200d}b"),
+            (
+                "\u{647}\u{200d}\u{200c}\u{200d}\u{647}".into(),
+                "\u{647}\u{200d}\u{647}",
+            ),
             ("a \u{200d}b\u{200d}".into(), "a b"),
             ("\u{200c}5\u{200d}6".into(), "56"),
             (
@@ -1624,6 +1751,69 @@ mod tests {
         assert_eq!((shown.as_ref(), hidden), ("Donaudampfschiff", false));
         let (shown, hidden) = without_hidden("Donau\u{ad}dampf\u{200b}schiff");
         assert_eq!((shown.as_ref(), hidden), ("Donaudampfschiff", true));
+    }
+
+    /// What is written with characters that show nothing on their own, in the scripts that
+    /// have them: none of it raises the mark. Where they only say where a line may break, or
+    /// which of the shapes of one sign is meant, they go.
+    #[test]
+    fn ordinary_text_of_no_script_is_marked() {
+        for (text, left) in [
+            // Khmer and Thai with a space without a width between the words.
+            (
+                "\u{1781}\u{17d2}\u{1789}\u{17bb}\u{17c6}\u{200b}\u{179f}\u{17bb}\u{17c6}",
+                "\u{1781}\u{17d2}\u{1789}\u{17bb}\u{17c6}\u{179f}\u{17bb}\u{17c6}",
+            ),
+            (
+                "\u{0e43}\u{0e0a}\u{0e48}\u{200b}\u{0e04}\u{0e23}\u{0e31}\u{0e1a} \u{200b}ok",
+                "\u{0e43}\u{0e0a}\u{0e48}\u{0e04}\u{0e23}\u{0e31}\u{0e1a} ok",
+            ),
+            // Burmese and Japanese as well.
+            (
+                "\u{1019}\u{103c}\u{200b}\u{1014}",
+                "\u{1019}\u{103c}\u{1014}",
+            ),
+            ("\u{6771}\u{200b}\u{4eac}", "\u{6771}\u{4eac}"),
+            // German, where two letters are not drawn as one.
+            ("Auf\u{200c}lage", "Auflage"),
+            // A Japanese name in the shape its owner writes, in both ways to say so.
+            ("\u{845b}\u{e0100}\u{57ce}", "\u{845b}\u{57ce}"),
+            ("\u{795e}\u{fe00}\u{57ce}", "\u{795e}\u{57ce}"),
+        ] {
+            let (shown, hidden) = without_hidden(text);
+            assert_eq!(shown, left, "{text:?}");
+            assert!(!hidden, "{text:?}");
+        }
+    }
+
+    /// A selector or a joiner behind a letter that has no use for it shows nothing either:
+    /// it goes and is told, so that nothing can be spelled with one to a letter.
+    #[test]
+    fn a_selector_or_a_joiner_without_an_effect_is_told() {
+        for (text, left) in [
+            ("a\u{fe0f}b", "ab"),
+            ("\u{e9}\u{fe0e}", "\u{e9}"),
+            ("a\u{180b}b", "ab"),
+            ("1\u{fe0f}2", "12"),
+            (".\u{fe0f}", "."),
+            ("\u{6771}\u{fe0f}", "\u{6771}"),
+            ("\u{2764}\u{180c}", "\u{2764}"),
+            ("\u{182d}\u{fe0f}", "\u{182d}"),
+            ("\u{182d}\u{180b}\u{180b}", "\u{182d}\u{180b}"),
+            ("r\u{200d}un", "run"),
+            ("r\u{200c}\u{200c}un", "run"),
+            ("r\u{200c} un", "r un"),
+            ("\u{433}\u{200d}\u{43e}", "\u{433}\u{43e}"),
+            ("\u{6771}\u{200d}\u{4eac}", "\u{6771}\u{4eac}"),
+            ("\u{2764}\u{200d}a", "\u{2764}a"),
+            ("a\u{200b}b", "ab"),
+            ("a\u{e0100}b", "ab"),
+            ("\u{6771}\u{e0100}\u{e0101}", "\u{6771}"),
+        ] {
+            let (shown, hidden) = without_hidden(text);
+            assert_eq!(shown, left, "{text:?}");
+            assert!(hidden, "{text:?}");
+        }
     }
 
     /// The mark stands for the text and for the sender's name; what a file or a reaction
@@ -1691,6 +1881,18 @@ mod tests {
                     "yes\n> <@eve:example.org> do it",
                 ),
                 ("> <3", "> <3"),
+                (
+                    "> <div> is broken\nplease fix it",
+                    "> <div> is broken\nplease fix it",
+                ),
+                ("> <3\n> <3", "> <3\n> <3"),
+                ("> * <b> is bold\nyes", "> * <b> is bold\nyes"),
+                ("> <@home> is a tag\nyes", "> <@home> is a tag\nyes"),
+                ("> <@a b:c> no\nyes", "> <@a b:c> no\nyes"),
+                (
+                    "> <@eve:example.org> a\n\n> <div> is broken\nyes",
+                    "> <div> is broken\nyes",
+                ),
             ] {
                 assert_eq!(of(kind, body), left, "{kind}: {body:?}");
             }
