@@ -4385,6 +4385,10 @@ fn draw_addresses_subview(
     let room = inner.width as usize;
     let busy = info.busy.is_some();
     let Some(details) = &info.details else {
+        frame.render_widget(
+            Line::from(Span::styled("Loading…", theme.style(Role::Muted))),
+            row(inner, 0),
+        );
         return;
     };
     let entries = address_entries(details);
@@ -4740,6 +4744,10 @@ fn draw_permissions_subview(
     let room = inner.width as usize;
     let busy = info.busy.is_some();
     let Some(details) = &info.details else {
+        frame.render_widget(
+            Line::from(Span::styled("Loading…", theme.style(Role::Muted))),
+            row(inner, 0),
+        );
         return;
     };
     let live_err = if editable {
@@ -6588,6 +6596,36 @@ mod tests {
                 inner,
                 &format!("EncryptConfirm short {w}x{h} kb={key_bar}"),
             );
+        }
+    }
+
+    #[test]
+    fn addresses_and_permissions_subviews_show_loading_without_details() {
+        for subview in [
+            SettingSubview::Addresses {
+                input: crate::lineedit::LineEdit::new(),
+                focus: 0,
+                selected: 0,
+                confirm_delete: None,
+                error: None,
+                notice: None,
+            },
+            SettingSubview::Permissions {
+                draft: crate::matrix::RoomPermissions::default(),
+                selected: 0,
+                error: None,
+            },
+        ] {
+            let mut app = App::demo();
+            let mut info =
+                InfoPopup::new("!room:example.org", "Room", crate::model::RoomKind::Room);
+            info.setting_view = Some(subview);
+            app.modal = Some(Modal::RoomInfo(Box::new(info)));
+            let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
+            terminal
+                .draw(|frame| crate::ui::draw(frame, &mut app))
+                .unwrap();
+            assert!(format!("{}", terminal.backend()).contains("Loading…"));
         }
     }
 }

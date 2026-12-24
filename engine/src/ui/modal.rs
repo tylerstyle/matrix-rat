@@ -1224,25 +1224,6 @@ fn login_button(
     area.x + w + 2
 }
 
-/// "Log out" on the re-authenticate form, after its login button (which ends at `x`).
-fn logout_button(frame: &mut Frame, app: &mut App, buttons: Rect, x: u16, form: &LoginForm) {
-    let slice = Rect::new(
-        x,
-        buttons.y,
-        buttons.right().saturating_sub(x),
-        buttons.height,
-    );
-    login_button(
-        frame,
-        app,
-        slice,
-        " Log out ",
-        LoginForm::LOGOUT_BUTTON,
-        Action::LoginLogout,
-        form,
-    );
-}
-
 /// The label of "Try again" on the login screen of a start that could not open the
 /// saved session.
 const TRY_AGAIN: &str = " Try again ";
@@ -1350,10 +1331,27 @@ fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
     // Those that do not fit beside the others go on the lines under them (a narrow
     // window, or "Try again" first).
     let placed = super::devices::button_rows(&labels, inner_w);
+    let reauth_buttons: Option<[LoginBtn; 2]> = form.reauth.as_ref().map(|reauth| {
+        let primary = match reauth.kind {
+            ReauthKind::Password => LOG_IN,
+            ReauthKind::Browser => WITH_BROWSER,
+        };
+        [
+            primary,
+            (" Log out ", LoginForm::LOGOUT_BUTTON, Action::LoginLogout),
+        ]
+    });
+    let reauth_placed = reauth_buttons
+        .as_ref()
+        .map(|btns| super::devices::button_rows(&btns.map(|(label, ..)| label), inner_w));
+    let reauth_btn_rows = reauth_placed
+        .as_ref()
+        .and_then(|p| p.last().map(|(row, _)| *row + 1))
+        .unwrap_or(1);
     let msg_start_est: u16 = match &form.reauth {
-        Some(reauth) if matches!(reauth.kind, ReauthKind::Browser) => 7,
+        Some(reauth) if matches!(reauth.kind, ReauthKind::Browser) => 6 + reauth_btn_rows,
         _ if !form.offers_login() => 3,
-        Some(_) => 9,
+        Some(_) => 8 + reauth_btn_rows,
         // The first line under the buttons, with a gap above it where there is room.
         None => 9.max(8 + placed.last().map_or(0, |(row, _)| *row)),
     };
@@ -1452,7 +1450,7 @@ fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
             &form.homeserver,
         );
         fixed_field(frame, &app.theme, row(inner, 3), "Account", &reauth.user_id);
-        match reauth.kind {
+        let base_y = match reauth.kind {
             ReauthKind::Password => {
                 let pw_rect = row(inner, 5);
                 let (at, value_rect) = field(
@@ -1470,35 +1468,19 @@ fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
                     app.hits
                         .add(value_rect, HitId::Input(InputTarget::Login(2)));
                 }
-
-                let buttons = row(inner, 7);
-                let x = login_button(
-                    frame,
-                    app,
-                    buttons,
-                    " Log in ",
-                    LoginForm::PASSWORD_BUTTON,
-                    Action::LoginSubmit,
-                    form,
-                );
-                logout_button(frame, app, buttons, x, form);
-                9
-            }
-            ReauthKind::Browser => {
-                let buttons = row(inner, 5);
-                let x = login_button(
-                    frame,
-                    app,
-                    buttons,
-                    " Log in with browser ",
-                    LoginForm::BROWSER_BUTTON,
-                    Action::LoginBrowser,
-                    form,
-                );
-                logout_button(frame, app, buttons, x, form);
                 7
             }
+            ReauthKind::Browser => 5,
+        };
+        if let Some((btns, reauth_placed)) = reauth_buttons.zip(reauth_placed) {
+            for ((label, slot, action), (at, x)) in btns.into_iter().zip(reauth_placed) {
+                let line = row(inner, base_y + at);
+                let x = line.x.saturating_add(x);
+                let slice = Rect::new(x, line.y, line.right().saturating_sub(x), line.height);
+                login_button(frame, app, slice, label, slot, action, form);
+            }
         }
+        base_y + reauth_btn_rows + 1
     } else if !form.offers_login() {
         // A newer matrix-rat's profile: trying again is all there is.
         login_button(
@@ -3307,5 +3289,42 @@ mod tests {
             (" Enter close ".to_owned(), None)
         );
         assert_eq!(popup_footer("", 40), ("  ".to_owned(), None));
+    }
+
+    #[test]
+    fn narrow_browser_reauth_wraps_login_and_logout_buttons() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut app = App::demo();
+        let target = crate::matrix::ReauthTarget {
+            homeserver: "https://example.org".into(),
+            user_id: "@alice:example.org".into(),
+            device_id: "DEV1".into(),
+            kind: ReauthKind::Browser,
+            client_id: None,
+        };
+        app.modal = Some(Modal::Login(LoginForm::reauth(
+            target,
+            "Session expired. Sign in again.".into(),
+        )));
+        let mut terminal = Terminal::new(TestBackend::new(36, 23)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let login_rect = app
+            .hits
+            .last_rect_of(HitId::Do(Action::LoginBrowser))
+            .unwrap();
+        let logout_rect = app
+            .hits
+            .last_rect_of(HitId::Do(Action::LoginLogout))
+            .unwrap();
+        let text_at =
+            |r: Rect| -> String { (r.x..r.right()).map(|x| buf[(x, r.y)].symbol()).collect() };
+        assert_eq!(text_at(login_rect), " Log in with browser ");
+        assert_eq!(text_at(logout_rect), " Log out ");
+        assert_ne!(login_rect.y, logout_rect.y);
     }
 }

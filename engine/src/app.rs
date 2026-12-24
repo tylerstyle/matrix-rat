@@ -9465,6 +9465,17 @@ impl App {
                     && popup.editing.is_none()
                 {
                     popup.filter.place_at(rel_col, false);
+                    // Keep the Members filter header in view if the viewport shrinks
+                    // (e.g. a phone soft keyboard opening after tapping the filter).
+                    if !matches!(popup.current(), Some(crate::manage::InfoRow::Member(_)))
+                        && let Some(first) = popup
+                            .rows()
+                            .iter()
+                            .position(|r| matches!(r, crate::manage::InfoRow::Member(_)))
+                    {
+                        popup.selected = first;
+                        popup.reveal = true;
+                    }
                 }
             }
             InputTarget::BanReason => match &mut self.modal {
