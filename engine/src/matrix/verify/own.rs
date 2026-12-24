@@ -29,13 +29,13 @@ use matrix_sdk_base::crypto::{
 use serde_json::{Value, json};
 
 use super::{
-    Answer, DeviceTrust, Identity, IdentityChecks, NoSignature, Security, THIS_DEVICE_FIRST,
-    Target, Verifier, VerifyCmd, VerifyStage, VerifyUpdate, no_signature, own_identity_verified,
-    security,
+    Answer, DeviceTrust, Identity, IdentityChecks, NoSignature, Security, SetUpOutcome,
+    THIS_DEVICE_FIRST, Target, Verifier, VerifyCmd, VerifyStage, VerifyUpdate, no_signature,
+    own_identity_verified, security, set_up_cross_signing,
 };
 use crate::identity::Warning;
 use crate::matrix::crypto_handle::tests::{
-    FLOW, Side, Two, client_at, ours_at, room, them, them_on, up_to_the_emoji_with,
+    FLOW, Side, Two, client_at, ours_at, room, session, them, them_on, up_to_the_emoji_with,
 };
 use crate::matrix::identity::{
     Identities, IdentityCmd, IdentityEvent, OWN_REPLACED, Watch as IdentityWatch,
@@ -43,7 +43,7 @@ use crate::matrix::identity::{
 use crate::matrix::invite::tests::encryption;
 use crate::matrix::people::{UserVerifyStatus, lookup_verify_status};
 use crate::matrix::spaces::fake::{self, Reply};
-use crate::matrix::{MatrixEvent, MatrixEventRx, Recovered, recovery};
+use crate::matrix::{MatrixEvent, MatrixEventRx, Recovered, RecoveryOutcome, recovery};
 
 fn me() -> &'static UserId {
     user_id!("@me:localhost")
@@ -59,6 +59,8 @@ struct Home {
     devices: serde_json::Map<String, Value>,
     /// `master_keys` and so on, each with the key itself.
     identity: serde_json::Map<String, Value>,
+    /// It takes no identity without the account's password.
+    wants_password: bool,
     /// The account data, by its type.
     data: serde_json::Map<String, Value>,
     /// The keys of the other person, as the server answers with them.
@@ -139,6 +141,12 @@ impl Home {
                 self.devices.insert(OURS.to_owned(), keys.clone());
             }
             json!({ "one_time_key_counts": { "signed_curve25519": 50 } })
+        } else if path.ends_with("/keys/device_signing/upload") {
+            let mut keys = body();
+            for kind in ["master_key", "self_signing_key", "user_signing_key"] {
+                self.identity.insert(format!("{kind}s"), keys[kind].take());
+            }
+            json!({})
         } else if path.ends_with("/signatures/upload") {
             self.sign(&body());
             self.sign_them(&body());
@@ -171,6 +179,17 @@ async fn serving(home: &Arc<Mutex<Home>>) -> fake::Server {
         Box::new(move |request| {
             let mut home = home.lock().unwrap();
             let path = request.path.as_str();
+            if path.ends_with("/keys/device_signing/upload")
+                && home.wants_password
+                && !request.body.contains(PASSWORD)
+            {
+                let ways = json!({
+                    "flows": [{ "stages": ["m.login.password"] }],
+                    "params": {},
+                    "session": "uia-session",
+                });
+                return Some(Reply::Status(401, ways.to_string()));
+            }
             let kept = path.split_once("/account_data/").map(|(_, kind)| kind);
             if request.method == "GET"
                 && let Some(content) = kept.and_then(|kind| home.data.get(kind))
@@ -186,6 +205,8 @@ async fn serving(home: &Arc<Mutex<Home>>) -> fake::Server {
     )
     .await
 }
+
+const PASSWORD: &str = "the password";
 
 /// The chat with the other person, and who that is.
 fn room_with() -> (&'static RoomId, &'static UserId) {
@@ -1135,4 +1156,121 @@ async fn a_person_on_a_device_that_is_not_verified_itself_is_not_verified_by_it(
         "You both confirmed, but the device @them:localhost used is not verified itself, so \
          they do not count as verified. Once they have verified it, verify each other again."
     );
+}
+
+/// A folder that goes with the test.
+struct Folder(std::path::PathBuf);
+
+impl Folder {
+    fn new(name: &str) -> Self {
+        let name = format!("matrix-rat-test-{name}-{}", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A client whose stores are in `dir`: the next one there goes on with what this one had.
+/// `known`: the server knows the device itself already, before anything is set up.
+async fn kept_in(dir: &std::path::Path, server: &str, known: bool) -> Client {
+    let client = Client::builder()
+        .homeserver_url(server)
+        .sqlite_store(dir, None)
+        .request_config(matrix_sdk::config::RequestConfig::new().disable_retry())
+        .build()
+        .await
+        .unwrap();
+    client
+        .restore_session(session(me(), device_id!("OURS")))
+        .await
+        .unwrap();
+    if known {
+        client.sync_once(SyncSettings::default()).await.unwrap();
+    }
+    client
+}
+
+/// How this device stands as it starts, the account's keys just fetched.
+async fn stands(client: &Client) -> (Identity, DeviceTrust, bool) {
+    let keys = client.encryption();
+    keys.request_user_identity(me()).await.unwrap();
+    let now = security(client, me(), &mut IdentityChecks::default()).await;
+    (now.identity, now.device, now.replaced)
+}
+
+/// Sets encryption up here, from the one place or the other: whether it stopped for the
+/// password.
+async fn sets_up(client: &Client, with_recovery: bool, password: Option<&str>) -> bool {
+    if with_recovery {
+        let password = password.map(|password| password.to_owned().into());
+        let outcome = recovery::set_up(client, password).await;
+        matches!(outcome, RecoveryOutcome::NeedsPassword { .. })
+    } else {
+        let password = password.map(|password| password.to_owned().into());
+        let outcome = set_up_cross_signing(client, password).await;
+        matches!(outcome, SetUpOutcome::NeedsPassword { .. })
+    }
+}
+
+/// An identity was made here, and the server did not take it; then another app made the
+/// account's. That one replaces nothing: no device ever had the first. This also holds when
+/// matrix-rat was closed in between.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_identity_that_never_got_out_was_not_replaced() {
+    for (with_recovery, known) in [(false, true), (true, true), (false, false)] {
+        let home = Arc::new(Mutex::new(Home::default()));
+        home.lock().unwrap().wants_password = true;
+        let server = serving(&home).await;
+        let dir = Folder::new("never-out");
+        let client = kept_in(&dir.0, &server.url, known).await;
+        assert!(sets_up(&client, with_recovery, None).await);
+        // Asked again, it is not said to be done.
+        assert!(sets_up(&client, with_recovery, None).await);
+        let not_there = (Identity::Missing, DeviceTrust::Unverified, false);
+        assert_eq!(stands(&client).await, not_there, "device known: {known}");
+        drop(client);
+
+        let other = OlmMachine::new(me(), device_id!("OTHER")).await;
+        makes_the_identity(&other, &home).await;
+        let client = kept_in(&dir.0, &server.url, true).await;
+        let not_verified = (Identity::Present, DeviceTrust::Unverified, false);
+        assert_eq!(stands(&client).await, not_verified);
+        assert_eq!(stands(&client).await, not_verified);
+
+        // That is once: the one there is now is verified, and then replaced.
+        let own = client.encryption().get_user_identity(me()).await;
+        own.unwrap().unwrap().verify().await.unwrap();
+        let third = OlmMachine::new(me(), device_id!("THIRD")).await;
+        makes_the_identity(&third, &home).await;
+        let (_, _, replaced) = stands(&client).await;
+        assert!(replaced, "with recovery: {with_recovery}");
+    }
+}
+
+/// The server took it in the end: from then on it is the account's, and its replacement is one.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_identity_that_got_out_with_the_password_counts() {
+    for with_recovery in [false, true] {
+        let home = Arc::new(Mutex::new(Home::default()));
+        home.lock().unwrap().wants_password = true;
+        let server = serving(&home).await;
+        let dir = Folder::new("out-after-all");
+        let client = kept_in(&dir.0, &server.url, true).await;
+        assert!(sets_up(&client, with_recovery, None).await);
+        assert!(!sets_up(&client, with_recovery, Some(PASSWORD)).await);
+        drop(client);
+
+        let other = OlmMachine::new(me(), device_id!("OTHER")).await;
+        makes_the_identity(&other, &home).await;
+        let client = kept_in(&dir.0, &server.url, true).await;
+        let (_, _, replaced) = stands(&client).await;
+        assert!(replaced, "with recovery: {with_recovery}");
+    }
 }

@@ -38,7 +38,7 @@ use matrix_sdk_base::crypto::vodozemac::{Ed25519PublicKey, Ed25519SecretKey};
 use zeroize::Zeroizing;
 
 use super::devices::password_offered;
-use super::verify::{identity_published, own_identity_verified};
+use super::verify::{identity_is_out, identity_published, making_identity, own_identity_verified};
 use crate::rt;
 
 // ----- what the UI sees ---------------------------------------------------------------
@@ -234,9 +234,13 @@ async fn publish_identity(
         Ok(false) => {}
         Err(err) => return Err(failed(SET_UP_FAILED, &err)),
     }
+    making_identity(client).await;
     // Servers that follow MSC3967 take the first identity without a password.
     let err = match encryption.bootstrap_cross_signing(None).await {
-        Ok(()) => return Ok(()),
+        Ok(()) => {
+            identity_is_out(client).await;
+            return Ok(());
+        }
         Err(err) => err,
     };
     let Some(info) = err.as_uiaa_response() else {
@@ -262,7 +266,10 @@ async fn publish_identity(
         .bootstrap_cross_signing(Some(AuthData::Password(auth)))
         .await
     {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            identity_is_out(client).await;
+            Ok(())
+        }
         Err(err)
             if err.as_uiaa_response().is_some()
                 || matches!(err.client_api_error_kind(), Some(ErrorKind::Forbidden)) =>

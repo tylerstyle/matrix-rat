@@ -104,7 +104,10 @@ pub struct Security {
     pub identity: Identity,
     /// The account's identity is another one than this device had verified, and that was
     /// not verified since: it was reset, by the user or by somebody else. Never on a device
-    /// that has not verified any yet.
+    /// that has not verified any yet, nor where the one before was made here and is not known
+    /// to have reached the server ([`UNPUBLISHED`]). A store that an earlier matrix-rat left
+    /// in that state has no such note: there, another app may have made the first identity
+    /// the account ever had.
     pub replaced: bool,
     /// This device holds the private self-signing and user-signing keys, so it can
     /// verify others. (The master key is not needed for that.)
@@ -1315,15 +1318,30 @@ pub(super) async fn set_up_cross_signing(
         tracing::warn!(why = %crate::logsafe::kind(&err), "could not set up cross-signing");
         SetUpOutcome::Failed(format!("Could not set up encryption: {err}"))
     };
+    // The one that was made here before and did not get out is still to be uploaded, unless
+    // the account has another by now.
+    let marked = identity_unpublished(client).await;
+    let again = marked
+        && match client.user_id() {
+            Some(user_id) => !matches!(identity_published(client, user_id).await, Ok(true)),
+            None => false,
+        };
+    making_identity(client).await;
     let first = match &password {
-        None => encryption.bootstrap_cross_signing_if_needed(None).await,
+        None if !again => encryption.bootstrap_cross_signing_if_needed(None).await,
         // An attempt before created the keys here already; upload those, and get the
         // server's session for the password along the way.
-        Some(_) => encryption.bootstrap_cross_signing(None).await,
+        _ => encryption.bootstrap_cross_signing(None).await,
     };
     let err = match first {
         Ok(()) => {
             refresh_own_keys(client).await;
+            if password.is_none() && marked && !again {
+                // Nothing was uploaded: there is one already, and maybe not the one made here.
+                identity_signed_here(client).await;
+            } else {
+                identity_is_out(client).await;
+            }
             return SetUpOutcome::Done;
         }
         Err(err) => err,
@@ -1347,6 +1365,7 @@ pub(super) async fn set_up_cross_signing(
     {
         Ok(()) => {
             refresh_own_keys(client).await;
+            identity_is_out(client).await;
             SetUpOutcome::Done
         }
         Err(err) if err.as_uiaa_response().is_some() => {
@@ -1354,6 +1373,54 @@ pub(super) async fn set_up_cross_signing(
         }
         Err(err) => failed(err),
     }
+}
+
+/// Remembered in the SDK's store of this login from before the account's identity is made here
+/// until the server is known to have it. The SDK keeps an identity it made as one that is verified
+/// even when the server did not take it (it wanted a password, and matrix-rat was closed). If
+/// another one comes then, nothing was replaced: no device ever had the first.
+const UNPUBLISHED: &[u8] = b"matrix-rat.identity-unpublished";
+
+/// An identity is about to be made for the account, unless the store has one.
+pub(super) async fn making_identity(client: &Client) {
+    let Some(own) = client.user_id() else {
+        return;
+    };
+    if !matches!(client.encryption().get_user_identity(own).await, Ok(None)) {
+        return;
+    }
+    let store = client.state_store();
+    if let Err(err) = store.set_custom_value(UNPUBLISHED, vec![1]).await {
+        tracing::warn!(why = %crate::logsafe::kind(&err), "could not mark the identity as not published yet");
+    }
+}
+
+/// The mark goes if the account's identity is known to be the one made here, since it has
+/// signed this device.
+async fn identity_signed_here(client: &Client) {
+    let signed = matches!(
+        client.encryption().get_own_device().await,
+        Ok(Some(device)) if device.is_cross_signed_by_owner()
+    );
+    if signed && own_identity_verified(client).await == Some(true) {
+        identity_is_out(client).await;
+    }
+}
+
+/// The server has the identity that was made here.
+pub(super) async fn identity_is_out(client: &Client) {
+    if !identity_unpublished(client).await {
+        return;
+    }
+    if let Err(err) = client.state_store().remove_custom_value(UNPUBLISHED).await {
+        tracing::warn!(why = %crate::logsafe::kind(&err), "could not mark the identity as published");
+    }
+}
+
+/// Whether the identity that was made here is not known to have reached the server.
+async fn identity_unpublished(client: &Client) -> bool {
+    let mark = client.state_store().get_custom_value(UNPUBLISHED).await;
+    matches!(mark, Ok(Some(_)))
 }
 
 /// Fetches this account's devices and identity from the server now. New signatures on
@@ -2528,6 +2595,9 @@ struct IdentityChecks {
     confirmed_missing: bool,
     /// The identity this device created is on the server.
     published: bool,
+    /// This device is verified, and whatever was made here is not marked as
+    /// [`UNPUBLISHED`] any more.
+    out: bool,
 }
 
 /// Whether the server has the account's cross-signing identity. Asked directly, because
@@ -2545,15 +2615,27 @@ pub(super) async fn identity_published(
 }
 
 /// Whether the account's identity took the place of one this device had verified
-/// ([`Security::replaced`]). `false` while the store does not say.
+/// ([`Security::replaced`]). `false` while the store does not say. Was the one before made
+/// here and never published, it is forgotten: the account's is then one like any other that is
+/// not verified yet.
 pub(super) async fn own_identity_replaced(client: &Client) -> bool {
     let Some(own) = client.user_id() else {
         return false;
     };
-    matches!(
-        client.encryption().get_user_identity(own).await,
-        Ok(Some(own)) if own.has_verification_violation()
-    )
+    let own = match client.encryption().get_user_identity(own).await {
+        Ok(Some(own)) if own.has_verification_violation() => own,
+        _ => return false,
+    };
+    if !identity_unpublished(client).await {
+        return true;
+    }
+    match own.withdraw_verification().await {
+        Ok(()) => identity_is_out(client).await,
+        Err(err) => {
+            tracing::warn!(why = %crate::logsafe::kind(&err), "could not forget an identity that was never published");
+        }
+    }
+    false
 }
 
 /// How this device stands, now that the account's identity has signed it: that counts once
@@ -2576,6 +2658,27 @@ async fn security(client: &Client, user_id: &UserId, checks: &mut IdentityChecks
             VerificationState::Unverified => DeviceTrust::Unverified,
             VerificationState::Unknown => DeviceTrust::Unknown,
         },
+    };
+    let device = match device {
+        DeviceTrust::Verified if !checks.out && identity_unpublished(client).await => {
+            // Signed by an identity made here, which the server may have refused all the same:
+            // the keys of a device that was not known there yet go up on their own.
+            match identity_published(client, user_id).await {
+                Ok(true) => {
+                    identity_is_out(client).await;
+                    checks.out = true;
+                    device
+                }
+                Ok(false) => DeviceTrust::Unverified,
+                // Offline: believe the store.
+                Err(_) => device,
+            }
+        }
+        DeviceTrust::Verified => {
+            checks.out = true;
+            device
+        }
+        DeviceTrust::Unverified | DeviceTrust::Unknown => device,
     };
     let cross_signing = client.encryption().cross_signing_status().await;
     let signing_keys = cross_signing

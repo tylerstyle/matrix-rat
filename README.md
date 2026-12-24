@@ -1400,7 +1400,10 @@ There is no command that lists or removes profiles; a profile is its two folders
   verified. If you neither reset it nor set up encryption in another app, someone else may have
   access to your account: look at your sessions and change your password before you verify
   anything. If it was you, verify this device again: with a device that is verified, or with your
-  new recovery key. It never shows on a device that has not been verified yet.
+  new recovery key. It does not show on a device that has not been verified yet, with one
+  exception: encryption was being set up here with matrix-rat 1.9.0 or older, that was broken off
+  (at the password, say), and then another app set it up. There, too, it goes once this device is
+  verified.
 - **"⚠ keys missing — fix"** in the status line: this device is verified, but it did not
   get your signing keys, so it cannot verify your other devices or other people, and
   older encrypted messages may stay locked. That can happen, rarely, when the new device
