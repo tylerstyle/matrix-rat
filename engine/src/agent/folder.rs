@@ -36,10 +36,21 @@ impl std::fmt::Debug for OpenFolder {
     }
 }
 
+/// Whether a folder that belongs to `owner` is as good as the user's own (`me`): root can
+/// do everything anyway.
+fn trusted_owner(owner: u32, me: u32) -> bool {
+    owner == me || owner == 0
+}
+
 impl OpenFolder {
     /// Opens the folder `path`, which has to be there: none is made. The answer for the
     /// user names no path but says what is wrong with it.
     pub fn open(path: &Path) -> Result<Self, String> {
+        Self::open_as(path, super::socket::own_uid())
+    }
+
+    /// The same for the user `me`.
+    fn open_as(path: &Path, me: u32) -> Result<Self, String> {
         let real = std::fs::canonicalize(path)
             .map_err(|err| format!("the folder cannot be used: {}", err.kind()))?;
         // Its path is told to an agent, in JSON.
@@ -57,6 +68,13 @@ impl OpenFolder {
         let about = open
             .metadata()
             .map_err(|err| format!("the folder cannot be used: {}", err.kind()))?;
+        // Its owner can put another file in the place of any that is in it, whatever its
+        // mode says.
+        if !trusted_owner(about.uid(), me) {
+            return Err(
+                "the folder cannot be used: it belongs to another user of this machine".to_owned(),
+            );
+        }
         // Whoever may put files there may also change which file a name leads to, unless
         // the folder is one like /tmp, where only its owner may.
         if about.mode() & 0o002 != 0 && about.mode() & 0o1000 == 0 {
@@ -206,4 +224,31 @@ fn open_at(folder: RawFd, name: &CString, flags: libc::c_int) -> IoResult<File> 
     }
     // SAFETY: just opened, and nobody else has it.
     Ok(unsafe { File::from_raw_fd(file) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::testing::Dir;
+
+    /// Whoever a folder belongs to decides what is in it: nobody else's is used, also one
+    /// that only its owner can write into. The answer says why, and names nobody.
+    #[test]
+    fn a_folder_of_another_user_is_refused() {
+        let dir = Dir::new("folder-owner");
+        let path = dir.path().join("shared");
+        std::fs::create_dir(&path).unwrap();
+        // (Where the tests run as root, whose folders are fine for everyone.)
+        if super::super::socket::own_uid() == 0 {
+            std::os::unix::fs::chown(&path, Some(4242), None).unwrap();
+        }
+        let owner = std::fs::metadata(&path).unwrap().uid();
+        assert!(OpenFolder::open_as(&path, owner).is_ok());
+        let refused = OpenFolder::open_as(&path, owner + 1).unwrap_err();
+        assert_eq!(
+            refused,
+            "the folder cannot be used: it belongs to another user of this machine"
+        );
+        assert!(trusted_owner(0, owner) && !trusted_owner(owner, 0));
+    }
 }
