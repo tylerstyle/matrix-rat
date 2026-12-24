@@ -161,7 +161,7 @@ used it.
 - **Not yet:** calls.
 - **Limits for GIFs:** on phones up to 4 MiB each, in desktop browsers 10 MiB, in the terminal
   20 MiB. In terminals such as WezTerm, and inside tmux, zellij or screen, they stand still.
-- **Size of the browser app:** the first visit loads 5.17 MiB (4.91 MiB with 1.8.0), or 7.38 MiB
+- **Size of the browser app:** the first visit loads 5.18 MiB (4.91 MiB with 1.8.0), or 7.38 MiB
   from a server that compresses on the fly (6.97 MiB). Later visits start from the browser's
   cache.
 - **Testing:** 4,152 unit tests, 122 tests against a real homeserver (all of them on Continuwuity
