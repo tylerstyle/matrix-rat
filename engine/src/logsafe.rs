@@ -38,6 +38,10 @@ pub enum Why {
 /// For a timeout of our own, which is not an error value.
 pub const TIMED_OUT: Why = Why::Word("timed out");
 
+/// A client that uses https alone was led to plain http by the server, and did not go
+/// there.
+pub const PLAIN_HTTP: Why = Why::Network("the server points to an unencrypted address");
+
 /// When nothing in the error is known.
 const OTHER: Why = Why::Word("other");
 
@@ -186,6 +190,10 @@ fn recognise(err: &(dyn Error + 'static)) -> Option<Why> {
     }
     if find::<crate::rt::Elapsed>(err).is_some() {
         return Some(TIMED_OUT);
+    }
+    #[cfg(not(target_family = "wasm"))]
+    if find::<crate::matrix::PlainHttp>(err).is_some() {
+        return Some(PLAIN_HTTP);
     }
     // D-Bus, file watches and the keyring are the terminal's alone.
     #[cfg(not(target_family = "wasm"))]
@@ -399,8 +407,24 @@ fn answer(err: &ServerError) -> Why {
     }
 }
 
+/// Whether `err` is a request that was not sent as it would have gone over plain http, or
+/// one that an answer sent on to there.
+fn led_to_plain_http(err: &matrix_sdk::reqwest::Error) -> bool {
+    let not_sent = |err: &matrix_sdk::reqwest::Error| {
+        err.is_builder() && err.url().is_some_and(|url| url.scheme() == "http")
+    };
+    not_sent(err)
+        || err
+            .source()
+            .and_then(|cause| cause.downcast_ref())
+            .is_some_and(not_sent)
+}
+
 /// The text of a connection error names the address it was for.
 fn network(err: &matrix_sdk::reqwest::Error) -> Why {
+    if led_to_plain_http(err) {
+        return PLAIN_HTTP;
+    }
     if let Some(status) = err.status() {
         return Why::Http {
             status: status.as_u16(),
