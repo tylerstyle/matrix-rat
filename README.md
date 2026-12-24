@@ -239,10 +239,11 @@ stay unreadable). The login screen says so under the address, unless the server 
 machine, and lets you go on; so does the form that logs an expired session in again. The
 browser app reaches only `https://` servers and says that.
 
-Without `http://` typed, everything goes over `https://`. If your server's own settings, or
-one of its answers, lead to an address on `http://`, the login stops, says so and sends nothing
-there; to log in there all the same, type that address yourself. A session that was saved with
-an `https://` address keeps to that as well, and one saved with `http://` goes on as it is.
+Without `http://` typed, everything goes over `https://`: nothing is sent to an address on
+`http://` that you did not type, even if your server's own settings or one of its answers lead
+there. If your server cannot be reached any other way, the login stops and says so; to log in
+at that address all the same, type it yourself. A session that was saved with an `https://`
+address keeps to that as well, and one saved with `http://` goes on as it is.
 
 **Log in with a QR code** (the terminal app; the browser app does not have it yet): enter
 your homeserver and choose it, and matrix-rat shows a QR code. Scan it with a device that

@@ -331,24 +331,28 @@ impl std::error::Error for PlainHttp {}
 /// memory so failed attempts or mismatched re-auths never touch `<data>/store`.
 ///
 /// Unless the address is on plain http itself ([`https_only`]), the client is at one on
-/// https and sends nothing over plain http; [`PlainHttp`] where the server leads there.
-/// It stays at that address: one that comes with the answer to a login is not taken.
+/// https and sends nothing over plain http. Where the server's settings name such an
+/// address, the login is made at the one it was given, if that is a homeserver itself;
+/// [`PlainHttp`] if not. It stays there: an address that comes with the answer to a login
+/// is not taken.
 async fn discover_memory_client(at: LoginAt<'_>) -> Result<Client> {
+    discover_within(at, super::requests::STEP).await
+}
+
+/// `at_itself`: how long the address itself is asked whether it is a homeserver, after its
+/// settings have named another.
+async fn discover_within(at: LoginAt<'_>, at_itself: Duration) -> Result<Client> {
     let homeserver = at.address();
     let https_only = https_only(homeserver);
-    let mut builder = Client::builder()
-        .server_name_or_homeserver_url(homeserver)
-        .respect_login_well_known(false)
-        .request_config(super::requests::config())
-        .with_encryption_settings(encryption_settings())
-        .with_threading_support(super::threads::SUPPORT)
-        .handle_refresh_tokens();
-    if https_only {
-        let http = http_client(true).build();
-        builder = builder.http_client(http.context("could not set up https")?);
-    }
-    let client = match builder.build().await {
-        Ok(client) => client,
+    let http = https_only
+        .then(|| http_client(true).build())
+        .transpose()
+        .context("could not set up https")?;
+    let on_https = |client: &Client| client.homeserver().scheme() == "https";
+    let named = match memory_client(homeserver, http.clone(), true).await {
+        Ok(client) if !https_only || on_https(&client) => return Ok(client),
+        Ok(client) => client.homeserver(),
+        // Its settings could not be had; the SDK has asked the address itself then.
         Err(err) if crate::logsafe::kind(&err) == crate::logsafe::PLAIN_HTTP => {
             return Err(at.plain_http(None).into());
         }
@@ -356,11 +360,32 @@ async fn discover_memory_client(at: LoginAt<'_>) -> Result<Client> {
             return Err(err).with_context(|| format!("could not reach homeserver {homeserver:?}"));
         }
     };
-    let found = client.homeserver();
-    if https_only && found.scheme() != "https" {
-        return Err(at.plain_http(Some(&found)).into());
+    match crate::rt::timeout(at_itself, memory_client(homeserver, http, false)).await {
+        Ok(Ok(client)) if on_https(&client) => Ok(client),
+        _ => Err(at.plain_http(Some(&named)).into()),
     }
-    Ok(client)
+}
+
+/// A client in memory for the server at `homeserver`: the one its settings name with
+/// `settings`, else that very address. `http` sends its requests, if it is not the SDK's
+/// own that does.
+async fn memory_client(
+    homeserver: &str,
+    http: Option<reqwest::Client>,
+    settings: bool,
+) -> std::result::Result<Client, matrix_sdk::ClientBuildError> {
+    let mut builder = Client::builder()
+        .server_name_or_homeserver_url(homeserver)
+        .disable_well_known_lookup(!settings)
+        .respect_login_well_known(false)
+        .request_config(super::requests::config())
+        .with_encryption_settings(encryption_settings())
+        .with_threading_support(super::threads::SUPPORT)
+        .handle_refresh_tokens();
+    if let Some(http) = http {
+        builder = builder.http_client(http);
+    }
+    builder.build().await
 }
 
 /// Maximum SQLite connections per store (`state`, `event_cache`, `media`, `crypto`).

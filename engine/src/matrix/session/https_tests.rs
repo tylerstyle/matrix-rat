@@ -16,6 +16,8 @@ use crate::matrix::spaces::fake::{self, Reply, Request};
 const WELL_KNOWN: &str = "/.well-known/matrix/client";
 const LOGIN: &str = "/_matrix/client/v3/login";
 const REFRESH: &str = "/_matrix/client/v3/refresh";
+const VERSIONS: &str = "/_matrix/client/versions";
+const WHOAMI: &str = "/_matrix/client/v3/account/whoami";
 const PASSWORD: &str = "alicepass";
 
 fn options() -> WorkerOptions {
@@ -56,11 +58,19 @@ fn names(homeserver: &str) -> Reply {
     Reply::Json(json!({ "m.homeserver": { "base_url": homeserver } }).to_string())
 }
 
-/// An https address whose settings name `homeserver`.
-async fn https_naming(homeserver: &str) -> (fake::Server, Front) {
+/// An https address whose settings name `homeserver`, and which has `itself` to say to
+/// whether it is one as well.
+async fn https_naming(
+    homeserver: &str,
+    itself: impl Fn() -> Option<Reply> + Send + Sync + 'static,
+) -> (fake::Server, Front) {
     let homeserver = homeserver.to_owned();
-    let server =
-        server(move |request| (request.path == WELL_KNOWN).then(|| names(&homeserver))).await;
+    let server = server(move |request| match request.path.as_str() {
+        WELL_KNOWN => Some(names(&homeserver)),
+        VERSIONS => itself(),
+        _ => None,
+    })
+    .await;
     let front = Front::of(&server).await;
     (server, front)
 }
@@ -132,7 +142,7 @@ async fn a_login_at_an_https_address_works_and_its_session_opens_there_again() {
         panic!("the session does not open");
     };
     active.client.whoami().await.unwrap_err();
-    assert_eq!(asked(&server, "/_matrix/client/v3/account/whoami").len(), 1);
+    assert_eq!(asked(&server, WHOAMI).len(), 1);
     end(&paths, active).await;
     remove(&paths);
 }
@@ -140,7 +150,7 @@ async fn a_login_at_an_https_address_works_and_its_session_opens_there_again() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_login_goes_to_no_plain_http_address_the_servers_own_settings_name() {
     let plain = server(|_| None).await;
-    let (_server, front) = https_naming(&plain.url).await;
+    let (_server, front) = https_naming(&plain.url, || Some(not_found())).await;
     let paths = temp_paths("https-named");
     let (events, mut told) = unbounded_channel();
     for typed in [front.url.as_str(), front.url.trim_start_matches("https://")] {
@@ -154,6 +164,41 @@ async fn a_login_goes_to_no_plain_http_address_the_servers_own_settings_name() {
     assert!(told.try_recv().is_err());
     assert!(!paths.session_file().exists() && !paths.store_dir().exists());
     remove(&paths);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_is_made_at_the_address_typed_if_only_its_settings_lead_to_plain_http() {
+    let plain = server(|_| None).await;
+    let (named, moved) = (plain.url.clone(), format!("{}{WELL_KNOWN}", plain.url));
+    let paths = temp_paths("https-itself");
+    let settings: [Box<dyn Fn() -> Reply + Send + Sync>; 2] = [
+        Box::new(move || names(&named)),
+        Box::new(move || Reply::Moved(moved.clone())),
+    ];
+    for settings in settings {
+        let server = server(move |request| (request.path == WELL_KNOWN).then(&settings)).await;
+        let front = Front::of(&server).await;
+        for typed in [front.url.as_str(), front.url.trim_start_matches("https://")] {
+            let active = login_password(&paths, typed, "alice", PASSWORD, &options()).await;
+            let active = active.unwrap();
+            assert_eq!(active.target.homeserver, format!("{}/", front.url));
+            end(&paths, active).await;
+        }
+        assert_eq!(asked(&server, LOGIN).len(), 2);
+    }
+    assert!(plain.requests().is_empty(), "{:?}", plain.requests());
+    remove(&paths);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_address_that_does_not_say_whether_it_is_a_homeserver_is_not_waited_for_long() {
+    let plain = server(|_| None).await;
+    let (server, front) = https_naming(&plain.url, || Some(Reply::Never)).await;
+    let asking = discover_within(LoginAt::Typed(&front.url), Duration::from_millis(500));
+    let asking = tokio::time::timeout(Duration::from_secs(20), asking).await;
+    refused(asking.expect("it waits on"));
+    assert_eq!(asked(&server, VERSIONS).len(), 1);
+    assert!(plain.requests().is_empty(), "{:?}", plain.requests());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -224,7 +269,7 @@ async fn a_session_saved_on_https_sends_no_token_on_to_plain_http() {
     let plain = server(|_| None).await;
     let elsewhere = plain.url.clone();
     let server = server(move |request| {
-        let kept = [WELL_KNOWN, LOGIN, "/_matrix/client/versions"];
+        let kept = [WELL_KNOWN, LOGIN, VERSIONS];
         let moved = !kept.contains(&request.path.as_str());
         moved.then(|| Reply::Moved(format!("{elsewhere}{}", request.path)))
     })
@@ -294,12 +339,56 @@ async fn an_address_typed_with_http_logs_in_and_its_session_opens_and_logs_in_ag
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_login_again_on_https_stays_there_if_the_settings_name_a_plain_http_address() {
+    let plain = server(|_| None).await;
+    let (server, front) = https_naming(&plain.url, || None).await;
+    let paths = temp_paths("https-again-itself");
+    let active = login_password(&paths, &front.url, "alice", PASSWORD, &options()).await;
+    let active = active.unwrap();
+    let (target, passphrase) = (active.target.clone(), active.passphrase.clone());
+    end(&paths, active).await;
+
+    let again = reauth_password(
+        &paths,
+        &target,
+        PASSWORD,
+        &passphrase,
+        false,
+        None,
+        &options(),
+    )
+    .await;
+    let again = again.unwrap();
+    assert!(again.kept_device);
+    assert_eq!(again.session.target.homeserver, format!("{}/", front.url));
+    assert_eq!(again.session.passphrase, passphrase);
+    end(&paths, again.session).await;
+    assert_eq!(asked(&server, LOGIN).len(), 2);
+    assert!(plain.requests().is_empty(), "{:?}", plain.requests());
+
+    assert!(!paths.data_dir.join("store.previous.1").exists());
+    let restored = restore_with(&paths, &options(), &TestKeyring::default()).await;
+    let RestoreOutcome::Restored(active) = restored else {
+        panic!("the session does not open");
+    };
+    end(&paths, active).await;
+    remove(&paths);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_login_again_on_https_goes_to_no_plain_http_address_and_the_session_is_kept() {
     let plain = server(|_| None).await;
     let (named, moved) = (plain.url.clone(), Arc::new(AtomicBool::new(false)));
     let now = moved.clone();
     let server = server(move |request| {
-        (request.path == WELL_KNOWN && now.load(Ordering::SeqCst)).then(|| names(&named))
+        if !now.load(Ordering::SeqCst) {
+            return None;
+        }
+        match request.path.as_str() {
+            WELL_KNOWN => Some(names(&named)),
+            VERSIONS => Some(not_found()),
+            _ => None,
+        }
     })
     .await;
     let front = Front::of(&server).await;
