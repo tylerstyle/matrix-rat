@@ -53,6 +53,11 @@ const KEYS_OUT_CHANGED: &str = "Their devices may already have the keys to past 
                                 their identity changed while these were sent: ask them whether \
                                 they reset it.";
 
+/// Said when an invitation with past messages was stopped at a moment when it may have been
+/// sent, and the server gave no answer to whether it was.
+const MAYBE_INVITED: &str = "It is not known whether the invitation went out with the past \
+                             messages: look at the member list.";
+
 /// What someone invited to a room can read of what was written before.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PastMessages {
@@ -127,8 +132,8 @@ impl Doubt {
     pub fn reason(&self) -> &'static str {
         match self {
             Self::Changed(_) => {
-                "Identity changed. Most people reset it themselves: ask them before you share \
-                 past messages."
+                "Identity changed: ask them. Most people reset it themselves. Make sure before you \
+                 share past messages."
             }
             Self::NoLongerVerified => {
                 "No longer verified. Verify them again, or withdraw the verification, to share \
@@ -156,7 +161,7 @@ pub struct InviteFailed {
     /// It was, or may have been, the sharing of past messages that failed: without them
     /// the invitation may go through.
     pub sharing: bool,
-    /// Nothing was sent, because there is this to say first, and the user was not told yet.
+    /// It was stopped, because there is this to say first, and the user was not told yet.
     pub doubt: Option<Doubt>,
 }
 
@@ -181,14 +186,32 @@ impl InviteFailed {
         }
     }
 
-    /// Nothing went out: the user has to hear of `doubt` first.
-    fn doubtful(doubt: Doubt) -> Self {
+    /// It was stopped: the user has to hear of `doubt` first, and of what became of the
+    /// `invitation`.
+    fn doubtful(doubt: Doubt, invitation: Invitation) -> Self {
+        let text = match invitation {
+            Invitation::None => format!("{} Not invited yet.", doubt.reason()),
+            Invitation::Earlier => doubt.reason().to_owned(),
+            Invitation::Unknown => format!("{} {MAYBE_INVITED}", doubt.headline()),
+        };
         Self {
-            text: format!("{} Not invited yet.", doubt.reason()),
+            text,
             sharing: true,
             doubt: Some(doubt),
         }
     }
+}
+
+/// What is known of an invitation that was stopped.
+#[derive(Clone, Copy)]
+enum Invitation {
+    /// It did not go out.
+    None,
+    /// The person was invited before it, or in the room: it changes nothing for them, and
+    /// "not invited" would not be true.
+    Earlier,
+    /// The server did not say whether it went out.
+    Unknown,
 }
 
 /// What someone invited to `room` now can read of its past.
@@ -351,7 +374,12 @@ pub(super) async fn invite(
         if let Some(doubt) = before.doubt
             && despite != Some(&doubt)
         {
-            return Err(InviteFailed::doubtful(doubt));
+            let invitation = match was_in {
+                Some(true) => Invitation::Earlier,
+                // Nothing was sent, whoever is there.
+                Some(false) | None => Invitation::None,
+            };
+            return Err(InviteFailed::doubtful(doubt, invitation));
         }
         let before = before.key;
         let sharing = room.invite_user_by_id(&user);
@@ -359,11 +387,26 @@ pub(super) async fn invite(
             Watched::Done { result, changed } => (result, changed),
             // It may have been at its last step: the server knows whether it was taken.
             Watched::Stopped(doubt) => {
-                if was_in || !is_in(&room, &user, limit).await {
-                    return Err(InviteFailed::doubtful(doubt));
-                }
+                let is_in = match was_in {
+                    // That would be the earlier invitation.
+                    Some(true) => None,
+                    Some(false) | None => is_in(&room, &user, limit).await,
+                };
+                // Whatever it says, it may take the invitation right after: a message sent
+                // before the sync tells of it is to be encrypted for them too.
                 room.mark_members_missing();
-                (Ok(()), true)
+                match (was_in, is_in) {
+                    (Some(false), Some(true)) => (Ok(()), true),
+                    (Some(true), _) => {
+                        return Err(InviteFailed::doubtful(doubt, Invitation::Earlier));
+                    }
+                    (_, Some(false)) => {
+                        return Err(InviteFailed::doubtful(doubt, Invitation::None));
+                    }
+                    (_, None) | (None, Some(true)) => {
+                        return Err(InviteFailed::doubtful(doubt, Invitation::Unknown));
+                    }
+                }
             }
         };
         return match result {
@@ -484,30 +527,36 @@ fn another_identity(
     None
 }
 
-/// Whether the server has `user` as invited to the room, or in it. Not known within
-/// `limit`: no.
-async fn is_in(room: &Room, user: &UserId, limit: Duration) -> bool {
+/// Whether the server has `user` as invited to the room, or in it; nothing if it gave no
+/// answer to that within `limit`.
+async fn is_in(room: &Room, user: &UserId, limit: Duration) -> Option<bool> {
     let request = get_state_event_for_key::v3::Request::new(
         room.room_id().to_owned(),
         StateEventType::RoomMember,
         user.to_string(),
     );
-    match rt::timeout(limit, room.client().send(request)).await {
-        Ok(Ok(answer)) => matches!(
-            answer
-                .into_content()
-                .get_field::<MembershipState>("membership"),
-            Ok(Some(MembershipState::Invite | MembershipState::Join))
-        ),
-        Ok(Err(err)) => {
-            tracing::debug!(why = %crate::logsafe::kind(&err), "could not tell whether someone is invited");
-            false
+    let why = match rt::timeout(limit, room.client().send(request)).await {
+        Ok(Ok(answer)) => {
+            let content = answer.into_content();
+            match content.get_field::<MembershipState>("membership") {
+                Ok(Some(membership)) => {
+                    return Some(matches!(
+                        membership,
+                        MembershipState::Invite | MembershipState::Join
+                    ));
+                }
+                Ok(None) | Err(_) => crate::logsafe::Why::Word("no membership in the answer"),
+            }
         }
-        Err(_) => {
-            tracing::debug!(why = %crate::logsafe::TIMED_OUT, "could not tell whether someone is invited");
-            false
+        // They never had anything to do with the room.
+        Ok(Err(err)) if err.client_api_error_kind() == Some(&ErrorKind::NotFound) => {
+            return Some(false);
         }
-    }
+        Ok(Err(err)) => crate::logsafe::kind(&err),
+        Err(_) => crate::logsafe::TIMED_OUT,
+    };
+    tracing::debug!(%why, "could not tell whether someone is invited");
+    None
 }
 
 /// What became of the keys sent with an invitation: whether they went to anyone, and
@@ -622,7 +671,7 @@ fn not_shared(what: &'static str, err: &matrix_sdk::Error) -> InviteFailed {
     let (why, instead) = if is_lapsed_verification(err) {
         (
             "your verification of this person no longer counts".to_owned(),
-            "Verify them again",
+            "Verify them again, withdraw the verification",
         )
     } else {
         (explain(err), "Try again")
@@ -873,6 +922,11 @@ pub(in crate::matrix) mod tests {
                         members.push((BOB, "invite"));
                     }
                     member_list(&members)
+                } else if is_membership(request) {
+                    if !invited.load(Ordering::SeqCst) {
+                        return Some(error(404, "M_NOT_FOUND"));
+                    }
+                    json!({ "membership": "invite" })
                 } else if path.ends_with("/keys/query") && request.body.contains(BOB) {
                     match &bob {
                         Some(bob) => bob.query.clone(),
@@ -1233,8 +1287,8 @@ pub(in crate::matrix) mod tests {
         assert!(failed.sharing);
         assert_eq!(
             failed.text,
-            "Identity changed. Most people reset it themselves: ask them before you share past \
-             messages. Not invited yet."
+            "Identity changed: ask them. Most people reset it themselves. Make sure before you \
+             share past messages. Not invited yet."
         );
         let told = failed.doubt.unwrap();
         assert!(matches!(told, Doubt::Changed(_)));
@@ -1336,16 +1390,37 @@ pub(in crate::matrix) mod tests {
     }
 
     /// Which of the two asked, the SDK or a sync beside it, cannot be told from the news: so
-    /// the server is asked each time before it is said that nobody was invited.
+    /// the server is asked each time before it is said that nobody was invited. One that
+    /// gives no answer leaves it open.
     #[tokio::test(flavor = "multi_thread")]
     async fn whoever_heard_of_the_change_the_server_says_whether_the_invitation_went_out() {
-        for (before, after, invited) in [
-            (None, None, false),
-            (None, Some("invite"), true),
-            (None, Some("join"), true),
-            (None, Some("leave"), false),
-            // Invited some time ago: that says nothing of this one.
-            (Some("invite"), Some("invite"), false),
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Says {
+            Nobody,
+            Has(&'static str),
+            Nothing,
+        }
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Told {
+            Invited,
+            NotInvited,
+            /// Invited some time ago: that says nothing of this invitation.
+            Earlier,
+            Unknown,
+        }
+        use Says::{Has, Nobody, Nothing};
+        for (before, after, expected) in [
+            (Nobody, Nobody, Told::NotInvited),
+            (Nobody, Has("invite"), Told::Invited),
+            (Nobody, Has("join"), Told::Invited),
+            (Nobody, Has("leave"), Told::NotInvited),
+            (Has("leave"), Has("invite"), Told::Invited),
+            (Has("invite"), Has("invite"), Told::Earlier),
+            (Has("join"), Nothing, Told::Earlier),
+            (Nobody, Nothing, Told::Unknown),
+            (Nothing, Nothing, Told::Unknown),
+            (Nothing, Has("invite"), Told::Unknown),
+            (Nothing, Nobody, Told::NotInvited),
         ] {
             let bobs = Bobs::new(2).await;
             let answering = bobs.clone();
@@ -1357,8 +1432,9 @@ pub(in crate::matrix) mod tests {
                 if is_membership(request) {
                     let now = uploaded.load(Ordering::SeqCst);
                     return Some(match if now { after } else { before } {
-                        Some(known) => Reply::Json(json!({ "membership": known }).to_string()),
-                        None => error(404, "M_NOT_FOUND"),
+                        Has(known) => Reply::Json(json!({ "membership": known }).to_string()),
+                        Nobody => error(404, "M_NOT_FOUND"),
+                        Nothing => error(403, "M_FORBIDDEN"),
                     });
                 }
                 answering.answer(request)
@@ -1368,18 +1444,70 @@ pub(in crate::matrix) mod tests {
             bobs.next_on_upload.store(true, Ordering::SeqCst);
             let result = invite(&client, ROOM, BOB, "invite", true, None, BUDGET).await;
             let shown = format!("{before:?}, {after:?}: {result:?}");
-            assert_eq!(result == Ok(PastShared::Changed), invited, "{shown}");
+            assert_eq!(
+                result == Ok(PastShared::Changed),
+                expected == Told::Invited,
+                "{shown}"
+            );
             if let Err(failed) = result {
+                let text = failed.text;
                 assert!(matches!(failed.doubt, Some(Doubt::Changed(_))), "{shown}");
+                assert!(text.starts_with("Identity changed"), "{shown}: {text}");
+                assert_eq!(
+                    text.ends_with("Not invited yet."),
+                    expected == Told::NotInvited,
+                    "{shown}: {text}"
+                );
+                assert_eq!(
+                    text.ends_with(
+                        "It is not known whether the invitation went out with the past messages: \
+                         look at the member list."
+                    ),
+                    expected == Told::Unknown,
+                    "{shown}: {text}"
+                );
             }
             let asked = |which: fn(&Request) -> bool| {
                 let requests = server.requests();
                 let at = requests.iter().position(is_upload).unwrap();
                 requests[at..].iter().filter(|r| which(r)).count()
             };
-            let known_already = usize::from(before.is_some());
-            assert_eq!(asked(is_membership), 1 - known_already, "{shown}");
+            assert_eq!(
+                asked(is_membership),
+                usize::from(expected != Told::Earlier),
+                "{shown}"
+            );
             assert_eq!(asked(is_to_device), 0, "{shown}");
+        }
+    }
+
+    /// Somebody can be invited once more, to be given the past: that they are not invited yet
+    /// would not be true of them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn of_somebody_invited_before_it_is_not_said_that_they_are_not() {
+        for (membership, not_yet) in [("invite", false), ("join", false), ("leave", true)] {
+            let bobs = Bobs::new(2).await;
+            let answering = bobs.clone();
+            let (_server, client, _room) = alice_with_a_past(None, move |request| {
+                if is_membership(request) {
+                    let known = json!({ "membership": membership });
+                    return Some(Reply::Json(known.to_string()));
+                }
+                answering.answer(request)
+            })
+            .await;
+            meet_bob(&client).await;
+            bobs.now_has(1);
+            let failed = invite(&client, ROOM, BOB, "invite", true, None, BUDGET)
+                .await
+                .unwrap_err();
+            assert!(matches!(failed.doubt, Some(Doubt::Changed(_))));
+            assert_eq!(
+                failed.text.contains("Not invited yet."),
+                not_yet,
+                "{membership}: {}",
+                failed.text
+            );
         }
     }
 
@@ -1721,7 +1849,7 @@ pub(in crate::matrix) mod tests {
         assert_eq!(
             not_shared("invite", &changed).text,
             "Not invited. Past messages could not be shared: your verification of this person no \
-             longer counts. Verify them again, or turn sharing off."
+             longer counts. Verify them again, withdraw the verification, or turn sharing off."
         );
     }
 
@@ -1734,7 +1862,10 @@ pub(in crate::matrix) mod tests {
         };
         assert_eq!(format!("{failed:?}"), "InviteFailed(sharing: true)");
         // Nor the key that tells one identity from another.
-        let failed = InviteFailed::doubtful(Doubt::Changed(IdentityKey("bobs key".into())));
+        let failed = InviteFailed::doubtful(
+            Doubt::Changed(IdentityKey("bobs key".into())),
+            Invitation::Unknown,
+        );
         assert_eq!(
             format!("{failed:?}"),
             "InviteFailed(sharing: true, Changed(IdentityKey))"

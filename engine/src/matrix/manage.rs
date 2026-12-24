@@ -191,6 +191,7 @@ pub enum ManageCmd {
     /// Accept an incoming knock request by inviting the user, with past messages where
     /// they can be shared. Answered with [`ManageEvent::Invited`].
     AcceptKnock {
+        request: u64,
         room_id: String,
         user_id: String,
     },
@@ -548,8 +549,7 @@ pub enum ManageEvent {
     /// Someone was invited, or not: by [`ManageCmd::Invite`] or [`ManageCmd::AcceptKnock`],
     /// as `change` says.
     Invited {
-        /// Of the invitation; a request to join that was accepted has none.
-        request: Option<u64>,
+        request: u64,
         room_id: String,
         user_id: String,
         change: Change,
@@ -1499,7 +1499,7 @@ impl Manager {
                 user_id,
                 share,
                 despite,
-            } => self.spawn_invitation(Some(request), room_id, user_id, share, despite),
+            } => self.spawn_invitation(request, Change::Invite, room_id, user_id, share, despite),
             ManageCmd::Kick {
                 room_id,
                 user_id,
@@ -1545,9 +1545,11 @@ impl Manager {
             // One click, so the room's own setting decides: who may read the past gets it,
             // which the line above the requests says before, and the answer after. Only where
             // there is something to say about the person does it stop to ask.
-            ManageCmd::AcceptKnock { room_id, user_id } => {
-                self.spawn_invitation(None, room_id, user_id, true, None)
-            }
+            ManageCmd::AcceptKnock {
+                request,
+                room_id,
+                user_id,
+            } => self.spawn_invitation(request, Change::AcceptKnock, room_id, user_id, true, None),
             ManageCmd::DeclineKnock { room_id, user_id } => {
                 self.spawn_member_action(
                     room_id,
@@ -2061,20 +2063,22 @@ impl Manager {
         );
     }
 
-    /// Without a `request`, it accepts what `user_id` asked for: to join.
+    /// `change`: whether this accepts what `user_id` asked for, to join.
     ///
     /// Without a budget around it: see [`super::invite::invite`], which bounds what can be.
     fn spawn_invitation(
         &mut self,
-        request: Option<u64>,
+        request: u64,
+        change: Change,
         room_id: String,
         user_id: String,
         share: bool,
         despite: Option<Doubt>,
     ) {
-        let (change, what) = match request {
-            Some(_) => (Change::Invite, "invite"),
-            None => (Change::AcceptKnock, "accept that join request"),
+        let what = if change == Change::AcceptKnock {
+            "accept that join request"
+        } else {
+            "invite"
         };
         let client = self.client.clone();
         let events = self.events.clone();
@@ -4202,11 +4206,13 @@ pub(super) mod tests {
             };
             assert_eq!(matches!(doubt, Some(Doubt::Changed(_))), changed);
             manager.handle(ManageCmd::AcceptKnock {
+                request: 8,
                 room_id: inviting::ROOM.into(),
                 user_id: inviting::BOB.into(),
             });
             let result = match next_manage(&mut received).await {
                 ManageEvent::Invited {
+                    request: 8,
                     change: Change::AcceptKnock,
                     result,
                     ..
@@ -4560,7 +4566,7 @@ pub(super) mod tests {
         assert_eq!(format!("{command:?}"), "PastMessages(request 2)");
         // Who was invited where, and what the server said, stay out as well.
         let event = ManageEvent::Invited {
-            request: Some(7),
+            request: 7,
             room_id: "!secret:example.org".into(),
             user_id: "@bob:example.org".into(),
             change: Change::Invite,
@@ -4581,6 +4587,7 @@ pub(super) mod tests {
         };
         assert!(!format!("{command:?}").contains("secret"));
         let command = ManageCmd::AcceptKnock {
+            request: 3,
             room_id: "!r:example.org".into(),
             user_id: "@bob:example.org".into(),
         };
@@ -6206,6 +6213,7 @@ pub(super) mod tests {
             assert_eq!(knock.reason.as_deref(), Some("let me in please"));
 
             alice.manage(ManageCmd::AcceptKnock {
+                request: 13,
                 room_id: room_id.clone(),
                 user_id: bob_id.clone(),
             });

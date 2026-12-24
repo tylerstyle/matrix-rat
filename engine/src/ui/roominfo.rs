@@ -287,10 +287,11 @@ fn message(frame: &mut Frame, theme: &Theme, form: &NewPopup, inner: Rect, top: 
         return;
     };
     let top = top.min(inner.height);
+    // Wrapped as it is counted, so that what counts as shown is what is shown.
+    let lines = wrap(&text, usize::from(inner.width));
     frame.render_widget(
-        Paragraph::new(text)
-            .style(theme.style(role))
-            .wrap(Wrap { trim: false }),
+        Paragraph::new(lines.into_iter().map(Line::from).collect::<Vec<_>>())
+            .style(theme.style(role)),
         Rect::new(inner.x, inner.y + top, inner.width, inner.height - top),
     );
 }
@@ -396,18 +397,27 @@ fn one_field(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) 
         return;
     };
     let busy = form.busy.is_some();
-    let mut keys = footer(form);
-    // Too long for a phone, where the switch is tapped: its key gives way, not Enter.
-    if offered && !busy && width(keys) > usize::from(rect.width.saturating_sub(4)) {
-        keys = "Enter invite · Esc close";
-    }
-    let inner = popup(frame, app, area, rect, form.stage.title(), keys);
-    let theme = app.theme.clone();
     let has_msg = busy || form.error.is_some();
     // Why the switch went off has to be on screen, or it stays off: where the window is that
     // low, the people found give way to it, and then the field.
-    let doubted = !busy && form.doubt().is_some();
-    let field_row = u16::from(!doubted || inner.height > switch_row + 2);
+    let doubted = form.says_doubt();
+    let field_row = u16::from(!doubted || rect.height.saturating_sub(2) > switch_row + 2);
+    let mut title = form.stage.title().to_owned();
+    let title_w = usize::from(rect.width.saturating_sub(4));
+    if field_row == 0 {
+        // Nothing is typed into a field that is not there, and whom this is about is said
+        // all the same.
+        form.focus = NewPopup::SHARE;
+        let person = sanitize_line(form.user.as_str());
+        title = truncate(&format!("Invite {person}"), title_w);
+    }
+    let mut keys = footer(form);
+    // Too long for a phone, where the switch is tapped: its key gives way, not Enter.
+    if offered && !busy && width(keys) > title_w {
+        keys = "Enter invite · Esc close";
+    }
+    let inner = popup(frame, app, area, rect, &title, keys);
+    let theme = app.theme.clone();
 
     let (hint_h, input_y, shown_list_rows, past_y, note_h, btn_row, msg_row) = if inner.height
         >= hint_slot.saturating_add(controls_full)
@@ -420,16 +430,22 @@ fn one_field(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) 
         // Short screen: explanation gives way first, and search result rows are capped
         // so the input, the switch, the action button, and any error/status always stay
         // visible. What is left goes to the rest of the error, to what the switch
-        // means, and then to the explanation.
+        // means, and then to the explanation. While something is waited for there is no
+        // button, and its row is the waiting text's.
+        let btn_h = u16::from(!busy);
         let msg_min = if doubted {
             msg_lines.min(inner.height.saturating_sub(field_row + switch_row + 1))
         } else {
             u16::from(has_msg)
         };
         let shown_list_rows = list_rows.min(inner.height.saturating_sub(2 + switch_row + msg_min));
-        let min_controls = field_row + shown_list_rows + switch_row + 1 + msg_min;
-        let ib_gap = u16::from(inner.height > min_controls);
-        let bm_gap = u16::from(has_msg && inner.height >= min_controls + 2);
+        let min_controls = field_row + shown_list_rows + switch_row + btn_h + msg_min;
+        let ib_gap = u16::from(!busy && inner.height > min_controls);
+        let bm_gap = u16::from(if busy {
+            inner.height > min_controls - msg_min + msg_lines
+        } else {
+            has_msg && inner.height >= min_controls + 2
+        });
         let controls = min_controls + ib_gap + bm_gap;
         let spare = inner.height.saturating_sub(controls);
         let spare = spare - msg_lines.saturating_sub(msg_min).min(spare);
@@ -448,7 +464,7 @@ fn one_field(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) 
         let iy = hh + hgap;
         let py = iy + field_row + shown_list_rows;
         let by = py + switch_row + note_h + ib_gap;
-        let my = by + 1 + bm_gap;
+        let my = by + btn_h + bm_gap;
         (hh, iy, shown_list_rows, py, note_h, by, my)
     };
 

@@ -5354,6 +5354,134 @@ mod tests {
         }
     }
 
+    /// Whom it is about, and that something goes on, is on screen in the lowest window that
+    /// a popup is drawn in; and no key goes to a field that is not.
+    #[test]
+    fn the_lowest_window_names_the_person_and_says_what_is_waited_for() {
+        use crate::manage::{NewPopup, Stage};
+        use crate::matrix::{Doubt, IdentityKey, PastMessages};
+        use crate::modal::Modal;
+
+        const ERIN: &str = "@erin:example.org";
+        // The field on a phone has one column less than that, and shows the end.
+        let named = "rin:example.org";
+        let invitation = |doubt: Option<Doubt>, past| {
+            let mut popup = NewPopup::new(Stage::Invite);
+            popup.room = Some(("!rats:example.org".into(), "Rats".into()));
+            popup.user = crate::lineedit::LineEdit::from(ERIN);
+            popup.past = Some(past);
+            if let Some(doubt) = doubt {
+                popup.error = Some(doubt.reason().to_owned());
+                popup.set_doubt(ERIN.into(), doubt);
+            }
+            popup
+        };
+        let shown = |popup: NewPopup, width, height| {
+            let mut app = App::demo();
+            app.set_platform(crate::platform::Platform::Browser);
+            app.set_coarse_pointer(true);
+            app.set_key_bar(true);
+            app.modal = Some(Modal::New(Box::new(popup)));
+            let view = render(&mut app, width, height);
+            let Some(Modal::New(popup)) = app.modal else {
+                panic!("the popup is gone")
+            };
+            (view, popup)
+        };
+        for width in [36, 41, 100] {
+            for height in 3..=30 {
+                for past in [PastMessages::Shareable, PastMessages::FromInvite] {
+                    let mut popup = invitation(None, past);
+                    popup.busy = Some("Sharing past messages, then inviting.");
+                    let (view, _) = shown(popup, width, height);
+                    if !view.contains("Invite to this room") {
+                        continue;
+                    }
+                    let at = format!("{past:?}, {width}x{height}:\n{view}");
+                    assert!(view.contains("Sharing past messages,"), "{at}");
+                    assert!(view.contains(named), "{at}");
+                }
+                for doubt in [
+                    Doubt::Changed(IdentityKey::for_test("another key")),
+                    Doubt::NoLongerVerified,
+                    Doubt::Unchecked,
+                ] {
+                    let popup = invitation(Some(doubt.clone()), PastMessages::Shareable);
+                    let (view, popup) = shown(popup, width, height);
+                    if !view.contains("Esc close") {
+                        continue;
+                    }
+                    let at = format!("{doubt:?}, {width}x{height}:\n{view}");
+                    assert!(view.contains(named), "{at}");
+                    assert_eq!(popup.focus == 0, view.contains("User ID"), "{at}");
+                    // Another thing to say does not need the field's row.
+                    let mut popup = popup;
+                    popup.error = Some("Could not invite: not allowed".into());
+                    let (view, _) = shown(*popup, width, height);
+                    assert!(view.contains("User ID"), "{at}\n{view}");
+                }
+            }
+        }
+    }
+
+    /// What does not fit is reached with the keys, and the window says with which; what fits
+    /// is as ever.
+    #[test]
+    fn a_note_too_long_for_a_low_window_scrolls_to_its_end() {
+        use crate::modal::{Modal, ToastPopup};
+
+        let text = "@erin:example.org: Invitation sent · past messages shared, but their \
+                    identity changed meanwhile: ask them whether they reset it";
+        for (width, height, fits) in [
+            (80, 24, true),
+            (36, 24, true),
+            (36, 11, true),
+            (41, 7, true),
+            (41, 6, false),
+            (36, 7, false),
+            (36, 6, false),
+        ] {
+            let mut app = App::demo();
+            app.modal = Some(Modal::Toast(ToastPopup::new(text)));
+            let first = render(&mut app, width, height);
+            assert_eq!(
+                first.contains("↑↓ scroll"),
+                !fits,
+                "{width}x{height}:\n{first}"
+            );
+            assert!(first.contains("Esc close"), "{width}x{height}:\n{first}");
+            assert!(
+                first.contains("@erin:example.org:"),
+                "{width}x{height}:\n{first}"
+            );
+            let press = |app: &mut App, code| {
+                app.on_event(InputEvent::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+            };
+            for _ in 0..20 {
+                press(&mut app, KeyCode::Down);
+                render(&mut app, width, height);
+            }
+            let last = render(&mut app, width, height);
+            assert!(last.contains("reset it"), "{width}x{height}:\n{last}");
+            assert_eq!(last == first, fits, "{width}x{height}:\n{last}");
+            press(&mut app, KeyCode::PageUp);
+            press(&mut app, KeyCode::Home);
+            assert_eq!(render(&mut app, width, height), first);
+            app.on_event(InputEvent::Mouse(crate::input::MouseEvent {
+                kind: crate::input::MouseEventKind::ScrollDown,
+                column: 5,
+                row: 2,
+                modifiers: KeyModifiers::NONE,
+            }));
+            let turned = render(&mut app, width, height);
+            assert_eq!(turned == first, fits, "{width}x{height}:\n{turned}");
+            press(&mut app, KeyCode::End);
+            assert_eq!(render(&mut app, width, height), last);
+            press(&mut app, KeyCode::Enter);
+            assert!(app.modal.is_none());
+        }
+    }
+
     /// The invitation's popup with its switch for past messages: at 80x24, on a phone's
     /// width, and with next to no height left by the keyboard.
     #[test]

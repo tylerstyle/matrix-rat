@@ -6,6 +6,8 @@ use crate::emoji;
 use crate::lineedit::LineEdit;
 use crate::matrix::{CustomEmoji, EmoteCatalog, Hold, ReauthKind, ReauthTarget, StickerItem};
 use crate::qr_login::QrLogin;
+use crate::time::Instant;
+use crate::verify::GUARD;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct ReauthInfo {
@@ -3415,10 +3417,54 @@ impl std::fmt::Debug for CrashNotePopup {
     }
 }
 
-/// Full text of a truncated status-line toast opened by tapping the phone status bar.
+/// Text in a window of its own, until it is closed: the whole of a status-line toast that was
+/// cut off, opened by tapping it, or something that must not pass by unread, which opens by
+/// itself.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ToastPopup {
     pub text: String,
+    /// When it opened, if it did so by itself: it closes only [`GUARD`] after that, so that a
+    /// key meant for what was there before does not close it unread.
+    unasked: Option<Instant>,
+    /// First row shown, where the text has more than fit ([`Self::page`]).
+    pub scroll: usize,
+    /// Rows shown at once (set by the UI renderer).
+    pub page: usize,
+}
+
+impl ToastPopup {
+    /// Opened by the user.
+    pub fn new(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            unasked: None,
+            scroll: 0,
+            page: 0,
+        }
+    }
+
+    /// Opened by itself.
+    pub fn unasked(text: impl Into<String>) -> Self {
+        Self {
+            unasked: Some(Instant::now()),
+            ..Self::new(text)
+        }
+    }
+
+    /// Nobody can have read it yet.
+    pub fn just_opened(&self) -> bool {
+        self.unasked.is_some_and(|since| since.elapsed() < GUARD)
+    }
+
+    pub fn scroll_by(&mut self, lines: isize) {
+        self.scroll = self.scroll.saturating_add_signed(lines);
+    }
+
+    /// The guard time is over.
+    #[cfg(test)]
+    pub fn settle(&mut self) {
+        self.unasked = None;
+    }
 }
 
 /// Hand-written: toast text stays out of debug logs.
@@ -3941,9 +3987,9 @@ pub(crate) mod tests {
                 .collect(),
                 crate::gallery::Walk::Start,
             ))),
-            Modal::Toast(ToastPopup {
-                text: "alice said a secret thing that did not fit on one row".into(),
-            }),
+            Modal::Toast(ToastPopup::unasked(
+                "alice said a secret thing that did not fit on one row",
+            )),
             Modal::CrashNote(CrashNotePopup::new(
                 crate::crash::CrashNote::parse(&crate::crash::format_note(
                     crate::platform::Platform::Terminal,

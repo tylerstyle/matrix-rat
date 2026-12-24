@@ -1379,13 +1379,15 @@ There is no command that lists or removes profiles; a profile is its two folders
   encrypted file that only the person's own verified devices can open (someone without
   one is invited and gets nothing, which is said). It can take a while in a big room; the popup
   can be closed meanwhile. If something has to be said about the person first, they are not invited
-  yet: a window says so then, or a note if another window is open. The invitation goes out last: if
-  sharing fails, the person is not invited, and the popup stays open to try again or to invite
-  without past messages. If the server refuses the invitation itself, their devices may already have
-  the keys, which the popup then says; without being in the room they cannot get the messages.
+  yet: a window says so then, after a note if you are typing or another window is open. The invitation
+  goes out last: if sharing fails, the person is not invited, and the popup stays open to try again
+  or to invite without past messages. If the server refuses the invitation itself, their devices may
+  already have the keys, which the popup then says; without being in the room they cannot get the
+  messages.
   The person's identity is looked at right before that, and watched until the invitation is out: if
   it changes before the keys are sent, nothing is sent and you are asked; if it changes after that,
-  the answer says so.
+  the answer says so. Where the server gives no answer to whether the invitation went out, that is
+  what is said: the member list shows it.
   History others share with you is read as soon as you accept their invitation.
 - **"⚠ Bob's identity changed"** does not stop you from writing to Bob: the Matrix library
   matrix-rat builds on shares a room's keys with all of a person's devices. Accepting a new

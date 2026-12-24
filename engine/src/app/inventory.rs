@@ -1618,9 +1618,9 @@ fn fixtures() -> Vec<Fixture> {
         Fixture {
             name: "toast details popup",
             setup: |app| {
-                app.modal = Some(Modal::Toast(crate::modal::ToastPopup {
-                    text: "Notifications: blocked by browser; allow them in site settings".into(),
-                }));
+                app.modal = Some(Modal::Toast(crate::modal::ToastPopup::new(
+                    "Notifications: blocked by browser; allow them in site settings",
+                )));
             },
             has_esc_footer: true,
             backdrop_ignored: false,

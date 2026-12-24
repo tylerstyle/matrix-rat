@@ -876,6 +876,15 @@ impl NewPopup {
         self.check.as_ref()?.doubt.as_ref()
     }
 
+    /// What there is to say about the person is what the popup says now.
+    pub fn says_doubt(&self) -> bool {
+        self.busy.is_none()
+            && self.doubt().is_some_and(|doubt| {
+                let said = self.error.as_deref();
+                said.is_some_and(|said| said.contains(doubt.headline()))
+            })
+    }
+
     /// Something was said about the person only a moment ago.
     pub fn just_doubted(&self) -> bool {
         self.check
@@ -1863,6 +1872,9 @@ pub enum Pending {
     /// A direct chat to open, by the number of the request.
     Chat(u64),
     Change(crate::matrix::Change),
+    /// Someone who asked to join to be let in, by the number of the request: the next one
+    /// can be accepted while this answer is still to come.
+    Accept(u64),
     Leave,
     /// A change of a space, by the number of the request.
     Space(u64),

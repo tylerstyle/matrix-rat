@@ -332,16 +332,20 @@ impl Alice {
             share: true,
             despite,
         });
-        self.answer(Some(asked)).await
+        self.answer(asked).await
     }
 
     async fn accepts_the_request_of(&mut self, bob: &Person) -> Result<PastShared, InviteFailed> {
         let user_id = bob.id.clone();
-        self.manage(|_, room_id| ManageCmd::AcceptKnock { room_id, user_id });
-        self.answer(None).await
+        let asked = self.manage(|request, room_id| ManageCmd::AcceptKnock {
+            request,
+            room_id,
+            user_id,
+        });
+        self.answer(asked).await
     }
 
-    async fn answer(&mut self, to: Option<u64>) -> Result<PastShared, InviteFailed> {
+    async fn answer(&mut self, to: u64) -> Result<PastShared, InviteFailed> {
         let mut answer = None;
         wait_for(&mut self.events, "word of the invitation", |event| {
             if let MatrixEvent::Manage(ManageEvent::Invited {
@@ -420,8 +424,8 @@ async fn bob_reset_his_identity(asks_to_join: bool) {
     assert!(matches!(failed.doubt, Some(Doubt::Changed(_))));
     assert_eq!(
         failed.text,
-        "Identity changed. Most people reset it themselves: ask them before you share past \
-         messages. Not invited yet."
+        "Identity changed: ask them. Most people reset it themselves. Make sure before you share \
+         past messages. Not invited yet."
     );
     assert_eq!(alice.doubts(&bob).await, failed.doubt);
     assert!(bob.got_nothing(&alice.room_id).await);
@@ -479,7 +483,8 @@ async fn is_refused(ann: &Person, room: &Room, bob: &mut Person) {
         (
             Some(&Doubt::NoLongerVerified),
             "Not invited. Past messages could not be shared: your verification of this person \
-             no longer counts. Verify them again, or turn sharing off.",
+             no longer counts. Verify them again, withdraw the verification, or turn sharing \
+             off.",
         ),
     ] {
         let failed = invite_with_the_past(ann, room, bob, despite).await;

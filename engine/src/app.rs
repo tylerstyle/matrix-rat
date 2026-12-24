@@ -1003,9 +1003,9 @@ pub struct App {
     /// [`TOAST_TRUNCATED_TIME`].
     pub(crate) toast_truncated: bool,
     pub(crate) toast_room: Option<(String, Instant)>,
-    /// Said as a toast while the user was typing, and to be said again in a window that
-    /// stays, at the next pause ([`App::tell_until_read`]).
-    pub(crate) tell_later: Option<String>,
+    /// Said as a toast while the user was typing or in another window, and to be said again
+    /// in windows that stay, at the next pause ([`App::tell_until_read`]).
+    pub(crate) tell_later: std::collections::VecDeque<String>,
     pub(crate) screen: Rect,
     pub(crate) should_quit: bool,
     pub(crate) suspend_requested: bool,
@@ -1576,7 +1576,7 @@ impl App {
             toast: None,
             toast_truncated: false,
             toast_room: None,
-            tell_later: None,
+            tell_later: Default::default(),
             screen: Rect::default(),
             should_quit: false,
             suspend_requested: false,
@@ -4333,7 +4333,7 @@ impl App {
         self.session_unsaved = false;
         self.earlier_stores = 0;
         self.verify = Default::default();
-        self.tell_later = None;
+        self.tell_later.clear();
         self.logged_out = true;
         self.spaces.clear();
         self.space = None;
@@ -6718,6 +6718,8 @@ impl App {
                     form.escape();
                 }
             }
+            // The key was meant for the window before it.
+            Some(Modal::Toast(popup)) if popup.just_opened() => {}
             Some(Modal::Recovery(_)) => {
                 self.modal = None;
                 self.show_toast("Encrypted history stays locked until you enter the key");
@@ -7107,15 +7109,19 @@ impl App {
             Some(Modal::CrashNote(_)) => self.on_crash_note_key(code, mods),
             Some(Modal::Collect(_)) => self.on_collect_key(code, mods),
             Some(Modal::Gallery(_)) => self.on_gallery_key(code, mods),
-            Some(Modal::Toast(_)) => {
-                if matches!(
-                    (code, mods),
-                    (
-                        KeyCode::Esc | KeyCode::Enter | KeyCode::Char(' ' | 'q'),
-                        KeyModifiers::NONE
-                    )
-                ) {
-                    self.modal = None;
+            Some(Modal::Toast(popup)) => {
+                let page = popup.page.saturating_sub(1).max(1) as isize;
+                match (code, mods) {
+                    (KeyCode::Enter | KeyCode::Char(' ' | 'q'), KeyModifiers::NONE) => {
+                        self.close_modal();
+                    }
+                    (KeyCode::Up, _) => popup.scroll_by(-1),
+                    (KeyCode::Down, _) => popup.scroll_by(1),
+                    (KeyCode::PageUp, _) => popup.scroll_by(-page),
+                    (KeyCode::PageDown, _) => popup.scroll_by(page),
+                    (KeyCode::Home, _) => popup.scroll = 0,
+                    (KeyCode::End, _) => popup.scroll = usize::MAX,
+                    _ => {}
                 }
             }
             None => {}
@@ -9143,9 +9149,8 @@ impl App {
                             && !self.recovery_key_shown()
                         {
                             self.composer.set_selection(None);
-                            self.modal = Some(Modal::Toast(crate::modal::ToastPopup {
-                                text: text.clone(),
-                            }));
+                            let text = text.clone();
+                            self.modal = Some(Modal::Toast(crate::modal::ToastPopup::new(text)));
                             self.dirty = true;
                         }
                     }
@@ -9290,6 +9295,7 @@ impl App {
                     | Modal::CrashNote(_)
                     | Modal::Collect(_)
                     | Modal::Gallery(_)
+                    | Modal::Toast(_)
             )
         ) {
             let delta = amount.delta(2);
@@ -9320,6 +9326,7 @@ impl App {
                 Some(Modal::CrashNote(_)) => self.scroll_crash_note(delta),
                 Some(Modal::Collect(_)) => self.scroll_collect(delta),
                 Some(Modal::Gallery(_)) => self.scroll_gallery(delta),
+                Some(Modal::Toast(popup)) => popup.scroll_by(delta),
                 // Row by row: the list follows the selected row. Not while a
                 // value is being typed.
                 Some(Modal::Settings(menu)) if menu.editing.is_none() => {
@@ -17295,9 +17302,10 @@ mod tests {
         app.modal = Some(Modal::New(Box::new(invitation)));
         shown.push(format!("{app:?} {:?}", app.text_focus()));
         // And what became of one, waiting to be told.
-        app.tell_later = Some("@bob:private.example is not invited yet.".into());
+        app.tell_later
+            .push_back("@bob:private.example: Identity changed".into());
         shown.push(format!("{app:?}"));
-        app.tell_later = None;
+        app.tell_later.clear();
 
         // A waiting voice note, a draft playback, and a running recording with private
         // folders/commands: none of them leak into Debug.
@@ -17468,9 +17476,7 @@ mod tests {
         assert!(!app.has_dismissible_overlay());
 
         // Toast modal counts as dismissible.
-        app.open_modal(Modal::Toast(crate::modal::ToastPopup {
-            text: "hello".to_owned(),
-        }));
+        app.open_modal(Modal::Toast(crate::modal::ToastPopup::new("hello")));
         assert!(app.has_dismissible_overlay());
         app.close_modal();
         assert!(!app.has_dismissible_overlay());
