@@ -9,7 +9,7 @@ use super::{
 };
 use crate::action::{Action, Pane};
 use crate::files::Source;
-use crate::input::{KeyCode, KeyModifiers};
+use crate::input::{InputEvent, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
 use crate::lineedit::{EditKeys, LineEdit};
 use crate::manage::{
     BanPrompt, BrowseTarget, Click, Confirm, DIR_FALLBACK, FIELD_MAX, INVITED_WITHOUT, InfoPopup,
@@ -1366,6 +1366,27 @@ impl App {
         }
     }
 
+    /// After a look around with the wheel, or in a window of a new size, the field that is
+    /// open in the room info may be out of sight, and still has the keys. What is done next
+    /// brings it back.
+    pub(super) fn show_open_field(&mut self, event: &InputEvent) {
+        let acts = match event {
+            InputEvent::Mouse(mouse) => matches!(mouse.kind, MouseEventKind::Down(_)),
+            InputEvent::Scroll { .. } | InputEvent::FocusGained | InputEvent::FocusLost => false,
+            InputEvent::Key(key) => key.kind != KeyEventKind::Release,
+            InputEvent::Paste(_)
+            | InputEvent::Edit { .. }
+            | InputEvent::Shell(_)
+            | InputEvent::Resize(..) => true,
+        };
+        if acts
+            && let Some(Modal::RoomInfo(info)) = &mut self.modal
+            && info.editing.is_some()
+        {
+            info.reveal = true;
+        }
+    }
+
     pub(super) fn on_manage_key(&mut self, code: KeyCode, mods: KeyModifiers) {
         if matches!(self.modal, Some(Modal::New(_))) {
             return self.on_new_key(code, mods);
@@ -1867,6 +1888,8 @@ impl App {
                     NAME_MAX
                 };
                 info.editing = Some((row, LineEdit::with_text(current).with_max_bytes(limit)));
+                // Its row may be out of sight, after a look around with the wheel.
+                info.reveal = true;
                 return;
             }
             InfoRow::Pinned => return self.open_pinned_of(&room_id),
@@ -1874,7 +1897,7 @@ impl App {
             InfoRow::Invite => return self.open_new(Stage::Invite),
             InfoRow::Leave => {
                 if confirmed != Some(Confirm::Leave) {
-                    info.confirm = Some(Confirm::Leave);
+                    info.ask(Confirm::Leave);
                     return;
                 }
                 (ManageCmd::Leave { room_id }, Pending::Leave, "Leaving…")
@@ -1894,7 +1917,7 @@ impl App {
                     Some(_) => {}
                 }
                 if confirmed != Some(Confirm::RemoveFromSpace) {
-                    info.confirm = Some(Confirm::RemoveFromSpace);
+                    info.ask(Confirm::RemoveFromSpace);
                     return;
                 }
                 return self.remove_from_selected_space();
@@ -2018,7 +2041,7 @@ impl App {
         }
         let user_id = member.user_id;
         if info.confirm != Some(Confirm::Remove(user_id.clone())) {
-            info.confirm = Some(Confirm::Remove(user_id));
+            info.ask(Confirm::Remove(user_id));
             return;
         }
         info.confirm = None;
@@ -2106,7 +2129,7 @@ impl App {
         }
         let user_id = req.user_id;
         if info.confirm != Some(Confirm::DeclineKnock(user_id.clone())) {
-            info.confirm = Some(Confirm::DeclineKnock(user_id));
+            info.ask(Confirm::DeclineKnock(user_id));
             return;
         }
         info.confirm = None;
@@ -2216,7 +2239,7 @@ impl App {
         }
         let user_id = member.user_id;
         if info.confirm != Some(Confirm::Unban(user_id.clone())) {
-            info.confirm = Some(Confirm::Unban(user_id));
+            info.ask(Confirm::Unban(user_id));
             return;
         }
         info.confirm = None;
@@ -2350,7 +2373,7 @@ impl App {
             Confirm::Ignore(user_id.clone())
         };
         if info.confirm.as_ref() != Some(&expected) {
-            info.confirm = Some(expected);
+            info.ask(expected);
             return;
         }
         info.confirm = None;
@@ -2550,7 +2573,7 @@ impl App {
                     );
                     if let Some(row) = row {
                         info.select(row);
-                        info.confirm = Some(Confirm::NewChat(user_id));
+                        info.ask(Confirm::NewChat(user_id));
                     }
                 }
             }
@@ -3026,6 +3049,10 @@ impl App {
             info.error = None;
             info.notice = None;
             info.wait_for(Pending::Change(change), busy);
+            // Whatever is changed now, a question about an address was not answered by it.
+            if let Some(SettingSubview::Addresses { confirm_delete, .. }) = &mut info.setting_view {
+                *confirm_delete = None;
+            }
         }
         self.manage(cmd)
     }
@@ -3041,9 +3068,15 @@ impl App {
                 *error = Some(message);
                 *notice = None;
             }
-            Some(SettingSubview::Addresses { error, notice, .. }) => {
+            Some(SettingSubview::Addresses {
+                confirm_delete,
+                error,
+                notice,
+                ..
+            }) => {
                 *error = Some(message);
                 *notice = None;
+                *confirm_delete = None;
             }
             Some(SettingSubview::Permissions { error, .. }) => *error = Some(message),
             Some(SettingSubview::UpgradeConfirm { error, .. }) => *error = Some(message),
@@ -7538,24 +7571,32 @@ mod tests {
             &screen(&mut app, &mut terminal),
             "this device forgets the room",
         );
-        // Too low for the line the question stands on: withdrawn, so that a second
+        // Too low and narrow for the question beside its row: withdrawn, so that a second
         // Enter is a first one again.
-        let mut low = Terminal::new(TestBackend::new(60, 7)).unwrap();
-        screen(&mut app, &mut low);
+        let mut small = Terminal::new(TestBackend::new(22, 6)).unwrap();
+        screen(&mut app, &mut small);
         assert_eq!(info(&app).confirm, None);
         app.on_event(key(KeyCode::Enter));
-        screen(&mut app, &mut low);
+        screen(&mut app, &mut small);
         app.on_event(key(KeyCode::Enter));
-        screen(&mut app, &mut low);
+        screen(&mut app, &mut small);
         assert!(sent(&mut commands).is_empty());
-        // Too narrow for the keys of the question: the same.
-        let mut narrow = Terminal::new(TestBackend::new(26, 20)).unwrap();
+        // As low, but wide enough: it stands on the list.
+        let mut low = Terminal::new(TestBackend::new(60, 7)).unwrap();
         app.on_event(key(KeyCode::Enter));
-        screen(&mut app, &mut narrow);
-        assert_eq!(info(&app).confirm, None);
-        // Narrow, but the keys fit: the explanation is what gets cut.
+        let text = screen(&mut app, &mut low);
+        find(&text, "Enter again to leave, Esc to stay");
+        find(&text, "› Leave room");
+        assert_eq!(info(&app).confirm, Some(Confirm::Leave));
+        // As narrow, but high enough: on more lines.
+        let mut narrow = Terminal::new(TestBackend::new(22, 20)).unwrap();
+        let text = screen(&mut app, &mut narrow);
+        find(&text, "Enter again to");
+        find(&text, "leave, Esc to");
+        find(&text, "› Leave room");
+        assert_eq!(info(&app).confirm, Some(Confirm::Leave));
+        // The explanation is what gets cut.
         let mut tight = Terminal::new(TestBackend::new(46, 20)).unwrap();
-        app.on_event(key(KeyCode::Enter));
         let text = screen(&mut app, &mut tight);
         find(&text, "Enter again to leave, Esc to stay");
         assert_eq!(info(&app).confirm, Some(Confirm::Leave));

@@ -5,7 +5,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use serde_json::{Map, Value};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWriteExt, Interest};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
@@ -82,6 +82,20 @@ impl Raw {
             Read::Line(line) => line,
             other => panic!("not a line: {other:?}"),
         }
+    }
+
+    /// Waits until `serve` has closed the connection. Nothing is read for it: whoever reads
+    /// makes room for `serve` to go on writing.
+    async fn hung_up(&self) {
+        let closed = async {
+            let ready = async || self.writer.ready(Interest::WRITABLE).await.unwrap();
+            while !ready().await.is_write_closed() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), closed)
+            .await
+            .expect("the connection is closed in time");
     }
 
     /// The next so many bytes, which are no line.
@@ -685,28 +699,44 @@ async fn two_files_at_a_time_are_fetched_and_a_client_that_goes_makes_room() {
 async fn a_client_that_does_not_read_its_file_is_dropped() {
     let limits = Limits {
         write: Duration::from_millis(300),
+        // The end of the whole download is not what comes first here.
+        transfer: Duration::from_secs(60),
         ..quick()
     };
-    let world = World::start_with("deaf", vec![picture("$p", ANN)], limits).await;
-    let file = vec![7u8; 8 * 1024 * 1024];
-    world.put_file("$p", "x", file.clone());
+    let messages = || vec![picture("$large", ANN), picture("$small", ANN)];
+    let world = World::start_with("deaf", messages(), limits).await;
+    let large = vec![7u8; 8 * 1024 * 1024];
+    world.put_file("$large", "x", large.clone());
+    world.put_file("$small", "x", b"the file".to_vec());
     let mut deaf = Vec::new();
     for _ in 0..2 {
-        deaf.push(wanting(&world, "$p").await);
+        deaf.push(wanting(&world, "$large").await);
     }
     world
         .until("both are asked for", |world| world.fetched().len() == 2)
         .await;
-    // Both places are taken by clients that read nothing; a third gets its file.
-    let mut raw = wanting(&world, "$p").await;
-    assert_eq!(raw.header().await["bytes"], file.len());
-    assert!(raw.bytes(file.len()).await.unwrap() == file);
-    // What the others find is no whole file.
+    // Both places are taken by clients that read nothing; a third gets its file. (The
+    // socket holds all of it: `serve` never waits for this client, so that a machine that
+    // stands still for a moment does not make it one that reads nothing.)
+    let mut raw = wanting(&world, "$small").await;
+    assert_eq!(raw.header().await["bytes"], 8);
+    assert_eq!(raw.bytes(8).await.unwrap(), b"the file");
+    // The time of each begins when its own file is there, so that one of them may still
+    // have some left. What they find after it is no whole file.
     for mut raw in deaf {
-        assert_eq!(raw.header().await["bytes"], file.len());
-        let part = raw.bytes(file.len()).await;
+        raw.hung_up().await;
+        assert_eq!(raw.header().await["bytes"], large.len());
+        let part = raw.bytes(large.len()).await;
         assert_eq!(part.unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
     }
+    world.stop().await;
+
+    // A client that reads gets a file of that size whole.
+    let world = World::start("reads", messages()).await;
+    world.put_file("$large", "x", large.clone());
+    let mut raw = wanting(&world, "$large").await;
+    assert_eq!(raw.header().await["bytes"], large.len());
+    assert!(raw.bytes(large.len()).await.unwrap() == large);
     world.stop().await;
 }
 
@@ -724,12 +754,15 @@ async fn a_download_has_an_end_and_leaves_nothing_behind() {
     world
         .until("it is given up", |world| world.given_up() == 1)
         .await;
+    world.stop().await;
 
     // `serve` stops while a file is on its way: the client does not wait for it.
-    let mut world = world;
+    let mut world = World::start("stops", vec![picture("$p", ANN)]).await;
+    world.put_file("$p", "x", vec![7; 10]);
+    world.slow_files(true);
     let mut raw = wanting(&world, "$p").await;
     world
-        .until("it is asked for", |world| world.fetched().len() == 2)
+        .until("it is asked for", |world| world.fetched().len() == 1)
         .await;
     world.fake.stop().await;
     let mut last = raw.hear().await;
@@ -801,11 +834,7 @@ async fn a_file_is_wanted_first_and_then_taken_to_its_last_byte() {
 /// connection ends, and the worker never hears of the file.
 #[tokio::test]
 async fn a_file_that_is_not_as_it_was_stated_is_not_sent() {
-    let limits = Limits {
-        write: Duration::from_millis(300),
-        ..quick()
-    };
-    let world = World::start_with("stated", Vec::new(), limits).await;
+    let world = World::start("stated", Vec::new()).await;
     let ended = async |mut raw: Raw, code: Code, why: &str| {
         let refused = raw.refused().await;
         assert_eq!(refused.code, code, "{}", refused.message);
@@ -824,11 +853,21 @@ async fn a_file_that_is_not_as_it_was_stated_is_not_sent() {
     raw.announce(about(10)).await;
     raw.give(b"1234567890\n").await;
     ended(raw, Code::BadRequest, "more came").await;
-    // 10 stated and 5 sent, and then nothing.
-    let mut raw = Raw::open(&world.socket()).await;
-    raw.announce(about(10)).await;
-    raw.give(b"12345").await;
-    ended(raw, Code::Timeout, "in time").await;
+    // 10 stated and 5 sent, and then nothing; once more than there are places. (Only here is
+    // the time short: the others are to have theirs, however slow the machine is.)
+    let limits = Limits {
+        write: Duration::from_millis(300),
+        ..quick()
+    };
+    let hasty = World::start_with("hasty", Vec::new(), limits).await;
+    for _ in 0..3 {
+        let mut raw = Raw::open(&hasty.socket()).await;
+        raw.announce(about(10)).await;
+        raw.give(b"12345").await;
+        ended(raw, Code::Timeout, "in time").await;
+    }
+    assert!(hasty.rooms_asked().is_empty() && hasty.sent_files().is_empty());
+    hasty.stop().await;
     // A client that does not wait to be asked: its bytes are no requests either.
     let file = br#"{"op":"send","room":"Agents","text":"x"}"#;
     let mut raw = Raw::open(&world.socket()).await;

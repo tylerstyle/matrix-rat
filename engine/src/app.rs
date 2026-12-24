@@ -1,5 +1,7 @@
 //! Application state and input handling. The event loop is the shell's (`shell::terminal`).
 
+#[cfg(all(test, not(target_family = "wasm")))]
+mod again;
 mod attach;
 mod big_upload;
 mod catching;
@@ -22,7 +24,7 @@ mod gallery;
 pub mod global_search;
 pub(crate) mod grant;
 mod identity;
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzzing"))]
 mod inventory;
 mod keybinds;
 mod keywords;
@@ -43,6 +45,8 @@ mod poll;
 mod previews;
 mod push;
 mod qr_login;
+#[cfg(all(any(test, feature = "fuzzing"), not(target_family = "wasm")))]
+pub(crate) mod random;
 mod recovery;
 mod replaced;
 mod rooms;
@@ -3544,9 +3548,8 @@ impl App {
                     self.forget_what_the_account_kept();
                     self.show_toast("Logging out…");
                 } else {
-                    menu.confirm_logout = true;
                     // The question does not wait for the answer.
-                    menu.logout_asked = Some(request);
+                    menu.ask_logout(request);
                     self.devices.next_request = request;
                     self.send_matrix(MatrixCmd::Devices(
                         crate::matrix::DevicesCmd::CatchesAfterLogout { request },
@@ -3554,6 +3557,15 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Whether messages may be caught after a logout: not where it is known that they are not.
+    pub(crate) fn may_catch(&self) -> bool {
+        use crate::matrix::Catching;
+        !matches!(
+            self.devices.catching,
+            Some(Catching::Off | Catching::Unsupported)
+        )
     }
 
     /// What the "Log out" of the login screen (of a session to log in to again) says:
@@ -6073,7 +6085,10 @@ impl App {
             Action::Back => self.back(),
             Action::CloseChat => self.leave_for_room_list(),
             Action::PageUp => {
-                self.timeline.scroll += self.timeline.page.saturating_sub(1).max(1);
+                // At the oldest message already, it may stand at the most there is until the
+                // next draw.
+                let step = self.timeline.page.saturating_sub(1).max(1);
+                self.timeline.scroll = self.timeline.scroll.saturating_add(step);
                 self.timeline.older_armed = true;
             }
             Action::PageDown => {
@@ -8189,6 +8204,7 @@ impl App {
     // ----- input ---------------------------------------------------------------------
 
     pub fn on_event(&mut self, event: InputEvent) {
+        self.show_open_field(&event);
         self.typing_from = Some(self.composer_mark());
         self.first_room_used(&event);
         match event {
@@ -12493,6 +12509,28 @@ mod tests {
             !screen_text(&terminal).contains("No messages yet"),
             "an empty room it is not"
         );
+    }
+
+    /// On a phone the room list covers the chat: how far it is scrolled is only set right
+    /// when it is drawn again. PageUp before that still ends at the oldest message.
+    #[test]
+    fn jump_to_the_oldest_and_page_up_under_the_room_list_end_at_the_oldest_message() {
+        let (mut app, _, _commands) = connected();
+        let mut terminal = Terminal::new(TestBackend::new(41, 23)).unwrap();
+        let messages: Vec<Message> = (0..80)
+            .map(|n| remote(&n.to_string(), "ann", &format!("message no. {n}.")))
+            .collect();
+        app.on_matrix(timeline(&app, messages));
+        redraw(&mut app, &mut terminal);
+        find(&terminal, "message no. 79.");
+        app.set_focus(Pane::Sidebar);
+        redraw(&mut app, &mut terminal);
+        assert!(!screen_text(&terminal).contains("message no."));
+        app.perform(Action::JumpToOldest);
+        app.perform(Action::PageUp);
+        app.set_focus(Pane::Composer);
+        redraw(&mut app, &mut terminal);
+        find(&terminal, "message no. 0.");
     }
 
     /// In a room with more than a screen of messages, older history that could not be

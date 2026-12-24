@@ -145,3 +145,10 @@ path = "fuzz_targets/webm_opus.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "app_events"
+path = "fuzz_targets/app_events.rs"
+test = false
+doc = false
+bench = false

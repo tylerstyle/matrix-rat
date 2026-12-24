@@ -519,7 +519,7 @@ mod tests {
         let text = screen(&mut app, &mut terminal);
         find(
             &text,
-            "Del again to remove, Esc to keep · “beta” will no longer",
+            "Del again removes, Esc keeps · “beta” will no longer",
         );
         assert!(sent(&mut commands).is_empty());
         // Esc steps back from the question, and only from it.
