@@ -8,30 +8,57 @@
 //! first ([`past_messages`]), the user decides, and an invitation without the past goes out
 //! by a request of our own ([`invite_alone`]).
 //!
+//! The keys go to the devices that the person's identity vouches for. So before they do,
+//! that identity is looked at as the server has it now ([`standing`]): if it is not the one
+//! known here, or that cannot be told, nothing is sent until the user has said so
+//! ([`Doubt`]). The SDK asks for the person's keys once more right before it sends: what
+//! that brings is watched, and another identity stops it before anything goes out
+//! ([`watched`]). It is looked at once more afterwards ([`PastShared::Changed`]).
+//!
 //! The SDK's switch for this (`with_enable_share_history_on_invite`) stays on: it is the
 //! same one that has us take the keys others send along with their invitations.
 
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
+use futures::Stream;
+use futures::task::AtomicWaker;
+use matrix_sdk::encryption::identities::{IdentityUpdates, UserIdentity};
 use matrix_sdk::ruma::UserId;
 use matrix_sdk::ruma::api::client::membership::invite_user::v3::{
     InvitationRecipient, InviteUserId, Request as InviteRequest,
 };
+use matrix_sdk::ruma::api::client::state::get_state_event_for_key;
 use matrix_sdk::ruma::api::error::ErrorKind;
+use matrix_sdk::ruma::events::StateEventType;
 use matrix_sdk::ruma::events::room::history_visibility::HistoryVisibility;
+use matrix_sdk::ruma::events::room::member::MembershipState;
 use matrix_sdk::{Client, HttpError, Room, RoomState};
-use matrix_sdk_base::crypto::{OlmError, SessionRecipientCollectionError};
+use matrix_sdk_base::crypto::{CryptoStoreError, OlmError, SessionRecipientCollectionError};
 
 use super::manage::{explain, failed, room};
 use crate::rt;
 
 /// How long it may take to find out what a room shows of its past. Everything is in the
 /// store, except in a room whose encryption is not known yet: there the server is asked.
+/// The server gets as long to say what a person's identity is.
 pub const LOOK: Duration = Duration::from_secs(10);
 
 /// Said with an invitation that the server refused after the past was shared. (They cannot
 /// get the messages themselves without being in the room.)
 const KEYS_OUT: &str = "Their devices may already have the keys to past messages.";
+
+/// The same, where the person's identity changed right before the keys were sent.
+const KEYS_OUT_CHANGED: &str = "Their devices may already have the keys to past messages, and \
+                                their identity changed while these were sent: ask them whether \
+                                they reset it.";
+
+/// Said when an invitation with past messages was stopped at a moment when it may have been
+/// sent, and the server gave no answer to whether it was.
+const MAYBE_INVITED: &str = "It is not known whether the invitation went out with the past \
+                             messages: look at the member list.";
 
 /// What someone invited to a room can read of what was written before.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,8 +91,69 @@ pub enum PastShared {
     NoVerifiedDevice,
     /// They were sent, but it could not be seen whether the person has such a device.
     Unsure,
+    /// They were sent, and the person's identity changed after it was looked at.
+    Changed,
     /// Nothing was sent: not wanted, or not possible in this room.
     No,
+}
+
+/// Which identity someone has, by its public key: enough to tell it from another one.
+#[derive(Clone, PartialEq, Eq)]
+pub struct IdentityKey(String);
+
+/// Hand-written: a key says whose it is.
+impl std::fmt::Debug for IdentityKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("IdentityKey")
+    }
+}
+
+#[cfg(test)]
+impl IdentityKey {
+    pub fn for_test(key: &str) -> Self {
+        Self(key.to_owned())
+    }
+}
+
+/// Why someone is not sent the keys to past messages before the user has said so.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Doubt {
+    /// They have another identity (this one) than the one known here, and it was neither
+    /// accepted nor verified since: what the app marks as changed.
+    Changed(IdentityKey),
+    /// The user had verified them, and that no longer holds, as either of the two has another
+    /// identity now. The SDK sends them no keys, whatever the user says.
+    NoLongerVerified,
+    /// The server did not say in time which identity they have now, or the store here does
+    /// not say whether it is another one than before.
+    Unchecked,
+}
+
+impl Doubt {
+    /// In words for the user, the most important ones first: a small screen may have room
+    /// for no more.
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Self::Changed(_) => {
+                "Identity changed: ask them. Most people reset it themselves. Make sure before you \
+                 share past messages."
+            }
+            Self::NoLongerVerified => {
+                "No longer verified. Verify them again, or withdraw the verification, to share \
+                 past messages."
+            }
+            Self::Unchecked => {
+                "Identity not checked. Past messages are not shared unless you turn sharing on."
+            }
+        }
+    }
+
+    /// The least of [`Self::reason`] that says what it is about: its first sentence.
+    pub fn headline(&self) -> &'static str {
+        let reason = self.reason();
+        let end = reason.find('.').map_or(reason.len(), |at| at + 1);
+        reason.get(..end).unwrap_or(reason)
+    }
 }
 
 /// Why someone was not invited.
@@ -76,12 +164,18 @@ pub struct InviteFailed {
     /// It was, or may have been, the sharing of past messages that failed: without them
     /// the invitation may go through.
     pub sharing: bool,
+    /// It was stopped, because there is this to say first, and the user was not told yet.
+    pub doubt: Option<Doubt>,
 }
 
 /// Hand-written: the text can hold a server's words.
 impl std::fmt::Debug for InviteFailed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "InviteFailed(sharing: {})", self.sharing)
+        write!(f, "InviteFailed(sharing: {}", self.sharing)?;
+        if let Some(doubt) = &self.doubt {
+            write!(f, ", {doubt:?}")?;
+        }
+        f.write_str(")")
     }
 }
 
@@ -91,8 +185,36 @@ impl InviteFailed {
         Self {
             text,
             sharing: false,
+            doubt: None,
         }
     }
+
+    /// It was stopped: the user has to hear of `doubt` first, and of what became of the
+    /// `invitation`.
+    fn doubtful(doubt: Doubt, invitation: Invitation) -> Self {
+        let text = match invitation {
+            Invitation::None => format!("{} Not invited yet.", doubt.reason()),
+            Invitation::Earlier => doubt.reason().to_owned(),
+            Invitation::Unknown => format!("{} {MAYBE_INVITED}", doubt.headline()),
+        };
+        Self {
+            text,
+            sharing: true,
+            doubt: Some(doubt),
+        }
+    }
+}
+
+/// What is known of an invitation that was stopped.
+#[derive(Clone, Copy)]
+enum Invitation {
+    /// It did not go out.
+    None,
+    /// The person was invited before it, or in the room: it changes nothing for them, and
+    /// "not invited" would not be true.
+    Earlier,
+    /// The server did not say whether it went out.
+    Unknown,
 }
 
 /// What someone invited to `room` now can read of its past.
@@ -136,8 +258,95 @@ fn unknown(err: &(dyn std::error::Error + 'static)) -> PastMessages {
     PastMessages::Unknown
 }
 
+/// What is known here of someone's identity.
+#[derive(Default)]
+struct Standing {
+    /// Which one they have; none if they were never met, or have none.
+    key: Option<IdentityKey>,
+    doubt: Option<Doubt>,
+}
+
+fn key_of(identity: &UserIdentity) -> IdentityKey {
+    let key = identity.master_key().get_first_key();
+    IdentityKey(key.map_or_else(String::new, |key| key.to_base64()))
+}
+
+/// Someone's identity as the store has it, by the same rules as the mark in their details
+/// and the warning above a room.
+async fn known(room: &Room, user: &UserId) -> Result<Standing, CryptoStoreError> {
+    let client = room.client();
+    let Some(identity) = client.encryption().get_user_identity(user).await? else {
+        return Ok(Standing::default());
+    };
+    let key = key_of(&identity);
+    let doubt = if identity.has_verification_violation() {
+        Some(Doubt::NoLongerVerified)
+    } else {
+        match super::identity::changed_unaccepted(&client, user).await {
+            Some(true) => Some(Doubt::Changed(key.clone())),
+            Some(false) => None,
+            // Nothing here says that it did not change.
+            None => Some(Doubt::Unchecked),
+        }
+    };
+    Ok(Standing {
+        key: Some(key),
+        doubt,
+    })
+}
+
+/// [`known`], after the server was asked for the identity `user` has now; it gets `limit`
+/// to answer.
+///
+/// Somebody never met is not asked about: there is nothing to compare theirs with, and the
+/// SDK gets it before it sends them anything.
+///
+/// A server that answers at once that it cannot reach the person's own server counts as an
+/// answer: the SDK keeps that part to itself. Then the identity known here stands, and the
+/// keys go to that one's devices, if to any.
+async fn standing(room: &Room, user: &UserId, limit: Duration) -> Standing {
+    let unchecked = |err: &CryptoStoreError| {
+        tracing::debug!(why = %crate::logsafe::kind(err), "could not read a person's identity");
+        Standing {
+            key: None,
+            doubt: Some(Doubt::Unchecked),
+        }
+    };
+    match known(room, user).await {
+        Ok(before) if before.key.is_none() => return before,
+        Ok(_) => {}
+        Err(err) => return unchecked(&err),
+    }
+    let encryption = room.client().encryption();
+    let why = match rt::timeout(limit, encryption.request_user_identity(user)).await {
+        Ok(Ok(_)) => None,
+        Ok(Err(err)) => Some(crate::logsafe::kind(&err)),
+        Err(_) => Some(crate::logsafe::TIMED_OUT),
+    };
+    let mut now = match known(room, user).await {
+        Ok(now) => now,
+        Err(err) => return unchecked(&err),
+    };
+    if let Some(why) = why {
+        tracing::debug!(%why, "could not ask for a person's identity");
+        // A change that is known already is the more important thing to say.
+        now.doubt.get_or_insert(Doubt::Unchecked);
+    }
+    now
+}
+
+/// What there is to tell the user before `user_id` is sent the keys to the past of `room`.
+pub(super) async fn doubt(room: &Room, user_id: &str) -> Option<Doubt> {
+    // What is not a user ID is said when it is invited.
+    let user = UserId::parse(user_id).ok()?;
+    standing(room, &user, LOOK).await.doubt
+}
+
 /// Invites `user_id`, with the keys to past messages if `share` and if the room is one
 /// where they can be shared. `what` names it in a failure ("invite").
+///
+/// `despite`: what the user was told about the person and wants to share all the same. Any
+/// other doubt there is now stops the invitation before anything is sent.
 ///
 /// `budget` is for an invitation alone. Sharing has none of ours: the invitation is its
 /// last step, so giving up on it half-way could leave someone with the keys and no
@@ -149,6 +358,7 @@ pub(super) async fn invite(
     user_id: &str,
     what: &'static str,
     share: bool,
+    despite: Option<&Doubt>,
     budget: Duration,
 ) -> Result<PastShared, InviteFailed> {
     let room = room(client, room_id).map_err(InviteFailed::itself)?;
@@ -157,15 +367,63 @@ pub(super) async fn invite(
     // Looked at again, whatever the popup said: where nothing can be shared, the SDK's way
     // would still ask the backup, or fail for want of a verified device.
     if share && past_messages(&room).await == PastMessages::Shareable {
-        return match room.invite_user_by_id(&user).await {
-            Ok(()) => Ok(given(client, &user).await),
+        // Opened before the person is looked at, so that no change falls in between.
+        let updates = match client.encryption().user_identities_stream().await {
+            Ok(updates) => updates,
+            Err(err) => return Err(not_shared(what, &err)),
+        };
+        // Looked at again too: the popup may have said nothing about them yet. Somebody can be
+        // invited a second time, to be given the past.
+        let limit = LOOK.min(budget);
+        let (before, was_in) =
+            futures::join!(standing(&room, &user, limit), is_in(&room, &user, limit));
+        if let Some(doubt) = before.doubt
+            && despite != Some(&doubt)
+        {
+            let invitation = match was_in {
+                Some(true) => Invitation::Earlier,
+                // Nothing was sent, whoever is there.
+                Some(false) | None => Invitation::None,
+            };
+            return Err(InviteFailed::doubtful(doubt, invitation));
+        }
+        let before = before.key;
+        let sharing = room.invite_user_by_id(&user);
+        let (result, changed) = match watched(sharing, updates, &user, before.as_ref()).await {
+            Watched::Done { result, changed } => (result, changed),
+            // It may have been at its last step: the server knows whether it was taken.
+            Watched::Stopped(doubt) => {
+                let is_in = match was_in {
+                    // That would be the earlier invitation.
+                    Some(true) => None,
+                    Some(false) | None => is_in(&room, &user, limit).await,
+                };
+                // Whatever it says, it may take the invitation right after: a message sent
+                // before the sync tells of it is to be encrypted for them too.
+                room.mark_members_missing();
+                match (was_in, is_in) {
+                    (Some(false), Some(true)) => (Ok(()), true),
+                    (Some(true), _) => {
+                        return Err(InviteFailed::doubtful(doubt, Invitation::Earlier));
+                    }
+                    (_, Some(false)) => {
+                        return Err(InviteFailed::doubtful(doubt, Invitation::None));
+                    }
+                    (_, None) | (None, Some(true)) => {
+                        return Err(InviteFailed::doubtful(doubt, Invitation::Unknown));
+                    }
+                }
+            }
+        };
+        return match result {
+            Ok(()) => Ok(given(&room, &user, before.as_ref(), changed).await),
             Err(err) => {
                 let mut failed = not_shared(what, &err);
                 // The keys go out before the invitation, so a refused one comes too late.
                 if stopped_at(&err) == Stopped::Invitation
-                    && given(client, &user).await != PastShared::NoVerifiedDevice
+                    && let Some(out) = keys_out(given(&room, &user, before.as_ref(), changed).await)
                 {
-                    failed.text = format!("{}. {KEYS_OUT}", failed.text.trim_end_matches('.'));
+                    failed.text = format!("{}. {out}", failed.text.trim_end_matches('.'));
                 }
                 Err(failed)
             }
@@ -197,9 +455,201 @@ pub(super) async fn invite_alone(room: &Room, user: &UserId) -> matrix_sdk::Resu
     Ok(())
 }
 
+/// How sharing the past and inviting went while the person's identity was [`watched`].
+enum Watched {
+    /// To its end. `changed`: another identity was told of just as it ended.
+    Done {
+        result: matrix_sdk::Result<()>,
+        changed: bool,
+    },
+    /// Given up on, because of another identity. When the SDK itself was told of it, as it
+    /// asked for the person's keys, nothing went out. But something else can have asked, as a
+    /// sync does, and then `sharing` may have been anywhere.
+    Stopped(Doubt),
+}
+
+/// Runs `sharing`, the SDK's invitation with past messages, for as long as the identity of
+/// `user` stays the one they had `before`. The first word of another one ends it on the
+/// spot.
+///
+/// The SDK tells of what it has stored about an identity (`updates`) while it takes in the
+/// server's answer. From there to the first message to a device it reads its stores
+/// several times and writes to them, and asks the server for keys to devices it has not
+/// talked to: at each of these it comes back here, where `updates` is looked at first. On a
+/// busy machine an answer can be there by the time it is looked for, and nothing waits:
+/// [`News`] sees to it that it comes back here all the same.
+///
+/// Dropping it there is safe: its locks go with it, what it writes it writes in one go, and
+/// what stays is an uploaded file whose key nobody has.
+async fn watched(
+    sharing: impl Future<Output = matrix_sdk::Result<()>>,
+    updates: impl Stream<Item = IdentityUpdates>,
+    user: &UserId,
+    before: Option<&IdentityKey>,
+) -> Watched {
+    // On the heap, as it is large.
+    let mut sharing = Box::pin(sharing);
+    let mut updates = std::pin::pin!(updates);
+    let news = Arc::new(News::default());
+    let news_waker = Waker::from(news.clone());
+    std::future::poll_fn(move |cx| {
+        news.task.register(cx.waker());
+        let mut noted = Context::from_waker(&news_waker);
+        if let Some(doubt) = another_identity(updates.as_mut(), &mut noted, user, before) {
+            return Poll::Ready(Watched::Stopped(doubt));
+        }
+        let step = sharing.as_mut().poll(cx);
+        let doubt = another_identity(updates.as_mut(), &mut noted, user, before);
+        match (step, doubt) {
+            (Poll::Ready(result), doubt) => Poll::Ready(Watched::Done {
+                result,
+                changed: doubt.is_some(),
+            }),
+            (Poll::Pending, Some(doubt)) => Poll::Ready(Watched::Stopped(doubt)),
+            (Poll::Pending, None) => Poll::Pending,
+        }
+    })
+    .await
+}
+
+/// Wakes the task that shares the past when there is news of an identity.
+///
+/// This runs in the middle of the step that brought the news. If that is a step of the
+/// sharing itself, it must not go on to the next one: so its turn ends here. Tokio gives a
+/// task a budget for each, and with none left the next lock or answer it asks for hands
+/// control back, whether there is something to wait for or not.
+#[derive(Default)]
+struct News {
+    task: AtomicWaker,
+}
+
+impl Wake for News {
+    fn wake(self: Arc<Self>) {
+        // In the browser every answer comes in a turn of its own.
+        #[cfg(not(target_family = "wasm"))]
+        end_turn();
+        self.task.wake();
+    }
+}
+
+/// Uses up what is left of the running task's budget. Somebody else's task, as a sync's, is
+/// only put off by a turn.
+#[cfg(not(target_family = "wasm"))]
+fn end_turn() {
+    /// More than Tokio gives (128); where there is no limit, outside a task, this ends too.
+    const ENOUGH: usize = 1024;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "nothing waits for this, and Tokio alone sees it"
+    )]
+    let mut cx = Context::from_waker(Waker::noop());
+    for _ in 0..ENOUGH {
+        let unit = std::pin::pin!(tokio::task::consume_budget());
+        if unit.poll(&mut cx).is_pending() {
+            return;
+        }
+    }
+}
+
+/// Whether `updates` tell by now of another identity of `user` than the one they had
+/// `before`. One that the user has verified is none to stop at, and neither is the first
+/// one of somebody never met.
+fn another_identity(
+    mut updates: Pin<&mut impl Stream<Item = IdentityUpdates>>,
+    cx: &mut Context<'_>,
+    user: &UserId,
+    before: Option<&IdentityKey>,
+) -> Option<Doubt> {
+    let before = before?;
+    while let Poll::Ready(Some(update)) = updates.as_mut().poll_next(cx) {
+        let theirs = update.changed.get(user).or_else(|| update.new.get(user));
+        let Some(identity) = theirs.filter(|identity| !identity.is_verified()) else {
+            continue;
+        };
+        let key = key_of(identity);
+        if key != *before {
+            return Some(if identity.has_verification_violation() {
+                Doubt::NoLongerVerified
+            } else {
+                Doubt::Changed(key)
+            });
+        }
+    }
+    None
+}
+
+/// Whether the server has `user` as invited to the room, or in it; nothing if it gave no
+/// answer to that within `limit`.
+async fn is_in(room: &Room, user: &UserId, limit: Duration) -> Option<bool> {
+    let request = get_state_event_for_key::v3::Request::new(
+        room.room_id().to_owned(),
+        StateEventType::RoomMember,
+        user.to_string(),
+    );
+    let why = match rt::timeout(limit, room.client().send(request)).await {
+        Ok(Ok(answer)) => {
+            let content = answer.into_content();
+            match content.get_field::<MembershipState>("membership") {
+                Ok(Some(membership)) => {
+                    return Some(matches!(
+                        membership,
+                        MembershipState::Invite | MembershipState::Join
+                    ));
+                }
+                Ok(None) | Err(_) => crate::logsafe::Why::Word("no membership in the answer"),
+            }
+        }
+        // They never had anything to do with the room.
+        Ok(Err(err)) if err.client_api_error_kind() == Some(&ErrorKind::NotFound) => {
+            return Some(false);
+        }
+        Ok(Err(err)) => crate::logsafe::kind(&err),
+        Err(_) => crate::logsafe::TIMED_OUT,
+    };
+    tracing::debug!(%why, "could not tell whether someone is invited");
+    None
+}
+
+/// What became of the keys sent with an invitation: whether they went to anyone, and
+/// whether that person still had the identity they had `before`, when it was looked at.
+/// `changed`: they are known to have had another one meanwhile. The SDK gets it anew right
+/// before it sends, and leaves it in the store.
+async fn given(
+    room: &Room,
+    user: &UserId,
+    before: Option<&IdentityKey>,
+    changed: bool,
+) -> PastShared {
+    if changed {
+        return PastShared::Changed;
+    }
+    let given = went_to(&room.client(), user).await;
+    if given == PastShared::NoVerifiedDevice {
+        return given;
+    }
+    match known(room, user).await {
+        // Somebody whose identity was not known before had none that could change.
+        Ok(now) if before.is_some() && now.key.as_ref() != before => PastShared::Changed,
+        Ok(_) => given,
+        Err(err) => {
+            tracing::debug!(why = %crate::logsafe::kind(&err), "could not look at an invited person's identity");
+            given
+        }
+    }
+}
+
+/// What to say of them after the invitation itself was refused, if they went to anyone.
+fn keys_out(shared: PastShared) -> Option<&'static str> {
+    match shared {
+        PastShared::NoVerifiedDevice => None,
+        PastShared::Changed => Some(KEYS_OUT_CHANGED),
+        PastShared::Given | PastShared::Unsure | PastShared::No => Some(KEYS_OUT),
+    }
+}
+
 /// Whether the keys sent with an invitation went to anyone: the SDK gives them only to
 /// devices that their owner has verified, and does not say when there was none.
-async fn given(client: &Client, user: &UserId) -> PastShared {
+async fn went_to(client: &Client, user: &UserId) -> PastShared {
     match client.encryption().get_user_devices(user).await {
         Ok(devices) => {
             let mut given = PastShared::NoVerifiedDevice;
@@ -269,10 +719,10 @@ fn not_shared(what: &'static str, err: &matrix_sdk::Error) -> InviteFailed {
         Stopped::Either => "Could not share past messages or send the invitation",
     };
     tracing::warn!(why = %crate::logsafe::kind(err), "could not {what} with past messages");
-    let (why, instead) = if is_changed_identity(err) {
+    let (why, instead) = if is_lapsed_verification(err) {
         (
-            "this person's identity changed since you verified them".to_owned(),
-            "Verify them again",
+            "your verification of this person no longer counts".to_owned(),
+            "Verify them again, withdraw the verification",
         )
     } else {
         (explain(err), "Try again")
@@ -281,12 +731,14 @@ fn not_shared(what: &'static str, err: &matrix_sdk::Error) -> InviteFailed {
     InviteFailed {
         text: format!("{start}: {why}. {instead}, or turn sharing off."),
         sharing: true,
+        doubt: None,
     }
 }
 
-/// Whether the keys were kept back because the invited person, whom the user had verified,
-/// has another identity now.
-fn is_changed_identity(err: &matrix_sdk::Error) -> bool {
+/// Whether the keys were kept back because the user had verified the invited person and that
+/// no longer holds: either of the two has another identity now, and the error does not say
+/// which.
+fn is_lapsed_verification(err: &matrix_sdk::Error) -> bool {
     matches!(
         err,
         matrix_sdk::Error::OlmError(olm) if matches!(
@@ -322,9 +774,11 @@ pub(super) fn went_in(before: RoomState, room: &Room, err: &matrix_sdk::Error) -
 }
 
 #[cfg(test)]
+mod on_a_server;
+
+#[cfg(test)]
 pub(in crate::matrix) mod tests {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
     use matrix_sdk::ruma::{DeviceId, RoomId};
@@ -350,7 +804,13 @@ pub(in crate::matrix) mod tests {
     pub(in crate::matrix) async fn keys_of(user: &str, device: &str) -> Keys {
         let user_id = <&UserId>::try_from(user).unwrap();
         let machine = OlmMachine::new(user_id, <&DeviceId>::from(device)).await;
-        let made = machine.bootstrap_cross_signing(false).await.unwrap();
+        identity_made_by(&machine).await
+    }
+
+    /// The identity that this device makes for its owner: a new one each time.
+    async fn identity_made_by(machine: &OlmMachine) -> Keys {
+        let (user, device) = (machine.user_id().as_str(), machine.device_id().as_str());
+        let made = machine.bootstrap_cross_signing(true).await.unwrap();
         let upload = made.upload_keys_req.as_ref().unwrap();
         let AnyOutgoingRequest::KeysUpload(keys) = upload.request() else {
             panic!("no upload of the device's keys");
@@ -428,6 +888,13 @@ pub(in crate::matrix) mod tests {
         request.method == "POST" && request.path.ends_with(&format!("/rooms/{ROOM}/invite"))
     }
 
+    /// The question whether Bob is in the room, or invited.
+    fn is_membership(request: &Request) -> bool {
+        request
+            .path
+            .ends_with(&format!("/rooms/{ROOM}/state/m.room.member/{BOB}"))
+    }
+
     fn is_upload(request: &Request) -> bool {
         request.method == "POST" && request.path.ends_with("/upload") && is_media(request)
     }
@@ -477,8 +944,19 @@ pub(in crate::matrix) mod tests {
         bob: Option<Keys>,
         first: impl Fn(&Request) -> Option<Reply> + Send + Sync + 'static,
     ) -> (fake::Server, Client, Room) {
+        let server = server_of_alice(state, bob, first).await;
+        let client = fake::client(&server).await;
+        let room = client.get_room(<&RoomId>::try_from(ROOM).unwrap()).unwrap();
+        (server, client, room)
+    }
+
+    async fn server_of_alice(
+        state: Vec<Value>,
+        bob: Option<Keys>,
+        first: impl Fn(&Request) -> Option<Reply> + Send + Sync + 'static,
+    ) -> fake::Server {
         let invited = Arc::new(AtomicBool::new(false));
-        let server = fake::Server::answering(
+        fake::Server::answering(
             json!({ "join": { ROOM: fake::joined(false, state) } }),
             Box::new(move |request| {
                 if let Some(reply) = first(request) {
@@ -494,6 +972,11 @@ pub(in crate::matrix) mod tests {
                         members.push((BOB, "invite"));
                     }
                     member_list(&members)
+                } else if is_membership(request) {
+                    if !invited.load(Ordering::SeqCst) {
+                        return Some(error(404, "M_NOT_FOUND"));
+                    }
+                    json!({ "membership": "invite" })
                 } else if path.ends_with("/keys/query") && request.body.contains(BOB) {
                     match &bob {
                         Some(bob) => bob.query.clone(),
@@ -522,10 +1005,7 @@ pub(in crate::matrix) mod tests {
                 Some(Reply::Json(answer.to_string()))
             }),
         )
-        .await;
-        let client = fake::client(&server).await;
-        let room = client.get_room(<&RoomId>::try_from(ROOM).unwrap()).unwrap();
-        (server, client, room)
+        .await
     }
 
     /// Alice as [`alice_in`], her device verified, in an encrypted room with an open history
@@ -536,15 +1016,16 @@ pub(in crate::matrix) mod tests {
     ) -> (fake::Server, Client, Room) {
         let state = vec![encryption(), visibility("shared")];
         let (server, client, room) = alice_in(state, bob, first).await;
-        client
-            .encryption()
-            .bootstrap_cross_signing(None)
-            .await
-            .unwrap();
-        say(&room, "before").await;
-        assert_eq!(past_messages(&room).await, PastMessages::Shareable);
+        have_a_past(&client, &room).await;
         assert_eq!(count(&server, is_to_device), 0);
         (server, client, room)
+    }
+
+    async fn have_a_past(client: &Client, room: &Room) {
+        let encryption = client.encryption();
+        encryption.bootstrap_cross_signing(None).await.unwrap();
+        say(room, "before").await;
+        assert_eq!(past_messages(room).await, PastMessages::Shareable);
     }
 
     pub(in crate::matrix) async fn say(room: &Room, text: &str) {
@@ -584,7 +1065,7 @@ pub(in crate::matrix) mod tests {
     async fn past_messages_are_sent_before_the_invitation() {
         let bob = keys_of(BOB, "BOBDEVICE").await;
         let (server, client, _room) = alice_with_a_past(Some(bob), |_| None).await;
-        let result = invite(&client, ROOM, BOB, "invite", true, BUDGET).await;
+        let result = invite(&client, ROOM, BOB, "invite", true, None, BUDGET).await;
         assert_eq!(result, Ok(PastShared::Given));
         let at = |which: fn(&Request) -> bool| server.requests().iter().position(which).unwrap();
         assert!(at(is_upload) < at(is_to_device));
@@ -601,7 +1082,7 @@ pub(in crate::matrix) mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn someone_without_a_verified_device_is_invited_and_it_is_said_that_they_got_nothing() {
         let (server, client, _room) = alice_with_a_past(None, |_| None).await;
-        let result = invite(&client, ROOM, BOB, "invite", true, BUDGET).await;
+        let result = invite(&client, ROOM, BOB, "invite", true, None, BUDGET).await;
         assert_eq!(result, Ok(PastShared::NoVerifiedDevice));
         assert_eq!(count(&server, is_to_device), 0);
         assert_eq!(count(&server, is_invitation), 1);
@@ -612,7 +1093,7 @@ pub(in crate::matrix) mod tests {
     async fn keys_that_went_to_a_stored_device_alone_are_not_said_to_have_arrived() {
         let bob = stored_keys_of(BOB).await;
         let (server, client, _room) = alice_with_a_past(Some(bob), |_| None).await;
-        let result = invite(&client, ROOM, BOB, "invite", true, BUDGET).await;
+        let result = invite(&client, ROOM, BOB, "invite", true, None, BUDGET).await;
         assert_eq!(result, Ok(PastShared::Unsure));
         assert_eq!(count(&server, is_to_device), 1);
         assert_eq!(count(&server, is_invitation), 1);
@@ -626,7 +1107,7 @@ pub(in crate::matrix) mod tests {
         let bob = keys_of(BOB, "BOBDEVICE").await;
         let (server, client, room) = alice_with_a_past(Some(bob), |_| None).await;
         let asked = count(&server, is_members);
-        let result = invite(&client, ROOM, BOB, "invite", false, BUDGET).await;
+        let result = invite(&client, ROOM, BOB, "invite", false, None, BUDGET).await;
         assert_eq!(result, Ok(PastShared::No));
         assert_eq!(count(&server, is_invitation), 1);
         assert_eq!(count(&server, is_media), 0);
@@ -650,7 +1131,7 @@ pub(in crate::matrix) mod tests {
         client.encryption().request_user_identity(me).await.unwrap();
         say(&room, "before").await;
         assert_eq!(past_messages(&room).await, PastMessages::Unverified);
-        let result = invite(&client, ROOM, BOB, "invite", true, BUDGET).await;
+        let result = invite(&client, ROOM, BOB, "invite", true, None, BUDGET).await;
         assert_eq!(result, Ok(PastShared::No));
         assert_eq!(count(&server, is_invitation), 1);
         assert_eq!(count(&server, is_media), 0);
@@ -676,7 +1157,7 @@ pub(in crate::matrix) mod tests {
                 is_upload(request).then(|| error(status, errcode))
             })
             .await;
-            let failed = invite(&client, ROOM, BOB, "invite", true, BUDGET)
+            let failed = invite(&client, ROOM, BOB, "invite", true, None, BUDGET)
                 .await
                 .unwrap_err();
             assert!(failed.sharing, "{errcode}");
@@ -688,7 +1169,7 @@ pub(in crate::matrix) mod tests {
             );
             assert_eq!(count(&server, is_invitation), 0);
             // And without the past it goes through.
-            let result = invite(&client, ROOM, BOB, "invite", false, BUDGET).await;
+            let result = invite(&client, ROOM, BOB, "invite", false, None, BUDGET).await;
             assert_eq!(result, Ok(PastShared::No));
             assert_eq!(count(&server, is_invitation), 1);
         }
@@ -713,7 +1194,7 @@ pub(in crate::matrix) mod tests {
                 is_invitation(request).then(|| error(403, "M_FORBIDDEN"))
             })
             .await;
-            let failed = invite(&client, ROOM, BOB, "invite", share, BUDGET)
+            let failed = invite(&client, ROOM, BOB, "invite", share, None, BUDGET)
                 .await
                 .unwrap_err();
             assert_eq!(failed.text, text);
@@ -729,11 +1210,731 @@ pub(in crate::matrix) mod tests {
         })
         .await;
         let budget = Duration::from_millis(200);
-        let failed = invite(&client, ROOM, BOB, "invite", false, budget)
+        let failed = invite(&client, ROOM, BOB, "invite", false, None, budget)
             .await
             .unwrap_err();
         assert!(!failed.sharing);
         assert!(failed.text.contains(crate::matrix::requests::TOO_SLOW));
+    }
+
+    /// Bob's side of a server that hands out one identity of his after the other: `at` says
+    /// which of `keys`. `quiet`: how many more questions about him it does not answer.
+    pub(in crate::matrix) struct Bobs {
+        keys: Vec<Keys>,
+        at: AtomicUsize,
+        quiet: AtomicUsize,
+        /// He gets the next one as soon as the file with the keys is uploaded, which is
+        /// after he was looked at.
+        next_on_upload: AtomicBool,
+    }
+
+    impl Bobs {
+        pub(in crate::matrix) async fn new(count: usize) -> Arc<Self> {
+            let mut keys = Vec::new();
+            for n in 0..count {
+                keys.push(keys_of(BOB, &format!("BOBDEVICE{n}")).await);
+            }
+            Self::with(keys)
+        }
+
+        /// He resets his identity on the one device he has, which stays the same.
+        async fn on_one_device(count: usize) -> Arc<Self> {
+            let bob = <&UserId>::try_from(BOB).unwrap();
+            let machine = OlmMachine::new(bob, <&DeviceId>::from("BOBDEVICE")).await;
+            let mut keys = Vec::new();
+            for _ in 0..count {
+                keys.push(identity_made_by(&machine).await);
+            }
+            Self::with(keys)
+        }
+
+        fn with(keys: Vec<Keys>) -> Arc<Self> {
+            Arc::new(Self {
+                keys,
+                at: AtomicUsize::new(0),
+                quiet: AtomicUsize::new(0),
+                next_on_upload: AtomicBool::new(false),
+            })
+        }
+
+        pub(in crate::matrix) fn now_has(&self, n: usize) {
+            self.at.store(n, Ordering::SeqCst);
+        }
+
+        pub(in crate::matrix) fn answer(&self, request: &Request) -> Option<Reply> {
+            if is_upload(request) && self.next_on_upload.swap(false, Ordering::SeqCst) {
+                self.at.fetch_add(1, Ordering::SeqCst);
+            }
+            let keys = &self.keys[self.at.load(Ordering::SeqCst)];
+            if is_asking_for_bob(request) {
+                let one_less = |quiet: usize| quiet.checked_sub(1);
+                let quiet = self
+                    .quiet
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, one_less);
+                return Some(if quiet.is_ok() {
+                    Reply::Never
+                } else {
+                    Reply::Json(keys.query.to_string())
+                });
+            }
+            request
+                .path
+                .ends_with("/keys/claim")
+                .then(|| Reply::Json(keys.claim.to_string()))
+        }
+    }
+
+    /// Waits for something the server sees, for a few seconds at most.
+    async fn until(seen: impl Fn() -> bool) {
+        for _ in 0..1000 {
+            if seen() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("the server did not see it");
+    }
+
+    fn is_asking_for_bob(request: &Request) -> bool {
+        request.path.ends_with("/keys/query") && request.body.contains(BOB)
+    }
+
+    pub(in crate::matrix) async fn meet_bob(client: &Client) {
+        let bob = <&UserId>::try_from(BOB).unwrap();
+        let met = client.encryption().request_user_identity(bob).await;
+        assert!(met.unwrap().is_some());
+    }
+
+    /// Alice in a room with a past she can share, and Bob, whom she has met with the first
+    /// of his `count` identities.
+    async fn alice_who_met_bob(count: usize) -> (fake::Server, Client, Room, Arc<Bobs>) {
+        let bobs = Bobs::new(count).await;
+        let answering = bobs.clone();
+        let (server, client, room) =
+            alice_with_a_past(None, move |request| answering.answer(request)).await;
+        meet_bob(&client).await;
+        assert_eq!(doubt(&room, BOB).await, None);
+        (server, client, room, bobs)
+    }
+
+    /// Nothing of the past left this device, and nobody was invited.
+    fn assert_nothing_sent(server: &fake::Server) {
+        assert_eq!(count(server, is_media), 0);
+        assert_eq!(count(server, is_to_device), 0);
+        assert_eq!(count(server, is_invitation), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn someone_whose_identity_changed_gets_the_past_only_when_the_user_was_told_and_says_so()
+    {
+        let (server, client, room, bobs) = alice_who_met_bob(2).await;
+        bobs.now_has(1);
+        // Whatever the popup knew: here it knew nothing.
+        let failed = invite(&client, ROOM, BOB, "invite", true, None, BUDGET)
+            .await
+            .unwrap_err();
+        assert_nothing_sent(&server);
+        assert!(failed.sharing);
+        assert_eq!(
+            failed.text,
+            "Identity changed: ask them. Most people reset it themselves. Make sure before you \
+             share past messages. Not invited yet."
+        );
+        let told = failed.doubt.unwrap();
+        assert!(matches!(told, Doubt::Changed(_)));
+        assert_eq!(doubt(&room, BOB).await, Some(told.clone()));
+        // It could not be checked, or that is all that was said: not the same thing.
+        let less = Some(&Doubt::Unchecked);
+        let failed = invite(&client, ROOM, BOB, "invite", true, less, BUDGET)
+            .await
+            .unwrap_err();
+        assert_eq!(failed.doubt.as_ref(), Some(&told));
+        assert_nothing_sent(&server);
+        let result = invite(&client, ROOM, BOB, "invite", true, Some(&told), BUDGET).await;
+        assert_eq!(result, Ok(PastShared::Given));
+        assert_eq!(count(&server, is_to_device), 1);
+        assert_eq!(count(&server, is_invitation), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn without_the_past_a_changed_identity_holds_up_no_invitation() {
+        let (server, client, _room, bobs) = alice_who_met_bob(2).await;
+        bobs.now_has(1);
+        let asked = count(&server, is_asking_for_bob);
+        let result = invite(&client, ROOM, BOB, "invite", false, None, BUDGET).await;
+        assert_eq!(result, Ok(PastShared::No));
+        assert_eq!(count(&server, is_asking_for_bob), asked);
+        assert_eq!(count(&server, is_to_device), 0);
+    }
+
+    /// What the user agreed to is the identity they were told about.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_identity_that_changed_once_more_is_told_once_more() {
+        let (server, client, room, bobs) = alice_who_met_bob(3).await;
+        bobs.now_has(1);
+        let told = doubt(&room, BOB).await.unwrap();
+        bobs.now_has(2);
+        let failed = invite(&client, ROOM, BOB, "invite", true, Some(&told), BUDGET)
+            .await
+            .unwrap_err();
+        assert_nothing_sent(&server);
+        let now = failed.doubt.unwrap();
+        assert!(matches!(now, Doubt::Changed(_)));
+        assert_ne!(now, told);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_identity_that_was_accepted_is_no_news_any_more() {
+        let (_server, client, room, bobs) = alice_who_met_bob(2).await;
+        bobs.now_has(1);
+        assert!(doubt(&room, BOB).await.is_some());
+        let bob = <&UserId>::try_from(BOB).unwrap();
+        let identity = client.encryption().get_user_identity(bob).await;
+        identity.unwrap().unwrap().pin().await.unwrap();
+        assert_eq!(doubt(&room, BOB).await, None);
+        let result = invite(&client, ROOM, BOB, "invite", true, None, BUDGET).await;
+        assert_eq!(result, Ok(PastShared::Given));
+    }
+
+    /// Something else, as a sync does, hears of another identity while the invitation itself
+    /// is out: it is not said that nobody was invited when they were.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_identity_that_changes_when_the_past_is_out_is_told_with_the_invitation() {
+        for arrived in [true, false] {
+            let bobs = Bobs::new(2).await;
+            let answering = bobs.clone();
+            let out = AtomicBool::new(false);
+            let (server, client, _room) = alice_with_a_past(None, move |request| {
+                if is_invitation(request) {
+                    out.store(true, Ordering::SeqCst);
+                    return Some(Reply::Late("{}".into()));
+                }
+                if is_membership(request) {
+                    return Some(if arrived && out.load(Ordering::SeqCst) {
+                        Reply::Json(json!({ "membership": "invite" }).to_string())
+                    } else {
+                        error(404, "M_NOT_FOUND")
+                    });
+                }
+                answering.answer(request)
+            })
+            .await;
+            meet_bob(&client).await;
+            let sharing = invite(&client, ROOM, BOB, "invite", true, None, BUDGET);
+            let syncing = async {
+                until(|| count(&server, is_invitation) > 0).await;
+                bobs.now_has(1);
+                meet_bob(&client).await;
+            };
+            let (result, ()) = tokio::join!(sharing, syncing);
+            if arrived {
+                assert_eq!(result, Ok(PastShared::Changed));
+            } else {
+                assert!(matches!(result.unwrap_err().doubt, Some(Doubt::Changed(_))));
+            }
+            // They were on their way to the identity that was looked at.
+            let told = server.requests().into_iter().find(is_to_device).unwrap();
+            assert!(told.body.contains("BOBDEVICE0"));
+            assert_eq!(count(&server, is_to_device), 1);
+        }
+    }
+
+    /// Which of the two asked, the SDK or a sync beside it, cannot be told from the news: so
+    /// the server is asked each time before it is said that nobody was invited. One that
+    /// gives no answer leaves it open.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn whoever_heard_of_the_change_the_server_says_whether_the_invitation_went_out() {
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Says {
+            Nobody,
+            Has(&'static str),
+            /// It does not say.
+            Nothing,
+            /// An answer without what was asked for.
+            Blank,
+            /// Not in time.
+            Silence,
+        }
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Told {
+            Invited,
+            NotInvited,
+            /// Invited some time ago: that says nothing of this invitation.
+            Earlier,
+            Unknown,
+        }
+        use Says::{Blank, Has, Nobody, Nothing, Silence};
+        // Each with a server and an account of its own, so all at once.
+        let mut rows = tokio::task::JoinSet::new();
+        for (before, after, expected) in [
+            (Nobody, Nobody, Told::NotInvited),
+            (Nobody, Has("invite"), Told::Invited),
+            (Nobody, Has("join"), Told::Invited),
+            (Nobody, Has("leave"), Told::NotInvited),
+            (Has("leave"), Has("invite"), Told::Invited),
+            (Has("invite"), Has("invite"), Told::Earlier),
+            (Has("join"), Nothing, Told::Earlier),
+            (Nobody, Nothing, Told::Unknown),
+            (Nobody, Blank, Told::Unknown),
+            (Nobody, Silence, Told::Unknown),
+            (Nothing, Nothing, Told::Unknown),
+            (Nothing, Has("invite"), Told::Unknown),
+            (Nothing, Nobody, Told::NotInvited),
+        ] {
+            rows.spawn(async move {
+                let bobs = Bobs::new(2).await;
+                let answering = bobs.clone();
+                let uploaded = AtomicBool::new(false);
+                let (server, client, _room) = alice_with_a_past(None, move |request| {
+                    if is_upload(request) {
+                        uploaded.store(true, Ordering::SeqCst);
+                    }
+                    if is_membership(request) {
+                        let now = uploaded.load(Ordering::SeqCst);
+                        return Some(match if now { after } else { before } {
+                            Has(known) => Reply::Json(json!({ "membership": known }).to_string()),
+                            Nobody => error(404, "M_NOT_FOUND"),
+                            Nothing => error(403, "M_FORBIDDEN"),
+                            Blank => Reply::Json("{}".to_owned()),
+                            Silence => Reply::Never,
+                        });
+                    }
+                    answering.answer(request)
+                })
+                .await;
+                meet_bob(&client).await;
+                bobs.next_on_upload.store(true, Ordering::SeqCst);
+                let budget = match after {
+                    Silence => Duration::from_secs(5),
+                    Nobody | Has(_) | Nothing | Blank => BUDGET,
+                };
+                let result = invite(&client, ROOM, BOB, "invite", true, None, budget).await;
+                let shown = format!("{before:?}, {after:?}: {result:?}");
+                assert_eq!(
+                    result == Ok(PastShared::Changed),
+                    expected == Told::Invited,
+                    "{shown}"
+                );
+                if let Err(failed) = result {
+                    let text = failed.text;
+                    assert!(matches!(failed.doubt, Some(Doubt::Changed(_))), "{shown}");
+                    assert!(text.starts_with("Identity changed"), "{shown}: {text}");
+                    assert_eq!(
+                        text.ends_with("Not invited yet."),
+                        expected == Told::NotInvited,
+                        "{shown}: {text}"
+                    );
+                    assert_eq!(
+                        text.ends_with(
+                            "It is not known whether the invitation went out with the past messages: \
+                             look at the member list."
+                        ),
+                        expected == Told::Unknown,
+                        "{shown}: {text}"
+                    );
+                }
+                let asked = |which: fn(&Request) -> bool| {
+                    let requests = server.requests();
+                    let at = requests.iter().position(is_upload).unwrap();
+                    requests[at..].iter().filter(|r| which(r)).count()
+                };
+                assert_eq!(
+                    asked(is_membership),
+                    usize::from(expected != Told::Earlier),
+                    "{shown}"
+                );
+                assert_eq!(asked(is_to_device), 0, "{shown}");
+            });
+        }
+        while let Some(row) = rows.join_next().await {
+            row.unwrap();
+        }
+    }
+
+    /// Between the news and the message to the device the SDK waits for the server. On a busy
+    /// machine that answer can be there by the time it is looked for, and then nothing waits.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn news_of_another_identity_stops_the_next_step_also_when_nothing_has_to_be_waited_for() {
+        let (_server, client, room, bobs) = alice_who_met_bob(2).await;
+        let bob = <&UserId>::try_from(BOB).unwrap();
+        let before = known(&room, bob).await.unwrap().key;
+        let updates = client.encryption().user_identities_stream().await.unwrap();
+        bobs.now_has(1);
+        let free = tokio::sync::Mutex::new(());
+        let sent = AtomicBool::new(false);
+        let sharing = async {
+            meet_bob(&client).await;
+            drop(free.lock().await);
+            sent.store(true, Ordering::SeqCst);
+            Ok(())
+        };
+        let ended = watched(sharing, updates, bob, before.as_ref()).await;
+        assert!(matches!(ended, Watched::Stopped(Doubt::Changed(_))));
+        assert!(!sent.load(Ordering::SeqCst));
+    }
+
+    /// Somebody can be invited once more, to be given the past: that they are not invited yet
+    /// would not be true of them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn of_somebody_invited_before_it_is_not_said_that_they_are_not() {
+        for (membership, not_yet) in [("invite", false), ("join", false), ("leave", true)] {
+            let bobs = Bobs::new(2).await;
+            let answering = bobs.clone();
+            let (_server, client, _room) = alice_with_a_past(None, move |request| {
+                if is_membership(request) {
+                    let known = json!({ "membership": membership });
+                    return Some(Reply::Json(known.to_string()));
+                }
+                answering.answer(request)
+            })
+            .await;
+            meet_bob(&client).await;
+            bobs.now_has(1);
+            let failed = invite(&client, ROOM, BOB, "invite", true, None, BUDGET)
+                .await
+                .unwrap_err();
+            assert!(matches!(failed.doubt, Some(Doubt::Changed(_))));
+            assert_eq!(
+                failed.text.contains("Not invited yet."),
+                not_yet,
+                "{membership}: {}",
+                failed.text
+            );
+        }
+    }
+
+    /// The same while the file goes up: nothing went to anyone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_identity_that_changes_during_the_upload_stops_it_there() {
+        let bobs = Bobs::new(2).await;
+        let answering = bobs.clone();
+        let (server, client, _room) = alice_with_a_past(None, move |request| {
+            if is_membership(request) {
+                return Some(error(404, "M_NOT_FOUND"));
+            }
+            is_upload(request)
+                .then_some(Reply::Never)
+                .or_else(|| answering.answer(request))
+        })
+        .await;
+        meet_bob(&client).await;
+        let sharing = invite(&client, ROOM, BOB, "invite", true, None, BUDGET);
+        let syncing = async {
+            until(|| count(&server, is_upload) > 0).await;
+            bobs.now_has(1);
+            meet_bob(&client).await;
+        };
+        let both = async { tokio::join!(sharing, syncing) };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(10), both)
+            .await
+            .expect("it waited for the upload");
+        assert!(matches!(result.unwrap_err().doubt, Some(Doubt::Changed(_))));
+        assert_eq!(count(&server, is_to_device), 0);
+        assert_eq!(count(&server, is_invitation), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn news_of_others_or_of_the_same_identity_stop_no_invitation() {
+        const CAROL: &str = "@carol:localhost";
+        let bobs = Bobs::new(1).await;
+        let answering = bobs.clone();
+        let carols = [
+            keys_of(CAROL, "FIRST").await.query,
+            keys_of(CAROL, "SECOND").await.query,
+        ];
+        let asked = AtomicUsize::new(0);
+        let (server, client, room) = alice_with_a_past(None, move |request| {
+            if request.path.ends_with("/keys/query") && request.body.contains(CAROL) {
+                let n = asked.fetch_add(1, Ordering::SeqCst);
+                return Some(Reply::Json(carols[n.min(1)].to_string()));
+            }
+            if is_upload(request) {
+                let file = json!({ "content_uri": "mxc://localhost/keys" });
+                return Some(Reply::Late(file.to_string()));
+            }
+            answering.answer(request)
+        })
+        .await;
+        meet_bob(&client).await;
+        let sharing = invite(&client, ROOM, BOB, "invite", true, None, BUDGET);
+        let syncing = async {
+            until(|| count(&server, is_upload) > 0).await;
+            let encryption = client.encryption();
+            let carol = <&UserId>::try_from(CAROL).unwrap();
+            for _ in 0..2 {
+                let met = encryption.request_user_identity(carol).await;
+                assert!(met.unwrap().is_some());
+            }
+            let changed = super::super::identity::changed_unaccepted(&client, carol).await;
+            assert_eq!(changed, Some(true));
+            // Stored anew, which the SDK tells as a change.
+            let bob = <&UserId>::try_from(BOB).unwrap();
+            let identity = encryption.get_user_identity(bob).await;
+            identity.unwrap().unwrap().pin().await.unwrap();
+        };
+        let (result, ()) = tokio::join!(sharing, syncing);
+        assert_eq!(result, Ok(PastShared::Given));
+        assert_eq!(count(&server, is_to_device), 1);
+        assert_eq!(doubt(&room, BOB).await, None);
+    }
+
+    /// The store can have an identity and not say whether it changed: that is no word of its
+    /// being the same. (Here it is the user's own, which it compares with nothing.)
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_identity_that_nothing_is_said_of_was_not_checked() {
+        let (_server, _client, room, _bobs) = alice_who_met_bob(1).await;
+        let own = known(&room, room.own_user_id()).await.unwrap();
+        assert!(own.key.is_some());
+        assert_eq!(own.doubt, Some(Doubt::Unchecked));
+    }
+
+    /// The second net, for a change that nobody told of in time.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn after_the_invitation_the_identity_is_compared_once_more() {
+        let (_server, _client, room, bobs) = alice_who_met_bob(2).await;
+        let bob = <&UserId>::try_from(BOB).unwrap();
+        let key = known(&room, bob).await.unwrap().key;
+        assert_eq!(
+            given(&room, bob, key.as_ref(), false).await,
+            PastShared::Given
+        );
+        assert_eq!(
+            given(&room, bob, key.as_ref(), true).await,
+            PastShared::Changed
+        );
+        bobs.now_has(1);
+        assert!(doubt(&room, BOB).await.is_some());
+        let changed = given(&room, bob, key.as_ref(), false).await;
+        assert_eq!(changed, PastShared::Changed);
+        assert_eq!(keys_out(changed), Some(KEYS_OUT_CHANGED));
+        // Never met before: nothing to compare.
+        assert_eq!(given(&room, bob, None, false).await, PastShared::Given);
+    }
+
+    /// The SDK asks for the person's keys once more after the file with the keys to the past
+    /// went up: what the server says then is what the user has to hear of, and nothing goes
+    /// to that identity's devices before.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_identity_that_changes_while_the_past_is_on_its_way_stops_it() {
+        let (server, client, _room, bobs) = alice_who_met_bob(2).await;
+        bobs.next_on_upload.store(true, Ordering::SeqCst);
+        let failed = invite(&client, ROOM, BOB, "invite", true, None, BUDGET)
+            .await
+            .unwrap_err();
+        assert_eq!(count(&server, is_upload), 1);
+        assert_eq!(count(&server, is_to_device), 0);
+        assert_eq!(count(&server, is_invitation), 0);
+        assert!(failed.sharing);
+        let told = failed.doubt.unwrap();
+        assert!(matches!(told, Doubt::Changed(_)));
+        // Dropped half-way, it left nothing behind that stands in the way of the next one.
+        let result = invite(&client, ROOM, BOB, "invite", true, Some(&told), BUDGET).await;
+        assert_eq!(result, Ok(PastShared::Given));
+        assert_eq!(count(&server, is_to_device), 1);
+        assert_eq!(count(&server, is_invitation), 1);
+    }
+
+    /// The identity that was looked at is back in the store by the time the invitation is
+    /// through, and nothing there tells of the other one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_identity_that_changes_and_changes_back_is_not_passed_over() {
+        let bobs = Bobs::new(2).await;
+        let answering = bobs.clone();
+        let (server, client, _room) = alice_with_a_past(None, move |request| {
+            let reply = answering.answer(request);
+            // Told of the second one once, after the upload.
+            if is_asking_for_bob(request) {
+                answering.now_has(0);
+            }
+            if is_invitation(request) {
+                return Some(Reply::Late("{}".into()));
+            }
+            reply
+        })
+        .await;
+        meet_bob(&client).await;
+        bobs.next_on_upload.store(true, Ordering::SeqCst);
+        // What a sync would do that says Bob's keys are to be asked for.
+        let asking = async {
+            for _ in 0..200 {
+                if count(&server, is_invitation) > 0 {
+                    meet_bob(&client).await;
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let sharing = invite(&client, ROOM, BOB, "invite", true, None, BUDGET);
+        let (result, ()) = tokio::join!(sharing, asking);
+        assert!(
+            matches!(&result, Err(failed) if matches!(failed.doubt, Some(Doubt::Changed(_)))),
+            "{result:?}"
+        );
+        assert_eq!(count(&server, is_to_device), 0);
+    }
+
+    /// With the stores the app has, and with a device that Alice talks to already: then
+    /// the SDK has no key to ask the server for between the new identity and the sending.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_identity_on_a_known_device_stops_the_past_too() {
+        let bobs = Bobs::on_one_device(2).await;
+        let answering = bobs.clone();
+        let state = vec![encryption(), visibility("shared")];
+        let server = server_of_alice(state, None, move |request| answering.answer(request)).await;
+        let (paths, client, _crypto) =
+            crate::matrix::session::test_profile(&server.url, "invite-known-device").await;
+        let room = client.get_room(<&RoomId>::try_from(ROOM).unwrap()).unwrap();
+        have_a_past(&client, &room).await;
+        meet_bob(&client).await;
+        let result = invite(&client, ROOM, BOB, "invite", true, None, BUDGET).await;
+        assert_eq!(result, Ok(PastShared::Given));
+        let is_claim = |request: &Request| request.path.ends_with("/keys/claim");
+        assert_eq!(count(&server, is_claim), 1);
+        assert_eq!(count(&server, is_to_device), 1);
+        bobs.next_on_upload.store(true, Ordering::SeqCst);
+        let result = invite(&client, ROOM, BOB, "invite", true, None, BUDGET).await;
+        assert!(
+            matches!(&result, Err(failed) if matches!(failed.doubt, Some(Doubt::Changed(_)))),
+            "{result:?}"
+        );
+        assert_eq!(count(&server, is_to_device), 1);
+        let told = result.unwrap_err().doubt;
+        let result = invite(&client, ROOM, BOB, "invite", true, told.as_ref(), BUDGET).await;
+        assert_eq!(result, Ok(PastShared::Given));
+        assert_eq!(count(&server, is_to_device), 2);
+        assert_eq!(count(&server, is_claim), 1);
+        drop(room);
+        assert!(crate::matrix::session::test_profile_closes(client, &paths).await);
+        let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_identity_that_cannot_be_checked_in_time_is_told_as_that_and_not_as_a_change() {
+        let (server, client, room, bobs) = alice_who_met_bob(2).await;
+        bobs.quiet.store(usize::MAX, Ordering::SeqCst);
+        let short = Duration::from_millis(300);
+        let failed = tokio::time::timeout(
+            Duration::from_secs(5),
+            invite(&client, ROOM, BOB, "invite", true, None, short),
+        )
+        .await
+        .expect("it waited on")
+        .unwrap_err();
+        assert_eq!(failed.doubt, Some(Doubt::Unchecked));
+        assert_eq!(
+            failed.text,
+            "Identity not checked. Past messages are not shared unless you turn sharing on. Not \
+             invited yet."
+        );
+        assert_nothing_sent(&server);
+        // The user said to go on, and by now the server tells of a change: that is more than
+        // they were told.
+        bobs.quiet.store(0, Ordering::SeqCst);
+        bobs.now_has(1);
+        let told = Some(&Doubt::Unchecked);
+        let failed = invite(&client, ROOM, BOB, "invite", true, told, BUDGET)
+            .await
+            .unwrap_err();
+        assert!(matches!(failed.doubt, Some(Doubt::Changed(_))));
+        assert_nothing_sent(&server);
+        // Known now, a server that goes quiet does not make it less.
+        bobs.quiet.store(usize::MAX, Ordering::SeqCst);
+        let bob = <&UserId>::try_from(BOB).unwrap();
+        assert_eq!(standing(&room, bob, short).await.doubt, failed.doubt);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sharing_goes_on_with_someone_who_could_not_be_checked_if_the_user_says_so() {
+        let (server, client, _room, bobs) = alice_who_met_bob(1).await;
+        let short = Duration::from_millis(300);
+        // The worker's own question gets no answer, whichever way it goes on; the SDK's does.
+        bobs.quiet.store(1, Ordering::SeqCst);
+        let failed = invite(&client, ROOM, BOB, "invite", true, None, short)
+            .await
+            .unwrap_err();
+        assert_eq!(failed.doubt, Some(Doubt::Unchecked));
+        assert_nothing_sent(&server);
+        bobs.quiet.store(1, Ordering::SeqCst);
+        let told = failed.doubt.as_ref();
+        let result = invite(&client, ROOM, BOB, "invite", true, told, short).await;
+        assert_eq!(result, Ok(PastShared::Given));
+        assert_eq!(bobs.quiet.load(Ordering::SeqCst), 0);
+        assert_eq!(count(&server, is_to_device), 1);
+    }
+
+    /// There is nothing to compare: no question to the server, and none to the user.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn somebody_never_met_is_invited_with_the_past_as_ever() {
+        let bobs = Bobs::new(1).await;
+        let answering = bobs.clone();
+        let (server, client, room) =
+            alice_with_a_past(None, move |request| answering.answer(request)).await;
+        assert_eq!(doubt(&room, BOB).await, None);
+        assert_eq!(count(&server, is_asking_for_bob), 0);
+        let result = invite(&client, ROOM, BOB, "invite", true, None, BUDGET).await;
+        assert_eq!(result, Ok(PastShared::Given));
+        assert_eq!(count(&server, is_to_device), 1);
+    }
+
+    /// The SDK would send them nothing, and say so only after the file went up.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn someone_who_was_verified_and_is_no_longer_gets_nothing_whatever_the_user_says() {
+        let bobs = Bobs::new(2).await;
+        let signed = Arc::new(std::sync::Mutex::new(None::<Value>));
+        let (answering, signing) = (bobs.clone(), signed.clone());
+        let (server, client, room) = alice_with_a_past(None, move |request| {
+            if request.path.ends_with("/keys/signatures/upload") && request.body.contains(BOB) {
+                let body: Value = serde_json::from_str(&request.body).unwrap();
+                let key = body[BOB].as_object().unwrap().values().next().unwrap();
+                *signing.lock().unwrap() = Some(key["signatures"][fake::ME].clone());
+                return Some(Reply::Json("{}".into()));
+            }
+            // The first identity comes with Alice's signature, once she has given it.
+            if is_asking_for_bob(request) && answering.at.load(Ordering::SeqCst) == 0 {
+                let mut query = answering.keys[0].query.clone();
+                if let Some(signature) = &*signing.lock().unwrap() {
+                    query["master_keys"][BOB]["signatures"][fake::ME] = signature.clone();
+                }
+                return Some(Reply::Json(query.to_string()));
+            }
+            answering.answer(request)
+        })
+        .await;
+        meet_bob(&client).await;
+        let bob = <&UserId>::try_from(BOB).unwrap();
+        let encryption = client.encryption();
+        let identity = encryption.get_user_identity(bob).await.unwrap().unwrap();
+        identity.verify().await.unwrap();
+        let identity = encryption.request_user_identity(bob).await.unwrap();
+        assert!(identity.unwrap().is_verified());
+        assert_eq!(doubt(&room, BOB).await, None);
+        bobs.now_has(1);
+        assert_eq!(doubt(&room, BOB).await, Some(Doubt::NoLongerVerified));
+        let failed = invite(&client, ROOM, BOB, "invite", true, None, BUDGET)
+            .await
+            .unwrap_err();
+        assert_eq!(failed.doubt, Some(Doubt::NoLongerVerified));
+        assert_eq!(
+            failed.text,
+            "No longer verified. Verify them again, or withdraw the verification, to share past \
+             messages. Not invited yet."
+        );
+        assert_nothing_sent(&server);
+        // Why the popup offers no switch for them.
+        let told = Some(&Doubt::NoLongerVerified);
+        let failed = invite(&client, ROOM, BOB, "invite", true, told, BUDGET)
+            .await
+            .unwrap_err();
+        assert!(failed.text.contains("Verify them again"), "{}", failed.text);
+        assert_eq!(count(&server, is_to_device), 0);
+        assert_eq!(count(&server, is_invitation), 0);
+        // One of the two ways out that are named: the identity they have now is taken as it
+        // is, without being verified.
+        let identity = encryption.get_user_identity(bob).await.unwrap().unwrap();
+        identity.withdraw_verification().await.unwrap();
+        assert_eq!(doubt(&room, BOB).await, None);
+        let result = invite(&client, ROOM, BOB, "invite", true, None, BUDGET).await;
+        assert_eq!(result, Ok(PastShared::Given));
     }
 
     #[test]
@@ -750,8 +1951,8 @@ pub(in crate::matrix) mod tests {
         }
         assert_eq!(
             not_shared("invite", &changed).text,
-            "Not invited. Past messages could not be shared: this person's identity changed \
-             since you verified them. Verify them again, or turn sharing off."
+            "Not invited. Past messages could not be shared: your verification of this person no \
+             longer counts. Verify them again, withdraw the verification, or turn sharing off."
         );
     }
 
@@ -760,8 +1961,18 @@ pub(in crate::matrix) mod tests {
         let failed = InviteFailed {
             text: "Not invited. words of the server".into(),
             sharing: true,
+            doubt: None,
         };
         assert_eq!(format!("{failed:?}"), "InviteFailed(sharing: true)");
+        // Nor the key that tells one identity from another.
+        let failed = InviteFailed::doubtful(
+            Doubt::Changed(IdentityKey("bobs key".into())),
+            Invitation::Unknown,
+        );
+        assert_eq!(
+            format!("{failed:?}"),
+            "InviteFailed(sharing: true, Changed(IdentityKey))"
+        );
     }
 
     /// An invitation to a direct chat, on a server that lets us in and then refuses the note
@@ -819,172 +2030,5 @@ pub(in crate::matrix) mod tests {
         // One that is refused is a failure as before.
         let (_server, _client, room) = invited_to_a_chat(Some((403, "M_FORBIDDEN"))).await;
         assert!(join(&room).await.is_err());
-    }
-
-    /// End-to-end against a local homeserver that registers with a token: Ann writes in an
-    /// encrypted room with an open history and invites Bob with past messages and Carol
-    /// without. Bob reads the old message without a restart, Carol does not, and both read
-    /// the next one.
-    #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "needs a local homeserver"]
-    async fn bob_invited_with_past_messages_reads_them_and_carol_invited_without_does_not() {
-        use matrix_sdk::config::SyncSettings;
-        use matrix_sdk::ruma::api::client::room::create_room::v3::Request as CreateRoom;
-        use matrix_sdk::ruma::api::client::uiaa::{AuthData, Password, UserIdentifier};
-        use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
-        use matrix_sdk::ruma::events::room::history_visibility::RoomHistoryVisibilityEventContent;
-        use matrix_sdk::ruma::events::{EmptyStateKey, InitialStateEvent};
-        use matrix_sdk_ui::timeline::RoomExt as _;
-
-        const PASSWORD: &str = "pass1234";
-
-        /// A new account, its device verified by its own identity, syncing.
-        async fn account(name: &str) -> (Client, tokio::task::JoinHandle<()>) {
-            let homeserver = std::env::var("MATRIX_RAT_TEST_HOMESERVER")
-                .unwrap_or_else(|_| "http://127.0.0.1:6167".into());
-            let token =
-                std::env::var("MATRIX_RAT_TEST_REG_TOKEN").unwrap_or_else(|_| "devtoken".into());
-            let client = crate::matrix::collect::tests::register_and_login_test_user(
-                &homeserver,
-                name,
-                PASSWORD,
-                &token,
-                false,
-            )
-            .await;
-            client.sync_once(SyncSettings::default()).await.unwrap();
-            let encryption = client.encryption();
-            if let Err(err) = encryption.bootstrap_cross_signing(None).await {
-                let asked = err
-                    .as_uiaa_response()
-                    .expect("cross-signing")
-                    .session
-                    .clone();
-                let user = UserIdentifier::Matrix(
-                    matrix_sdk::ruma::api::client::uiaa::MatrixUserIdentifier::new(name.to_owned()),
-                );
-                let mut password = Password::new(user, PASSWORD.to_owned());
-                password.session = asked;
-                encryption
-                    .bootstrap_cross_signing(Some(AuthData::Password(password)))
-                    .await
-                    .unwrap();
-            }
-            let syncing = client.clone();
-            let sync = tokio::spawn(async move {
-                let _ = syncing.sync(SyncSettings::default()).await;
-            });
-            (client, sync)
-        }
-
-        /// The texts `client` can read in the room now, the older ones asked for.
-        async fn readable(client: &Client, room_id: &RoomId) -> Vec<String> {
-            let room = client.get_room(room_id).unwrap();
-            let timeline = room.timeline().await.unwrap();
-            let _ = timeline.paginate_backwards(50).await;
-            timeline
-                .items()
-                .await
-                .iter()
-                .filter_map(|item| Some(item.as_event()?.content().as_message()?.body().to_owned()))
-                .collect()
-        }
-
-        /// Waits until `client` reads `wanted` in the room.
-        async fn reads(client: &Client, room_id: &RoomId, wanted: &str) -> bool {
-            tokio::time::timeout(Duration::from_secs(30), async {
-                loop {
-                    if readable(client, room_id).await.iter().any(|t| t == wanted) {
-                        return;
-                    }
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                }
-            })
-            .await
-            .is_ok()
-        }
-
-        /// Accepts the invitation to the room once the sync tells of it.
-        async fn accept(client: &Client, room_id: &RoomId) {
-            tokio::time::timeout(Duration::from_secs(30), async {
-                loop {
-                    if let Some(room) = client.get_room(room_id)
-                        && room.state() == RoomState::Invited
-                    {
-                        return join(&room).await.unwrap();
-                    }
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-            })
-            .await
-            .expect("no invitation came");
-        }
-
-        let suffix = format!(
-            "{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_millis()
-        );
-        let (ann, ann_sync) = account(&format!("past_a_{suffix}")).await;
-        let (bob, bob_sync) = account(&format!("past_b_{suffix}")).await;
-        let (carol, carol_sync) = account(&format!("past_c_{suffix}")).await;
-
-        let mut create = CreateRoom::new();
-        create.initial_state = vec![
-            InitialStateEvent::new(
-                EmptyStateKey,
-                RoomEncryptionEventContent::with_recommended_defaults(),
-            )
-            .to_raw_any(),
-            InitialStateEvent::new(
-                EmptyStateKey,
-                RoomHistoryVisibilityEventContent::new(HistoryVisibility::Shared),
-            )
-            .to_raw_any(),
-        ];
-        let room = ann.create_room(create).await.unwrap();
-        let room_id = room.room_id().to_owned();
-        tokio::time::timeout(Duration::from_secs(30), async {
-            while past_messages(&room).await != PastMessages::Shareable {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        })
-        .await
-        .expect("the room's history cannot be shared");
-        say(&room, "the old message").await;
-
-        let id = |client: &Client| client.user_id().unwrap().to_string();
-        assert_eq!(
-            invite(&ann, room_id.as_str(), &id(&bob), "invite", true, BUDGET).await,
-            Ok(PastShared::Given)
-        );
-        assert_eq!(
-            invite(&ann, room_id.as_str(), &id(&carol), "invite", false, BUDGET).await,
-            Ok(PastShared::No)
-        );
-        accept(&bob, &room_id).await;
-        accept(&carol, &room_id).await;
-        assert!(reads(&bob, &room_id, "the old message").await);
-
-        say(&room, "the next message").await;
-        assert!(reads(&bob, &room_id, "the next message").await);
-        assert!(reads(&carol, &room_id, "the next message").await);
-        // By now she has all she will get.
-        let hers = readable(&carol, &room_id).await;
-        assert!(
-            !hers.iter().any(|text| text == "the old message"),
-            "{hers:?}"
-        );
-
-        for sync in [ann_sync, bob_sync, carol_sync] {
-            sync.abort();
-        }
-        for client in [&ann, &bob, &carol] {
-            let _ = client.get_room(&room_id).unwrap().leave().await;
-            let _ = client.matrix_auth().logout().await;
-        }
     }
 }

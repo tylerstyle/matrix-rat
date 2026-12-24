@@ -3234,7 +3234,7 @@ fn reason_confirm(frame: &mut Frame, app: &mut App, area: Rect, form: &mut Reaso
     }
 }
 
-fn toast(frame: &mut Frame, app: &mut App, area: Rect, notice: &ToastPopup) {
+fn toast(frame: &mut Frame, app: &mut App, area: Rect, notice: &mut ToastPopup) {
     let text = sanitize(&notice.text);
     let box_width = 56u16.min(area.width.saturating_sub(2)).max(20);
     let inner_width = box_width.saturating_sub(4).max(1) as usize;
@@ -3246,7 +3246,21 @@ fn toast(frame: &mut Frame, app: &mut App, area: Rect, notice: &ToastPopup) {
     let Some(rect) = centered(area, box_width, desired_h) else {
         return;
     };
-    let inner = popup(frame, app, area, rect, "Notice", "Enter · Esc close");
+    let page = usize::from(rect.height.saturating_sub(2)).max(1);
+    let hidden = lines.len().saturating_sub(page);
+    notice.page = page;
+    notice.scroll = notice.scroll.min(hidden);
+    let from = notice.scroll;
+    let (title, keys) = if hidden > 0 {
+        let to = from + page;
+        (
+            format!("Notice · {}–{to} of {}", from + 1, lines.len()),
+            "↑↓ scroll · Esc close",
+        )
+    } else {
+        ("Notice".to_owned(), "Enter · Esc close")
+    };
+    let inner = popup(frame, app, area, rect, &title, keys);
     if inner.width == 0 || inner.height == 0 {
         return;
     }
@@ -3255,6 +3269,8 @@ fn toast(frame: &mut Frame, app: &mut App, area: Rect, notice: &ToastPopup) {
         Paragraph::new(Text::from(
             lines
                 .into_iter()
+                .skip(from)
+                .take(page)
                 .map(|line| Line::from(Span::styled(line, theme.style(Role::Text))))
                 .collect::<Vec<_>>(),
         ))

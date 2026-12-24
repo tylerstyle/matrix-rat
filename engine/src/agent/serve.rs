@@ -738,6 +738,7 @@ impl Hub {
             | MatrixEvent::BrowserLoginUrl(_)
             | MatrixEvent::LoginQr { .. }
             | MatrixEvent::BrowserLoginBack { .. }
+            | MatrixEvent::NewLogin
             | MatrixEvent::Sync(_)
             | MatrixEvent::SyncTrouble(_)
             | MatrixEvent::Recovery(_)

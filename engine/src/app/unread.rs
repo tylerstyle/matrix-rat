@@ -93,8 +93,8 @@ enum Line {
         count: u32,
         /// Where the SDK's read marker was in the messages that arrived last.
         marker: Marker,
-        /// Opened before the session's first sync was through: the messages that
-        /// were there then are those of the last run.
+        /// Opened before the session's first sync was through (or by the app itself
+        /// right after it): the messages that were there then are those of the last run.
         early: bool,
     },
     /// Above the first surviving message in `targets` (the frozen id, plus later
@@ -200,8 +200,16 @@ impl Unread {
 
     /// Whether the messages of a room that was opened early can be trusted to
     /// hold what was missed.
-    fn settled(&self) -> bool {
+    pub(super) fn settled(&self) -> bool {
         !self.catching_up && self.caught_up_at.is_none_or(|at| at.elapsed() >= CATCH_UP)
+    }
+
+    /// For a test between the first sync and [`CATCH_UP`] after it, however long the test
+    /// takes to get there: the time does not run out by itself.
+    #[cfg(test)]
+    pub(super) fn settle_later(&mut self) {
+        self.catching_up = false;
+        self.caught_up_at = Some(Instant::now() + Duration::from_secs(3600));
     }
 
     #[cfg(test)]
@@ -302,6 +310,7 @@ impl App {
         if !self.worker_live() {
             return;
         }
+        let early = self.first_room_may_change();
         let Some(room) = self.open_index().and_then(|open| self.rooms.get_mut(open)) else {
             self.unread.line = Line::Off;
             self.unread.pending_mark = None;
@@ -318,7 +327,7 @@ impl App {
         self.unread.line = Line::Waiting {
             count: room.unread,
             marker: Marker::Missing,
-            early: self.unread.catching_up,
+            early: self.unread.catching_up || early,
         };
         self.timeline_rev += 1;
     }

@@ -394,10 +394,14 @@ a short feature list. From the test build, with what the review added:
     say so on 2026-11-28), makes the token request itself, asks `whoami`, whose device the
     stores are made for (a `whoami` naming no device is refused), calls `restore_session`
     with an `OAuthSession` and saves the record and the passphrase together. The token
-    request and `whoami` time out after 30 s; tokens of a login that cannot be kept are
-    revoked (RFC 7009; a password login's are logged out). The stable scope names, as the
-    SDK now uses. https for the account service's endpoints (`require_https`, test build
-    `oauth.rs:57`).
+    request and `whoami` time out after 30 s; a login that cannot be kept is revoked with
+    its refresh token, or its access token if it has no other (RFC 7009; a password login is
+    logged out). Not so a login again that may be of the device in use: one that `whoami` did
+    not confirm, or whose stores or passphrase could not be checked, or one of that very
+    device beside a saved session of another version, a damaged one or another session's
+    (`Relogin::ends`; only a device whose stores are gone is ended itself). The stable
+    scope names, as the SDK now uses. https for the account service's endpoints
+    (`require_https`, test build `oauth.rs:57`).
   - An answer with no pending login in this tab (started in Safari, answered in the
     home-screen app, or the other way round): the address is cleaned and the login screen
     says "No OAuth login was started here; try again here", as the test build does
@@ -414,15 +418,17 @@ a short feature list. From the test build, with what the review added:
   (`ReauthOutcome { kept_device: true }`); another device makes it a fresh login (new
   store, the old one deleted at the next start) with the native note ("Server issued a new
   device ID; started a fresh local store.", `matrix/mod.rs:1865-1867`). One rule for every
-  login again (`record::relogin`): the same device without its stores, their passphrase
+  login again (`record::relogin`): another account is refused, its tokens given back and
+  nothing changed here; the same device without its stores, their passphrase
   or its record is refused and its tokens given back (new stores would give it new keys);
-  after a login by the browser the record goes too, and the login screen says the session
-  was ended; on the password form it says "log out, then log in". A saved session of
+  after a login by the browser the record goes too, and the login screen says that the
+  stores are gone; on the password form it says "log out, then log in". A saved session of
   another version, a damaged one or another session's is never written over (tokens given
-  back). The re-authenticate form has "Log out", on both platforms: Esc shows what it
-  loses (the device's keys and the messages kept here; what cannot be decrypted elsewhere
-  stays unreadable without a key backup) and never moves the focus; logging out is an act
-  of its own, Tab to it and Enter (the footer then says "Enter log out") or a tap on it. The
+  back, but not those of the device the login was for). The re-authenticate form has "Log
+  out", on both platforms: Esc shows what it loses (the device's keys and the messages kept
+  here; what cannot be decrypted elsewhere stays unreadable without a key backup) and never
+  moves the focus; logging out is an act of its own, Tab to it and Enter (the footer then
+  says "Enter log out") or a tap on it. The
   session goes here only; its device stays listed on the account (there is no token left
   to tell the server with).
 - Logout: remove the record and the passphrase (the stores are unreadable at once; the

@@ -13436,9 +13436,11 @@ mod tests {
             cleanup_rooms.push(room_id.clone());
 
             alice.manage(ManageCmd::Invite {
+                request: 1,
                 room_id: room_id.clone(),
                 user_id: bob.user_id.clone(),
                 share: true,
+                despite: None,
             });
             tokio::time::timeout(Duration::from_secs(30), async {
                 loop {
@@ -14090,9 +14092,11 @@ mod tests {
             cleanup_rooms.push(room_id.clone());
 
             alice.manage(ManageCmd::Invite {
+                request: 1,
                 room_id: room_id.clone(),
                 user_id: bob_user_id.clone(),
                 share: true,
+                despite: None,
             });
             tokio::time::timeout(Duration::from_secs(30), async {
                 loop {
