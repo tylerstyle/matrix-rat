@@ -32,9 +32,22 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, editor: &mut Editor) {
 
     let theme = app.theme.clone();
 
+    // The list, its buttons and a question come first: in a low window the preset and the
+    // line below it give way, and what the selected binding is called in the config.
+    let asks = matches!(editor.stage, EditorStage::Conflict { .. });
+    let button_rows: u16 = 1;
+    let prompt_rows = u16::from(asks || inner.height >= 6);
+    // A binding and its heading, or the one before it.
+    let list_least = 2;
+    let spare = inner
+        .height
+        .saturating_sub(button_rows + prompt_rows + list_least);
+    let preset_rows = u16::from(spare >= 1);
+    let rule_rows = u16::from(spare >= 2);
+
     // Top bar: preset selector (`◂ default ▸`) + edited badge.
     let preset_row = row(inner, 0);
-    if preset_row.height > 0 && preset_row.width >= 16 {
+    if preset_rows == 1 && preset_row.width >= 16 {
         let preset_name = app.keymap.preset().name();
         let mut x = preset_row.x;
         let mut spans = vec![
@@ -65,11 +78,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, editor: &mut Editor) {
         crate::ui::draw_line(frame.buffer_mut(), preset_row, &Line::from(spans));
     }
 
-    // Reserve bottom status + buttons rows cleanly when height permits.
-    let button_rows = u16::from(inner.height >= 5);
-    let prompt_rows = u16::from(inner.height >= 6);
-    let top_rows = u16::from(inner.height >= 3) + 1; // preset + rule (if >=3)
-    if inner.height >= 3 {
+    if rule_rows == 1 {
         let rule = "─".repeat(inner.width as usize);
         frame.render_widget(
             Line::from(Span::styled(rule, theme.style(Role::Border))),
@@ -77,7 +86,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, editor: &mut Editor) {
         );
     }
 
-    let list_top = if inner.height >= 3 { top_rows } else { 1 };
+    let list_top = preset_rows + rule_rows;
     let list_height = inner
         .height
         .saturating_sub(list_top + button_rows + prompt_rows) as usize;
@@ -102,9 +111,12 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, editor: &mut Editor) {
         if editor.scroll > max_scroll {
             editor.scroll = max_scroll;
         }
-        // Keep selected item visible when navigating by keyboard/click (including its heading).
-        if editor.follow_selection && !items.is_empty() {
+        // Keep selected item visible when navigating by keyboard/click (including its heading),
+        // and while a key is waited for or asked about: it is for that one.
+        let follows = editor.follow_selection || !matches!(editor.stage, EditorStage::Browse);
+        if follows && !items.is_empty() {
             let top_target = if selected_item > 0
+                && list_height > 1
                 && matches!(items[selected_item - 1], DisplayItem::Heading(_))
             {
                 selected_item - 1
@@ -256,36 +268,34 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, editor: &mut Editor) {
     }
 
     // Button bar row.
-    if button_rows == 1 {
-        let btn_row = row(inner, inner.height - 1);
-        let btns: &[(EditorButton, &str, bool)] = match editor.stage {
-            EditorStage::Conflict { .. } => &[
-                (EditorButton::ConfirmReplace, " Replace ", true),
-                (EditorButton::CancelPrompt, " Cancel ", false),
-            ],
-            EditorStage::Browse | EditorStage::Capture => &[
-                (
-                    EditorButton::Rebind,
-                    " Rebind ",
-                    matches!(editor.stage, EditorStage::Capture),
-                ),
-                (EditorButton::Unbind, " Unbind ", false),
-                (EditorButton::Reset, " Reset ", false),
-                (EditorButton::ResetAll, " Reset all ", false),
-                (EditorButton::Close, " Close ", false),
-            ],
-        };
-        let mut x = btn_row.x;
-        for &(id, label, focused) in btns {
-            let w = width(label) as u16;
-            if x + w > btn_row.right() {
-                break;
-            }
-            let r = Rect::new(x, btn_row.y, w, 1);
-            let hit = HitId::KeybindBtn(id);
-            button(frame, &theme, r, label, focused);
-            app.hits.add(r, hit);
-            x += w + 2;
+    let btn_row = row(inner, inner.height - 1);
+    let btns: &[(EditorButton, &str, bool)] = match editor.stage {
+        EditorStage::Conflict { .. } => &[
+            (EditorButton::ConfirmReplace, " Replace ", true),
+            (EditorButton::CancelPrompt, " Cancel ", false),
+        ],
+        EditorStage::Browse | EditorStage::Capture => &[
+            (
+                EditorButton::Rebind,
+                " Rebind ",
+                matches!(editor.stage, EditorStage::Capture),
+            ),
+            (EditorButton::Unbind, " Unbind ", false),
+            (EditorButton::Reset, " Reset ", false),
+            (EditorButton::ResetAll, " Reset all ", false),
+            (EditorButton::Close, " Close ", false),
+        ],
+    };
+    let mut x = btn_row.x;
+    for &(id, label, focused) in btns {
+        let w = width(label) as u16;
+        if x + w > btn_row.right() {
+            break;
         }
+        let r = Rect::new(x, btn_row.y, w, 1);
+        let hit = HitId::KeybindBtn(id);
+        button(frame, &theme, r, label, focused);
+        app.hits.add(r, hit);
+        x += w + 2;
     }
 }
