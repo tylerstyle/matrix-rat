@@ -1460,6 +1460,8 @@ pub(in crate::matrix) mod tests {
             Unknown,
         }
         use Says::{Blank, Has, Nobody, Nothing, Silence};
+        // Each with a server and an account of its own, so all at once.
+        let mut rows = tokio::task::JoinSet::new();
         for (before, after, expected) in [
             (Nobody, Nobody, Told::NotInvited),
             (Nobody, Has("invite"), Told::Invited),
@@ -1475,68 +1477,73 @@ pub(in crate::matrix) mod tests {
             (Nothing, Has("invite"), Told::Unknown),
             (Nothing, Nobody, Told::NotInvited),
         ] {
-            let bobs = Bobs::new(2).await;
-            let answering = bobs.clone();
-            let uploaded = AtomicBool::new(false);
-            let (server, client, _room) = alice_with_a_past(None, move |request| {
-                if is_upload(request) {
-                    uploaded.store(true, Ordering::SeqCst);
-                }
-                if is_membership(request) {
-                    let now = uploaded.load(Ordering::SeqCst);
-                    return Some(match if now { after } else { before } {
-                        Has(known) => Reply::Json(json!({ "membership": known }).to_string()),
-                        Nobody => error(404, "M_NOT_FOUND"),
-                        Nothing => error(403, "M_FORBIDDEN"),
-                        Blank => Reply::Json("{}".to_owned()),
-                        Silence => Reply::Never,
-                    });
-                }
-                answering.answer(request)
-            })
-            .await;
-            meet_bob(&client).await;
-            bobs.next_on_upload.store(true, Ordering::SeqCst);
-            let budget = match after {
-                Silence => Duration::from_secs(5),
-                Nobody | Has(_) | Nothing | Blank => BUDGET,
-            };
-            let result = invite(&client, ROOM, BOB, "invite", true, None, budget).await;
-            let shown = format!("{before:?}, {after:?}: {result:?}");
-            assert_eq!(
-                result == Ok(PastShared::Changed),
-                expected == Told::Invited,
-                "{shown}"
-            );
-            if let Err(failed) = result {
-                let text = failed.text;
-                assert!(matches!(failed.doubt, Some(Doubt::Changed(_))), "{shown}");
-                assert!(text.starts_with("Identity changed"), "{shown}: {text}");
+            rows.spawn(async move {
+                let bobs = Bobs::new(2).await;
+                let answering = bobs.clone();
+                let uploaded = AtomicBool::new(false);
+                let (server, client, _room) = alice_with_a_past(None, move |request| {
+                    if is_upload(request) {
+                        uploaded.store(true, Ordering::SeqCst);
+                    }
+                    if is_membership(request) {
+                        let now = uploaded.load(Ordering::SeqCst);
+                        return Some(match if now { after } else { before } {
+                            Has(known) => Reply::Json(json!({ "membership": known }).to_string()),
+                            Nobody => error(404, "M_NOT_FOUND"),
+                            Nothing => error(403, "M_FORBIDDEN"),
+                            Blank => Reply::Json("{}".to_owned()),
+                            Silence => Reply::Never,
+                        });
+                    }
+                    answering.answer(request)
+                })
+                .await;
+                meet_bob(&client).await;
+                bobs.next_on_upload.store(true, Ordering::SeqCst);
+                let budget = match after {
+                    Silence => Duration::from_secs(5),
+                    Nobody | Has(_) | Nothing | Blank => BUDGET,
+                };
+                let result = invite(&client, ROOM, BOB, "invite", true, None, budget).await;
+                let shown = format!("{before:?}, {after:?}: {result:?}");
                 assert_eq!(
-                    text.ends_with("Not invited yet."),
-                    expected == Told::NotInvited,
-                    "{shown}: {text}"
+                    result == Ok(PastShared::Changed),
+                    expected == Told::Invited,
+                    "{shown}"
                 );
+                if let Err(failed) = result {
+                    let text = failed.text;
+                    assert!(matches!(failed.doubt, Some(Doubt::Changed(_))), "{shown}");
+                    assert!(text.starts_with("Identity changed"), "{shown}: {text}");
+                    assert_eq!(
+                        text.ends_with("Not invited yet."),
+                        expected == Told::NotInvited,
+                        "{shown}: {text}"
+                    );
+                    assert_eq!(
+                        text.ends_with(
+                            "It is not known whether the invitation went out with the past messages: \
+                             look at the member list."
+                        ),
+                        expected == Told::Unknown,
+                        "{shown}: {text}"
+                    );
+                }
+                let asked = |which: fn(&Request) -> bool| {
+                    let requests = server.requests();
+                    let at = requests.iter().position(is_upload).unwrap();
+                    requests[at..].iter().filter(|r| which(r)).count()
+                };
                 assert_eq!(
-                    text.ends_with(
-                        "It is not known whether the invitation went out with the past messages: \
-                         look at the member list."
-                    ),
-                    expected == Told::Unknown,
-                    "{shown}: {text}"
+                    asked(is_membership),
+                    usize::from(expected != Told::Earlier),
+                    "{shown}"
                 );
-            }
-            let asked = |which: fn(&Request) -> bool| {
-                let requests = server.requests();
-                let at = requests.iter().position(is_upload).unwrap();
-                requests[at..].iter().filter(|r| which(r)).count()
-            };
-            assert_eq!(
-                asked(is_membership),
-                usize::from(expected != Told::Earlier),
-                "{shown}"
-            );
-            assert_eq!(asked(is_to_device), 0, "{shown}");
+                assert_eq!(asked(is_to_device), 0, "{shown}");
+            });
+        }
+        while let Some(row) = rows.join_next().await {
+            row.unwrap();
         }
     }
 
