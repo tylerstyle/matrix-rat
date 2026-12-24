@@ -26,7 +26,7 @@
 //! 9. The palette opens from the main view and from the find bar.
 //!
 //! `STEPS=1` in the environment prints each step of a run as it is taken, and the frame in
-//! which a rule was broken, for a case the fuzzer found. All of it is the demo's and this
+//! which a rule was broken or the last one, for a case the fuzzer found. All of it is the demo's and this
 //! file's, nothing private.
 
 use std::time::Duration;
@@ -239,56 +239,15 @@ impl Known {
     }
 }
 
-/// At any size.
-const ANY: (u16, u16) = (u16::MAX, u16::MAX);
-
 #[rustfmt::skip]
 const KNOWN: &[Known] = &{
-    use Rule::{
-        AskedAgainInPlace, FocusShown, InsideTheWindow, ListShown, OnTheScreen, WayOutShown,
-    };
+    use Rule::{FocusShown, InsideTheWindow, OnTheScreen};
     [
-        // A button moves as it asks to be pressed again.
-        Known::new(AskedAgainInPlace, "RoomInfo", "Do(Manage(Member", ANY, "580005000500010a9601"),
-        Known::new(AskedAgainInPlace, "RoomInfo", "Do(Manage(Row(", (0, 26), "171807000a038c"),
-        Known::new(AskedAgainInPlace, "UserInfo", "UserInfoRow(", (0, 24), "f90c14421401001203b4"),
-        Known::new(AskedAgainInPlace, "Menu", "Menu(", (0, 24), "00002b00111800050903160200121409"),
-        Known::new(AskedAgainInPlace, "Settings", "Setting(", (48, 24), "000e6100190300126105177472001696121309002502050f03130000124405"),
-        // The way out of a window is cut off, and the buttons beside it.
-        Known::new(WayOutShown, "Keys Key", "Esc or its button", (0, 20), "42010200"),
-        Known::new(FocusShown, "Keys Key", "Do(Devices(", (0, 20), "42010300"),
-        // A list has no room for a row.
-        Known::new(ListShown, "Keybinds Browse", "a row", (0, 16), "7d010300"),
-        Known::new(ListShown, "Keybinds Capture", "a row", (0, 16), "100103000a0000"),
-        Known::new(ListShown, "Keybinds Conflict", "a row", (0, 16), "eb010300000000"),
-        // What has the focus is not scrolled to, or has no room: in low windows (a phone
-        // held sideways, or with its keyboard up) ...
-        Known::new(FocusShown, "RoomInfo", "the field Name", ANY, "c4005e000a3239"),
-        Known::new(FocusShown, "RoomInfo", "the field Topic", ANY, "570612900a0700170200"),
-        Known::new(FocusShown, "RoomInfo", "the field Your name", ANY, "5706021b0a0228"),
-        Known::new(FocusShown, "RoomInfo", "the field Reason", (0, 20), "c50104000a7504"),
-        Known::new(FocusShown, "RoomInfo", "Do(Manage(RoleOption(", (0, 24), "84000300"),
-        Known::new(FocusShown, "UserInfo", "the field Reason", (0, 24), "1f010200"),
-        Known::new(FocusShown, "UserInfo", "UserInfoRoleOption(", (0, 24), "8d000300"),
-        Known::new(FocusShown, "New Preview", "the field Reason", (0, 20), "81010200"),
-        Known::new(FocusShown, "New Preview", "Do(Manage(PreviewBtn(", (31, 20), "14010200000000"),
-        Known::new(FocusShown, "New Create", "Do(Manage(", (0, 20), "65010200000100"),
-        Known::new(FocusShown, "New Create", "the field Address", (0, 20), "65010300120303000306"),
-        Known::new(FocusShown, "New CreateSpace", "Do(Manage(", (0, 20), "7f0102000a14000a1c00"),
-        Known::new(FocusShown, "New CreateSpace", "the field Address", (0, 20), "0001000000000012210000010005020017dd7b1203d8000000160300"),
-        Known::new(FocusShown, "Saved Remind", "the field Remind at", (26, 24), "bd010200"),
-        Known::new(FocusShown, "Saved Remind", "ReminderChoice(", (30, 26), "50000300190000"),
-        Known::new(FocusShown, "Keys Status", "Do(Devices(", (0, 20), "ad010000170202"),
-        Known::new(FocusShown, "Keys Export", "Do(Devices(", (0, 16), "a901030005000100b709"),
-        Known::new(FocusShown, "Keys Import", "Do(Devices(", (0, 16), "3d00000017020000b303"),
-        Known::new(FocusShown, "Keys Key saving", "the field File", (0, 20), "b2010300"),
-        Known::new(FocusShown, "OwnProfile", "OwnProfileSlot(", (0, 20), "900102000a64bf"),
-        Known::new(FocusShown, "OwnProfile", "Input(OwnProfileAvatar)", (0, 20), "900100000a0300160200"),
-        Known::new(FocusShown, "OwnProfile", "the field Avatar file", (0, 20), "fd0002000a0001160300"),
-        // ... and in narrow ones.
+        // What has the focus has no room in narrow windows.
         Known::new(FocusShown, "Settings", "the field ", (32, 0), "e8009a000a5d2b"),
         Known::new(FocusShown, "PollForm", "the field Answer", (25, 0), "6d00ee00"),
         Known::new(FocusShown, "ReasonConfirm", "ReasonConfirmBtn(", (24, 0), "30001600000000"),
+        Known::new(FocusShown, "RoomInfo", "the field ", (27, 0), "c4005e000a3239"),
         Known::new(FocusShown, "RoomInfo Addresses", "the field Address", (25, 0), "ce00be00"),
         Known::new(FocusShown, "RoomInfo ListConfirm", "Do(Manage(SettingSlot(", (30, 0), "1a005e00"),
         Known::new(FocusShown, "RoomInfo UpgradeConfirm", "Do(Manage(SettingSlot(", (30, 0), "c8005200"),
@@ -349,6 +308,7 @@ fn play(data: &[u8], known: &[Known]) -> Result<(), Broken> {
             return Ok(());
         }
     }
+    run.show();
     run.home()
 }
 
@@ -462,6 +422,9 @@ impl<'a> Run<'a> {
 
     /// The frame the last step ended with, for [`Self::aloud`].
     fn show(&self) {
+        if !self.aloud {
+            return;
+        }
         let buffer = self.terminal.backend().buffer();
         for y in 0..self.height {
             let row: String = (0..self.width)
@@ -523,8 +486,8 @@ impl<'a> Run<'a> {
         let asked = self.asked.take();
         self.scrolled = match kind % 32 {
             19..=21 => true,
-            // What comes by itself, a new size, a wait.
-            22..=24 | 28 | 29 => self.scrolled,
+            // What comes by itself, a new size, a wait, the focus of the window.
+            22..=24 | 28..=31 => self.scrolled,
             _ => false,
         };
         match kind % 32 {
@@ -618,6 +581,7 @@ impl<'a> Run<'a> {
                     && self.at_home()
                 {
                     self.say(format_args!("action {}", spec.name));
+                    self.scrolled = false;
                     self.app.perform(spec.action);
                 }
             }
@@ -679,7 +643,9 @@ impl<'a> Run<'a> {
         let palette = button == MouseButton::Left
             && target == Some(HitId::KeyBar(BarKey::Palette))
             && self.palette_can_open();
-        let before = asks_again(&self.app);
+        // (One that opens a window with its question, as `/leave` sent with the mouse, is not
+        // the button to press again.)
+        let before = self.app.modal.is_none() || asks_again(&self.app);
         for kind in [MouseEventKind::Down(button), MouseEventKind::Up(button)] {
             self.input(mouse(kind, column, row));
         }
@@ -990,7 +956,7 @@ impl<'a> Run<'a> {
 }
 
 /// The app as `--demo` starts it, with nothing of this machine: no programs, no files.
-fn demo() -> App {
+pub(super) fn demo() -> App {
     thread_local! {
         /// Read once: a fuzzer starts hundreds of apps a second.
         static THEME: Option<Theme> = Theme::builtin(DEFAULT_THEME);
@@ -1536,6 +1502,53 @@ mod tests {
             "take out of KNOWN what holds now:\n{}",
             fixed.join("\n")
         );
+    }
+
+    /// Runs that broke a rule once, by where: they keep to all of them now.
+    #[rustfmt::skip]
+    const SETTLED: &[(&str, &[&str])] = &[
+        ("a button that moved as it asked again", &[
+            "580005000500010a9601", "c5004d000070630a0701", "cb06ca190a0000050900121e59",
+            "c50b01000500000ae903", "5b1842000011be0a02360901000a4b82", "171807000a038c",
+            "f90c14421401001203b4", "00002b00111800050903160200121409",
+            "d80d19a00a0100050003050f030a158a",
+            "000e6100190300126105177472001696121309002502050f03130000124405",
+        ]),
+        ("the way out of the new recovery key, its buttons, its file", &[
+            "42010200", "42010300", "b2010300",
+        ]),
+        ("the list of the key bindings", &[
+            "7d010300", "100103000a0000", "eb010300000000",
+        ]),
+        ("a field of the room info", &[
+            "570612900a0700170200", "c50100000a0f0117111d1902000a00000a0200130091000000",
+        ]),
+        ("the reason of a ban, a role", &[
+            "c50104000a7504", "84000300", "1f010200", "8d000300",
+        ]),
+        ("a new room, a room's preview", &[
+            "65010200000100", "65010300120303000306", "7f0102000a14000a1c00",
+            "0001000000000012210000010005020017dd7b1203d8000000160300",
+            "81010200", "14010200000000",
+        ]),
+        ("the time of a reminder", &["bd010200", "50000300190000"]),
+        ("the keys of messages, their backup", &[
+            "ad010000170202", "a901030005000100b709", "3d00000017020000b303",
+        ]),
+        ("the own profile", &[
+            "900102000a64bf", "900100000a0300160200", "fd0002000a0001160300",
+        ]),
+    ];
+
+    #[test]
+    fn what_was_settled_holds() {
+        for (what, runs) in SETTLED {
+            for run in *runs {
+                if let Err(broken) = play(&from_hex(run), KNOWN) {
+                    panic!("{what} ({run}): {broken:?}");
+                }
+            }
+        }
     }
 
     /// The rules that hold everywhere are asked too: each says so when it is not kept.
