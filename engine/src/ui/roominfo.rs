@@ -1099,7 +1099,17 @@ fn preview(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
 
     if !busy {
         let base = usize::from(form.preview_has_reason());
+        // Where not even the buttons have their rows, the one with the focus is in sight.
+        let focused = form.focus.checked_sub(base).and_then(|at| placed.get(at));
+        let first = focused.map_or(0, |(line, _)| {
+            let line = usize::from(*line);
+            let rows = usize::from(inner.height.saturating_sub(y));
+            crate::scroll::to_show(0, line..line + 1, rows, usize::from(button_rows)) as u16
+        });
         for (idx, (label, (line, x))) in labels.into_iter().zip(placed).enumerate() {
+            let Some(line) = line.checked_sub(first) else {
+                continue;
+            };
             let line = row(inner, y + line);
             let start = line.x + x;
             let w = (width(label) as u16).min(line.right().saturating_sub(start));

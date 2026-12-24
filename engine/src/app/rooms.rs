@@ -1859,6 +1859,8 @@ impl App {
                     NAME_MAX
                 };
                 info.editing = Some((row, LineEdit::with_text(current).with_max_bytes(limit)));
+                // Its row may be out of sight, after a look around with the wheel.
+                info.reveal = true;
                 return;
             }
             InfoRow::Pinned => return self.open_pinned_of(&room_id),
