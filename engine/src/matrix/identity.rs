@@ -159,6 +159,12 @@ impl Looked {
         people.retain(|user_id| !looked.people.contains(user_id));
     }
 
+    /// The user's own identity is not known for sure now. Once it is again, everybody counts
+    /// anew, also if it is the one from before: people may have changed meanwhile.
+    fn forget(&self) {
+        self.leave_out(serde_json::Value::Null, &mut Vec::new());
+    }
+
     /// `user_id` was looked at. (Beyond the bound they are looked at again each time.)
     fn note(&self, user_id: OwnedUserId) {
         let mut looked = crate::locks::lock_or_recover(&self.0);
@@ -205,11 +211,11 @@ impl Identities {
                     let events = self.events.clone();
                     let looked = self.looked.clone();
                     if self.keeper.is_none() {
-                        let client = client.clone();
+                        let (client, looked) = (client.clone(), looked.clone());
                         self.keeper =
                             Some(rt::spawn(crate::reply_guard::supervise_background_loop(
                                 "identity::keep",
-                                move || keep(client.clone()),
+                                move || keep(client.clone(), looked.clone()),
                             )));
                     }
                     self.watcher = Some(rt::spawn(run_guarded_identity_watch(
@@ -239,6 +245,12 @@ impl Identities {
     #[cfg(test)]
     pub(super) async fn still_to_look_at(&self, room: &Room) -> usize {
         to_look_at(room, &self.looked).await.len()
+    }
+
+    /// How many people are remembered as looked at.
+    #[cfg(test)]
+    pub(super) fn looked_at(&self) -> usize {
+        crate::locks::lock_or_recover(&self.looked.0).people.len()
     }
 
     pub fn stop(&mut self) {
@@ -309,14 +321,21 @@ fn watchable(client: &Client, room_id: &str) -> Option<Room> {
 }
 
 /// Keeps whoever is verified from now on, until it is aborted: also while no room is watched,
-/// or one that is not encrypted is open.
-async fn keep(client: Client) {
+/// or one that is not encrypted is open. So the people who were looked at are forgotten here,
+/// too, while the user's own identity is not known for sure. That goes by how it is now, not by
+/// the update: when it is known again already, somebody may have been looked at since.
+async fn keep(client: Client, looked: Looked) {
     let Ok(updates) = client.encryption().user_identities_stream().await else {
         return;
     };
     let own = client.user_id().map(ToOwned::to_owned);
     let mut updates = pin!(updates);
     while let Some(updates) = updates.next().await {
+        if own.as_deref().is_some_and(|own| holds(&updates, own))
+            && super::verify::own_identity_verified(&client).await == Some(false)
+        {
+            looked.forget();
+        }
         for user_id in verified(&updates, own.as_deref()) {
             verified_here(&client, &user_id).await;
         }
@@ -439,6 +458,7 @@ async fn watch(
 async fn to_look_at(room: &Room, looked: &Looked) -> Vec<OwnedUserId> {
     let client = room.client();
     let Some(own) = verified_own(room).await else {
+        looked.forget();
         return Vec::new();
     };
     let who = RoomMemberships::JOIN | RoomMemberships::INVITE;
@@ -562,6 +582,15 @@ async fn keep_verified_in(room: &Room, user_id: &UserId) {
         RoomIdentityProvider::user_identity(room, user_id).await
     {
         keep_verified(&identity).await;
+    }
+}
+
+/// Whether the identity `user_id` has now is the one a change is measured by.
+#[cfg(test)]
+pub(super) async fn kept(client: &Client, user_id: &UserId) -> bool {
+    match seen(client, user_id).await {
+        Some(identity) => pinned(&identity) == Some(true),
+        None => false,
     }
 }
 
