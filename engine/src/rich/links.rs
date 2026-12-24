@@ -130,6 +130,39 @@ const COMMON_BARE_TLDS: &[&str] = &[
     "za",
 ];
 
+/// Common internationalised top-level domains (punycode form), kept sorted for binary
+/// search. Used for bare, schemeless host names so ordinary non-ASCII prose with periods
+/// (e.g. `и т.д.`, `π.χ.`, `点击这里。谢谢`) is not misclassified as a domain.
+const COMMON_BARE_IDN_TLDS: &[&str] = &[
+    "xn--3e0b707e",      // .한국
+    "xn--55qx5d",        // .公司
+    "xn--80ao21a",       // .қаз
+    "xn--80asehdb",      // .онлайн
+    "xn--80aswg",        // .сайт
+    "xn--90a3ac",        // .срб
+    "xn--90ae",          // .бг
+    "xn--90ais",         // .бел
+    "xn--c1avg",         // .орг
+    "xn--e1a4c",         // .ею
+    "xn--fiqs8s",        // .中国
+    "xn--fiqz9s",        // .中國
+    "xn--h2brj9c",       // .भारत
+    "xn--io0a7i",        // .网络
+    "xn--j1amh",         // .укр
+    "xn--j6w193g",       // .香港
+    "xn--kprw13d",       // .台湾
+    "xn--kpry57d",       // .台灣
+    "xn--mgba3a4f16a",   // .ایران
+    "xn--mgberp4a5d4ar", // .السعودية
+    "xn--o3cw4h",        // .ไทย
+    "xn--p1acf",         // .рус
+    "xn--p1ai",          // .рф
+    "xn--q9jyb4c",       // .みんな
+    "xn--qxa6a",         // .ευ
+    "xn--qxam",          // .ελ
+    "xn--wgbh1c",        // .مصر
+];
+
 /// Schemes other than the five accepted in `href` that still mark link text as an
 /// address when written explicitly with `://`.
 const OTHER_URL_SCHEMES: &[&str] = &[
@@ -646,21 +679,28 @@ fn extract_claimed(text: &str) -> Vec<Claimed> {
             out.push(item);
             continue;
         }
+        let mut split_delim = false;
         for piece in tok.split(['|', ',', ';', '\u{ff0c}', '\u{ff1b}', '\u{ff5c}']) {
+            if piece.len() != tok.len() {
+                split_delim = true;
+            }
             let piece = trim_token_wrappers(piece);
             if piece.is_empty() {
                 continue;
             }
-            if let Some(item) = parse_token(piece) {
+            if split_delim && let Some(item) = parse_token(piece) {
                 out.push(item);
                 continue;
             }
-            for sub in split_colon_pieces(piece) {
+            let subs = split_colon_pieces(piece);
+            let split_colon =
+                subs.len() > 1 || subs.first().is_some_and(|sub| sub.len() != piece.len());
+            for sub in subs {
                 let sub = trim_token_wrappers(sub);
                 if sub.is_empty() {
                     continue;
                 }
-                if let Some(item) = parse_token(sub) {
+                if split_colon && let Some(item) = parse_token(sub) {
                     out.push(item);
                 } else if let Some(embedded) = find_embedded_scheme(sub)
                     && let Some(item) = parse_explicit_scheme(embedded)
@@ -673,40 +713,61 @@ fn extract_claimed(text: &str) -> Vec<Claimed> {
     out
 }
 
-/// Splits `piece` at `:` separators outside `[...]` brackets that are neither followed by
-/// `//` (URL scheme) nor by a port (`digits` until end, `/`, `?`, or `#`). Stops splitting
-/// once the remaining tail parses directly as a token, starts with a Matrix sigil (`@`, `#`,
-/// `!`, `$`), or starts with a colon-delimited URI scheme (`mailto:`, `matrix:`, `geo:`).
-fn split_colon_pieces(mut rest: &str) -> Vec<&str> {
+/// Splits `piece` in a single linear pass at `:` separators outside `[...]` brackets that
+/// are neither followed by `//` (URL scheme) nor by a port (`digits` until end, `/`, `?`,
+/// or `#`). Once a sub-piece looks like an address with a path/query/fragment (a `.`, `://`,
+/// or `[` before `/`, `?`, or `#`), the remainder stays intact as one last sub-piece so
+/// paths containing `:` (e.g. `Login:a.example/x:y.com`) are not split. Also stops when the
+/// tail starts with a Matrix sigil (`@`, `#`, `!`, `$`) or a colon-delimited URI scheme
+/// (`mailto:`, `matrix:`, `geo:`).
+fn split_colon_pieces(piece: &str) -> Vec<&str> {
     let mut out = Vec::new();
+    let mut rest = piece;
     loop {
-        let trimmed = trim_token_wrappers(rest);
-        if trimmed.is_empty() {
+        rest = trim_leading_wrappers(rest);
+        if rest.is_empty() {
             break;
         }
-        if trimmed.starts_with(['@', '#', '!', '$'])
-            || starts_with_ignore_ascii_case(trimmed, "mailto:")
-            || starts_with_ignore_ascii_case(trimmed, "matrix:")
-            || starts_with_ignore_ascii_case(trimmed, "geo:")
-            || parse_token(trimmed).is_some()
+        if rest.starts_with(['@', '#', '!', '$'])
+            || starts_with_ignore_ascii_case(rest, "mailto:")
+            || starts_with_ignore_ascii_case(rest, "matrix:")
+            || starts_with_ignore_ascii_case(rest, "geo:")
         {
-            out.push(trimmed);
+            out.push(rest);
             break;
         }
         let mut depth = 0usize;
+        let mut has_host_hint = false;
+        let mut has_path = false;
+        let mut skip_scheme_slashes = 0u8;
         let mut split = None;
-        for (idx, ch) in trimmed.char_indices() {
+        for (idx, ch) in rest.char_indices() {
+            if skip_scheme_slashes > 0 {
+                skip_scheme_slashes -= 1;
+                continue;
+            }
             match ch {
-                '[' => depth += 1,
+                '[' => {
+                    depth += 1;
+                    has_host_hint = true;
+                }
                 ']' => depth = depth.saturating_sub(1),
+                '.' if depth == 0 => has_host_hint = true,
+                '/' | '?' | '#' if depth == 0 && has_host_hint => has_path = true,
                 ':' if depth == 0 => {
-                    if let Some((head, tail)) = trimmed.split_at_checked(idx)
+                    if let Some((head, tail)) = rest.split_at_checked(idx)
                         && let Some(after) = tail.strip_prefix(':')
-                        && !after.starts_with("//")
-                        && !is_port_prefix(after)
                     {
-                        split = Some((head, after));
-                        break;
+                        if after.starts_with("//") {
+                            has_host_hint = true;
+                            skip_scheme_slashes = 2;
+                        } else if !is_port_prefix(after) {
+                            if has_path {
+                                break;
+                            }
+                            split = Some((head, after));
+                            break;
+                        }
                     }
                 }
                 _ => {}
@@ -718,7 +779,7 @@ fn split_colon_pieces(mut rest: &str) -> Vec<&str> {
                 rest = after;
             }
             None => {
-                out.push(trimmed);
+                out.push(rest);
                 break;
             }
         }
@@ -749,7 +810,14 @@ fn normalize_link_char(c: char) -> char {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static PARSE_TOKEN_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn parse_token(tok: &str) -> Option<Claimed> {
+    #[cfg(test)]
+    PARSE_TOKEN_BYTES.with(|count| count.set(count.get() + tok.len()));
     if let Some(item) = parse_explicit_scheme(tok) {
         return Some(item);
     }
@@ -920,12 +988,8 @@ fn parse_bare_host(tok: &str) -> Option<Claimed> {
             let is_www =
                 host.starts_with("www.") && host.bytes().filter(|&b| b == b'.').count() >= 2;
             let tld = host.rsplit('.').next()?;
-            if has_port
-                || has_slash
-                || is_www
-                || tld.starts_with("xn--")
-                || COMMON_BARE_TLDS.binary_search(&tld).is_ok()
-            {
+            let raw_tld = host_raw.trim_end_matches('.').rsplit('.').next()?;
+            if has_port || has_slash || is_www || is_recognized_bare_tld(tld, raw_tld) {
                 Some(Claimed::Http {
                     https: None,
                     host: host.to_owned(),
@@ -1032,6 +1096,107 @@ fn is_valid_tld(tld: &str) -> bool {
         || (tld.len() > 4 && tld.starts_with("xn--"))
 }
 
+fn is_recognized_bare_tld(tld: &str, raw_tld: &str) -> bool {
+    if COMMON_BARE_TLDS.binary_search(&tld).is_ok()
+        || COMMON_BARE_IDN_TLDS.binary_search(&tld).is_ok()
+    {
+        return true;
+    }
+    if !tld.starts_with("xn--") {
+        return false;
+    }
+    // Literal ASCII punycode typed directly is never ordinary prose.
+    if starts_with_ignore_ascii_case(raw_tld, "xn--") {
+        return true;
+    }
+    // Mixed ASCII + non-Latin letters in one TLD label (e.g. `bank.сom`, `bank.dе`) never
+    // appear in natural prose, while allowing normal Latin diacritics (`Hallo.Über`).
+    let has_ascii_alpha = raw_tld.chars().any(|c| c.is_ascii_alphabetic());
+    let has_non_latin = raw_tld.chars().any(is_non_latin_non_ascii);
+    if has_ascii_alpha && has_non_latin {
+        return true;
+    }
+    // Common bare TLD (3+ letters) written wholly in look-alike letters (e.g. `bank.сом`,
+    // keeping short native words such as `что.то` quiet).
+    if let Some(folded) = fold_confusable_tld(raw_tld)
+        && folded.len() >= 3
+        && COMMON_BARE_TLDS.binary_search(&folded.as_str()).is_ok()
+    {
+        return true;
+    }
+    false
+}
+
+fn is_non_latin_non_ascii(c: char) -> bool {
+    if c.is_ascii() {
+        return false;
+    }
+    let is_latin = matches!(
+        c,
+        '\u{00c0}'..='\u{00d6}'
+            | '\u{00d8}'..='\u{00f6}'
+            | '\u{00f8}'..='\u{024f}'
+            | '\u{1e00}'..='\u{1eff}'
+    );
+    !is_latin
+}
+
+/// Maps common Cyrillic, Greek, fullwidth, and dotless-i look-alike characters to their
+/// ASCII lowercase equivalent. Returns `None` if any character has no such look-alike.
+fn fold_confusable_tld(raw_tld: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw_tld.len());
+    for c in raw_tld.chars() {
+        let mapped = match c {
+            'a'..='z' => c,
+            'A'..='Z' => c.to_ascii_lowercase(),
+            '\u{ff21}'..='\u{ff3a}' => char::from_u32(c as u32 - 0xff21 + u32::from(b'a'))?,
+            '\u{ff41}'..='\u{ff5a}' => char::from_u32(c as u32 - 0xff41 + u32::from(b'a'))?,
+            // Cyrillic look-alikes
+            '\u{0430}' | '\u{0410}' => 'a',
+            '\u{0432}' | '\u{0412}' => 'b',
+            '\u{0441}' | '\u{0421}' => 'c',
+            '\u{0501}' | '\u{0500}' => 'd',
+            '\u{0435}' | '\u{0415}' => 'e',
+            '\u{0261}' => 'g',
+            '\u{04bb}' | '\u{04ba}' | '\u{043d}' | '\u{041d}' => 'h',
+            '\u{0456}' | '\u{0406}' | '\u{0131}' => 'i',
+            '\u{0458}' | '\u{0408}' => 'j',
+            '\u{043a}' | '\u{041a}' => 'k',
+            '\u{04cf}' | '\u{04c0}' => 'l',
+            '\u{043c}' | '\u{041c}' => 'm',
+            '\u{043e}' | '\u{041e}' => 'o',
+            '\u{0440}' | '\u{0420}' => 'p',
+            '\u{051b}' | '\u{051a}' => 'q',
+            '\u{0455}' | '\u{0405}' => 's',
+            '\u{0442}' | '\u{0422}' => 't',
+            '\u{0475}' | '\u{0474}' => 'v',
+            '\u{051d}' | '\u{051c}' => 'w',
+            '\u{0445}' | '\u{0425}' => 'x',
+            '\u{0443}' | '\u{0423}' => 'y',
+            // Greek look-alikes
+            '\u{03b1}' | '\u{0391}' => 'a',
+            '\u{03b2}' | '\u{0392}' => 'b',
+            '\u{03f2}' | '\u{03f9}' => 'c',
+            '\u{03b5}' | '\u{0395}' => 'e',
+            '\u{0397}' => 'h',
+            '\u{03b9}' | '\u{0399}' => 'i',
+            '\u{03ba}' | '\u{039a}' => 'k',
+            '\u{03bc}' | '\u{039c}' => 'm',
+            '\u{039d}' => 'n',
+            '\u{03bf}' | '\u{039f}' => 'o',
+            '\u{03c1}' | '\u{03a1}' => 'p',
+            '\u{03c4}' | '\u{03a4}' => 't',
+            '\u{03c5}' | '\u{03a5}' => 'u',
+            '\u{03bd}' => 'v',
+            '\u{03c7}' | '\u{03a7}' => 'x',
+            '\u{0396}' => 'z',
+            _ => return None,
+        };
+        out.push(mapped);
+    }
+    Some(out)
+}
+
 fn hosts_match(a: &str, b: &str) -> bool {
     strip_single_www(a) == strip_single_www(b)
 }
@@ -1042,7 +1207,7 @@ fn strip_single_www(host: &str) -> &str {
         .unwrap_or(host)
 }
 
-fn trim_token_wrappers(mut s: &str) -> &str {
+fn trim_leading_wrappers(mut s: &str) -> &str {
     loop {
         let before = s;
         s = s.trim_start_matches(|c: char| {
@@ -1056,6 +1221,16 @@ fn trim_token_wrappers(mut s: &str) -> &str {
         {
             s = after;
         }
+        if s == before {
+            return s;
+        }
+    }
+}
+
+fn trim_token_wrappers(mut s: &str) -> &str {
+    loop {
+        let before = s;
+        s = trim_leading_wrappers(s);
         s = s.trim_end_matches(|c: char| {
             matches!(
                 c,
@@ -1091,13 +1266,18 @@ fn looks_like_bracketed_ipv6(s: &str) -> bool {
     let Some(rest) = s.strip_prefix('[') else {
         return false;
     };
-    let Some((inside, _)) = rest.split_once(']') else {
-        return false;
-    };
-    inside.contains(':')
-        && inside
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.'))
+    let mut has_colon = false;
+    for b in rest.bytes().take(48) {
+        if b == b']' {
+            return has_colon;
+        }
+        if b == b':' {
+            has_colon = true;
+        } else if !b.is_ascii_hexdigit() && b != b'.' {
+            return false;
+        }
+    }
+    false
 }
 
 fn is_invisible_link_char(c: char) -> bool {
@@ -1159,7 +1339,9 @@ mod tests {
     use super::super::{
         MAX_TABLE_CELL_BYTES, Rich, RichLimits, from_html, from_html_checked, wrap,
     };
-    use super::{COMMON_BARE_TLDS, MAX_HINT_BYTES, MAX_HINT_WIDTH};
+    use super::{
+        COMMON_BARE_IDN_TLDS, COMMON_BARE_TLDS, MAX_HINT_BYTES, MAX_HINT_WIDTH, PARSE_TOKEN_BYTES,
+    };
     use crate::text::width;
 
     fn line_texts(rich: &Rich) -> Vec<String> {
@@ -1193,6 +1375,12 @@ mod tests {
         assert!(
             COMMON_BARE_TLDS.windows(2).all(|pair| pair[0] < pair[1]),
             "COMMON_BARE_TLDS must stay strictly sorted for binary_search"
+        );
+        assert!(
+            COMMON_BARE_IDN_TLDS
+                .windows(2)
+                .all(|pair| pair[0] < pair[1]),
+            "COMMON_BARE_IDN_TLDS must stay strictly sorted for binary_search"
         );
     }
 
@@ -1801,5 +1989,109 @@ mod tests {
             )),
             ["plain fallback"]
         );
+    }
+
+    #[test]
+    fn colon_splitting_stays_linear_on_long_tokens() {
+        let count_bytes = |html: &str| -> (Vec<String>, usize) {
+            PARSE_TOKEN_BYTES.with(|count| count.set(0));
+            let lines = line_texts(&from_html(html));
+            let bytes = PARSE_TOKEN_BYTES.with(std::cell::Cell::get);
+            (lines, bytes)
+        };
+
+        for piece in ["a:", "a.b:", "(a:"] {
+            let one_text = format!("{piece}bank.com");
+            let (one_lines, _) = count_bytes(&format!(
+                r#"<a href="https://other.example">{one_text}</a>"#
+            ));
+            assert_eq!(one_lines, [format!("{one_text} (other.example)")]);
+
+            let mid_text = format!("{}bank.com", piece.repeat(2_000));
+            let (mid_lines, mid_bytes) = count_bytes(&format!(
+                r#"<a href="https://other.example">{mid_text}</a>"#
+            ));
+            assert_eq!(mid_lines, [format!("{mid_text} (other.example)")]);
+
+            let big_text = format!("{}bank.com", piece.repeat(4_000));
+            let (big_lines, big_bytes) = count_bytes(&format!(
+                r#"<a href="https://other.example">{big_text}</a>"#
+            ));
+            assert_eq!(big_lines, [format!("{big_text} (other.example)")]);
+
+            assert!(
+                mid_bytes <= mid_text.len() * 3,
+                "{piece} (2000): parsed {mid_bytes} bytes for {} input bytes",
+                mid_text.len()
+            );
+            assert!(
+                big_bytes <= big_text.len() * 3,
+                "{piece} (4000): parsed {big_bytes} bytes for {} input bytes",
+                big_text.len()
+            );
+            assert!(
+                big_bytes < mid_bytes * 3,
+                "{piece}: expected linear scaling (2000 -> {mid_bytes}, 4000 -> {big_bytes})"
+            );
+        }
+
+        // Glued address with a colon inside its path stays whole and does not false-positive.
+        assert_eq!(
+            line_texts(&from_html(
+                r#"<a href="https://a.example/x:y.com">Login:a.example/x:y.com</a>"#
+            )),
+            ["Login:a.example/x:y.com"]
+        );
+        // Non-host slash prefix before a colon still splits and catches the address.
+        assert_eq!(
+            line_texts(&from_html(
+                r#"<a href="https://other.example">foo/bar:bank.com</a>"#
+            )),
+            ["foo/bar:bank.com (other.example)"]
+        );
+        // Many unclosed brackets stay linear and still catch a trailing address.
+        let brackets = format!("{}bank.com", "[".repeat(4_000));
+        let (lines, bytes) = count_bytes(&format!(
+            r#"<a href="https://other.example">{brackets}</a>"#
+        ));
+        assert_eq!(lines, [format!("{brackets} (other.example)")]);
+        assert!(bytes <= brackets.len() * 3);
+    }
+
+    #[test]
+    fn non_ascii_prose_stays_quiet_while_idn_and_lookalike_tlds_are_annotated() {
+        // Ordinary text in Russian, Greek, Chinese, Japanese, and German is not annotated.
+        for prose in [
+            "и т.д.",
+            "т.е. здесь",
+            "Привет.Как дела",
+            "что.то",
+            "π.χ. εδώ",
+            "点击这里。谢谢",
+            "詳しくはこちら。ご覧ください",
+            "Hallo.Über",
+        ] {
+            let html = format!(r#"<a href="https://other.example">{prose}</a>"#);
+            assert_eq!(line_texts(&from_html(&html)), [prose], "prose: {prose}");
+        }
+
+        // Real IDN TLDs, mixed-script TLDs, look-alike bare TLDs, and explicit schemes/paths
+        // in other scripts still get annotated.
+        for addr in [
+            "президент.рф",
+            "例子.中国",
+            "bank.\u{0441}om",
+            "bank.\u{0441}\u{043e}\u{043c}",
+            "https://что.то",
+            "что.то/login",
+            "что.то:8080",
+        ] {
+            let html = format!(r#"<a href="https://other.example">{addr}</a>"#);
+            assert_eq!(
+                line_texts(&from_html(&html)),
+                [format!("{addr} (other.example)")],
+                "addr: {addr}"
+            );
+        }
     }
 }
