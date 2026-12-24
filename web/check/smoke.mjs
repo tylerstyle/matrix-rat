@@ -2734,12 +2734,6 @@ if (part("demo")) {
     //    at 4× CPU throttling (cold TofuProbe strip-batching).
     await s3Page.key("2", "Digit2", 50, 1); // Alt-2 focus timeline
     await s3Page.key("r", "KeyR", 82, 0, "r");
-    const qrOpen = await s3Page.eval(`(() => {
-      const p = document.getElementById('quick-react-pill');
-      return !!p && !p.hidden && p.querySelectorAll('[data-qr-slot]').length === 7
-        && !!p.querySelector('[data-qr-more]');
-    })()`);
-    const qrBd = await backdropState();
     const pollTrue = async (fn, ms) => {
       const end = Date.now() + ms;
       while (Date.now() < end) {
@@ -2748,6 +2742,13 @@ if (part("demo")) {
       }
       return false;
     };
+    // The pill comes with the next frame, which a busy machine draws late.
+    const qrOpen = await pollTrue(() => s3Page.eval(`(() => {
+      const p = document.getElementById('quick-react-pill');
+      return !!p && !p.hidden && p.querySelectorAll('[data-qr-slot]').length === 7
+        && !!p.querySelector('[data-qr-more]');
+    })()`), 5000);
+    const qrBd = await backdropState();
     const beforeCancelText = await s3Page.text();
     let firstOpenMs = -1;
     let morphedToPicker = false;
