@@ -3536,7 +3536,7 @@ fn draw_setting_picker<T>(
     };
     let inner = popup(frame, app, area, rect, title, footer);
     let room = inner.width as usize;
-    if room < 10 || inner.height < 4 {
+    if room < 10 || inner.height < 3 {
         return;
     }
     let note_style = if warning_bold {
@@ -3544,15 +3544,6 @@ fn draw_setting_picker<T>(
     } else {
         theme.style(Role::Muted)
     };
-    let mut y = 0u16;
-    for line in wrap(note, room).into_iter().take(3) {
-        if y + 2 >= inner.height {
-            break;
-        }
-        frame.render_widget(Line::from(Span::styled(line, note_style)), row(inner, y));
-        y += 1;
-    }
-    y += 1;
     let busy = info.busy.is_some();
     let status_row = inner.height - 1;
     let mut lines = Vec::new();
@@ -3570,13 +3561,35 @@ fn draw_setting_picker<T>(
             lines.push((idx, style, format!("{line_prefix}{part}")));
         }
     }
-    // Where they do not all fit, those down to the selected one are left out above.
+    // Choices and the selected choice come first; the note and its gap give way.
+    let min_choices = lines.len().clamp(1, 2);
+    let note_lines: Vec<String> = wrap(note, room).into_iter().take(3).collect();
+    let max_note = usize::from(status_row).saturating_sub(min_choices + 1);
+    let mut y = 0u16;
+    if max_note > 0 && !note_lines.is_empty() {
+        for line in note_lines.into_iter().take(max_note) {
+            frame.render_widget(Line::from(Span::styled(line, note_style)), row(inner, y));
+            y += 1;
+        }
+        y += 1;
+    }
+    // Where they do not all fit, keep the selected choice visible; if it wraps taller
+    // than the available rows, start at its first line so the `▸ ` label stays on screen.
     let shown = usize::from(status_row.saturating_sub(y));
-    let end = lines
+    let sel_start = lines
+        .iter()
+        .position(|(idx, ..)| *idx == selected)
+        .unwrap_or(0);
+    let sel_end = lines
         .iter()
         .rposition(|(idx, ..)| *idx == selected)
         .map_or(0, |at| at + 1);
-    for (idx, style, line) in lines.iter().skip(end.saturating_sub(shown)).take(shown) {
+    let skip = if sel_end.saturating_sub(sel_start) > shown {
+        sel_start
+    } else {
+        sel_end.saturating_sub(shown)
+    };
+    for (idx, style, line) in lines.iter().skip(skip).take(shown) {
         let r = row(inner, y);
         frame.buffer_mut().set_style(r, *style);
         frame.render_widget(Line::from(Span::styled(line.as_str(), *style)), r);
@@ -3618,26 +3631,72 @@ fn draw_encrypt_subview(
         "Turn encryption ON",
         "Tab switch · Enter confirm · Esc cancel",
     );
-    if inner.width < 12 || inner.height < 6 {
+    if inner.width < 12 || inner.height < 3 {
         return;
     }
     let room = inner.width as usize;
     let busy = info.busy.is_some();
-    frame.render_widget(
-        Line::from(Span::styled(
-            fit("Turning on encryption cannot be undone.", room),
-            theme.style(Role::Error).add_modifier(Modifier::BOLD),
-        )),
-        row(inner, 0),
-    );
-    frame.render_widget(
-        Line::from(Span::styled(
-            fit("You will not be able to turn encryption off later.", room),
-            theme.style(Role::Text),
-        )),
-        row(inner, 1),
-    );
-    let field_row = row(inner, 3);
+    let (warn1_y, warn2_y, field_y, buttons_y, status_y, default_hint) = match inner.height {
+        3 => (
+            None,
+            None,
+            0,
+            1,
+            2,
+            "Turning on encryption cannot be undone.",
+        ),
+        4 => (
+            Some(0),
+            None,
+            1,
+            2,
+            3,
+            "Type ENCRYPT in capitals, then press Enter.",
+        ),
+        5 => (
+            Some(0),
+            None,
+            2,
+            3,
+            4,
+            "Type ENCRYPT in capitals, then press Enter.",
+        ),
+        6 => (
+            Some(0),
+            Some(1),
+            2,
+            4,
+            5,
+            "Type ENCRYPT in capitals, then press Enter.",
+        ),
+        h => (
+            Some(0),
+            Some(1),
+            3,
+            5,
+            h - 1,
+            "Type ENCRYPT in capitals, then press Enter.",
+        ),
+    };
+    if let Some(y) = warn1_y {
+        frame.render_widget(
+            Line::from(Span::styled(
+                fit("Turning on encryption cannot be undone.", room),
+                theme.style(Role::Error).add_modifier(Modifier::BOLD),
+            )),
+            row(inner, y),
+        );
+    }
+    if let Some(y) = warn2_y {
+        frame.render_widget(
+            Line::from(Span::styled(
+                fit("You will not be able to turn encryption off later.", room),
+                theme.style(Role::Text),
+            )),
+            row(inner, y),
+        );
+    }
+    let field_row = row(inner, field_y);
     let (cursor, input_rect) = field(
         frame,
         theme,
@@ -3659,7 +3718,7 @@ fn draw_encrypt_subview(
         frame,
         app,
         theme,
-        row(inner, 5),
+        row(inner, buttons_y),
         focus,
         busy,
         &[(1, "[Turn encryption on]"), (2, "[Cancel]")],
@@ -3667,11 +3726,11 @@ fn draw_encrypt_subview(
     draw_subview_status(
         frame,
         theme,
-        row(inner, inner.height - 1),
+        row(inner, status_y),
         info.busy,
         error.or(info.error.as_deref()),
         None,
-        "Type ENCRYPT in capitals, then press Enter.",
+        default_hint,
     );
     if let Some(at) = cursor {
         frame.set_cursor_position(at);
@@ -3832,8 +3891,19 @@ fn draw_confirm_text(
     let Some(rect) = centered(area, width, wanted) else {
         return;
     };
-    let shown = usize::from(rect.height.saturating_sub(6));
-    let scrolls = text.len() > shown;
+    let confirm_layout = |inner_h: u16| -> (u16, usize) {
+        match inner_h {
+            0..=3 => (1, 1),
+            4 => (2, 2),
+            5 => (3, 2),
+            h => {
+                let buttons_at = h - 3;
+                (buttons_at, usize::from(buttons_at - 1))
+            }
+        }
+    };
+    let (_, pre_shown) = confirm_layout(rect.height.saturating_sub(2));
+    let scrolls = text.len() > pre_shown;
     if scrolls {
         // A column kept free for the marks that say there is more.
         text = lines(room.saturating_sub(1).max(1));
@@ -3850,12 +3920,11 @@ fn draw_confirm_text(
             "Tab switch · Enter confirm · Esc cancel"
         },
     );
-    if inner.width < 12 || inner.height < 6 {
+    if inner.width < 12 || inner.height < 3 {
         return;
     }
     let busy = info.busy.is_some();
-    let buttons_at = inner.height - 3;
-    let shown = usize::from(buttons_at - 1);
+    let (buttons_at, shown) = confirm_layout(inner.height);
     *scroll = (*scroll).min(text.len().saturating_sub(shown));
     for (at, (line, style)) in text.iter().skip(*scroll).take(shown).enumerate() {
         frame.render_widget(
@@ -3945,14 +4014,20 @@ fn draw_spaces_subview(
         "Spaces whose members may join",
         "↑↓ choose · Space tick · Enter save · Esc back",
     );
-    if inner.width < 14 || inner.height < 6 {
+    if inner.width < 14 || inner.height < 3 {
         return;
     }
     let busy = info.busy.is_some();
-    let status_row = inner.height - 1;
-    let buttons_at = inner.height - 3;
-    // In a low window the note gives way to the list.
-    let list_end = buttons_at - 1;
+    let (buttons_at, list_end, status_row) = match inner.height {
+        3 => (1, 1, 2),
+        4 => (2, 2, 3),
+        5 => (3, 2, 4),
+        h => {
+            let status_row = h - 1;
+            let buttons_at = h - 3;
+            (buttons_at, buttons_at - 1, status_row)
+        }
+    };
     let mut y = 0;
     let need = 3.min(spaces.len().max(1) as u16) + u16::from(kept.is_some());
     if note.len() as u16 + 1 + need <= list_end {
@@ -4084,43 +4159,52 @@ fn draw_picture_subview(
             "Tab path/focus · Enter apply · Esc back"
         },
     );
-    if inner.width < 14 || inner.height < 7 {
+    if inner.width < 14 || inner.height < 3 {
         return;
     }
     let room = inner.width as usize;
     let busy = info.busy.is_some();
     let avatar_url = info.details.as_ref().and_then(|d| d.avatar_url.clone());
     let has_avatar = avatar_url.is_some();
-
-    let header_rect = row(inner, 0);
-    let tile_rect = Rect::new(header_rect.x, header_rect.y, 2.min(header_rect.width), 1);
-    let label = if has_avatar {
-        format!("{} · Picture set", sanitize_line(&info.name))
-    } else {
-        format!("{} · No picture set", sanitize_line(&info.name))
+    let (header_y, field_y, hint_y, buttons_y) = match inner.height {
+        3 => (None, 0, None, 1),
+        4 => (Some(0), 1, None, 2),
+        5 => (Some(0), 1, Some(2), 3),
+        6 => (Some(0), 1, Some(2), 4),
+        _ => (Some(0), 2, Some(3), 5),
     };
-    crate::ui::draw_line(
-        frame.buffer_mut(),
-        header_rect,
-        &Line::from(vec![
-            avatar_tile(theme, &info.room_id, &info.name),
-            Span::raw(" "),
-            Span::styled(
-                truncate(&label, room.saturating_sub(3)),
-                theme.style(Role::Text),
-            ),
-        ]),
-    );
-    if let Some(url) = avatar_url.as_deref()
-        && tile_rect.width >= 2
-    {
-        let direct = info.details.as_ref().is_some_and(|d| d.direct)
-            || info.kind == crate::model::RoomKind::Person;
-        let avatar = Avatar::whole(tile_rect, crate::images::AvatarKind::from_direct(direct));
-        draw_avatar(frame, &mut app.images, theme, url, avatar, false);
+
+    if let Some(hy) = header_y {
+        let header_rect = row(inner, hy);
+        let tile_rect = Rect::new(header_rect.x, header_rect.y, 2.min(header_rect.width), 1);
+        let label = if has_avatar {
+            format!("{} · Picture set", sanitize_line(&info.name))
+        } else {
+            format!("{} · No picture set", sanitize_line(&info.name))
+        };
+        crate::ui::draw_line(
+            frame.buffer_mut(),
+            header_rect,
+            &Line::from(vec![
+                avatar_tile(theme, &info.room_id, &info.name),
+                Span::raw(" "),
+                Span::styled(
+                    truncate(&label, room.saturating_sub(3)),
+                    theme.style(Role::Text),
+                ),
+            ]),
+        );
+        if let Some(url) = avatar_url.as_deref()
+            && tile_rect.width >= 2
+        {
+            let direct = info.details.as_ref().is_some_and(|d| d.direct)
+                || info.kind == crate::model::RoomKind::Person;
+            let avatar = Avatar::whole(tile_rect, crate::images::AvatarKind::from_direct(direct));
+            draw_avatar(frame, &mut app.images, theme, url, avatar, false);
+        }
     }
 
-    let field_row = row(inner, 2);
+    let field_row = row(inner, field_y);
     let (cursor, input_rect) = field(
         frame,
         theme,
@@ -4143,26 +4227,36 @@ fn draw_picture_subview(
         app.hits
             .add(target, HitId::Input(InputTarget::RoomSettingAvatar));
     }
-    frame.render_widget(
-        Line::from(Span::styled(
-            fit(
-                if browser {
-                    "Tap Picture to choose an image, or drop one here."
-                } else {
-                    "Drop an image file or press Tab inside Image path to complete."
-                },
-                room,
-            ),
-            theme.style(Role::Muted),
-        )),
-        row(inner, 3),
-    );
+    if let Some(hy) = hint_y {
+        frame.render_widget(
+            Line::from(Span::styled(
+                fit(
+                    if browser {
+                        "Tap Picture to choose an image, or drop one here."
+                    } else {
+                        "Drop an image file or press Tab inside Image path to complete."
+                    },
+                    room,
+                ),
+                theme.style(Role::Muted),
+            )),
+            row(inner, hy),
+        );
+    }
     let mut buttons = vec![(1, "[Set picture]")];
     if has_avatar {
         buttons.push((2, "[Remove picture]"));
     }
     buttons.push((3, "[Back]"));
-    draw_slot_buttons(frame, app, theme, row(inner, 5), focus, busy, &buttons);
+    draw_slot_buttons(
+        frame,
+        app,
+        theme,
+        row(inner, buttons_y),
+        focus,
+        busy,
+        &buttons,
+    );
     draw_subview_status(
         frame,
         theme,
@@ -4202,7 +4296,7 @@ fn draw_addresses_subview(
         "↑↓ list · Read-only · Esc back"
     };
     let inner = popup(frame, app, area, rect, "Room addresses", footer);
-    if inner.width < 18 || inner.height < 7 {
+    if inner.width < 18 || inner.height < 3 {
         return;
     }
     let room = inner.width as usize;
@@ -4210,88 +4304,143 @@ fn draw_addresses_subview(
     let Some(details) = &info.details else {
         return;
     };
+    let entries = address_entries(details);
+    *selected = (*selected).min(entries.len().saturating_sub(1));
+    let status_row = inner.height - 1;
     let main_text = details
         .canonical_alias
         .as_deref()
         .map_or_else(|| "none".to_owned(), sanitize_line);
-    crate::ui::draw_line(
-        frame.buffer_mut(),
-        row(inner, 0),
-        &Line::from(vec![
-            Span::styled("Main address: ", theme.style(Role::Muted)),
-            Span::styled(
-                truncate(&main_text, room.saturating_sub(14)),
-                theme.style(if details.canonical_alias.is_some() {
-                    Role::Text
-                } else {
-                    Role::Muted
-                }),
-            ),
-        ]),
-    );
-    let mut y = 1u16;
-    if let Some(err) = &details.local_aliases_error {
-        frame.render_widget(
-            Line::from(Span::styled(truncate(err, room), theme.style(Role::Error))),
+    let draw_main = |frame: &mut Frame, y: u16| {
+        crate::ui::draw_line(
+            frame.buffer_mut(),
             row(inner, y),
+            &Line::from(vec![
+                Span::styled("Main address: ", theme.style(Role::Muted)),
+                Span::styled(
+                    truncate(&main_text, room.saturating_sub(14)),
+                    theme.style(if details.canonical_alias.is_some() {
+                        Role::Text
+                    } else {
+                        Role::Muted
+                    }),
+                ),
+            ]),
         );
-        y += 1;
+    };
+    let mut buttons = vec![(1, "[Create local]"), (2, "[Publish alt]")];
+    if details.canonical_alias.is_some() {
+        buttons.push((3, "[Clear main]"));
     }
+    let draw_addr_field =
+        |frame: &mut Frame, app: &mut App, input: &mut crate::lineedit::LineEdit, y: u16| {
+            let field_row = row(inner, y);
+            let (at, input_rect) = field(
+                frame,
+                theme,
+                field_row,
+                "Address",
+                input,
+                false,
+                !busy && focus == 0,
+            );
+            if !busy {
+                app.hits
+                    .add(field_row, HitId::InputLabel(InputTarget::RoomSettingAlias));
+                app.hits
+                    .add(input_rect, HitId::Input(InputTarget::RoomSettingAlias));
+            }
+            at
+        };
+    let confirm_msg = confirm_delete
+        .map(|target| format!("Delete local {target}? Press Del or click again to confirm."));
     let mut cursor = None;
-    if can_edit {
-        let field_row = row(inner, y);
-        let (at, input_rect) = field(
-            frame,
-            theme,
-            field_row,
-            "Address",
-            input,
-            false,
-            !busy && focus == 0,
-        );
-        cursor = at;
-        if !busy {
-            app.hits
-                .add(field_row, HitId::InputLabel(InputTarget::RoomSettingAlias));
-            app.hits
-                .add(input_rect, HitId::Input(InputTarget::RoomSettingAlias));
+    let mut confirm_on_status = false;
+    let mut local_err_on_status = false;
+    let mut y = 0u16;
+    if can_edit && inner.height <= 6 {
+        confirm_on_status = confirm_msg.is_some();
+        local_err_on_status = details.local_aliases_error.is_some();
+        match inner.height {
+            3 => {
+                if entries.is_empty() {
+                    cursor = draw_addr_field(frame, app, input, 0);
+                    draw_slot_buttons(frame, app, theme, row(inner, 1), focus, busy, &buttons);
+                    y = 2;
+                } else if focus == 0 {
+                    cursor = draw_addr_field(frame, app, input, 0);
+                    y = 1;
+                } else {
+                    draw_slot_buttons(frame, app, theme, row(inner, 0), focus, busy, &buttons);
+                    y = 1;
+                }
+            }
+            4 | 5 => {
+                cursor = draw_addr_field(frame, app, input, 0);
+                draw_slot_buttons(frame, app, theme, row(inner, 1), focus, busy, &buttons);
+                y = 2;
+            }
+            _ => {
+                draw_main(frame, 0);
+                cursor = draw_addr_field(frame, app, input, 1);
+                draw_slot_buttons(frame, app, theme, row(inner, 2), focus, busy, &buttons);
+                y = 3;
+            }
         }
+    } else if !can_edit && inner.height == 3 {
+        local_err_on_status = details.local_aliases_error.is_some();
+        draw_main(frame, 0);
+        y = 1;
+    } else {
+        draw_main(frame, y);
         y += 1;
-        let mut buttons = vec![(1, "[Create local]"), (2, "[Publish alt]")];
-        if details.canonical_alias.is_some() {
-            buttons.push((3, "[Clear main]"));
+        if let Some(err) = &details.local_aliases_error {
+            if y + 1 < status_row {
+                frame.render_widget(
+                    Line::from(Span::styled(truncate(err, room), theme.style(Role::Error))),
+                    row(inner, y),
+                );
+                y += 1;
+            } else {
+                local_err_on_status = true;
+            }
         }
-        draw_slot_buttons(frame, app, theme, row(inner, y), focus, busy, &buttons);
-        y += 1;
-        if let Some(target) = confirm_delete {
+        if can_edit {
+            cursor = draw_addr_field(frame, app, input, y);
+            y += 1;
+            draw_slot_buttons(frame, app, theme, row(inner, y), focus, busy, &buttons);
+            y += 1;
+            if let Some(msg) = confirm_msg.as_deref() {
+                if y + 1 < status_row {
+                    frame.render_widget(
+                        Line::from(Span::styled(
+                            truncate(msg, room),
+                            theme.style(Role::Error).add_modifier(Modifier::BOLD),
+                        )),
+                        row(inner, y),
+                    );
+                    y += 1;
+                } else {
+                    confirm_on_status = true;
+                }
+            }
+        }
+        // Keep at least one entry row: drop the blank spacer and/or heading when tight.
+        if status_row.saturating_sub(y) >= 3 {
+            y += 1;
+        }
+        if status_row.saturating_sub(y) >= 2 {
             frame.render_widget(
                 Line::from(Span::styled(
-                    truncate(
-                        &format!("Delete local {target}? Press Del or click again to confirm."),
-                        room,
-                    ),
-                    theme.style(Role::Error).add_modifier(Modifier::BOLD),
+                    "Published & local addresses",
+                    theme.style(Role::SidebarSection),
                 )),
                 row(inner, y),
             );
             y += 1;
         }
     }
-    y += 1;
-    let status_row = inner.height - 1;
-    if y < status_row {
-        frame.render_widget(
-            Line::from(Span::styled(
-                "Published & local addresses",
-                theme.style(Role::SidebarSection),
-            )),
-            row(inner, y),
-        );
-        y += 1;
-    }
 
-    let entries = address_entries(details);
-    *selected = (*selected).min(entries.len().saturating_sub(1));
     let avail = status_row.saturating_sub(y) as usize;
     if entries.is_empty() && avail > 0 {
         frame.render_widget(
@@ -4375,19 +4524,43 @@ fn draw_addresses_subview(
         }
     }
 
-    draw_subview_status(
-        frame,
-        theme,
-        row(inner, status_row),
-        info.busy,
-        error.or(info.error.as_deref()),
-        notice.or(info.notice.as_deref()),
-        if can_edit {
-            "Use #name (your homeserver) or #name:server."
-        } else {
-            "Read-only: you do not have permission to edit room addresses."
-        },
-    );
+    if confirm_on_status
+        && info.busy.is_none()
+        && error.or(info.error.as_deref()).is_none()
+        && let Some(msg) = confirm_msg.as_deref()
+    {
+        frame.render_widget(
+            Line::from(Span::styled(
+                truncate(msg, room),
+                theme.style(Role::Error).add_modifier(Modifier::BOLD),
+            )),
+            row(inner, status_row),
+        );
+    } else if local_err_on_status
+        && info.busy.is_none()
+        && error.or(info.error.as_deref()).is_none()
+        && notice.or(info.notice.as_deref()).is_none()
+        && let Some(err) = details.local_aliases_error.as_deref()
+    {
+        frame.render_widget(
+            Line::from(Span::styled(truncate(err, room), theme.style(Role::Error))),
+            row(inner, status_row),
+        );
+    } else {
+        draw_subview_status(
+            frame,
+            theme,
+            row(inner, status_row),
+            info.busy,
+            error.or(info.error.as_deref()),
+            notice.or(info.notice.as_deref()),
+            if can_edit {
+                "Use #name (your homeserver) or #name:server."
+            } else {
+                "Read-only: you do not have permission to edit room addresses."
+            },
+        );
+    }
     if let Some(at) = cursor {
         frame.set_cursor_position(at);
     }
@@ -4414,7 +4587,7 @@ fn draw_permissions_subview(
         "Read-only · Esc back"
     };
     let inner = popup(frame, app, area, rect, "Room permissions", footer);
-    if inner.width < 20 || inner.height < 10 {
+    if inner.width < 20 || inner.height < 3 {
         return;
     }
     let room = inner.width as usize;
@@ -4427,33 +4600,60 @@ fn draw_permissions_subview(
     } else {
         None
     };
-
-    let (banner, banner_role) = if !editable {
+    let status_row = inner.height - 1;
+    let full_needed = 2 + PermAction::ALL.len() as u16 + 3;
+    let (show_banner, list_y, avail, skip, btn_y) = if inner.height >= full_needed {
         (
-            "Read-only: you do not have permission to edit room permissions.".to_owned(),
-            Role::Muted,
-        )
-    } else if details.own_is_creator {
-        (
-            "You hold creator infinite power in this room.".to_owned(),
-            Role::StatusOk,
+            true,
+            2u16,
+            PermAction::ALL.len(),
+            0usize,
+            2 + PermAction::ALL.len() as u16 + 1,
         )
     } else {
-        (
-            format!(
-                "Your power level: {} · edits cannot exceed it or lock you out.",
-                details.own_power_level
-            ),
-            Role::Muted,
-        )
+        let btn_y = status_row - 1;
+        let show_banner = btn_y >= 3;
+        let list_y = u16::from(show_banner);
+        let avail = usize::from(btn_y.saturating_sub(list_y));
+        let sel_row = selected.min(PermAction::ALL.len().saturating_sub(1));
+        let skip = (sel_row + 1).saturating_sub(avail);
+        (show_banner, list_y, avail, skip, btn_y)
     };
-    frame.render_widget(
-        Line::from(Span::styled(fit(&banner, room), theme.style(banner_role))),
-        row(inner, 0),
-    );
 
-    for (row_idx, action) in PermAction::ALL.iter().enumerate() {
-        let r = row(inner, 2 + row_idx as u16);
+    if show_banner {
+        let (banner, banner_role) = if !editable {
+            (
+                "Read-only: you do not have permission to edit room permissions.".to_owned(),
+                Role::Muted,
+            )
+        } else if details.own_is_creator {
+            (
+                "You hold creator infinite power in this room.".to_owned(),
+                Role::StatusOk,
+            )
+        } else {
+            (
+                format!(
+                    "Your power level: {} · edits cannot exceed it or lock you out.",
+                    details.own_power_level
+                ),
+                Role::Muted,
+            )
+        };
+        frame.render_widget(
+            Line::from(Span::styled(fit(&banner, room), theme.style(banner_role))),
+            row(inner, 0),
+        );
+    }
+
+    for (offset, (row_idx, action)) in PermAction::ALL
+        .iter()
+        .enumerate()
+        .skip(skip)
+        .take(avail)
+        .enumerate()
+    {
+        let r = row(inner, list_y + offset as u16);
         let is_sel = selected == row_idx;
         let val = action.get(draft);
         let mut x = r.x;
@@ -4509,8 +4709,7 @@ fn draw_permissions_subview(
         }
     }
 
-    let action_y = 2 + PermAction::ALL.len() as u16 + 1;
-    let btn_row = row(inner, action_y);
+    let btn_row = row(inner, btn_y);
     let mut buttons = Vec::new();
     let btn_focus = if selected >= PermAction::ALL.len() {
         selected - PermAction::ALL.len()
@@ -4528,7 +4727,7 @@ fn draw_permissions_subview(
     draw_subview_status(
         frame,
         theme,
-        row(inner, inner.height - 1),
+        row(inner, status_row),
         info.busy,
         error.or(live_err.as_deref()).or(info.error.as_deref()),
         info.notice.as_deref(),
@@ -5056,6 +5255,649 @@ mod tests {
                     visual_left_cols.windows(2).all(|w| w[0] == w[1]),
                     "width {screen_w} ◂ shifted across notify levels: {visual_left_cols:?}"
                 );
+            }
+        }
+    }
+
+    fn render_setting_subview(
+        details: RoomDetails,
+        subview: SettingSubview,
+        platform: crate::platform::Platform,
+        screen_w: u16,
+        screen_h: u16,
+    ) -> (App, Rect, Vec<String>) {
+        let mut app = App::demo();
+        app.set_platform(platform);
+        let room = app.rooms[app.active].clone();
+        let mut info = InfoPopup::new(&room.id, &room.name, room.kind);
+        info.details = Some(details);
+        info.setting_view = Some(subview);
+        app.modal = Some(Modal::RoomInfo(Box::new(info)));
+        let mut terminal = Terminal::new(TestBackend::new(screen_w, screen_h)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let overlay = app
+            .hits
+            .last_rect_of(HitId::Overlay)
+            .unwrap_or_else(|| panic!("missing overlay at {screen_w}x{screen_h}"));
+        let buf = terminal.backend().buffer();
+        let inner = Rect::new(
+            overlay.x + 2,
+            overlay.y + 1,
+            overlay.width.saturating_sub(4),
+            overlay.height.saturating_sub(2),
+        );
+        let lines = (inner.y..inner.bottom())
+            .map(|y| {
+                (inner.x..inner.right())
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect();
+        (app, inner, lines)
+    }
+
+    fn full_settings_details() -> RoomDetails {
+        use crate::matrix::{KnownRules, RoomPermissions, RoomSettingsPower};
+        RoomDetails {
+            name: "rust".into(),
+            joined: 3,
+            encrypted: Some(false),
+            join_rule: Some(RoomJoinRule::Invite),
+            known_rules: Some(KnownRules {
+                knock: true,
+                restricted: true,
+                knock_restricted: true,
+            }),
+            history_visibility: Some(RoomHistory::Shared),
+            canonical_alias: Some("#main:example.org".into()),
+            alt_aliases: vec!["#alt1:example.org".into(), "#alt2:example.org".into()],
+            local_aliases: vec!["#local:example.org".into()],
+            own_homeserver: Some("example.org".into()),
+            version: Some("10".into()),
+            settings_power: RoomSettingsPower {
+                can_join_rule: true,
+                can_history: true,
+                can_guests: true,
+                can_encrypt: true,
+                can_avatar: true,
+                can_aliases: true,
+                can_permissions: true,
+                can_upgrade: true,
+            },
+            permissions: RoomPermissions::default(),
+            own_power_level: 100,
+            ..RoomDetails::default()
+        }
+    }
+
+    #[test]
+    fn every_room_setting_subview_stays_usable_in_short_windows() {
+        use crate::lineedit::LineEdit;
+        use crate::matrix::{KnownRules, RoomPermissions};
+        use crate::platform::Platform;
+
+        let sample_spaces = vec![
+            SpaceChoice {
+                id: "!s0:example.org".into(),
+                name: Some("Alpha Space".into()),
+                on: true,
+                was: true,
+            },
+            SpaceChoice {
+                id: "!s1:example.org".into(),
+                name: Some("Beta Space".into()),
+                on: false,
+                was: false,
+            },
+            SpaceChoice {
+                id: "!s2:example.org".into(),
+                name: Some("Gamma Space".into()),
+                on: false,
+                was: false,
+            },
+            SpaceChoice {
+                id: "!s3:example.org".into(),
+                name: Some("Delta Space".into()),
+                on: true,
+                was: true,
+            },
+            SpaceChoice {
+                id: "!s4:example.org".into(),
+                name: Some("Omega Space".into()),
+                on: false,
+                was: false,
+            },
+        ];
+
+        let widths = [36u16, 41, 60, 80, 100];
+        let heights = 6u16..=24;
+
+        for w in widths {
+            for h in heights.clone() {
+                let ctx = format!("{w}x{h}");
+                let base = full_settings_details();
+
+                // 1. JoinRule (first & last)
+                for (sel, needle) in [(0, "▸ Invite only"), (4, "▸ Space members")] {
+                    let (app, _, lines) = render_setting_subview(
+                        base.clone(),
+                        SettingSubview::JoinRule { selected: sel },
+                        Platform::Terminal,
+                        w,
+                        h,
+                    );
+                    let text = lines.join("\n");
+                    assert!(text.contains(needle), "JoinRule({sel}) {ctx}:\n{text}");
+                    assert!(
+                        app.hits.rect_of(hit(Click::SettingChoice(sel))).is_some(),
+                        "JoinRule({sel}) missing hit {ctx}"
+                    );
+                }
+
+                // 2. GuestAccess (first & last)
+                for (sel, needle) in [(0, "▸ Forbidden"), (1, "▸ Can join")] {
+                    let (app, _, lines) = render_setting_subview(
+                        base.clone(),
+                        SettingSubview::GuestAccess { selected: sel },
+                        Platform::Terminal,
+                        w,
+                        h,
+                    );
+                    let text = lines.join("\n");
+                    assert!(text.contains(needle), "GuestAccess({sel}) {ctx}:\n{text}");
+                    assert!(
+                        app.hits.rect_of(hit(Click::SettingChoice(sel))).is_some(),
+                        "GuestAccess({sel}) missing hit {ctx}"
+                    );
+                }
+
+                // 3. History (first & last)
+                for (sel, needle) in [(0, "▸ Shared"), (3, "▸ World readable")] {
+                    let (app, _, lines) = render_setting_subview(
+                        base.clone(),
+                        SettingSubview::History { selected: sel },
+                        Platform::Terminal,
+                        w,
+                        h,
+                    );
+                    let text = lines.join("\n");
+                    assert!(text.contains(needle), "History({sel}) {ctx}:\n{text}");
+                    assert!(
+                        app.hits.rect_of(hit(Click::SettingChoice(sel))).is_some(),
+                        "History({sel}) missing hit {ctx}"
+                    );
+                }
+
+                // 4. JoinSpaces (populated first/last + empty)
+                for (sel, needle) in [(0, "Alpha Space"), (4, "Omega Space")] {
+                    let (app, _, lines) = render_setting_subview(
+                        base.clone(),
+                        SettingSubview::JoinSpaces {
+                            rule: RoomJoinRule::Restricted,
+                            rows: sample_spaces.clone(),
+                            selected: sel,
+                            focus: 0,
+                            error: None,
+                        },
+                        Platform::Terminal,
+                        w,
+                        h,
+                    );
+                    let text = lines.join("\n");
+                    assert!(text.contains(needle), "JoinSpaces({sel}) {ctx}:\n{text}");
+                    assert!(
+                        text.contains("[Save]"),
+                        "JoinSpaces({sel}) [Save] {ctx}:\n{text}"
+                    );
+                    assert!(
+                        app.hits.rect_of(hit(Click::SettingChoice(sel))).is_some(),
+                        "JoinSpaces({sel}) choice hit {ctx}"
+                    );
+                    assert!(
+                        app.hits.rect_of(hit(Click::SettingSlot(1))).is_some(),
+                        "JoinSpaces({sel}) Save hit {ctx}"
+                    );
+                }
+                {
+                    let (app, _, lines) = render_setting_subview(
+                        base.clone(),
+                        SettingSubview::JoinSpaces {
+                            rule: RoomJoinRule::KnockRestricted,
+                            rows: Vec::new(),
+                            selected: 0,
+                            focus: 0,
+                            error: None,
+                        },
+                        Platform::Terminal,
+                        w,
+                        h,
+                    );
+                    let text = lines.join("\n");
+                    assert!(
+                        text.contains("You are not in any space"),
+                        "JoinSpaces(empty) {ctx}:\n{text}"
+                    );
+                    assert!(
+                        app.hits.rect_of(hit(Click::SettingSlot(1))).is_some(),
+                        "JoinSpaces(empty) Save hit {ctx}"
+                    );
+                }
+
+                // 5. ListConfirm
+                {
+                    let (app, _, lines) = render_setting_subview(
+                        base.clone(),
+                        SettingSubview::ListConfirm {
+                            focus: 1,
+                            scroll: 0,
+                        },
+                        Platform::Terminal,
+                        w,
+                        h,
+                    );
+                    let text = lines.join("\n");
+                    assert!(
+                        !lines[0].trim().is_empty(),
+                        "ListConfirm top {ctx}:\n{text}"
+                    );
+                    assert!(text.contains("[List room]"), "ListConfirm {ctx}:\n{text}");
+                    assert!(
+                        app.hits.rect_of(hit(Click::SettingSlot(1))).is_some(),
+                        "ListConfirm hit {ctx}"
+                    );
+                }
+
+                // 6. UpgradeConfirm (top & bottom scroll)
+                for scroll in [0usize, usize::MAX] {
+                    let (app, _, lines) = render_setting_subview(
+                        base.clone(),
+                        SettingSubview::UpgradeConfirm {
+                            focus: 1,
+                            error: None,
+                            scroll,
+                        },
+                        Platform::Terminal,
+                        w,
+                        h,
+                    );
+                    let text = lines.join("\n");
+                    assert!(
+                        !lines[0].trim().is_empty(),
+                        "UpgradeConfirm({scroll}) top {ctx}:\n{text}"
+                    );
+                    assert!(
+                        text.contains("[Upgrade room]"),
+                        "UpgradeConfirm({scroll}) {ctx}:\n{text}"
+                    );
+                    assert!(
+                        app.hits.rect_of(hit(Click::SettingSlot(1))).is_some(),
+                        "UpgradeConfirm({scroll}) hit {ctx}"
+                    );
+                }
+
+                // 7. EncryptConfirm
+                {
+                    let (app, inner, lines) = render_setting_subview(
+                        base.clone(),
+                        SettingSubview::EncryptConfirm {
+                            confirm: LineEdit::default(),
+                            focus: 0,
+                            error: None,
+                        },
+                        Platform::Terminal,
+                        w,
+                        h,
+                    );
+                    let text = lines.join("\n");
+                    assert!(
+                        text.contains("Type ENCRYPT"),
+                        "EncryptConfirm field {ctx}:\n{text}"
+                    );
+                    assert!(
+                        text.contains("[Turn encryption on]"),
+                        "EncryptConfirm button {ctx}:\n{text}"
+                    );
+                    assert!(
+                        app.hits
+                            .rect_of(HitId::Input(InputTarget::RoomSettingEncrypt))
+                            .is_some(),
+                        "EncryptConfirm input hit {ctx}"
+                    );
+                    assert!(
+                        app.hits.rect_of(hit(Click::SettingSlot(1))).is_some(),
+                        "EncryptConfirm slot hit {ctx}"
+                    );
+                    let btn_rect = app
+                        .hits
+                        .rect_of(hit(Click::SettingSlot(1)))
+                        .expect("encrypt button");
+                    assert!(
+                        btn_rect.y < inner.bottom() - 1,
+                        "EncryptConfirm button collided with status at {ctx} (inner={inner:?}, btn={btn_rect:?}):\n{text}"
+                    );
+                    if inner.height == 3 {
+                        let expected = if inner.width >= 39 {
+                            "Turning on encryption cannot be undone."
+                        } else {
+                            "Turning on encryption"
+                        };
+                        assert!(
+                            lines.last().unwrap().contains(expected),
+                            "EncryptConfirm h=3 lost warning {ctx}:\n{text}"
+                        );
+                    }
+                    if inner.height == 6 {
+                        assert!(
+                            lines[4].contains("[Turn encryption on]")
+                                && lines[5].contains("Type ENCRYPT in capitals"),
+                            "EncryptConfirm inner.height=6 mismatch {ctx}:\n{text}"
+                        );
+                    }
+                }
+
+                // 8. Picture (native & browser)
+                for (platform, has_pic, label) in [
+                    (Platform::Terminal, false, "Image path"),
+                    (Platform::Browser, true, "Picture"),
+                ] {
+                    let mut details = base.clone();
+                    details.avatar_url = has_pic.then(|| "mxc://example.org/pic".to_owned());
+                    let (app, _, lines) = render_setting_subview(
+                        details,
+                        SettingSubview::Picture {
+                            path: LineEdit::default(),
+                            focus: 0,
+                            error: None,
+                            notice: None,
+                            picked: None,
+                        },
+                        platform,
+                        w,
+                        h,
+                    );
+                    let text = lines.join("\n");
+                    assert!(
+                        text.contains(label),
+                        "Picture({platform:?}) label {ctx}:\n{text}"
+                    );
+                    assert!(
+                        text.contains("[Set picture]"),
+                        "Picture({platform:?}) button {ctx}:\n{text}"
+                    );
+                    assert!(
+                        app.hits
+                            .rect_of(HitId::Input(InputTarget::RoomSettingAvatar))
+                            .is_some(),
+                        "Picture({platform:?}) input hit {ctx}"
+                    );
+                    assert!(
+                        app.hits.rect_of(hit(Click::SettingSlot(1))).is_some(),
+                        "Picture({platform:?}) slot hit {ctx}"
+                    );
+                }
+
+                // 9. Addresses (editable, empty, confirm_delete, error+confirm_delete, read-only)
+                for (sel, focus) in [(0, 0), (3, 0), (3, 1)] {
+                    let expected = ["#main", "#alt1", "#alt2", "#local"][sel];
+                    let (app, inner, lines) = render_setting_subview(
+                        base.clone(),
+                        SettingSubview::Addresses {
+                            input: LineEdit::default(),
+                            focus,
+                            selected: sel,
+                            confirm_delete: None,
+                            error: None,
+                            notice: None,
+                        },
+                        Platform::Terminal,
+                        w,
+                        h,
+                    );
+                    let text = lines.join("\n");
+                    if sel == 0 || inner.width >= 57 {
+                        assert!(
+                            text.contains(expected),
+                            "Addresses({sel},{focus}) {ctx}:\n{text}"
+                        );
+                    }
+                    assert!(
+                        app.hits.rect_of(hit(Click::AddressRow(sel))).is_some(),
+                        "Addresses({sel},{focus}) row hit {ctx}"
+                    );
+                    if inner.height >= 4 || focus == 0 {
+                        assert!(
+                            app.hits
+                                .rect_of(HitId::Input(InputTarget::RoomSettingAlias))
+                                .is_some(),
+                            "Addresses({sel},{focus}) input hit {ctx}"
+                        );
+                    }
+                    if inner.height >= 4 || focus > 0 {
+                        assert!(
+                            app.hits.rect_of(hit(Click::SettingSlot(1))).is_some(),
+                            "Addresses({sel},{focus}) button hit {ctx}"
+                        );
+                    }
+                }
+                {
+                    let mut empty = base.clone();
+                    empty.canonical_alias = None;
+                    empty.alt_aliases.clear();
+                    empty.local_aliases.clear();
+                    let (app, _, lines) = render_setting_subview(
+                        empty,
+                        SettingSubview::Addresses {
+                            input: LineEdit::default(),
+                            focus: 0,
+                            selected: 0,
+                            confirm_delete: None,
+                            error: None,
+                            notice: None,
+                        },
+                        Platform::Terminal,
+                        w,
+                        h,
+                    );
+                    let text = lines.join("\n");
+                    assert!(text.contains("Address"), "Addresses(empty) {ctx}:\n{text}");
+                    assert!(
+                        text.contains("[Create local]"),
+                        "Addresses(empty) button {ctx}:\n{text}"
+                    );
+                    assert!(
+                        app.hits
+                            .rect_of(HitId::Input(InputTarget::RoomSettingAlias))
+                            .is_some(),
+                        "Addresses(empty) input hit {ctx}"
+                    );
+                }
+                for with_local_err in [false, true] {
+                    let mut details = base.clone();
+                    if with_local_err {
+                        details.local_aliases_error = Some("Alias fetch failed".into());
+                    }
+                    let (app, inner, lines) = render_setting_subview(
+                        details,
+                        SettingSubview::Addresses {
+                            input: LineEdit::default(),
+                            focus: 0,
+                            selected: 3,
+                            confirm_delete: Some("#local:example.org".into()),
+                            error: None,
+                            notice: None,
+                        },
+                        Platform::Terminal,
+                        w,
+                        h,
+                    );
+                    let text = lines.join("\n");
+                    assert!(
+                        text.contains("Delete local"),
+                        "Addresses(confirm,err={with_local_err}) {ctx}:\n{text}"
+                    );
+                    if inner.width >= 57 {
+                        assert!(
+                            text.contains("#local"),
+                            "Addresses(confirm,err={with_local_err}) row {ctx}:\n{text}"
+                        );
+                    }
+                    assert!(
+                        app.hits.rect_of(hit(Click::AddressRow(3))).is_some(),
+                        "Addresses(confirm,err={with_local_err}) hit {ctx}"
+                    );
+                    if with_local_err && inner.height >= 7 {
+                        assert!(
+                            text.contains("Alias fetch failed"),
+                            "Addresses(confirm+err) lost local error {ctx}:\n{text}"
+                        );
+                    }
+                }
+                {
+                    let mut ro = base.clone();
+                    ro.settings_power.can_aliases = false;
+                    ro.local_aliases_error = Some("Alias fetch failed".into());
+                    let (app, inner, lines) = render_setting_subview(
+                        ro,
+                        SettingSubview::Addresses {
+                            input: LineEdit::default(),
+                            focus: 0,
+                            selected: 3,
+                            confirm_delete: None,
+                            error: None,
+                            notice: None,
+                        },
+                        Platform::Terminal,
+                        w,
+                        h,
+                    );
+                    let text = lines.join("\n");
+                    assert!(
+                        text.contains("Main address:"),
+                        "Addresses(ro) {ctx}:\n{text}"
+                    );
+                    assert!(text.contains("#local"), "Addresses(ro) row {ctx}:\n{text}");
+                    assert!(
+                        app.hits.rect_of(hit(Click::AddressRow(3))).is_some(),
+                        "Addresses(ro) hit {ctx}"
+                    );
+                    if inner.height >= 4 {
+                        assert!(
+                            text.contains("Alias fetch failed"),
+                            "Addresses(ro) lost local error {ctx}:\n{text}"
+                        );
+                    }
+                }
+
+                // 10. Permissions (editable: first, last action, Save button; read-only)
+                for sel in [0usize, 5, 6] {
+                    let action_idx = sel.min(PermAction::ALL.len() - 1);
+                    let (app, inner, lines) = render_setting_subview(
+                        base.clone(),
+                        SettingSubview::Permissions {
+                            draft: RoomPermissions::default(),
+                            selected: sel,
+                            error: None,
+                        },
+                        Platform::Terminal,
+                        w,
+                        h,
+                    );
+                    let text = lines.join("\n");
+                    assert!(
+                        text.contains(PermAction::ALL[action_idx].label()),
+                        "Permissions({sel}) label {ctx}:\n{text}"
+                    );
+                    assert!(
+                        text.contains("[Save]"),
+                        "Permissions({sel}) Save {ctx}:\n{text}"
+                    );
+                    if inner.width >= 32 {
+                        assert!(
+                            app.hits
+                                .rect_of(hit(Click::PermSet(action_idx, 0)))
+                                .is_some(),
+                            "Permissions({sel}) perm hit {ctx}"
+                        );
+                    }
+                    let save_rect = app
+                        .hits
+                        .rect_of(hit(Click::SettingSlot(0)))
+                        .expect("Permissions Save hit");
+                    assert!(
+                        save_rect.y < inner.bottom() - 1,
+                        "Permissions({sel}) Save collided with status at {ctx} (inner={inner:?}, save={save_rect:?}):\n{text}"
+                    );
+                }
+                {
+                    let mut ro = base;
+                    ro.settings_power.can_permissions = false;
+                    ro.known_rules = Some(KnownRules {
+                        knock: true,
+                        restricted: true,
+                        knock_restricted: true,
+                    });
+                    for sel in [0usize, 5] {
+                        let (app, _, lines) = render_setting_subview(
+                            ro.clone(),
+                            SettingSubview::Permissions {
+                                draft: RoomPermissions::default(),
+                                selected: sel,
+                                error: None,
+                            },
+                            Platform::Terminal,
+                            w,
+                            h,
+                        );
+                        let text = lines.join("\n");
+                        assert!(
+                            text.contains(PermAction::ALL[sel].label()),
+                            "Permissions(ro,{sel}) {ctx}:\n{text}"
+                        );
+                        assert!(
+                            app.hits.rect_of(hit(Click::SettingSlot(1))).is_some(),
+                            "Permissions(ro,{sel}) Back hit {ctx}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn setting_picker_keeps_selected_choice_visible_across_heights_and_widths() {
+        use crate::matrix::KnownRules;
+        use crate::platform::Platform;
+
+        let mut details = full_settings_details();
+        details.known_rules = Some(KnownRules {
+            knock: false,
+            restricted: false,
+            knock_restricted: false,
+        });
+
+        for w in [36u16, 41, 60, 80, 100] {
+            for h in 6u16..=24 {
+                for (sel, rule) in RoomJoinRule::EDITABLE.iter().enumerate() {
+                    let (app, _, lines) = render_setting_subview(
+                        details.clone(),
+                        SettingSubview::JoinRule { selected: sel },
+                        Platform::Terminal,
+                        w,
+                        h,
+                    );
+                    let text = lines.join("\n");
+                    let start = format!("▸ {}", rule.label().split(' ').next().unwrap());
+                    assert!(
+                        lines.iter().any(|l| l.starts_with(&start)),
+                        "JoinRule wrapped selected choice {sel} ({rule:?}) lost its label line at {w}x{h}:\n{text}"
+                    );
+                    assert!(
+                        app.hits.rect_of(hit(Click::SettingChoice(sel))).is_some(),
+                        "JoinRule wrapped selected choice {sel} missing hit at {w}x{h}"
+                    );
+                }
             }
         }
     }
