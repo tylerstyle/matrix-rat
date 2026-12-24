@@ -1389,6 +1389,111 @@ class SmokeScriptTests(unittest.TestCase):
             self.assertFalse((record / "trunk-args").exists())
             self.assertFalse((record / "crash-dist").exists())
 
+    def test_parallel_shards_partition_every_smoke_part_exactly_once(self) -> None:
+        smoke_mjs = (REPO_ROOT / "web" / "check" / "smoke.mjs").read_text(encoding="utf-8")
+        smoke_sh = (REPO_ROOT / "web" / "check" / "smoke.sh").read_text(encoding="utf-8")
+        all_parts = set(re.findall(r'\bpart\("([^"]+)"\)', smoke_mjs)) - {"oauth"}
+        shard_lists = re.findall(r'^SMOKE_SHARD_[A-Z0-9_]+="([^"]+)"$', smoke_sh, re.MULTILINE)
+        self.assertGreaterEqual(len(shard_lists), 3, "expected at least 3 parallel smoke shards")
+        seen: list[str] = []
+        for raw in shard_lists:
+            seen.extend(p.strip() for p in raw.split(",") if p.strip())
+        dupes = sorted({p for p in seen if seen.count(p) > 1})
+        self.assertEqual(dupes, [], f"duplicate parts across smoke.sh shards: {dupes}")
+        shard_set = set(seen)
+        self.assertEqual(
+            shard_set,
+            all_parts,
+            f"missing={sorted(all_parts - shard_set)} extra={sorted(shard_set - all_parts)}",
+        )
+
+    def test_smoke_parallel_runs_disjoint_shards_and_aggregates_failures(self) -> None:
+        if shutil.which("bash") is None:
+            self.skipTest("bash not in PATH")
+        for fail_shard, expect_rc in [("", 0), ("offline-b", 1)]:
+            with tempfile.TemporaryDirectory() as td_str:
+                td = Path(td_str)
+                web = td / "web"
+                (web / "check").mkdir(parents=True)
+                shutil.copy2(REPO_ROOT / "web" / "check" / "smoke.sh", web / "check" / "smoke.sh")
+                (web / "check" / "serve.py").write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
+                (web / "dist").mkdir()
+                (web / "dist" / "index.html").write_text("<!doctype html>", encoding="utf-8")
+                record = td / "record"
+                record.mkdir()
+                bin_dir = td / "bin"
+                bin_dir.mkdir()
+                scripts = {
+                    web / "check" / "crash-panic.sh": (
+                        '#!/bin/sh\n'
+                        'printf "%s\\n" "$SMOKE_DIST" > "$RECORD/crash-dist"\n'
+                        'exit 0\n'
+                    ),
+                    bin_dir / "trunk": (
+                        '#!/bin/sh\n'
+                        'printf "%s\\n" "$*" > "$RECORD/trunk-args"\n'
+                        'while [ $# -gt 0 ]; do\n'
+                        '  if [ "$1" = --dist ]; then mkdir -p "$2" && touch "$2/index.html"; fi\n'
+                        '  shift\n'
+                        'done\n'
+                    ),
+                    bin_dir / "chromium": (
+                        '#!/bin/sh\n'
+                        'port=""\n'
+                        'prof=""\n'
+                        'for a in "$@"; do\n'
+                        '  case "$a" in\n'
+                        '    --remote-debugging-port=*) port="${a#*=}" ;;\n'
+                        '    --user-data-dir=*) prof="${a#*=}" ;;\n'
+                        '  esac\n'
+                        'done\n'
+                        'printf "%s %s\\n" "$port" "$prof" > "$RECORD/chrome-$port"\n'
+                        'sleep 30\n'
+                    ),
+                    bin_dir / "node": (
+                        '#!/bin/sh\n'
+                        'if [ "$1" = "-e" ]; then exit 0; fi\n'
+                        'port="$3"\n'
+                        'printf "%s\\n" "$SMOKE_ONLY" > "$RECORD/shard-$port"\n'
+                        'if [ -n "$FAIL_PART" ] && printf "%s" "$SMOKE_ONLY" | grep -q "$FAIL_PART"; then\n'
+                        '  echo "1 passed, 1 failed"\n'
+                        '  exit 1\n'
+                        'fi\n'
+                        'echo "3 passed, 0 failed"\n'
+                        'exit 0\n'
+                    ),
+                }
+                for path, text in scripts.items():
+                    path.write_text(text, encoding="utf-8")
+                    path.chmod(0o755)
+                env = {k: v for k, v in os.environ.items() if not k.startswith("SMOKE_")}
+                env.update(
+                    PATH=f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                    RECORD=str(record),
+                    TMPDIR=str(td),
+                    SMOKE_PARALLEL="1",
+                    SMOKE_DEBUG_PORT="9300",
+                    FAIL_PART="kb" if fail_shard == "offline-b" else "",
+                )
+                done = subprocess.run(
+                    ["bash", str(web / "check" / "smoke.sh"), str(td / "shots")],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+                self.assertEqual(done.returncode, expect_rc, done.stdout + done.stderr)
+                shard_files = sorted(record.glob("shard-*"))
+                self.assertEqual(len(shard_files), 4)
+                chrome_files = sorted(record.glob("chrome-*"))
+                self.assertEqual(len(chrome_files), len(shard_files))
+                self.assertTrue((record / "trunk-args").exists())
+                self.assertTrue((record / "crash-dist").exists())
+                if expect_rc == 0:
+                    self.assertIn("parallel shards total: 12 passed, 0 failed", done.stdout)
+                else:
+                    self.assertIn("parallel shards total: 10 passed, 1 failed", done.stdout)
+
 
 class PrecompressTests(unittest.TestCase):
     def test_real_index_html_preloads_both_bundled_fonts_before_manifest(self) -> None:
