@@ -153,6 +153,12 @@ pub struct KeyboardTracker {
     low: Option<f64>,
 }
 
+/// Whether `height` misses so much of `full`, which may be the whole screen's, that the
+/// browser's bars alone cannot be the reason.
+fn lower_by_a_keyboard(full: f64, height: f64) -> bool {
+    height < full * KEYBOARD_SCREEN_SHARE && full - height >= KEYBOARD_OPEN_THRESHOLD_PX
+}
+
 impl KeyboardTracker {
     /// Takes the next sample and says whether the keyboard is open. A pinch-zoomed page and
     /// invalid values never count as open, and leave what is known as it is.
@@ -183,10 +189,12 @@ impl KeyboardTracker {
     }
 
     /// Whether the layout viewport is lower by a keyboard than the page was without one.
+    /// `full` may be the screen's height (turned while typing), so the browser's bars must
+    /// not pass for a keyboard ([`KEYBOARD_SCREEN_SHARE`]).
     fn made_room(&self, sample: KeyboardSample) -> bool {
         sample.layout_h.is_finite()
             && sample.layout_h > 0.0
-            && self.full - sample.layout_h >= KEYBOARD_OPEN_THRESHOLD_PX
+            && lower_by_a_keyboard(self.full, sample.layout_h)
     }
 
     /// The height the keyboard leaves: of the visual viewport, or of the layout viewport
@@ -215,8 +223,7 @@ impl KeyboardTracker {
                 Some(screen) => {
                     self.full = screen;
                     (sample.text_focused || self.low.is_some())
-                        && height < screen * KEYBOARD_SCREEN_SHARE
-                        && screen - height >= KEYBOARD_OPEN_THRESHOLD_PX
+                        && lower_by_a_keyboard(screen, height)
                 }
                 // A part of the screen: an open keyboard stays open unless the height is back.
                 None => self.low.is_some_and(|low| !self.is_back(low, height)),
@@ -818,6 +825,23 @@ mod tests {
         ] {
             assert!(!keyboard.pushed_up(sample), "{sample:?}");
         }
+        // Turned while typing, there and back: only the screen's height is known then, and the
+        // browser's bars, which the layout leaves out too, are not the keyboard.
+        let turned = |width: f64, layout_h: f64, height: f64| KeyboardSample {
+            layout_h,
+            metrics: vv(width, height, layout_h - height, 0.0, 1.0),
+            scroll_y: layout_h - height,
+            ..resized(width, height, true)
+        };
+        let mut keyboard = KeyboardTracker::default();
+        keyboard.update(resized(402.0, 714.0, false));
+        assert!(keyboard.update(turned(402.0, 714.0, 384.0)));
+        assert!(keyboard.update(turned(874.0, 340.0, 150.0)));
+        assert!(!keyboard.pushed_up(turned(874.0, 340.0, 150.0)));
+        assert!(keyboard.update(turned(402.0, 714.0, 384.0)));
+        assert!(!keyboard.pushed_up(turned(402.0, 714.0, 384.0)));
+        assert!(!keyboard.update(resized(402.0, 714.0, true)));
+        assert!(!keyboard.update(resized(402.0, 714.0, false)));
         // Without a keyboard nothing is scrolled, whatever moved the page.
         let mut keyboard = KeyboardTracker::default();
         keyboard.update(resized(402.0, 714.0, false));

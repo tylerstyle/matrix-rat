@@ -322,10 +322,11 @@ impl ViewportWatch {
         let open = keyboard.update(sample);
         self.keyboard.set(keyboard);
         let mut push_back = self.push_back.get();
-        if push_back.take(keyboard.pushed_up(sample)) {
+        let scroll_back = push_back.take(keyboard.pushed_up(sample));
+        self.push_back.set(push_back);
+        if scroll_back {
             dom::reset_page_scroll();
         }
-        self.push_back.set(push_back);
         if self.kbd_open.replace(open) == open {
             return false;
         }
