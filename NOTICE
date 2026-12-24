@@ -18,3 +18,8 @@ The app and the browser's page contain a locally patched copy of syntect 5.3.0
 contributors) in engine/vendor/syntect/, licensed under the MIT License
 (engine/vendor/syntect/LICENSE.txt), with local changes documented in
 engine/vendor/syntect/PATCHES.md.
+
+The app and the browser's page also contain a locally patched copy of ruma-html 0.10.0
+(Copyright (c) The Ruma contributors) in engine/vendor/ruma-html/, licensed under the MIT
+License (engine/vendor/ruma-html/LICENSE), with local changes documented in
+engine/vendor/ruma-html/PATCHES.md.
