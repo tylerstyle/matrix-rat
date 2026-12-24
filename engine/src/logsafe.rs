@@ -14,6 +14,9 @@ use std::error::Error;
 use std::fmt;
 use std::sync::Arc;
 
+use matrix_sdk::RefreshTokenError;
+use matrix_sdk::authentication::oauth::OAuthError;
+use matrix_sdk::authentication::oauth::error::OAuthAuthorizationCodeError;
 use matrix_sdk::ruma::api::error::Error as ServerError;
 
 #[cfg(not(target_family = "wasm"))]
@@ -37,6 +40,10 @@ pub enum Why {
 
 /// For a timeout of our own, which is not an error value.
 pub const TIMED_OUT: Why = Why::Word("timed out");
+
+/// A client that uses https alone was led to plain http by the server, and did not go
+/// there.
+pub const PLAIN_HTTP: Why = Why::Network("the server points to an unencrypted address");
 
 /// When nothing in the error is known.
 const OTHER: Why = Why::Word("other");
@@ -155,6 +162,16 @@ fn recognise(err: &(dyn Error + 'static)) -> Option<Why> {
     if let Some(err) = find::<matrix_sdk::reqwest::Error>(err) {
         return Some(network(err));
     }
+    if let Some(err) = find::<RefreshTokenError>(err) {
+        return Some(token_refresh(err));
+    }
+    // The request for a token that failed is in these two, but not as their cause.
+    if let Some(OAuthError::RefreshToken(err)) = find(err) {
+        return Some(kind(err));
+    }
+    if let Some(OAuthAuthorizationCodeError::RequestToken(err)) = find(err) {
+        return Some(kind(err));
+    }
     if let Some(err) = find::<matrix_sdk_ui::timeline::Error>(err) {
         return Some(timeline(err));
     }
@@ -186,6 +203,10 @@ fn recognise(err: &(dyn Error + 'static)) -> Option<Why> {
     }
     if find::<crate::rt::Elapsed>(err).is_some() {
         return Some(TIMED_OUT);
+    }
+    #[cfg(not(target_family = "wasm"))]
+    if find::<crate::matrix::PlainHttp>(err).is_some() {
+        return Some(PLAIN_HTTP);
     }
     // D-Bus, file watches and the keyring are the terminal's alone.
     #[cfg(not(target_family = "wasm"))]
@@ -384,8 +405,21 @@ fn http(err: &matrix_sdk::HttpError) -> Why {
         H::Reqwest(err) => network(err),
         H::Api(_) => Why::Word("unreadable answer"),
         H::IntoHttp(_) => Why::Word("request not built"),
-        H::RefreshToken(_) => Why::Word("token refresh"),
+        H::RefreshToken(err) => token_refresh(err),
         H::Cached(err) => http(err),
+    }
+}
+
+/// A token that could not be renewed. What became of the request for it is said only if it
+/// was led to plain http: a status, say, would be taken for the answer to the request that
+/// needed the token (the sync's, in `crate::matrix::sync_retry`).
+fn token_refresh(err: &RefreshTokenError) -> Why {
+    match err {
+        RefreshTokenError::OAuth(err) if kind(&**err) == PLAIN_HTTP => PLAIN_HTTP,
+        RefreshTokenError::MatrixAuth(err) if http(err) == PLAIN_HTTP => PLAIN_HTTP,
+        RefreshTokenError::OAuth(_)
+        | RefreshTokenError::MatrixAuth(_)
+        | RefreshTokenError::RefreshTokenRequired => Why::Word("token refresh"),
     }
 }
 
@@ -399,8 +433,24 @@ fn answer(err: &ServerError) -> Why {
     }
 }
 
+/// Whether `err` is a request that was not sent as it would have gone over plain http, or
+/// one that an answer sent on to there.
+fn led_to_plain_http(err: &matrix_sdk::reqwest::Error) -> bool {
+    let not_sent = |err: &matrix_sdk::reqwest::Error| {
+        err.is_builder() && err.url().is_some_and(|url| url.scheme() == "http")
+    };
+    not_sent(err)
+        || err
+            .source()
+            .and_then(|cause| cause.downcast_ref())
+            .is_some_and(not_sent)
+}
+
 /// The text of a connection error names the address it was for.
 fn network(err: &matrix_sdk::reqwest::Error) -> Why {
+    if led_to_plain_http(err) {
+        return PLAIN_HTTP;
+    }
     if let Some(status) = err.status() {
         return Why::Http {
             status: status.as_u16(),
@@ -720,5 +770,17 @@ mod tests {
             text.contains("keyring unavailable") && !text.contains("/run"),
             "{text}"
         );
+    }
+
+    /// The answer to the request for a new token is not the answer to the one that needed it.
+    #[test]
+    fn a_token_that_could_not_be_renewed_is_named_by_a_word() {
+        use matrix_sdk::authentication::oauth::error::{HttpClientError, RequestTokenError};
+        let lost = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+        let lost = RequestTokenError::Request(HttpClientError::Io(lost));
+        let err = RefreshTokenError::OAuth(Arc::new(OAuthError::RefreshToken(lost)));
+        assert_eq!(kind(&err).to_string(), "token refresh");
+        let err = matrix_sdk::Error::from(matrix_sdk::HttpError::RefreshToken(err));
+        assert_eq!(kind(&err).to_string(), "token refresh");
     }
 }

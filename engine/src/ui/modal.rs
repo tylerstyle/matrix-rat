@@ -1269,8 +1269,10 @@ fn plain_http_line(app: &App, form: &LoginForm, room: usize) -> Option<&'static 
         return None;
     }
     // The browser app's page lets no request to such a server out (its content security
-    // policy); a page that came over plain http itself may have its own server there.
-    let (long, short) = if app.platform.is_browser() && form.no_browser.is_none() {
+    // policy); a page that came over plain http itself may have its own server there, and
+    // only such a page can have a session to log in again there.
+    let elsewhere = form.no_browser.is_none() && !form.is_reauth();
+    let (long, short) = if app.platform.is_browser() && elsewhere {
         (
             "The browser app can only reach https:// servers.",
             "Needs an https:// server.",
@@ -1449,6 +1451,13 @@ fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
             "Homeserver",
             &form.homeserver,
         );
+        // In the gap between the two, as on the login screen.
+        if let Some(line) = plain_http_line(app, form, usize::from(inner.width)) {
+            frame.render_widget(
+                Line::from(Span::styled(line, app.theme.style(Role::Error))),
+                row(inner, 2),
+            );
+        }
         fixed_field(frame, &app.theme, row(inner, 3), "Account", &reauth.user_id);
         let base_y = match reauth.kind {
             ReauthKind::Password => {
