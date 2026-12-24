@@ -993,23 +993,16 @@ impl Verifier {
             // may be verified.
             tracing::info!("a verification request while this device is not verified");
             self.crypto.leave(&user_id, &incoming.flow_id).await;
-            let _ = self.events.send(MatrixEvent::ActionFailed(format!(
-                "{} asks to verify you, but this device is not verified itself. Answer on a \
-                 device that is, or verify this one and let them ask again.",
-                sanitize_line(user_id.as_str())
-            )));
+            let told = crate::verify::asked_unverified(&sanitize_line(user_id.as_str()));
+            let _ = self.events.send(MatrixEvent::ActionFailed(told));
             return;
         }
         if !own && !self.keys_may_come() && !has_signing_keys(&self.client).await {
             // The same: a comparison here would verify nobody.
             tracing::info!("a verification request while this device lacks the signing keys");
             self.crypto.leave(&user_id, &incoming.flow_id).await;
-            let _ = self.events.send(MatrixEvent::ActionFailed(format!(
-                "{} asks to verify you, but this device lacks your signing keys. Answer on a \
-                 device that has them, or get them (Settings → Encryption) and let them ask \
-                 again.",
-                sanitize_line(user_id.as_str())
-            )));
+            let told = crate::verify::asked_without_keys(&sanitize_line(user_id.as_str()));
+            let _ = self.events.send(MatrixEvent::ActionFailed(told));
             return;
         }
         if self.busy() {
@@ -1425,8 +1418,8 @@ pub(super) enum OnServer {
 
 /// Said when encryption was to be set up, and the account has an identity of another app by
 /// now.
-pub(super) const SET_UP_ELSEWHERE: &str = "Another app has set up encryption for your account \
-                                           meanwhile. Verify this device with it.";
+pub(crate) const SET_UP_ELSEWHERE: &str = "Verify this device with your other app: it has set up \
+                                    encryption for your account meanwhile.";
 
 /// Asks the server about the identity that was made here, if it is not known to have reached
 /// it. `None`: it is, or none was made here.
@@ -3515,8 +3508,8 @@ pub(super) mod tests {
         };
         assert_eq!(
             said,
-            "@them:localhost asks to verify you, but this device is not verified itself. Answer \
-             on a device that is, or verify this one and let them ask again."
+            "This device is not verified, and @them:localhost asks to verify you. Answer on a \
+             verified device, or verify this one and let them ask again."
         );
         assert!(!verifier.busy());
         // It is not open here any more, where the SDK would end it with their next one.
@@ -3575,8 +3568,8 @@ pub(super) mod tests {
                 };
                 assert_eq!(
                     said,
-                    "@them:localhost asks to verify you, but this device lacks your signing \
-                     keys. Answer on a device that has them, or get them (Settings → \
+                    "This device lacks your signing keys, and @them:localhost asks to verify \
+                     you. Answer on a device that has them, or get them (Settings → \
                      Encryption) and let them ask again."
                 );
             }

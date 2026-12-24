@@ -7392,8 +7392,8 @@ impl App {
                 self.show_toast(match recovered {
                     Recovered::All => "Encrypted history unlocked",
                     Recovered::NotTheMainKey => {
-                        "Encrypted history unlocked. Your recovery key does not hold your \
-                         account's main key, so verify this device with one that is verified."
+                        "Unlocked, but verify this device too, with one that is verified: your \
+                         recovery key does not hold your account's main key."
                     }
                 });
                 self.maybe_open_startup_target();
@@ -12723,7 +12723,14 @@ mod tests {
             let (mut app, mut terminal, _commands) = connected();
             app.on_matrix(MatrixEvent::RecoverResult(Ok(recovered)));
             redraw(&mut app, &mut terminal);
-            find(&terminal, "Encrypted history unlocked");
+            find(
+                &terminal,
+                if more {
+                    "Unlocked, but verify this device too"
+                } else {
+                    "Encrypted history unlocked"
+                },
+            );
             let (note, _) = app.toast.as_ref().unwrap();
             assert_eq!(note.contains("does not hold your account's main key"), more);
         }

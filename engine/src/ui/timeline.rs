@@ -2257,10 +2257,11 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup: Option<Rect>) {
     if !room.is_pending()
         && let Some(banner) = app.identities.banner(&room.id)
     {
-        let banner_rect = Rect::new(inner.x, inner.y, inner.width, 1);
+        let rows = super::identity::banner_rows(banner, inner.width, inner.height);
+        let banner_rect = Rect::new(inner.x, inner.y, inner.width, rows);
         super::identity::draw_banner(frame, &mut app.hits, theme, banner_rect, banner);
-        inner.y += 1;
-        inner.height = inner.height.saturating_sub(1);
+        inner.y += rows;
+        inner.height = inner.height.saturating_sub(rows);
         if inner.height == 0 {
             return;
         }

@@ -80,13 +80,12 @@ pub fn draw_user_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut U
         UserVerifyStatus::Unknown if info.loading => ("checking…", Role::Muted),
         UserVerifyStatus::Unknown => ("unknown", Role::Muted),
     };
-    entries.push(fact(
-        &theme,
-        "Security",
-        verify_text.to_owned(),
-        verify_role,
-        room,
-    ));
+    // Not cut on a narrow screen: what it says may be the reason to look.
+    let lines = crate::text::wrap_at_spaces(verify_text, room.saturating_sub(FACT_LABEL).max(1));
+    for (n, line) in lines.into_iter().enumerate() {
+        let label = if n == 0 { "Security" } else { "" };
+        entries.push(fact(&theme, label, line, verify_role, room));
+    }
 
     if ctx.ignored {
         entries.push(fact(

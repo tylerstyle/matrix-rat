@@ -32,9 +32,9 @@ use matrix_sdk_base::crypto::{
 use serde_json::{Value, json};
 
 use super::{
-    Answer, DeviceTrust, Identity, IdentityChecks, NoSignature, Security, SetUpOutcome,
-    THIS_DEVICE_FIRST, TWO_AT_ONCE, Target, UNPUBLISHED, Verifier, VerifyCmd, VerifyStage,
-    VerifyUpdate, no_signature, own_identity_verified, recovery_to_ask, security,
+    Answer, DeviceTrust, Identity, IdentityChecks, NoSignature, SET_UP_ELSEWHERE, Security,
+    SetUpOutcome, THIS_DEVICE_FIRST, TWO_AT_ONCE, Target, UNPUBLISHED, Verifier, VerifyCmd,
+    VerifyStage, VerifyUpdate, no_signature, own_identity_verified, recovery_to_ask, security,
     set_up_cross_signing, watch_security,
 };
 use crate::identity::{IdentityKey, Warning};
@@ -1821,7 +1821,7 @@ async fn setting_up_goes_not_over_what_another_app_made() {
                 other => panic!("{other:?}"),
             }
         };
-        assert!(said.contains("Another app"), "{said}");
+        assert_eq!(said, SET_UP_ELSEWHERE);
         {
             let home = home.lock().unwrap();
             assert_eq!(home.identity["master_keys"]["keys"], theirs);
@@ -1932,7 +1932,7 @@ async fn the_password_comes_after_another_app_was_noticed() {
                 other => panic!("{other:?}"),
             }
         };
-        assert!(said.contains("Another app"), "{said}");
+        assert_eq!(said, SET_UP_ELSEWHERE);
         let there = home.lock().unwrap().identity["master_keys"]["keys"].clone();
         assert_eq!(there, theirs);
     }

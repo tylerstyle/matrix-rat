@@ -781,6 +781,44 @@ mod tests {
         })
     }
 
+    /// A narrow window shows the beginning of a notice, in one row on a phone and in two
+    /// elsewhere: there it says what matters.
+    #[test]
+    fn notices_say_what_matters_first_on_a_narrow_screen() {
+        let who = "@elizabeth:matrix.example.org";
+        for (text, first) in [
+            (
+                crate::verify::asked_unverified(who),
+                "This device is not verified",
+            ),
+            (
+                crate::verify::asked_without_keys(who),
+                "This device lacks your",
+            ),
+            (
+                crate::matrix::SET_UP_ELSEWHERE.to_owned(),
+                "Verify this device",
+            ),
+            (
+                crate::matrix::THIS_DEVICE_FIRST.to_owned(),
+                "This device is not verified",
+            ),
+        ] {
+            for width in [36, 41] {
+                for phone in [false, true] {
+                    let mut app = App::demo();
+                    if phone {
+                        app.set_platform(crate::platform::Platform::Browser);
+                        app.set_key_bar(true);
+                    }
+                    app.on_matrix(MatrixEvent::ActionFailed(text.clone()));
+                    let screen = render(&mut app, width, 24);
+                    assert!(screen.contains(first), "{width} {phone}: {screen}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn verification_popups() {
         let mut app = App::demo();

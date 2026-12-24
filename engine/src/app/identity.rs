@@ -1279,6 +1279,38 @@ mod tests {
         ));
     }
 
+    /// Their details say all of how they stand on a narrow screen, too, on more than one row.
+    #[test]
+    fn the_details_of_someone_say_all_of_how_they_stand_on_a_narrow_screen() {
+        for (status, words) in [
+            (
+                UserVerifyStatus::Violation,
+                "verified identity changed — verify again",
+            ),
+            (
+                UserVerifyStatus::Changed,
+                "identity changed — accept it or verify",
+            ),
+            (
+                UserVerifyStatus::Lapsed,
+                "your verification no longer counts — verify again",
+            ),
+        ] {
+            for width in [36, 41] {
+                let (mut app, _commands) = connected();
+                details_of(&mut app, CAROL, "Carol", status);
+                let shown = screen(&mut app, width, 24);
+                // What stands inside the window, row after row.
+                let inside = shown
+                    .lines()
+                    .filter_map(|line| line.split(['│', '┃']).max_by_key(|part| part.len()))
+                    .collect::<String>();
+                let joined = inside.split_whitespace().collect::<Vec<_>>().join(" ");
+                assert!(joined.contains(words), "{width}: {shown}");
+            }
+        }
+    }
+
     /// There is one line for it, and it begins with what to do.
     #[test]
     fn the_reason_for_a_greyed_action_fits_its_line() {
@@ -1442,7 +1474,7 @@ mod tests {
         )]);
         phone(&mut app);
         let shown = screen(&mut app, 41, 24);
-        assert!(shown.contains("identity changed"), "{shown}");
+        assert!(shown.contains("⚠ Verified identity changed"), "{shown}");
         assert!(shown.contains(" Withdraw "), "{shown}");
         insta::assert_snapshot!(shown);
     }
@@ -1495,8 +1527,12 @@ mod tests {
                         || label.trim_start().starts_with("Withdraw"),
                     "{width}: {label:?}"
                 );
+                let there = app.hits.at(button.x, button.y);
+                assert_eq!(there, Some(decides(&app, 0)), "{width}: {button:?}");
+                // Two rows for the words of a verified one, and one for the button.
                 if let Some(text) = app.hits.rect_of(HitId::Do(Action::IdentityChanges)) {
-                    assert!(text.right() <= button.x, "{width}: {text:?} {button:?}");
+                    let beside = text.right() <= button.x;
+                    assert!(beside || text.y < button.y, "{width}: {text:?} {button:?}");
                 }
             }
         }

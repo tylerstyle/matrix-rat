@@ -85,6 +85,23 @@ impl PeopleRefusal {
     }
 }
 
+/// Someone asks to verify the user, on a device that is not verified itself. What matters comes
+/// first: a narrow window does not show all of it.
+pub fn asked_unverified(who: &str) -> String {
+    format!(
+        "This device is not verified, and {who} asks to verify you. Answer on a verified \
+         device, or verify this one and let them ask again."
+    )
+}
+
+/// The same on a device that lacks the signing keys.
+pub fn asked_without_keys(who: &str) -> String {
+    format!(
+        "This device lacks your signing keys, and {who} asks to verify you. Answer on a device \
+         that has them, or get them (Settings → Encryption) and let them ask again."
+    )
+}
+
 /// What the status line suggests, if anything.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Hint {

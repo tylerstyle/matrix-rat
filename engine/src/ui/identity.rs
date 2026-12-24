@@ -18,6 +18,9 @@ const ACCEPT: &str = " Accept ";
 const WITHDRAW: &str = " Withdraw ";
 const WITHDRAW_LONG: &str = " Withdraw verification ";
 const DETAILS: &str = " Details ";
+const VERIFIED_CHANGED: &str = "'s verified identity changed";
+/// The same in a row of its own, above the name.
+const VERIFIED_CHANGED_ALONE: &str = "Verified identity changed";
 
 const WIDTH: u16 = 72;
 /// List rows the popup grows to; beyond, the list scrolls.
@@ -43,9 +46,81 @@ struct Wording {
     action: Action,
 }
 
-/// The line above the open room's messages: what changed, and the button that does
-/// what the one person needs, for just that person and warning (or lists them). The words
-/// give way before the button does; the name is cut before the words around it are.
+/// Whether `wording` with the whole name and its button fits into one row of `room` cells.
+fn fits(wording: &Wording, name: &str, room: u16) -> bool {
+    let text = width(MARK) + width(name) + width(&wording.after);
+    text + width(wording.button) + 2 <= room as usize
+}
+
+/// How many rows the banner takes of a chat that is `room` wide and `height` high. Two where
+/// one has no place for the news that it is someone's verified identity that changed: that is
+/// more than an identity that did.
+pub(super) fn banner_rows(banner: Banner<'_>, room: u16, height: u16) -> u16 {
+    let verified =
+        matches!(banner, Banner::One(person) if person.warning == Warning::VerifiedChanged);
+    let (name, wordings) = wordings(banner);
+    let one_row = wordings
+        .iter()
+        .any(|wording| wording.after == VERIFIED_CHANGED && fits(wording, name, room));
+    if verified && !one_row && height >= 3 {
+        2
+    } else {
+        1
+    }
+}
+
+/// The banner in two rows: all the words, and below them the name with the button.
+fn draw_in_two_rows(
+    frame: &mut Frame,
+    hits: &mut HitMap,
+    theme: &Theme,
+    rect: Rect,
+    person: &ChangedPerson,
+) {
+    hits.add(rect, HitId::Do(Action::IdentityChanges));
+    let mark = width(MARK) as u16;
+    let words = Line::from(vec![
+        Span::styled(MARK, theme.style(Role::Error)),
+        Span::styled(
+            truncate(
+                VERIFIED_CHANGED_ALONE,
+                rect.width.saturating_sub(mark).into(),
+            ),
+            theme.style(Role::Banner),
+        ),
+    ]);
+    crate::ui::draw_line(frame.buffer_mut(), Rect { height: 1, ..rect }, &words);
+    let below = Rect::new(rect.x, rect.y + 1, rect.width, 1);
+    let button_w = (width(WITHDRAW) as u16).min(below.width);
+    let right_pad = u16::from(below.width >= button_w + 4);
+    let button = Rect::new(below.right() - right_pad - button_w, below.y, button_w, 1);
+    // The name under the words, and a space before the button.
+    let room = (button.x - below.x).saturating_sub(mark + 1);
+    let name = Rect::new(below.x + mark.min(below.width), below.y, room, 1);
+    if room > 0 {
+        let name_line = Line::from(Span::styled(
+            truncate(&person.name, room.into()),
+            theme.style(Role::Banner),
+        ));
+        crate::ui::draw_line(frame.buffer_mut(), name, &name_line);
+    }
+    frame.render_widget(
+        Line::from(Span::styled(
+            truncate(WITHDRAW, button_w.into()),
+            theme.style(Role::Pill),
+        )),
+        button,
+    );
+    hits.add(
+        button,
+        HitId::Do(Action::Identity(Click::Resolve(person.number))),
+    );
+}
+
+/// The line above the open room's messages (two where [`banner_rows`] says so): what changed,
+/// and the button that does what the one person needs, for just that person and warning (or
+/// lists them). The words give way before the button does; the name is cut before the words
+/// around it are.
 pub(super) fn draw_banner(
     frame: &mut Frame,
     hits: &mut HitMap,
@@ -53,17 +128,18 @@ pub(super) fn draw_banner(
     rect: Rect,
     banner: Banner<'_>,
 ) {
+    if rect.height > 1
+        && let Banner::One(person) = banner
+    {
+        return draw_in_two_rows(frame, hits, theme, rect, person);
+    }
     let (name, wordings) = wordings(banner);
     let fallback = wordings.last().map(|w| w.button).unwrap_or(DETAILS);
     // The first wording whose words and whole name fit beside its button; else the
     // last one, the name cut to fit.
-    let fits = |wording: &Wording| {
-        let text = width(MARK) + width(name) + width(&wording.after);
-        text + width(wording.button) + 2 <= rect.width as usize
-    };
     let chosen = wordings
         .iter()
-        .position(fits)
+        .position(|wording| fits(wording, name, rect.width))
         .unwrap_or(wordings.len().saturating_sub(1));
     let Some(wording) = wordings.get(chosen) else {
         return;
@@ -134,8 +210,9 @@ fn wordings(banner: Banner<'_>) -> (&str, Vec<Wording>) {
                         action: Action::Identity(Click::Resolve(person.number)),
                     };
                     vec![
-                        withdraw("'s verified identity changed", WITHDRAW_LONG),
-                        withdraw("'s verified identity changed", WITHDRAW),
+                        withdraw(VERIFIED_CHANGED, WITHDRAW_LONG),
+                        withdraw(VERIFIED_CHANGED, WITHDRAW),
+                        // Only where the chat is too low for a second row.
                         withdraw("'s identity changed", WITHDRAW),
                     ]
                 }
@@ -461,6 +538,61 @@ mod tests {
             hits.rect_of(HitId::Do(Action::Identity(Click::Resolve(0))))
                 .is_some()
         );
+    }
+
+    /// On a phone the banner still says that it is a verified identity that changed, in a row
+    /// of its own; the name and the button are below it.
+    #[test]
+    fn a_verified_identity_that_changed_is_called_that_on_a_narrow_screen() {
+        let person = |name: &str, warning| {
+            ChangedPerson::new("@e:example.org".into(), Some(name), false, warning)
+        };
+        for warning in [Warning::VerifiedChanged, Warning::Changed] {
+            for name in ["Bob", "Elizabeth Montgomery-Smith"] {
+                // The chat of a screen of 36 columns, and of one of 41.
+                for room in [34, 39] {
+                    let person = person(name, warning);
+                    let banner = || Banner::One(&person);
+                    let rows = banner_rows(banner(), room, 12);
+                    assert_eq!(rows == 2, warning == Warning::VerifiedChanged, "{name}");
+                    if rows == 1 {
+                        continue;
+                    }
+                    let theme = Theme::builtin(crate::theme::DEFAULT_THEME).unwrap();
+                    let mut hits = HitMap::default();
+                    let mut terminal = Terminal::new(TestBackend::new(room, rows)).unwrap();
+                    terminal
+                        .draw(|frame| {
+                            draw_banner(frame, &mut hits, &theme, frame.area(), banner());
+                        })
+                        .unwrap();
+                    let buffer = terminal.backend().buffer();
+                    let text = |y| {
+                        (0..room)
+                            .map(|x| buffer.cell((x, y)).unwrap().symbol().to_owned())
+                            .collect::<String>()
+                    };
+                    assert!(
+                        text(0).contains("⚠ Verified identity changed"),
+                        "{}",
+                        text(0)
+                    );
+                    assert!(text(1).contains(&name[..3]), "{}", text(1));
+                    assert!(text(1).contains(" Withdraw "), "{}", text(1));
+                    let resolve = HitId::Do(Action::Identity(Click::Resolve(0)));
+                    let button = hits.rect_of(resolve).unwrap();
+                    assert_eq!(button.y, 1);
+                    assert_eq!(hits.at(button.x, 1), Some(resolve));
+                    let list = Some(HitId::Do(Action::IdentityChanges));
+                    assert_eq!(hits.at(1, 0), list);
+                    assert_eq!(hits.at(4, 1), list);
+                }
+            }
+        }
+        // Where there is room for it, or none for a second row, it is one.
+        let bob = person("Bob", Warning::VerifiedChanged);
+        assert_eq!(banner_rows(Banner::One(&bob), 60, 12), 1);
+        assert_eq!(banner_rows(Banner::One(&bob), 39, 2), 1);
     }
 
     /// One row of the list, `width` wide, as drawn.
