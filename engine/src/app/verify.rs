@@ -2108,6 +2108,32 @@ mod tests {
         assert_eq!(drain(&mut commands), ["Verification(Answer(1, Accept))"]);
     }
 
+    /// Whoever looks up again finds the words that say where the field went, not a request in
+    /// their place: that comes once they are closed.
+    #[test]
+    fn a_request_waits_until_the_words_in_place_of_a_field_are_closed() {
+        let (mut app, mut terminal, _commands) = connected();
+        app.on_matrix(MatrixEvent::Security(without_keys()));
+        app.open_modal(Modal::Recovery(RecoveryForm::default()));
+        type_in(&mut app, "EsTx 1234");
+        app.on_matrix(MatrixEvent::Security(Security {
+            signing_keys: true,
+            master_key: true,
+            recovery: RecoveryStatus::Ready,
+            ..without_keys()
+        }));
+        pause(&mut app);
+        app.on_matrix(update(1, VerifyStage::Requested));
+        app.on_tick();
+        assert_eq!(popup_kind(&app), Some(PopupKind::KeysHere));
+        find(&redraw(&mut app, &mut terminal), KEYS_HERE);
+        app.on_event(key(KeyCode::Enter));
+        assert!(app.modal.is_none(), "{:?}", app.modal);
+        pause(&mut app);
+        app.on_tick();
+        assert_eq!(popup_kind(&app), Some(PopupKind::Flow));
+    }
+
     /// Found on a phone held sideways, where a window has three rows: "Accept" and "Decline"
     /// without a word about who asks.
     #[test]
