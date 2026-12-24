@@ -3,7 +3,7 @@
 //! the oldest loaded one loads older history and keeps looking.
 
 use super::App;
-use crate::action::Pane;
+use crate::action::{Action, Pane};
 use crate::input::{KeyCode, KeyModifiers};
 use crate::lineedit::{EditKeys, LineEdit};
 use crate::matrix::MatrixCmd;
@@ -501,7 +501,6 @@ impl App {
 mod tests {
 
     use super::*;
-    use crate::action::Action;
     use crate::input::{InputEvent, KeyEvent};
     use crate::matrix::{MatrixEvent, MatrixHandle};
     use crate::model::{ItemRef, Message, Room};
@@ -601,7 +600,7 @@ mod tests {
                 .unwrap();
             let button = [
                 HitId::Button(Button::Palette),
-                HitId::Do(Action::OpenPalette),
+                HitId::KeyBar(crate::keybar::BarKey::Palette),
             ]
             .into_iter()
             .find_map(|id| app.hits.rect_of(id))
