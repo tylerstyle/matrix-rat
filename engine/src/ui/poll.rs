@@ -45,8 +45,10 @@ pub(super) fn draw_form(frame: &mut Frame, app: &mut App, area: Rect, form: &mut
     }
 
     let compact = inner.height < 5;
+    let compact_error = compact && form.error.is_some();
+    let body_top = u16::from(compact_error);
     let body_h = if compact {
-        inner.height.saturating_sub(1) as usize
+        inner.height.saturating_sub(1 + body_top) as usize
     } else {
         inner.height.saturating_sub(3) as usize
     };
@@ -62,6 +64,15 @@ pub(super) fn draw_form(frame: &mut Frame, app: &mut App, area: Rect, form: &mut
     form.scroll = form.scroll.min(max_scroll);
 
     let theme = &app.theme;
+    if compact_error && let Some(err) = &form.error {
+        frame.render_widget(
+            Line::from(Span::styled(
+                truncate(err, inner.width as usize),
+                theme.style(Role::Error),
+            )),
+            row(inner, 0),
+        );
+    }
     let mut cursor: Option<Position> = None;
     let can_remove = form.answers.len() > MIN_POLL_ANSWERS;
 
@@ -73,7 +84,7 @@ pub(super) fn draw_form(frame: &mut Frame, app: &mut App, area: Rect, form: &mut
         if matches!(slot, PollFormSlot::Submit | PollFormSlot::Cancel) {
             break;
         }
-        let r = row(inner, row_idx as u16);
+        let r = row(inner, body_top + row_idx as u16);
         let focused = form.focus == slot_idx;
 
         match slot {
@@ -344,14 +355,24 @@ pub(super) fn draw_vote(
     } else {
         wrapped_q.len().clamp(1, 2)
     };
-    for (idx, text) in wrapped_q.iter().take(q_show).enumerate() {
+    if compact && let Some(err) = &popup_state.error {
         frame.render_widget(
             Line::from(Span::styled(
-                text.clone(),
-                theme.style(Role::Text).add_modifier(Modifier::BOLD),
+                truncate(err, inner.width as usize),
+                theme.style(Role::Error),
             )),
-            row(inner, idx as u16),
+            row(inner, 0),
         );
+    } else {
+        for (idx, text) in wrapped_q.iter().take(q_show).enumerate() {
+            frame.render_widget(
+                Line::from(Span::styled(
+                    text.clone(),
+                    theme.style(Role::Text).add_modifier(Modifier::BOLD),
+                )),
+                row(inner, idx as u16),
+            );
+        }
     }
     if !compact {
         let kind_note = if popup_state.is_multi() {
@@ -508,31 +529,133 @@ pub(super) fn draw_vote(
         app.hits.add(cancel_rect, HitId::PollVoteBtn(false));
     }
 
-    let status_rect = row(inner, inner.height - 1);
-    let (note, role) = match &popup_state.error {
-        Some(err) => (err.clone(), Role::Error),
-        None if popup_state.shows_counts() => (
-            format!(
-                "{} voter{}",
-                popup_state.total_voters,
-                if popup_state.total_voters == 1 {
-                    ""
-                } else {
-                    "s"
-                }
+    if !compact {
+        let status_rect = row(inner, inner.height - 1);
+        let (note, role) = match &popup_state.error {
+            Some(err) => (err.clone(), Role::Error),
+            None if popup_state.shows_counts() => (
+                format!(
+                    "{} voter{}",
+                    popup_state.total_voters,
+                    if popup_state.total_voters == 1 {
+                        ""
+                    } else {
+                        "s"
+                    }
+                ),
+                Role::Muted,
             ),
-            Role::Muted,
-        ),
-        None => (
-            "Results will show after the poll ends".to_owned(),
-            Role::Muted,
-        ),
-    };
-    frame.render_widget(
-        Line::from(Span::styled(
-            truncate(&note, status_rect.width as usize),
-            theme.style(role),
-        )),
-        status_rect,
-    );
+            None => (
+                "Results will show after the poll ends".to_owned(),
+                Role::Muted,
+            ),
+        };
+        frame.render_widget(
+            Line::from(Span::styled(
+                truncate(&note, status_rect.width as usize),
+                theme.style(role),
+            )),
+            status_rect,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    use super::*;
+    use crate::modal::Modal;
+    use crate::model::PollAnswer;
+
+    #[test]
+    fn compact_poll_vote_keeps_buttons_visible_instead_of_status_row() {
+        for (w, h) in [(41u16, 8u16), (100, 8)] {
+            let mut app = App::demo();
+            app.modal = Some(Modal::PollVote(PollVotePopup {
+                room_id: "!room:example.org".into(),
+                poll_event_id: "$poll:example.org".into(),
+                question: "Lunch?".into(),
+                answers: vec![
+                    PollAnswer {
+                        id: "a".into(),
+                        text: "Pizza".into(),
+                        votes: 1,
+                        own: true,
+                    },
+                    PollAnswer {
+                        id: "b".into(),
+                        text: "Ramen".into(),
+                        votes: 2,
+                        own: false,
+                    },
+                ],
+                max_selections: 1,
+                disclosed: false,
+                selected_ids: vec!["a".into()],
+                total_voters: 3,
+                ended: false,
+                cursor: 0,
+                scroll: 0,
+                error: Some("Cannot vote right now".into()),
+            }));
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            terminal
+                .draw(|frame| crate::ui::draw(frame, &mut app))
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            let text_at =
+                |r: Rect| -> String { (r.x..r.right()).map(|x| buf[(x, r.y)].symbol()).collect() };
+            let vote_rect = app.hits.last_rect_of(HitId::PollVoteBtn(true)).unwrap();
+            let cancel_rect = app.hits.last_rect_of(HitId::PollVoteBtn(false)).unwrap();
+            assert_eq!(text_at(vote_rect).trim(), "Vote", "{w}x{h}");
+            assert_eq!(text_at(cancel_rect).trim(), "Cancel", "{w}x{h}");
+            assert!(
+                format!("{}", terminal.backend()).contains("Cannot vote"),
+                "{w}x{h}: the error is nowhere on screen"
+            );
+        }
+    }
+
+    #[test]
+    fn compact_poll_form_keeps_error_and_buttons_visible() {
+        for (w, h) in [(41u16, 8u16), (100, 8)] {
+            let mut app = App::demo();
+            let mut form = PollFormPopup::create("!room:example.org".into(), "");
+            form.error = Some("Enter a question first".into());
+            app.modal = Some(Modal::PollForm(form));
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            terminal
+                .draw(|frame| crate::ui::draw(frame, &mut app))
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            let text_at =
+                |r: Rect| -> String { (r.x..r.right()).map(|x| buf[(x, r.y)].symbol()).collect() };
+            let slots = match &app.modal {
+                Some(Modal::PollForm(f)) => f.slots().len(),
+                _ => unreachable!(),
+            };
+            let submit_rect = app
+                .hits
+                .last_rect_of(HitId::PollFormSlot(slots - 2))
+                .unwrap();
+            let cancel_rect = app
+                .hits
+                .last_rect_of(HitId::PollFormSlot(slots - 1))
+                .unwrap();
+            assert_eq!(text_at(submit_rect).trim(), "Create poll", "{w}x{h}");
+            assert_eq!(text_at(cancel_rect).trim(), "Cancel", "{w}x{h}");
+            assert!(
+                format!("{}", terminal.backend()).contains("Enter a question"),
+                "{w}x{h}: poll form error is nowhere on screen"
+            );
+            assert!(
+                app.hits
+                    .last_rect_of(HitId::Input(InputTarget::PollQuestion))
+                    .is_some(),
+                "{w}x{h}: focused poll question field disappeared"
+            );
+        }
+    }
 }

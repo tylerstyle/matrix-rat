@@ -360,9 +360,11 @@ impl Player {
 
     /// The program, its arguments (the file last), and the speed actually applied.
     /// `socket`: where mpv opens its control socket (left out for other players).
-    /// `mpv` always receives `--speed=<v>` (even at `1×`, overriding any user config or
-    /// custom `--speed=`); `ffplay` appends `,atempo=<v>` to the last user `-af` (or adds
-    /// `-af atempo=<v>`) when not `1×`. No shell is involved.
+    /// `mpv` always receives `--access-references=no`, `--autoload-files=no`, and
+    /// `--speed=<v>` after any user arguments (overriding user config or custom flags).
+    /// `ffplay` receives `-protocol_whitelist file` (unless already the last whitelist)
+    /// and appends `,atempo=<v>` to the last user `-af` (or adds `-af atempo=<v>`) when
+    /// not `1×`. No shell is involved.
     pub fn argv(
         &self,
         file: &Path,
@@ -376,6 +378,8 @@ impl Player {
         };
         let mut applied = PlaybackSpeed::X1;
         if self.kind == Kind::Mpv {
+            args.push(OsString::from("--access-references=no"));
+            args.push(OsString::from("--autoload-files=no"));
             if let Some(socket) = socket {
                 let mut arg = OsString::from("--input-ipc-server=");
                 arg.push(socket);
@@ -383,22 +387,38 @@ impl Player {
             }
             args.push(OsString::from(format!("--speed={}", speed.mpv_value())));
             applied = speed;
-        } else if self.kind == Kind::Ffplay && speed != PlaybackSpeed::X1 {
-            let filter = format!("atempo={}", speed.atempo_value());
-            if let Some(last_af) = args.iter().rposition(|arg| arg == "-af") {
-                if let Some(val) = args.get_mut(last_af + 1) {
-                    if val.is_empty() {
-                        *val = OsString::from(filter);
-                    } else {
-                        val.push(",");
-                        val.push(filter);
+        } else if self.kind == Kind::Ffplay {
+            let trailing_bare_af = matches!(
+                args.iter().rposition(|arg| arg == "-af"),
+                Some(i) if i + 1 == args.len()
+            );
+            if speed != PlaybackSpeed::X1 {
+                let filter = format!("atempo={}", speed.atempo_value());
+                if let Some(last_af) = args.iter().rposition(|arg| arg == "-af") {
+                    if let Some(val) = args.get_mut(last_af + 1) {
+                        if val.is_empty() {
+                            *val = OsString::from(filter);
+                        } else {
+                            val.push(",");
+                            val.push(filter);
+                        }
+                        applied = speed;
                     }
+                } else {
+                    args.push(OsString::from("-af"));
+                    args.push(OsString::from(filter));
                     applied = speed;
                 }
-            } else {
-                args.push(OsString::from("-af"));
-                args.push(OsString::from(filter));
-                applied = speed;
+            }
+            if !ends_with_file_protocol_whitelist(&args) {
+                if trailing_bare_af {
+                    let at = args.len() - 1;
+                    args.insert(at, OsString::from("file"));
+                    args.insert(at, OsString::from("-protocol_whitelist"));
+                } else {
+                    args.push(OsString::from("-protocol_whitelist"));
+                    args.push(OsString::from("file"));
+                }
             }
         }
         args.push(file.as_os_str().to_owned());
@@ -440,6 +460,12 @@ impl NoPlayer {
             NoPlayer::Missing => "The audio player named in the settings was not found",
         }
     }
+}
+
+fn ends_with_file_protocol_whitelist(args: &[OsString]) -> bool {
+    args.iter()
+        .rposition(|arg| arg == "-protocol_whitelist")
+        .is_some_and(|i| args.get(i + 1).is_some_and(|val| val == "file"))
 }
 
 /// Whether a setting means "look for one": empty, or `auto`.

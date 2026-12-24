@@ -166,12 +166,12 @@ impl LoginForm {
         self.retrying() || self.too_late_to_stop()
     }
 
-    /// Whether the homeserver typed is one on plain http that is not this machine: what
-    /// goes there can be read, and changed, on the way. (Without `http://` before it, an
-    /// address is asked for by https.)
+    /// Whether the homeserver, as typed or as the session that is logged in again was
+    /// saved with it, is one on plain http that is not this machine: what goes there can
+    /// be read, and changed, on the way. (Without `http://` before it, an address is asked
+    /// for by https.)
     pub fn plain_http(&self) -> bool {
         self.offers_login()
-            && !self.is_reauth()
             && url::Url::parse(self.homeserver.as_str().trim())
                 .is_ok_and(|url| url.scheme() == "http" && !crate::matrix::https_or_loopback(&url))
     }

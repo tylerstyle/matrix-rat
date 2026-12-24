@@ -15,6 +15,10 @@ cargo-fuzz = true
 [workspace]
 members = ["."]
 
+# Same vendored copy the app workspace uses (engine/vendor/ruma-html/PATCHES.md).
+[patch.crates-io]
+ruma-html = { path = "../engine/vendor/ruma-html" }
+
 [dependencies]
 libfuzzer-sys = "0.4"
 matrix-rat-engine = { path = "../engine", features = ["fuzzing"] }

@@ -146,6 +146,9 @@ pub(crate) use sdk_error::CopiedError;
 use sdk_error::SdkResult;
 pub use search::SearchHit;
 pub use search_history::HistoryRun;
+// For the log's word for it (`crate::logsafe`).
+#[cfg(not(target_family = "wasm"))]
+pub(crate) use session::PlainHttp;
 pub use session::{ReauthKind, ReauthTarget};
 #[cfg(test)]
 pub use source::EditVersion;
