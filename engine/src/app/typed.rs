@@ -192,25 +192,33 @@ impl App {
     }
 
     /// Whether `input` was meant for another place than the one it would go to: the app moved
-    /// the keys since the last one, and the user is still typing. It is to go nowhere then.
-    pub(super) fn drops_typed(&mut self, input: Input) -> bool {
+    /// the keys since the last one, and the user is still typing.
+    pub(super) fn meant_for_before(&self, input: Input) -> bool {
         if !matches!(input, Input::Text | Input::Key) {
             return false;
         }
-        let place = self.keys_place();
-        let Some(went) = self.keys_went.as_mut().filter(|went| went.moved) else {
+        let Some(went) = self.keys_went.as_ref().filter(|went| went.moved) else {
             return false;
         };
+        let place = self.keys_place();
         let pause = if went.text { TEXT_PAUSE } else { KEY_PAUSE };
-        if went.to.goes_on_in(&place)
-            || input == Input::Text && went.to.text_begins_in(&place, went.text)
-            || self
-                .verify
-                .last_key
-                .is_none_or(|last| last.elapsed() >= pause)
-        {
+        let typing = self
+            .verify
+            .last_key
+            .is_some_and(|last| last.elapsed() < pause);
+        typing
+            && !went.to.goes_on_in(&place)
+            && !(input == Input::Text && went.to.text_begins_in(&place, went.text))
+    }
+
+    /// Whether `input` is to go nowhere, because it was [meant for before](Self::meant_for_before).
+    pub(super) fn drops_typed(&mut self, input: Input) -> bool {
+        if !self.meant_for_before(input) {
             return false;
         }
+        let Some(went) = &mut self.keys_went else {
+            return false;
+        };
         // For what is typed, the pause counts from this one on.
         went.text |= input == Input::Text;
         if went.text {

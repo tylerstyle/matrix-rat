@@ -253,23 +253,23 @@ const KNOWN: &[Known] = &{
     use Rule::{FocusShown, InsideTheWindow, OnTheScreen, QuestionShown};
     [
         // What has the focus has no room in narrow windows.
-        Known::new(FocusShown, "Settings", "the field ", (32, 0), "e8009a000a5d2b"),
+        Known::new(FocusShown, "Settings", "the field ", (32, 0), "0e009a000a5d2b"),
         Known::new(FocusShown, "PollForm", "the field Answer", (25, 0), "6d00ee00"),
         Known::new(FocusShown, "ReasonConfirm", "ReasonConfirmBtn(", (24, 0), "30001600000000"),
-        Known::new(FocusShown, "RoomInfo", "the field ", (27, 0), "c4005e000a3239"),
-        Known::new(FocusShown, "RoomInfo Addresses", "the field Address", (25, 0), "ce00be00"),
+        Known::new(FocusShown, "RoomInfo", "the field ", (27, 0), "57005e000a3239"),
+        Known::new(FocusShown, "RoomInfo Addresses", "the field Address", (25, 0), "6100be00"),
         Known::new(FocusShown, "RoomInfo ListConfirm", "Do(Manage(SettingSlot(", (30, 0), "1a005e00"),
-        Known::new(FocusShown, "RoomInfo UpgradeConfirm", "Do(Manage(SettingSlot(", (30, 0), "c8005200"),
-        Known::new(FocusShown, "RoomInfo EncryptConfirm", "Do(Manage(SettingSlot(", (36, 0), "f2004600000000"),
-        Known::new(FocusShown, "RoomInfo Picture", "Do(Manage(SettingSlot(", (28, 0), "cd00be00050000"),
+        Known::new(FocusShown, "RoomInfo UpgradeConfirm", "Do(Manage(SettingSlot(", (30, 0), "5b005200"),
+        Known::new(FocusShown, "RoomInfo EncryptConfirm", "Do(Manage(SettingSlot(", (36, 0), "18004600000000"),
+        Known::new(FocusShown, "RoomInfo Picture", "Do(Manage(SettingSlot(", (28, 0), "6000be00050000"),
         Known::new(FocusShown, "RoomInfo Permissions", "Do(Manage(SettingSlot(", (28, 0), "5900b200000000"),
         // The end of a question is cut that has one line and is wider than the window.
-        Known::new(QuestionShown, "Keywords", "Del again removes", (35, 0), "b8000a00"),
-        Known::new(QuestionShown, "RoomInfo Addresses", "Del or click again", (36, 0), "cf000a00"),
+        Known::new(QuestionShown, "Keywords", "Del again removes", (35, 0), "4b000a00"),
+        Known::new(QuestionShown, "RoomInfo Addresses", "Del or click again", (36, 0), "62000a00"),
         // The label in front of a field reaches past the window it is in.
-        Known::new(OnTheScreen, "Settings", "InputLabel(", (30, 0), "e80022000ac803"),
-        Known::new(InsideTheWindow, "Settings", "InputLabel(", (30, 0), "7b0016000a7200"),
-        Known::new(OnTheScreen, "RoomInfo", "InputLabel(InfoEdit(", (26, 0), "c40000000a17d6161600"),
+        Known::new(OnTheScreen, "Settings", "InputLabel(", (30, 0), "0e0022000ac803"),
+        Known::new(InsideTheWindow, "Settings", "InputLabel(", (30, 0), "0e0016000a7200"),
+        Known::new(OnTheScreen, "RoomInfo", "InputLabel(InfoEdit(", (26, 0), "570000000a17d6161600"),
         Known::new(InsideTheWindow, "RoomInfo", "InputLabel(InfoEdit(", (26, 0), "5700fa000a0005"),
     ]
 };
@@ -637,11 +637,13 @@ impl<'a> Run<'a> {
 
     fn key(&mut self, key: KeyEvent) -> Result<(), Broken> {
         // A completion that is open has the keys for up and down first, and the palette's
-        // may be one of them.
+        // may be one of them. A key that comes right after the app moved the keys goes nowhere.
+        let event = InputEvent::Key(key);
         let palette = self.app.keymap.lookup(Context::Global, key) == Some(Action::OpenPalette)
             && !self.app.completion_open()
+            && !self.app.meant_for_before(self.app.input_kind(&event))
             && self.palette_can_open();
-        self.input(InputEvent::Key(key));
+        self.input(event);
         self.palette_open(palette)
     }
 
@@ -1621,40 +1623,40 @@ mod tests {
     #[rustfmt::skip]
     const SETTLED: &[(&str, &[&str])] = &[
         ("a button that moved as it asked again", &[
-            "580005000500010a9601", "c5004d000070630a0701", "cb06ca190a0000050900121e59",
-            "c50b01000500000ae903", "5b1842000011be0a02360901000a4b82", "171807000a038c",
-            "f90c14421401001203b4", "00002b00111800050903160200121409",
-            "d80d19a00a0100050003050f030a158a",
+            "580005000500010a9601", "58004d000070630a0701", "5e06ca190a0000050900121e59",
+            "580b01000500000ae903", "5b1842000011be0a02360901000a4b82", "171807000a038c",
+            "1f0c14421401001203b4", "00002b00111800050903160200121409",
+            "6b0d19a00a0100050003050f030a158a",
             "000e6100190300126105177472001696121309002502050f03130000124405",
         ]),
         ("the way out of the new recovery key, its buttons, its file", &[
-            "42010200", "42010300", "b2010300",
+            "42010200", "42010300", "45010300",
         ]),
         ("the list of the key bindings", &[
-            "7d010300", "100103000a0000", "eb010300000000",
+            "10010300", "100103000a0000", "11010300000000",
         ]),
         ("a field of the room info", &[
-            "570612900a0700170200", "c50100000a0f0117111d1902000a00000a0200130091000000",
-            "cb010000120000090000050000160200051a001300000a01bd",
+            "570612900a0700170200", "580100000a0f0117111d1902000a00000a0200130091000000",
+            "5e010000120000090000050000160200051a001300000a01bd",
         ]),
         ("the reason of a ban, a role", &[
-            "c50104000a7504", "84000300", "1f010200", "8d000300",
+            "580104000a7504", "17000300", "1f010200", "20000300",
         ]),
         ("a question or a recovery key that could not be read", &[
-            "b2010200", "af000000170200", "001e2c62003f490ad490", "b8000000",
-            "cf1e17000a0103", "cf18ac000a0203", "000f0202050f030001000a0100",
+            "45010200", "42000000170200", "001e2c62003f490ad490", "4b000000",
+            "621e17000a0103", "6218ac000a0203", "000f0202050f030001000a0100",
         ]),
         ("a new room, a room's preview", &[
-            "65010200000100", "65010300120303000306", "7f0102000a14000a1c00",
+            "65010200000100", "65010300120303000306", "120102000a14000a1c00",
             "0001000000000012210000010005020017dd7b1203d8000000160300",
-            "81010200", "14010200000000", "810502020a0202",
+            "14010200", "14010200000000", "140502020a0202",
         ]),
-        ("the time of a reminder", &["bd010200", "50000300190000"]),
+        ("the time of a reminder", &["50010200", "50000300190000"]),
         ("the keys of messages, their backup", &[
-            "ad010000170202", "a901030005000100b709", "3d00000017020000b303",
+            "40010000170202", "3c01030005000100b709", "3d00000017020000b303",
         ]),
         ("the own profile", &[
-            "900102000a64bf", "900100000a0300160200", "fd0002000a0001160300",
+            "230102000a64bf", "230100000a0300160200", "230002000a0001160300",
         ]),
     ];
 

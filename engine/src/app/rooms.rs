@@ -5649,6 +5649,11 @@ mod tests {
         }
     }
 
+    /// The user pressed a key just now.
+    fn still_typing(app: &mut App) {
+        app.verify.last_key = Some(Instant::now());
+    }
+
     /// The user has not touched a key for a while.
     fn hands_off(app: &mut App) {
         app.verify.last_key = Instant::now().checked_sub(crate::verify::TYPING_PAUSE);
@@ -5924,9 +5929,11 @@ mod tests {
         assert!(app.modal.is_none());
         assert!(toast(&app).starts_with(&said), "{}", toast(&app));
         // Another one's before that: neither is lost, and each has a window of its own.
+        still_typing(&mut app);
         invited(&mut app, CAROL, Err(doubtful(Doubt::Unchecked)));
         let hers = format!("{CAROL}: Identity not checked.");
         assert!(toast(&app).starts_with(&hers), "{}", toast(&app));
+        still_typing(&mut app);
         app.on_tick();
         assert!(app.modal.is_none());
         for one in [&said, &hers] {

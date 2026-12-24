@@ -2368,6 +2368,8 @@ fn populated_room_info() -> InfoPopup {
 /// Extra populated / subview fixtures beyond `fixtures()` so narrow-phone and
 /// border/overlap checks exercise real member rows, aliases, settings subviews,
 /// populated sessions, emoji verification, and login/new sub-stages.
+///
+/// New ones go to the end: the runs written down in `app::random` name a window by its place.
 pub(super) fn extra_sweep_fixtures() -> Vec<Fixture> {
     use crate::manage::SpaceChoice;
     use crate::matrix::{RoomJoinRule, SasEmoji, Session, SessionList, SessionTrust};
@@ -2708,18 +2710,6 @@ pub(super) fn extra_sweep_fixtures() -> Vec<Fixture> {
             backdrop_ignored: true,
         },
         Fixture {
-            name: "extra: verify in place of the password",
-            setup: |app| app.modal = Some(Modal::Verify(VerifyPopup::set_up_elsewhere())),
-            has_esc_footer: true,
-            backdrop_ignored: true,
-        },
-        Fixture {
-            name: "extra: verify in place of the recovery key",
-            setup: |app| app.modal = Some(Modal::Verify(VerifyPopup::keys_here())),
-            has_esc_footer: true,
-            backdrop_ignored: true,
-        },
-        Fixture {
             name: "extra: sessions sign out password",
             setup: |app| {
                 app.modal = Some(Modal::Sessions(Box::new(SessionsPopup {
@@ -2749,6 +2739,18 @@ pub(super) fn extra_sweep_fixtures() -> Vec<Fixture> {
             },
             has_esc_footer: true,
             backdrop_ignored: false,
+        },
+        Fixture {
+            name: "extra: verify in place of the password",
+            setup: |app| app.modal = Some(Modal::Verify(VerifyPopup::set_up_elsewhere())),
+            has_esc_footer: true,
+            backdrop_ignored: true,
+        },
+        Fixture {
+            name: "extra: verify in place of the recovery key",
+            setup: |app| app.modal = Some(Modal::Verify(VerifyPopup::keys_here())),
+            has_esc_footer: true,
+            backdrop_ignored: true,
         },
     ]
 }
