@@ -3814,6 +3814,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn tapping_member_filter_clears_open_confirmation_on_another_row() {
+        let (mut app, _commands) = demo();
+        app.set_platform(crate::platform::Platform::Browser);
+        info(&mut app).details = Some(crate::matrix::RoomDetails {
+            name: "Room".into(),
+            members: vec![crate::matrix::RoomMember::default()],
+            ..crate::matrix::RoomDetails::default()
+        });
+        info(&mut app).select(InfoRow::Leave);
+        info(&mut app).confirm = Some(Confirm::Leave);
+        draw_at(&mut app, 80, 50);
+        let cell = app
+            .hits
+            .rect_of(HitId::Input(InputTarget::InfoFilter))
+            .expect("filter on screen");
+        press(&mut app, crate::input::MouseButton::Left, (cell.x, cell.y));
+        assert!(matches!(info(&mut app).current(), Some(InfoRow::Member(_))));
+        assert_eq!(info(&mut app).confirm, None);
+    }
+
     /// The caret the composer last had survives the keyboard closing, a tap on a message
     /// and the composer's menu (a long press), and "Line break" there goes in at it, not at
     /// the start of the draft.

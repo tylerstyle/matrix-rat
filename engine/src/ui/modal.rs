@@ -1699,17 +1699,32 @@ fn login_short(
         }
     }
 
+    // 3b. In reauth, keep the secondary button ("Log out") visible ahead of extra urgent
+    //     lines and read-only fixed fields so the user is never stranded without a way
+    //     out on narrow, low screens where the two buttons wrap onto separate rows.
+    if !busy && form.is_reauth() && secondary.is_some() && !show_secondary {
+        if show_primary && buttons_same_row {
+            show_secondary = true;
+        } else if rem > 0 {
+            show_secondary = true;
+            rem -= 1;
+        }
+    }
+
     // 4. Remaining lines of error / active status.
     let extra_urgent = wrapped_urgent.len().saturating_sub(show_urgent).min(rem);
     show_urgent += extra_urgent;
     rem -= extra_urgent;
 
-    // 5. Other fields (ordered by proximity to the focused field so e.g. Username stays
-    //    above Password when only one extra field fits, while rendering in natural order).
+    // 5. Other editable fields first (ordered by proximity to the focused field so e.g.
+    //    Username stays above Password when only one extra field fits, while rendering
+    //    in natural order). Read-only fixed fields wait until after the secondary button.
     let anchor = focused_field_idx.unwrap_or(fields.len().saturating_sub(1));
-    let mut other_indices: Vec<usize> = (0..fields.len()).filter(|&i| !show_field[i]).collect();
-    other_indices.sort_by_key(|&i| (i.abs_diff(anchor), i));
-    for idx in other_indices {
+    let mut other_editable: Vec<usize> = (0..fields.len())
+        .filter(|&i| !show_field[i] && fields[i].focus_slot().is_some())
+        .collect();
+    other_editable.sort_by_key(|&i| (i.abs_diff(anchor), i));
+    for idx in other_editable {
         if rem == 0 {
             break;
         }
@@ -1723,6 +1738,17 @@ fn login_short(
             show_secondary = true;
         } else if rem > 0 {
             show_secondary = true;
+            rem -= 1;
+        }
+    }
+
+    // 6b. Read-only fixed fields (Homeserver / Account) if room remains.
+    for (idx, slot) in fields.iter().enumerate() {
+        if !show_field[idx] && slot.focus_slot().is_none() {
+            if rem == 0 {
+                break;
+            }
+            show_field[idx] = true;
             rem -= 1;
         }
     }

@@ -2252,7 +2252,16 @@ fn every_popup_draws_non_empty_at_smallest_phone_sizes() {
     );
 }
 
-const SWEEP_SIZES: [(u16, u16); 6] = [(36, 23), (41, 23), (41, 12), (41, 8), (100, 8), (80, 24)];
+const SWEEP_SIZES: [(u16, u16); 8] = [
+    (36, 23),
+    (41, 23),
+    (41, 12),
+    (41, 8),
+    (100, 8),
+    (80, 24),
+    (36, 14),
+    (36, 11),
+];
 
 fn full_room_details_for_sweep() -> crate::matrix::RoomDetails {
     use crate::matrix::{

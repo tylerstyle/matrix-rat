@@ -9465,16 +9465,17 @@ impl App {
                     && popup.editing.is_none()
                 {
                     popup.filter.place_at(rel_col, false);
+                    popup.confirm = None;
                     // Keep the Members filter header in view if the viewport shrinks
                     // (e.g. a phone soft keyboard opening after tapping the filter).
+                    // Use `select` so any open confirmation/chooser on another row is cleared.
                     if !matches!(popup.current(), Some(crate::manage::InfoRow::Member(_)))
                         && let Some(first) = popup
                             .rows()
-                            .iter()
-                            .position(|r| matches!(r, crate::manage::InfoRow::Member(_)))
+                            .into_iter()
+                            .find(|r| matches!(r, crate::manage::InfoRow::Member(_)))
                     {
-                        popup.selected = first;
-                        popup.reveal = true;
+                        popup.select(first);
                     }
                 }
             }
