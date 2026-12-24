@@ -44,6 +44,7 @@ use crate::matrix::identity::{
 };
 use crate::matrix::invite::tests::encryption;
 use crate::matrix::people::{self, UserVerifyStatus};
+use crate::matrix::recovery::tests::uploads;
 use crate::matrix::spaces::fake::{self, Reply};
 use crate::matrix::{MatrixEvent, MatrixEventRx, Recovered, RecoveryOutcome, recovery};
 
@@ -69,6 +70,11 @@ struct Home {
     wants_password: bool,
     /// It takes no identity before that was approved, and what it names for it.
     wants_approval: Option<Value>,
+    /// It was approved, which counts for one identity: the one that comes with the approval
+    /// and the session of the last refusal.
+    approved: bool,
+    /// What happens to the next one that comes with an approval.
+    trips: Option<Trip>,
     /// It answers nothing any more.
     down: bool,
     /// It takes keys, and does not say which ones there are.
@@ -83,7 +89,28 @@ struct Home {
     from_us: VecDeque<Value>,
 }
 
+/// The server answers with an error.
+#[derive(Clone, Copy, Debug)]
+enum Trip {
+    /// And did nothing.
+    Before,
+    /// It did what was asked all the same.
+    After,
+}
+
 impl Home {
+    /// The answer to an identity that is not approved, where the server wants that.
+    fn refuses(&mut self, upload: &Value) -> Option<Value> {
+        let ways = self.wants_approval.as_mut()?;
+        let auth = &upload["auth"];
+        if self.approved && auth["type"] == "m.oauth" && auth["session"] == ways["session"] {
+            self.approved = false;
+            return None;
+        }
+        ways["session"] = json!(TransactionId::new());
+        Some(ways.clone())
+    }
+
     /// The answer to who asks for the account's keys.
     fn keys(&self) -> Value {
         let mut answer = json!({ "device_keys": { me(): self.devices } });
@@ -205,10 +232,19 @@ async fn serving(home: &Arc<Mutex<Home>>) -> fake::Server {
                 });
                 return Some(Reply::Status(401, ways.to_string()));
             }
-            if path.ends_with("/keys/device_signing/upload")
-                && let Some(ways) = &home.wants_approval
-            {
-                return Some(Reply::Status(401, ways.to_string()));
+            if path.ends_with("/keys/device_signing/upload") {
+                let upload = serde_json::from_str::<Value>(&request.body).unwrap();
+                let trip = home.trips.take_if(|_| upload["auth"]["type"] == "m.oauth");
+                if matches!(trip, Some(Trip::Before)) {
+                    return Some(Reply::Status(500, "{}".to_owned()));
+                }
+                if let Some(ways) = home.refuses(&upload) {
+                    return Some(Reply::Status(401, ways.to_string()));
+                }
+                if matches!(trip, Some(Trip::After)) {
+                    home.answer(request)?;
+                    return Some(Reply::Status(500, "{}".to_owned()));
+                }
             }
             let kept = path.split_once("/account_data/").map(|(_, kind)| kind);
             if request.method == "GET"
@@ -1418,6 +1454,206 @@ async fn where_only_an_approval_counts_no_password_is_asked_for() {
             assert_eq!(wants(&client, with_recovery, None).await, None);
             let (identity, ..) = stands(&client).await;
             assert_eq!(identity, Identity::Present);
+        }
+    }
+}
+
+/// What a server names that takes an approval on `page`, or on a page it does not say.
+fn approval_at(page: Option<&str>) -> Value {
+    let params = match page {
+        Some(page) => json!({ "m.oauth": { "url": page } }),
+        None => json!({}),
+    };
+    json!({ "flows": [{ "stages": ["m.oauth"] }], "params": params })
+}
+
+/// A client that logged in at the account service, or one with a password.
+async fn logged_in(by_service: bool, dir: &std::path::Path, server: &str) -> Client {
+    if by_service {
+        by_the_browser(dir, server).await
+    } else {
+        kept_in(dir, server, true).await
+    }
+}
+
+/// How the uploads of an identity were let through or not: the kind of each, and that they are
+/// all of the same identity.
+fn kinds(server: &fake::Server) -> Vec<Option<String>> {
+    let sent = uploads(server);
+    for upload in &sent {
+        assert_eq!(upload["master_key"], sent[0]["master_key"]);
+    }
+    let kind = |upload: &Value| upload["auth"]["type"].as_str().map(str::to_owned);
+    sent.iter().map(kind).collect()
+}
+
+/// An approval counts for the server when the upload says that there is one. So that is tried
+/// whenever the server offers it: before the user approved anything it changes nothing, and
+/// after that the identity gets out. The password is not sent, even if there is one.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approved_identity_is_uploaded_with_its_approval() {
+    const PAGE: &str = "https://account.example.org/approve";
+    let round = || [None, Some("m.oauth".to_owned())];
+    for (with_recovery, by_service) in [(false, false), (false, true), (true, false), (true, true)]
+    {
+        let which = format!("with recovery: {with_recovery}, by the browser: {by_service}");
+        let home = Arc::new(Mutex::new(Home::default()));
+        home.lock().unwrap().wants_approval = Some(approval_at(Some(PAGE)));
+        let server = serving(&home).await;
+        let dir = Folder::new("with-its-approval");
+        let client = logged_in(by_service, &dir.0, &server.url).await;
+        for password in [None, Some(PASSWORD)] {
+            let now = wants(&client, with_recovery, password).await;
+            assert_eq!(now, Some(Wants::Approval(Some(PAGE.to_owned()))), "{which}");
+            let not_there = (Identity::Missing, DeviceTrust::Unverified, false);
+            assert_eq!(stands(&client).await, not_there, "{which}");
+        }
+        assert_eq!(kinds(&server), [round(), round()].concat(), "{which}");
+
+        home.lock().unwrap().approved = true;
+        let now = wants(&client, with_recovery, Some(PASSWORD)).await;
+        assert_eq!(now, None, "{which}");
+        assert_eq!(
+            kinds(&server),
+            [round(), round(), round()].concat(),
+            "{which}"
+        );
+        assert!(!home.lock().unwrap().approved, "{which}");
+        let verified = (Identity::Present, DeviceTrust::Verified, false);
+        assert_eq!(stands(&client).await, verified, "{which}");
+        let mark = client.state_store().get_custom_value(UNPUBLISHED).await;
+        assert_eq!(mark.unwrap(), None, "{which}");
+        for request in server.requests() {
+            assert!(
+                !request.body.contains(PASSWORD),
+                "{which}: {}",
+                request.path
+            );
+        }
+    }
+}
+
+/// A server that does not offer to take an approval is not told of one: what it said stands.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_approval_is_claimed_where_the_server_offers_none() {
+    let password = "m.login.password".to_owned();
+    let ways = [
+        // (The last: whether the password is the way for a login that has one.)
+        (json!([{ "stages": ["m.login.password"] }]), true),
+        (json!([{ "stages": ["m.login.sso"] }]), false),
+        (json!([]), false),
+        // The approval alone does not do it.
+        (
+            json!([{ "stages": ["m.oauth", "m.login.email.identity"] }]),
+            false,
+        ),
+    ];
+    for (flows, takes_password) in ways {
+        for with_recovery in [false, true] {
+            for by_service in [false, true] {
+                let which = format!("{flows}, {with_recovery}, {by_service}");
+                let home = Arc::new(Mutex::new(Home::default()));
+                home.lock().unwrap().wants_approval = Some(json!({ "flows": flows }));
+                let server = serving(&home).await;
+                let dir = Folder::new("offers-none");
+                let client = logged_in(by_service, &dir.0, &server.url).await;
+                let now = wants(&client, with_recovery, None).await;
+                let asks = takes_password && !by_service;
+                let wanted = if asks {
+                    Wants::Password
+                } else {
+                    Wants::Approval(None)
+                };
+                assert_eq!(now, Some(wanted), "{which}");
+                assert_eq!(kinds(&server), [None], "{which}");
+                // With the password as well, where that is the way.
+                let _ = wants(&client, with_recovery, Some(PASSWORD)).await;
+                let with_it = [None, None, Some(password.clone())];
+                let sent = if asks { &with_it[..] } else { &with_it[..2] };
+                assert_eq!(kinds(&server), sent, "{which}");
+            }
+        }
+    }
+}
+
+/// A server that takes the one or the other: whoever logged in with a password is asked for
+/// that, and whoever logged in at the account service approves it there.
+#[tokio::test(flavor = "multi_thread")]
+async fn where_both_count_the_login_says_which() {
+    let both = json!({
+        "flows": [{ "stages": ["m.login.password"] }, { "stages": ["m.oauth"] }],
+        "params": {},
+    });
+    let (password, approval) = ("m.login.password".to_owned(), "m.oauth".to_owned());
+    for with_recovery in [false, true] {
+        for by_service in [false, true] {
+            let home = Arc::new(Mutex::new(Home::default()));
+            home.lock().unwrap().wants_approval = Some(both.clone());
+            let server = serving(&home).await;
+            let dir = Folder::new("the-one-or-the-other");
+            let client = logged_in(by_service, &dir.0, &server.url).await;
+            let now = wants(&client, with_recovery, None).await;
+            let again = wants(&client, with_recovery, Some(PASSWORD)).await;
+            // (This server knows no right password.)
+            if by_service {
+                assert_eq!(now, Some(Wants::Approval(None)));
+                assert_eq!(again, Some(Wants::Approval(None)));
+                let sent = [None, Some(approval.clone()), None, Some(approval.clone())];
+                assert_eq!(kinds(&server), sent);
+            } else {
+                assert_eq!(now, Some(Wants::Password));
+                assert_eq!(again, Some(Wants::Password));
+                assert_eq!(kinds(&server), [None, None, Some(password.clone())]);
+            }
+        }
+    }
+}
+
+/// The identity was approved, and then something else went wrong: that is said, and no page
+/// is shown. Whether it got out is not known until the server is asked the next time, which
+/// goes on with the same identity.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_error_after_the_approval_is_not_taken_for_a_refusal() {
+    let approval = || Some("m.oauth".to_owned());
+    for trip in [Trip::Before, Trip::After] {
+        for with_recovery in [false, true] {
+            let which = format!("{trip:?}, with recovery: {with_recovery}");
+            let home = Arc::new(Mutex::new(Home::default()));
+            {
+                let mut home = home.lock().unwrap();
+                home.wants_approval = Some(approval_at(None));
+                (home.approved, home.trips) = (true, Some(trip));
+            }
+            let server = serving(&home).await;
+            let dir = Folder::new("after-the-approval");
+            let client = by_the_browser(&dir.0, &server.url).await;
+            let failed = if with_recovery {
+                matches!(
+                    recovery::set_up(&client, None).await,
+                    RecoveryOutcome::Failed(_)
+                )
+            } else {
+                matches!(
+                    set_up_cross_signing(&client, None).await,
+                    SetUpOutcome::Failed(_)
+                )
+            };
+            assert!(failed, "{which}");
+            assert_eq!(kinds(&server), [None, approval()], "{which}");
+            let mark = client.state_store().get_custom_value(UNPUBLISHED).await;
+            assert!(mark.unwrap().is_some(), "{which}");
+
+            assert_eq!(wants(&client, with_recovery, None).await, None, "{which}");
+            let sent = match trip {
+                Trip::Before => vec![None, approval(), None, approval()],
+                // The server has it: found out by asking.
+                Trip::After => vec![None, approval()],
+            };
+            assert_eq!(kinds(&server), sent, "{which}");
+            let mark = client.state_store().get_custom_value(UNPUBLISHED).await;
+            assert_eq!(mark.unwrap(), None, "{which}");
+            let (identity, _, replaced) = stands(&client).await;
+            assert_eq!((identity, replaced), (Identity::Present, false), "{which}");
         }
     }
 }

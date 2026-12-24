@@ -1238,15 +1238,20 @@ async fn server_backup(client: &Client) -> ServerBackup {
 
 // ----- signing out another session ----------------------------------------------------
 
-/// Whether the server lets the request through for the account password alone: one of
-/// the ways it offers consists (after what is already done) of that single step.
+/// Whether the server lets the request through for the account password alone.
 pub(super) fn password_offered(info: &UiaaInfo) -> bool {
+    offered(info, &AuthType::Password)
+}
+
+/// Whether the server lets the request through for `step` alone: one of the ways it offers
+/// consists (after what is already done) of that single step.
+pub(super) fn offered(info: &UiaaInfo, step: &AuthType) -> bool {
     info.flows.iter().any(|flow| {
         let mut left = flow
             .stages
             .iter()
             .filter(|stage| !info.completed.contains(stage));
-        left.next() == Some(&AuthType::Password) && left.next().is_none()
+        left.next() == Some(step) && left.next().is_none()
     })
 }
 
