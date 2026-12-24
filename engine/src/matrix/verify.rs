@@ -5358,6 +5358,7 @@ pub(super) mod tests {
         // Answered on A: B says so.
         let (request, on_a, on_b) = ask_both(&v, &u_id, &mut pair).await;
         answer(&pair.a, on_a, Answer::Accept);
+        let first = request.flow_id().to_owned();
         let requester = tokio::spawn(run_requester(request));
         let gone = next_update(&mut pair.b_events, "B").await;
         let reason = ANSWERED_ELSEWHERE.to_owned();
@@ -5372,6 +5373,16 @@ pub(super) mod tests {
             }
         }
         requester.await.expect("V failed");
+        // The SDK of V takes a new request for a second one at the same time, and ends both,
+        // until a sync has it forget the one that is done.
+        let forgotten = async {
+            while (v.encryption().get_verification_request(&u_id, &first).await).is_some() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(60), forgotten)
+            .await
+            .expect("V never forgot the first request");
 
         // Closed on B, declined on A.
         let (request, on_a, on_b) = ask_both(&v, &u_id, &mut pair).await;
