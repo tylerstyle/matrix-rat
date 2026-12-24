@@ -14,6 +14,9 @@ use std::error::Error;
 use std::fmt;
 use std::sync::Arc;
 
+use matrix_sdk::RefreshTokenError;
+use matrix_sdk::authentication::oauth::OAuthError;
+use matrix_sdk::authentication::oauth::error::OAuthAuthorizationCodeError;
 use matrix_sdk::ruma::api::error::Error as ServerError;
 
 #[cfg(not(target_family = "wasm"))]
@@ -158,6 +161,16 @@ fn recognise(err: &(dyn Error + 'static)) -> Option<Why> {
     }
     if let Some(err) = find::<matrix_sdk::reqwest::Error>(err) {
         return Some(network(err));
+    }
+    if let Some(err) = find::<RefreshTokenError>(err) {
+        return Some(token_refresh(err));
+    }
+    // The request for a token that failed is in these two, but not as their cause.
+    if let Some(OAuthError::RefreshToken(err)) = find(err) {
+        return Some(kind(err));
+    }
+    if let Some(OAuthAuthorizationCodeError::RequestToken(err)) = find(err) {
+        return Some(kind(err));
     }
     if let Some(err) = find::<matrix_sdk_ui::timeline::Error>(err) {
         return Some(timeline(err));
@@ -392,8 +405,21 @@ fn http(err: &matrix_sdk::HttpError) -> Why {
         H::Reqwest(err) => network(err),
         H::Api(_) => Why::Word("unreadable answer"),
         H::IntoHttp(_) => Why::Word("request not built"),
-        H::RefreshToken(_) => Why::Word("token refresh"),
+        H::RefreshToken(err) => token_refresh(err),
         H::Cached(err) => http(err),
+    }
+}
+
+/// A token that could not be renewed. What became of the request for it is said only if it
+/// was led to plain http: a status, say, would be taken for the answer to the request that
+/// needed the token (the sync's, in `crate::matrix::sync_retry`).
+fn token_refresh(err: &RefreshTokenError) -> Why {
+    match err {
+        RefreshTokenError::OAuth(err) if kind(&**err) == PLAIN_HTTP => PLAIN_HTTP,
+        RefreshTokenError::MatrixAuth(err) if http(err) == PLAIN_HTTP => PLAIN_HTTP,
+        RefreshTokenError::OAuth(_)
+        | RefreshTokenError::MatrixAuth(_)
+        | RefreshTokenError::RefreshTokenRequired => Why::Word("token refresh"),
     }
 }
 
@@ -744,5 +770,17 @@ mod tests {
             text.contains("keyring unavailable") && !text.contains("/run"),
             "{text}"
         );
+    }
+
+    /// The answer to the request for a new token is not the answer to the one that needed it.
+    #[test]
+    fn a_token_that_could_not_be_renewed_is_named_by_a_word() {
+        use matrix_sdk::authentication::oauth::error::{HttpClientError, RequestTokenError};
+        let lost = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+        let lost = RequestTokenError::Request(HttpClientError::Io(lost));
+        let err = RefreshTokenError::OAuth(Arc::new(OAuthError::RefreshToken(lost)));
+        assert_eq!(kind(&err).to_string(), "token refresh");
+        let err = matrix_sdk::Error::from(matrix_sdk::HttpError::RefreshToken(err));
+        assert_eq!(kind(&err).to_string(), "token refresh");
     }
 }

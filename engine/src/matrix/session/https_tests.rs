@@ -1,11 +1,12 @@
 //! Where a login and a saved session send what they send: over https alone, unless the
 //! user typed `http://`.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use serde_json::json;
-use tokio::sync::mpsc::unbounded_channel;
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 use super::tests::{TestKeyring, end, temp_paths};
 use super::tls_front::Front;
@@ -18,6 +19,7 @@ const LOGIN: &str = "/_matrix/client/v3/login";
 const REFRESH: &str = "/_matrix/client/v3/refresh";
 const VERSIONS: &str = "/_matrix/client/versions";
 const WHOAMI: &str = "/_matrix/client/v3/account/whoami";
+const TOKEN: &str = "/oauth/token";
 const PASSWORD: &str = "alicepass";
 
 fn options() -> WorkerOptions {
@@ -438,13 +440,19 @@ async fn a_login_again_on_https_goes_to_no_plain_http_address_and_the_session_is
     remove(&paths);
 }
 
-/// A homeserver on plain http with a login by the browser, whose page is at `page`
-/// (`None`: at the server itself).
-async fn with_login_page(page: Option<&str>) -> fake::Server {
+/// A homeserver with a login by the browser, once its address is set; the page is at
+/// `page` (`None`: at the server itself), and `answer` has the first say.
+async fn with_browser_login(
+    page: Option<&str>,
+    answer: impl Fn(&Request) -> Option<Reply> + Send + Sync + 'static,
+) -> (fake::Server, Arc<OnceLock<String>>) {
     let base: Arc<OnceLock<String>> = Arc::default();
     let (at, page) = (base.clone(), page.map(str::to_owned));
     let server = server(move |request| {
         let base = at.get()?;
+        if let Some(reply) = answer(request) {
+            return Some(reply);
+        }
         if request.path == "/oauth/register" {
             return Some(Reply::Json(json!({ "client_id": "rat" }).to_string()));
         }
@@ -453,7 +461,7 @@ async fn with_login_page(page: Option<&str>) -> fake::Server {
             let metadata = json!({
                 "issuer": base,
                 "authorization_endpoint": page,
-                "token_endpoint": format!("{base}/oauth/token"),
+                "token_endpoint": format!("{base}{TOKEN}"),
                 "registration_endpoint": format!("{base}/oauth/register"),
                 "revocation_endpoint": format!("{base}/oauth/revoke"),
                 "response_types_supported": ["code"],
@@ -465,8 +473,105 @@ async fn with_login_page(page: Option<&str>) -> fake::Server {
         })
     })
     .await;
+    (server, base)
+}
+
+/// The same on plain http.
+async fn with_login_page(page: Option<&str>) -> fake::Server {
+    let (server, base) = with_browser_login(page, |_| None).await;
     let _ = base.set(server.url.clone());
     server
+}
+
+/// What the browser does with the page of a login: it comes back with a code.
+async fn approve(mut told: UnboundedReceiver<MatrixEvent>) {
+    let Some(MatrixEvent::BrowserLoginUrl(page)) = told.recv().await else {
+        panic!("no page is opened");
+    };
+    let page = Url::parse(&page).unwrap();
+    let asked: HashMap<_, _> = page.query_pairs().into_owned().collect();
+    let mut back = Url::parse(&asked["redirect_uri"]).unwrap();
+    back.query_pairs_mut()
+        .append_pair("code", "approved")
+        .append_pair("state", &asked["state"]);
+    reqwest::get(back).await.unwrap();
+    // The login has more to say than the page.
+    while told.recv().await.is_some() {}
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_browser_login_whose_code_would_go_over_plain_http_says_so() {
+    let plain = server(|_| None).await;
+    let elsewhere = format!("{}{TOKEN}", plain.url);
+    let (server, base) = with_browser_login(None, move |request| {
+        (request.path == TOKEN).then(|| Reply::Moved(elsewhere.clone()))
+    })
+    .await;
+    let front = Front::of(&server).await;
+    base.set(front.url.clone()).unwrap();
+    let paths = temp_paths("https-code");
+    let (events, told) = unbounded_channel();
+    let browser = tokio::spawn(approve(told));
+    let login = by_browser(&paths, &front.url, &events);
+    let login = tokio::time::timeout(Duration::from_secs(20), login).await;
+    refused(login.expect("it waits on"));
+    browser.abort();
+    assert!(asked(&server, TOKEN)[0].contains("code=approved"));
+    assert!(plain.requests().is_empty(), "{:?}", plain.requests());
+    assert!(!paths.session_file().exists());
+    remove(&paths);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_browser_sessions_token_is_not_renewed_over_plain_http_and_the_log_says_so() {
+    let plain = server(|_| None).await;
+    let elsewhere = format!("{}{TOKEN}", plain.url);
+    let expired = Arc::new(AtomicBool::new(false));
+    let now = expired.clone();
+    let (server, base) = with_browser_login(None, move |request| match request.path.as_str() {
+        TOKEN if request.body.contains("grant_type=refresh_token") => {
+            Some(Reply::Moved(elsewhere.clone()))
+        }
+        TOKEN => {
+            let tokens = json!({
+                "access_token": "token",
+                "refresh_token": "refresh-secret",
+                "token_type": "Bearer",
+                "expires_in": 300,
+            });
+            Some(Reply::Json(tokens.to_string()))
+        }
+        WHOAMI if now.load(Ordering::SeqCst) => {
+            let expired =
+                json!({ "errcode": "M_UNKNOWN_TOKEN", "error": "x", "soft_logout": true });
+            Some(Reply::Status(401, expired.to_string()))
+        }
+        WHOAMI => Some(Reply::Json(json!({ "user_id": fake::ME }).to_string())),
+        _ => None,
+    })
+    .await;
+    let front = Front::of(&server).await;
+    base.set(front.url.clone()).unwrap();
+    let paths = temp_paths("https-renewed");
+    let (events, told) = unbounded_channel();
+    let browser = tokio::spawn(approve(told));
+    let login = by_browser(&paths, &front.url, &events);
+    let login = tokio::time::timeout(Duration::from_secs(20), login).await;
+    let active = login.expect("it waits on").unwrap();
+    browser.abort();
+
+    let renewed = active.client.refresh_access_token().await.unwrap_err();
+    expired.store(true, Ordering::SeqCst);
+    let known = active.client.whoami().await.unwrap_err();
+    let sent = asked(&server, TOKEN);
+    assert!(sent[1].contains("refresh-secret"), "{sent:?}");
+    assert!(plain.requests().is_empty(), "{:?}", plain.requests());
+    assert_eq!(logsafe::kind(&renewed), PLAIN_HTTP);
+    // As the sync has it.
+    let known = matrix_sdk::Error::from(known);
+    assert_eq!(logsafe::kind(&known), PLAIN_HTTP);
+    end(&paths, active).await;
+    remove(&paths);
 }
 
 #[tokio::test(flavor = "multi_thread")]
