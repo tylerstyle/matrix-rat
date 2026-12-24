@@ -97,9 +97,9 @@ release workflow and 375 headless browser checks; 3528 and 99 at 1.8.0, with 51 
 4152 and 122 at 1.9.0, with 52 tests of the browser build's tools, 29 of the release workflow, 10 of the fuzz
 runner, 20 of the typing measurement and 474 headless browser checks (13 more around a deliberate crash), and 17
 fuzz targets run 30 minutes each before the release;
-@UNIT@ and @SERVER@ at 1.9.1, with 55 tests of the browser build's tools, 29 of the release workflow, 22 of the fuzz
-runner, 20 of the typing measurement and @BROWSER@ headless browser checks (@CRASH@ more around a deliberate crash), and
-@FUZZ@ fuzz targets run 30 minutes each before the release;
+4556 and 134 at 1.9.1, with 55 tests of the browser build's tools, 29 of the release workflow, 22 of the fuzz
+runner, 20 of the typing measurement and 530 headless browser checks (14 more around a deliberate crash), and
+18 fuzz targets run 30 minutes each before the release;
 besides 16 measurements that are run by hand, 14 at 1.8.0).
 
 **Stack.** `matrix-sdk`, `matrix-sdk-ui` and `matrix-sdk-base` 0.21.0 (0.20.1 in 1.8.0, 0.20.0 up to 1.7.0, 0.19.1 up to 1.0.3),

@@ -15,8 +15,8 @@ all of them, and older versions most.
 - **This device may say "not verified" after the update**, although it did not before. That
   happens where it was only ever approved by hand from another app, without comparing emoji and
   without the recovery key: your account's identity was never confirmed on it. Click the notice in
-  the status line (or choose **Verify device** with `Ctrl-P`) and compare the emoji with a verified
-  device, or enter your recovery key. Once is enough, and nothing is lost.
+  the status line (or choose **Encryption / Verify device** with `Ctrl-P`) and compare the emoji
+  with a verified device, or enter your recovery key. Once is enough, and nothing is lost.
 - **Restart `matrix-rat serve`** if you use agents or scripts.
 
 ## Fixed
@@ -56,9 +56,9 @@ all of them, and older versions most.
 
 - **What you type stays where you typed it.** If the screen changes by itself while you type (you
   were removed from the room, or the session ended), what you still type goes nowhere until you
-  pause for a second or click. A window with a text field stays until you close it.
-- **No window opens by itself over something you have typed.** Requests to verify and notices wait in
-  the status line until you have sent or cleared it, or click them.
+  pause for 3 seconds or click. A window with a text field stays until you close it.
+- **No window opens by itself over something you have typed.** Requests to verify and notices wait
+  in the status line until you have sent or cleared it, or click them.
 
 ### Messages, links and files
 
@@ -113,10 +113,10 @@ All of it is described in [docs/AUTOMATION.md](AUTOMATION.md).
 - **Still open, for 1.9.2:** if you use the browser app in two tabs, and the browser freezes one of
   them in the middle of saving, that one can still finish its write after the other has taken over.
   We have seen it only in a test that forces it. One tab at a time avoids it.
-- **Size of the browser app:** the first visit loads @SIZE@ MiB (5.18 MiB with 1.9.0), or @SIZEFLY@
+- **Size of the browser app:** the first visit loads 5.23 MiB (5.18 MiB with 1.9.0), or 7.45
   MiB from a server that compresses on the fly (7.38 MiB).
-- **Tests:** @UNIT@ unit tests, @SERVER@ tests against a real homeserver, all of them on
-  Continuwuity and on Tuwunel, @BROWSER@ checks in a headless browser, @FUZZ@ fuzz targets for 30
+- **Tests:** 4,556 unit tests, 134 tests against a real homeserver, all of them on
+  Continuwuity and on Tuwunel, 530 checks in a headless browser, 18 fuzz targets for 30
   minutes each, and a round on an Android phone.
 
 ## For packagers and server operators
