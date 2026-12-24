@@ -5961,6 +5961,9 @@ impl App {
             return;
         }
         self.dirty = true;
+        if action.replaces_find_bar() {
+            self.leave_find_bar();
+        }
         if !matches!(
             action,
             Action::Quit | Action::Suspend | Action::Open | Action::JumpToReply
@@ -8314,7 +8317,10 @@ impl App {
                             || (mods == KeyModifiers::ALT
                                 && matches!(code, KeyCode::Char('i' | 'b' | 'r'))))
                 }
-                Modal::Search(_) => (code, mods) == (KeyCode::Char('f'), KeyModifiers::CONTROL),
+                Modal::Search(_) => {
+                    (code, mods) == (KeyCode::Char('f'), KeyModifiers::CONTROL)
+                        || self.find_bar_way_out(code, mods).is_some()
+                }
                 Modal::Palette(_) => matches!(
                     (code, mods),
                     (KeyCode::Char('p' | 'n'), KeyModifiers::CONTROL)
