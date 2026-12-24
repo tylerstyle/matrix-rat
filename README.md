@@ -236,7 +236,13 @@ at that moment waits for it as well, a few seconds at most.
 A homeserver typed with `http://` is not encrypted on the way: others on the network can read
 your password, the key of your login, who you write to and when (messages in encrypted rooms
 stay unreadable). The login screen says so under the address, unless the server is on this
-machine, and lets you go on. The browser app reaches only `https://` servers and says that.
+machine, and lets you go on; so does the form that logs an expired session in again. The
+browser app reaches only `https://` servers and says that.
+
+Without `http://` typed, everything goes over `https://`. If your server's own settings, or
+one of its answers, lead to an address on `http://`, the login stops, says so and sends nothing
+there; to log in there all the same, type that address yourself. A session that was saved with
+an `https://` address keeps to that as well, and one saved with `http://` goes on as it is.
 
 **Log in with a QR code** (the terminal app; the browser app does not have it yet): enter
 your homeserver and choose it, and matrix-rat shows a QR code. Scan it with a device that
