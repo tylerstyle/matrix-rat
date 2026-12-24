@@ -229,7 +229,7 @@ You need an existing Matrix account; matrix-rat does not register new ones.
    in **Settings → Key backup** any time).
 3. **Chat:** pick a room with the mouse or `Ctrl-K`, type, press `Enter`. If the screen changes by
    itself while you type (the session ended, or you were removed from the room), what you still
-   type goes nowhere until you pause for a second or click, so that it never ends up somewhere else.
+   type goes nowhere until you pause for 3 seconds or click, so that it never ends up somewhere else.
 
 `Esc` stops a login with a password or by the browser. Once matrix-rat has begun to save it,
 or to log one out again that failed, it is too late for that, and the login screen says so.

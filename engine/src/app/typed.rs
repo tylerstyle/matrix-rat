@@ -21,15 +21,23 @@ use crate::time::Instant;
 use crate::ui::hit::HitId;
 
 /// Somebody typing text goes on with it this long after the last character.
-const TEXT_PAUSE: Duration = Duration::from_secs(1);
+const TEXT_PAUSE: Duration = crate::verify::TYPING_PAUSE;
+
+/// Text that comes a word at a time (swiped over an on-screen keyboard, dictated) comes only
+/// when the word is whole: somebody who never stops leaves up to this long between two.
+const WORD_PAUSE: Duration = Duration::from_secs(3);
 
 /// After any other key (the Enter that sends something, a shortcut), nobody has seen yet what
 /// came of it: a key within this was pressed for what was there before.
 const KEY_PAUSE: Duration = Duration::from_millis(400);
 
-/// Said when the first of what was typed goes nowhere, and nothing else is said already.
-pub(super) const TYPED_FOR_BEFORE: &str =
-    "The screen changed while you typed: pause a moment, then go on";
+/// A word that comes within this was begun before that: nobody sees a new place, and has a word
+/// whole there, in less.
+const WORD_TAKES: Duration = Duration::from_secs(1);
+
+/// Said when the first of what was typed goes nowhere, and nothing else is said already. Short
+/// enough for a phone's width.
+pub(super) const TYPED_FOR_BEFORE: &str = "Screen changed: pause, then type on";
 
 /// Where a key goes.
 #[derive(Clone, PartialEq, Eq)]
@@ -67,21 +75,43 @@ impl Place {
             } == *self
     }
 
-    /// Nothing was being typed: the last key was for a button (`text` is no), in a window that
-    /// had no field or was busy. It has closed with the answer, say in the room that was asked
-    /// for with that key, and new text may begin there at once.
-    fn text_begins_in(&self, now: &Self, text: bool) -> bool {
-        !text && self.window.is_some() && self.field.is_none() && now.window.is_none()
+    /// Nothing was being typed: the last key was for a button (`typed` is nothing), in a window
+    /// that had no field or was busy. It has closed with the answer, say in the room that was
+    /// asked for with that key, and new text may begin there at once.
+    fn text_begins_in(&self, now: &Self, typed: Typed) -> bool {
+        typed == Typed::Nothing
+            && self.window.is_some()
+            && self.field.is_none()
+            && now.window.is_none()
+    }
+}
+
+/// How the last input typed text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Typed {
+    /// It was a key that does something.
+    Nothing,
+    Letters,
+    Words,
+}
+
+impl Typed {
+    /// Who types this way goes on within this.
+    fn pause(self) -> Duration {
+        match self {
+            Self::Nothing => KEY_PAUSE,
+            Self::Letters => TEXT_PAUSE,
+            Self::Words => WORD_PAUSE,
+        }
     }
 }
 
 /// Where the user's last input left the keys, and what it was.
 pub(super) struct KeysWent {
     to: Place,
-    /// The app has moved them since, by itself.
-    moved: bool,
-    /// Text, rather than a key that does something.
-    text: bool,
+    /// The app has moved them since, by itself: when it last did.
+    moved: Option<Instant>,
+    typed: Typed,
     /// Keys go nowhere since, and the user was told.
     told: bool,
 }
@@ -91,7 +121,7 @@ impl std::fmt::Debug for KeysWent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("KeysWent")
             .field("in_a_window", &self.to.window.is_some())
-            .field("text", &self.text)
+            .field("typed", &self.typed)
             .field("told", &self.told)
             .finish()
     }
@@ -102,12 +132,24 @@ impl std::fmt::Debug for KeysWent {
 pub(super) enum Input {
     /// Text for the place where the keys go.
     Text,
+    /// Several characters of it at once, as from an on-screen keyboard: begun a while ago.
+    Words,
     /// Another key for it: Enter, a shortcut.
     Key,
     /// A click: the user looked.
     Click,
     /// Nothing the user does with the place (a size, the pointer passing by).
     Other,
+}
+
+impl Input {
+    fn typed(self) -> Typed {
+        match self {
+            Self::Text => Typed::Letters,
+            Self::Words => Typed::Words,
+            Self::Key | Self::Click | Self::Other => Typed::Nothing,
+        }
+    }
 }
 
 impl App {
@@ -161,6 +203,7 @@ impl App {
             InputEvent::Paste(_) | InputEvent::Shell(ShellCommand::Paste) => Input::Text,
             // (The caret moved, or the field shows what the app put there.)
             InputEvent::Edit { text, .. } if self.active_text_matches(text) => Input::Other,
+            InputEvent::Edit { text, .. } if self.brings_several_characters(text) => Input::Words,
             InputEvent::Edit { .. } => Input::Text,
             // What sends or presses a button, as Enter does: an on-screen keyboard's Enter
             // comes this way.
@@ -192,23 +235,34 @@ impl App {
     }
 
     /// Whether `input` was meant for another place than the one it would go to: the app moved
-    /// the keys since the last one, and the user is still typing.
+    /// the keys since the last one, and the user is still typing, or had begun this one before.
     pub(super) fn meant_for_before(&self, input: Input) -> bool {
-        if !matches!(input, Input::Text | Input::Key) {
+        if !matches!(input, Input::Text | Input::Words | Input::Key) {
             return false;
         }
-        let Some(went) = self.keys_went.as_ref().filter(|went| went.moved) else {
+        let Some(went) = &self.keys_went else {
+            return false;
+        };
+        let Some(moved) = went.moved else {
             return false;
         };
         let place = self.keys_place();
-        let pause = if went.text { TEXT_PAUSE } else { KEY_PAUSE };
         let typing = self
             .verify
             .last_key
-            .is_some_and(|last| last.elapsed() < pause);
-        typing
+            .is_some_and(|last| last.elapsed() < went.typed.pause());
+        // The pause since the last input may have been over as the app moved the keys: a word
+        // was on its way then, or the next letter of somebody who types slowly, or what sends
+        // the text. (Where nothing was typed, a window that opens has a guard of its own.)
+        let on_its_way = match (went.typed, input.typed()) {
+            (Typed::Nothing, Typed::Nothing) => Duration::ZERO,
+            (Typed::Nothing, Typed::Letters) => KEY_PAUSE,
+            (Typed::Nothing, Typed::Words) => WORD_TAKES,
+            (Typed::Letters | Typed::Words, typed) => typed.pause(),
+        };
+        (typing || moved.elapsed() < on_its_way)
             && !went.to.goes_on_in(&place)
-            && !(input == Input::Text && went.to.text_begins_in(&place, went.text))
+            && !(input != Input::Key && went.to.text_begins_in(&place, went.typed))
     }
 
     /// Whether `input` is to go nowhere, because it was [meant for before](Self::meant_for_before).
@@ -221,8 +275,8 @@ impl App {
         };
         // For what is typed, the pause counts from this one on. No other key makes it longer: a
         // held arrow or Esc after Esc counts again as soon as it is over.
-        if input == Input::Text {
-            went.text = true;
+        if input != Input::Key {
+            went.typed = input.typed();
             self.verify.last_key = Some(Instant::now());
         }
         if !std::mem::replace(&mut went.told, true) && self.toast.is_none() {
@@ -236,26 +290,34 @@ impl App {
     /// where the user put them.
     pub(super) fn note_keys_went(&mut self, input: Input, before: &Place) {
         let to = self.keys_place();
-        let (text, moved) = self
+        let (typed, moved) = self
             .keys_went
             .as_ref()
-            .map_or((false, false), |went| (went.text, went.moved));
-        let text = match input {
-            Input::Text | Input::Key => {
+            .map_or((Typed::Nothing, false), |went| {
+                (went.typed, went.moved.is_some())
+            });
+        let typed = match input {
+            Input::Text | Input::Words | Input::Key => {
                 self.verify.last_key = Some(Instant::now());
                 // A character that is a shortcut where it went is no text.
-                input == Input::Text && before.field.is_some()
+                if before.field.is_some() {
+                    input.typed()
+                } else {
+                    Typed::Nothing
+                }
             }
-            Input::Click => text,
+            // On a button, or to another place: what was being typed is done with.
+            Input::Click if to != *before => Typed::Nothing,
+            Input::Click => typed,
             // It does not say that the user has seen where the app moved the keys: a page may
             // give the message box the focus that the messages had behind a window.
             Input::Other if moved || to == *before => return,
-            Input::Other => text,
+            Input::Other => typed,
         };
         self.keys_went = Some(KeysWent {
             to,
-            moved: false,
-            text,
+            moved: None,
+            typed,
             told: false,
         });
     }
@@ -263,18 +325,13 @@ impl App {
     /// Does `what`, which the user has not asked for just now (an event of the worker, or its
     /// end, or the clock): when it moves the keys, [`Self::drops_typed`] knows.
     pub(super) fn by_itself<T>(&mut self, what: impl FnOnce(&mut Self) -> T) -> T {
-        // After a pause as long as the longest it makes no difference.
-        let typing = self.keys_went.is_some()
-            && self
-                .verify
-                .last_key
-                .is_some_and(|last| last.elapsed() < TEXT_PAUSE);
-        let before = typing.then(|| self.keys_place());
+        // However long ago the last input was: the next may be on its way.
+        let before = self.keys_went.is_some().then(|| self.keys_place());
         let done = what(self);
         if before.is_some_and(|before| before != self.keys_place())
             && let Some(went) = &mut self.keys_went
         {
-            went.moved = true;
+            went.moved = Some(Instant::now());
         }
         done
     }
@@ -283,7 +340,17 @@ impl App {
     /// nothing meanwhile.
     #[cfg(test)]
     pub(super) fn after_a_pause(&mut self) {
-        self.verify.last_key = Instant::now().checked_sub(crate::verify::TYPING_PAUSE);
+        self.time_passes(WORD_PAUSE);
+    }
+
+    /// For the tests: the last input, and what the app did with the keys since, was this much
+    /// longer ago.
+    #[cfg(test)]
+    fn time_passes(&mut self, time: Duration) {
+        let moved = self.keys_went.as_mut().and_then(|went| went.moved.as_mut());
+        for at in self.verify.last_key.iter_mut().chain(moved) {
+            *at = at.checked_sub(time).expect("the clock goes back that far");
+        }
     }
 
     /// Wipes what goes nowhere: it may have been a password.
@@ -364,9 +431,24 @@ mod tests {
         }
     }
 
-    /// The last key was pressed this long ago.
+    /// Nothing happens for this long.
     fn after(app: &mut App, pause: Duration) {
-        app.verify.last_key = Instant::now().checked_sub(pause);
+        app.time_passes(pause);
+    }
+
+    /// The text of a shell's own field, as an on-screen keyboard leaves it.
+    fn field_holds(app: &mut App, text: &str) {
+        app.on_event(InputEvent::Edit {
+            text: text.into(),
+            cursor: text.len(),
+        });
+    }
+
+    /// alice is removed from the open room by somebody else, and the next one shows.
+    fn the_room_goes(app: &mut App) {
+        app.on_matrix(MatrixEvent::Rooms(vec![room(CATS, "Cats")]));
+        assert_eq!(app.open_room_id(), Some(CATS));
+        assert!(app.composer.is_empty());
     }
 
     fn room(id: &str, name: &str) -> RoomSummary {
@@ -471,6 +553,123 @@ mod tests {
         after(&mut app, TEXT_PAUSE);
         type_in(&mut app, "hello cats");
         assert_eq!(app.composer.text(), "hello cats");
+    }
+
+    /// A swiped word comes when the finger lifts: between two there is more than a second, and
+    /// the room goes at any time in it.
+    #[test]
+    fn a_swiped_word_does_not_go_on_in_the_room_that_the_app_shows_next() {
+        const GAP: u64 = 1400;
+        for goes in [0, 100, 700, 1109, 1390] {
+            let (mut app, mut commands) = connected();
+            app.set_platform(crate::platform::Platform::Browser);
+            field_holds(&mut app, "Weather");
+            after(&mut app, Duration::from_millis(GAP));
+            field_holds(&mut app, "Weather garden");
+            assert_eq!(app.composer.text(), "Weather garden");
+            after(&mut app, Duration::from_millis(goes));
+            the_room_goes(&mut app);
+            after(&mut app, Duration::from_millis(GAP - goes));
+            for word in [" Summer", " mountain", " letter"] {
+                field_holds(&mut app, word);
+                assert!(app.composer.is_empty(), "{goes} ms: {word}");
+                assert!(app.take_field_stale(), "the page's field is emptied");
+                after(&mut app, Duration::from_millis(GAP));
+            }
+            assert!(app.toast.is_some(), "the user is told");
+            app.on_event(InputEvent::Shell(ShellCommand::SendComposer));
+            assert_eq!(sent(&mut commands), Vec::<String>::new());
+            after(&mut app, WORD_PAUSE);
+            field_holds(&mut app, "Hello cats");
+            assert_eq!(app.composer.text(), "Hello cats");
+        }
+    }
+
+    /// The word was begun after a long pause, just before the room went.
+    #[test]
+    fn a_word_on_its_way_as_the_room_goes_is_for_the_room_before() {
+        let (mut app, _commands) = connected();
+        app.set_platform(crate::platform::Platform::Browser);
+        field_holds(&mut app, "Weather garden");
+        after(&mut app, Duration::from_secs(60));
+        the_room_goes(&mut app);
+        after(&mut app, Duration::from_millis(1500));
+        field_holds(&mut app, "Summer");
+        assert!(app.composer.is_empty(), "{:?}", app.composer.text());
+        // The same after a message that was sent, where the next one is just begun.
+        let (mut app, _commands) = connected();
+        app.set_platform(crate::platform::Platform::Browser);
+        field_holds(&mut app, "Weather garden");
+        app.on_event(InputEvent::Shell(ShellCommand::SendComposer));
+        after(&mut app, Duration::from_millis(1200));
+        the_room_goes(&mut app);
+        after(&mut app, Duration::from_millis(200));
+        field_holds(&mut app, "Summer");
+        assert!(app.composer.is_empty(), "{:?}", app.composer.text());
+    }
+
+    #[test]
+    fn the_note_is_whole_at_phone_width() {
+        for platform in [
+            crate::platform::Platform::Browser,
+            crate::platform::Platform::Terminal,
+        ] {
+            let (mut app, _commands) = connected();
+            app.set_platform(platform);
+            type_in(&mut app, "see you at ");
+            the_room_goes(&mut app);
+            type_in(&mut app, "e");
+            let mut terminal = Terminal::new(TestBackend::new(41, 30)).unwrap();
+            terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
+            let screen = format!("{}", terminal.backend());
+            assert!(screen.contains(TYPED_FOR_BEFORE), "{screen}");
+        }
+    }
+
+    /// Somebody who looks for each letter, more than a second long.
+    #[test]
+    fn a_slow_typist_does_not_go_on_in_the_room_that_the_app_shows_next() {
+        const GAP: u64 = 1600;
+        for goes in [0, 400, 1200, 1590] {
+            let (mut app, _commands) = connected();
+            type_in(&mut app, "se");
+            after(&mut app, Duration::from_millis(goes));
+            the_room_goes(&mut app);
+            after(&mut app, Duration::from_millis(GAP - goes));
+            for _ in 0..3 {
+                type_in(&mut app, "e");
+                assert!(app.composer.is_empty(), "{goes} ms");
+                after(&mut app, Duration::from_millis(GAP));
+            }
+            after(&mut app, TEXT_PAUSE);
+            type_in(&mut app, "hello");
+            assert_eq!(app.composer.text(), "hello");
+        }
+    }
+
+    /// A room that was asked for with a click opens later, by itself: the user sees it, and a
+    /// word there counts.
+    #[test]
+    fn a_word_goes_into_the_room_that_was_asked_for_with_a_click() {
+        let (mut app, mut commands) = connected();
+        app.set_platform(crate::platform::Platform::Browser);
+        app.perform(Action::Manage(crate::manage::Click::Stage(
+            crate::manage::Stage::Direct,
+        )));
+        field_holds(&mut app, "@bob:example.org");
+        let before = app.keys_place();
+        app.on_event(InputEvent::Shell(ShellCommand::Submit));
+        assert_eq!(sent(&mut commands).len(), 1);
+        app.note_keys_went(Input::Click, &before);
+        after(&mut app, Duration::from_millis(500));
+        app.on_matrix(MatrixEvent::Manage(ManageEvent::Opened {
+            request: app.manage.requests_for_test(),
+            result: Ok(CATS.into()),
+        }));
+        assert_eq!(app.open_room_id(), Some(CATS));
+        field_holds(&mut app, "Hello");
+        assert_eq!(app.composer.text(), "Hello");
+        assert!(app.toast.is_none(), "nothing was held back");
     }
 
     #[test]
@@ -755,13 +954,16 @@ mod tests {
             app.on_matrix(MatrixEvent::Manage(ManageEvent::Gone {
                 room_id: RATS.into(),
             }));
-            let held_back = |app: &App| app.keys_went.as_ref().is_some_and(|went| went.moved);
-            // One every 100 ms.
+            let held_back = |app: &App| {
+                app.keys_went
+                    .as_ref()
+                    .is_some_and(|went| went.moved.is_some())
+            };
+            // Ten in the time of one pause.
             for _ in 0..10 {
                 press(&mut app, code, KeyModifiers::NONE);
                 assert!(held_back(&app), "{code:?}");
-                let last = app.verify.last_key.expect("a key was pressed");
-                app.verify.last_key = last.checked_sub(TEXT_PAUSE / 10);
+                after(&mut app, TEXT_PAUSE / 10);
             }
             press(&mut app, code, KeyModifiers::NONE);
             assert!(!held_back(&app), "{code:?} is still held back");
@@ -909,7 +1111,7 @@ mod tests {
         let (mut app, _commands) = connected();
         type_in(&mut app, "x");
         let debug = format!("{:?}", app.keys_went);
-        assert!(debug.contains("text: true"), "{debug}");
+        assert!(debug.contains("typed: Letters"), "{debug}");
         assert!(
             !debug.contains("rats") && !debug.contains("Rats"),
             "{debug}"
