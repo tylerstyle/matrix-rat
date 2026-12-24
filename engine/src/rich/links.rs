@@ -152,14 +152,44 @@ enum LinkPos {
     },
 }
 
+impl LinkPos {
+    fn same_line(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Line { line: a, .. }, Self::Line { line: b, .. }) => a == b,
+            (
+                Self::TableCell {
+                    table: t1,
+                    row: r1,
+                    cell: c1,
+                    line: l1,
+                    ..
+                },
+                Self::TableCell {
+                    table: t2,
+                    row: r2,
+                    cell: c2,
+                    line: l2,
+                    ..
+                },
+            ) => (t1, r1, c1, l1) == (t2, r2, c2, l2),
+            _ => false,
+        }
+    }
+}
+
+struct LinkLine {
+    /// Combined visible text of this link on this line.
+    text: String,
+    /// True if any segment of this link on this line sits inside a spoiler.
+    spoiler: bool,
+    /// Position of the last segment belonging to this link on this line.
+    last: LinkPos,
+}
+
 #[derive(Default)]
 struct LinkUse {
-    /// Combined visible text across all segments belonging to this link.
-    text: String,
-    /// True if any segment of this link sits inside a spoiler.
-    spoiler: bool,
-    /// Position of the last segment belonging to this link.
-    last: Option<LinkPos>,
+    /// Lines touched by this link, in document order.
+    lines: Vec<LinkLine>,
 }
 
 enum LinkTarget {
@@ -438,21 +468,27 @@ pub(super) fn annotate_mismatched(
 
     let mut insertions: Vec<(LinkPos, usize, String, bool)> = Vec::new();
     for (link_idx, (href, usage)) in rich.links.iter().zip(uses.iter()).enumerate() {
-        let Some(pos) = usage.last else {
+        if usage.lines.is_empty() {
             continue;
-        };
+        }
         let target = LinkTarget::parse(href);
-        let claimed = extract_claimed(&usage.text);
-        let mismatch = claimed.iter().find(|item| !target.matches(item));
-        let label = if let Some(item) = mismatch {
-            Some(target.mismatch_label(Some(item)))
-        } else if target.always_annotate() {
-            Some(target.mismatch_label(None))
-        } else {
-            None
-        };
-        if let Some(label) = label {
-            insertions.push((pos, link_idx, label, usage.spoiler));
+        let chosen = usage.lines.iter().find_map(|entry| {
+            let claimed = extract_claimed(&entry.text);
+            let mismatch = claimed.into_iter().find(|item| !target.matches(item))?;
+            Some((entry, target.mismatch_label(Some(&mismatch))))
+        });
+        let chosen = chosen.or_else(|| {
+            target.always_annotate().then(|| {
+                let first = usage
+                    .lines
+                    .iter()
+                    .find(|entry| !entry.text.trim().is_empty())
+                    .unwrap_or(&usage.lines[0]);
+                (first, target.mismatch_label(None))
+            })
+        });
+        if let Some((entry, label)) = chosen {
+            insertions.push((entry.last, link_idx, label, entry.spoiler));
         }
     }
 
@@ -562,12 +598,25 @@ fn collect_line_uses(line: &[Segment], uses: &mut [LinkUse], make_pos: impl Fn(u
         if let Some(link_idx) = segment.format.link
             && let Some(usage) = uses.get_mut(link_idx)
         {
-            if !usage.text.is_empty() && prev_link != Some(link_idx) {
-                usage.text.push(' ');
+            let pos = make_pos(seg_idx);
+            if let Some(current) = usage
+                .lines
+                .last_mut()
+                .filter(|entry| entry.last.same_line(pos))
+            {
+                if !current.text.is_empty() && prev_link != Some(link_idx) {
+                    current.text.push(' ');
+                }
+                current.text.push_str(&segment.text);
+                current.spoiler |= segment.format.spoiler;
+                current.last = pos;
+            } else {
+                usage.lines.push(LinkLine {
+                    text: segment.text.clone(),
+                    spoiler: segment.format.spoiler,
+                    last: pos,
+                });
             }
-            usage.text.push_str(&segment.text);
-            usage.spoiler |= segment.format.spoiler;
-            usage.last = Some(make_pos(seg_idx));
         }
         prev_link = segment.format.link;
     }
@@ -585,6 +634,7 @@ fn extract_claimed(text: &str) -> Vec<Claimed> {
     let cleaned: String = text
         .chars()
         .filter(|&c| !is_invisible_link_char(c))
+        .map(normalize_link_char)
         .collect();
     let mut out = Vec::new();
     for raw in cleaned.split_whitespace() {
@@ -594,13 +644,106 @@ fn extract_claimed(text: &str) -> Vec<Claimed> {
         }
         if let Some(item) = parse_token(tok) {
             out.push(item);
-        } else if let Some(embedded) = find_embedded_scheme(tok)
-            && let Some(item) = parse_explicit_scheme(embedded)
-        {
-            out.push(item);
+            continue;
+        }
+        for piece in tok.split(['|', ',', ';', '\u{ff0c}', '\u{ff1b}', '\u{ff5c}']) {
+            let piece = trim_token_wrappers(piece);
+            if piece.is_empty() {
+                continue;
+            }
+            if let Some(item) = parse_token(piece) {
+                out.push(item);
+                continue;
+            }
+            for sub in split_colon_pieces(piece) {
+                let sub = trim_token_wrappers(sub);
+                if sub.is_empty() {
+                    continue;
+                }
+                if let Some(item) = parse_token(sub) {
+                    out.push(item);
+                } else if let Some(embedded) = find_embedded_scheme(sub)
+                    && let Some(item) = parse_explicit_scheme(embedded)
+                {
+                    out.push(item);
+                }
+            }
         }
     }
     out
+}
+
+/// Splits `piece` at `:` separators outside `[...]` brackets that are neither followed by
+/// `//` (URL scheme) nor by a port (`digits` until end, `/`, `?`, or `#`). Stops splitting
+/// once the remaining tail parses directly as a token, starts with a Matrix sigil (`@`, `#`,
+/// `!`, `$`), or starts with a colon-delimited URI scheme (`mailto:`, `matrix:`, `geo:`).
+fn split_colon_pieces(mut rest: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    loop {
+        let trimmed = trim_token_wrappers(rest);
+        if trimmed.is_empty() {
+            break;
+        }
+        if trimmed.starts_with(['@', '#', '!', '$'])
+            || starts_with_ignore_ascii_case(trimmed, "mailto:")
+            || starts_with_ignore_ascii_case(trimmed, "matrix:")
+            || starts_with_ignore_ascii_case(trimmed, "geo:")
+            || parse_token(trimmed).is_some()
+        {
+            out.push(trimmed);
+            break;
+        }
+        let mut depth = 0usize;
+        let mut split_at = None;
+        for (idx, b) in trimmed.bytes().enumerate() {
+            match b {
+                b'[' => depth += 1,
+                b']' => depth = depth.saturating_sub(1),
+                b':' if depth == 0 => {
+                    let after = &trimmed[idx + 1..];
+                    if !after.starts_with("//") && !is_port_prefix(after) {
+                        split_at = Some(idx);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        match split_at {
+            Some(idx) => {
+                out.push(&trimmed[..idx]);
+                rest = &trimmed[idx + 1..];
+            }
+            None => {
+                out.push(trimmed);
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn is_port_prefix(after: &str) -> bool {
+    let digits_end = after
+        .bytes()
+        .position(|b| !b.is_ascii_digit())
+        .unwrap_or(after.len());
+    if digits_end == 0 {
+        return false;
+    }
+    matches!(
+        after.as_bytes().get(digits_end),
+        None | Some(b'/' | b'?' | b'#')
+    )
+}
+
+fn normalize_link_char(c: char) -> char {
+    match c {
+        '\u{2024}' | '\u{fe52}' | '\u{3002}' | '\u{ff0e}' | '\u{ff61}' => '.',
+        '\u{ff1a}' | '\u{fe55}' | '\u{a789}' | '\u{2236}' => ':',
+        '\u{2215}' | '\u{2044}' | '\u{ff0f}' | '\u{29f8}' => '/',
+        _ => c,
+    }
 }
 
 fn parse_token(tok: &str) -> Option<Claimed> {
@@ -705,8 +848,7 @@ fn parse_bare_host(tok: &str) -> Option<Claimed> {
     };
     if authority.is_empty()
         || authority.contains(['@', '\\'])
-        || (!authority.starts_with('[')
-            && !authority.contains(['.', '\u{3002}', '\u{ff0e}', '\u{ff61}']))
+        || (authority.is_ascii() && !authority.starts_with('[') && !authority.contains('.'))
     {
         return None;
     }
@@ -731,10 +873,7 @@ fn parse_bare_host(tok: &str) -> Option<Claimed> {
     } else {
         (authority, None)
     };
-    if host_raw.is_empty()
-        || host_raw.starts_with(['.', '\u{3002}', '\u{ff0e}', '\u{ff61}'])
-        || host_raw.ends_with(['.', '\u{3002}', '\u{ff0e}', '\u{ff61}'])
-    {
+    if host_raw.is_empty() {
         return None;
     }
     let url = Url::parse(&format!("https://{authority}")).ok()?;
@@ -768,6 +907,9 @@ fn parse_bare_host(tok: &str) -> Option<Claimed> {
             has_userinfo: false,
         }),
         Host::Domain(domain) => {
+            if domain.starts_with('.') {
+                return None;
+            }
             let host = domain.trim_end_matches('.');
             if !valid_domain_labels(host) {
                 return None;
@@ -1171,12 +1313,103 @@ mod tests {
             )),
             ["https\u{200b}://bank\u{200b}.com (other.example)"]
         );
-        // Punctuation glued directly before a scheme is still inspected.
+        // Look-alike dots, colons, slashes, and glued punctuation/words are still inspected.
         assert_eq!(
             line_texts(&from_html(
                 r#"<a href="https://other.example">URL:https://bank.example</a>"#
             )),
             ["URL:https://bank.example (other.example)"]
+        );
+        assert_eq!(
+            line_texts(&from_html(
+                "<a href=\"https://other.example\">bank\u{2024}com</a>"
+            )),
+            ["bank\u{2024}com (other.example)"]
+        );
+        assert_eq!(
+            line_texts(&from_html(
+                "<a href=\"https://other.example\">bank\u{fe52}com</a>"
+            )),
+            ["bank\u{fe52}com (other.example)"]
+        );
+        assert_eq!(
+            line_texts(&from_html(
+                "<a href=\"https://other.example\">https://bank\u{2024}com</a>"
+            )),
+            ["https://bank\u{2024}com (other.example)"]
+        );
+        assert_eq!(
+            line_texts(&from_html(
+                "<a href=\"https://other.example\">https\u{ff1a}//bank.com</a>"
+            )),
+            ["https\u{ff1a}//bank.com (other.example)"]
+        );
+        assert_eq!(
+            line_texts(&from_html(
+                "<a href=\"https://other.example\">https:\u{2215}\u{2215}bank.com</a>"
+            )),
+            ["https:\u{2215}\u{2215}bank.com (other.example)"]
+        );
+        assert_eq!(
+            line_texts(&from_html(
+                "<a href=\"https://other.example\">https:\u{2044}\u{2044}bank.com</a>"
+            )),
+            ["https:\u{2044}\u{2044}bank.com (other.example)"]
+        );
+        assert_eq!(
+            line_texts(&from_html(
+                r#"<a href="https://other.example">Login:bank.com</a>"#
+            )),
+            ["Login:bank.com (other.example)"]
+        );
+        assert_eq!(
+            line_texts(&from_html(
+                r#"<a href="https://other.example">Login|bank.com</a>"#
+            )),
+            ["Login|bank.com (other.example)"]
+        );
+        assert_eq!(
+            line_texts(&from_html(
+                r#"<a href="https://other.example">bank.com,other.example</a>"#
+            )),
+            ["bank.com,other.example (other.example)"]
+        );
+        assert_eq!(
+            line_texts(&from_html(
+                r#"<a href="https://other.example">note;bank.com</a>"#
+            )),
+            ["note;bank.com (other.example)"]
+        );
+        assert_eq!(
+            line_texts(&from_html(
+                r#"<a href="https://other.example">Site:bank.com:8443/login</a>"#
+            )),
+            ["Site:bank.com:8443/login (other.example)"]
+        );
+        assert_eq!(
+            line_texts(&from_html(
+                r#"<a href="https://bank.com/login">Site:bank.com:8443/login</a>"#
+            )),
+            ["Site:bank.com:8443/login (bank.com:443)"]
+        );
+        // Matching glued label, fraction slash in prose, or Matrix ID stays unannotated.
+        assert_eq!(
+            line_texts(&from_html(
+                "<a href=\"https://other.example\">1\u{2044}2 off</a>"
+            )),
+            ["1\u{2044}2 off"]
+        );
+        assert_eq!(
+            line_texts(&from_html(
+                r#"<a href="https://bank.com/login">Login:bank.com</a>"#
+            )),
+            ["Login:bank.com"]
+        );
+        assert_eq!(
+            line_texts(&from_html(
+                r#"<a href="https://matrix.to/#/@alice:example.org">DM:@alice:example.org</a>"#
+            )),
+            ["DM:@alice:example.org"]
         );
         // Bare domain with slash or port catches non-default TLDs and IPs too.
         assert_eq!(
@@ -1429,12 +1662,37 @@ mod tests {
             )),
             ["https://bank.example (other.example)"]
         );
-        // Multi-line link spanning <br> annotates after its last piece.
+        // Multi-line link places the note on the line holding the first mismatching address.
         assert_eq!(
             line_texts(&from_html(
                 r#"<a href="https://other.example">https://bank.example<br>click here</a>"#
             )),
-            ["https://bank.example", "click here (other.example)"]
+            ["https://bank.example (other.example)", "click here"]
+        );
+        assert_eq!(
+            line_texts(&from_html(
+                r#"<a href="https://other.example">https://bank.com<br><br><br><br><br><br>x</a>"#
+            )),
+            ["https://bank.com (other.example)", "", "", "", "", "", "x"]
+        );
+        assert_eq!(
+            line_texts(&from_html(
+                r#"<a href="https://other.example"><p>https://bank.com</p><p>more</p><p>end</p></a>"#
+            )),
+            ["https://bank.com (other.example)", "", "more", "", "end"]
+        );
+        assert_eq!(
+            line_texts(&from_html(
+                r#"<a href="https://other.example">click here<br>https://bank.example<br>end</a>"#
+            )),
+            ["click here", "https://bank.example (other.example)", "end"]
+        );
+        // Multi-line link with embedded userinfo and plain prose annotates its first line.
+        assert_eq!(
+            line_texts(&from_html(
+                r#"<a href="https://bank.example@other.example/login">open<br>more<br>end</a>"#
+            )),
+            ["open (other.example)", "more", "end"]
         );
         // Unclosed <a> still gets annotated at the end of the message.
         assert_eq!(
@@ -1467,15 +1725,20 @@ mod tests {
         assert!(note.format.muted);
         assert_eq!(note.format.link, None);
 
-        // Link inside a table cell is annotated and stays within MAX_TABLE_CELL_BYTES.
+        // Link inside a table cell is annotated on the line holding the address and stays
+        // within MAX_TABLE_CELL_BYTES.
         let table = from_html(
-            r#"<table><tr><td><a href="https://other.example">https://bank.example</a></td></tr></table>"#,
+            r#"<table><tr><td><a href="https://other.example">https://bank.example<br>click here</a></td></tr></table>"#,
         );
-        let cell_text: String = table.tables[0].rows[0].cells[0].lines[0]
+        let cell_lines: Vec<String> = table.tables[0].rows[0].cells[0]
+            .lines
             .iter()
-            .map(|s| s.text.as_str())
+            .map(|line| line.iter().map(|s| s.text.as_str()).collect())
             .collect();
-        assert_eq!(cell_text, "https://bank.example (other.example)");
+        assert_eq!(
+            cell_lines,
+            ["https://bank.example (other.example)", "click here"]
+        );
 
         let huge_path = "a".repeat(MAX_TABLE_CELL_BYTES);
         let full_table = from_html(&format!(
