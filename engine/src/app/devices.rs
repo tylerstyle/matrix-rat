@@ -1775,6 +1775,140 @@ pub(super) mod tests {
         }
     }
 
+    /// Found on a phone held sideways: the window had three rows, all for the buttons, and
+    /// "Sign out" was for a session nobody saw.
+    #[test]
+    fn however_short_the_window_the_selected_session_is_in_it() {
+        let mut shortest = usize::MAX;
+        for columns in [24, 30, 36, 41, 60, 80, 110] {
+            for addresses in [false, true] {
+                let (mut app, _, _commands) = with_sessions();
+                app.set_platform(crate::platform::Platform::Browser);
+                app.set_key_bar(true);
+                app.devices.grant_support = Some(crate::matrix::GrantSupport::NeedsBrowserLogin);
+                let mut tall = Terminal::new(TestBackend::new(columns, 60)).unwrap();
+                if addresses {
+                    app.on_event(key(KeyCode::Char('a')));
+                }
+                for (choose, chosen) in [(KeyCode::End, "› OLDDEVICE"), (KeyCode::Home, "› m")]
+                {
+                    app.on_event(key(choose));
+                    find(&screen(&mut app, &mut tall), chosen);
+                    // Each time from the tall window, as a phone is turned.
+                    for rows in 6..45 {
+                        let mut short = Terminal::new(TestBackend::new(columns, rows)).unwrap();
+                        let text = screen(&mut app, &mut short);
+                        if !text.contains(" Rename ") {
+                            continue;
+                        }
+                        assert!(
+                            text.contains(chosen),
+                            "{columns}x{rows}: {chosen} not in\n{text}"
+                        );
+                        let window = text
+                            .lines()
+                            .skip_while(|line| !line.contains(" Sessions "))
+                            .position(|line| line.contains(" Rename "))
+                            .unwrap();
+                        shortest = shortest.min(window);
+                        screen(&mut app, &mut tall);
+                    }
+                }
+            }
+        }
+        assert!(shortest <= 3, "no short window was among them: {shortest}");
+    }
+
+    /// The dialogs of the same window: the field and the buttons have the rows, and who is
+    /// signed out is read.
+    #[test]
+    fn however_short_a_dialog_its_field_and_buttons_show() {
+        let mut shortest = usize::MAX;
+        let (mut app, _, mut commands) = with_sessions();
+        app.set_platform(crate::platform::Platform::Browser);
+        app.set_key_bar(true);
+        app.on_event(key(KeyCode::Down));
+        for (stage, title) in [
+            ("rename", " Rename session "),
+            ("sign out", " Sign out a session "),
+            ("password", " Sign out a session "),
+        ] {
+            match stage {
+                "rename" => app.on_event(key(KeyCode::Char('r'))),
+                "sign out" => app.on_event(key(KeyCode::Delete)),
+                _ => {
+                    let request = ask_to_sign_out(&mut app, &mut commands);
+                    app.on_matrix(devices(DevicesEvent::SignedOut {
+                        request,
+                        outcome: SignOutOutcome::NeedsPassword,
+                    }));
+                }
+            }
+            for columns in [36, 41, 60, 80, 110] {
+                for rows in 6..40 {
+                    let mut short = Terminal::new(TestBackend::new(columns, rows)).unwrap();
+                    let text = screen(&mut app, &mut short);
+                    if !text.contains(title) {
+                        continue;
+                    }
+                    let window: Vec<&str> = text
+                        .lines()
+                        .skip_while(|line| !line.contains(title))
+                        .collect();
+                    let field = (stage == "password").then_some("Password");
+                    for whole in ["Element", " Cancel "].into_iter().chain(field) {
+                        assert!(
+                            window.iter().any(|line| line.contains(whole)),
+                            "{stage}, {columns}x{rows}: {whole:?} not in\n{text}"
+                        );
+                    }
+                    let buttons = window.iter().position(|line| line.contains(" Cancel "));
+                    shortest = shortest.min(buttons.unwrap());
+                }
+            }
+            app.on_event(key(KeyCode::Esc));
+        }
+        assert!(shortest <= 3, "no short window was among them: {shortest}");
+    }
+
+    /// In the shortest window two sessions and their buttons have the rows; the button for a
+    /// new session waits for more. An error is read there too.
+    #[test]
+    fn the_shortest_window_has_two_sessions_and_an_error_is_read_in_it() {
+        let (mut app, _, _commands) = with_sessions();
+        app.set_platform(crate::platform::Platform::Browser);
+        app.devices.grant_support = Some(crate::matrix::GrantSupport::NeedsBrowserLogin);
+        let (mut two, mut with_add) = (0, 0);
+        for rows in 6..30 {
+            let mut short = Terminal::new(TestBackend::new(110, rows)).unwrap();
+            let text = screen(&mut app, &mut short);
+            if !text.contains(" Rename ") {
+                continue;
+            }
+            for whole in ["› matrix-rat on laptop", "Element Android", " Sign out "] {
+                assert!(
+                    text.contains(whole),
+                    "{rows} rows: {whole:?} not in\n{text}"
+                );
+            }
+            // The grey button never without its reason.
+            let add = text.contains(" Add a device with a QR code ");
+            assert_eq!(add, text.contains("needs a login by the browser"), "{text}");
+            two += usize::from(!add);
+            with_add += usize::from(add);
+        }
+        assert!(two > 0 && with_add > 0, "{two} without, {with_add} with");
+        app.on_matrix(listed(&app, Err("Could not load the sessions: no".into())));
+        for rows in 6..30 {
+            let mut short = Terminal::new(TestBackend::new(110, rows)).unwrap();
+            let text = screen(&mut app, &mut short);
+            assert!(
+                !text.contains(" Rename ") || text.contains("Could not load the sessions: no"),
+                "{rows} rows:\n{text}"
+            );
+        }
+    }
+
     /// Where the button needs no reason and has the row to itself (cut on the narrowest
     /// screen), nothing is kept free below it for one.
     #[test]
@@ -1909,7 +2043,7 @@ pub(super) mod tests {
         }));
         let text = screen(&mut app, &mut terminal);
         insta::assert_snapshot!("sessions_sign_out_password", text);
-        find(&text, "asks for your account password");
+        find(&text, "(PHONEDEVICE): the server asks for your");
         // No password, nothing sent.
         app.on_event(key(KeyCode::Enter));
         assert!(drain(&mut commands).is_empty());

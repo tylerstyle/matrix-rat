@@ -14,7 +14,7 @@ expression: wide_screen
 "│ Rooms                ││· Back-pagination also survives restarts, which is a big deal for large   │"
 "│ D  design    ╭ Sign out a session ────────────────────────────────────────────────╮rything from  │"
 "│ N  nixos     │                                                                    │              │"
-"│ O  off-topic │ The server asks for your account password to sign out Phone.       │───────────── │"
+"│ O  off-topic │ Sign out Phone: the server asks for your account password.         │───────────── │"
 "│              │                                                                    │              │"
 "│              │ Password     ____________________________________________________  │              │"
 "│              │                                                                    │              │"

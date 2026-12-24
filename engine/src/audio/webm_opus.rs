@@ -1543,7 +1543,11 @@ impl WebmOpusStream {
                 SkipReturn::Segment { .. } | SkipReturn::Cluster { .. } => true,
                 SkipReturn::TopLevel | SkipReturn::Tracks { .. } => false,
             },
-            StreamState::Tracks { .. } => false,
+            // A list of tracks without a length is whole where one of its entries ends, one
+            // with a length only at its own end (the state is `Segment` by then).
+            StreamState::Tracks {
+                tracks_remaining, ..
+            } => tracks_remaining.is_none() && self.buf.is_empty(),
         }
     }
 
