@@ -33,7 +33,9 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 
 use super::filetype;
-use super::proto::{self, Code, LineReader, Msg, Read, Refusal, Request, RoomInfo, Trust, Upload};
+use super::proto::{
+    self, Code, LineReader, Msg, Page, Read, Refusal, Request, RoomInfo, Trust, Upload,
+};
 use super::socket::{self, BindError, SocketFile};
 use crate::config::Config;
 use crate::logsafe;
@@ -106,7 +108,7 @@ impl Default for Limits {
 
 type Reply<T> = oneshot::Sender<Result<T, Refusal>>;
 /// Where the answer to a read goes: the room's id, and its messages.
-type ReadReply = Reply<(String, Vec<Msg>)>;
+type ReadReply = Reply<(String, Page)>;
 /// The same for a reaction: whether it was there before.
 type ReactReply = Reply<(String, bool)>;
 /// The same for a message with a file.
@@ -246,6 +248,8 @@ pub enum News {
     Message(Box<Msg>),
     /// It was there before, and has changed.
     Changed(Box<Msg>),
+    /// Something may be missing before the next message.
+    Gap,
     End(Refusal),
 }
 
@@ -410,11 +414,15 @@ impl Seen {
     /// `true`). A message that was not known but stands before one that was is not
     /// news: it is history that was loaded meanwhile (a `read` that asked for more
     /// than was there), older than what has been told already.
-    fn sift(&mut self, messages: Vec<Msg>) -> Vec<(Msg, bool)> {
+    ///
+    /// Also says whether something may be missing between what was known and these: none
+    /// of them was, so more may have come than the worker tells at once.
+    fn sift(&mut self, messages: Vec<Msg>) -> (Vec<(Msg, bool)>, bool) {
         let newest_known = messages
             .iter()
             .rposition(|message| self.marks.contains_key(&message.event_id));
-        messages
+        let gap = newest_known.is_none() && !self.marks.is_empty() && !messages.is_empty();
+        let news = messages
             .into_iter()
             .enumerate()
             .filter_map(|(at, message)| {
@@ -423,7 +431,8 @@ impl Seen {
                 let news = differs && (known || newest_known.is_none_or(|newest| at > newest));
                 news.then_some((message, known))
             })
-            .collect()
+            .collect();
+        (news, gap)
     }
 }
 
@@ -481,26 +490,31 @@ impl Watch {
         }
     }
 
-    /// Hands `message` to every listener that has room for it, as one that `changed`
-    /// or as new. One that has no room has not been reading for [`Limits::backlog`]
-    /// messages and is dropped: its connection sees the channel close.
+    /// Hands `message` to every listener, as one that `changed` or as new.
     fn tell(&mut self, message: &Msg, changed: bool) {
-        self.listeners.retain(|listener| {
+        self.tell_all(|| {
             let message = Box::new(message.clone());
-            let news = if changed {
+            if changed {
                 News::Changed(message)
             } else {
                 News::Message(message)
-            };
-            match listener.try_send(news) {
+            }
+        });
+    }
+
+    /// Hands what `news` makes to every listener that has room for it. One that has no
+    /// room has not been reading for [`Limits::backlog`] messages and is dropped: its
+    /// connection sees the channel close.
+    fn tell_all(&mut self, news: impl Fn() -> News) {
+        self.listeners
+            .retain(|listener| match listener.try_send(news()) {
                 Ok(()) => true,
                 Err(mpsc::error::TrySendError::Full(_)) => {
                     tracing::warn!("agent: a listener that did not keep up was dropped");
                     false
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => false,
-            }
-        });
+            });
     }
 
     fn end(self, refusal: &Refusal) {
@@ -947,7 +961,7 @@ impl Hub {
                 if let Some((room_id, reply)) = self.reads.remove(&request) {
                     let _ = reply.send(
                         result
-                            .map(|messages| (room_id, messages))
+                            .map(|page| (room_id, page))
                             .map_err(|reason| Refusal::failed(&reason)),
                     );
                 }
@@ -959,13 +973,16 @@ impl Hub {
                     return;
                 };
                 watch.told = true;
-                let news = watch.seen.sift(messages);
+                let (news, gap) = watch.seen.sift(messages);
                 if !watch.baseline {
                     // What was there before anyone listened is not news.
                     if caught_up {
                         watch.begin(&room_id, backlog);
                     }
                     return;
+                }
+                if gap {
+                    watch.tell_all(|| News::Gap);
                 }
                 for (message, changed) in &news {
                     watch.tell(message, *changed);
@@ -1258,10 +1275,10 @@ impl Hub {
 
     /// The id of the joined room that `room` names. The id of a joined room always
     /// means that room, whatever other rooms are called: nobody can take an id away
-    /// by naming a room after it. Otherwise it is the room whose exact name or main
-    /// address this is; if that fits several rooms (two of the same name, or one
-    /// named like the address of another), it is refused, and the refusal says
-    /// nothing about them.
+    /// by naming a room after it. In the same way, what has the form of an address
+    /// (`#name:server`) is only ever the main address of a room, also when a room is
+    /// named like that. Anything else (`#general` too) is the exact name of a room. If
+    /// that fits several rooms, it is refused, and the refusal says nothing about them.
     fn resolve(&self, room: &str) -> Result<String, Refusal> {
         let wanted = room.trim();
         let rooms = || self.rooms.iter().flatten();
@@ -1276,8 +1293,14 @@ impl Hub {
                 "no joined room has that id, name or address",
             ));
         }
-        let mut fitting = rooms()
-            .filter(|known| known.info.name == wanted || known.alias.as_deref() == Some(wanted));
+        let address = matrix_sdk::ruma::RoomAliasId::parse(wanted).is_ok();
+        let mut fitting = rooms().filter(|known| {
+            if address {
+                known.alias.as_deref() == Some(wanted)
+            } else {
+                known.info.name == wanted
+            }
+        });
         match (fitting.next(), fitting.next()) {
             (Some(known), None) => Ok(known.info.id.clone()),
             (Some(_), Some(_)) => Err(Refusal::new(
@@ -1409,7 +1432,7 @@ impl HubHandle {
             .await
     }
 
-    pub async fn read(&self, room: String, limit: usize) -> Result<(String, Vec<Msg>), Refusal> {
+    pub async fn read(&self, room: String, limit: usize) -> Result<(String, Page), Refusal> {
         let wait = self.limits.ready + self.limits.answer;
         self.ask(wait, |reply| HubRequest::Read { room, limit, reply })
             .await
@@ -1442,7 +1465,7 @@ impl HubHandle {
         room: String,
         before: String,
         limit: usize,
-    ) -> Result<(String, Vec<Msg>), Refusal> {
+    ) -> Result<(String, Page), Refusal> {
         let wait = self.limits.ready + self.limits.answer;
         self.ask(wait, |reply| HubRequest::Page {
             room,
@@ -1643,7 +1666,7 @@ where
                 Err(refusal) => refuse(&mut writer, &refusal, &limits).await,
             },
             Ok(Request::Read { room, limit }) => match hub.read(room, limit).await {
-                Ok((room_id, messages)) => tell(&mut writer, &room_id, &messages, &limits).await,
+                Ok((room_id, page)) => tell(&mut writer, &room_id, &page, &limits).await,
                 Err(refusal) => refuse(&mut writer, &refusal, &limits).await,
             },
             Ok(Request::Listen { room }) => match hub.listen(room).await {
@@ -1667,7 +1690,7 @@ where
                 before,
                 limit,
             }) => match hub.page(room, before, limit).await {
-                Ok((room_id, messages)) => tell(&mut writer, &room_id, &messages, &limits).await,
+                Ok((room_id, page)) => tell(&mut writer, &room_id, &page, &limits).await,
                 Err(refusal) => refuse(&mut writer, &refusal, &limits).await,
             },
             Ok(Request::Edit {
@@ -1719,12 +1742,11 @@ async fn refuse<W: AsyncWrite + Unpin>(writer: &mut W, refusal: &Refusal, limits
 async fn tell<W: AsyncWrite + Unpin>(
     writer: &mut W,
     room_id: &str,
-    messages: &[Msg],
+    page: &Page,
     limits: &Limits,
 ) -> bool {
-    let header = proto::read_line(room_id, messages.len());
-    let mut going = say(writer, &header, limits).await;
-    for message in messages {
+    let mut going = say(writer, &proto::read_line(room_id, page), limits).await;
+    for message in &page.messages {
         going = going && say(writer, &proto::message_line(message), limits).await;
     }
     going
@@ -1952,6 +1974,11 @@ async fn stream<R, W>(
                 }
                 Some(News::Changed(message)) => {
                     if !say(writer, &proto::changed_line(&message), limits).await {
+                        return;
+                    }
+                }
+                Some(News::Gap) => {
+                    if !say(writer, &proto::gap_line(), limits).await {
                         return;
                     }
                 }

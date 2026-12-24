@@ -19,7 +19,7 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use super::filetype;
 use super::keep::{Folder, NotKept};
 use super::proto::{
-    self, Item, LineReader, Msg, Read, Refusal, Request, RoomInfo, Standing, Trust, Upload,
+    self, Item, LineReader, Msg, Page, Read, Refusal, Request, RoomInfo, Standing, Trust, Upload,
 };
 use super::socket;
 use super::take::{self, Folders, Taken};
@@ -235,7 +235,7 @@ impl Conn {
             .into_iter()
             .filter_map(|item| match item {
                 Item::Room(room) => Some(room),
-                Item::Message(_) | Item::Changed(_) | Item::End(_) => None,
+                Item::Message(_) | Item::Changed(_) | Item::Gap | Item::End(_) => None,
             })
             .collect())
     }
@@ -348,21 +348,24 @@ impl Conn {
         room: &str,
         limit: usize,
     ) -> Result<(String, Vec<Msg>), ClientError> {
-        self.messages(&Request::Read {
-            room: room.to_owned(),
-            limit,
-        })
-        .await
+        let (room_id, page) = self
+            .messages(&Request::Read {
+                room: room.to_owned(),
+                limit,
+            })
+            .await?;
+        Ok((room_id, page.messages))
     }
 
-    /// The `limit` messages of `room` that stand before `before`, oldest first, with
-    /// the room's id.
+    /// The `limit` messages of `room` that stand before `before`, with the room's id. They
+    /// say what they said when they were sent, unless the server sends an edit along: one
+    /// that stands behind `before` is not among them. [`Self::look_up`] has it.
     pub async fn page(
         &mut self,
         room: &str,
         before: &str,
         limit: usize,
-    ) -> Result<(String, Vec<Msg>), ClientError> {
+    ) -> Result<(String, Page), ClientError> {
         self.messages(&Request::Page {
             room: room.to_owned(),
             before: before.to_owned(),
@@ -371,7 +374,14 @@ impl Conn {
         .await
     }
 
-    async fn messages(&mut self, request: &Request) -> Result<(String, Vec<Msg>), ClientError> {
+    /// The message `event_id` of `room` as it stands now, with its last edit. Refused if
+    /// that cannot be found out.
+    pub async fn look_up(self, room: &str, event_id: &str) -> Result<Msg, ClientError> {
+        // (The first half of a download, which every `serve` that has pages knows.)
+        Ok(self.offer(room, event_id).await?.message)
+    }
+
+    async fn messages(&mut self, request: &Request) -> Result<(String, Page), ClientError> {
         let header = self.ask(request).await?;
         let room_id = room_of(&header)?;
         let items = self.items(&header, proto::READ_MAX).await?;
@@ -379,10 +389,19 @@ impl Conn {
             .into_iter()
             .filter_map(|item| match item {
                 Item::Message(message) => Some(*message),
-                Item::Changed(_) | Item::Room(_) | Item::End(_) => None,
+                Item::Changed(_) | Item::Gap | Item::Room(_) | Item::End(_) => None,
             })
             .collect();
-        Ok((room_id, messages))
+        let page = Page {
+            messages,
+            start: header.get("start").and_then(Value::as_bool) == Some(true),
+            next: header
+                .get("next")
+                .and_then(Value::as_str)
+                .filter(|next| proto::check_event("next", next).is_ok())
+                .map(str::to_owned),
+        };
+        Ok((room_id, page))
     }
 
     /// Listens to `room`: when this returns, everything that happens in the room
@@ -621,6 +640,18 @@ pub async fn give(
     }
 }
 
+/// What a [`Listener`] is told.
+#[derive(PartialEq, Eq, Debug)]
+pub enum Told {
+    /// New at the room's end (or changed, and `serve` is of a version that does not
+    /// say).
+    New(Msg),
+    /// There before, and told again because it changed.
+    Changed(Msg),
+    /// So much came at once that something may be missing before what is told next.
+    Gap,
+}
+
 /// A room being listened to.
 pub struct Listener {
     conn: Conn,
@@ -636,18 +667,22 @@ impl Listener {
     /// An error is the end of the stream. May be dropped while waiting and called
     /// again.
     pub async fn next(&mut self) -> Result<Msg, ClientError> {
-        self.next_told().await.map(|(message, _)| message)
+        loop {
+            match self.next_told().await? {
+                Told::New(message) | Told::Changed(message) => return Ok(message),
+                Told::Gap => {}
+            }
+        }
     }
 
-    /// [`Self::next`], and whether the message was there before and is told again
-    /// because it changed (`false`: it is new at the room's end, or `serve` is of a
-    /// version that does not say).
-    pub async fn next_told(&mut self) -> Result<(Msg, bool), ClientError> {
+    /// [`Self::next`], with what else there is to know of it.
+    pub async fn next_told(&mut self) -> Result<Told, ClientError> {
         loop {
             let line = self.conn.line(None).await?;
             match proto::parse_item(&line) {
-                Some(Item::Message(message)) => return Ok((*message, false)),
-                Some(Item::Changed(message)) => return Ok((*message, true)),
+                Some(Item::Message(message)) => return Ok(Told::New(*message)),
+                Some(Item::Changed(message)) => return Ok(Told::Changed(*message)),
+                Some(Item::Gap) => return Ok(Told::Gap),
                 Some(Item::End(refusal)) => return Err(ClientError::Refused(refusal)),
                 // A line of a kind a newer `serve` may send.
                 _ => {}
@@ -959,6 +994,7 @@ mod tests {
             edited: false,
             own,
             truncated: false,
+            hidden_characters: false,
             warning: None,
             verified: true,
             untrusted: None,
