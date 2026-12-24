@@ -171,6 +171,8 @@ mod tests {
                 "--keep-open=no",
                 "--save-position-on-quit=no",
                 "--resume-playback=no",
+                "--access-references=no",
+                "--autoload-files=no",
                 "--input-ipc-server=/run/user/1000/matrix-rat/default-audio/ipc-0123.sock",
                 "--speed=1",
                 "/run/user/1000/matrix-rat/default-audio/play-0123.ogg",
@@ -185,6 +187,8 @@ mod tests {
                 "-autoexit",
                 "-loglevel",
                 "quiet",
+                "-protocol_whitelist",
+                "file",
                 "/run/user/1000/matrix-rat/default-audio/play-0123.ogg"
             ]
         );
@@ -254,6 +258,8 @@ mod tests {
             words(&player)[1..],
             [
                 "--volume=60",
+                "--access-references=no",
+                "--autoload-files=no",
                 "--input-ipc-server=/s.sock",
                 "--speed=1",
                 "/tmp/x/play-1.ogg"
@@ -322,6 +328,8 @@ mod tests {
             mpv_override,
             [
                 "--speed=1.25",
+                "--access-references=no",
+                "--autoload-files=no",
                 "--input-ipc-server=/tmp/x/ipc.sock",
                 "--speed=1",
                 "/tmp/x/play-1.ogg"
@@ -338,6 +346,8 @@ mod tests {
             custom_mpv,
             [
                 "--volume=60",
+                "--access-references=no",
+                "--autoload-files=no",
                 "--input-ipc-server=/tmp/x/ipc.sock",
                 "--speed=2",
                 "/tmp/x/play-1.ogg"
@@ -350,14 +360,30 @@ mod tests {
         assert_eq!(sup, SpeedSupport::NextPlay);
         assert_eq!(app_ff1, PlaybackSpeed::X1);
         assert!(!ff_1.iter().any(|a| a == "-af"));
+        assert_eq!(ff_1, ["-protocol_whitelist", "file", "/tmp/x/play-1.ogg"]);
         let (_, ff_125, app_ff125) = args_of("ffplay", PlaybackSpeed::X1_25);
         assert_eq!(app_ff125, PlaybackSpeed::X1_25);
-        assert_eq!(ff_125, ["-af", "atempo=1.25", "/tmp/x/play-1.ogg"]);
+        assert_eq!(
+            ff_125,
+            [
+                "-af",
+                "atempo=1.25",
+                "-protocol_whitelist",
+                "file",
+                "/tmp/x/play-1.ogg"
+            ]
+        );
         let (_, ff_custom_af, app_custom) = args_of("ffplay -af volume=0.5", PlaybackSpeed::X1_5);
         assert_eq!(app_custom, PlaybackSpeed::X1_5);
         assert_eq!(
             ff_custom_af,
-            ["-af", "volume=0.5,atempo=1.5", "/tmp/x/play-1.ogg"]
+            [
+                "-af",
+                "volume=0.5,atempo=1.5",
+                "-protocol_whitelist",
+                "file",
+                "/tmp/x/play-1.ogg"
+            ]
         );
         let (_, ff_two_af, app_two) =
             args_of("ffplay -af volume=0.5 -af highpass=f=80", PlaybackSpeed::X2);
@@ -369,12 +395,17 @@ mod tests {
                 "volume=0.5",
                 "-af",
                 "highpass=f=80,atempo=2.0",
+                "-protocol_whitelist",
+                "file",
                 "/tmp/x/play-1.ogg"
             ]
         );
         let (_, ff_bare_af, app_bare) = args_of("ffplay -af", PlaybackSpeed::X1_5);
         assert_eq!(app_bare, PlaybackSpeed::X1);
-        assert_eq!(ff_bare_af, ["-af", "/tmp/x/play-1.ogg"]);
+        assert_eq!(
+            ff_bare_af,
+            ["-protocol_whitelist", "file", "-af", "/tmp/x/play-1.ogg"]
+        );
         // Auto-found ffplay (remove mpv) gets quiet args + -af atempo=.
         std::fs::remove_file(dir.0.join("mpv")).unwrap();
         let (sup, auto_ff, app_auto) = args_of("auto", PlaybackSpeed::X2);
@@ -389,6 +420,8 @@ mod tests {
                 "quiet",
                 "-af",
                 "atempo=2.0",
+                "-protocol_whitelist",
+                "file",
                 "/tmp/x/play-1.ogg"
             ]
         );
@@ -400,5 +433,94 @@ mod tests {
             assert_eq!(app, PlaybackSpeed::X1, "{name}");
             assert_eq!(args, ["/tmp/x/play-1.ogg"], "{name}");
         }
+    }
+
+    #[test]
+    fn mpv_and_ffplay_disable_external_references_for_auto_and_custom_commands() {
+        use super::super::PlaybackSpeed;
+
+        let dir = Dir::new("ref-args");
+        let file = Path::new("/tmp/x/play-1.ogg");
+        let socket = Path::new("/tmp/x/ipc.sock");
+        dir.file("mpv", "", 0o755);
+        dir.file("ffplay", "", 0o755);
+        let path = dir.0.display().to_string();
+        let args_of = |spec: &str, speed: PlaybackSpeed| -> Vec<String> {
+            choose(spec, os(&path), None)
+                .unwrap()
+                .argv(file, Some(socket), speed)
+                .1
+                .into_iter()
+                .map(|a| a.into_string().unwrap())
+                .collect()
+        };
+
+        // Custom mpv flags attempting to re-enable references are overridden later on argv.
+        let mpv_custom = args_of(
+            "mpv --access-references=yes --autoload-files=yes",
+            PlaybackSpeed::X1,
+        );
+        assert_eq!(
+            mpv_custom,
+            [
+                "--access-references=yes",
+                "--autoload-files=yes",
+                "--access-references=no",
+                "--autoload-files=no",
+                "--input-ipc-server=/tmp/x/ipc.sock",
+                "--speed=1",
+                "/tmp/x/play-1.ogg",
+            ]
+        );
+        let mpv_auto = args_of("auto", PlaybackSpeed::X1);
+        for flag in ["--access-references=no", "--autoload-files=no"] {
+            let pos = mpv_auto.iter().position(|a| a == flag).expect(flag);
+            assert!(pos < mpv_auto.len() - 1, "{flag} must precede file");
+        }
+        assert!(
+            !mpv_auto.iter().any(|a| a.starts_with("--ytdl")),
+            "--ytdl is Lua-conditional in mpv and fatal in builds without Lua"
+        );
+
+        // Custom ffplay with a broader whitelist gets `-protocol_whitelist file` appended
+        // before the file; an exact trailing whitelist is not duplicated.
+        let ff_broader = args_of(
+            "ffplay -protocol_whitelist file,http,https",
+            PlaybackSpeed::X1_5,
+        );
+        assert_eq!(
+            ff_broader,
+            [
+                "-protocol_whitelist",
+                "file,http,https",
+                "-af",
+                "atempo=1.5",
+                "-protocol_whitelist",
+                "file",
+                "/tmp/x/play-1.ogg",
+            ]
+        );
+        let ff_exact = args_of("ffplay -protocol_whitelist file", PlaybackSpeed::X1);
+        assert_eq!(
+            ff_exact,
+            ["-protocol_whitelist", "file", "/tmp/x/play-1.ogg"]
+        );
+        // Trailing bare `-af` after a broader whitelist still places `-protocol_whitelist file`
+        // after the user's whitelist so `file` wins.
+        let ff_broader_bare_af = args_of(
+            "ffplay -protocol_whitelist file,http -af",
+            PlaybackSpeed::X1_5,
+        );
+        assert_eq!(
+            ff_broader_bare_af,
+            [
+                "-protocol_whitelist",
+                "file,http",
+                "-protocol_whitelist",
+                "file",
+                "-af",
+                "/tmp/x/play-1.ogg",
+            ]
+        );
     }
 }
