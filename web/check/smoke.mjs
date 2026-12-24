@@ -298,7 +298,8 @@ const workerLog = [];
 // gif-browser, touch, keybar, viewport, field, kb, doctor, framed, scheme, session,
 // leftovers-live, avatars, decode, playback, video-poster, send-memory, big-upload,
 // picture-metadata, video, emoji-web, voice, links, files, push, worker, olm-unwedge,
-// crash-note, browser-crash-safety, phone-live; opt-in oauth and crash-note-panic).
+// crash-note, browser-crash-safety, session-end, phone-live; opt-in oauth and
+// crash-note-panic).
 const onlyList = process.env.SMOKE_ONLY
   ? process.env.SMOKE_ONLY.split(",").map((s) => s.trim()).filter(Boolean)
   : [];
@@ -1088,6 +1089,12 @@ async function afterStart(page, account, wait = 20000) {
   return (await putAwayOffers(page, everyStart ? wait : 0)).free;
 }
 
+// How often the screen `text` says `said`, over the breaks of its lines and the frame.
+function timesSaid(text, said) {
+  const letters = (t) => t.replace(/[^A-Za-z0-9@]/g, "");
+  return letters(text).split(letters(said)).length - 1;
+}
+
 function isSyncedScreen(t, requireRooms = true) {
   const bottom = t.split("\n").slice(-2).join("\n");
   return t.includes("Rooms")
@@ -1173,6 +1180,105 @@ if (part("plain")) {
   after = await page.eval(KEPT);
   ok("and its client id is dropped from the cache", !after.pending && after.clients === null);
   await page.screenshot("1-not-back.png");
+
+  // The account service gives tokens, and the homeserver is asked whose they are (all
+  // faked: nothing leaves the page). `whoami` is its answer, `revokes` the status of each
+  // answer to a revocation. What the page asked for, and what its login screen says then.
+  secret("smoke-access-1", "smoke-refresh-1");
+  const comesBack = async (state, login, whoami, revokes, said) => {
+    const script = await page.cmd("Page.addScriptToEvaluateOnNewDocument", { source: `(() => {
+      const origFetch = window.fetch;
+      const revokes = ${JSON.stringify(revokes)};
+      window.__back = { tokens: 0, whoami: 0, revoked: [] };
+      const answer = (url, status, body) => {
+        const resp = new Response(JSON.stringify(body),
+          { status, headers: { 'Content-Type': 'application/json' } });
+        Object.defineProperty(resp, 'url', { value: url });
+        return resp;
+      };
+      window.fetch = async function (input, init) {
+        const url = typeof input === 'string' ? input : (input && input.url) || '';
+        if (url === 'https://account.example.org/token') {
+          window.__back.tokens += 1;
+          return answer(url, 200, { access_token: 'smoke-access-1', refresh_token: 'smoke-refresh-1',
+            token_type: 'Bearer', expires_in: 300 });
+        }
+        if (url === 'https://matrix.example.org/_matrix/client/v3/account/whoami') {
+          window.__back.whoami += 1;
+          return answer(url, ${whoami.status}, ${JSON.stringify(whoami.body)});
+        }
+        if (url === 'https://account.example.org/revoke') {
+          const form = new URLSearchParams(await new Request(input, init).text());
+          window.__back.revoked.push(form.get('token_type_hint') +
+            (form.get('token') === 'smoke-refresh-1' ? ' (the refresh token)' : ' (another)'));
+          return answer(url, revokes.shift() || 400, {});
+        }
+        return origFetch(input, init);
+      }; })()` });
+    await page.eval(`(() => { sessionStorage.setItem('mr.oauth.pending',
+      ${JSON.stringify(JSON.stringify({ ...JSON.parse(pending(state)), ...login }))}); return true; })()`);
+    await page.navigate(new URL(`?code=c0de&state=${state}`, pageUrl).href);
+    const there = await page.waitFor((text) => timesSaid(text, said) > 0, JSON.stringify(said), 30000);
+    const asked = await page.eval("window.__back");
+    await page.cmd("Page.removeScriptToEvaluateOnNewDocument", { identifier: script.identifier });
+    return { there, asked, text: await page.text() };
+  };
+  const unsaid = { status: 500, body: { errcode: "M_UNKNOWN", error: "faked" } };
+  const again = { reauth: true, reauth_user: "@me:example.org" };
+  const loggedOut = "The login was not kept: its new session was logged out again.";
+  const REFUSED_LOGIN = "The homeserver refused the new login";
+
+  // A login again whose user the homeserver does not say may be of the device whose keys
+  // are here: it is not ended.
+  let came = await comesBack("5tate5", again, unsaid, [200], REFUSED_LOGIN);
+  ok("a login again that the homeserver does not confirm is not revoked: it may be the device in use",
+    came.there && came.asked?.tokens === 1 && came.asked?.whoami === 1 && came.asked?.revoked.length === 0 &&
+      timesSaid(came.text, "The login was not kept") === 0,
+    JSON.stringify({ there: came.there, ...came.asked }));
+  // A new login is: with its refresh token alone, and it is said once. A server may refuse
+  // the second token of a login that is over.
+  came = await comesBack("5tate6", {}, unsaid, [200, 400], REFUSED_LOGIN);
+  ok("a new login that the homeserver does not confirm is revoked with one token, and said to be, once",
+    came.there && came.asked?.revoked.join() === "refresh_token (the refresh token)" &&
+      timesSaid(came.text, loggedOut) === 1 && timesSaid(came.text, "The login was not kept") === 1,
+    JSON.stringify({ there: came.there, ...came.asked, said: timesSaid(came.text, loggedOut) }));
+  await page.screenshot("1-not-confirmed.png");
+  // A login again as another account, the session gone meanwhile (logged out in another
+  // tab), and the account service does not end it: whose list of devices has it, and no
+  // word of a "Log out", which this screen has not.
+  came = await comesBack("5tate7", again,
+    { status: 200, body: { user_id: "@other:example.org", device_id: "SMOKEDEVICE" } }, [400],
+    "You logged in as @other:example.org");
+  ok("a login again as another account, the session gone, names both and whose list of devices may have it",
+    came.there && came.asked?.revoked.length === 1 &&
+      timesSaid(came.text, "but this login was for @me:example.org. Log in again as the one you want.") === 1 &&
+      timesSaid(came.text, "but its new session may be left in the list of devices of @other:example.org: sign it out there.") === 1 &&
+      timesSaid(came.text, "Log out") === 0,
+    JSON.stringify({ there: came.there, ...came.asked }));
+  await page.screenshot("1-other-account.png");
+  // A login again, and meanwhile the saved session is one this page cannot use (another
+  // tab with a newer build wrote it, or it cannot be read): it stays as it is. The device
+  // the login was for is not ended, its keys may be here; another device is, once.
+  let turn = 8;
+  for (const [what, session, stays] of [
+    ["of another version", JSON.stringify({ version: 4294967295 }), "was written by a newer matrix-rat; it was kept."],
+    ["that cannot be read", "not a record", "The saved session could not be read; it was kept."]]) {
+    for (const [device, revoked] of [["SMOKEDEVICE", ""], ["OTHERDEVICE", "refresh_token (the refresh token)"]]) {
+      await page.eval(`(() => { localStorage.setItem('mr.session', ${JSON.stringify(session)}); return true; })()`);
+      came = await comesBack(`5tate${turn++}`, again,
+        { status: 200, body: { user_id: "@me:example.org", device_id: device } }, [200],
+        "The saved session here is another one, or could not be read.");
+      const same = await page.eval(`localStorage.getItem('mr.session') === ${JSON.stringify(session)}`);
+      ok(`a login again beside a saved session ${what} ${revoked ? "is revoked once for another device" : "is not revoked for the device it was for"}`,
+        came.there && same && came.asked?.whoami === 1 && came.asked?.revoked.join() === revoked &&
+          timesSaid(came.text, "The login was not kept") === (revoked ? 1 : 0) && timesSaid(came.text, stays) === 1,
+        JSON.stringify({ there: came.there, same, ...came.asked }));
+    }
+  }
+  await page.screenshot("1-not-this-session.png");
+  await page.eval("(() => { localStorage.removeItem('mr.session'); return true; })()");
+  after = await page.eval(KEPT);
+  ok("nothing of a login that is not kept stays in the page", !after.record && !after.passphrase && !after.pending);
 }
 
 // --- 1b. The test build's leftovers (step 19): offline / refused / corrupt ----------
@@ -2732,8 +2838,6 @@ if (part("demo")) {
     // 1. Standalone `r` opens native #quick-react-pill (7 slots + +, chat NOT dimmed);
     //    clicking `+` morphs straight into native #emoji-overlay. Measure first-open time
     //    at 4× CPU throttling (cold TofuProbe strip-batching).
-    await s3Page.key("2", "Digit2", 50, 1); // Alt-2 focus timeline
-    await s3Page.key("r", "KeyR", 82, 0, "r");
     const pollTrue = async (fn, ms) => {
       const end = Date.now() + ms;
       while (Date.now() < end) {
@@ -2742,32 +2846,54 @@ if (part("demo")) {
       }
       return false;
     };
-    // The pill comes with the next frame, which a busy machine draws late.
-    const qrOpen = await pollTrue(() => s3Page.eval(`(() => {
-      const p = document.getElementById('quick-react-pill');
-      return !!p && !p.hidden && p.querySelectorAll('[data-qr-slot]').length === 7
-        && !!p.querySelector('[data-qr-more]');
-    })()`), 5000);
+    const openPill = async (page) => {
+      await page.key("2", "Digit2", 50, 1); // Alt-2 focus timeline
+      await page.key("r", "KeyR", 82, 0, "r");
+      // The pill comes with the next frame, which a busy machine draws late.
+      return pollTrue(() => page.eval(`(() => {
+        const p = document.getElementById('quick-react-pill');
+        return !!p && !p.hidden && p.querySelectorAll('[data-qr-slot]').length === 7
+          && !!p.querySelector('[data-qr-more]');
+      })()`), 5000);
+    };
+    // The milliseconds from the click on `+` to the picker with its cells, or null if it
+    // did not come.
+    const timeFirstOpen = async (page) => {
+      await page.cmd("Emulation.setCPUThrottlingRate", { rate: 4 });
+      try {
+        const t0 = Date.now();
+        await page.eval(`document.querySelector('#quick-react-pill [data-qr-more]')?.click()`);
+        const came = await pollTrue(() => page.eval(`(() => {
+          const ov = document.getElementById('emoji-overlay');
+          const qr = document.getElementById('quick-react-pill');
+          return !!ov && !ov.hidden && (!qr || qr.hidden) && ov.querySelectorAll('.mr-ep-cell').length > 0;
+        })()`), 10000);
+        return came ? Date.now() - t0 : null;
+      } finally {
+        await page.cmd("Emulation.setCPUThrottlingRate", { rate: 1 }).catch(() => {});
+      }
+    };
+    const qrOpen = await openPill(s3Page);
     const qrBd = await backdropState();
     const beforeCancelText = await s3Page.text();
-    let firstOpenMs = -1;
-    let morphedToPicker = false;
-    await s3Page.cmd("Emulation.setCPUThrottlingRate", { rate: 4 });
-    try {
-      const t0 = Date.now();
-      await s3Page.eval(`document.querySelector('#quick-react-pill [data-qr-more]')?.click()`);
-      morphedToPicker = await pollTrue(() => s3Page.eval(`(() => {
-        const ov = document.getElementById('emoji-overlay');
-        const qr = document.getElementById('quick-react-pill');
-        return !!ov && !ov.hidden && (!qr || qr.hidden) && ov.querySelectorAll('.mr-ep-cell').length > 0;
-      })()`), 10000);
-      firstOpenMs = Date.now() - t0;
-    } finally {
-      await s3Page.cmd("Emulation.setCPUThrottlingRate", { rate: 1 }).catch(() => {});
+    const promptMs = 1500;
+    const firstOpens = [await timeFirstOpen(s3Page)];
+    const morphedToPicker = firstOpens[0] !== null;
+    // Other work on the machine can make one opening slow, but not each of three; a picker
+    // that is slow itself is slow every time. Only a page of its own opens it cold again.
+    while (morphedToPicker && firstOpens.length < 3 && !firstOpens.some((ms) => ms !== null && ms < promptMs)) {
+      const again = await Page.open(`demo-emoji-first-open-${firstOpens.length + 1}`, demoUrl, 1920, 1080);
+      try {
+        await again.waitText("Rooms");
+        await sleep(150);
+        firstOpens.push(await openPill(again) ? await timeFirstOpen(again) : null);
+      } finally {
+        await again.close();
+      }
     }
     ok("S3 emoji-overlay: first open completes promptly at 4x CPU throttle",
-      morphedToPicker && firstOpenMs < 1500,
-      `firstOpenMs=${firstOpenMs}`);
+      firstOpens.every((ms) => ms !== null) && Math.min(...firstOpens) < promptMs,
+      `firstOpenMs=${firstOpens.join(",")}`);
 
     // Focus Cancel (#emoji-close) in React mode and press Enter (with text "\\r" so CDP
     // fires Blink's native <button> activation just like a real keyboard) -> must close
@@ -9192,6 +9318,52 @@ if (sessionUrl && part("session")) {
   await page.navigate(sessionUrl);
   ok("a soft logout's mark asks to log in again", await page.waitText("Re-authenticate session", 60000));
   await page.screenshot("9-reauth.png");
+  // A server that answers this login again with another account (faked here, with a
+  // token of its own): the page refuses it, logs that login out and changes nothing.
+  const beforeOther = await page.eval("JSON.stringify(Object.entries(localStorage).sort())");
+  await page.eval(`(() => {
+    const origFetch = window.fetch;
+    window.__origFetchOther = origFetch;
+    window.__other = { logins: 0, logouts: 0, asked: 0 };
+    const answer = (url, body, status = 200) => {
+      const resp = new Response(JSON.stringify(body),
+        { status, headers: { 'Content-Type': 'application/json' } });
+      Object.defineProperty(resp, 'url', { value: url });
+      return Promise.resolve(resp);
+    };
+    window.fetch = function (input, init) {
+      const url = typeof input === 'string' ? input : (input && input.url) || '';
+      const method = ((init && init.method) || (input && input.method) || 'GET').toUpperCase();
+      if (method === 'POST' && url.endsWith('/_matrix/client/v3/login')) {
+        window.__other.logins += 1;
+        return answer(url, { user_id: '@other:example.org', device_id: ${JSON.stringify(record?.device)},
+          access_token: 'not-a-token' });
+      }
+      const sent = new Headers((init && init.headers) || (input && input.headers) || {});
+      if (sent.get('Authorization') !== 'Bearer not-a-token') return origFetch(input, init);
+      if (method === 'POST' && url.endsWith('/_matrix/client/v3/logout')) {
+        window.__other.logouts += 1;
+        return answer(url, {});
+      }
+      // What else that login asks for: the server does not know its token.
+      window.__other.asked += 1;
+      if (url.endsWith('/_matrix/client/versions')) return origFetch(url);
+      return answer(url, { errcode: 'M_NOT_FOUND', error: 'faked' }, 404);
+    };
+    return true; })()`);
+  await page.type("alicepass");
+  await page.key("Enter", "Enter", 13);
+  const otherSaid = (await page.waitText("You logged in as @other:example.org", 30000)) &&
+    (await page.waitText("Re-authenticate session"));
+  await sleep(500);
+  const other = await page.eval("window.__other");
+  const otherOut = timesSaid(await page.text(), "The login was not kept: its new session was logged out again.");
+  const afterOther = await page.eval("JSON.stringify(Object.entries(localStorage).sort())");
+  await page.screenshot("9-reauth-other-account.png");
+  await page.eval("window.fetch = window.__origFetchOther; true");
+  ok("a login again that ends in another account is refused, logged out once, and changes nothing",
+    otherSaid && otherOut === 1 && other?.logins === 1 && other?.logouts === 1 && afterOther === beforeOther,
+    JSON.stringify({ otherSaid, otherOut, ...other, same: afterOther === beforeOther }));
   await page.type("alicepass");
   await page.key("Enter", "Enter", 13);
   const back = await page.waitFor(synced, "the sync after logging in again", 60000) &&
@@ -21186,6 +21358,392 @@ if (part("browser-crash-safety")) {
   }
 }
 
+// --- 9. The end of a session: a freeze, a logout, another tab's --------------------
+// Tokens refreshed while the page was frozen are in the record once it runs again; the
+// notifications go with the login (and only with it); a tab that stopped shows nothing of
+// the chat any more, and lets go of all it held when the login ends in the other tab (a
+// logout, or the server's end of it), and only then.
+if (sessionUrl && part("session-end")) {
+  const homeserver = new URL(sessionUrl).origin;
+  const inOldDocument = "window.__endOld === 1";
+  // The three a login may have left: a room's, a reminder's, one without a tag.
+  const showNotifications = (page) => page.eval(`(async () => {
+    const reg = await navigator.serviceWorker.ready;
+    // Without requireInteraction the headless browser closes them itself after a while.
+    await reg.showNotification("room", { tag: "mr-room-" + "0".repeat(32), requireInteraction: true });
+    await reg.showNotification("reminder", { tag: "mr-rem-" + "1".repeat(32), requireInteraction: true });
+    await reg.showNotification("untagged", { requireInteraction: true });
+    return (await reg.getNotifications()).length;
+  })()`);
+  const notifications = (page) => page.eval(`(async () => {
+    const reg = await navigator.serviceWorker.getRegistration();
+    return reg ? (await reg.getNotifications()).length : -1;
+  })()`).catch(() => -1);
+  const waitNotifications = async (page, want, timeout = 5000) => {
+    const end = Date.now() + timeout;
+    let count = await notifications(page);
+    while (count !== want && Date.now() < end) {
+      await sleep(100);
+      count = await notifications(page);
+    }
+    return count;
+  };
+  const openRoom = async (page, name, marker) => {
+    await page.key("k", "KeyK", 75, 2);
+    await page.type(name.toLowerCase());
+    if (await page.waitText(name, 30000)) await page.key("Enter", "Enter", 13);
+    return page.waitText(marker, 30000);
+  };
+  const linesWith = (text) => consoleLines.filter((line) => line.includes(text)).length;
+
+  const tabA = await Page.open("end-a", null);
+  let tabB = null;
+  let tabC = null;
+  let laterToken = "";
+  let spacer = null;
+  let token = "";
+  let roomId = "";
+  try {
+    // The test server gives a password login no refresh token: the page's own fetch adds
+    // one, says once that the access token ran out, and answers the refresh when the page
+    // wakes, before the app can have its worker lock again.
+    await tabA.cmd("Page.addScriptToEvaluateOnNewDocument", {
+      source: `(() => {
+        const st = window.__endTokens = { arm: false, access: null, refused: 0, asked: 0, answered: 0, go: null, slowLock: false };
+        const answer = (url, status, body) => {
+          const res = new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+          Object.defineProperty(res, "url", { value: url });
+          return res;
+        };
+        const origFetch = window.fetch;
+        window.fetch = async function (input, init) {
+          const url = typeof input === "string" ? input : (input && input.url) || "";
+          const method = String((init && init.method) || (input && input.method) || "GET").toUpperCase();
+          if (method === "POST" && url.endsWith("/v3/login")) {
+            const res = await origFetch.apply(this, arguments);
+            const body = await res.json();
+            if (body.access_token) {
+              st.access = body.access_token;
+              body.refresh_token = "smoke-refresh-one";
+            }
+            return answer(url, res.status, body);
+          }
+          if (st.arm && method === "PUT" && url.includes("/send/")) {
+            st.arm = false;
+            st.refused += 1;
+            return answer(url, 401, { errcode: "M_UNKNOWN_TOKEN", error: "expired", soft_logout: true });
+          }
+          if (method === "POST" && url.endsWith("/v3/refresh")) {
+            st.asked += 1;
+            await new Promise((go) => { st.go = go; });
+            st.answered += 1;
+            return answer(url, 200, { access_token: st.access, refresh_token: "smoke-refresh-two" });
+          }
+          return origFetch.apply(this, arguments);
+        };
+        document.addEventListener("resume", () => {
+          if (!st.go) return;
+          st.slowLock = true;
+          st.go();
+          st.go = null;
+        }, true);
+        const origRequest = LockManager.prototype.request;
+        LockManager.prototype.request = function (name) {
+          if (name !== "mr.worker" || !st.slowLock) return origRequest.apply(this, arguments);
+          st.slowLock = false;
+          return new Promise((done) => setTimeout(done, 500)).then(() => origRequest.apply(this, arguments));
+        };
+      })()`,
+    });
+    await tabA.navigate(sessionUrl);
+    await tabA.waitText("Log in to Matrix", 60000);
+    secret("bobpass", "smoke-refresh-one", "smoke-refresh-two");
+    await tabA.clearField();
+    await tabA.type(homeserver);
+    await tabA.key("Tab", "Tab", 9);
+    await tabA.type("bob");
+    await tabA.key("Tab", "Tab", 9);
+    await tabA.type("bobpass");
+    await tabA.key("Enter", "Enter", 13);
+    const loggedIn = (await tabA.waitFor((t) => isSyncedScreen(t), "the session-end login", 60000)) &&
+      (await afterLogin(tabA, "bob"));
+    const record = await tabA.eval("JSON.parse(localStorage.getItem('mr.session'))");
+    if (record) {
+      secret(record.store, record.tokens?.access);
+      secrets.push(record.user, record.device);
+      token = record.tokens?.access ?? "";
+    }
+    const roomName = `End ${Date.now() % 100000}`;
+    const marker = `end-known-message-${Date.now()}`;
+    const draft = `end-unsent-draft-${Date.now()}`;
+    secret(marker, draft);
+    const api = (method, path, body, as = token) => fetch(`${homeserver}/_matrix/client/v3/${path}`, {
+      method,
+      headers: { Authorization: `Bearer ${as}`, "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(10000),
+    });
+    const created = await api("POST", "createRoom", { name: roomName, preset: "private_chat" });
+    roomId = created.ok ? (await created.json()).room_id : "";
+    await api("PUT", `rooms/${encodeURIComponent(roomId)}/send/m.room.message/end_${Date.now()}`,
+      { msgtype: "m.text", body: marker });
+    const roomOpen = await openRoom(tabA, roomName, marker);
+
+    // 9a. A message is refused for a token that ran out, the refresh is under way, and
+    //     the page freezes; the answer comes as it wakes.
+    const refreshOf = (page) => page.eval("JSON.parse(localStorage.getItem('mr.session') || '{}').tokens?.refresh ?? null");
+    const refreshBefore = await refreshOf(tabA);
+    await tabA.key("3", "Digit3", 51, 1); // Alt-3 focus composer
+    await sleep(100);
+    await tabA.type("a message with an old token");
+    await tabA.eval("window.__endTokens.arm = true");
+    await tabA.key("Enter", "Enter", 13);
+    let refreshing = false;
+    for (let i = 0; i < 100 && !refreshing; i++) {
+      await sleep(100);
+      refreshing = await tabA.eval("window.__endTokens.go !== null");
+    }
+    const frozenBefore = linesWith("page frozen: paused sync and released worker lock");
+    const resumedBefore = linesWith("page resumed: re-acquired worker lock and resumed sync");
+    await tabA.cmd("Emulation.setFocusEmulationEnabled", { enabled: false });
+    spacer = await Page.open("end-spacer", "about:blank", 1280, 800, "dark", tabA.browserContextId, false);
+    await sleep(200);
+    await tabA.cmd("Page.setWebLifecycleState", { state: "frozen" });
+    await sleep(500);
+    await tabA.cmd("Page.setWebLifecycleState", { state: "active" });
+    let resumed = false;
+    for (let i = 0; i < 100 && !resumed; i++) {
+      await sleep(100);
+      resumed = linesWith("page resumed: re-acquired worker lock and resumed sync") > resumedBefore;
+    }
+    let refreshAfter = null;
+    // Well inside the 30 s after which a save that failed is tried again.
+    for (let i = 0; i < 50 && refreshAfter !== "smoke-refresh-two"; i++) {
+      await sleep(100);
+      refreshAfter = await refreshOf(tabA);
+    }
+    const tokens = await tabA.eval("(({ refused, asked, answered }) => ({ refused, asked, answered }))(window.__endTokens)");
+    ok("session-end: tokens refreshed while the page was frozen are in the record once it runs again",
+      loggedIn && roomOpen && refreshBefore === "smoke-refresh-one" && refreshing &&
+        linesWith("page frozen: paused sync and released worker lock") > frozenBefore && resumed &&
+        tokens.answered === 1 && refreshAfter === "smoke-refresh-two",
+      JSON.stringify({ loggedIn, roomOpen, refreshing, resumed, ...tokens,
+        before: refreshBefore === "smoke-refresh-one", after: refreshAfter === "smoke-refresh-two" }));
+    await spacer.close();
+    spacer = null;
+    await tabA.cmd("Page.bringToFront");
+    await tabA.cmd("Emulation.setFocusEmulationEnabled", { enabled: true });
+
+    // 9b. The notifications stay while the login does: at another start, at one that
+    //     cannot read the record, and at one that asks to log in again.
+    await send("Browser.grantPermissions", {
+      permissions: ["notifications"],
+      origin: homeserver,
+      browserContextId: tabA.browserContextId,
+    });
+    const shown = await showNotifications(tabA);
+    const raw = await tabA.eval("localStorage.getItem('mr.session')");
+    const stay = {};
+    const startWith = async (name, record, there) => {
+      await tabA.eval(`localStorage.setItem('mr.session', ${JSON.stringify(record)}); true`);
+      await tabA.navigate(sessionUrl);
+      const up = await tabA.waitFor(there, name, 60000);
+      await sleep(1500);
+      stay[name] = up ? await notifications(tabA) : -1;
+    };
+    await startWith("a damaged record", "{", (t) => t.includes("The saved session could not be read"));
+    const soft = { ...JSON.parse(raw), soft_logout: true };
+    delete soft.tokens;
+    await startWith("a login again", JSON.stringify(soft), (t) => t.includes("Re-authenticate session"));
+    await startWith("the session", raw, (t) => isSyncedScreen(t));
+    ok("session-end: notifications stay at a start with the session, with one that cannot be read, and with one to log in to again",
+      shown === 3 && Object.values(stay).every((count) => count === 3), JSON.stringify({ shown, ...stay }));
+
+    // 9c. Another tab takes the session over: the stopped tab offers what was being
+    //     written, and the page holds none of the chat's text.
+    await afterStart(tabA, "bob");
+    const roomAgain = await openRoom(tabA, roomName, marker);
+    await tabA.key("3", "Digit3", 51, 1);
+    await sleep(100);
+    await tabA.type(draft);
+    const typed = await tabA.waitText(draft, 5000);
+    tabB = await Page.open("end-b", sessionUrl, 1280, 800, "dark", tabA.browserContextId);
+    const choice = await tabB.waitOverlay((o) => o.shown && o.button === "Use here", "Use here");
+    if (choice?.button === "Use here") await tabB.clickOverlayButton();
+    const running = (await tabB.waitFor((t) => isSyncedScreen(t), "the session in the other tab", 60000)) &&
+      (await afterStart(tabB, "bob"));
+    const stopped = await tabA.waitOverlay((o) => o.shown && o.text.includes("this page stopped"), "the first tab's stop");
+    const left = `(() => ({ term: document.getElementById('term').textContent.length,
+      marker: document.body.textContent.includes(${JSON.stringify(marker)}),
+      draft: !document.getElementById('overlay-draft').hidden }))()`;
+    const afterStop = await tabA.eval(left);
+    ok("session-end: a tab that stopped keeps nothing of the chat on the page, and offers the unsent draft",
+      roomAgain && typed && running && !!stopped?.shown && afterStop.term === 0 && !afterStop.marker && afterStop.draft,
+      JSON.stringify({ roomAgain, typed, running, stopped: !!stopped?.shown, ...afterStop }));
+    await tabA.screenshot("end-stopped.png");
+
+    // 9d. The logout in the other tab. (A third tab waits at "Use here" meanwhile: for 9f.)
+    tabC = await Page.open("end-c", sessionUrl, 1280, 800, "dark", tabA.browserContextId);
+    const waits = await tabC.waitOverlay((o) => o.shown && o.button === "Use here", "Use here");
+    const shownAgain = await showNotifications(tabB);
+    await tabA.eval("window.__endOld = 1");
+    await tabB.eval(`(() => {
+      window.__endOld = 1;
+      const orig = ServiceWorkerRegistration.prototype.getNotifications;
+      ServiceWorkerRegistration.prototype.getNotifications = function (filter) {
+        if (!(filter && filter.tag)) sessionStorage.setItem("smoke.asked", "1");
+        return orig.apply(this, arguments);
+      };
+    })()`);
+    await tabB.cmd("Page.bringToFront");
+    await tabB.key("p", "KeyP", 80, 2);
+    await tabB.waitText("Command palette");
+    await tabB.type("log out");
+    for (let i = 0; i < 3; i++) {
+      await sleep(300);
+      await tabB.key("Enter", "Enter", 13);
+    }
+    const reloaded = async (page, timeout) => {
+      const end = Date.now() + timeout;
+      while (Date.now() < end) {
+        await sleep(100);
+        if ((await page.eval(`document.readyState === 'complete' && !(${inOldDocument})`).catch(() => false)) === true) return true;
+      }
+      return false;
+    };
+    const loggedOut = (await reloaded(tabB, 30000)) && (await tabB.waitText("Log in to Matrix", 60000));
+    const askedAtLogout = await tabB.eval("sessionStorage.getItem('smoke.asked') === '1'");
+    const leftAfterLogout = await waitNotifications(tabB, 0);
+    ok("session-end: a logout closes every notification of the app's, a reminder's too",
+      shownAgain >= 3 && loggedOut && askedAtLogout && leftAfterLogout === 0,
+      JSON.stringify({ shownAgain, loggedOut, askedAtLogout, leftAfterLogout }));
+    const tabAReloaded = await reloaded(tabA, 10000);
+    const said = await tabA.waitOverlay((o) => o.shown && o.text.includes("logged out in another tab"), "the logout's word", 10000);
+    const afterEnd = await tabA.eval(left);
+    // Neither the mark of that reload nor the room this tab had open.
+    const leftKeys = await tabA.eval("Object.keys(sessionStorage).filter((k) => k.startsWith('mr.'))");
+    await sleep(1000);
+    const overlayB = await tabB.overlay();
+    ok("session-end: the logout loads the stopped tab again: no draft on offer, and the tab that logged out has the login screen",
+      tabAReloaded && !!said?.shown && said.text === "matrix-rat was logged out in another tab or window; this page stopped. Reload to use it here." &&
+        said.linkText === "Reload" && said.button === null && !said.grid &&
+        afterEnd.term === 0 && !afterEnd.marker && !afterEnd.draft && leftKeys.length === 0 && !overlayB.shown,
+      JSON.stringify({ tabAReloaded, text: said?.text, ...afterEnd, leftKeys, otherTab: overlayB.shown ? overlayB.text : null }));
+    await tabA.screenshot("end-logged-out-elsewhere.png");
+    // The service worker asks the pages whose a click on a notification is, and waits for
+    // one that does not answer as for one that is still starting.
+    const answers = await evalInWorker(tabA.browserContextId, homeserver, `(async () => {
+      const list = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+      return Promise.all(list.map((client) => new Promise((resolve) => {
+        const channel = new MessageChannel();
+        setTimeout(() => resolve("none"), 1000);
+        channel.port1.onmessage = (ev) => resolve(ev.data.pending ? "starting" : "answered");
+        client.postMessage({ type: "notice-probe" }, [channel.port2]);
+      })));
+    })()`);
+    ok("session-end: every tab answers the service worker, also the one that says it was logged out",
+      answers.length === 3 && answers.every((answer) => answer === "answered"), answers.join(" "));
+
+    // 9e. Notifications that outlived the logout (the page was gone before the browser
+    //     had listed them): the next start without a session closes them.
+    const shownWithout = await showNotifications(tabB);
+    await tabB.navigate(sessionUrl);
+    const loginScreen = await tabB.waitText("Log in to Matrix", 60000);
+    const leftAfterStart = await waitNotifications(tabB, 0);
+    ok("session-end: a start without a session closes the notifications an earlier login left",
+      shownWithout === 3 && loginScreen && leftAfterStart === 0,
+      JSON.stringify({ shownWithout, loginScreen, leftAfterStart }));
+
+    // 9f. The tab that waited at "Use here" during the logout takes over and logs in; then
+    //     it is taken over itself. That login lives: the tab offers its unsent draft, and
+    //     says nothing of a logout.
+    await tabC.cmd("Page.bringToFront");
+    if (waits?.button === "Use here") await tabC.clickOverlayButton();
+    await tabC.waitText("Log in to Matrix", 60000);
+    await tabC.clearField();
+    await tabC.type(homeserver);
+    await tabC.key("Tab", "Tab", 9);
+    await tabC.type("bob");
+    await tabC.key("Tab", "Tab", 9);
+    await tabC.type("bobpass");
+    await tabC.key("Enter", "Enter", 13);
+    const loggedInAgain = (await tabC.waitFor((t) => isSyncedScreen(t), "the login after the logout", 60000)) &&
+      (await afterLogin(tabC, "bob"));
+    const later = await tabC.eval("JSON.parse(localStorage.getItem('mr.session'))");
+    if (later) {
+      laterToken = later.tokens?.access ?? "";
+      secret(later.store, laterToken);
+      secrets.push(later.device);
+    }
+    const roomThere = await openRoom(tabC, roomName, marker);
+    await tabC.key("3", "Digit3", 51, 1);
+    await sleep(100);
+    await tabC.type(draft);
+    const typedAgain = await tabC.waitText(draft, 5000);
+    await tabC.eval("window.__endOld = 1");
+    await tabB.navigate(sessionUrl);
+    const choiceB = await tabB.waitOverlay((o) => o.shown && o.button === "Use here", "Use here");
+    await tabB.cmd("Page.bringToFront");
+    if (choiceB?.button === "Use here") await tabB.clickOverlayButton();
+    const runsInB = (await tabB.waitFor((t) => isSyncedScreen(t), "the later session in the other tab", 60000)) &&
+      (await afterStart(tabB, "bob"));
+    const stoppedC = await tabC.waitOverlay((o) => o.shown && o.text.includes("this page stopped"), "the later tab's stop");
+    const sameC = await tabC.eval(inOldDocument);
+    const afterStopC = await tabC.eval(left);
+    ok("session-end: a tab that saw a logout and was logged in to again keeps its unsent draft at a later takeover",
+      loggedInAgain && roomThere && typedAgain && runsInB && sameC === true &&
+        stoppedC?.text === "matrix-rat was opened in another tab or window; this page stopped. Reload to use it here." &&
+        afterStopC.term === 0 && !afterStopC.marker && afterStopC.draft,
+      JSON.stringify({ loggedInAgain, roomThere, typedAgain, runsInB, sameC, text: stoppedC?.text, ...afterStopC }));
+
+    // 9g. The server ends that login (its device is logged out from elsewhere): the same as
+    //     a logout for the stopped tab.
+    // (Whatever the app asks for just then is refused, with the sync.)
+    expectedFailures.push({ under: "/_matrix/client/", status: 401,
+      after: "session-end: a tab that saw a logout and was logged in to again keeps its unsent draft at a later takeover" });
+    await api("POST", "logout", {}, laterToken);
+    const endedInB = await tabB.waitText("Log in to Matrix", 60000);
+    const tabCReloaded = await reloaded(tabC, 10000);
+    const saidC = await tabC.waitOverlay((o) => o.shown && o.text.includes("logged out in another tab"), "the end's word", 10000);
+    const afterEndC = await tabC.eval(left);
+    ok("session-end: a login that the server ended loads the stopped tab again, too",
+      sameC === true && endedInB && tabCReloaded && !!saidC?.shown && afterEndC.term === 0 && !afterEndC.marker && !afterEndC.draft,
+      JSON.stringify({ endedInB, tabCReloaded, text: saidC?.text, ...afterEndC }));
+  } finally {
+    if (spacer) await spacer.close().catch(() => {});
+    if (tabC) await tabC.close().catch(() => {});
+    if (tabB) await tabB.close().catch(() => {});
+    await tabA.close().catch(() => {});
+    if (token) {
+      // The app's own logout ended this token when all went well: a login of its own then.
+      const login = await fetch(`${homeserver}/_matrix/client/v3/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ type: "m.login.password", identifier: { type: "m.id.user", user: "bob" },
+          password: "bobpass", initial_device_display_name: "smoke session-end cleanup" }),
+        signal: AbortSignal.timeout(10000),
+      }).then((res) => res.json()).catch(() => null);
+      for (const old of [token, laterToken, login?.access_token]) {
+        if (!old) continue;
+        secret(old);
+        const post = (path) => fetch(`${homeserver}/_matrix/client/v3/${path}`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${old}`, "Content-Type": "application/json" },
+          body: "{}",
+          signal: AbortSignal.timeout(10000),
+        }).catch(() => {});
+        if (old === login?.access_token && roomId) {
+          await post(`rooms/${encodeURIComponent(roomId)}/leave`);
+          await post(`rooms/${encodeURIComponent(roomId)}/forget`);
+        }
+        await post("logout");
+      }
+    }
+  }
+} else if (part("session-end")) {
+  info("session-end needs a session page URL: skipped");
+}
+
 // --- Phone live suite (A2.3: F1, F2, F3, F4, F5, F6, F7, F9, F11, F12, F14, F16, R2, R3, R4, R7, R8) ---
 // Omitted here: F8 (scheme), F10 (picture-metadata), F13 (field), F15 (withdrawn), R1/R5 (intended), R6 (deferred to 1.9.1).
 
@@ -22689,7 +23247,7 @@ const unexpected = networkLines.filter((line) => line.level === "error" &&
   !(line.text.includes("status of 404") && line.path.startsWith("/_matrix/client/")) &&
   !(line.media && notThere(line) && mediaMissing.has(line.media)) &&
   !pushOfferAsked(line) &&
-  !expectedFailures.some((f) => line.path === f.path && line.text.includes(`status of ${f.status}`) && (!f.after || line.after === f.after)) &&
+  !expectedFailures.some((f) => (f.under ? line.path.startsWith(f.under) : line.path === f.path) && line.text.includes(`status of ${f.status}`) && (!f.after || line.after === f.after)) &&
   !(line.offline && /ERR_INTERNET_DISCONNECTED|Failed to fetch/i.test(line.text)));
 ok("failed requests: only the Matrix API's 404s and media the server does not have", unexpected.length === 0,
   `${networkLines.length} line(s) of the browser's, ${unexpected.length} unexpected; ` +

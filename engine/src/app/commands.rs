@@ -1230,7 +1230,7 @@ mod tests {
             app.on_event(key(KeyCode::Enter));
             assert!(sent(&mut commands).iter().any(|command| matches!(
                 command,
-                MatrixCmd::Manage(ManageCmd::Invite { room_id, user_id, share: true })
+                MatrixCmd::Manage(ManageCmd::Invite { room_id, user_id, share: true, .. })
                     if room_id == ROOM && user_id == "@dave:example.org"
             )));
             assert!(matches!(&app.modal, Some(Modal::New(popup)) if popup.busy.is_some()));

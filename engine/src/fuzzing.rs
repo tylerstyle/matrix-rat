@@ -1292,6 +1292,14 @@ fn agent_lines(line: &str) {
         }
         Ok(Request::Rooms) | Err(_) => {}
     }
+    // What a message says, without what nobody sees of it.
+    let words = proto::Words::of("text", &crate::text::sanitize(line), line);
+    assert_shown(&words.body.replace('\n', " "), "a message's text");
+    assert_shown(&words.sender_name, "a sender's name");
+    assert!(
+        words.body.len() <= proto::MAX_BODY,
+        "a message's text over its bytes"
+    );
     // What a sender calls a file and says it is, and what a reaction shows.
     if let Some(name) = proto::clean_file_name(line) {
         assert_shown(&name, "a file's name");
@@ -1321,7 +1329,7 @@ fn agent_lines(line: &str) {
     }
     match proto::parse_item(line) {
         Some(Item::End(refused)) => refusal(&refused),
-        Some(Item::Message(_) | Item::Changed(_) | Item::Room(_)) | None => {}
+        Some(Item::Message(_) | Item::Changed(_) | Item::Room(_) | Item::Gap) | None => {}
     }
 }
 

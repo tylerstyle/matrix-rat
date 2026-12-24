@@ -66,6 +66,7 @@ fn snapshot_of(event: &MatrixEvent) -> Option<Snapshot<'_>> {
         | MatrixEvent::BrowserLoginUrl(_)
         | MatrixEvent::LoginQr { .. }
         | MatrixEvent::BrowserLoginBack { .. }
+        | MatrixEvent::NewLogin
         | MatrixEvent::LoggedIn { .. }
         | MatrixEvent::LoggedOut
         | MatrixEvent::WorkerCrashed

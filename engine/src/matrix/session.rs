@@ -22,23 +22,25 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::UnboundedSender;
 use url::Url;
 
-use super::auth::format;
 pub use super::auth::{
     ActiveSession, Blocked, Hold, ReauthDecision, ReauthKind, ReauthOutcome, ReauthTarget,
     RestoreOutcome, verify_reauth_identity,
 };
+use super::auth::{format, other_account, renews, same_account};
 use super::crypto_handle::CryptoHandle;
 use super::keyring::{
     KeyringBackend, KeyringKey, PassphraseFileStore, ResolvePassphraseError, SecretServiceKeyring,
     SecretStoreMode, prepare_passphrase_for_save, resolve_passphrase, write_and_verify_keyring,
 };
-use super::saving::Saving;
+use super::saving::{LOGOUT_MOST, NotKept, Saving, session_of};
 use super::{MatrixEvent, WorkerOptions};
 use crate::paths::Paths;
 
 pub(super) mod by_code;
 #[cfg(test)]
 mod https_tests;
+#[cfg(test)]
+mod not_kept_tests;
 #[cfg(test)]
 mod stop_tests;
 #[cfg(test)]
@@ -1394,6 +1396,7 @@ pub async fn clear_with<K: KeyringBackend>(
             let _ = std::fs::remove_dir_all(&aside.data_dir);
         }
         let _ = std::fs::remove_file(files.session_file());
+        remove_halves(disk, &files.session_file());
         let _ = std::fs::remove_dir_all(files.store_dir());
         // What a login by QR code that was cut short left.
         let _ = std::fs::remove_dir_all(files.login_store_dir());
@@ -1443,11 +1446,20 @@ fn write_saved(disk: &OnDisk, path: &Path, saved: &Saved) -> Result<()> {
 /// Writes a private file (0600) whole: a new file, on the disk before it takes the old
 /// one's place, and the folder after ([`crate::storage::write_whole`]), so a crash
 /// never leaves half of one, nor an old session file with a used refresh token.
-fn write_private(_: &OnDisk, path: &Path, bytes: &[u8]) -> Result<()> {
-    // What an older build's interrupted write left (it may hold tokens).
-    let _ = std::fs::remove_file(path.with_extension("json.tmp"));
+///
+/// What an earlier write that was cut short left of it goes first.
+fn write_private(disk: &OnDisk, path: &Path, bytes: &[u8]) -> Result<()> {
+    remove_halves(disk, path);
     crate::storage::write_whole(path, bytes, crate::storage::Readers::Owner)
         .with_context(|| format!("could not write {}", path.display()))
+}
+
+/// Removes what writes of the private file at `path` left when they were cut short: this
+/// build's and, under its own name, an older build's. The profile is this program's alone
+/// while it runs ([`crate::lock`]), so no other one is writing.
+fn remove_halves(_: &OnDisk, path: &Path) {
+    let _ = std::fs::remove_file(path.with_extension("json.tmp"));
+    crate::storage::remove_written_halves(path);
 }
 
 /// matrix-rat's own mark of the form the profile is kept in ([`format`]).
@@ -2342,21 +2354,28 @@ async fn finish_reauth_tracked<K: KeyringBackend>(
     slot: Option<&super::ActiveClientSlot>,
     saving: &Saving,
 ) -> Result<ReauthOutcome> {
-    let actual_user = mem_client.user_id().map(|u| u.to_string());
-    let actual_device = mem_client.device_id().map(|d| d.to_string());
+    let (.., actual) = client_auth(&mem_client)?;
     // A store without its keys is not kept: it is set aside as it is. One that cannot
-    // be looked into just now decides nothing.
-    let files = paths.clone();
-    let has_keys = on_disk(move |disk| store_has_keys(disk, &files))
-        .await
-        .map_err(|_| anyhow!(STORE_UNREADABLE))?;
+    // be looked into just now decides nothing. For another account nobody looks.
+    let has_keys = if same_account(&expected.user_id, &actual.user_id) {
+        let files = paths.clone();
+        on_disk(move |disk| store_has_keys(disk, &files))
+            .await
+            .map_err(|_| anyhow!(STORE_UNREADABLE))?
+    } else {
+        false
+    };
     match verify_reauth_identity(
         &expected.user_id,
         &expected.device_id,
-        actual_user.as_deref(),
-        actual_device.as_deref(),
+        Some(&actual.user_id),
+        Some(&actual.device_id),
         has_keys,
     ) {
+        ReauthDecision::OtherAccount => {
+            tracing::warn!("logged in again as another account: not kept");
+            bail!(other_account(&expected.user_id, &actual.user_id))
+        }
         ReauthDecision::KeepStore => {
             let session = commit_preserved_reauth(
                 paths,
@@ -2536,6 +2555,7 @@ async fn run_oauth_login(
     at: LoginAt<'_>,
     events: &UnboundedSender<MatrixEvent>,
     reauth: Option<&ReauthTarget>,
+    saving: &Saving,
 ) -> Result<()> {
     client.oauth().server_metadata().await.map_err(|err| {
         let not_offered = "this homeserver does not offer browser login; use a password";
@@ -2573,11 +2593,34 @@ async fn run_oauth_login(
 
     let query = redirect.await;
     let query = query.ok_or_else(|| anyhow!("the browser did not complete the login"))?;
-    oauth
-        .finish_login(query.into())
+    let finishing = async move { oauth.finish_login(query.into()).await };
+    let renewed = reauth.map(|target| (target.user_id.clone(), target.device_id.clone()));
+    saving
+        .see(finishing, undo_browser_login(client.clone(), renewed))
         .await
         .map_err(|err| at.failed(&err, format!("login was refused: {err}")))?;
     Ok(())
+}
+
+/// Logs the login by the browser of `client` out again: what became of it, `None`
+/// where there is none to log out. `renewed` is the user and the device of a login again:
+/// that device stays, as with a password ([`Saving::ask`]); so does one whose user the
+/// server did not get to say, for it was asked to be that device.
+async fn undo_browser_login(client: Client, renewed: Option<(String, String)>) -> Option<NotKept> {
+    let session = session_of(&client);
+    let stays = match (&renewed, &session) {
+        (Some((of, old)), Some((user, device))) => renews((of, old), (user, device)),
+        (Some(_), None) => true,
+        (None, _) => false,
+    };
+    if stays {
+        return None;
+    }
+    let left = by_code::end_browser_login(&client, LOGOUT_MOST).await?;
+    Some(NotKept {
+        left,
+        account: session.map(|(user, _)| user),
+    })
 }
 
 /// OAuth 2.0 login: the user approves in a browser, which then redirects to a
@@ -2596,7 +2639,7 @@ pub(super) async fn login_browser_tracked(
     }
     let at = LoginAt::Typed(homeserver.trim());
     let client = discover_memory_client(at).await?;
-    run_oauth_login(&client, at, events, None).await?;
+    run_oauth_login(&client, at, events, None, saving).await?;
     commit_fresh_session_tracked(
         paths,
         client,
@@ -2625,7 +2668,7 @@ pub(super) async fn reauth_browser_tracked(
 ) -> Result<ReauthOutcome> {
     let at = LoginAt::Again(&target.homeserver);
     let client = discover_memory_client(at).await?;
-    run_oauth_login(&client, at, events, Some(target)).await?;
+    run_oauth_login(&client, at, events, Some(target), saving).await?;
     finish_reauth_tracked(
         paths,
         client,
@@ -2872,19 +2915,22 @@ mod tests {
             ReauthDecision::KeepStore
         );
         assert!(matches!(
-            verify_reauth_identity("@alice:hs", "DEV1", Some("@bob:hs"), Some("DEV1"), true),
+            verify_reauth_identity("@alice:hs", "DEV1", Some("@alice:hs"), None, true),
             ReauthDecision::ReplaceStore { .. }
         ));
+        for other in [Some("@bob:hs"), Some("@alice:hs2"), Some("@Alice:hs"), None] {
+            assert_eq!(
+                verify_reauth_identity("@alice:hs", "DEV1", other, Some("DEV1"), true),
+                ReauthDecision::OtherAccount,
+                "{other:?}"
+            );
+        }
         assert!(matches!(
             verify_reauth_identity("@alice:hs", "DEV1", Some("@alice:hs"), Some("DEV2"), true),
             ReauthDecision::ReplaceStore { .. }
         ));
         assert!(matches!(
             verify_reauth_identity("@alice:hs", "DEV1", Some("@alice:hs"), Some("DEV1"), false),
-            ReauthDecision::ReplaceStore { .. }
-        ));
-        assert!(matches!(
-            verify_reauth_identity("@alice:hs", "DEV1", Some("@alice:hs"), None, true),
             ReauthDecision::ReplaceStore { .. }
         ));
     }
@@ -4903,6 +4949,46 @@ mod tests {
         let holds = |value: &[u8]| on_disk.windows(value.len()).any(|part| part == value);
         assert!(holds(in_state), "the state store encrypts them now");
         assert!(!holds(in_crypto));
+        let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_session_file_left_half_written_goes_with_the_next_write_and_at_a_logout() {
+        let paths = temp_paths("half-a-session");
+        paths.create_dirs().unwrap();
+        let keyring = TestKeyring::default();
+        let options = WorkerOptions::agent(SecretStoreMode::File);
+        let halves = ["session.json.4242-7.new", "session.json.tmp"];
+        // Not the app's own.
+        let mine = paths.data_dir.join("session.json.mine");
+        std::fs::write(&mine, b"mine").unwrap();
+        let leave = || {
+            for half in halves {
+                std::fs::write(paths.data_dir.join(half), b"half").unwrap();
+            }
+        };
+        let left = || {
+            let mut halves = halves.iter().map(|half| paths.data_dir.join(half));
+            halves.any(|half| half.exists())
+        };
+
+        leave();
+        let active = commit_fresh_session(&paths, logged_in("DEV1").await, &options, &keyring)
+            .await
+            .unwrap();
+        assert!(!left(), "a login leaves them");
+
+        leave();
+        save_tokens(&paths, &active.client, &active.passphrase, false, None, ())
+            .await
+            .unwrap();
+        assert!(!left(), "saving renewed tokens leaves them");
+
+        leave();
+        end(&paths, active).await;
+        clear_with(&paths, None, &keyring).await;
+        assert!(!left(), "a logout leaves them");
+        assert_eq!(std::fs::read(&mine).unwrap(), b"mine");
         let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
     }
 

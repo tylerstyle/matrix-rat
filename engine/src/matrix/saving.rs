@@ -7,13 +7,13 @@
 //! before set aside and none in its place, and the next start would ask for a login. (The
 //! login by a QR code has a rule of its own to the same end: `session::by_code`.)
 //!
-//! The server knows nothing of a stop: a login by password that has been sent makes its
-//! session there. One that is not saved here in the end is logged out again
-//! ([`Saving::ask`]).
+//! The server knows nothing of what happens here: a login that has been sent makes its
+//! session there. One that is not saved here in the end, as it was stopped in time or
+//! could not be saved, is logged out again ([`Saving::see`]).
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -21,10 +21,12 @@ use matrix_sdk::{Client, SendOutsideWasm};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::oneshot;
 
+use super::auth::renews;
 use super::{
-    MatrixCmd, MatrixEvent, MatrixEventTx, NOT_CONNECTED, WorkerOptions, refuse_send,
+    Left, MatrixCmd, MatrixEvent, MatrixEventTx, NOT_CONNECTED, WorkerOptions, refuse_send,
     wait_panic_abandon,
 };
+use crate::locks::lock_or_recover;
 use crate::rt;
 use crate::time::Instant;
 
@@ -35,71 +37,125 @@ use crate::time::Instant;
 pub(super) const CLOSING_MOST: Duration = Duration::from_secs(5);
 
 /// How long the server may take to log out a session that was not saved.
-const LOGOUT_MOST: Duration = Duration::from_secs(30);
+pub(super) const LOGOUT_MOST: Duration = Duration::from_secs(30);
 
-/// Whether a login has begun to change what is kept here.
-#[derive(Debug, Default)]
-pub(super) struct Saving {
-    begun: AtomicBool,
-    /// Tells the task of [`Self::ask`] that its session is kept. Dropped without a word,
-    /// with the login, it is not.
-    kept: Mutex<Option<oneshot::Sender<()>>>,
+/// The same while the app closes and nothing is changed here yet.
+pub(super) const LOGOUT_CLOSING: Duration = Duration::from_millis(1500);
+
+/// Said after why a login was not kept, where its session was logged out again.
+const NOT_KEPT: &str = "The login was not kept: its new session was logged out again.";
+
+/// The session of a login that was not kept. It names somebody, so it has no `Debug`.
+pub(super) struct NotKept {
+    /// What is left of it on the server.
+    pub left: Left,
+    /// The account it is of, if the server said so.
+    pub account: Option<String>,
 }
+
+impl NotKept {
+    /// What the user is told of it. The account is named: a login again as another one can
+    /// have given that a device with the very name of the one whose keys are here.
+    fn words(&self) -> String {
+        if self.left == Left::Nothing {
+            return NOT_KEPT.to_owned();
+        }
+        let account = self.account.as_deref().map_or_else(
+            || "the account you logged in as".to_owned(),
+            super::auth::shown_account,
+        );
+        format!(
+            "The login was not kept, but its new session may be left in the list of devices of \
+             {account}: sign it out there."
+        )
+    }
+}
+
+/// Whether a login has begun to change what is kept here, and what becomes of the session
+/// the server made for it.
+#[derive(Default)]
+pub(super) struct Saving {
+    begun: Arc<AtomicBool>,
+    /// To the task of [`Self::see`], which can log that session out again.
+    made: Mutex<Option<oneshot::Sender<Undo>>>,
+    /// `None`: there was none, or it is kept.
+    not_kept: Mutex<Option<NotKept>>,
+}
+
+/// To log a session out again, and to tell how that went.
+struct Undo(oneshot::Sender<Option<NotKept>>);
 
 impl Saving {
     /// Said right before the first change, and again before any that may be it.
     pub(super) fn begins(&self) {
         self.begun.store(true, Ordering::SeqCst);
-        if let Some(kept) = self.kept().take() {
-            let _ = kept.send(());
-        }
     }
 
     fn begun(&self) -> bool {
         self.begun.load(Ordering::SeqCst)
     }
 
-    fn kept(&self) -> std::sync::MutexGuard<'_, Option<oneshot::Sender<()>>> {
-        self.kept.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Sends the login by password `request` of `client`, in a task of its own: stopped
-    /// while the answer is on its way, the server has made the session all the same, and it
-    /// would stay among the account's sessions, unknown to the user. The task sees the
-    /// answer, and logs the session out if the login ends before it [`begins`](Self::begins)
-    /// to be saved. `renewed` is the user and the device of a login again: that device's
-    /// session is left alone, for logging it out would delete the device with its keys.
+    /// Sends the login by password `request` of `client` ([`Self::see`]). `renewed` is the
+    /// user and the device of a login again: that device's session is left alone, for
+    /// logging it out would delete the device with its keys.
     pub(super) async fn ask<T>(
         &self,
         client: &Client,
         renewed: Option<(&str, &str)>,
         request: impl Future<Output = matrix_sdk::Result<T>> + SendOutsideWasm + 'static,
     ) -> matrix_sdk::Result<()> {
-        let (kept, keeps) = oneshot::channel();
-        let (answer, answered) = oneshot::channel();
-        *self.kept() = Some(kept);
         let client = client.clone();
         let renewed = renewed.map(|(user, device)| (user.to_owned(), device.to_owned()));
-        rt::spawn(async move {
-            let result = request.await.map(|_| ());
-            let made = result.is_ok();
-            let _ = answer.send(result);
-            if !made || keeps.await.is_ok() {
-                return;
+        self.see(request, async move {
+            let (user, device) = session_of(&client)?;
+            if renewed.is_some_and(|(of, old)| renews((&of, &old), (&user, &device))) {
+                return None;
             }
-            let session = client
-                .user_id()
-                .zip(client.device_id())
-                .map(|(user, device)| (user.to_string(), device.to_string()));
-            if session.is_none() || session == renewed {
-                return;
-            }
-            let why = match rt::timeout(LOGOUT_MOST, client.matrix_auth().logout()).await {
-                Ok(Ok(_)) => return,
-                Ok(Err(err)) => crate::logsafe::kind(&err),
-                Err(_) => crate::logsafe::TIMED_OUT,
+            let stays = |why: crate::logsafe::Why| {
+                tracing::warn!(%why, "could not log out a session that was not saved");
+                Left::Device
             };
-            tracing::warn!(%why, "could not log out a session that was not saved");
+            let left = match rt::timeout(LOGOUT_MOST, client.matrix_auth().logout()).await {
+                Ok(Ok(_)) => Left::Nothing,
+                Ok(Err(err)) => stays(crate::logsafe::kind(&err)),
+                Err(_) => stays(crate::logsafe::TIMED_OUT),
+            };
+            Some(NotKept {
+                left,
+                account: Some(user),
+            })
+        })
+        .await
+    }
+
+    /// Sends the login `request` in a task of its own: stopped while the answer is on its
+    /// way, the server has made the session all the same, and it would stay among the
+    /// account's sessions, unknown to the user. The task sees the answer, and logs the
+    /// session out by `undo` if the login fails after it, or ends before it
+    /// [`begins`](Self::begins) to be saved. (One that is cut off later may have been
+    /// saved.) `undo` says what is left of the session; `None` where there is none to log
+    /// out.
+    pub(super) async fn see<T>(
+        &self,
+        request: impl Future<Output = matrix_sdk::Result<T>> + SendOutsideWasm + 'static,
+        undo: impl Future<Output = Option<NotKept>> + SendOutsideWasm + 'static,
+    ) -> matrix_sdk::Result<()> {
+        let (made, fate) = oneshot::channel();
+        let (answer, answered) = oneshot::channel();
+        *lock_or_recover(&self.made) = Some(made);
+        let begun = self.begun.clone();
+        rt::spawn(async move {
+            let _ = answer.send(request.await.map(|_| ()));
+            match fate.await {
+                Ok(Undo(tell)) => {
+                    let _ = tell.send(undo.await);
+                }
+                // The login is gone without a word.
+                Err(_) if !begun.load(Ordering::SeqCst) => {
+                    undo.await;
+                }
+                Err(_) => {}
+            }
         });
         match answered.await {
             Ok(result) => result,
@@ -107,6 +163,47 @@ impl Saving {
             Err(gone) => Err(matrix_sdk::Error::UnknownError(Box::new(gone))),
         }
     }
+
+    /// The login failed: the session the server may have made for it is logged out again
+    /// ([`Self::words`] has how that went). Nothing stops it any more.
+    async fn undo(&self) {
+        let Some(made) = lock_or_recover(&self.made).take() else {
+            return;
+        };
+        self.begins();
+        let (tell, told) = oneshot::channel();
+        if made.send(Undo(tell)).is_ok()
+            && let Ok(not_kept) = told.await
+        {
+            *lock_or_recover(&self.not_kept) = not_kept;
+        }
+    }
+
+    /// The login gave its session back itself (`auth/browser.rs`), and this became of it:
+    /// that is not done once more.
+    #[cfg(target_family = "wasm")]
+    pub(super) fn given_back(&self, not_kept: NotKept) {
+        self.begins();
+        drop(lock_or_recover(&self.made).take());
+        *lock_or_recover(&self.not_kept) = Some(not_kept);
+    }
+
+    /// What the login screen says of the login that failed with `err`.
+    pub(super) fn words(&self, err: &anyhow::Error) -> String {
+        let why = format!("{err:#}");
+        match &*lock_or_recover(&self.not_kept) {
+            None => why,
+            Some(not_kept) => {
+                format!("{}. {}", why.trim_end_matches(['.', ' ']), not_kept.words())
+            }
+        }
+    }
+}
+
+/// The user and the device `client` is logged in as.
+pub(super) fn session_of(client: &Client) -> Option<(String, String)> {
+    let (user, device) = client.user_id().zip(client.device_id())?;
+    Some((user.to_string(), device.to_string()))
 }
 
 /// How a login ended for the worker.
@@ -120,9 +217,11 @@ pub(super) enum Through<T> {
 
 /// Runs `login` beside the command channel, so that Esc and quitting work at every stage,
 /// up to where it began to be saved ([`Saving`]); `urls` is what it has to say meanwhile
-/// (the page the user is to open). An app that closes after that waits for it, for
-/// `closing_most`. A page that lost the session to another one ends at once, also then:
-/// the write fence keeps what it still does off the other's session.
+/// (the page the user is to open). One that fails ends once its session is logged out
+/// again. An app that closes after that waits for it, for `closing_most`; before that, the
+/// login is over, and the app waits for the logout of a session the server may have made
+/// already, for [`LOGOUT_CLOSING`]. A page that lost the session to another one ends at
+/// once, also then: the write fence keeps what it still does off the other's session.
 pub(super) async fn see_through<T>(
     login: impl Future<Output = Result<T>>,
     saving: &Saving,
@@ -132,7 +231,13 @@ pub(super) async fn see_through<T>(
     events: &MatrixEventTx,
     options: &mut WorkerOptions,
 ) -> Through<T> {
-    tokio::pin!(login);
+    let mut login = Box::pin(async {
+        let result = login.await;
+        if result.is_err() {
+            saving.undo().await;
+        }
+        result
+    });
     // Once the app closes: until when the login is waited for.
     let mut closes_at: Option<Instant> = None;
     let mut open = true;
@@ -174,6 +279,9 @@ pub(super) async fn see_through<T>(
                 Some(MatrixCmd::Abandon) => return Through::Closing(None),
                 Some(MatrixCmd::Shutdown) | None => {
                     if !saving.begun() {
+                        drop(login);
+                        // After Esc its task goes on by itself; here it ends with the app.
+                        let _ = rt::timeout(LOGOUT_CLOSING, saving.undo()).await;
                         return Through::Closing(None);
                     }
                     // Nothing comes after the end of the channel.

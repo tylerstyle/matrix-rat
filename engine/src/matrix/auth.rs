@@ -8,6 +8,7 @@
 //! are built natively too, for their tests.
 
 use matrix_sdk::Client;
+use matrix_sdk::ruma::UserId;
 use serde::{Deserialize, Serialize};
 
 #[cfg(not(target_family = "wasm"))]
@@ -170,12 +171,17 @@ pub enum RestoreOutcome {
     /// (a login by the browser that did not come back, a logout's note, no storage).
     #[cfg(target_family = "wasm")]
     Note(String),
-    /// A session to run at once, with `notice` for the user when there is one. In the
-    /// browser: the answer to a login by the browser came back and the login is done (a
-    /// new device's note, as after `reauth_browser` natively), or a saved session was
-    /// restored past something to say (an answer that was not for this tab). On this
-    /// system: a saved session restored after its caches would not open and were set
-    /// aside.
+    /// The browser's: the answer to a login by the browser came back and the login is
+    /// done, with a new device's note for the user when there is one (as after
+    /// `reauth_browser` natively).
+    #[cfg(target_family = "wasm")]
+    LoggedIn {
+        session: ActiveSession,
+        notice: Option<String>,
+    },
+    /// A saved session restored, with `notice` for the user when there is one. In the
+    /// browser: past something to say (an answer that was not for this tab). On this
+    /// system: after its caches would not open and were set aside.
     Running {
         session: ActiveSession,
         notice: Option<String>,
@@ -252,19 +258,66 @@ pub struct ReauthOutcome {
     pub kept_device: bool,
 }
 
+/// Whether a login again came back as the account of the session it is for, `expected`:
+/// the whole ids, server and all.
+pub(super) fn same_account(expected: &str, actual: &str) -> bool {
+    match (UserId::parse(expected), UserId::parse(actual)) {
+        (Ok(expected), Ok(actual)) => expected == actual,
+        _ => false,
+    }
+}
+
+/// Whether the session of `new` (user and device) may be the one a login again was for,
+/// `target`, so that logging it out could delete the device whose keys are here. The case
+/// of the user id does not count: a device too many in the list is the smaller harm.
+pub(super) fn renews(target: (&str, &str), new: (&str, &str)) -> bool {
+    target.1 == new.1 && target.0.eq_ignore_ascii_case(new.0)
+}
+
+/// A user id as the login screen names it: it can be 255 bytes long, and the form is as
+/// narrow as a phone.
+pub(super) fn shown_account(id: &str) -> String {
+    crate::text::truncate(&crate::text::sanitize_line(id), 40)
+}
+
+/// Said on the form of a login again that came back as `actual`, not as `expected`, whose
+/// session it is for. That form has a button "Log out".
+pub(super) fn other_account(expected: &str, actual: &str) -> String {
+    format!(
+        "You logged in as {}, but this session is {}'s. Log in as that account (if your browser \
+         picks the other, sign out there first), or choose \"Log out\" to use another one.",
+        shown_account(actual),
+        shown_account(expected)
+    )
+}
+
+/// The same where the session is gone meanwhile (another tab logged it out): the ordinary
+/// login screen opens.
+#[cfg(any(target_family = "wasm", test))]
+pub(super) fn other_account_without_session(expected: &str, actual: &str) -> String {
+    format!(
+        "You logged in as {}, but this login was for {}. Log in again as the one you want.",
+        shown_account(actual),
+        shown_account(expected)
+    )
+}
+
 /// The native session's (the browser's has `record::relogin`).
 #[cfg(not(target_family = "wasm"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReauthDecision {
     KeepStore,
+    /// The login is not kept, and nothing here changes.
+    OtherAccount,
     /// `reason` is for the log, so it names no user and no device.
     ReplaceStore {
         reason: &'static str,
     },
 }
 
-/// Pure identity verification for re-authentication: only reuse the existing store when
-/// both `user_id` and `device_id` match exactly and `<data>/store` still exists.
+/// Pure identity verification for re-authentication: another account's login is not kept,
+/// and the existing store is only reused when both `user_id` and `device_id` match exactly
+/// and `<data>/store` still exists.
 #[cfg(not(target_family = "wasm"))]
 pub fn verify_reauth_identity(
     expected_user_id: &str,
@@ -273,10 +326,8 @@ pub fn verify_reauth_identity(
     actual_device_id: Option<&str>,
     store_exists: bool,
 ) -> ReauthDecision {
-    if actual_user_id != Some(expected_user_id) {
-        return ReauthDecision::ReplaceStore {
-            reason: "signed in as a different user",
-        };
+    if !actual_user_id.is_some_and(|actual| same_account(expected_user_id, actual)) {
+        return ReauthDecision::OtherAccount;
     }
     if actual_device_id != Some(expected_device_id) {
         return ReauthDecision::ReplaceStore {

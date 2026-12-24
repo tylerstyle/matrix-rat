@@ -256,6 +256,22 @@ pub(crate) fn active_registration() -> Option<ServiceWorkerRegistration> {
     })
 }
 
+/// The registration the browser keeps for this page's own scope, also before this page
+/// has registered its worker. `None` where there is none: a wider one that covers this
+/// page is another app's of the same origin.
+pub(crate) async fn kept_registration() -> Option<ServiceWorkerRegistration> {
+    let container = container()?;
+    let base = dom::document()?.base_uri().ok().flatten()?;
+    let scope = web_sys::Url::new_with_base("./", &base).ok()?.href();
+    let found = JsFuture::from(container.get_registration_with_document_url(&scope));
+    let registration = found
+        .await
+        .ok()?
+        .dyn_into::<ServiceWorkerRegistration>()
+        .ok()?;
+    (registration.scope() == scope).then_some(registration)
+}
+
 /// Waits up to `wait` for `navigator.serviceWorker.ready` to resolve to an active
 /// registration (e.g. Android Chrome's first visit while `sw.js` finishes installing).
 /// Returns `None` immediately if service workers are unsupported or registration failed.

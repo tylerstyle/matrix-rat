@@ -279,6 +279,7 @@ impl super::App {
             return;
         };
         let had_worker_task = popup.user_searching && !was_debouncing;
+        popup.person_edited();
         if !matches!(popup.stage, Stage::Direct | Stage::Invite) {
             popup.clear_user_search();
             if has_matrix && had_worker_task {
@@ -346,6 +347,7 @@ impl super::App {
         {
             self.send_matrix(MatrixCmd::SearchUsers { generation, query });
         }
+        self.check_person();
     }
 
     pub(super) fn on_user_search_results(&mut self, generation: u64, mut results: Vec<UserMatch>) {
@@ -384,7 +386,9 @@ impl super::App {
         }
         popup.user.set(&picked.user_id);
         popup.error = None;
+        popup.person_edited();
         self.cancel_user_search();
+        self.check_person();
     }
 }
 

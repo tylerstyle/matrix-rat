@@ -707,7 +707,7 @@ pub(super) async fn verified_here(client: &Client, user_id: &UserId) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::matrix) mod tests {
     use matrix_sdk::ruma::user_id;
 
     use super::*;
@@ -895,7 +895,7 @@ mod tests {
 
     /// Gives the account a new identity (new cross-signing keys), over the one it has
     /// if it has one, as "reset your identity" in another client does.
-    async fn new_identity(client: &Client, password: &str) {
+    pub(in crate::matrix) async fn new_identity(client: &Client, password: &str) {
         let user_id = client.user_id().expect("logged in").to_string();
         let Some(handle) = client
             .encryption()

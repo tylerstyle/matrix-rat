@@ -15,11 +15,11 @@ use crate::logsafe::{self, PLAIN_HTTP};
 use crate::matrix::spaces::fake::{self, Reply, Request};
 
 const WELL_KNOWN: &str = "/.well-known/matrix/client";
-const LOGIN: &str = "/_matrix/client/v3/login";
+pub(super) const LOGIN: &str = "/_matrix/client/v3/login";
 const REFRESH: &str = "/_matrix/client/v3/refresh";
 const VERSIONS: &str = "/_matrix/client/versions";
-const WHOAMI: &str = "/_matrix/client/v3/account/whoami";
-const TOKEN: &str = "/oauth/token";
+pub(super) const WHOAMI: &str = "/_matrix/client/v3/account/whoami";
+pub(super) const TOKEN: &str = "/oauth/token";
 const PASSWORD: &str = "alicepass";
 
 fn options() -> WorkerOptions {
@@ -78,7 +78,7 @@ async fn https_naming(
 }
 
 /// What `server` was asked at `path`, one body each.
-fn asked(server: &fake::Server, path: &str) -> Vec<String> {
+pub(super) fn asked(server: &fake::Server, path: &str) -> Vec<String> {
     let requests = server.requests().into_iter();
     requests
         .filter(|request| request.path == path)
@@ -457,7 +457,7 @@ async fn a_login_again_on_https_goes_to_no_plain_http_address_and_the_session_is
 
 /// A homeserver with a login by the browser, once its address is set; the page is at
 /// `page` (`None`: at the server itself), and `answer` has the first say.
-async fn with_browser_login(
+pub(super) async fn with_browser_login(
     page: Option<&str>,
     answer: impl Fn(&Request) -> Option<Reply> + Send + Sync + 'static,
 ) -> (fake::Server, Arc<OnceLock<String>>) {
@@ -503,15 +503,19 @@ async fn approve(mut told: UnboundedReceiver<MatrixEvent>) {
     let Some(MatrixEvent::BrowserLoginUrl(page)) = told.recv().await else {
         panic!("no page is opened");
     };
-    let page = Url::parse(&page).unwrap();
+    approve_page(&page).await;
+    // The login has more to say than the page.
+    while told.recv().await.is_some() {}
+}
+
+pub(super) async fn approve_page(page: &str) {
+    let page = Url::parse(page).unwrap();
     let asked: HashMap<_, _> = page.query_pairs().into_owned().collect();
     let mut back = Url::parse(&asked["redirect_uri"]).unwrap();
     back.query_pairs_mut()
         .append_pair("code", "approved")
         .append_pair("state", &asked["state"]);
     reqwest::get(back).await.unwrap();
-    // The login has more to say than the page.
-    while told.recv().await.is_some() {}
 }
 
 #[tokio::test(flavor = "multi_thread")]

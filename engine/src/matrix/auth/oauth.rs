@@ -553,6 +553,17 @@ pub(crate) fn revocation_request(token: &str, hint: &str, client_id: &str) -> Ze
     )
 }
 
+/// The token that ends a login that is not kept, with its `token_type_hint`: the refresh
+/// token, which lasts as long as the login does, else the access token. Never both: once
+/// the first has ended the login, a server may refuse the second, and it would look as if
+/// the login were still there.
+pub(crate) fn ends_login<'a>(access: &'a str, refresh: Option<&'a str>) -> (&'a str, &'static str) {
+    match refresh {
+        Some(refresh) => (refresh, "refresh_token"),
+        None => (access, "access_token"),
+    }
+}
+
 /// The tokens the token endpoint granted.
 pub(crate) struct Granted {
     pub access_token: String,
@@ -1164,6 +1175,12 @@ mod tests {
         assert_eq!(get("token"), ["at+1"]);
         assert_eq!(get("token_type_hint"), ["access_token"]);
         assert_eq!(get("client_id"), ["01CLIENT"]);
+    }
+
+    #[test]
+    fn a_login_that_is_not_kept_ends_with_one_token() {
+        assert_eq!(ends_login("at", Some("rt")), ("rt", "refresh_token"));
+        assert_eq!(ends_login("at", None), ("at", "access_token"));
     }
 
     #[test]
