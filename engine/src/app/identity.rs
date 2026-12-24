@@ -783,7 +783,8 @@ mod tests {
         app.on_matrix(status(crate::matrix::DeviceTrust::Unknown));
         assert_eq!(reason(&app), None);
         app.on_matrix(status(crate::matrix::DeviceTrust::Unverified));
-        assert_eq!(reason(&app), Some(crate::matrix::THIS_DEVICE_FIRST));
+        let first = "Verify this device first (Settings → Encryption).";
+        assert_eq!(reason(&app), Some(first));
         while commands.try_recv().is_ok() {}
         app.activate_user_info_row(UserInfoRow::Action(UserAction::Verify));
         while let Ok(command) = commands.try_recv() {
@@ -795,10 +796,7 @@ mod tests {
         let Some(Modal::UserInfo(popup)) = &app.modal else {
             panic!("no details");
         };
-        assert_eq!(
-            popup.error.as_deref(),
-            Some(crate::matrix::THIS_DEVICE_FIRST)
-        );
+        assert_eq!(popup.error.as_deref(), Some(first));
         app.on_matrix(status(crate::matrix::DeviceTrust::Verified));
         assert_eq!(reason(&app), None);
     }
@@ -875,7 +873,8 @@ mod tests {
             popup
                 .action_disabled_reason(UserAction::WithdrawVerification, &app.user_info_ctx(CAROL))
         };
-        assert_eq!(reason(&app), Some(OWN_REPLACED));
+        let first = "Verify this device first (Settings → Encryption).";
+        assert_eq!(reason(&app), Some(first));
         // This device is verified again.
         app.on_matrix(replaced(false));
         assert_eq!(reason(&app), None);

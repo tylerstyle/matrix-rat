@@ -47,6 +47,43 @@ pub struct VerifyState {
     pub keys_warned: bool,
 }
 
+/// Why this device cannot verify another person.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeopleRefusal {
+    /// The account has no cross-signing identity.
+    NotSetUp,
+    /// This device is not verified itself.
+    Unverified,
+    /// It lacks the signing keys.
+    KeysMissing,
+}
+
+impl PeopleRefusal {
+    /// What to do first, for the one line there is under a greyed action.
+    pub fn short(self) -> &'static str {
+        match self {
+            Self::NotSetUp => "Set up encryption first (Settings → Encryption).",
+            Self::Unverified => "Verify this device first (Settings → Encryption).",
+            Self::KeysMissing => "Get your signing keys first (Settings → Encryption).",
+        }
+    }
+
+    /// Why, and what to do.
+    pub fn long(self) -> &'static str {
+        match self {
+            Self::NotSetUp => {
+                "Your account has no keys to verify others with. Set up encryption first \
+                 (Settings → Encryption)."
+            }
+            Self::Unverified => THIS_DEVICE_FIRST,
+            Self::KeysMissing => {
+                "This device lacks your signing keys, so it cannot verify other people yet. Get \
+                 them first (Settings → Encryption)."
+            }
+        }
+    }
+}
+
 /// What the status line suggests, if anything.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Hint {
@@ -89,20 +126,36 @@ impl VerifyState {
 
     /// Why this device cannot verify another person now. Only what is known: nothing while the
     /// status is still loading, or while the signing keys may still come.
-    pub fn people_refusal(&self, now: Instant) -> Option<&'static str> {
+    pub fn people_refusal(&self, now: Instant) -> Option<PeopleRefusal> {
         let security = self.security?;
         match (security.identity, security.device) {
-            (Identity::Missing, _) => Some(
-                "Your account has no keys to verify others with. Set up encryption first \
-                 (Settings → Encryption).",
-            ),
-            (Identity::Present, DeviceTrust::Unverified) => Some(THIS_DEVICE_FIRST),
-            _ if self.keys_missing(now) => Some(
-                "This device lacks your signing keys, so it cannot verify other people yet. Get \
-                 them first (Settings → Encryption).",
-            ),
+            (Identity::Missing, _) => Some(PeopleRefusal::NotSetUp),
+            (Identity::Present, DeviceTrust::Unverified) => Some(PeopleRefusal::Unverified),
+            _ if keys_missing(&security) && !self.keys_may_come(now) => {
+                Some(PeopleRefusal::KeysMissing)
+            }
             _ => None,
         }
+    }
+
+    /// The verification that runs is with another person, and this device cannot verify them:
+    /// why.
+    pub fn person_refused(&self, now: Instant) -> Option<PeopleRefusal> {
+        self.active().filter(|flow| !flow.own)?;
+        self.people_refusal(now)
+    }
+
+    /// Another person asks, and this device cannot answer that.
+    pub fn request_refused(&self, now: Instant) -> Option<PeopleRefusal> {
+        self.active()
+            .filter(|flow| flow.stage == VerifyStage::Requested)?;
+        self.person_refused(now)
+    }
+
+    /// This device was verified less than [`KEYS_GRACE`] ago.
+    fn keys_may_come(&self, now: Instant) -> bool {
+        self.done_at
+            .is_some_and(|at| now.saturating_duration_since(at) < KEYS_GRACE)
     }
 
     /// This device lacks the signing keys, and it is time to say so: no verification
@@ -110,9 +163,7 @@ impl VerifyState {
     pub fn keys_missing(&self, now: Instant) -> bool {
         self.security.as_ref().is_some_and(keys_missing)
             && self.active().is_none()
-            && !self
-                .done_at
-                .is_some_and(|at| now.saturating_duration_since(at) < KEYS_GRACE)
+            && !self.keys_may_come(now)
     }
 
     /// The finished verification of this device is on screen (or would be), and the
@@ -167,42 +218,44 @@ fn fix_buttons(security: &Security) -> &'static [Button] {
 }
 
 /// What the popup says of an identity of the user's own account that is not the one this
-/// device had verified ([`Security::replaced`]). Most often the user did that: so it begins
-/// with that, and only then says what to do otherwise. `buttons`: the ones shown with it.
+/// device had verified ([`Security::replaced`]). What it can mean at worst, and what to do then,
+/// comes before the way on for somebody who did it: a low window shows only the beginning.
+/// `buttons`: the ones shown with it.
 pub fn replaced(buttons: &[Button]) -> [&'static str; 3] {
     [
         "Your account has another encryption identity than the one this device had verified.",
+        "If you neither reset it nor set up encryption in another app, someone else may have \
+         access to your account. Before you verify anything, look at your sessions (Settings → \
+         Sessions) and change your password.",
         match (
             buttons.contains(&Button::VerifyAgain),
             buttons.contains(&Button::RecoveryKey),
         ) {
             (true, true) => {
-                "If you reset it yourself, verify this device again: with a device that is \
-                 verified, or with your new recovery key. After that, verify again the people \
-                 you had verified."
+                "If it was you, verify this device again: with a device that is verified, or \
+                 with your new recovery key. After that, verify again the people you had \
+                 verified."
             }
             (true, false) => {
-                "If you reset it yourself, verify this device again, with a device that is \
-                 verified. After that, verify again the people you had verified."
+                "If it was you, verify this device again, with a device that is verified. \
+                 After that, verify again the people you had verified."
             }
             (false, true) => {
-                "If you reset it yourself, verify this device again: enter your new recovery \
-                 key. After that, verify again the people you had verified."
+                "If it was you, verify this device again: enter your new recovery key. After \
+                 that, verify again the people you had verified."
             }
             (false, false) => {
-                "If you reset it yourself, verify this device again: start a verification of \
-                 this session on the device where you did that. After that, verify again the \
-                 people you had verified."
+                "If it was you, verify this device again: start a verification of this session \
+                 on the device where you did that. After that, verify again the people you had \
+                 verified."
             }
         },
-        "If you did not, someone else may have access to your account. Before you verify \
-         anything, look at your sessions (Settings → Sessions) and change your password.",
     ]
 }
 
 /// The same for a request of another device that comes meanwhile.
 pub const REPLACED_ASKED: &str = "Your account's encryption identity was replaced since this \
-                                  device verified it. Accept only if you reset it yourself.";
+                                  device verified it. Accept only if that was you.";
 
 /// What to say when a comparison between two of the user's devices verified nothing
 /// ([`VerifyStage::Unconfirmed`]): the headline and what to do. There are harmless reasons
@@ -491,6 +544,9 @@ impl VerifyPopup {
             }
             PopupKind::Flow => match state.flow.as_ref().map(|f| &f.stage) {
                 None => &[B::Close],
+                Some(VerifyStage::Requested) if state.request_refused(Instant::now()).is_some() => {
+                    &[B::Close]
+                }
                 Some(VerifyStage::Requested) => &[B::Accept, B::Decline],
                 Some(VerifyStage::Ready) => &[B::Start, B::Cancel],
                 // Only once the user can see everything there is to compare.
@@ -520,9 +576,15 @@ impl VerifyPopup {
         self.kind == PopupKind::SetUp && self.password.is_some() && !state.setting_up
     }
 
-    /// What Esc does: decline, cancel or close, whichever fits.
+    /// What Esc does: decline, cancel or close, whichever fits. (A request that cannot be
+    /// answered here is not declined: that would end it for the user's other devices, too.)
     pub fn escape(&self, state: &VerifyState) -> Button {
         match (self.kind, state.active().map(|f| &f.stage)) {
+            (PopupKind::Flow, Some(VerifyStage::Requested))
+                if state.request_refused(Instant::now()).is_some() =>
+            {
+                Button::Close
+            }
             (PopupKind::Flow, Some(VerifyStage::Requested)) => Button::Decline,
             (PopupKind::Flow, Some(VerifyStage::Saving)) => Button::Close,
             (PopupKind::Flow, Some(_)) => Button::Cancel,
@@ -752,13 +814,14 @@ mod tests {
             security.recovery = recovery;
             state.security = Some(security);
             let buttons = popup.buttons(&state);
-            let [_, reset, otherwise] = replaced(buttons);
-            assert!(reset.starts_with("If you reset it yourself, verify this device again"));
+            let [_, otherwise, reset] = replaced(buttons);
+            assert!(reset.starts_with("If it was you, verify this device again"));
+            assert!(reset.ends_with("verify again the people you had verified."));
             assert_eq!(
                 reset.contains("recovery key"),
                 buttons.contains(&B::RecoveryKey)
             );
-            assert!(otherwise.starts_with("If you did not,"));
+            assert!(otherwise.starts_with("If you neither reset it nor set up encryption"));
         }
         // A request that waits comes first.
         state.flow = flow(VerifyStage::Requested).flow;
@@ -805,17 +868,17 @@ mod tests {
             device: DeviceTrust::Unverified,
             ..present
         };
-        assert_eq!(refused(unverified), Some(THIS_DEVICE_FIRST));
+        assert_eq!(refused(unverified), Some(PeopleRefusal::Unverified));
         let missing = Security {
             identity: Identity::Missing,
             ..unverified
         };
-        assert!(refused(missing).is_some_and(|why| why.contains("Set up encryption first")));
+        assert_eq!(refused(missing), Some(PeopleRefusal::NotSetUp));
         let without_keys = Security {
             device: DeviceTrust::Verified,
             ..present
         };
-        assert!(refused(without_keys).is_some_and(|why| why.contains("lacks your signing keys")));
+        assert_eq!(refused(without_keys), Some(PeopleRefusal::KeysMissing));
         assert_eq!(
             refused(Security {
                 signing_keys: true,

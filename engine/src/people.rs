@@ -23,7 +23,7 @@ pub struct UserInfoCtx {
     /// The user's own identity is another one than this device had verified
     /// ([`crate::matrix::Security::replaced`]).
     pub own_replaced: bool,
-    /// Why this device cannot verify another person, if it is known that it cannot
+    /// What to do before this device can verify another person, if it is known that it cannot
     /// ([`crate::verify::VerifyState::people_refusal`]).
     pub verify_refusal: Option<&'static str>,
 }
@@ -293,7 +293,7 @@ impl UserInfoPopup {
         match action {
             UserAction::Mention => (!ctx.can_mention).then_some("Open a joined room to mention."),
             UserAction::WithdrawVerification if ctx.connected && ctx.own_replaced => {
-                Some(crate::matrix::OWN_REPLACED)
+                Some(crate::verify::PeopleRefusal::Unverified.short())
             }
             UserAction::DirectChat
             | UserAction::IgnoreToggle

@@ -38,7 +38,7 @@ use matrix_sdk_base::crypto::vodozemac::{Ed25519PublicKey, Ed25519SecretKey};
 use zeroize::Zeroizing;
 
 use super::devices::password_offered;
-use super::verify::identity_published;
+use super::verify::{identity_published, own_identity_verified};
 use crate::rt;
 
 // ----- what the UI sees ---------------------------------------------------------------
@@ -126,6 +126,29 @@ impl std::fmt::Debug for RecoveryOutcome {
 fn failed(what: &str, err: &(dyn std::error::Error + 'static)) -> RecoveryOutcome {
     tracing::warn!(why = %crate::logsafe::kind(err), "{what}");
     RecoveryOutcome::Failed(format!("{what}: {err}"))
+}
+
+/// What the recovery key brought this device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Recovered {
+    /// Whatever there is: with the account's main key this device counts as verified.
+    All,
+    /// The main key is not kept in the account's recovery (some apps keep it to themselves),
+    /// so this device still does not know the account's identity for sure.
+    NotTheMainKey,
+}
+
+/// To be asked once the recovery key was accepted.
+pub(super) async fn recovered(client: &Client) -> Recovered {
+    let status = client.encryption().cross_signing_status().await;
+    if status.is_some_and(|status| status.has_master)
+        || own_identity_verified(client).await != Some(false)
+    {
+        Recovered::All
+    } else {
+        tracing::info!("the account's recovery holds no main key");
+        Recovered::NotTheMainKey
+    }
 }
 
 const SET_UP_FAILED: &str = "Could not set up recovery";

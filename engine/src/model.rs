@@ -384,7 +384,7 @@ impl UtdWhy {
                 "Unable to decrypt: the sender's device did not share the key with this device"
             }
             Self::SenderIdentityChanged => {
-                "Not decrypted: you had verified the sender, and that no longer counts"
+                "Not decrypted: the sender is no longer verified, see their details"
             }
             Self::SenderDeviceUnsigned => {
                 "Not decrypted: sent from a device its owner has not verified"
@@ -503,7 +503,7 @@ impl Shield {
     pub fn label(self) -> &'static str {
         match self {
             Shield::UnverifiedDevice => "⚠ from an unverified device",
-            Shield::IdentityChanged => "⚠ sender is no longer verified",
+            Shield::IdentityChanged => "⚠ sender is no longer verified: see their details",
             Shield::SenderMismatch => "⚠ sent on the sender's behalf (not this room's bridge)",
             Shield::NotEncrypted => "not encrypted",
             Shield::Unconfirmed => "sender not confirmed",

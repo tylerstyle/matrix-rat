@@ -43,7 +43,10 @@ impl App {
             is_self: self.user_id.as_deref() == Some(user_id),
             ignored: self.ignored_users.contains(user_id),
             own_replaced: self.own_replaced(),
-            verify_refusal: self.verify.people_refusal(crate::time::Instant::now()),
+            verify_refusal: self
+                .verify
+                .people_refusal(crate::time::Instant::now())
+                .map(crate::verify::PeopleRefusal::short),
         }
     }
 

@@ -313,6 +313,12 @@ pub(super) mod tests {
             side
         }
 
+        /// The other person, on a device they have not verified.
+        pub async fn unverified_them() -> Self {
+            let them = user_id!("@them:localhost");
+            Self::unverified(them, OlmMachine::new(them, device_id!("THEIRS")).await).await
+        }
+
         /// Asks the server for the keys of `other`.
         pub async fn meets(&self, other: &Side) {
             let (id, _) = self.machine.query_keys_for_users([other.user]);
@@ -374,6 +380,11 @@ pub(super) mod tests {
                 .receive_verification_event(event)
                 .await
                 .unwrap();
+        }
+
+        /// What a server has of this side, for the devices of its own account.
+        pub fn known_to_the_account(&self) -> Value {
+            self.published.clone()
         }
 
         /// What a server answers somebody else who asks for the keys of this side.
@@ -564,7 +575,15 @@ pub(super) mod tests {
             .homeserver_url(server)
             .request_config(RequestConfig::new().disable_retry());
         let (client, handle) = handle.build(builder, stores).await.unwrap();
-        let session = matrix_sdk::AuthSession::Matrix(MatrixSession {
+        client.restore_session(session(user, device)).await.unwrap();
+        let inner = handle.inner.as_ref().and_then(Weak::upgrade).unwrap();
+        let machine = inner.olm_machine().await.clone().unwrap();
+        (client, handle, machine)
+    }
+
+    /// The login of `user` on `device`.
+    pub(in crate::matrix) fn session(user: &UserId, device: &DeviceId) -> matrix_sdk::AuthSession {
+        matrix_sdk::AuthSession::Matrix(MatrixSession {
             meta: matrix_sdk::SessionMeta {
                 user_id: user.to_owned(),
                 device_id: device.to_owned(),
@@ -573,27 +592,32 @@ pub(super) mod tests {
                 access_token: "token".into(),
                 refresh_token: None,
             },
-        });
-        client.restore_session(session).await.unwrap();
-        let inner = handle.inner.as_ref().and_then(Weak::upgrade).unwrap();
-        let machine = inner.olm_machine().await.clone().unwrap();
-        (client, handle, machine)
+        })
     }
 
     /// The other person.
     pub(in crate::matrix) async fn them() -> Side {
+        them_on("THEIRS").await
+    }
+
+    /// The same, on the device `device`, and with an identity made there.
+    pub(in crate::matrix) async fn them_on(device: &str) -> Side {
         let them = user_id!("@them:localhost");
-        Side::new(them, OlmMachine::new(them, device_id!("THEIRS")).await).await
+        Side::new(them, OlmMachine::new(them, device.into()).await).await
     }
 
     pub(in crate::matrix) async fn up_to_the_emoji_at(server: &str) -> Two {
         up_to_the_emoji_of(ours_at(server).await).await
     }
 
-    pub(in crate::matrix) async fn up_to_the_emoji_of(
+    pub(in crate::matrix) async fn up_to_the_emoji_of(ours: (Client, CryptoHandle, Side)) -> Two {
+        up_to_the_emoji_with(ours, them().await).await
+    }
+
+    pub(in crate::matrix) async fn up_to_the_emoji_with(
         (client, handle, ours): (Client, CryptoHandle, Side),
+        theirs: Side,
     ) -> Two {
-        let theirs = them().await;
         let (me, them) = (ours.user, theirs.user);
         ours.meets(&theirs).await;
         theirs.meets(&ours).await;

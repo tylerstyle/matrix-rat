@@ -1314,7 +1314,8 @@ There is no command that lists or removes profiles; a profile is its two folders
   account's signing keys (some apps keep the master key to themselves). Resetting your
   whole encryption identity (when every device and the recovery key are lost) is done
   in another app, such as Element.
-- **Your recovery key opens your encrypted history** and confirms new devices as yours:
+- **Your recovery key opens your encrypted history** and confirms new devices as yours (if
+  your account's main key is kept with it, see "When this device counts as verified"):
   keep it away from the devices it protects. matrix-rat shows it once and wipes it from
   its own memory when its page closes. If the server asks you to log in again while it
   is on screen (an expired session), it comes back after that login; if the session
@@ -1378,20 +1379,25 @@ There is no command that lists or removes profiles; a profile is its two folders
   open room is watched when it is encrypted, and it lists at most 50 people by name (the
   rest are counted).
 - **When this device counts as verified:** once it knows your account's identity for sure,
-  from a comparison with a device that is verified itself, or from your recovery key. That
-  the server shows it as signed is not enough. If the emoji match but the other device is
-  not verified, or your encryption was reset a short time ago, matrix-rat says that the
-  comparison did not confirm your account's identity, and this device stays unverified:
-  verify it again with a device that is verified, or enter your recovery key. A device that is
-  not verified cannot verify other people either, and says so instead of asking them; when
-  somebody asks you meanwhile, answer on a device that is verified, or verify this one and let
-  them ask again.
+  from a comparison with a device that is verified itself, or from your recovery key, if your
+  account's main key is kept with it. (Some apps keep that key to themselves. Then the recovery
+  key opens your encrypted history, matrix-rat says that the main key was not there, and this
+  device still has to be verified with one that is.) That the server shows it as signed is not
+  enough. If the emoji match but the other device is not verified, or your encryption was reset
+  a short time ago, matrix-rat says that the comparison did not confirm your account's identity,
+  and this device stays unverified: verify it again with a device that is verified, or enter
+  your recovery key.
+- **Verifying other people** takes a device that is verified itself and has your signing keys.
+  Any other says so instead of asking them; when somebody asks you meanwhile, answer on a device
+  that is verified, or verify this one and let them ask again. The same goes for the other side:
+  if the device they used is not verified itself, they do not count as verified, and matrix-rat
+  says so.
 - **"⚠ your identity was replaced — details"** in the status line ("⚠ identity replaced" where
   there is less room): your account has another encryption identity than the one this device had
-  verified. It never shows on a device that has not been verified yet. If you reset it yourself,
-  verify this device again: with a device that is verified, or with your new recovery key. If you
-  did not, someone else may have access to your account: look at your sessions and change your
-  password before you verify anything.
+  verified. If you neither reset it nor set up encryption in another app, someone else may have
+  access to your account: look at your sessions and change your password before you verify
+  anything. If it was you, verify this device again: with a device that is verified, or with your
+  new recovery key. It never shows on a device that has not been verified yet.
 - **"⚠ keys missing — fix"** in the status line: this device is verified, but it did not
   get your signing keys, so it cannot verify your other devices or other people, and
   older encrypted messages may stay locked. That can happen, rarely, when the new device

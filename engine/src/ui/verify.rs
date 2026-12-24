@@ -14,8 +14,8 @@ use crate::text::{width, wrap_at_spaces};
 use crate::theme::{Role, Theme};
 use crate::time::Instant;
 use crate::verify::{
-    Button, Hint, PopupKind, REPLACED_ASKED, VerifyPopup, VerifyState, describe, replaced, stuck,
-    unconfirmed,
+    Button, Hint, PeopleRefusal, PopupKind, REPLACED_ASKED, VerifyPopup, VerifyState, describe,
+    replaced, stuck, unconfirmed,
 };
 
 const WIDTH: u16 = 66;
@@ -330,6 +330,7 @@ fn flow_body(
     };
     let text = |text: String| Row::Text(text, Role::Text);
     let muted = |text: &str| Row::Text(text.to_owned(), Role::Muted);
+    let refused = state.request_refused(Instant::now());
     let rows = match &flow.stage {
         VerifyStage::Requested
             if flow.own && state.security.is_some_and(|security| security.replaced) =>
@@ -340,6 +341,18 @@ fn flow_body(
                 text(REPLACED_ASKED.to_owned()),
             ]
         }
+        VerifyStage::Requested if refused.is_some() => vec![
+            text(format!("{peer} wants to verify you.")),
+            Row::Blank,
+            text(
+                refused
+                    .map(PeopleRefusal::long)
+                    .unwrap_or_default()
+                    .to_owned(),
+            ),
+            Row::Blank,
+            muted("You can also answer on another device of yours that is verified."),
+        ],
         VerifyStage::Requested => vec![
             text(match (flow.own, flow.this_device) {
                 (true, true) => format!("Your other device “{peer}” wants to verify this one."),
@@ -457,7 +470,7 @@ fn flow_body(
     };
     let footer = if flow.stage.is_final() && buttons.len() > 1 {
         "Tab move · Enter choose · Esc close"
-    } else if flow.stage.is_final() || flow.stage == VerifyStage::Saving {
+    } else if flow.stage.is_final() || flow.stage == VerifyStage::Saving || refused.is_some() {
         "Enter or Esc close"
     } else if flow.stage == VerifyStage::Requested {
         "Tab move · Enter choose · Esc decline"

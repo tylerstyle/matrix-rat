@@ -100,7 +100,8 @@ use crate::input::{
 use crate::keymap::{self, Context, Keymap};
 use crate::lineedit::{EditKeys, EditOutcome, LineEdit};
 use crate::matrix::{
-    MatrixCmd, MatrixEvent, MatrixHandle, RecoveryStatus, RoomCategory, RoomSummary, SyncStatus,
+    MatrixCmd, MatrixEvent, MatrixHandle, Recovered, RecoveryStatus, RoomCategory, RoomSummary,
+    SyncStatus,
 };
 use crate::modal::{EmojiPicker, LoginForm, Modal, Pick, ReportForm, Setting, SettingsMenu};
 use crate::model::{
@@ -115,8 +116,10 @@ use crate::ui::{SIDEBAR_MIN, max_sidebar};
 
 const TOAST_TIME: Duration = Duration::from_secs(3);
 /// Truncated toasts (`…`, tappable for full text) stay longer so mobile users have time
-/// to read and tap them.
-const TOAST_TRUNCATED_TIME: Duration = Duration::from_secs(8);
+/// to read and tap them. So do long ones, wherever they fit.
+const TOAST_LONG_TIME: Duration = Duration::from_secs(8);
+/// The columns of text that can be read in [`TOAST_TIME`].
+const TOAST_SHORT: usize = 60;
 /// How long a count-based notification waits for a detailed one to take its place,
 /// and for how long a detailed one stands for its room.
 const COUNT_NOTICE_WAIT: Duration = Duration::from_millis(1500);
@@ -1000,7 +1003,7 @@ pub struct App {
     pub(crate) toast: Option<(String, Instant)>,
     /// Set by `ui::status::draw` when the current toast was rendered truncated with `…`
     /// (and is therefore tappable for the full text), extending its lifetime to
-    /// [`TOAST_TRUNCATED_TIME`].
+    /// [`TOAST_LONG_TIME`].
     pub(crate) toast_truncated: bool,
     pub(crate) toast_room: Option<(String, Instant)>,
     pub(crate) screen: Rect,
@@ -7378,7 +7381,7 @@ impl App {
                     && !matches!(self.modal, Some(Modal::Recovery(_)));
                 self.recovery_prompt_tick();
             }
-            MatrixEvent::RecoverResult(Ok(())) => {
+            MatrixEvent::RecoverResult(Ok(recovered)) => {
                 if matches!(self.modal, Some(Modal::Recovery(_))) {
                     self.modal = None;
                 }
@@ -7386,7 +7389,13 @@ impl App {
                 // window was opened by hand before any prompt.
                 self.recovery_prompted = true;
                 self.recovery_due = false;
-                self.show_toast("Encrypted history unlocked");
+                self.show_toast(match recovered {
+                    Recovered::All => "Encrypted history unlocked",
+                    Recovered::NotTheMainKey => {
+                        "Encrypted history unlocked. Your recovery key does not hold your \
+                         account's main key, so verify this device with one that is verified."
+                    }
+                });
                 self.maybe_open_startup_target();
             }
             MatrixEvent::RecoverResult(Err(error)) => match &mut self.modal {
@@ -9611,16 +9620,11 @@ impl App {
         self.release_count_notices(COUNT_NOTICE_WAIT);
         self.save_idle_draft(drafts::IDLE);
         self.settle_unread_line();
-        let toast_limit = if self.toast_truncated {
-            TOAST_TRUNCATED_TIME
-        } else {
-            TOAST_TIME
-        };
-        if self
-            .toast
-            .as_ref()
-            .is_some_and(|(_, since)| since.elapsed() >= toast_limit)
-        {
+        let over = self.toast.as_ref().is_some_and(|(text, since)| {
+            let long = self.toast_truncated || crate::text::width(text) > TOAST_SHORT;
+            since.elapsed() >= if long { TOAST_LONG_TIME } else { TOAST_TIME }
+        });
+        if over {
             self.toast = None;
             self.toast_truncated = false;
             self.toast_room = None;
@@ -11812,7 +11816,7 @@ mod tests {
         app.on_matrix(MatrixEvent::RecoverResult(Err("bad key".into())));
         redraw(&mut app, &mut terminal);
         find(&terminal, "bad key");
-        app.on_matrix(MatrixEvent::RecoverResult(Ok(())));
+        app.on_matrix(MatrixEvent::RecoverResult(Ok(Recovered::All)));
         assert!(app.modal.is_none());
         // Asked once per session only.
         app.on_matrix(MatrixEvent::Recovery(RecoveryStatus::NeedsKey));
@@ -11879,7 +11883,7 @@ mod tests {
         app.open_modal(Modal::Recovery(RecoveryForm::default()));
         type_text(&mut app, "EsTc 1234");
         app.on_event(key(KeyCode::Enter));
-        app.on_matrix(MatrixEvent::RecoverResult(Ok(())));
+        app.on_matrix(MatrixEvent::RecoverResult(Ok(Recovered::All)));
         assert!(app.modal.is_none());
         app.on_matrix(MatrixEvent::Recovery(RecoveryStatus::NeedsKey));
         assert!(app.modal.is_none());
@@ -12694,6 +12698,43 @@ mod tests {
         app.on_matrix(timeline(&app, vec![remote("0", "ann", "older")]));
         assert_eq!(app.compose_mode, ComposeMode::Normal);
         assert!(app.composer.is_empty());
+    }
+
+    /// Some apps leave the account's main key out of its recovery. The key opens the messages
+    /// then, and this device is still not verified: without a word the user would enter it
+    /// again and again.
+    #[test]
+    fn a_recovery_key_without_the_main_key_says_so() {
+        for (recovered, more) in [(Recovered::All, false), (Recovered::NotTheMainKey, true)] {
+            let (mut app, mut terminal, _commands) = connected();
+            app.on_matrix(MatrixEvent::RecoverResult(Ok(recovered)));
+            redraw(&mut app, &mut terminal);
+            find(&terminal, "Encrypted history unlocked");
+            let (note, _) = app.toast.as_ref().unwrap();
+            assert_eq!(note.contains("does not hold your account's main key"), more);
+        }
+    }
+
+    /// A note of more than a few words takes longer to read, also in a window where all of it
+    /// fits.
+    #[test]
+    fn a_long_note_stays_longer_than_a_short_one() {
+        let (mut app, mut terminal, _commands) = connected();
+        let mut stays = |note: &str, seconds| {
+            app.on_matrix(MatrixEvent::ActionFailed(note.into()));
+            redraw(&mut app, &mut terminal);
+            let (_, since) = app.toast.as_mut().unwrap();
+            *since = Instant::now()
+                .checked_sub(Duration::from_secs(seconds))
+                .unwrap();
+            app.on_tick();
+            app.toast.is_some()
+        };
+        assert!(stays("Could not send: offline", 2));
+        assert!(!stays("Could not send: offline", 4));
+        let long = "@bob:example.org asks to verify you, but this device is not verified itself.";
+        assert!(stays(long, 7));
+        assert!(!stays(long, 9));
     }
 
     #[test]
@@ -16419,7 +16460,7 @@ mod tests {
         );
 
         // Unlocking recovery executes startup_target once and clears it.
-        app.on_matrix(MatrixEvent::RecoverResult(Ok(())));
+        app.on_matrix(MatrixEvent::RecoverResult(Ok(Recovered::All)));
         assert!(app.modal.is_none());
         assert!(app.startup_target.is_none());
         let cmds = drain(&mut commands);

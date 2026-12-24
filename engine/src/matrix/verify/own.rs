@@ -16,8 +16,10 @@ use matrix_sdk::ruma::api::client::keys::upload_signatures::v3::Response as Sign
 use matrix_sdk::ruma::api::client::sync::sync_events::DeviceLists;
 use matrix_sdk::ruma::api::client::to_device::send_event_to_device::v3::Response as ToDeviceResponse;
 use matrix_sdk::ruma::events::key::verification::VerificationMethod;
+use matrix_sdk::ruma::events::secret::request::SecretName;
 use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{RoomId, TransactionId, UserId, device_id, user_id};
+use matrix_sdk_base::crypto::secret_storage::SecretStorageKey;
 use matrix_sdk_base::crypto::types::requests::{
     AnyIncomingResponse, AnyOutgoingRequest, OutgoingVerificationRequest, ToDeviceRequest,
 };
@@ -27,18 +29,21 @@ use matrix_sdk_base::crypto::{
 use serde_json::{Value, json};
 
 use super::{
-    Answer, DeviceTrust, Identity, NoSignature, Security, THIS_DEVICE_FIRST, Verifier, VerifyCmd,
-    VerifyStage, VerifyUpdate, no_signature, own_identity_verified,
+    Answer, DeviceTrust, Identity, IdentityChecks, NoSignature, Security, THIS_DEVICE_FIRST,
+    Target, Verifier, VerifyCmd, VerifyStage, VerifyUpdate, no_signature, own_identity_verified,
+    security,
 };
 use crate::identity::Warning;
-use crate::matrix::crypto_handle::tests::{client_at, room, them};
+use crate::matrix::crypto_handle::tests::{
+    FLOW, Side, Two, client_at, ours_at, room, them, up_to_the_emoji_with,
+};
 use crate::matrix::identity::{
     Identities, IdentityCmd, IdentityEvent, OWN_REPLACED, Watch as IdentityWatch,
 };
 use crate::matrix::invite::tests::encryption;
 use crate::matrix::people::{UserVerifyStatus, lookup_verify_status};
 use crate::matrix::spaces::fake::{self, Reply};
-use crate::matrix::{MatrixEvent, MatrixEventRx};
+use crate::matrix::{MatrixEvent, MatrixEventRx, Recovered, recovery};
 
 fn me() -> &'static UserId {
     user_id!("@me:localhost")
@@ -54,6 +59,8 @@ struct Home {
     devices: serde_json::Map<String, Value>,
     /// `master_keys` and so on, each with the key itself.
     identity: serde_json::Map<String, Value>,
+    /// The account data, by its type.
+    data: serde_json::Map<String, Value>,
     /// The keys of the other person, as the server answers with them.
     them: Value,
     /// The chat with them, for the next sync.
@@ -138,6 +145,8 @@ impl Home {
             json!({ "failures": {} })
         } else if path.ends_with("/members") {
             json!({ "chunk": members() })
+        } else if request.method == "PUT" && path.contains("/send/") {
+            json!({ "event_id": "$sent:localhost" })
         } else if let Some((_, rest)) = path.split_once("/sendToDevice/") {
             let kind = rest.split('/').next().unwrap();
             let to = &body()["messages"][me().as_str()];
@@ -152,6 +161,30 @@ impl Home {
             return None;
         })
     }
+}
+
+/// The server of `home`.
+async fn serving(home: &Arc<Mutex<Home>>) -> fake::Server {
+    let home = home.clone();
+    fake::Server::answering(
+        json!({}),
+        Box::new(move |request| {
+            let mut home = home.lock().unwrap();
+            let path = request.path.as_str();
+            let kept = path.split_once("/account_data/").map(|(_, kind)| kind);
+            if request.method == "GET"
+                && let Some(content) = kept.and_then(|kind| home.data.get(kind))
+            {
+                return Some(Reply::Json(content.to_string()));
+            }
+            if request.method == "GET" && (kept.is_some() || path.ends_with("/room_keys/version")) {
+                let nothing = json!({ "errcode": "M_NOT_FOUND", "error": "nothing there" });
+                return Some(Reply::Status(404, nothing.to_string()));
+            }
+            Some(Reply::Json(home.answer(request)?.to_string()))
+        }),
+    )
+    .await
 }
 
 /// The chat with the other person, and who that is.
@@ -224,15 +257,7 @@ impl Pair {
     /// The account's identity is that of the device `owner`.
     async fn new(owner: &str) -> Self {
         let home = Arc::new(Mutex::new(Home::default()));
-        let at_home = home.clone();
-        let server = fake::Server::answering(
-            json!({}),
-            Box::new(move |request| {
-                let answer = at_home.lock().unwrap().answer(request)?;
-                Some(Reply::Json(answer.to_string()))
-            }),
-        )
-        .await;
+        let server = serving(&home).await;
         let (client, crypto, ours) = client_at(&server.url, me(), device_id!("OURS")).await;
         let other = OlmMachine::new(me(), device_id!("OTHER")).await;
         let third = OlmMachine::new(me(), device_id!("THIRD")).await;
@@ -817,7 +842,7 @@ async fn only_a_verified_device_with_the_keys_verifies_other_people() {
     let mut pair = Pair::new(OTHER).await;
     pair.knows_them(them().await.published()).await;
     let user = room_with().1;
-    let missing = no_signature(&pair.client, user).await;
+    let missing = no_signature(&pair.client, user, true).await;
     assert_eq!(missing, Some(NoSignature::ThisDevice));
     let ask = VerifyCmd::RequestUser {
         user_id: user.to_string(),
@@ -840,22 +865,161 @@ async fn only_a_verified_device_with_the_keys_verifies_other_people() {
     let own = pair.client.encryption().get_user_identity(me()).await;
     own.unwrap().unwrap().verify().await.unwrap();
     pair.until_own(true).await;
-    let missing = no_signature(&pair.client, user).await;
+    let missing = no_signature(&pair.client, user, true).await;
     assert_eq!(missing, Some(NoSignature::Keys));
     pair.verifier.abandon().await;
 
     // With them, it takes somebody who has an identity.
     let mut pair = Pair::new(OURS).await;
-    let missing = no_signature(&pair.client, user).await;
+    let missing = no_signature(&pair.client, user, true).await;
     assert_eq!(missing, Some(NoSignature::Theirs));
     pair.knows_them(them().await.published()).await;
-    assert_eq!(no_signature(&pair.client, user).await, None);
+    assert_eq!(no_signature(&pair.client, user, true).await, None);
+    // And whose device vouches for it.
+    let missing = no_signature(&pair.client, user, false).await;
+    assert_eq!(missing, Some(NoSignature::TheirDevice));
     for why in [
         NoSignature::ThisDevice,
         NoSignature::Keys,
         NoSignature::Theirs,
+        NoSignature::TheirDevice,
     ] {
         assert!(why.reason("Bob").starts_with("You both confirmed, but "));
     }
     pair.verifier.abandon().await;
+}
+
+/// Not every app keeps the account's main key in its recovery. Then the recovery key opens the
+/// messages and brings the other keys, and this device still does not know the account's
+/// identity for sure: that is told apart, for the user to be told.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recovery_key_without_the_main_key_does_not_verify_this_device() {
+    for with_main_key in [false, true] {
+        let pair = Pair::new(OTHER).await;
+        let keys = pair.other.export_cross_signing_keys().await.unwrap();
+        let mut keys = keys.expect("the other device has the keys");
+        let kept = SecretStorageKey::new();
+        {
+            let mut home = pair.home.lock().unwrap();
+            let secrets = [
+                (
+                    SecretName::CrossSigningMasterKey,
+                    keys.master_key.take().filter(|_| with_main_key),
+                ),
+                (
+                    SecretName::CrossSigningSelfSigningKey,
+                    keys.self_signing_key.take(),
+                ),
+                (
+                    SecretName::CrossSigningUserSigningKey,
+                    keys.user_signing_key.take(),
+                ),
+            ];
+            for (name, secret) in secrets {
+                let Some(secret) = secret else {
+                    continue;
+                };
+                let locked = kept.encrypt(secret.clone().into_bytes(), &name);
+                let locked = json!({ "encrypted": { kept.key_id(): locked } });
+                home.data.insert(name.to_string(), locked);
+            }
+            let default = json!({ "key": kept.key_id() });
+            home.data
+                .insert("m.secret_storage.default_key".to_owned(), default);
+            let about = serde_json::to_value(kept.event_content()).unwrap();
+            home.data.insert(kept.event_type().to_string(), about);
+        }
+        let keys = pair.client.encryption();
+        keys.recovery().recover(&kept.to_base58()).await.unwrap();
+        let status = keys.cross_signing_status().await.unwrap();
+        assert!(status.has_self_signing && status.has_user_signing);
+        let expected = if with_main_key {
+            Recovered::All
+        } else {
+            Recovered::NotTheMainKey
+        };
+        assert_eq!(recovery::recovered(&pair.client).await, expected);
+        let now = security(&pair.client, me(), &mut IdentityChecks::default()).await;
+        assert_eq!(now.device == DeviceTrust::Verified, with_main_key);
+        pair.verifier.abandon().await;
+    }
+}
+
+/// `theirs` and our verified device, up to the emoji, with a server that has the keys of
+/// both, after this device saw them with the keys `before`.
+async fn meets_at_the_server(
+    theirs: Side,
+    before: Option<Side>,
+) -> (Two, Arc<Mutex<Home>>, fake::Server) {
+    let home = Arc::new(Mutex::new(Home::default()));
+    let server = serving(&home).await;
+    let (client, handle, ours) = ours_at(&server.url).await;
+    {
+        let mut home = home.lock().unwrap();
+        let mut keys = ours.known_to_the_account();
+        home.devices = serde_json::from_value(keys["device_keys"][me().as_str()].take()).unwrap();
+        for kind in ["master_keys", "self_signing_keys", "user_signing_keys"] {
+            home.identity
+                .insert(kind.to_owned(), keys[kind][me().as_str()].take());
+        }
+        home.them = before.as_ref().unwrap_or(&theirs).published();
+        home.chat = Some(fake::joined(false, vec![encryption()]));
+    }
+    let joined = client.sync_once(SyncSettings::default()).await;
+    joined.unwrap();
+    if let Some(before) = before {
+        ours.meets(&before).await;
+        home.lock().unwrap().them = theirs.published();
+    }
+    let two = up_to_the_emoji_with((client, handle, ours), theirs).await;
+    (two, home, server)
+}
+
+/// How a verification of the other person ends here once both have said that the emoji match.
+async fn ends_with_them(two: &Two) -> VerifyStage {
+    let them = two.theirs.user;
+    let encryption = two.client.encryption();
+    let request = encryption.get_verification_request(them, FLOW).await;
+    let (tx, mut events) = crate::matrix::matrix_event_channel();
+    let mut verifier = Verifier::start(&two.client, &two.handle, tx);
+    verifier.launch(
+        Some(request.expect("the request")),
+        Target::User(them.to_owned()),
+    );
+    let their_mac = two.their_done_comes_first().await;
+    two.ours.gets(&their_mac).await;
+    let end = async {
+        loop {
+            // What waits to be sent goes with a sync.
+            let synced = two.client.sync_once(SyncSettings::default()).await;
+            synced.unwrap();
+            while let Ok(event) = events.try_recv() {
+                if let MatrixEvent::Verification(update) = event
+                    && update.stage.is_final()
+                {
+                    return update.stage;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let end = tokio::time::timeout(Duration::from_secs(40), end).await;
+    verifier.abandon().await;
+    end.expect("no end")
+}
+
+/// Their device does not know their identity for sure, so it says nothing about it: what is in
+/// the way is over there, and verifying again changes nothing before that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_person_on_a_device_that_is_not_verified_itself_is_not_verified_by_it() {
+    let theirs = Side::unverified_them().await;
+    let (two, _home, _server) = meets_at_the_server(theirs, None).await;
+    let VerifyStage::Cancelled { reason } = ends_with_them(&two).await else {
+        panic!("not said to have verified nobody");
+    };
+    assert_eq!(
+        reason,
+        "You both confirmed, but the device @them:localhost used is not verified itself, so \
+         they do not count as verified. Once they have verified it, verify each other again."
+    );
 }

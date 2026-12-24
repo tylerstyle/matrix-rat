@@ -110,9 +110,11 @@ impl App {
                 None
             }
             // (Their request came before it was known.)
-            Button::Accept | Button::Start if self.person_refused().is_some() => {
-                if let Some(why) = self.person_refused() {
-                    self.show_toast(why);
+            Button::Accept | Button::Start
+                if self.verify.person_refused(Instant::now()).is_some() =>
+            {
+                if let Some(why) = self.verify.person_refused(Instant::now()) {
+                    self.show_toast(why.long());
                 }
                 None
             }
@@ -126,6 +128,15 @@ impl App {
             // The user is done with it: tell the other side and get out of the way.
             Button::Decline | Button::Cancel => {
                 let command = answer(Answer::Cancel);
+                self.verify.dismissed = flow;
+                self.verify.flow = None;
+                self.close_verify_popup();
+                command
+            }
+            // Another person's request that cannot be answered here: left as it is, for the
+            // user's other devices, and out of the way of verifying this one.
+            Button::Close if self.verify.request_refused(Instant::now()).is_some() => {
+                let command = answer(Answer::Leave);
                 self.verify.dismissed = flow;
                 self.verify.flow = None;
                 self.close_verify_popup();
@@ -166,13 +177,6 @@ impl App {
         if let Some(command) = send {
             self.send_matrix(command);
         }
-    }
-
-    /// The verification that runs is with another person, and this device cannot verify them:
-    /// why.
-    fn person_refused(&self) -> Option<&'static str> {
-        self.verify.active().filter(|flow| !flow.own)?;
-        self.verify.people_refusal(Instant::now())
     }
 
     /// Sends the set-up request, with the password if the field is shown. The password
@@ -320,7 +324,28 @@ impl App {
             return;
         }
         let was = self.verify.security;
+        let now = Instant::now();
+        let refused = self.verify.request_refused(now).is_some();
         self.verify.security = Some(security);
+        let buttons_change = self.verify.request_refused(now).is_some() != refused;
+        // The comparison did confirm the account's identity, and only the store was slow.
+        let confirmed = security.device == DeviceTrust::Verified
+            && self
+                .verify
+                .flow
+                .as_ref()
+                .is_some_and(|flow| flow.stage == VerifyStage::Unconfirmed && flow.this_device);
+        if confirmed && let Some(flow) = &mut self.verify.flow {
+            flow.stage = VerifyStage::Done;
+            self.verify.done_at = Some(now);
+            self.verify.keys_warned = false;
+        }
+        if (buttons_change || confirmed)
+            && let Some(Modal::Verify(popup)) = &mut self.modal
+            && popup.kind == PopupKind::Flow
+        {
+            popup.rearm();
+        }
         // Say so when this device becomes verified after it was not (not at startup).
         if was.is_some_and(|was| was.device == DeviceTrust::Unverified)
             && security.device == DeviceTrust::Verified
@@ -359,7 +384,8 @@ impl App {
         }
         self.verify.newest = update.flow;
         let same_flow = self.verify.flow.as_ref().map(|f| f.flow) == Some(update.flow);
-        if !same_flow {
+        // (The keys that this device waits for come during one with another person, too.)
+        if !same_flow && update.own {
             self.verify.done_at = None;
             self.verify.keys_warned = false;
         }
@@ -520,6 +546,17 @@ mod tests {
             this_device: true,
             peer_verified: true,
             stage,
+        })
+    }
+
+    fn asked_by_a_person() -> MatrixEvent {
+        MatrixEvent::Verification(VerifyUpdate {
+            flow: 1,
+            peer: "@bob:example.org".into(),
+            own: false,
+            this_device: false,
+            peer_verified: false,
+            stage: VerifyStage::Requested,
         })
     }
 
@@ -714,8 +751,8 @@ mod tests {
         app.perform(Action::StartVerification);
         assert!(drain(&mut commands).is_empty());
         let screen = redraw(&mut app, &mut terminal);
-        find(&screen, "If you reset it yourself");
-        find(&screen, "If you did not");
+        find(&screen, "If you neither reset it nor");
+        find(&screen, "If it was you");
         wait_guard(&mut app);
         app.on_event(key(KeyCode::BackTab));
         app.on_event(key(KeyCode::BackTab));
@@ -725,7 +762,7 @@ mod tests {
         app.on_matrix(update(1, VerifyStage::Requested));
         app.perform(Action::Verify(Button::Show));
         let screen = redraw(&mut app, &mut terminal);
-        find(&screen, "Accept only if you reset it yourself");
+        find(&screen, "Accept only if that was you");
         // Verified elsewhere while the explanation is open: it makes way for the status.
         app.on_matrix(update(
             1,
@@ -747,6 +784,27 @@ mod tests {
             &app.modal,
             Some(Modal::Verify(popup)) if popup.kind == PopupKind::Status
         ));
+    }
+
+    /// Where the window is too low for all of it, what matters most is still there.
+    #[test]
+    fn a_low_window_keeps_the_warning_about_a_replaced_identity() {
+        let (mut app, _terminal, _commands) = connected();
+        app.on_matrix(MatrixEvent::Security(Security {
+            replaced: true,
+            ..unverified()
+        }));
+        app.perform(Action::StartVerification);
+        for (width, height, words) in [
+            (80, 14, ["someone else may have", "change your password"]),
+            (41, 20, ["else may have access", "your password"]),
+        ] {
+            let mut low = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let screen = redraw(&mut app, &mut low);
+            for word in words {
+                find(&screen, word);
+            }
+        }
     }
 
     /// Someone asked before it was known that this device is not verified: their request is
@@ -776,6 +834,111 @@ mod tests {
         app.on_matrix(MatrixEvent::Verification(asked));
         app.verify_button_for_test(Button::Accept);
         assert_eq!(drain(&mut commands).len(), 1);
+    }
+
+    /// The same where this device is verified, but has no keys to verify somebody with. A
+    /// comparison would end with that.
+    #[test]
+    fn a_request_of_a_person_waits_until_this_device_has_the_signing_keys() {
+        let (mut app, _terminal, mut commands) = connected();
+        app.on_matrix(MatrixEvent::Security(without_keys()));
+        app.on_matrix(asked_by_a_person());
+        app.perform(Action::Verify(Button::Show));
+        app.verify_button_for_test(Button::Accept);
+        assert!(drain(&mut commands).is_empty());
+        let said = app.toast.as_ref().map(|(text, _)| text.as_str());
+        assert!(
+            said.is_some_and(|said| said.contains("lacks your signing keys")),
+            "{said:?}"
+        );
+        app.on_matrix(MatrixEvent::Security(Security {
+            signing_keys: true,
+            ..without_keys()
+        }));
+        app.verify_button_for_test(Button::Accept);
+        assert_eq!(drain(&mut commands).len(), 1);
+    }
+
+    /// Their request is only put away then, with the button and with Esc: to decline it would
+    /// end it for the user's other devices, too. Nor is it in the way of verifying this one.
+    #[test]
+    fn a_request_that_cannot_be_answered_here_is_not_declined() {
+        for by_key in [KeyCode::Esc, KeyCode::Enter] {
+            let (mut app, mut terminal, mut commands) = connected();
+            app.on_matrix(asked_by_a_person());
+            app.on_matrix(MatrixEvent::Security(unverified()));
+            app.perform(Action::Verify(Button::Show));
+            let screen = redraw(&mut app, &mut terminal);
+            find(&screen, " Close ");
+            find(&screen, "cannot verify other people");
+            for no in [" Accept ", "Decline", "decline"] {
+                assert!(!screen.contains(no), "{no}: {screen}");
+            }
+            app.on_event(key(by_key));
+            assert!(app.modal.is_none() && app.verify.active().is_none());
+            assert_eq!(drain(&mut commands), ["Verification(Answer(1, Leave))"]);
+            app.perform(Action::StartVerification);
+            assert_eq!(drain(&mut commands), ["Verification(Request)"]);
+        }
+    }
+
+    /// This device is verified while their request is open: the answers appear, and a key that
+    /// was meant for Close counts for nothing in that moment.
+    #[test]
+    fn a_request_can_be_answered_once_this_device_is_verified() {
+        let (mut app, mut terminal, mut commands) = connected();
+        app.on_matrix(asked_by_a_person());
+        app.on_matrix(MatrixEvent::Security(unverified()));
+        app.perform(Action::Verify(Button::Show));
+        wait_guard(&mut app);
+        app.on_matrix(MatrixEvent::Security(Security {
+            signing_keys: true,
+            ..without_keys()
+        }));
+        let screen = redraw(&mut app, &mut terminal);
+        find(&screen, " Accept ");
+        find(&screen, " Decline ");
+        app.on_event(key(KeyCode::Enter));
+        assert!(drain(&mut commands).is_empty() && app.modal.is_some());
+    }
+
+    /// The store was slow: the end said that nothing was confirmed, and now it is after all.
+    /// The popup does not contradict the status.
+    #[test]
+    fn an_end_that_the_store_confirms_later_is_put_right() {
+        let (mut app, mut terminal, mut commands) = connected();
+        app.on_matrix(MatrixEvent::Security(unverified()));
+        app.on_matrix(update(1, compare()));
+        app.on_matrix(update(1, VerifyStage::Unconfirmed));
+        let screen = redraw(&mut app, &mut terminal);
+        find(&screen, "did not confirm");
+        // Any other news of this device changes nothing.
+        app.on_matrix(MatrixEvent::Security(Security {
+            devices: 3,
+            ..unverified()
+        }));
+        let screen = redraw(&mut app, &mut terminal);
+        find(&screen, "did not confirm");
+        app.on_matrix(MatrixEvent::Security(without_keys()));
+        let screen = redraw(&mut app, &mut terminal);
+        find(&screen, "✓ This device is now verified.");
+        assert!(!screen.contains("did not confirm"), "{screen}");
+        // As after any verification, the keys have a moment to come.
+        assert!(!screen.contains("signing keys did not come"), "{screen}");
+        app.on_event(key(KeyCode::Enter));
+        assert!(app.modal.is_none() && drain(&mut commands).is_empty());
+
+        // Another device was to be verified: that is not what the status is about.
+        let MatrixEvent::Verification(mut other) = update(2, VerifyStage::Unconfirmed) else {
+            unreachable!();
+        };
+        other.this_device = false;
+        app.on_matrix(MatrixEvent::Security(unverified()));
+        app.modal = Some(Modal::Verify(VerifyPopup::flow()));
+        app.on_matrix(MatrixEvent::Verification(other));
+        app.on_matrix(MatrixEvent::Security(without_keys()));
+        let stage = app.verify.flow.as_ref().map(|flow| &flow.stage);
+        assert_eq!(stage, Some(&VerifyStage::Unconfirmed));
     }
 
     #[test]
