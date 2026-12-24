@@ -9114,7 +9114,9 @@ if (sessionUrl && part("session")) {
       const oneFrom = Date.now();
       monSawOne = await page.waitFor((t) => {
         const [bot, ...rows] = counted(t);
-        return bot.includes("@1 in 1 room") && rows.some((row) => row.startsWith("Mention B"));
+        // Without a picture the row begins with the room's initial. (The room has the picture
+        // of bob, its only other member, if he has one.)
+        return bot.includes("@1 in 1 room") && rows.some((row) => /^(M\s+)?Mention B/.test(row));
       }, "live monitor @1 in 1 room, Mention Bar One's", 30000);
       oneMs = Date.now() - oneFrom;
       if (!monSawOne) atOne = `, at @1=${JSON.stringify(counted(await page.text()))}`;
@@ -12248,8 +12250,9 @@ if (sessionUrl && part("avatars")) {
     const bobToken = bobAuth?.access_token;
     const aliceId = aliceAuth?.user_id;
     const bobId = bobAuth?.user_id;
+    // (An empty address takes a picture away; a request without one is refused.)
     if (aliceToken && aliceId) {
-      await cs("PUT", `/_matrix/client/v3/profile/${encodeURIComponent(aliceId)}/avatar_url`, aliceToken, prevAliceAvatar ? { avatar_url: prevAliceAvatar } : {}).catch(() => {});
+      await cs("PUT", `/_matrix/client/v3/profile/${encodeURIComponent(aliceId)}/avatar_url`, aliceToken, { avatar_url: prevAliceAvatar ?? "" }).catch(() => {});
       for (const roomId of createdRooms) {
         await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/leave`, aliceToken, {}).catch(() => {});
         await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/forget`, aliceToken, {}).catch(() => {});
@@ -12257,7 +12260,7 @@ if (sessionUrl && part("avatars")) {
       await cs("POST", "/_matrix/client/v3/logout", aliceToken, {}).catch(() => {});
     }
     if (bobToken && bobId) {
-      await cs("PUT", `/_matrix/client/v3/profile/${encodeURIComponent(bobId)}/avatar_url`, bobToken, prevBobAvatar ? { avatar_url: prevBobAvatar } : {}).catch(() => {});
+      await cs("PUT", `/_matrix/client/v3/profile/${encodeURIComponent(bobId)}/avatar_url`, bobToken, { avatar_url: prevBobAvatar ?? "" }).catch(() => {});
       if (prevDirect) {
         await cs("PUT", `/_matrix/client/v3/user/${encodeURIComponent(bobId)}/account_data/m.direct`, bobToken, prevDirect).catch(() => {});
       }
