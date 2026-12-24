@@ -4054,6 +4054,7 @@ async fn a_page_without_a_message_does_not_close_a_gap() {
     // As a client that goes by the answers reads back.
     let mut answer = nothing;
     let mut read = Vec::new();
+    let mut empty = 0;
     for _ in 0..10 {
         if answer.get("gap").is_none() {
             break;
@@ -4063,7 +4064,15 @@ async fn a_page_without_a_message_does_not_close_a_gap() {
             .ok("read_messages", json!({ "before_event_id": before }))
             .await;
         read.extend(ids(&answer).into_iter().map(str::to_owned));
+        if ids(&answer).is_empty() {
+            empty += 1;
+            // Every other answer goes on telling it as well, from where that page got to.
+            let latest = session.ok("read_messages", json!({ "limit": 1 })).await;
+            assert_eq!(latest["gap"], true, "{latest}");
+            assert_eq!(latest["gap_before_event_id"], answer["gap_before_event_id"]);
+        }
     }
+    assert!(empty > 0, "every page held a message");
     assert_eq!(read, ["$first", "$stop"]);
     assert!(answer.get("gap").is_none(), "{answer}");
     session.end().await;
