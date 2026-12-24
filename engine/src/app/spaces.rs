@@ -266,7 +266,7 @@ impl App {
         }
         let question = Confirm::RemoveChild(child.room_id.clone());
         if info.confirm.as_ref() != Some(&question) {
-            info.confirm = Some(question);
+            info.ask(question);
             return;
         }
         info.confirm = None;

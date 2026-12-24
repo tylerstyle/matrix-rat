@@ -17,7 +17,8 @@ use crate::devices::{
 use crate::lineedit::LineEdit;
 use crate::matrix::{Identity, Session};
 use crate::recovery::{KEY_BUTTONS, Refusal, SaveForm, SetUpForm, SetUpStep, ShownKey, key_rows};
-use crate::text::{sanitize_line, truncate, width, wrap};
+use crate::scroll;
+use crate::text::{sanitize_line, split_at_width, truncate, width, wrap};
 use crate::theme::Role;
 
 const LIST_WIDTH: u16 = 90;
@@ -128,6 +129,26 @@ pub(super) fn draw_dialog(frame: &mut Frame, app: &mut App, area: Rect, dialog: 
     let gaps =
         usize::from(fields > 0) + usize::from(button_count > 0) + usize::from(!note.is_empty());
     let fixed = if gap == 1 { fixed } else { fixed - gaps };
+    // Too low even for the fields and buttons: they scroll to the one with the focus.
+    let focus = dialog
+        .fields
+        .iter()
+        .position(|spec| spec.focused)
+        .or_else(|| {
+            let at = dialog.buttons.iter().position(|(.., focused)| *focused)?;
+            Some(fields + placed[at].0 as usize)
+        })
+        .unwrap_or(0);
+    let controls = fields + button_count;
+    let first = if inner_height < controls {
+        scroll::to_show(0, focus..focus + 1, inner_height, controls) as u16
+    } else {
+        0
+    };
+    let control_row = |line: u16| {
+        line.checked_sub(first)
+            .map_or(Rect::default(), |line| row(inner, line))
+    };
     // The blank first row only while everything fits; then the words that fit.
     let top = usize::from(inner_height > fixed + body.len());
     let body = fit_lines(body, inner_height.saturating_sub(fixed + top), inner_width);
@@ -143,7 +164,7 @@ pub(super) fn draw_dialog(frame: &mut Frame, app: &mut App, area: Rect, dialog: 
     if fields > 0 {
         y += gap;
         for spec in dialog.fields {
-            let field_row = row(inner, y);
+            let field_row = control_row(y);
             let (at, value_rect) = field(
                 frame,
                 &theme,
@@ -166,7 +187,7 @@ pub(super) fn draw_dialog(frame: &mut Frame, app: &mut App, area: Rect, dialog: 
     if button_count > 0 {
         y += gap;
         for ((text, click, focused), (button_row, x)) in dialog.buttons.into_iter().zip(placed) {
-            let line = row(inner, y + button_row);
+            let line = control_row(y + button_row);
             let start = line.x + x;
             let w = (width(text) as u16).min(line.right().saturating_sub(start));
             let rect = Rect::new(start, line.y, w, line.height);
@@ -1158,8 +1179,43 @@ pub(super) fn button_rows(labels: &[&str], width: usize) -> Vec<(u16, u16)> {
     at
 }
 
+/// Of the buttons `labels` those that show where not all have their rows, and where: the one
+/// with the focus and the last, which is the way out, and what fits beside them.
+fn fewer_buttons(
+    labels: &[&str],
+    focus: Option<usize>,
+    width: usize,
+) -> (Vec<usize>, Vec<(u16, u16)>) {
+    let place = |chosen: &[usize]| {
+        let labels: Vec<&str> = chosen.iter().map(|at| labels[*at]).collect();
+        button_rows(&labels, width)
+    };
+    let last = labels.len().saturating_sub(1);
+    let mut chosen: Vec<usize> = (0..labels.len())
+        .filter(|at| *at == last || Some(*at) == focus)
+        .collect();
+    let mut placed = place(&chosen);
+    for more in 0..labels.len() {
+        if chosen.contains(&more) {
+            continue;
+        }
+        let mut with = chosen.clone();
+        with.push(more);
+        with.sort_unstable();
+        let at = place(&with);
+        if at.last().map(|(row, _)| row) == placed.last().map(|(row, _)| row) {
+            (chosen, placed) = (with, at);
+        }
+    }
+    (chosen, placed)
+}
+
 /// The recovery key, until the user says it is saved. Where the screen is short, the
-/// words above it go first: the key, its buttons and what they did always show.
+/// words above it go first, then the tip about the file, the gaps, the end of what the
+/// buttons did, and buttons that have a key of their own: the whole key and " I've saved
+/// it ", the only way out, stay. While the key is being saved, what has the focus stays with
+/// it, the file's name or the buttons, before the other of the two: Enter and Esc work from
+/// either. Only where the key has no room even so, it is cut, and says so.
 fn draw_key(frame: &mut Frame, app: &mut App, area: Rect, shown: &mut ShownKey) {
     let inner_width = DIALOG_WIDTH
         .min(area.width.saturating_sub(2))
@@ -1201,13 +1257,6 @@ fn draw_key(frame: &mut Frame, app: &mut App, area: Rect, shown: &mut ShownKey) 
             notes.push(("Saving…".to_owned(), Role::Muted));
         } else if let Some(error) = &save.error {
             notes.push((error.clone(), Role::Error));
-        } else {
-            notes.push((
-                "Only you can read the file. Nothing is overwritten: a file of that name \
-                 that exists already stays, and this one gets a number."
-                    .to_owned(),
-                Role::Muted,
-            ));
         }
     } else if let Some(note) = &shown.note {
         notes.push((note.clone(), Role::Muted));
@@ -1220,6 +1269,19 @@ fn draw_key(frame: &mut Frame, app: &mut App, area: Rect, shown: &mut ShownKey) 
             Role::Error,
         ));
     }
+    // What became of saving the file, if anything did yet.
+    let news = shown
+        .save
+        .as_ref()
+        .is_some_and(|save| save.request.is_some() || save.error.is_some());
+    if saving && !news {
+        notes.push((
+            "Only you can read the file. Nothing is overwritten: a file of that name \
+             that exists already stays, and this one gets a number."
+                .to_owned(),
+            Role::Muted,
+        ));
+    }
     let note_lines: Vec<Line> = notes
         .iter()
         .flat_map(|(text, role)| {
@@ -1228,10 +1290,11 @@ fn draw_key(frame: &mut Frame, app: &mut App, area: Rect, shown: &mut ShownKey) 
                 .map(|part| Line::from(Span::styled(part, theme.style(*role))))
         })
         .collect();
-    // The rows that always show: the key, a gap, the field, the buttons, the notes.
+    // The rows below the words: the key, a gap, the field, the buttons, the notes.
+    let mut field_rows = usize::from(saving);
     let fixed = rows.len()
         + 1
-        + usize::from(saving)
+        + field_rows
         + button_count
         + if note_lines.is_empty() {
             0
@@ -1255,31 +1318,70 @@ fn draw_key(frame: &mut Frame, app: &mut App, area: Rect, shown: &mut ShownKey) 
     };
     let inner = popup(frame, app, area, rect, title, footer);
     let inner_height = inner.height as usize;
-    // What is left for the words, after the blank first row and the gap below them.
-    let room = inner_height.saturating_sub(fixed + 2);
-    intro.truncate(room);
-    let mut y = u16::from(inner_height > fixed + 1);
-    let gap = !intro.is_empty();
+    // The buttons that show, in their order.
+    let first_note = usize::from(news);
+    let fits = |others: usize| inner_height >= rows.len() + others + first_note;
+    let (mut buttons, mut placed) = if fits(field_rows + button_count) {
+        ((0..labels.len()).collect(), placed)
+    } else {
+        fewer_buttons(&labels, focus, inner_width)
+    };
+    let rows_of = |placed: &[(u16, u16)]| placed.last().map_or(0, |(row, _)| *row as usize + 1);
+    if saving && !fits(field_rows + rows_of(&placed)) {
+        if focus.is_some() {
+            field_rows = 0;
+        } else {
+            (buttons, placed) = (Vec::new(), Vec::new());
+        }
+    }
+    let button_count = rows_of(&placed);
+    let mut left = inner_height.saturating_sub(button_count + field_rows);
+    // A key that is cut anyway leaves a row to the news.
+    let key_rows = if rows.len() <= left {
+        rows.len()
+    } else {
+        left.saturating_sub(first_note).max(1).min(left)
+    };
+    left -= key_rows;
+    let note_rows = note_lines.len().min(left);
+    left -= note_rows;
+    let gap = u16::from(left > 0);
+    left = left.saturating_sub(1);
+    let note_gap = u16::from(left > 0 && note_rows > 0);
+    left -= note_gap as usize;
+    // What is left is for the words, after the blank first row and the gap below them.
+    intro.truncate(left.saturating_sub(2));
+    let mut y = u16::from(left > 1);
+    let words = !intro.is_empty();
     for line in intro {
         crate::ui::draw_line(frame.buffer_mut(), row(inner, y), &line);
         y += 1;
     }
-    y += u16::from(gap);
-    for part in rows {
-        let at = row(inner, y);
+    y += u16::from(words);
+    let cut = key_rows < rows.len();
+    for (n, part) in rows.into_iter().take(key_rows).enumerate() {
+        // The sign that it goes on has a column of its own.
+        let (part, more) = if cut && n + 1 == key_rows {
+            (split_at_width(part, inner_width.saturating_sub(3)).0, "…")
+        } else {
+            (part, "")
+        };
         crate::ui::draw_line(
             frame.buffer_mut(),
-            at,
+            row(inner, y),
             &Line::from(vec![
                 Span::raw("  "),
                 Span::styled(part, theme.style(Role::StatusKey)),
+                Span::styled(more, theme.style(Role::Muted)),
             ]),
         );
         y += 1;
     }
-    y += 1;
+    y += gap;
     let mut cursor = None;
-    if let Some(save) = &mut shown.save {
+    if let Some(save) = &mut shown.save
+        && field_rows > 0
+    {
         let field_row = row(inner, y);
         let (at, value_rect) = field(
             frame,
@@ -1302,22 +1404,17 @@ fn draw_key(frame: &mut Frame, app: &mut App, area: Rect, shown: &mut ShownKey) 
         .as_ref()
         .is_some_and(|save| save.request.is_some());
     if !busy {
-        for (at, ((label, click), (button_row, x))) in
-            labels.iter().zip(&clicks).zip(&placed).enumerate()
-        {
+        for (at, (button_row, x)) in buttons.into_iter().zip(placed) {
             let line = row(inner, y + button_row);
             let start = line.x + x;
-            let w = (width(label) as u16).min(line.right().saturating_sub(start));
+            let w = (width(labels[at]) as u16).min(line.right().saturating_sub(start));
             let rect = Rect::new(start, line.y, w, line.height);
-            button(frame, &theme, rect, label, focus == Some(at));
-            app.hits.add(rect, HitId::Do(Action::Devices(*click)));
+            button(frame, &theme, rect, labels[at], focus == Some(at));
+            app.hits.add(rect, HitId::Do(Action::Devices(clicks[at])));
         }
     }
-    y += button_count as u16 + 1;
-    for line in note_lines {
-        if y >= inner.height {
-            break;
-        }
+    y += button_count as u16 + note_gap;
+    for line in note_lines.into_iter().take(note_rows) {
         crate::ui::draw_line(frame.buffer_mut(), row(inner, y), &line);
         y += 1;
     }

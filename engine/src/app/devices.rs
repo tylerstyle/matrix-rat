@@ -3497,6 +3497,91 @@ pub(super) mod tests {
         }
     }
 
+    /// While the key's file gets its name, in a window of any size: the key stands there
+    /// whole with what has the focus, before what became of the file and before the tip. A
+    /// window with too few rows says that the key is cut.
+    #[test]
+    fn the_recovery_key_has_the_first_claim_on_a_low_window() {
+        use crate::recovery::{SaveForm, ShownKey};
+
+        let screen = |(width, height): (u16, u16), focus: Option<usize>, error: Option<&str>| {
+            let mut app = App::demo();
+            let key = crate::matrix::RecoveryKey::new(RECOVERY_KEY.to_owned());
+            let mut shown = ShownKey::new(key, false, false);
+            shown.save = focus.map(|focus| SaveForm {
+                path: crate::lineedit::LineEdit::from("key.txt"),
+                focus,
+                request: None,
+                error: error.map(str::to_owned),
+            });
+            app.modal = Some(Modal::Keys(Box::new(crate::devices::KeysPopup {
+                stage: KeysStage::Key(shown),
+                focus: None,
+            })));
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
+            let inside = app.hits.rect_of(HitId::Overlay).unwrap();
+            let buffer = terminal.backend().buffer();
+            let cells = (inside.y + 1..inside.bottom() - 1)
+                .flat_map(|y| (inside.x + 1..inside.right() - 1).map(move |x| (x, y)));
+            let text: String = cells.map(|at| buffer[at].symbol()).collect();
+            let words: Vec<&str> = text.split_whitespace().collect();
+            (words.join(" "), app)
+        };
+        let shows = |app: &App, click| {
+            let id = HitId::Do(Action::Devices(click));
+            app.hits.rect_of(id).is_some()
+        };
+        for width in 22..=100 {
+            let inside = usize::from(width.min(72)) - 6;
+            let parts = crate::recovery::key_rows(RECOVERY_KEY, inside - 2).len();
+            for height in 6..=20 {
+                for focus in [
+                    None,
+                    Some(0),
+                    Some(SaveForm::CONFIRM),
+                    Some(SaveForm::CANCEL),
+                ] {
+                    for error in [None, Some("No such folder.")] {
+                        let (text, app) = screen((width, height), focus, error);
+                        let at = format!("{width}x{height}, {focus:?}, {error:?}: {text}");
+                        match focus {
+                            None => assert!(shows(&app, Click::KeySaved), "{at}"),
+                            Some(0) => assert!(app.text_focus_rect().is_some(), "{at}"),
+                            Some(SaveForm::CONFIRM) => assert!(shows(&app, Click::Confirm), "{at}"),
+                            Some(_) => assert!(shows(&app, Click::Cancel), "{at}"),
+                        }
+                        // Below the margin, inside the frame. "Copy" has the focus and "I've
+                        // saved it" is the way out: beside each other where that is wide enough.
+                        let rows = usize::from(height) - 3;
+                        let two = focus.is_none() && inside < 23;
+                        if rows >= parts + 1 + usize::from(two) {
+                            assert!(text.contains(RECOVERY_KEY), "{at}");
+                        }
+                        if !text.contains(RECOVERY_KEY) {
+                            let start = text.find(&RECOVERY_KEY[..4]).expect(&at);
+                            let (part, _) = text[start..].split_once('…').expect(&at);
+                            assert!(RECOVERY_KEY.starts_with(part), "{at}");
+                        }
+                        if error.is_some() && focus.is_some() && rows >= parts + 2 {
+                            assert!(text.contains("No such"), "{at}");
+                        }
+                    }
+                }
+            }
+        }
+        // With the file's name and both buttons.
+        for size in [(100, 6), (41, 7)] {
+            let (text, app) = screen(size, Some(0), None);
+            assert!(text.contains(RECOVERY_KEY), "{size:?}: {text}");
+            assert!(shows(&app, Click::Confirm) && shows(&app, Click::Cancel));
+            assert!(app.text_focus_rect().is_some());
+            assert!(!text.contains("Only you"), "{size:?}: {text}");
+        }
+        // The tip comes with the first row that nothing else needs.
+        assert!(screen((41, 8), Some(0), None).0.contains("Only you"));
+    }
+
     fn scratch(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "matrix-rat-app-devices-{name}-{}",
