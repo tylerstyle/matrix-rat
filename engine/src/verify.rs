@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use crate::lineedit::LineEdit;
 use crate::matrix::{
-    BackupStatus, DeviceTrust, Identity, RecoveryStatus, Security, VerifyStage, VerifyUpdate,
+    BackupStatus, DeviceTrust, Identity, RecoveryStatus, Security, THIS_DEVICE_FIRST, VerifyStage,
+    VerifyUpdate,
 };
 use crate::time::Instant;
 
@@ -82,6 +83,24 @@ impl VerifyState {
             _ if security.replaced => Some(Hint::Replaced),
             (Identity::Present, DeviceTrust::Unverified) => Some(Hint::Unverified),
             _ if self.keys_missing(now) => Some(Hint::KeysMissing),
+            _ => None,
+        }
+    }
+
+    /// Why this device cannot verify another person now. Only what is known: nothing while the
+    /// status is still loading, or while the signing keys may still come.
+    pub fn people_refusal(&self, now: Instant) -> Option<&'static str> {
+        let security = self.security?;
+        match (security.identity, security.device) {
+            (Identity::Missing, _) => Some(
+                "Your account has no keys to verify others with. Set up encryption first \
+                 (Settings → Encryption).",
+            ),
+            (Identity::Present, DeviceTrust::Unverified) => Some(THIS_DEVICE_FIRST),
+            _ if self.keys_missing(now) => Some(
+                "This device lacks your signing keys, so it cannot verify other people yet. Get \
+                 them first (Settings → Encryption).",
+            ),
             _ => None,
         }
     }
@@ -747,6 +766,68 @@ mod tests {
             state.hint(false, now),
             Some(Hint::Pending { requested: true })
         );
+    }
+
+    /// Another person is only refused where this device is known not to be able to.
+    #[test]
+    fn verifying_people_is_refused_only_where_the_status_is_known_to_be_bad() {
+        let now = Instant::now();
+        let mut state = VerifyState::default();
+        let mut refused = |security: Security| {
+            state.security = Some(security);
+            state.people_refusal(now)
+        };
+        assert_eq!(VerifyState::default().people_refusal(now), None);
+        for identity in [Identity::Unknown, Identity::Present] {
+            assert_eq!(
+                refused(Security {
+                    identity,
+                    device: DeviceTrust::Unknown,
+                    ..Security::default()
+                }),
+                None
+            );
+        }
+        // (Whether the account has an identity at all is not known.)
+        assert_eq!(
+            refused(Security {
+                identity: Identity::Unknown,
+                device: DeviceTrust::Unverified,
+                ..Security::default()
+            }),
+            None
+        );
+        let present = Security {
+            identity: Identity::Present,
+            ..Security::default()
+        };
+        let unverified = Security {
+            device: DeviceTrust::Unverified,
+            ..present
+        };
+        assert_eq!(refused(unverified), Some(THIS_DEVICE_FIRST));
+        let missing = Security {
+            identity: Identity::Missing,
+            ..unverified
+        };
+        assert!(refused(missing).is_some_and(|why| why.contains("Set up encryption first")));
+        let without_keys = Security {
+            device: DeviceTrust::Verified,
+            ..present
+        };
+        assert!(refused(without_keys).is_some_and(|why| why.contains("lacks your signing keys")));
+        assert_eq!(
+            refused(Security {
+                signing_keys: true,
+                ..without_keys
+            }),
+            None
+        );
+        // Just verified: the keys are on their way.
+        state.security = Some(without_keys);
+        state.done_at = Some(now);
+        assert_eq!(state.people_refusal(now), None);
+        assert!(state.people_refusal(now + KEYS_GRACE).is_some());
     }
 
     #[test]

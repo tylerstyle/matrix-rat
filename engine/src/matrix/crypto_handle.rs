@@ -277,6 +277,7 @@ pub(super) mod tests {
                 "device_keys": { user: { device: keys.device_keys } },
                 "master_keys": { user: identity.master_key },
                 "self_signing_keys": { user: identity.self_signing_key },
+                "user_signing_keys": { user: identity.user_signing_key },
             });
             Self {
                 user,
@@ -284,6 +285,32 @@ pub(super) mod tests {
                 machine,
                 published,
             }
+        }
+
+        /// The account's identity was made on another device, and `machine` has not confirmed
+        /// it: it only saw it on the server.
+        async fn unverified(user: &'static UserId, machine: OlmMachine) -> Self {
+            let other = OlmMachine::new(user, device_id!("OTHER")).await;
+            let mut published = Self::new(user, other).await.published;
+            let waiting = machine.outgoing_requests().await.unwrap();
+            let keys = waiting
+                .iter()
+                .find_map(|waiting| match waiting.request() {
+                    AnyOutgoingRequest::KeysUpload(keys) => Some(keys),
+                    _ => None,
+                })
+                .expect("an upload of the device's keys");
+            let device = machine.device_id().as_str();
+            published["device_keys"][user.as_str()][device] =
+                serde_json::to_value(&keys.device_keys).unwrap();
+            let side = Self {
+                user,
+                one_time: serde_json::to_value(&keys.one_time_keys).unwrap(),
+                machine,
+                published,
+            };
+            side.meets(&side).await;
+            side
         }
 
         /// Asks the server for the keys of `other`.
@@ -294,6 +321,10 @@ pub(super) mod tests {
             answer.device_keys = serde_json::from_value(keys("device_keys")).unwrap();
             answer.master_keys = serde_json::from_value(keys("master_keys")).unwrap();
             answer.self_signing_keys = serde_json::from_value(keys("self_signing_keys")).unwrap();
+            if other.user == self.user {
+                answer.user_signing_keys =
+                    serde_json::from_value(keys("user_signing_keys")).unwrap();
+            }
             self.machine
                 .mark_request_as_sent(&id, AnyIncomingResponse::KeysQuery(&answer))
                 .await
@@ -345,9 +376,14 @@ pub(super) mod tests {
                 .unwrap();
         }
 
-        /// What a server answers when asked for the keys of this side.
+        /// What a server answers somebody else who asks for the keys of this side.
         pub fn published(&self) -> Value {
-            self.published.clone()
+            let mut published = self.published.clone();
+            published
+                .as_object_mut()
+                .unwrap()
+                .remove("user_signing_keys");
+            published
         }
 
         /// The request to verify each other, for `other`, whom this side meets for it.
@@ -505,6 +541,15 @@ pub(super) mod tests {
         (client, handle, ours)
     }
 
+    /// The same, but this device is not verified.
+    pub(in crate::matrix) async fn ours_unverified() -> (Client, CryptoHandle, Side) {
+        let me = user_id!("@me:localhost");
+        let (client, handle, machine) =
+            client_at("http://127.0.0.1:1", me, device_id!("OURS")).await;
+        let ours = Side::unverified(me, machine).await;
+        (client, handle, ours)
+    }
+
     /// A client as this app builds it, just logged in as `user`: its account may have an
     /// identity, this device has no keys of it. With the machine inside.
     pub(in crate::matrix) async fn client_at(
@@ -542,7 +587,12 @@ pub(super) mod tests {
     }
 
     pub(in crate::matrix) async fn up_to_the_emoji_at(server: &str) -> Two {
-        let (client, handle, ours) = ours_at(server).await;
+        up_to_the_emoji_of(ours_at(server).await).await
+    }
+
+    pub(in crate::matrix) async fn up_to_the_emoji_of(
+        (client, handle, ours): (Client, CryptoHandle, Side),
+    ) -> Two {
         let theirs = them().await;
         let (me, them) = (ours.user, theirs.user);
         ours.meets(&theirs).await;

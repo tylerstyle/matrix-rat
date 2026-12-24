@@ -1382,7 +1382,10 @@ There is no command that lists or removes profiles; a profile is its two folders
   the server shows it as signed is not enough. If the emoji match but the other device is
   not verified, or your encryption was reset a short time ago, matrix-rat says that the
   comparison did not confirm your account's identity, and this device stays unverified:
-  verify it again with a device that is verified, or enter your recovery key.
+  verify it again with a device that is verified, or enter your recovery key. A device that is
+  not verified cannot verify other people either, and says so instead of asking them; when
+  somebody asks you meanwhile, answer on a device that is verified, or verify this one and let
+  them ask again.
 - **"⚠ your identity was replaced — details"** in the status line ("⚠ identity replaced" where
   there is less room): your account has another encryption identity than the one this device had
   verified. It never shows on a device that has not been verified yet. If you reset it yourself,

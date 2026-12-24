@@ -109,6 +109,13 @@ impl App {
                 self.show_toast(offline_reason);
                 None
             }
+            // (Their request came before it was known.)
+            Button::Accept | Button::Start if self.person_refused().is_some() => {
+                if let Some(why) = self.person_refused() {
+                    self.show_toast(why);
+                }
+                None
+            }
             Button::Accept => answer(Answer::Accept),
             Button::Start => answer(Answer::Start),
             Button::Match => answer(Answer::Match),
@@ -159,6 +166,13 @@ impl App {
         if let Some(command) = send {
             self.send_matrix(command);
         }
+    }
+
+    /// The verification that runs is with another person, and this device cannot verify them:
+    /// why.
+    fn person_refused(&self) -> Option<&'static str> {
+        self.verify.active().filter(|flow| !flow.own)?;
+        self.verify.people_refusal(Instant::now())
     }
 
     /// Sends the set-up request, with the password if the field is shown. The password
@@ -733,6 +747,35 @@ mod tests {
             &app.modal,
             Some(Modal::Verify(popup)) if popup.kind == PopupKind::Status
         ));
+    }
+
+    /// Someone asked before it was known that this device is not verified: their request is
+    /// not accepted then, and the user is told what to do first.
+    #[test]
+    fn a_request_of_a_person_waits_until_this_device_is_verified() {
+        let (mut app, mut terminal, mut commands) = connected();
+        let MatrixEvent::Verification(mut asked) = update(1, VerifyStage::Requested) else {
+            unreachable!();
+        };
+        asked.own = false;
+        asked.this_device = false;
+        app.on_matrix(MatrixEvent::Verification(asked.clone()));
+        app.perform(Action::Verify(Button::Show));
+        redraw(&mut app, &mut terminal);
+        app.on_matrix(MatrixEvent::Security(unverified()));
+        app.verify_button_for_test(Button::Accept);
+        assert!(drain(&mut commands).is_empty());
+        assert_eq!(
+            app.toast.as_ref().map(|(text, _)| text.as_str()),
+            Some(crate::matrix::THIS_DEVICE_FIRST)
+        );
+        // A device of one's own is what verifies this one: that goes through.
+        asked.flow = 2;
+        asked.own = true;
+        asked.this_device = true;
+        app.on_matrix(MatrixEvent::Verification(asked));
+        app.verify_button_for_test(Button::Accept);
+        assert_eq!(drain(&mut commands).len(), 1);
     }
 
     #[test]

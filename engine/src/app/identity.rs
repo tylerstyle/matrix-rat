@@ -757,6 +757,52 @@ mod tests {
         assert_eq!(app.identities.banner(&open_room(&app)), None);
     }
 
+    /// This device is not verified: it cannot verify others, and says so. While its state is
+    /// not known, it may be all right.
+    #[test]
+    fn to_verify_someone_waits_until_this_device_is_verified() {
+        let status = |device| {
+            MatrixEvent::Security(crate::matrix::Security {
+                device,
+                identity: crate::matrix::Identity::Present,
+                signing_keys: device == crate::matrix::DeviceTrust::Verified,
+                other_devices: true,
+                ..Default::default()
+            })
+        };
+        let (mut app, mut commands) = connected();
+        app.on_tick();
+        details_of(&mut app, CAROL, "Carol", UserVerifyStatus::Unverified);
+        let reason = |app: &App| {
+            let Some(Modal::UserInfo(popup)) = &app.modal else {
+                panic!("no details");
+            };
+            popup.action_disabled_reason(UserAction::Verify, &app.user_info_ctx(CAROL))
+        };
+        assert_eq!(reason(&app), None);
+        app.on_matrix(status(crate::matrix::DeviceTrust::Unknown));
+        assert_eq!(reason(&app), None);
+        app.on_matrix(status(crate::matrix::DeviceTrust::Unverified));
+        assert_eq!(reason(&app), Some(crate::matrix::THIS_DEVICE_FIRST));
+        while commands.try_recv().is_ok() {}
+        app.activate_user_info_row(UserInfoRow::Action(UserAction::Verify));
+        while let Ok(command) = commands.try_recv() {
+            assert!(
+                !matches!(command, crate::matrix::MatrixCmd::Verification(_)),
+                "{command:?}"
+            );
+        }
+        let Some(Modal::UserInfo(popup)) = &app.modal else {
+            panic!("no details");
+        };
+        assert_eq!(
+            popup.error.as_deref(),
+            Some(crate::matrix::THIS_DEVICE_FIRST)
+        );
+        app.on_matrix(status(crate::matrix::DeviceTrust::Verified));
+        assert_eq!(reason(&app), None);
+    }
+
     /// The user's own identity was replaced: nobody else is said to have changed theirs, and
     /// what is offered is to verify them again. To withdraw a verification waits until this
     /// device is verified again.

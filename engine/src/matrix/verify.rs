@@ -901,6 +901,7 @@ impl Verifier {
 
     pub async fn on_incoming(&mut self, incoming: Incoming) {
         let user_id = incoming.sender.clone();
+        let own = self.client.user_id() == Some(&*user_id);
         let Some(request) = self
             .client
             .encryption()
@@ -914,7 +915,6 @@ impl Verifier {
             // (nothing was sent to them yet). A request in a chat is looked at once more; any
             // other has to be sent again, and gets through once the keys are fetched.
             if incoming.fresh {
-                let own = self.client.user_id() == Some(&*user_id);
                 let hopeless = incoming.again || incoming.event.is_none();
                 if !incoming.again {
                     self.look_again(incoming, own);
@@ -941,9 +941,19 @@ impl Verifier {
         {
             return;
         }
+        if !own && own_identity_verified(&self.client).await == Some(false) {
+            // Not declined: it is over for the user's other devices then, too, and one of them
+            // may be verified.
+            tracing::info!("a verification request while this device is not verified");
+            let _ = self.events.send(MatrixEvent::ActionFailed(format!(
+                "{} asks to verify you, but this device is not verified itself. Answer on a \
+                 device that is, or verify this one and let them ask again.",
+                sanitize_line(user_id.as_str())
+            )));
+            return;
+        }
         if self.busy() {
             // One at a time. Say no rather than leave the sender waiting.
-            let own = self.client.user_id() == Some(&*user_id);
             tracing::info!(
                 own,
                 "declining a verification request while another one runs"
@@ -1510,6 +1520,10 @@ impl Flow {
         user_id: &UserId,
         answers: &mut UnboundedReceiver<Answer>,
     ) -> Result<VerificationRequest, String> {
+        // Only where that is known: while the store does not say, it may be all right.
+        if own_identity_verified(client).await == Some(false) {
+            return Err(THIS_DEVICE_FIRST.to_owned());
+        }
         // Before anybody is invited: whether there is something to verify at all.
         let mut identity = unless_cancelled(answers, identity_of(client, user_id)).await??;
         let (chat, made) = match client.get_dm_room(user_id) {
@@ -1944,10 +1958,12 @@ impl Flow {
     /// Both sides have confirmed. Another person counts as verified by our signature on
     /// their identity, which the SDK has made by now but keeps in memory until it is
     /// sent: if matrix-rat ended before, the verification would be lost without a word,
-    /// for every device of ours. So it is done once the server shows the signature.
+    /// for every device of ours. So it is done once the server shows the signature. Where
+    /// the SDK has made none, they are not verified, and the user is told why.
     async fn finish(&mut self, client: &Client, user: &UserId) {
-        if !signs(client, user).await {
-            self.show(VerifyStage::Done);
+        if let Some(why) = no_signature(client, user).await {
+            let reason = why.reason(&self.peer);
+            self.show(VerifyStage::Cancelled { reason });
             return;
         }
         self.show(VerifyStage::Saving);
@@ -2016,6 +2032,11 @@ impl Flow {
     }
 }
 
+/// Shown where another person was to be verified by a device that is not verified itself:
+/// they are verified by the account's identity, which this device has to know for sure.
+pub const THIS_DEVICE_FIRST: &str = "This device is not verified, so it cannot verify other \
+                                     people yet. Verify it first (Settings → Encryption).";
+
 /// Before each look at what a comparison between our own devices has changed in the store:
 /// some four seconds in all.
 const LOOKS_FOR_IT: [Duration; 7] = [
@@ -2059,19 +2080,52 @@ async fn own_device_trusted(client: &Client, device: &DeviceId) -> bool {
     )
 }
 
-/// Whether a verification of `user` makes a signature of ours that can be seen: they have
-/// an identity, and this device has the key that signs people and trusts its own identity.
-async fn signs(client: &Client, user: &UserId) -> bool {
+/// Why a verification of another person makes no signature of ours.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoSignature {
+    /// This device does not know the account's own identity for sure.
+    ThisDevice,
+    /// It lacks the key that signs people.
+    Keys,
+    /// The person has no identity that could be signed.
+    Theirs,
+}
+
+impl NoSignature {
+    /// What the popup says when both sides have confirmed.
+    fn reason(self, peer: &str) -> String {
+        match self {
+            Self::ThisDevice => format!(
+                "You both confirmed, but this device is not verified, so {peer} does not count \
+                 as verified. Verify this device first, then them again."
+            ),
+            Self::Keys => format!(
+                "You both confirmed, but this device lacks your signing keys, so {peer} does \
+                 not count as verified. Get the keys first (Settings → Encryption), then verify \
+                 them again."
+            ),
+            Self::Theirs => format!(
+                "You both confirmed, but {peer} has no encryption identity yet, so only the \
+                 device they used counts as verified."
+            ),
+        }
+    }
+}
+
+/// Whether anything keeps a verification of `user` from making a signature of ours that can
+/// be seen: they have an identity, and this device has the key that signs people and trusts
+/// its own identity.
+async fn no_signature(client: &Client, user: &UserId) -> Option<NoSignature> {
     let encryption = client.encryption();
-    let Some(own) = client.user_id() else {
-        return false;
-    };
-    encryption
-        .cross_signing_status()
-        .await
-        .is_some_and(|status| status.has_user_signing)
-        && matches!(encryption.get_user_identity(own).await, Ok(Some(own)) if own.is_verified())
-        && matches!(encryption.get_user_identity(user).await, Ok(Some(_)))
+    if own_identity_verified(client).await != Some(true) {
+        return Some(NoSignature::ThisDevice);
+    }
+    let status = encryption.cross_signing_status().await;
+    if !status.is_some_and(|status| status.has_user_signing) {
+        return Some(NoSignature::Keys);
+    }
+    let theirs = encryption.get_user_identity(user).await;
+    (!matches!(theirs, Ok(Some(_)))).then_some(NoSignature::Theirs)
 }
 
 /// How long the server has to show our signature of a person.
@@ -2981,6 +3035,76 @@ pub(super) mod tests {
         // (There is no server here that could store it.)
         assert_eq!(next_update(&mut rx, "U").await.stage, VerifyStage::Saving);
         assert!(two.ours.trusts(&two.theirs).await);
+    }
+
+    /// A person is verified by the account's own identity. While this device has not
+    /// confirmed that, a comparison with them verifies nobody, and is not shown as if.
+    #[tokio::test]
+    async fn a_device_that_is_not_verified_verifies_nobody_else() {
+        use crate::matrix::crypto_handle::tests::{FLOW, ours_unverified, up_to_the_emoji_of};
+        let two = up_to_the_emoji_of(ours_unverified().await).await;
+        let them = two.theirs.user;
+        let encryption = two.client.encryption();
+        let request = encryption.get_verification_request(them, FLOW).await;
+        let request = request.expect("the request");
+        let (tx, mut rx) = crate::matrix::matrix_event_channel();
+        let mut verifier = Verifier::start(&two.client, &two.handle, tx);
+        verifier.launch(Some(request), Target::User(them.to_owned()));
+        let stage = next_update(&mut rx, "U").await.stage;
+        assert!(matches!(stage, VerifyStage::Compare { .. }), "{stage:?}");
+        let their_mac = two.their_done_comes_first().await;
+        two.ours.gets(&their_mac).await;
+        let stage = next_update(&mut rx, "U").await.stage;
+        let VerifyStage::Cancelled { reason } = stage else {
+            panic!("{stage:?}");
+        };
+        assert_eq!(
+            reason,
+            "You both confirmed, but this device is not verified, so @them:localhost does not \
+             count as verified. Verify this device first, then them again."
+        );
+    }
+
+    /// Their request is not taken up then, and not declined either: that would end it for
+    /// the user's other devices, too.
+    #[tokio::test]
+    async fn a_request_to_a_device_that_is_not_verified_is_left_to_the_others() {
+        use crate::matrix::crypto_handle::tests::{FLOW, ours_unverified, them};
+        let (client, handle, ours) = ours_unverified().await;
+        let theirs = them().await;
+        ours.meets(&theirs).await;
+        let (_, asked) = theirs.asks_for_real(&ours).await;
+        ours.gets(&asked).await;
+        let (tx, mut rx) = crate::matrix::matrix_event_channel();
+        let mut verifier = Verifier::start(&client, &handle, tx);
+        verifier
+            .on_incoming(Incoming {
+                sender: theirs.user.to_owned(),
+                flow_id: FLOW.to_owned(),
+                fresh: true,
+                event: None,
+                again: false,
+            })
+            .await;
+        let said = loop {
+            match rx.recv().await.expect("no more events") {
+                MatrixEvent::ActionFailed(said) => break said,
+                MatrixEvent::Verification(update) => panic!("{update:?}"),
+                _ => {}
+            }
+        };
+        assert_eq!(
+            said,
+            "@them:localhost asks to verify you, but this device is not verified itself. Answer \
+             on a device that is, or verify this one and let them ask again."
+        );
+        assert!(!verifier.busy());
+        let encryption = client.encryption();
+        let request = encryption.get_verification_request(theirs.user, FLOW).await;
+        assert!(matches!(
+            request.expect("the request").state(),
+            VerificationRequestState::Requested { .. }
+        ));
     }
 
     /// A server that takes requests and never answers does not hold up the end.

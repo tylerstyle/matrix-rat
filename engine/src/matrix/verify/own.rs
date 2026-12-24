@@ -27,8 +27,8 @@ use matrix_sdk_base::crypto::{
 use serde_json::{Value, json};
 
 use super::{
-    Answer, DeviceTrust, Identity, Security, Verifier, VerifyCmd, VerifyStage, VerifyUpdate,
-    own_identity_verified,
+    Answer, DeviceTrust, Identity, NoSignature, Security, THIS_DEVICE_FIRST, Verifier, VerifyCmd,
+    VerifyStage, VerifyUpdate, no_signature, own_identity_verified,
 };
 use crate::identity::Warning;
 use crate::matrix::crypto_handle::tests::{client_at, room, them};
@@ -217,7 +217,7 @@ struct Pair {
     stages: Vec<VerifyUpdate>,
     status: Vec<Security>,
     failed: Vec<String>,
-    _server: fake::Server,
+    server: fake::Server,
 }
 
 impl Pair {
@@ -254,7 +254,7 @@ impl Pair {
             stages: Vec::new(),
             status: Vec::new(),
             failed: Vec::new(),
-            _server: server,
+            server,
         };
         // Each gets to know the other.
         for _ in 0..3 {
@@ -807,5 +807,55 @@ async fn people_are_told_apart_from_our_own_replaced_identity() {
     assert_eq!(withdrawn, Ok(()));
     pair.warned(&mut warnings, None).await;
     people.stop();
+    pair.verifier.abandon().await;
+}
+
+/// A device that is not verified does not ask other people, nor invite them to a chat for it.
+/// And what else a verification of them needs.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_verified_device_with_the_keys_verifies_other_people() {
+    let mut pair = Pair::new(OTHER).await;
+    pair.knows_them(them().await.published()).await;
+    let user = room_with().1;
+    let missing = no_signature(&pair.client, user).await;
+    assert_eq!(missing, Some(NoSignature::ThisDevice));
+    let ask = VerifyCmd::RequestUser {
+        user_id: user.to_string(),
+    };
+    pair.verifier.handle(ask).await;
+    pair.until("the answer", |pair| {
+        pair.stage().is_some_and(VerifyStage::is_final)
+    })
+    .await;
+    let refused = VerifyStage::Cancelled {
+        reason: THIS_DEVICE_FIRST.to_owned(),
+    };
+    assert_eq!(pair.stage(), Some(&refused));
+    for request in pair.server.requests() {
+        for to_them in ["/createRoom", "/invite", "/send/"] {
+            assert!(!request.path.contains(to_them), "{}", request.path);
+        }
+    }
+    // The device knows the identity for sure now, but was not given the keys.
+    let own = pair.client.encryption().get_user_identity(me()).await;
+    own.unwrap().unwrap().verify().await.unwrap();
+    pair.until_own(true).await;
+    let missing = no_signature(&pair.client, user).await;
+    assert_eq!(missing, Some(NoSignature::Keys));
+    pair.verifier.abandon().await;
+
+    // With them, it takes somebody who has an identity.
+    let mut pair = Pair::new(OURS).await;
+    let missing = no_signature(&pair.client, user).await;
+    assert_eq!(missing, Some(NoSignature::Theirs));
+    pair.knows_them(them().await.published()).await;
+    assert_eq!(no_signature(&pair.client, user).await, None);
+    for why in [
+        NoSignature::ThisDevice,
+        NoSignature::Keys,
+        NoSignature::Theirs,
+    ] {
+        assert!(why.reason("Bob").starts_with("You both confirmed, but "));
+    }
     pair.verifier.abandon().await;
 }

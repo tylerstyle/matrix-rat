@@ -23,6 +23,9 @@ pub struct UserInfoCtx {
     /// The user's own identity is another one than this device had verified
     /// ([`crate::matrix::Security::replaced`]).
     pub own_replaced: bool,
+    /// Why this device cannot verify another person, if it is known that it cannot
+    /// ([`crate::verify::VerifyState::people_refusal`]).
+    pub verify_refusal: Option<&'static str>,
 }
 
 /// Interactive actions available inside the User Info popup.
@@ -312,7 +315,7 @@ impl UserInfoPopup {
                 } else if self.verify_status() == UserVerifyStatus::NoKeys {
                     Some("This user has no encryption keys yet.")
                 } else {
-                    None
+                    ctx.verify_refusal
                 }
             }
         }
@@ -639,6 +642,7 @@ mod tests {
             is_self: false,
             ignored: true,
             own_replaced: false,
+            verify_refusal: None,
         };
         let rows = popup.rows(&ctx);
         assert_eq!(
@@ -688,6 +692,7 @@ mod tests {
             is_self: true,
             ignored: false,
             own_replaced: false,
+            verify_refusal: None,
         };
         assert_eq!(
             self_popup.rows(&self_ctx),
