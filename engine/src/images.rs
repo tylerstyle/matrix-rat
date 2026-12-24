@@ -707,7 +707,156 @@ pub fn inline_limit(width: usize) -> (u16, u16) {
 /// the user.
 #[cfg(any(not(target_family = "wasm"), test, feature = "bench-pictures"))]
 pub fn decode(bytes: &[u8], max: (u32, u32)) -> Result<Decoded, String> {
-    decode_with_limits(bytes, max, DecodeLimits::for_target())
+    decode_within(bytes, max, None)
+}
+
+/// [`decode`], stopping early once `deadline` has passed.
+#[cfg(any(not(target_family = "wasm"), test, feature = "bench-pictures"))]
+pub fn decode_within(
+    bytes: &[u8],
+    max: (u32, u32),
+    deadline: Option<std::time::Instant>,
+) -> Result<Decoded, String> {
+    decode_with_limits_within(bytes, max, DecodeLimits::for_target(), deadline)
+}
+
+/// Maximum Start of Scan (`0xFF 0xDA`) segments accepted in one JPEG, matching
+/// `zune-jpeg`.
+#[cfg(any(not(target_family = "wasm"), test, feature = "bench-pictures"))]
+const MAX_JPEG_SCANS: usize = 100;
+
+#[cfg(any(not(target_family = "wasm"), test, feature = "bench-pictures"))]
+const TIMED_OUT_REASON: &str = "took too long to load";
+
+/// Walks JPEG marker segments and skips entropy-coded scan bytes (stuffed `0xFF 0x00`
+/// and restart markers `RST0..=RST7`), stopping as soon as more than `max_scans` SOS
+/// markers are seen. Returns `Ok(true)` above the limit, `Ok(false)` within it, or
+/// `Err(())` for a missing SOI or truncated/invalid segment length.
+#[cfg(any(not(target_family = "wasm"), test, feature = "bench-pictures"))]
+fn jpeg_exceeds_scan_limit(bytes: &[u8], max_scans: usize) -> Result<bool, ()> {
+    if bytes.get(..2) != Some(&[0xFF, 0xD8][..]) {
+        return Err(());
+    }
+    let mut pos = 2usize;
+    let mut scans = 0usize;
+    let mut in_scan = false;
+    while pos < bytes.len() {
+        let Some(rest) = bytes.get(pos..) else {
+            break;
+        };
+        let Some(offset) = rest.iter().position(|&b| b == 0xFF) else {
+            break;
+        };
+        pos = pos.saturating_add(offset);
+        while bytes.get(pos) == Some(&0xFF) {
+            pos = pos.saturating_add(1);
+        }
+        let Some(&marker) = bytes.get(pos) else {
+            break;
+        };
+        pos = pos.saturating_add(1);
+        if in_scan {
+            if marker == 0x00 || (0xD0..=0xD7).contains(&marker) {
+                continue;
+            }
+            in_scan = false;
+            if marker == 0x01 {
+                continue;
+            }
+        } else if marker == 0x00 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            continue;
+        }
+        if marker == 0xD9 {
+            break;
+        }
+        if marker == 0xD8 {
+            continue;
+        }
+        let Some(&[high, low]) = bytes.get(pos..pos.saturating_add(2)) else {
+            return Err(());
+        };
+        let seg_len = usize::from(u16::from_be_bytes([high, low]));
+        if seg_len < 2 {
+            return Err(());
+        }
+        let Some(next) = pos.checked_add(seg_len) else {
+            return Err(());
+        };
+        if next > bytes.len() {
+            return Err(());
+        }
+        pos = next;
+        if marker == 0xDA {
+            scans = scans.saturating_add(1);
+            if scans > max_scans {
+                return Ok(true);
+            }
+            in_scan = true;
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(any(not(target_family = "wasm"), test, feature = "bench-pictures"))]
+fn deadline_expired(deadline: Option<std::time::Instant>) -> bool {
+    deadline.is_some_and(|limit| std::time::Instant::now() >= limit)
+}
+
+/// Byte-slice reader that fails with [`std::io::ErrorKind::TimedOut`] once `deadline`
+/// has passed.
+#[cfg(any(not(target_family = "wasm"), test, feature = "bench-pictures"))]
+struct DeadlineCursor<'a> {
+    inner: Cursor<&'a [u8]>,
+    deadline: Option<std::time::Instant>,
+}
+
+#[cfg(any(not(target_family = "wasm"), test, feature = "bench-pictures"))]
+impl<'a> DeadlineCursor<'a> {
+    fn new(bytes: &'a [u8], deadline: Option<std::time::Instant>) -> Self {
+        Self {
+            inner: Cursor::new(bytes),
+            deadline,
+        }
+    }
+
+    fn check(&self) -> std::io::Result<()> {
+        if deadline_expired(self.deadline) {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                TIMED_OUT_REASON,
+            ))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[cfg(any(not(target_family = "wasm"), test, feature = "bench-pictures"))]
+impl std::io::Read for DeadlineCursor<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.check()?;
+        self.inner.read(buf)
+    }
+}
+
+#[cfg(any(not(target_family = "wasm"), test, feature = "bench-pictures"))]
+impl std::io::BufRead for DeadlineCursor<'_> {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        self.check()?;
+        self.inner.fill_buf()
+    }
+
+    fn consume(&mut self, amt: usize) {
+        self.inner.consume(amt);
+    }
+}
+
+#[cfg(any(not(target_family = "wasm"), test, feature = "bench-pictures"))]
+impl std::io::Seek for DeadlineCursor<'_> {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.check()?;
+        self.inner.seek(pos)
+    }
 }
 
 /// Target dimensions fitting `original` inside `max` while keeping aspect ratio.
@@ -741,21 +890,36 @@ const fn orientation_swaps_axes(orientation: image::metadata::Orientation) -> bo
 enum JpegScaledError {
     TooLarge,
     Damaged,
+    TimedOut,
     Fallback,
 }
 
 /// Decodes a large JPEG with IDCT downscaling (`1/2`, `1/4`, or `1/8` via
 /// [`jpeg_decoder::Decoder::scale`]) so a 12 MP phone camera photo decodes at ~0.19 MP
 /// (~570 KiB) instead of allocating a 48 MiB full-resolution buffer, while preserving
-/// EXIF orientation and true original dimensions.
+/// EXIF orientation and true original dimensions. Callers enforce
+/// [`jpeg_exceeds_scan_limit`] before invoking this helper.
 #[cfg(any(not(target_family = "wasm"), test, feature = "bench-pictures"))]
 fn decode_jpeg_scaled(
     bytes: &[u8],
     max: (u32, u32),
     decode_limits: DecodeLimits,
+    deadline: Option<std::time::Instant>,
 ) -> Result<Decoded, JpegScaledError> {
-    let mut decoder = jpeg_decoder::Decoder::new(Cursor::new(bytes));
-    decoder.read_info().map_err(|_| JpegScaledError::Fallback)?;
+    let map_err = |err: jpeg_decoder::Error| {
+        if matches!(&err, jpeg_decoder::Error::Io(io) if io.kind() == std::io::ErrorKind::TimedOut)
+            || deadline_expired(deadline)
+        {
+            JpegScaledError::TimedOut
+        } else {
+            JpegScaledError::Fallback
+        }
+    };
+    if deadline_expired(deadline) {
+        return Err(JpegScaledError::TimedOut);
+    }
+    let mut decoder = jpeg_decoder::Decoder::new(DeadlineCursor::new(bytes, deadline));
+    decoder.read_info().map_err(map_err)?;
     let info = decoder.info().ok_or(JpegScaledError::Damaged)?;
     let (orig_w, orig_h) = (u32::from(info.width), u32::from(info.height));
     if orig_w == 0 || orig_h == 0 {
@@ -767,10 +931,13 @@ fn decode_jpeg_scaled(
     if orig_w > MAX_DECODE_SIDE || orig_h > MAX_DECODE_SIDE {
         return Err(JpegScaledError::TooLarge);
     }
-    let orientation = image::codecs::jpeg::JpegDecoder::new(Cursor::new(bytes))
+    let orientation = image::codecs::jpeg::JpegDecoder::new(DeadlineCursor::new(bytes, deadline))
         .ok()
         .and_then(|mut d| d.orientation().ok())
         .unwrap_or(image::metadata::Orientation::NoTransforms);
+    if deadline_expired(deadline) {
+        return Err(JpegScaledError::TimedOut);
+    }
     let req = if orientation_swaps_axes(orientation) {
         (max.1, max.0)
     } else {
@@ -782,7 +949,7 @@ fn decode_jpeg_scaled(
             fit_w.min(u32::from(u16::MAX)) as u16,
             fit_h.min(u32::from(u16::MAX)) as u16,
         )
-        .map_err(|_| JpegScaledError::Fallback)?;
+        .map_err(map_err)?;
     let (sw, sh) = (u32::from(scaled_w), u32::from(scaled_h));
     if sw == 0 || sh == 0 {
         return Err(JpegScaledError::Damaged);
@@ -806,7 +973,7 @@ fn decode_jpeg_scaled(
     decoder.set_max_decoding_buffer_size(
         usize::try_from(decode_limits.max_alloc).unwrap_or(usize::MAX),
     );
-    let pixels = decoder.decode().map_err(|_| JpegScaledError::Fallback)?;
+    let pixels = decoder.decode().map_err(map_err)?;
     let pixel_format = decoder.info().map_or(info.pixel_format, |i| i.pixel_format);
     let mut image = match pixel_format {
         jpeg_decoder::PixelFormat::L8 => {
@@ -858,34 +1025,62 @@ fn decode_jpeg_scaled(
 
 /// [`decode`] with explicit [`DecodeLimits`], so browser and native limits are both
 /// unit-tested natively.
-#[cfg(any(not(target_family = "wasm"), test, feature = "bench-pictures"))]
+#[cfg(any(test, feature = "bench-pictures", feature = "fuzzing"))]
 pub fn decode_with_limits(
     bytes: &[u8],
     max: (u32, u32),
     decode_limits: DecodeLimits,
 ) -> Result<Decoded, String> {
+    decode_with_limits_within(bytes, max, decode_limits, None)
+}
+
+#[cfg(any(not(target_family = "wasm"), test, feature = "bench-pictures"))]
+fn decode_with_limits_within(
+    bytes: &[u8],
+    max: (u32, u32),
+    decode_limits: DecodeLimits,
+    deadline: Option<std::time::Instant>,
+) -> Result<Decoded, String> {
+    if deadline_expired(deadline) {
+        return Err(TIMED_OUT_REASON.to_owned());
+    }
     let mut limits = Limits::default();
     limits.max_image_width = Some(decode_limits.max_side);
     limits.max_image_height = Some(decode_limits.max_side);
     limits.max_alloc = Some(decode_limits.max_alloc);
-    let mut reader = ImageReader::new(Cursor::new(bytes))
+    let mut reader = ImageReader::new(DeadlineCursor::new(bytes, deadline))
         .with_guessed_format()
-        .map_err(|_| "not a picture this app can read".to_owned())?;
+        .map_err(|err| {
+            if err.kind() == std::io::ErrorKind::TimedOut || deadline_expired(deadline) {
+                TIMED_OUT_REASON.to_owned()
+            } else {
+                "not a picture this app can read".to_owned()
+            }
+        })?;
     let too_large = decode_limits.too_large_reason;
     if reader.format() == Some(ImageFormat::Jpeg) {
-        let mut probe = jpeg_decoder::Decoder::new(Cursor::new(bytes));
-        if probe.read_info().is_ok()
-            && let Some(info) = probe.info()
-        {
+        match jpeg_exceeds_scan_limit(bytes, MAX_JPEG_SCANS) {
+            Ok(false) => {}
+            Ok(true) | Err(()) => return Err("the file is damaged".to_owned()),
+        }
+        let mut probe = jpeg_decoder::Decoder::new(DeadlineCursor::new(bytes, deadline));
+        if let Err(err) = probe.read_info() {
+            if matches!(err, jpeg_decoder::Error::Io(io) if io.kind() == std::io::ErrorKind::TimedOut)
+                || deadline_expired(deadline)
+            {
+                return Err(TIMED_OUT_REASON.to_owned());
+            }
+        } else if let Some(info) = probe.info() {
             let (w, h) = (u32::from(info.width), u32::from(info.height));
             if w > max.0.saturating_mul(2)
                 || h > max.1.saturating_mul(2)
                 || decode_limits.exceeds_dimensions(w, h)
             {
-                match decode_jpeg_scaled(bytes, max, decode_limits) {
+                match decode_jpeg_scaled(bytes, max, decode_limits, deadline) {
                     Ok(decoded) => return Ok(decoded),
                     Err(JpegScaledError::TooLarge) => return Err(too_large.to_owned()),
                     Err(JpegScaledError::Damaged) => return Err("the file is damaged".to_owned()),
+                    Err(JpegScaledError::TimedOut) => return Err(TIMED_OUT_REASON.to_owned()),
                     Err(JpegScaledError::Fallback) => {
                         if decode_limits.exceeds_dimensions(w, h) {
                             return Err(too_large.to_owned());
@@ -901,6 +1096,10 @@ pub fn decode_with_limits(
         match err {
             image::ImageError::Limits(_) => too_large.to_owned(),
             image::ImageError::Unsupported(_) => "not a picture this app can read".to_owned(),
+            image::ImageError::IoError(io) if io.kind() == std::io::ErrorKind::TimedOut => {
+                TIMED_OUT_REASON.to_owned()
+            }
+            _ if deadline_expired(deadline) => TIMED_OUT_REASON.to_owned(),
             _ => "the file is damaged".to_owned(),
         }
     };
@@ -972,10 +1171,19 @@ fn hsl(hue: f32, saturation: f32, lightness: f32) -> [u8; 3] {
 }
 
 /// Decodes a room picture and makes it a small square, cut from the middle.
-#[cfg(any(not(target_family = "wasm"), test, feature = "bench-pictures"))]
+#[cfg(any(test, feature = "bench-pictures", feature = "fuzzing"))]
 pub fn decode_avatar(bytes: &[u8]) -> Result<Decoded, String> {
+    decode_avatar_within(bytes, None)
+}
+
+/// [`decode_avatar`], stopping early once `deadline` has passed.
+#[cfg(any(not(target_family = "wasm"), test, feature = "bench-pictures"))]
+pub fn decode_avatar_within(
+    bytes: &[u8],
+    deadline: Option<std::time::Instant>,
+) -> Result<Decoded, String> {
     // Larger than it is kept at, to leave enough of a non-square one for cutting.
-    let decoded = decode(bytes, (AVATAR_PIXELS.0 * 4, AVATAR_PIXELS.1 * 4))?;
+    let decoded = decode_within(bytes, (AVATAR_PIXELS.0 * 4, AVATAR_PIXELS.1 * 4), deadline)?;
     let (width, height) = (decoded.pixels.width(), decoded.pixels.height());
     let side = width.min(height);
     let square = decoded
@@ -2356,5 +2564,105 @@ mod tests {
         // As it was seen: 240 by 160 pixels end a quarter into their eighth row.
         assert_eq!(rows_covered((240, 160), (10, 22), (24, 8)), 7);
         assert_eq!(rows_covered((0, 0), (0, 0), (0, 0)), 0);
+    }
+
+    fn synthetic_progressive_gray_jpeg(width: u16, height: u16, total_scans: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&[0xFF, 0xD8]); // SOI
+        // DQT: table 0, 8-bit precision, all 1s.
+        out.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x43, 0x00]);
+        out.extend(std::iter::repeat_n(1u8, 64));
+        // SOF2 (progressive DCT): 1 component (grayscale).
+        out.extend_from_slice(&[0xFF, 0xC2, 0x00, 0x0B, 0x08]);
+        out.extend_from_slice(&height.to_be_bytes());
+        out.extend_from_slice(&width.to_be_bytes());
+        out.extend_from_slice(&[0x01, 0x01, 0x11, 0x00]);
+        // DHT DC table 0: symbol 0 -> single 0-bit code.
+        out.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x14, 0x00, 0x01]);
+        out.extend(std::iter::repeat_n(0u8, 16));
+        // DHT AC table 0: symbol 0x00 (EOB) -> single 0-bit code.
+        out.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x14, 0x10, 0x01]);
+        out.extend(std::iter::repeat_n(0u8, 16));
+        let blocks = usize::from(width.div_ceil(8)) * usize::from(height.div_ceil(8));
+        let entropy_len = blocks.div_ceil(8).max(1);
+        if total_scans > 0 {
+            // Scan 0: DC full scan (Ss=0, Se=0, Ah=0, Al=0).
+            out.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00]);
+            out.extend(std::iter::repeat_n(0x00u8, entropy_len));
+        }
+        // Remaining scans: AC full scans (Ss=1, Se=63, Ah=0, Al=0) filled with EOB symbols.
+        for _ in 1..total_scans {
+            out.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x01, 0x3F, 0x00]);
+            out.extend(std::iter::repeat_n(0x00u8, entropy_len));
+        }
+        out.extend_from_slice(&[0xFF, 0xD9]); // EOI
+        out
+    }
+
+    #[test]
+    fn progressive_jpeg_above_scan_limit_is_rejected_without_fallback() {
+        // 272 > EMOTE_PIXELS.0 * 2 (256), so decoding routes through `decode_jpeg_scaled`.
+        let within = synthetic_progressive_gray_jpeg(272, 16, MAX_JPEG_SCANS);
+        assert_eq!(jpeg_exceeds_scan_limit(&within, MAX_JPEG_SCANS), Ok(false));
+        let decoded = decode(&within, EMOTE_PIXELS).expect("100 scans should decode cleanly");
+        assert_eq!(decoded.original, (272, 16));
+
+        let too_many = synthetic_progressive_gray_jpeg(272, 16, MAX_JPEG_SCANS + 5);
+        assert_eq!(jpeg_exceeds_scan_limit(&too_many, MAX_JPEG_SCANS), Ok(true));
+        assert_eq!(
+            decode(&too_many, EMOTE_PIXELS).err().as_deref(),
+            Some("the file is damaged")
+        );
+    }
+
+    #[test]
+    fn jpeg_scan_counter_skips_app_segment_payload_bytes() {
+        let mut base = Vec::new();
+        DynamicImage::ImageRgb8(RgbImage::from_pixel(272, 16, image::Rgb([30, 90, 150])))
+            .write_to(&mut Cursor::new(&mut base), ImageFormat::Jpeg)
+            .unwrap();
+        // Repeat 0xFF 0xDA 120 times inside an APP1 segment (payload length 240 + 2).
+        let payload: Vec<u8> = [0xFFu8, 0xDA].into_iter().cycle().take(240).collect();
+        let seg_len = (payload.len() + 2) as u16;
+        let mut with_app1 = Vec::with_capacity(base.len() + payload.len() + 4);
+        with_app1.extend_from_slice(&base[..2]);
+        with_app1.extend_from_slice(&[0xFF, 0xE1]);
+        with_app1.extend_from_slice(&seg_len.to_be_bytes());
+        with_app1.extend_from_slice(&payload);
+        with_app1.extend_from_slice(&base[2..]);
+
+        assert_eq!(
+            jpeg_exceeds_scan_limit(&with_app1, MAX_JPEG_SCANS),
+            Ok(false)
+        );
+        let decoded = decode(&with_app1, EMOTE_PIXELS).expect("APP1 payload bytes are not SOS");
+        assert_eq!(decoded.original, (272, 16));
+    }
+
+    #[test]
+    fn expired_decode_deadline_fails_without_fallback() {
+        let mut large_jpg = Vec::new();
+        DynamicImage::ImageRgb8(RgbImage::from_pixel(1400, 64, image::Rgb([80, 120, 200])))
+            .write_to(&mut Cursor::new(&mut large_jpg), ImageFormat::Jpeg)
+            .unwrap();
+        let expired = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(1))
+            .unwrap_or_else(std::time::Instant::now);
+
+        assert!(matches!(
+            decode_jpeg_scaled(
+                &large_jpg,
+                THUMBNAIL_PIXELS,
+                DecodeLimits::NATIVE,
+                Some(expired)
+            ),
+            Err(JpegScaledError::TimedOut)
+        ));
+        assert_eq!(
+            decode_within(&large_jpg, THUMBNAIL_PIXELS, Some(expired))
+                .err()
+                .as_deref(),
+            Some(TIMED_OUT_REASON)
+        );
     }
 }

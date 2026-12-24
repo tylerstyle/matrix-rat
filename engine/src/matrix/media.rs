@@ -375,8 +375,9 @@ impl Media {
                     let event = {
                         let _ = max_pixels;
                         let result = async {
-                            let _slot = slots.acquire().await.map_err(|_| FAILED.to_owned())?;
-                            load(&client, &media, size, full, inflight_budget.as_ref()).await
+                            let slot =
+                                slots.acquire_owned().await.map_err(|_| FAILED.to_owned())?;
+                            load(&client, &media, size, full, inflight_budget.as_ref(), slot).await
                         }
                         .await;
                         drop(busy_guard);
@@ -468,8 +469,16 @@ impl Media {
                     #[cfg(not(target_family = "wasm"))]
                     let event = {
                         let result = async {
-                            let _slot = slots.acquire().await.map_err(|_| FAILED.to_owned())?;
-                            match rt::timeout(AVATAR_TIMEOUT, load_avatar(&client, &url)).await {
+                            let slot =
+                                slots.acquire_owned().await.map_err(|_| FAILED.to_owned())?;
+                            let decode_deadline =
+                                std::time::Instant::now().checked_add(AVATAR_TIMEOUT);
+                            match rt::timeout(
+                                AVATAR_TIMEOUT,
+                                load_avatar(&client, &url, decode_deadline, slot),
+                            )
+                            .await
+                            {
                                 Ok(result) => result,
                                 Err(_) => Err(FAILED.to_owned()),
                             }
@@ -555,9 +564,11 @@ impl Media {
                     "media::animation",
                     async move {
                         let result = async {
-                            let _slot =
-                                slots.acquire().await.map_err(|_| images::Refused::Failed)?;
-                            load_animation(&client, &media, size, job).await
+                            let slot = slots
+                                .acquire_owned()
+                                .await
+                                .map_err(|_| images::Refused::Failed)?;
+                            load_animation(&client, &media, size, job, slot).await
                         }
                         .await;
                         answer(&events, key, result.map(Box::new));
@@ -689,8 +700,16 @@ impl Media {
                     #[cfg(not(target_family = "wasm"))]
                     let event = {
                         let result = async {
-                            let _slot = slots.acquire().await.map_err(|_| FAILED.to_owned())?;
-                            match rt::timeout(AVATAR_TIMEOUT, load_emote(&client, &url)).await {
+                            let slot =
+                                slots.acquire_owned().await.map_err(|_| FAILED.to_owned())?;
+                            let decode_deadline =
+                                std::time::Instant::now().checked_add(AVATAR_TIMEOUT);
+                            match rt::timeout(
+                                AVATAR_TIMEOUT,
+                                load_emote(&client, &url, decode_deadline, slot),
+                            )
+                            .await
+                            {
                                 Ok(result) => result,
                                 Err(_) => Err(FAILED.to_owned()),
                             }
@@ -952,9 +971,9 @@ enum Piece {
 /// Downloads `source` into `dir` under its `name` (or a free name like it), decrypting
 /// it if needed, piece by piece: never more than `limit` bytes, given up after `idle`
 /// without progress ([`PROGRESS`] bytes). The file appears under its name only when it is complete (and, if it
-/// was encrypted, its hash checked); one given up leaves nothing behind. A file the SDK
-/// keeps in its media store (one of ours still on its way, or one seen before) is taken
-/// from there.
+/// was encrypted, its hash checked); one given up leaves nothing behind. An unencrypted
+/// file in the SDK's media store, or a local send-queue echo, is taken from there; remote
+/// encrypted files are always fetched, decrypted, and hash-checked.
 #[cfg(not(target_family = "wasm"))]
 async fn save_to_dir(
     client: &Client,
@@ -978,24 +997,28 @@ async fn save_to_dir(
         MediaSource::Plain(uri) => uri,
         MediaSource::Encrypted(file) => &file.url,
     };
-    let request = MediaRequestParameters {
-        source: source.clone(),
-        format: MediaFormat::File,
-    };
-    let kept = match client.media_store().lock().await {
-        Ok(store) => store.get_media_content(&request).await.ok().flatten(),
-        Err(_) => None,
-    };
-    if let Some(bytes) = kept {
-        if bytes.len() as u64 > limit {
-            return Err(too_large(Some(bytes.len() as u64)));
+    let local = is_local_send_queue_uri(uri);
+    let use_cache = matches!(source, MediaSource::Plain(_)) || local;
+    if use_cache {
+        let request = MediaRequestParameters {
+            source: source.clone(),
+            format: MediaFormat::File,
+        };
+        let kept = match client.media_store().lock().await {
+            Ok(store) => store.get_media_content(&request).await.ok().flatten(),
+            Err(_) => None,
+        };
+        if let Some(bytes) = kept {
+            if bytes.len() as u64 > limit {
+                return Err(too_large(Some(bytes.len() as u64)));
+            }
+            return tokio::task::spawn_blocking(move || files::write_new(&dir, &name, &bytes))
+                .await
+                .map_err(|_| FAILED_WRITE.to_owned())?
+                .map_err(|err| format!("{err}"));
         }
-        return tokio::task::spawn_blocking(move || files::write_new(&dir, &name, &bytes))
-            .await
-            .map_err(|_| FAILED_WRITE.to_owned())?
-            .map_err(|err| format!("{err}"));
     }
-    if is_local_send_queue_uri(uri) {
+    if local {
         return Err(FAILED_DOWNLOAD.to_owned());
     }
     let url = media_url(client, uri, None, true).map_err(refused)?;
@@ -1640,6 +1663,23 @@ fn thumbnail_plan(
     }
 }
 
+/// Runs blocking decode work while keeping `slot` held until the blocking closure exits,
+/// even if the outer async wait times out.
+#[cfg(not(target_family = "wasm"))]
+fn spawn_blocking_holding_slot<F, T>(
+    slot: tokio::sync::OwnedSemaphorePermit,
+    work: F,
+) -> tokio::task::JoinHandle<T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        work()
+    })
+}
+
 #[cfg(not(target_family = "wasm"))]
 async fn load(
     client: &Client,
@@ -1647,6 +1687,7 @@ async fn load(
     size: Option<u64>,
     full: bool,
     budget: Option<&ByteBudget>,
+    slot: tokio::sync::OwnedSemaphorePermit,
 ) -> Result<Decoded, String> {
     let mut deadline = TimeoutBudget::new(TIMEOUT);
     let bytes = download_for_budgeted(
@@ -1662,11 +1703,13 @@ async fn load(
     .await?
     .bytes;
     let max = pixel_limit(false, full);
+    let decode_deadline = deadline.wall_deadline();
     // Decoding is CPU work and must not hold up the async threads; it shares the single
-    // picture deadline with the fetch steps (`downloads N1`).
+    // picture deadline with the fetch steps (`downloads N1`) and keeps the slot until
+    // the blocking task exits.
     deadline
-        .run(tokio::task::spawn_blocking(move || {
-            images::decode(&bytes, max)
+        .run(spawn_blocking_holding_slot(slot, move || {
+            images::decode_within(&bytes, max, decode_deadline)
         }))
         .await
         .map_err(|()| "took too long to load".to_owned())?
@@ -1684,6 +1727,7 @@ async fn load_animation(
     media: &MediaRef,
     size: Option<u64>,
     job: images::Job,
+    slot: tokio::sync::OwnedSemaphorePermit,
 ) -> Result<images::Animation, images::Refused> {
     let mut deadline = TimeoutBudget::new(TIMEOUT);
     let bytes = match get_timed_budgeted(
@@ -1704,9 +1748,10 @@ async fn load_animation(
             return Err(images::Refused::Failed);
         }
     };
-    // It has a limit of its own (`images::animation`), so it ends if nobody waits.
+    // It has a limit of its own (`images::animation`), so it ends if nobody waits; keep
+    // the slot held until the blocking task finishes.
     deadline
-        .run(tokio::task::spawn_blocking(move || {
+        .run(spawn_blocking_holding_slot(slot, move || {
             images::prepare_animation(&bytes, job)
         }))
         .await
@@ -1865,11 +1910,18 @@ async fn download_avatar_bytes(client: &Client, url: &str) -> Result<Vec<u8>, St
 
 /// A square thumbnail from the server; the file itself where the server has none.
 #[cfg(not(target_family = "wasm"))]
-async fn load_avatar(client: &Client, url: &str) -> Result<Decoded, String> {
+async fn load_avatar(
+    client: &Client,
+    url: &str,
+    decode_deadline: Option<std::time::Instant>,
+    slot: tokio::sync::OwnedSemaphorePermit,
+) -> Result<Decoded, String> {
     let bytes = download_avatar_bytes(client, url).await?;
-    tokio::task::spawn_blocking(move || images::decode_avatar(&bytes))
-        .await
-        .map_err(|_| FAILED.to_owned())?
+    spawn_blocking_holding_slot(slot, move || {
+        images::decode_avatar_within(&bytes, decode_deadline)
+    })
+    .await
+    .map_err(|_| FAILED.to_owned())?
 }
 
 /// Browser avatar fetch: verifies only the image header (`imagesize`, no Rust pixel decode)
@@ -1900,11 +1952,18 @@ async fn download_emote_bytes(client: &Client, url: &str) -> Result<Vec<u8>, Str
 /// A custom emoji: a thumbnail from the server, scaled rather than cut so a wide one
 /// stays whole; the file itself (under the same limit) where the server has none.
 #[cfg(not(target_family = "wasm"))]
-async fn load_emote(client: &Client, url: &str) -> Result<Decoded, String> {
+async fn load_emote(
+    client: &Client,
+    url: &str,
+    decode_deadline: Option<std::time::Instant>,
+    slot: tokio::sync::OwnedSemaphorePermit,
+) -> Result<Decoded, String> {
     let bytes = download_emote_bytes(client, url).await?;
-    tokio::task::spawn_blocking(move || images::decode(&bytes, EMOTE_PIXELS))
-        .await
-        .map_err(|_| FAILED.to_owned())?
+    spawn_blocking_holding_slot(slot, move || {
+        images::decode_within(&bytes, EMOTE_PIXELS, decode_deadline)
+    })
+    .await
+    .map_err(|_| FAILED.to_owned())?
 }
 
 /// Browser custom emoji fetch: verifies only the image header (`imagesize`, no Rust pixel
@@ -2461,6 +2520,10 @@ async fn get_within(
         MediaSource::Encrypted(file) => &file.url,
     };
     let local = is_local_send_queue_uri(uri);
+    // The SDK media store keys entries only by `(mxc_uri, MediaFormat)`. Remote encrypted
+    // sources skip the store so every read is decrypted and SHA-256 verified; local
+    // send-queue echoes exist only in the store and keep reading from it.
+    let use_cache = matches!(source, MediaSource::Plain(_)) || local;
     let request = MediaRequestParameters {
         source: source.clone(),
         format: match thumbnail {
@@ -2478,7 +2541,8 @@ async fn get_within(
             _ => MediaFormat::File,
         },
     };
-    if let Ok(store) = client.media_store().lock().await
+    if use_cache
+        && let Ok(store) = client.media_store().lock().await
         && let Ok(Some(bytes)) = store.get_media_content(&request).await
     {
         return if bytes.len() as u64 > limit {
@@ -2512,6 +2576,7 @@ async fn get_within(
         }
     };
     if cache
+        && use_cache
         && cacheable(bytes.len())
         && let Ok(store) = client.media_store().lock().await
     {
@@ -2781,6 +2846,11 @@ struct TimeoutBudget {
 impl TimeoutBudget {
     fn new(total: Duration) -> Self {
         Self { remaining: total }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn wall_deadline(&self) -> Option<std::time::Instant> {
+        std::time::Instant::now().checked_add(self.remaining)
     }
 
     async fn run<F, T>(&mut self, future: F) -> Result<T, ()>
@@ -3769,7 +3839,9 @@ mod tests {
                 store.get_media_content(&request).await.unwrap()
             }
         };
-        assert_eq!(kept(&source).await, Some(plain));
+        // Remote encrypted sources are decrypted and verified on every fetch rather than
+        // cached in the URI-keyed media store.
+        assert_eq!(kept(&source).await, None);
         assert_eq!(kept(&bad).await, None);
 
         // Unencrypted: the file and its thumbnail, each under its own cache entry;
@@ -4613,7 +4685,8 @@ mod tests {
                 Some(4096),
             )),
         };
-        let err = match load(&client, &slow_media, Some(1024), false, None).await {
+        let slow_slot = media.slots.clone().acquire_owned().await.unwrap();
+        let err = match load(&client, &slow_media, Some(1024), false, None, slow_slot).await {
             Err(err) => err,
             Ok(_) => panic!("expected multi-step slow load to hit overall deadline"),
         };
@@ -5575,6 +5648,270 @@ mod tests {
             hits.load(Ordering::SeqCst),
             0,
             "local send-queue URIs must never trigger HTTP requests"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn encrypted_media_ignores_plain_store_entry_in_get_and_save() {
+        use matrix_sdk::ruma::events::room::EncryptedFile;
+        use matrix_sdk::ruma::mxc_uri;
+        use matrix_sdk_base::crypto::AttachmentEncryptor;
+
+        let plain: Vec<u8> = (0..1200u32).map(|n| (n % 251) as u8).collect();
+        let mut input = std::io::Cursor::new(plain.clone());
+        let mut encryptor = AttachmentEncryptor::new(&mut input);
+        let mut secret = Vec::new();
+        encryptor.read_to_end(&mut secret).unwrap();
+        let keys = encryptor.finish();
+        let client = serve_with(Arc::default(), secret).await;
+
+        let uri = mxc_uri!("mxc://example.org/secret").to_owned();
+        let plain_source = MediaSource::Plain(uri.clone());
+        let plain_req = MediaRequestParameters {
+            source: plain_source.clone(),
+            format: MediaFormat::File,
+        };
+        let decoy = b"other-message-plain-bytes".to_vec();
+        client
+            .media_store()
+            .lock()
+            .await
+            .unwrap()
+            .add_media_content(&plain_req, decoy.clone(), IgnoreMediaRetentionPolicy::Yes)
+            .await
+            .unwrap();
+
+        let encrypted = MediaSource::Encrypted(Box::new(EncryptedFile::new(
+            uri,
+            keys.encryption_info.clone(),
+            keys.hashes.clone(),
+        )));
+        let got = get_within(
+            &client,
+            &encrypted,
+            None,
+            10_000,
+            None,
+            true,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(got, Ok(plain.clone()));
+
+        let dir = std::env::temp_dir().join(format!(
+            "matrix-rat-enc-cache-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let saved = save_to_dir(
+            &client,
+            &encrypted,
+            dir.clone(),
+            "secret.bin".to_owned(),
+            10_000,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&saved).unwrap(), plain);
+
+        // The existing plain entry was neither returned nor overwritten.
+        let still_cached = client
+            .media_store()
+            .lock()
+            .await
+            .unwrap()
+            .get_media_content(&plain_req)
+            .await
+            .unwrap();
+        assert_eq!(still_cached, Some(decoy));
+
+        // A tampered remote response still fails even when a plain entry shares the URI.
+        let tampered_uri = mxc_uri!("mxc://example.org/tampered").to_owned();
+        let tampered_plain_req = MediaRequestParameters {
+            source: MediaSource::Plain(tampered_uri.clone()),
+            format: MediaFormat::File,
+        };
+        client
+            .media_store()
+            .lock()
+            .await
+            .unwrap()
+            .add_media_content(
+                &tampered_plain_req,
+                b"decoy".to_vec(),
+                IgnoreMediaRetentionPolicy::Yes,
+            )
+            .await
+            .unwrap();
+        let tampered = MediaSource::Encrypted(Box::new(EncryptedFile::new(
+            tampered_uri,
+            keys.encryption_info,
+            keys.hashes,
+        )));
+        assert_eq!(
+            get_within(
+                &client,
+                &tampered,
+                None,
+                10_000,
+                None,
+                true,
+                Duration::from_secs(5),
+            )
+            .await,
+            Err(Refused::Failed)
+        );
+        assert!(
+            save_to_dir(
+                &client,
+                &tampered,
+                dir.clone(),
+                "tampered.bin".to_owned(),
+                10_000,
+                Duration::from_secs(5),
+            )
+            .await
+            .is_err()
+        );
+        assert!(!dir.join("tampered.bin").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn encrypted_local_send_queue_echo_reads_from_store_in_get_and_save() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use matrix_sdk::ruma::events::room::EncryptedFile;
+        use matrix_sdk::ruma::mxc_uri;
+        use matrix_sdk_base::crypto::AttachmentEncryptor;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((_stream, _)) = listener.accept().await {
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let client = Client::builder()
+            .homeserver_url(format!("http://{address}"))
+            .build()
+            .await
+            .unwrap();
+
+        let local_bytes = b"local-encrypted-echo-bytes".to_vec();
+        let mut input = std::io::Cursor::new(local_bytes.clone());
+        let mut encryptor = AttachmentEncryptor::new(&mut input);
+        let mut sink = Vec::new();
+        encryptor.read_to_end(&mut sink).unwrap();
+        let keys = encryptor.finish();
+        let encrypted_echo = MediaSource::Encrypted(Box::new(EncryptedFile::new(
+            mxc_uri!("mxc://send-queue.localhost/enc-echo-1").to_owned(),
+            keys.encryption_info,
+            keys.hashes,
+        )));
+        client
+            .media_store()
+            .lock()
+            .await
+            .unwrap()
+            .add_media_content(
+                &MediaRequestParameters {
+                    source: encrypted_echo.clone(),
+                    format: MediaFormat::File,
+                },
+                local_bytes.clone(),
+                IgnoreMediaRetentionPolicy::Yes,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            get_within(
+                &client,
+                &encrypted_echo,
+                None,
+                1024,
+                None,
+                true,
+                Duration::from_secs(5),
+            )
+            .await,
+            Ok(local_bytes.clone())
+        );
+        assert_eq!(
+            get_within(
+                &client,
+                &encrypted_echo,
+                Some(Thumb::scale((160, 120))),
+                1024,
+                None,
+                true,
+                Duration::from_secs(5),
+            )
+            .await,
+            Ok(local_bytes.clone())
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "matrix-rat-enc-echo-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let saved = save_to_dir(
+            &client,
+            &encrypted_echo,
+            dir.clone(),
+            "echo.bin".to_owned(),
+            1024,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&saved).unwrap(), local_bytes);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "local send-queue URIs must never trigger HTTP requests"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn blocking_decode_slot_stays_held_past_outer_timeout() {
+        let slots = Arc::new(Semaphore::new(1));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let (tx_release, rx_release) = tokio::sync::oneshot::channel::<()>();
+
+        let permit = slots.clone().acquire_owned().await.unwrap();
+        let entered_bg = entered.clone();
+        let handle = spawn_blocking_holding_slot(permit, move || {
+            entered_bg.notify_one();
+            let _ = rx_release.blocking_recv();
+            42usize
+        });
+
+        entered.notified().await;
+        let timed_out = tokio::time::timeout(Duration::from_millis(20), handle).await;
+        assert!(timed_out.is_err(), "outer wait should time out");
+        assert_eq!(
+            slots.available_permits(),
+            0,
+            "slot must stay held while blocking work is still running"
+        );
+
+        let _ = tx_release.send(());
+        let reacquired = tokio::time::timeout(Duration::from_secs(5), slots.acquire()).await;
+        assert!(
+            reacquired.is_ok(),
+            "slot must be released once blocking work exits"
         );
     }
 

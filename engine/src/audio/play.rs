@@ -495,6 +495,9 @@ mod tests {
         assert_eq!(
             args,
             [
+                "--access-references=no".to_owned(),
+                "--ytdl=no".to_owned(),
+                "--autoload-files=no".to_owned(),
                 format!("--input-ipc-server={}", socket.display()),
                 "--speed=1".to_owned(),
                 path.display().to_string()
