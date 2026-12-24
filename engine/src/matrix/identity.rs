@@ -18,9 +18,10 @@
 //! the pinned one. For that, an identity that is verified gets pinned ([`keep_verified`]),
 //! which the SDK leaves out.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::future::{pending, ready};
 use std::pin::pin;
+use std::sync::{Arc, Mutex};
 
 use futures::StreamExt;
 use matrix_sdk::encryption::identities::IdentityUpdates;
@@ -39,6 +40,9 @@ use crate::rt::{self, JoinHandle, JoinSet};
 /// The most people with a warning kept for a room. The SDK keeps them all; a room where
 /// more than this many changed is counted up to here, which says enough.
 const WARNED_MAX: usize = 10_000;
+
+/// At most this many people are remembered as looked at ([`Looked`]): some megabytes.
+const LOOKED_MAX: usize = 50_000;
 
 /// Shown when the store could not be written: the SDK's own words name the person.
 const NOT_SAVED: &str = "Could not save that: the encryption store failed.";
@@ -125,10 +129,38 @@ impl std::fmt::Debug for IdentityEvent {
 
 // ----- the worker side ----------------------------------------------------------------
 
+/// The people whose identity was looked at once in this session, for whether it is verified and
+/// not pinned yet ([`keep_verified`]). What is new after that comes by the updates.
+#[derive(Clone, Default)]
+struct Looked(Arc<Mutex<HashSet<OwnedUserId>>>);
+
+impl Looked {
+    fn with<T>(&self, work: impl FnOnce(&mut HashSet<OwnedUserId>) -> T) -> T {
+        work(&mut crate::locks::lock_or_recover(&self.0))
+    }
+
+    /// `user_id` was looked at. (Beyond the bound they are looked at again each time.)
+    fn note(&self, user_id: OwnedUserId) {
+        self.with(|looked| {
+            if looked.len() < LOOKED_MAX {
+                looked.insert(user_id);
+            }
+        });
+    }
+
+    /// The user's own identity is another one, or verified: everybody counts anew.
+    fn forget(&self) {
+        self.with(HashSet::clear);
+    }
+}
+
 /// Lives as long as a session.
 pub struct Identities {
     client: Client,
     events: crate::matrix::MatrixEventTx,
+    looked: Looked,
+    /// Runs [`keep`], from the first watch on.
+    keeper: Option<JoinHandle<()>>,
     watcher: Option<JoinHandle<()>>,
     tasks: JoinSet<()>,
 }
@@ -138,6 +170,8 @@ impl Identities {
         Self {
             client,
             events,
+            looked: Looked::default(),
+            keeper: None,
             watcher: None,
             tasks: JoinSet::new(),
         }
@@ -155,10 +189,19 @@ impl Identities {
                 if let Some(Watch { id, room_id }) = watch_for {
                     let client = self.client.clone();
                     let events = self.events.clone();
+                    let looked = self.looked.clone();
+                    if self.keeper.is_none() {
+                        let (client, looked) = (client.clone(), looked.clone());
+                        self.keeper =
+                            Some(rt::spawn(crate::reply_guard::supervise_background_loop(
+                                "identity::keep",
+                                move || keep(client.clone(), looked.clone()),
+                            )));
+                    }
                     self.watcher = Some(rt::spawn(run_guarded_identity_watch(
                         id,
                         events.clone(),
-                        watch(client, events, id, room_id),
+                        watch(client, events, looked, id, room_id),
                     )));
                 }
             }
@@ -177,7 +220,16 @@ impl Identities {
         }
     }
 
+    /// How many members of `room` a watch would look at now.
+    #[cfg(test)]
+    pub(super) async fn still_to_look_at(&self, room: &Room) -> usize {
+        to_look_at(room, &self.looked).await.len()
+    }
+
     pub fn stop(&mut self) {
+        if let Some(keeper) = self.keeper.take() {
+            keeper.abort();
+        }
         if let Some(watcher) = self.watcher.take() {
             watcher.abort();
         }
@@ -241,10 +293,34 @@ fn watchable(client: &Client, room_id: &str) -> Option<Room> {
     (room.state() == RoomState::Joined && !plain).then_some(room)
 }
 
+/// Keeps whoever is verified from now on, until it is aborted: also while no room is watched,
+/// or one that is not encrypted is open.
+async fn keep(client: Client, looked: Looked) {
+    let Ok(updates) = client.encryption().user_identities_stream().await else {
+        return;
+    };
+    let own = client.user_id().map(ToOwned::to_owned);
+    let mut updates = pin!(updates);
+    while let Some(updates) = updates.next().await {
+        if own.as_deref().is_some_and(|own| holds(&updates, own)) {
+            looked.forget();
+        }
+        for user_id in verified(&updates, own.as_deref()) {
+            verified_here(&client, &user_id).await;
+        }
+    }
+}
+
 /// Sends the people of the room whose identity changed, now and on every change, until
 /// it is aborted. One task does all the sending, so an older list never arrives after
 /// a newer one.
-async fn watch(client: Client, events: crate::matrix::MatrixEventTx, id: u64, room_id: String) {
+async fn watch(
+    client: Client,
+    events: crate::matrix::MatrixEventTx,
+    looked: Looked,
+    id: u64,
+    room_id: String,
+) {
     let send = |people, total| {
         events
             .send(MatrixEvent::Identity(IdentityEvent::Changed {
@@ -285,7 +361,7 @@ async fn watch(client: Client, events: crate::matrix::MatrixEventTx, id: u64, ro
         take_in(&room, &mut warned, first).await;
     }
     // Who is verified already is in no item of the stream.
-    let mut members = members(&room).await;
+    let mut members = to_look_at(&room, &looked).await;
     loop {
         let (people, total) = listed(&room, &warned).await;
         if !send(people, total) {
@@ -314,9 +390,6 @@ async fn watch(client: Client, events: crate::matrix::MatrixEventTx, id: u64, ro
                         identities = None;
                         continue;
                     };
-                    for user_id in verified(&updates, own.as_deref()) {
-                        keep_verified_in(&room, &user_id).await;
-                    }
                     // With the user's own identity, who counts as verified changes for
                     // everybody, and the stream does not say so of anybody: a new one
                     // begins with the room as it is now.
@@ -328,7 +401,8 @@ async fn watch(client: Client, events: crate::matrix::MatrixEventTx, id: u64, ro
                         if let Some(Some(first)) = crate::wakers::next_now(stream.as_mut()).await {
                             take_in(&room, &mut warned, first).await;
                         }
-                        members = self::members(&room).await;
+                        looked.forget();
+                        members = to_look_at(&room, &looked).await;
                         break;
                     }
                     let touched = touched(&warned, &updates, own.as_deref());
@@ -339,6 +413,7 @@ async fn watch(client: Client, events: crate::matrix::MatrixEventTx, id: u64, ro
                 () = ready(()), if !members.is_empty() => {
                     if let Some(user_id) = members.pop() {
                         keep_verified_in(&room, &user_id).await;
+                        looked.note(user_id);
                     }
                 }
             }
@@ -346,13 +421,19 @@ async fn watch(client: Client, events: crate::matrix::MatrixEventTx, id: u64, ro
     }
 }
 
-/// The other members of the room, at most [`WARNED_MAX`].
-async fn members(room: &Room) -> Vec<OwnedUserId> {
-    let who = RoomMemberships::JOIN | RoomMemberships::INVITE;
+/// The other members of the room who were not looked at yet, at most [`WARNED_MAX`]. Nobody
+/// while the user's own identity is not verified: then nobody else is, either.
+async fn to_look_at(room: &Room, looked: &Looked) -> Vec<OwnedUserId> {
     let client = room.client();
+    if super::verify::own_identity_verified(&client).await != Some(true) {
+        return Vec::new();
+    }
+    let who = RoomMemberships::JOIN | RoomMemberships::INVITE;
     let members = client.state_store().get_user_ids(room.room_id(), who).await;
     let mut members = members.unwrap_or_default();
-    members.retain(|user_id| user_id != room.own_user_id());
+    looked.with(|looked| {
+        members.retain(|user_id| user_id != room.own_user_id() && !looked.contains(user_id));
+    });
     members.truncate(WARNED_MAX);
     members
 }

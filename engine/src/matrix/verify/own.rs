@@ -1421,3 +1421,85 @@ async fn an_attempt_that_made_nothing_leaves_no_note() {
     let mark = client.state_store().get_custom_value(UNPUBLISHED).await;
     assert_eq!(mark.unwrap(), None);
 }
+
+/// Opening a room looks at each of its members once, and again when our own identity is another
+/// one: but at nobody while this device does not know that one for sure.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_members_of_a_room_are_looked_at_once() {
+    let mut pair = Pair::new(OTHER).await;
+    pair.knows_them(them().await.published()).await;
+    let chat = pair.client.get_room(room_with().0).unwrap();
+    let (tx, mut warnings) = crate::matrix::matrix_event_channel();
+    let mut people = Identities::new(pair.client.clone(), tx);
+    assert_eq!(people.still_to_look_at(&chat).await, 0, "not verified");
+    let knows_our_own = async |pair: &mut Pair| {
+        let own = pair.client.encryption().get_user_identity(me()).await;
+        own.unwrap().unwrap().verify().await.unwrap();
+        pair.until_own(true).await;
+    };
+    knows_our_own(&mut pair).await;
+    let everybody = people.still_to_look_at(&chat).await;
+    assert!(everybody > 0);
+
+    people.handle(watch());
+    pair.warned(&mut warnings, None).await;
+    let looks_at = async |pair: &mut Pair, people: &Identities, wanted: usize| {
+        for _ in 0..200 {
+            if people.still_to_look_at(&chat).await == wanted {
+                return;
+            }
+            pair.round().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("never {wanted} to look at");
+    };
+    looks_at(&mut pair, &people, 0).await;
+    people.handle(IdentityCmd::Watch(None));
+    for _ in 0..5 {
+        pair.round().await;
+        assert_eq!(people.still_to_look_at(&chat).await, 0, "once is enough");
+    }
+
+    // Our own is replaced while no room is open.
+    makes_the_identity(&pair.third, &pair.home).await;
+    pair.until_own(false).await;
+    assert_eq!(
+        people.still_to_look_at(&chat).await,
+        0,
+        "not verified again"
+    );
+    knows_our_own(&mut pair).await;
+    looks_at(&mut pair, &people, everybody).await;
+    people.stop();
+    pair.verifier.abandon().await;
+}
+
+/// They are verified while no room is watched, after they were looked at in one: what was
+/// verified counts all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_person_verified_while_no_room_is_watched_is_known_by_that_identity() {
+    let mut pair = Pair::new(OURS).await;
+    let (tx, mut warnings) = crate::matrix::matrix_event_channel();
+    let mut people = Identities::new(pair.client.clone(), tx);
+    let first = them().await.published();
+    pair.knows_them(first.clone()).await;
+    pair.home.lock().unwrap().them = them().await.published();
+    let identity = pair.they_are_looked_up().await;
+    people.handle(watch());
+    pair.warned(&mut warnings, Some(Warning::Changed)).await;
+    people.handle(IdentityCmd::Watch(None));
+    identity.verify().await.unwrap();
+    assert!(pair.they_are_looked_up().await.is_verified());
+    for _ in 0..5 {
+        pair.round().await;
+    }
+    people.handle(watch());
+    pair.warned(&mut warnings, None).await;
+    // And the identity that comes after it is noticed, with the graver words.
+    pair.home.lock().unwrap().them = first;
+    assert!(!pair.they_are_looked_up().await.is_verified());
+    pair.warned(&mut warnings, Some(Warning::VerifiedChanged))
+        .await;
+    people.stop();
+    pair.verifier.abandon().await;
+}
