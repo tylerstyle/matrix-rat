@@ -601,11 +601,14 @@ mod tests {
         comes(&mut app, vec![carol, bob(), dave()]);
         // The moment after that, nothing is decided.
         key(&mut app, KeyCode::Enter);
-        at(&mut app, bobs_button);
-        assert!(identity_commands(&mut commands).is_empty());
+        assert!(identity_commands(&mut commands).is_empty(), "a key");
         some_time_later(&mut app);
         key(&mut app, KeyCode::Enter);
         assert_eq!(asked_for(&mut commands).1, DAVE);
+        app.identities.rearm();
+        at(&mut app, bobs_button);
+        assert!(identity_commands(&mut commands).is_empty(), "a click");
+        some_time_later(&mut app);
         at(&mut app, bobs_button);
         assert_eq!(asked_for(&mut commands).1, BOB);
         assert_eq!(decides(&app, 1), bobs, "the same as before");
