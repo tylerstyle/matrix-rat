@@ -23188,9 +23188,14 @@ if (sessionUrl && part("phone-live")) {
       await pressOn(cPage, "Accept", false);
       const emoji = await Promise.all([untilEmoji(dPage, true), untilEmoji(cPage, false)]);
       step9.emoji = emoji.every(Boolean);
-      await pressOn(dPage, "They match", true);
-      await pressOn(cPage, "They match", false);
+      // The buttons, not the words above them, which name the order: the other device first.
+      const matched = [await pressOn(cPage, " They match ", false)];
+      matched.push(await pressOn(dPage, " They match ", true));
       step9.verified = await dPage.waitText("is now verified", 30000);
+      if (!step9.verified) {
+        const lines = (t) => t.split("\n").filter((l) => /verif|match|confirm|Accept|Close/i.test(l)).join(" | ");
+        info(`[phone-d] step 9 not verified: pressed=${matched} d=(${lines(await dPage.text())}) c=(${lines(await cPage.text())})`);
+      }
       await dPage.key("Escape", "Escape", 27);
       await cPage.key("Escape", "Escape", 27);
       // The window for the recovery key, and half of a key.
