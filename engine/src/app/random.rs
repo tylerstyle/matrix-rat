@@ -249,60 +249,61 @@ const KNOWN: &[Known] = &{
     };
     [
         // A button moves as it asks to be pressed again.
-        Known::new(AskedAgainInPlace, "RoomInfo", "Do(Manage(Member", ANY, "c814ddbf0a0001051b000a1252"),
-        Known::new(AskedAgainInPlace, "RoomInfo", "Do(Manage(Row(", (0, 24), "170aaf001c00000a00ed"),
+        Known::new(AskedAgainInPlace, "RoomInfo", "Do(Manage(Member", ANY, "580005000500010a9601"),
+        Known::new(AskedAgainInPlace, "RoomInfo", "Do(Manage(Row(", (0, 26), "171807000a038c"),
         Known::new(AskedAgainInPlace, "UserInfo", "UserInfoRow(", (0, 24), "f90c14421401001203b4"),
-        Known::new(AskedAgainInPlace, "Menu", "Menu(", (0, 24), "00002b0011739400b1491602000abc03"),
-        Known::new(AskedAgainInPlace, "Settings", "Setting(", (0, 24), "000e61001903000a02c41774720016960a0046002502050f031300000a5600"),
+        Known::new(AskedAgainInPlace, "Menu", "Menu(", (0, 24), "00002b00111800050903160200121409"),
+        Known::new(AskedAgainInPlace, "Settings", "Setting(", (48, 24), "000e6100190300126105177472001696121309002502050f03130000124405"),
         // The way out of a window is cut off, and the buttons beside it.
         Known::new(WayOutShown, "Keys Key", "Esc or its button", (0, 20), "42010200"),
-        Known::new(FocusShown, "Keys Key", "Do(Devices(", (0, 20), "42040200"),
+        Known::new(FocusShown, "Keys Key", "Do(Devices(", (0, 20), "42010300"),
         // A list has no room for a row.
         Known::new(ListShown, "Keybinds Browse", "a row", (0, 16), "7d010300"),
-        Known::new(ListShown, "Keybinds Capture", "a row", (0, 16), "7d010300180000"),
-        Known::new(ListShown, "Keybinds Conflict", "a row", (0, 16), "eb010000170202000000"),
+        Known::new(ListShown, "Keybinds Capture", "a row", (0, 16), "100103000a0000"),
+        Known::new(ListShown, "Keybinds Conflict", "a row", (0, 16), "eb010300000000"),
         // What has the focus is not scrolled to, or has no room: in low windows (a phone
         // held sideways, or with its keyboard up) ...
-        Known::new(FocusShown, "RoomInfo", "the field Filter", ANY, "5b000000"),
-        Known::new(FocusShown, "RoomInfo", "the field Name", (28, 24), "cb00e2000a00000afa96"),
-        Known::new(FocusShown, "RoomInfo", "the field Topic", (28, 24), "570046000a2a2d"),
-        Known::new(FocusShown, "RoomInfo", "the field Your name", (28, 24), "c4002e000a989a"),
-        Known::new(FocusShown, "RoomInfo", "the field Reason", (0, 20), "c500e9000af4f9170200"),
+        Known::new(FocusShown, "RoomInfo", "the field Filter", ANY, "c8000000"),
+        Known::new(FocusShown, "RoomInfo", "the field Name", (32, 26), "c4005e000a3239"),
+        Known::new(FocusShown, "RoomInfo", "the field Topic", (32, 26), "570612900a0700170200"),
+        Known::new(FocusShown, "RoomInfo", "the field Your name", (32, 26), "5706021b0a0228"),
+        Known::new(FocusShown, "RoomInfo", "the field Reason", (0, 20), "c50104000a7504"),
         Known::new(FocusShown, "RoomInfo", "Do(Manage(RoleOption(", (0, 24), "84000300"),
-        Known::new(FocusShown, "UserInfo", "the field Reason", (0, 24), "8c000300"),
+        Known::new(FocusShown, "UserInfo", "the field Reason", (0, 24), "1f010200"),
         Known::new(FocusShown, "UserInfo", "UserInfoRoleOption(", (0, 24), "8d000300"),
         Known::new(FocusShown, "New Preview", "the field Reason", (0, 20), "81010200"),
-        Known::new(FocusShown, "New Preview", "Do(Manage(PreviewBtn(", (31, 20), "81000300000100"),
-        Known::new(FocusShown, "New Create", "Do(Manage(", (0, 20), "d2010200000100"),
+        Known::new(FocusShown, "New Preview", "Do(Manage(PreviewBtn(", (31, 20), "14010200000000"),
+        Known::new(FocusShown, "New Create", "Do(Manage(", (0, 20), "65010200000100"),
         Known::new(FocusShown, "New Create", "the field Address", (0, 20), "65010300120303000306"),
-        Known::new(FocusShown, "New CreateSpace", "Do(Manage(", (0, 20), "7f0100001601000a010316020000ac65"),
-        Known::new(FocusShown, "New CreateSpace", "the field Address", (0, 20), "000100000000000a010000010005020017dd7b1203d8000000160300"),
+        Known::new(FocusShown, "New CreateSpace", "Do(Manage(", (0, 20), "7f0102000a14000a1c00"),
+        Known::new(FocusShown, "New CreateSpace", "the field Address", (0, 20), "0001000000000012210000010005020017dd7b1203d8000000160300"),
         Known::new(FocusShown, "Saved Remind", "the field Remind at", (25, 24), "bd010200"),
-        Known::new(FocusShown, "Saved Remind", "ReminderChoice(", (28, 24), "bd010000090000160200"),
-        Known::new(FocusShown, "Keys Status", "Do(Devices(", (0, 20), "40140200"),
-        Known::new(FocusShown, "Keys Export", "Do(Devices(", (0, 16), "a9010000050001050001160300"),
+        Known::new(FocusShown, "Saved Remind", "ReminderChoice(", (28, 24), "50000300190000"),
+        Known::new(FocusShown, "Keys Status", "Do(Devices(", (0, 20), "ad010000170202"),
+        Known::new(FocusShown, "Keys Export", "Do(Devices(", (0, 16), "a901030005000100b709"),
+        Known::new(FocusShown, "Keys Import", "Do(Devices(", (0, 16), "3d00000017020000b303"),
         Known::new(FocusShown, "Keys Key saving", "the field File", (0, 20), "b2010300"),
-        Known::new(FocusShown, "OwnProfile", "OwnProfileSlot(", (0, 20), "fd000000000100170200"),
-        Known::new(FocusShown, "OwnProfile", "Input(OwnProfileAvatar)", (0, 20), "fd16020d0a0b01160300"),
-        Known::new(FocusShown, "OwnProfile", "the field Avatar file", (0, 20), "fd0000000a0d02160300"),
+        Known::new(FocusShown, "OwnProfile", "OwnProfileSlot(", (0, 20), "900102000a64bf"),
+        Known::new(FocusShown, "OwnProfile", "Input(OwnProfileAvatar)", (0, 20), "900100000a0300160200"),
+        Known::new(FocusShown, "OwnProfile", "the field Avatar file", (0, 20), "fd0002000a0001160300"),
         // ... and in narrow ones.
         Known::new(FocusShown, "Verify", "Do(Verify(Close))", (46, 0), "d8000000"),
-        Known::new(FocusShown, "Verify", "Do(Verify(RecoveryKey))", (24, 0), "6b040000000000003609165200"),
-        Known::new(FocusShown, "Login", "Do(LoginLogout)", (32, 0), "d6004600000000"),
-        Known::new(FocusShown, "Settings", "the field ", (32, 0), "0000000017be6a050f030ae824"),
-        Known::new(FocusShown, "PollForm", "the field Answer", (25, 0), "6d000000162200"),
-        Known::new(FocusShown, "ReasonConfirm", "ReasonConfirmBtn(", (24, 0), "9d00ee00000100"),
-        Known::new(FocusShown, "RoomInfo Addresses", "the field Address", (25, 0), "ce00e200"),
-        Known::new(FocusShown, "RoomInfo ListConfirm", "Do(Manage(SettingSlot(", (30, 0), "1a1e0200"),
-        Known::new(FocusShown, "RoomInfo UpgradeConfirm", "Do(Manage(SettingSlot(", (30, 0), "5b060200"),
-        Known::new(FocusShown, "RoomInfo EncryptConfirm", "Do(Manage(SettingSlot(", (36, 0), "85008e00000100"),
-        Known::new(FocusShown, "RoomInfo Picture", "Do(Manage(SettingSlot(", (28, 0), "60160200000100"),
-        Known::new(FocusShown, "RoomInfo Permissions", "Do(Manage(SettingSlot(", (28, 0), "c6003a00050003"),
+        Known::new(FocusShown, "Verify", "Do(Verify(RecoveryKey))", (24, 0), "6b00e200000100"),
+        Known::new(FocusShown, "Login", "Do(LoginLogout)", (32, 0), "d6018e000a6a0f"),
+        Known::new(FocusShown, "Settings", "the field ", (32, 0), "e8009a000a5d2b"),
+        Known::new(FocusShown, "PollForm", "the field Answer", (25, 0), "6d00ee00"),
+        Known::new(FocusShown, "ReasonConfirm", "ReasonConfirmBtn(", (24, 0), "30001600000000"),
+        Known::new(FocusShown, "RoomInfo Addresses", "the field Address", (25, 0), "ce00be00"),
+        Known::new(FocusShown, "RoomInfo ListConfirm", "Do(Manage(SettingSlot(", (30, 0), "1a005e00"),
+        Known::new(FocusShown, "RoomInfo UpgradeConfirm", "Do(Manage(SettingSlot(", (30, 0), "c8005200"),
+        Known::new(FocusShown, "RoomInfo EncryptConfirm", "Do(Manage(SettingSlot(", (36, 0), "f2004600000000"),
+        Known::new(FocusShown, "RoomInfo Picture", "Do(Manage(SettingSlot(", (28, 0), "cd00be00050000"),
+        Known::new(FocusShown, "RoomInfo Permissions", "Do(Manage(SettingSlot(", (28, 0), "5900b200000000"),
         // The label in front of a field reaches past the window it is in.
-        Known::new(OnTheScreen, "Settings", "InputLabel(", (30, 0), "00002e000000000027291300000a0000"),
-        Known::new(InsideTheWindow, "Settings", "InputLabel(", (30, 0), "7b0420200a000217bc00"),
-        Known::new(OnTheScreen, "RoomInfo", "InputLabel(InfoEdit(", (26, 0), "57010a000a27a5"),
-        Known::new(InsideTheWindow, "RoomInfo", "InputLabel(InfoEdit(", (26, 0), "c406000019020017038c0a0ba6"),
+        Known::new(OnTheScreen, "Settings", "InputLabel(", (30, 0), "e80022000ac803"),
+        Known::new(InsideTheWindow, "Settings", "InputLabel(", (30, 0), "7b0016000a7200"),
+        Known::new(OnTheScreen, "RoomInfo", "InputLabel(InfoEdit(", (26, 0), "c40000000a17d6161600"),
+        Known::new(InsideTheWindow, "RoomInfo", "InputLabel(InfoEdit(", (26, 0), "5700fa000a0005"),
     ]
 };
 
@@ -549,9 +550,19 @@ impl<'a> Run<'a> {
                 self.key(KeyEvent::new(KeyCode::Char(letter), KeyModifiers::NONE))?;
             }
             10..=17 => {
-                let targets = self.app.hits.entries();
-                if let Some(&(rect, _)) = targets.get(pair % targets.len().max(1)) {
-                    let (column, row) = middle(rect);
+                // What can be clicked: with a window open, that is the window.
+                let on_top: Vec<(u16, u16)> = self
+                    .app
+                    .hits
+                    .entries()
+                    .iter()
+                    .map(|&(rect, target)| (middle(rect), target))
+                    .filter(|&((column, row), target)| {
+                        self.app.hits.at(column, row) == Some(target)
+                    })
+                    .map(|(at, _)| at)
+                    .collect();
+                if let Some(&(column, row)) = on_top.get(pair % on_top.len().max(1)) {
                     let button = if kind % 32 == 17 {
                         MouseButton::Right
                     } else {
