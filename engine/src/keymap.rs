@@ -1679,6 +1679,16 @@ impl Keymap {
             .filter(|a| matches!(a, Action::Quit | Action::Suspend))
     }
 
+    /// The global shortcut that takes the find bar's place (see `App::leave_find_bar`).
+    /// Plain characters are what is looked for.
+    pub fn lookup_from_find_bar(&self, code: KeyCode, mods: KeyModifiers) -> Option<Action> {
+        if !(mods.intersects(CTRL | ALT) || matches!(code, KeyCode::F(_))) {
+            return None;
+        }
+        self.lookup_in(Context::Global, code, mods)
+            .filter(|a| a.replaces_find_bar())
+    }
+
     /// First key label for `(context, action)` without falling back to other contexts.
     pub fn label_in(&self, context: Context, action: Action) -> Option<&str> {
         self.bindings

@@ -2145,7 +2145,9 @@ fn browser_binds_matches_available_actions_and_active_context() {
     assert!(matches!(web.modal, Some(Modal::Search(_))));
     assert!(web.binds(ctrl('f')));
     assert!(web.binds(ctrl('u')));
-    assert!(!web.binds(ctrl('p')));
+    // The palette and the settings take its place (not the browser's print dialog).
+    assert!(web.binds(ctrl('p')));
+    assert!(web.binds(plain(KeyCode::F(2))));
     assert!(!web.binds(ctrl('r')));
     web.on_event(InputEvent::Key(plain(KeyCode::Esc)));
 
