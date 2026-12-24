@@ -7,7 +7,8 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use matrix_sdk::Client;
+use matrix_sdk::authentication::matrix::MatrixSession;
+use matrix_sdk::authentication::oauth::{ClientId, OAuthSession, UserSession};
 use matrix_sdk::config::SyncSettings;
 use matrix_sdk::encryption::identities::UserIdentity;
 use matrix_sdk::ruma::api::client::keys::get_keys::v3::Response as KeysQueryResponse;
@@ -19,6 +20,7 @@ use matrix_sdk::ruma::events::key::verification::VerificationMethod;
 use matrix_sdk::ruma::events::secret::request::SecretName;
 use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{RoomId, TransactionId, UserId, device_id, user_id};
+use matrix_sdk::{AuthSession, Client};
 use matrix_sdk_base::crypto::secret_storage::SecretStorageKey;
 use matrix_sdk_base::crypto::types::requests::{
     AnyIncomingResponse, AnyOutgoingRequest, OutgoingVerificationRequest, ToDeviceRequest,
@@ -65,6 +67,8 @@ struct Home {
     identity: serde_json::Map<String, Value>,
     /// It takes no identity without the account's password.
     wants_password: bool,
+    /// It takes no identity before that was approved, and what it names for it.
+    wants_approval: Option<Value>,
     /// It answers nothing any more.
     down: bool,
     /// It takes keys, and does not say which ones there are.
@@ -199,6 +203,11 @@ async fn serving(home: &Arc<Mutex<Home>>) -> fake::Server {
                     "params": {},
                     "session": "uia-session",
                 });
+                return Some(Reply::Status(401, ways.to_string()));
+            }
+            if path.ends_with("/keys/device_signing/upload")
+                && let Some(ways) = &home.wants_approval
+            {
                 return Some(Reply::Status(401, ways.to_string()));
             }
             let kept = path.split_once("/account_data/").map(|(_, kind)| kind);
@@ -1291,6 +1300,125 @@ async fn sets_up(client: &Client, with_recovery: bool, password: Option<&str>) -
         let password = password.map(|password| password.to_owned().into());
         let outcome = set_up_cross_signing(client, password).await;
         matches!(outcome, SetUpOutcome::NeedsPassword { .. })
+    }
+}
+
+/// The same, for what the user is shown: what it wants, or nothing if it is done.
+async fn wants(client: &Client, with_recovery: bool, password: Option<&str>) -> Option<Wants> {
+    let password = password.map(|password| password.to_owned().into());
+    if with_recovery {
+        match recovery::set_up(client, password).await {
+            // (What comes after the identity, this server does not have.)
+            RecoveryOutcome::Done { .. } | RecoveryOutcome::Failed(_) => None,
+            RecoveryOutcome::NeedsPassword { .. } => Some(Wants::Password),
+            RecoveryOutcome::Web { url } => Some(Wants::Approval(url)),
+            other => panic!("{other:?}"),
+        }
+    } else {
+        match set_up_cross_signing(client, password).await {
+            SetUpOutcome::Done => None,
+            SetUpOutcome::NeedsPassword { .. } => Some(Wants::Password),
+            SetUpOutcome::Web { url } => Some(Wants::Approval(url)),
+            SetUpOutcome::Failed(why) => panic!("{why}"),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Wants {
+    Password,
+    Approval(Option<String>),
+}
+
+/// A client signed in by the browser, at an account service.
+async fn by_the_browser(dir: &std::path::Path, server: &str) -> Client {
+    let client = Client::builder()
+        .homeserver_url(server)
+        .sqlite_store(dir, None)
+        .request_config(matrix_sdk::config::RequestConfig::new().disable_retry())
+        .build()
+        .await
+        .unwrap();
+    let AuthSession::Matrix(MatrixSession { meta, tokens }) = session(me(), device_id!("OURS"))
+    else {
+        panic!("another kind of session");
+    };
+    let session = OAuthSession {
+        client_id: ClientId::new("rat".to_owned()),
+        user: UserSession { meta, tokens },
+    };
+    client.restore_session(session).await.unwrap();
+    client
+}
+
+/// The password of an account that logged in at its account service is for that service alone:
+/// it is not asked for, whatever the server offers, nor sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_account_of_an_account_service_is_never_asked_for_its_password() {
+    for with_recovery in [false, true] {
+        let home = Arc::new(Mutex::new(Home::default()));
+        home.lock().unwrap().wants_password = true;
+        let server = serving(&home).await;
+        let dir = Folder::new("by-the-browser");
+        let client = by_the_browser(&dir.0, &server.url).await;
+        for password in [None, Some(PASSWORD)] {
+            let now = wants(&client, with_recovery, password).await;
+            assert_eq!(now, Some(Wants::Approval(None)), "{with_recovery}");
+        }
+        for request in server.requests() {
+            assert!(!request.body.contains(PASSWORD), "{}", request.path);
+        }
+        // One that logged in with a password is.
+        let dir = Folder::new("with-a-password");
+        let client = kept_in(&dir.0, &server.url, true).await;
+        let now = wants(&client, with_recovery, None).await;
+        assert_eq!(now, Some(Wants::Password), "{with_recovery}");
+        assert_eq!(wants(&client, with_recovery, Some(PASSWORD)).await, None);
+        assert!(!home.lock().unwrap().identity.is_empty());
+    }
+}
+
+/// The server takes an approval on the account's web page and nothing else: the user is shown
+/// that page, or that there is none, and not asked for a password that cannot do it. Once it is
+/// approved, it goes on from there.
+#[tokio::test(flavor = "multi_thread")]
+async fn where_only_an_approval_counts_no_password_is_asked_for() {
+    const PAGE: &str = "https://account.example.org/approve";
+    let long = format!("{PAGE}?{}", "x".repeat(3000));
+    let named = |url: &str| {
+        json!({
+            "flows": [{ "stages": ["m.oauth"] }],
+            "params": { "m.oauth": { "url": url } },
+            "session": "uia-session",
+        })
+    };
+    let single_sign_on = json!({
+        "flows": [{ "stages": ["m.login.sso"] }],
+        "params": {},
+        "session": "uia-session",
+    });
+    let cases = [
+        (named(PAGE), Some(PAGE.to_owned())),
+        (named("file:///etc/passwd"), None),
+        (named(&long), None),
+        (single_sign_on, None),
+    ];
+    for (ways, page) in cases {
+        for with_recovery in [false, true] {
+            let home = Arc::new(Mutex::new(Home::default()));
+            home.lock().unwrap().wants_approval = Some(ways.clone());
+            let server = serving(&home).await;
+            let dir = Folder::new("approval");
+            let client = kept_in(&dir.0, &server.url, true).await;
+            for _ in 0..2 {
+                let now = wants(&client, with_recovery, None).await;
+                assert_eq!(now, Some(Wants::Approval(page.clone())));
+            }
+            home.lock().unwrap().wants_approval = None;
+            assert_eq!(wants(&client, with_recovery, None).await, None);
+            let (identity, ..) = stands(&client).await;
+            assert_eq!(identity, Identity::Present);
+        }
     }
 }
 

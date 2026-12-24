@@ -530,7 +530,9 @@ room, or in their details.)
   and recovery** on an account that has neither: your message keys are backed up on the
   server, encrypted, and you get a recovery key (an account without an encryption
   identity gets one on the way; the server may ask for your password, or, with an
-  account service, for your approval on its web page). `r` makes a **new recovery key**
+  account service, for your approval on its web page: an account that logged in there is
+  never asked for its password here). **Encryption** in the settings sets up the identity
+  alone, in the same way. `r` makes a **new recovery key**
   on a verified device that has all of your keys; the old key stops working. The key is
   shown once, in groups of four: **Copy** (`c`), **Save as .txt** (`s`: a file only you
   can read, in the download folder unless you name another place, never over an

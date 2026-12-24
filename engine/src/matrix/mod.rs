@@ -8957,6 +8957,9 @@ mod tests {
                 })
             })
             .chain([
+                MatrixEvent::CrossSigningSetUp(SetUpOutcome::Web {
+                    url: Some("https://account.example.org/approve".into()),
+                }),
                 MatrixEvent::Devices(DevicesEvent::RecoveryKeySaved {
                     request: 3,
                     result: Ok("/home/someone/Downloads/recovery.txt".into()),

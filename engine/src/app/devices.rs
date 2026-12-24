@@ -2827,7 +2827,7 @@ pub(super) mod tests {
         ));
         arm(&mut app);
         let text = screen(&mut app, &mut terminal);
-        find(&text, "approve it on your");
+        find(&text, "Approve your new encryption identity");
         app.take_os_requests();
         app.on_event(key(KeyCode::Enter));
         assert!(app.take_os_requests().iter().any(|request| matches!(

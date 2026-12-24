@@ -922,11 +922,7 @@ fn draw_set_up(frame: &mut Frame, app: &mut App, area: Rect, form: &mut SetUpFor
             }
         }
         SetUpStep::Web { url: Some(url) } => {
-            text(
-                "Your server takes no password for this: approve it on your account's web \
-                 page, then choose Try again here.",
-                Role::Text,
-            );
+            text(crate::recovery::APPROVE, Role::Text);
             text("", Role::Text);
             text(&sanitize_line(url), Role::StatusKey);
         }

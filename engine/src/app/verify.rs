@@ -10,7 +10,8 @@ use crate::matrix::{
 use crate::modal::{Modal, RecoveryForm};
 use crate::time::Instant;
 use crate::verify::{
-    Button, PeopleRefusal, PopupKind, VerifyPopup, end_note, keys_missing, still_checking, stuck,
+    Approval, Button, PeopleRefusal, PopupKind, VerifyPopup, end_note, keys_missing,
+    still_checking, stuck,
 };
 
 impl App {
@@ -159,7 +160,17 @@ impl App {
                 }
                 None
             }
-            Button::SetUp => self.submit_set_up(),
+            Button::SetUp | Button::TryAgain => self.submit_set_up(),
+            Button::OpenPage => {
+                if let Some(Modal::Verify(popup)) = &self.modal
+                    && let Some(Approval::Page(url)) = &popup.approval
+                {
+                    let url = url.clone();
+                    self.open_externally(url);
+                    self.show_toast(crate::recovery::APPROVE_OPENED);
+                }
+                None
+            }
             // This device lacks the signing keys: a new verification brings them.
             Button::VerifyAgain => {
                 if !connected {
@@ -468,6 +479,7 @@ impl App {
             SetUpOutcome::NeedsPassword { rejected } => {
                 match &mut self.modal {
                     Some(Modal::Verify(popup)) if popup.kind == PopupKind::SetUp => {
+                        popup.approval = None;
                         popup.password = Some(LineEdit::secret());
                         popup.field_focused = true;
                         popup.password_error =
@@ -478,6 +490,22 @@ impl App {
                     _ => self.show_toast("Setting up encryption needs your password"),
                 }
             }
+            SetUpOutcome::Web { url } => match &mut self.modal {
+                Some(Modal::Verify(popup)) if popup.kind == PopupKind::SetUp => {
+                    popup.password = None;
+                    popup.password_error = None;
+                    popup.approval = Some(url.map_or(Approval::Nowhere, Approval::Page));
+                    popup.rearm();
+                }
+                _ if url.is_some() => self.show_toast(
+                    "Setting up encryption needs your approval on your account's web page: \
+                     start it again from Settings → Encryption",
+                ),
+                _ => self.show_toast(
+                    "matrix-rat cannot set up encryption on your server: set it up in another \
+                     app such as Element",
+                ),
+            },
             SetUpOutcome::Failed(error) => {
                 self.close_verify_popup();
                 self.show_toast(error);
@@ -1444,6 +1472,123 @@ mod tests {
         app.on_matrix(MatrixEvent::CrossSigningSetUp(SetUpOutcome::Done));
         assert!(app.modal.is_none());
         assert!(!app.verify.setting_up);
+    }
+
+    /// The popup that offers to set encryption up, once the server answered with `url`.
+    fn set_up_is_approved_at(app: &mut App, url: Option<&str>) {
+        app.on_matrix(MatrixEvent::Security(Security {
+            identity: Identity::Missing,
+            ..unverified()
+        }));
+        app.perform(Action::StartVerification);
+        wait_guard(app);
+        app.on_event(key(KeyCode::Left));
+        app.on_event(key(KeyCode::Enter));
+        app.on_matrix(MatrixEvent::CrossSigningSetUp(SetUpOutcome::Web {
+            url: url.map(str::to_owned),
+        }));
+    }
+
+    const APPROVAL: &str =
+        "https://account.example.org/account/?action=org.matrix.cross_signing_reset";
+
+    /// It is approved on the account's page: that is opened when asked for, and then set up is
+    /// tried again. No password is asked for.
+    #[test]
+    fn set_up_that_is_approved_on_a_web_page_shows_it_and_goes_on_after_it() {
+        let (mut app, mut terminal, mut commands) = connected();
+        set_up_is_approved_at(&mut app, Some(APPROVAL));
+        assert_eq!(
+            drain(&mut commands),
+            ["Verification(SetUp(password: false))"]
+        );
+        let screen = redraw(&mut app, &mut terminal);
+        find(&screen, "Approve your new encryption identity on");
+        find(&screen, "https://account.example.org/account/");
+        assert!(!screen.contains("assword"), "{screen}");
+        assert!(!format!("{:?}", app.modal).contains("account.example"));
+        // Nothing opens by itself, nor by an Enter: the focus is on Close.
+        assert_eq!(set_up_popup(&app).focused(&app.verify), Some(Button::Close));
+        wait_guard(&mut app);
+        app.take_os_requests();
+        app.on_event(key(KeyCode::Tab));
+        app.on_event(key(KeyCode::Enter));
+        assert!(matches!(
+            app.take_os_requests().as_slice(),
+            [crate::app::OsRequest::Open(url)] if url == APPROVAL
+        ));
+        app.on_event(key(KeyCode::Tab));
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(
+            drain(&mut commands),
+            ["Verification(SetUp(password: false))"]
+        );
+        find(&redraw(&mut app, &mut terminal), "Setting up…");
+        app.on_matrix(MatrixEvent::CrossSigningSetUp(SetUpOutcome::Done));
+        assert!(app.modal.is_none());
+        // The popup was closed before the answer came.
+        app.on_matrix(MatrixEvent::CrossSigningSetUp(SetUpOutcome::Web {
+            url: Some(APPROVAL.into()),
+        }));
+        let toast = app.toast.as_ref().map(|(text, _)| text.clone());
+        assert!(toast.is_some_and(|text| text.contains("account's web page")));
+    }
+
+    /// Neither a password nor a page: it says what can do it instead.
+    #[test]
+    fn set_up_that_matrix_rat_cannot_confirm_says_where_to_do_it() {
+        let (mut app, mut terminal, mut commands) = connected();
+        set_up_is_approved_at(&mut app, None);
+        drain(&mut commands);
+        let screen = redraw(&mut app, &mut terminal);
+        find(&screen, "in another app such as Element");
+        wait_guard(&mut app);
+        app.on_event(key(KeyCode::Enter));
+        assert!(app.modal.is_none());
+        assert!(drain(&mut commands).is_empty());
+    }
+
+    /// Every word and button can be reached, however small the window.
+    #[test]
+    fn the_approval_of_a_set_up_fits_every_window() {
+        let plain = |text: &str| -> String {
+            // (An address breaks where the line is full.)
+            text.chars().filter(char::is_ascii_alphanumeric).collect()
+        };
+        for (width, height) in [(80, 24), (41, 23), (41, 12), (36, 11)] {
+            for (url, buttons, words) in [
+                (
+                    Some(APPROVAL),
+                    &[" Open in browser ", " Try again ", " Close "][..],
+                    ["Approve", "cross_signing_reset"],
+                ),
+                (None, &[" Close "][..], ["confirmation", "Element"]),
+            ] {
+                let (mut app, _, _commands) = connected();
+                set_up_is_approved_at(&mut app, url);
+                let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                let mut seen = String::new();
+                for _ in 0..12 {
+                    let screen = redraw(&mut app, &mut terminal);
+                    for button in buttons {
+                        assert!(screen.contains(button), "{width}x{height}: {screen}");
+                    }
+                    assert!(screen.contains("Esc"), "{width}x{height}: {screen}");
+                    // What the popup shows, without the room beside it.
+                    for line in screen.lines() {
+                        let inside: Vec<&str> = line.split('│').collect();
+                        seen.push_str(inside.get(inside.len() / 2).copied().unwrap_or(line));
+                    }
+                    app.on_event(key(KeyCode::PageDown));
+                }
+                for word in words {
+                    assert!(
+                        plain(&seen).contains(&plain(word)),
+                        "{width}x{height}: {word} in {seen}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
