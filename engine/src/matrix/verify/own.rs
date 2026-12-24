@@ -33,8 +33,9 @@ use serde_json::{Value, json};
 
 use super::{
     Answer, DeviceTrust, Identity, IdentityChecks, NoSignature, Security, SetUpOutcome,
-    THIS_DEVICE_FIRST, Target, UNPUBLISHED, Verifier, VerifyCmd, VerifyStage, VerifyUpdate,
-    no_signature, own_identity_verified, security, set_up_cross_signing, watch_security,
+    THIS_DEVICE_FIRST, TWO_AT_ONCE, Target, UNPUBLISHED, Verifier, VerifyCmd, VerifyStage,
+    VerifyUpdate, no_signature, own_identity_verified, security, set_up_cross_signing,
+    watch_security,
 };
 use crate::identity::{IdentityKey, Warning};
 use crate::matrix::crypto_handle::tests::{
@@ -633,14 +634,20 @@ impl Pair {
         self.up_to_the_emoji(sas).await
     }
 
-    /// The other device asks ours, which accepts.
-    async fn they_ask(&mut self) -> Sas {
+    /// The other device asks ours.
+    async fn other_asks(&self) -> VerificationRequest {
         let ours = self.other.get_device(me(), device_id!("OURS"), None).await;
         let (request, asked) = ours
             .unwrap()
             .unwrap()
             .request_verification_with_methods(vec![VerificationMethod::SasV1]);
         self.sends_this(asked).await;
+        request
+    }
+
+    /// The other device asks ours, which accepts.
+    async fn they_ask(&mut self) -> Sas {
+        let request = self.other_asks().await;
         self.until("the request arrives", |pair| {
             pair.stage() == Some(&VerifyStage::Requested)
         })
@@ -808,6 +815,38 @@ async fn after_a_request_that_was_not_sent_the_next_one_counts() {
         assert_eq!(pair.ended(), (THIS, "Done".to_owned()), "{arrived}");
         pair.verifier.abandon().await;
     }
+}
+
+/// Both devices ask before they hear of each other: that ends both requests, and it was not the
+/// user who did it.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_requests_at_the_same_time_are_not_called_cancelled_by_the_user() {
+    let ended = |pair: &Pair, reason: &str| {
+        let reason = reason.to_owned();
+        pair.stage() == Some(&VerifyStage::Cancelled { reason })
+    };
+    let mut pair = Pair::new(OTHER).await;
+    pair.verifier.handle(VerifyCmd::Request).await;
+    pair.other_asks().await;
+    pair.until("the end", |pair| {
+        pair.stage().is_some_and(VerifyStage::is_final)
+    })
+    .await;
+    assert!(ended(&pair, TWO_AT_ONCE), "{:?}", pair.stages);
+
+    // The button is the user's.
+    pair.verifier.handle(VerifyCmd::Request).await;
+    pair.until("the request is out", |pair| {
+        pair.stage() == Some(&VerifyStage::Waiting) && pair.asked().is_some()
+    })
+    .await;
+    pair.answers(Answer::Cancel).await;
+    pair.until("the end", |pair| {
+        pair.stage().is_some_and(VerifyStage::is_final)
+    })
+    .await;
+    assert!(ended(&pair, "You cancelled the verification"));
+    pair.verifier.abandon().await;
 }
 
 /// Two new devices compare emoji: neither knows the account's identity for sure.

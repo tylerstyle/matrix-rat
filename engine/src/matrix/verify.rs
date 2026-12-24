@@ -1185,6 +1185,7 @@ impl Verifier {
             crypto: self.crypto.clone(),
             elsewhere: self.elsewhere.clone(),
             early: None,
+            said_no: false,
             last: None,
         };
         let client = self.client.clone();
@@ -1600,6 +1601,8 @@ struct Flow {
     /// The other side was done before the comparison was over here: how often it was
     /// looked at since our own confirmation.
     early: Option<u32>,
+    /// The user ended it here.
+    said_no: bool,
     /// The stage last sent to the UI.
     last: Option<VerifyStage>,
 }
@@ -2078,7 +2081,7 @@ impl Flow {
                 }
             }
             VerificationRequestState::Cancelled(info) => self.show(VerifyStage::Cancelled {
-                reason: cancel_reason(&info),
+                reason: cancel_reason(&info, self.said_no),
             }),
         }
     }
@@ -2162,7 +2165,7 @@ impl Flow {
                 self.finish(client, user, told).await;
             }
             SasState::Cancelled(info) => self.show(VerifyStage::Cancelled {
-                reason: cancel_reason(&info),
+                reason: cancel_reason(&info, self.said_no),
             }),
         }
     }
@@ -2238,6 +2241,7 @@ impl Flow {
         sas: Option<&SasVerification>,
         answer: Answer,
     ) {
+        self.said_no |= matches!(answer, Answer::Cancel | Answer::Mismatch);
         let result = match (answer, sas) {
             (Answer::Accept, _) => request
                 .accept_with_methods(vec![VerificationMethod::SasV1])
@@ -2643,16 +2647,22 @@ fn unanswered(request: &VerificationRequest) -> bool {
     !request.we_started() && matches!(request.state(), VerificationRequestState::Requested { .. })
 }
 
-fn cancel_reason(info: &CancelInfo) -> String {
-    let by = if info.cancelled_by_us() {
-        "You"
-    } else {
-        "The other side"
-    };
+/// Shown when the SDK ended a request because there was another one with the same person or
+/// between the same devices.
+const TWO_AT_ONCE: &str = "There were two requests at the same time, and they ended each other. \
+                           Ask again, on one side only.";
+
+/// `said_no`: the user ended it here. If it was ended here and not by them, the SDK (0.21) did
+/// that, as it does with two requests at once.
+fn cancel_reason(info: &CancelInfo, said_no: bool) -> String {
     #[expect(clippy::wildcard_enum_match_arm, reason = "foreign ruma CancelCode")]
     match info.cancel_code() {
         CancelCode::Timeout => "Timed out: nobody answered in time".to_owned(),
-        CancelCode::User => format!("{by} cancelled the verification"),
+        CancelCode::User if !info.cancelled_by_us() => {
+            "The other side cancelled the verification".to_owned()
+        }
+        CancelCode::User if said_no => "You cancelled the verification".to_owned(),
+        CancelCode::User => TWO_AT_ONCE.to_owned(),
         CancelCode::MismatchedSas => {
             "The emoji did not match. Nothing was verified; if this keeps happening, \
              someone may be interfering."
