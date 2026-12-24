@@ -3541,8 +3541,8 @@ impl Worker {
         // panics, `run_session`'s loop observes it and respawns with bounded backoff,
         // saving once immediately on recovery so no rotated token is lost (`A4-5`), while
         // preserving H1's async off-thread save, retry timer, and `SessionSaved` notice.
-        // A resume asks it to save once more: tokens refreshed while the page was frozen
-        // were not written.
+        // A resume asks it for the save that was put off: tokens refreshed while the page
+        // was frozen were not written.
         let save_tokens_again = std::sync::Arc::new(tokio::sync::Notify::new());
         let mut token_saver = {
             let client = client.clone();
@@ -4761,6 +4761,8 @@ impl Worker {
         if matches!(end, SessionEnd::Shutdown)
             && !self.is_fenced()
             && let Err(err) = saving.save().await
+            // Refused for a fence that came up meanwhile: nothing failed.
+            && !self.is_fenced()
         {
             tracing::error!(why = %crate::logsafe::kind_any(&err), "could not save the session");
         }
@@ -5687,9 +5689,10 @@ async fn keep_tokens_saved<F: Future<Output = TokensSave>>(
 }
 
 /// Runs the token-saver loop, saving immediately when `save_now` is true (after a
-/// supervised restart), on every `TokensRefreshed`/`Lagged` broadcast, whenever `again`
-/// asks for it (a resume), and every `retry` after a save that failed or was
-/// [fenced](TokensSave::Fenced). Starts with unknown saved state (`None`) so the first
+/// supervised restart), on every `TokensRefreshed`/`Lagged` broadcast, and after a save that
+/// failed or was [fenced](TokensSave::Fenced) every `retry` and when `again` asks for it (a
+/// resume; with nothing to make up for it saves nothing: the record may have newer tokens
+/// than this client by then). Starts with unknown saved state (`None`) so the first
 /// save of each saver instance always reports `SessionSaved(saved)` and clears any stale
 /// `"session not saved"` status left from an earlier saver or worker. A fenced save is not
 /// told: the page is frozen or gone, and nothing went wrong.
@@ -5721,7 +5724,12 @@ async fn keep_tokens_saved_with_initial<F: Future<Output = TokensSave>>(
             // at the same moment, and one save answers both.
             let change = tokio::select! {
                 biased;
-                () = again.notified() => None,
+                () = again.notified() => {
+                    if !owed {
+                        continue;
+                    }
+                    None
+                }
                 change = changes.recv() => Some(change),
                 () = try_again => None,
             };
@@ -10261,6 +10269,24 @@ mod tests {
             assert_eq!(saver.saves(), 1);
             saver.end().await;
         }
+    }
+
+    /// A resume with nothing to make up for saves nothing: another page may have refreshed
+    /// the tokens while this one was frozen.
+    #[tokio::test(start_paused = true)]
+    async fn a_resume_after_which_no_save_is_owed_saves_nothing() {
+        let saver = FencedSaver::start();
+        saver.fence_down();
+        tokio::time::sleep(TOKENS_RETRY * 2).await;
+        assert_eq!(saver.saves(), 1, "the refreshed tokens");
+        saver.again.notify_one();
+        tokio::time::sleep(TOKENS_RETRY * 5).await;
+        assert_eq!(saver.saves(), 1, "nothing was put off");
+        // The next news is saved as ever.
+        saver.news.send(SessionChange::TokensRefreshed).unwrap();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(saver.saves(), 2);
+        saver.end().await;
     }
 
     /// The fence comes up while a save waits for its turn, and the save is refused for it:
