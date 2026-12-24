@@ -48,6 +48,7 @@ use crate::matrix::invite::tests::encryption;
 use crate::matrix::people::{self, UserVerifyStatus};
 use crate::matrix::recovery::tests::uploads;
 use crate::matrix::spaces::fake::{self, Reply};
+use crate::matrix::verify::late::tests::said;
 use crate::matrix::{
     MatrixEvent, MatrixEventRx, Recovered, RecoveryOutcome, RecoveryStatus, recovery,
 };
@@ -83,6 +84,8 @@ struct Home {
     down: bool,
     /// It passes messages between devices on, and its answers are lost on the way.
     loses_answers: bool,
+    /// What it answers to the next messages between devices, which get no further.
+    refuses: VecDeque<Reply>,
     /// It takes keys, and does not say which ones there are.
     keeps_quiet: bool,
     /// The account data, by its type.
@@ -243,6 +246,11 @@ async fn serving(home: &Arc<Mutex<Home>>) -> fake::Server {
             let path = request.path.as_str();
             if home.down || (home.keeps_quiet && path.ends_with("/keys/query")) {
                 return Some(Reply::Status(500, "{}".to_owned()));
+            }
+            if path.contains("/sendToDevice/")
+                && let Some(refused) = home.refuses.pop_front()
+            {
+                return Some(refused);
             }
             if home.loses_answers && path.contains("/sendToDevice/") {
                 home.answer(request);
@@ -681,6 +689,30 @@ impl Pair {
             .await;
     }
 
+    /// The other person asks in the chat to verify us: what the user is told instead of being
+    /// asked.
+    async fn is_asked_by_them(&mut self, id: &str) -> String {
+        let asked = json!({
+            "msgtype": "m.key.verification.request", "body": "", "from_device": "THEIRS",
+            "methods": ["m.sas.v1"], "to": me(),
+        });
+        let mut chat = fake::joined(false, vec![encryption()]);
+        chat["timeline"]["events"] =
+            json!([said("m.room.message", room_with().1.as_str(), id, asked)]);
+        self.home.lock().unwrap().chat = Some(chat);
+        self.until("a word on the request", |pair| {
+            !pair.failed.is_empty() || pair.stage() == Some(&VerifyStage::Requested)
+        })
+        .await;
+        self.failed.pop().expect("the user is asked")
+    }
+
+    /// Whether the last verification still does something, over or not.
+    fn is_busy(&self) -> bool {
+        let running = self.verifier.running.as_ref();
+        running.is_some_and(|running| !running.task.is_finished())
+    }
+
     /// The request that is open on the other device.
     fn asked(&self) -> Option<VerificationRequest> {
         let requests = self.other.get_verification_requests(me());
@@ -833,15 +865,90 @@ async fn this_device_is_not_called_verified_before_the_other_one_has_signed_it()
     let sas = pair.we_ask(VerifyCmd::Request).await;
     pair.both_confirm(&sas).await;
     assert_eq!(pair.ended(), (THIS, "Unsigned".to_owned()));
-    assert_eq!(pair.in_the_end().await, DeviceTrust::Unverified);
     let done = |update: &VerifyUpdate| update.stage == VerifyStage::Done;
     assert!(!pair.stages.iter().any(done), "{:?}", pair.stages);
+    assert!(!pair.was_verified(), "{:?}", pair.status);
     assert!(!pair.home.lock().unwrap().held.as_ref().unwrap().is_empty());
     pair.home.lock().unwrap().other_is_back();
     pair.until("the signature", |pair| pair.stages.iter().any(done))
         .await;
     assert_eq!(pair.ended(), (THIS, "Done".to_owned()));
     assert_eq!(pair.in_the_end().await, DeviceTrust::Verified);
+    pair.verifier.abandon().await;
+}
+
+/// The account's identity is replaced while this device waits for that signature, and the new
+/// one signs it: that is not the one that was confirmed here.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_identity_that_took_the_place_of_the_confirmed_one_does_not_verify_this_device() {
+    for waits in [VerifyStage::Saving, VerifyStage::Unsigned] {
+        let mut pair = Pair::new(OTHER).await;
+        pair.home.lock().unwrap().held = Some(Vec::new());
+        let sas = pair.we_ask(VerifyCmd::Request).await;
+        pair.answers(Answer::Match).await;
+        pair.they_confirm(&sas).await;
+        pair.until("it waits", |pair| pair.stage() == Some(&waits))
+            .await;
+        // (This device sees both at once.)
+        pair.home.lock().unwrap().down = true;
+        makes_the_identity(&pair.third, &pair.home).await;
+        pair.the_third_signs(OURS).await;
+        pair.home.lock().unwrap().down = false;
+        pair.until("the end", |pair| !pair.is_busy()).await;
+        pair.take_events();
+        assert_eq!(pair.ended(), (THIS, "Unconfirmed".to_owned()), "{waits:?}");
+        assert_eq!(pair.in_the_end().await, DeviceTrust::Unverified);
+        let done = |update: &VerifyUpdate| update.stage == VerifyStage::Done;
+        assert!(!pair.stages.iter().any(done), "{:?}", pair.stages);
+        assert!(!pair.was_verified(), "{:?}", pair.status);
+        let own = pair.client.encryption().get_own_device().await;
+        assert!(own.unwrap().unwrap().is_cross_signed_by_owner());
+        pair.verifier.abandon().await;
+    }
+}
+
+/// A device that nobody has signed yet is sent no signing keys: a request of another person is
+/// for the devices that have them, while the signature is waited for and after that. It is
+/// waited for so long, and no longer; then the status says that it came.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_that_waits_for_its_signature_expects_no_keys() {
+    let refused = crate::verify::asked_without_keys(room_with().1.as_str());
+    let mut pair = Pair::new(OTHER).await;
+    pair.knows_them(them().await.published()).await;
+    pair.home.lock().unwrap().held = Some(Vec::new());
+    let sas = pair.we_ask(VerifyCmd::Request).await;
+    pair.both_confirm(&sas).await;
+    assert_eq!(pair.ended(), (THIS, "Unsigned".to_owned()));
+    assert_eq!(pair.is_asked_by_them("$first:localhost").await, refused);
+    assert!(pair.is_busy());
+    pair.until("it has waited long enough", |pair| !pair.is_busy())
+        .await;
+    assert_eq!(pair.is_asked_by_them("$second:localhost").await, refused);
+    assert_eq!(pair.ended(), (THIS, "Unsigned".to_owned()));
+    let told = pair.stages.len();
+    pair.home.lock().unwrap().other_is_back();
+    pair.until("the signature", |pair| pair.was_verified())
+        .await;
+    assert_eq!(pair.stages.len(), told, "{:?}", pair.stages);
+    pair.verifier.abandon().await;
+}
+
+/// Nor does one whose request did not get out, while it takes that back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_that_takes_its_request_back_expects_no_keys() {
+    let refused = crate::verify::asked_without_keys(room_with().1.as_str());
+    let mut pair = Pair::new(OTHER).await;
+    pair.knows_them(them().await.published()).await;
+    pair.knows_our_own().await;
+    pair.home.lock().unwrap().refuses = [Reply::Status(500, "{}".to_owned()), Reply::Never].into();
+    pair.verifier.handle(VerifyCmd::Request).await;
+    pair.until("the end", |pair| {
+        pair.stage().is_some_and(VerifyStage::is_final)
+    })
+    .await;
+    assert_eq!(pair.is_asked_by_them("$asked:localhost").await, refused);
+    assert!(pair.is_busy());
+    assert_eq!(pair.ended(), (THIS, "Cancelled".to_owned()));
     pair.verifier.abandon().await;
 }
 

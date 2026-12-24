@@ -494,6 +494,7 @@ struct Running {
     flow: u64,
     answers: UnboundedSender<Answer>,
     finished: Arc<AtomicBool>,
+    awaits_keys: Arc<AtomicBool>,
     task: JoinHandle<()>,
 }
 
@@ -934,11 +935,12 @@ impl Verifier {
     }
 
     /// This device was verified a moment ago, and the last verification still waits for what
-    /// its other device sends it then ([`await_signing_keys`]).
+    /// its other device sends it then ([`await_signing_keys`]). (One that is over can be busy
+    /// with other things, too.)
     fn keys_may_come(&self) -> bool {
         self.running
             .as_ref()
-            .is_some_and(|r| r.finished.load(Ordering::SeqCst) && !r.task.is_finished())
+            .is_some_and(|r| r.awaits_keys.load(Ordering::SeqCst))
     }
 
     pub async fn on_incoming(&mut self, incoming: Incoming) {
@@ -1155,6 +1157,7 @@ impl Verifier {
         self.next_flow += 1;
         let (answers, answer_rx) = unbounded_channel();
         let finished = Arc::new(AtomicBool::new(false));
+        let awaits_keys = Arc::new(AtomicBool::new(false));
         let (peer, own, this_device) = match &target {
             Target::User(user_id) => (sanitize_line(user_id.as_str()), false, false),
             // Until the request is made and the device's name is known.
@@ -1169,6 +1172,7 @@ impl Verifier {
             refresh: self.refresh.clone(),
             hurry: self.hurry.clone(),
             finished: finished.clone(),
+            awaits_keys: awaits_keys.clone(),
             peer,
             target,
             own,
@@ -1194,6 +1198,7 @@ impl Verifier {
             flow: flow_id,
             answers,
             finished,
+            awaits_keys,
             task,
         });
     }
@@ -1210,6 +1215,7 @@ impl Verifier {
         let flow_id = self.next_flow;
         let (answers, _answer_rx) = unbounded_channel();
         let finished = Arc::new(AtomicBool::new(false));
+        let awaits_keys = Arc::new(AtomicBool::new(false));
         let task = spawn_guarded_flow(
             flow_id,
             "peer".to_owned(),
@@ -1223,6 +1229,7 @@ impl Verifier {
             flow: flow_id,
             answers,
             finished,
+            awaits_keys,
             task,
         });
         flow_id
@@ -1490,12 +1497,31 @@ async fn has_signing_keys(client: &Client) -> bool {
         .is_some_and(|status| status.has_self_signing && status.has_user_signing)
 }
 
-/// The account's identity has signed this device, as far as is known here.
-async fn is_signed(client: &Client) -> bool {
-    matches!(
+/// Whether the account's identity, as this device has confirmed it, has signed this device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Signature {
+    /// It has: that makes this device verified.
+    There,
+    /// Not as far as is known here.
+    Missing,
+    /// The identity is one that this device has not confirmed, so its signature says nothing
+    /// here.
+    Unconfirmed,
+}
+
+async fn own_signature(client: &Client) -> Signature {
+    // One answer to both questions, about the identity as it was read once: it can be replaced
+    // at any moment.
+    if matches!(
         client.encryption().get_own_device().await,
-        Ok(Some(device)) if device.is_cross_signed_by_owner()
-    )
+        Ok(Some(device)) if device.is_verified_with_cross_signing()
+    ) {
+        Signature::There
+    } else if own_identity_verified(client).await == Some(false) {
+        Signature::Unconfirmed
+    } else {
+        Signature::Missing
+    }
 }
 
 /// How long the other device has to sign this one while the window says that it is waited
@@ -1503,40 +1529,58 @@ async fn is_signed(client: &Client) -> bool {
 /// two.
 const SIGNED_WITHIN: Duration = Duration::from_secs(12);
 
-/// Whether the account's identity signs this device in time ([`SIGNED_WITHIN`]). The server is
-/// asked again and again: the signature otherwise shows up when it next mentions a change.
-async fn signed_in_time(client: &Client) -> bool {
+/// Waits for the signature that makes this device verified ([`SIGNED_WITHIN`]), as long as the
+/// identity stays the confirmed one. The server is asked again and again: the signature
+/// otherwise shows up when it next mentions a change.
+async fn signed_in_time(client: &Client) -> Signature {
     let asking = async {
         for delay in [300, 700, 1000, 2000, 3000, 4000] {
             rt::sleep(Duration::from_millis(delay)).await;
-            if !is_signed(client).await {
+            if own_signature(client).await == Signature::Missing {
                 refresh_own_keys(client).await;
             }
-            if is_signed(client).await {
-                return true;
+            let signature = own_signature(client).await;
+            if signature != Signature::Missing {
+                return signature;
             }
         }
-        false
+        Signature::Missing
     };
-    rt::timeout(SIGNED_WITHIN, asking).await.unwrap_or(false)
+    rt::timeout(SIGNED_WITHIN, asking)
+        .await
+        .unwrap_or(Signature::Missing)
 }
 
-/// Ends once the account's identity has signed this device, however late: the server is asked
-/// a few more times, and then it says so itself with a sync.
-async fn signed_at_last(client: &Client) {
+/// After how many seconds the server is asked for a signature that has not come in time, each
+/// counted from the one before. The other device signs nothing any more once it has heard
+/// nothing of the comparison for a minute (matrix-sdk 0.21).
+const ASK_FOR_SIGNATURE: [u64; 4] = if cfg!(test) {
+    [1, 2, 3, 4]
+} else {
+    [5, 10, 20, 40]
+};
+
+/// Goes on waiting for it while it can still come: until the last of [`ASK_FOR_SIGNATURE`]. A
+/// sync can bring it in between, and later than that the status says so ([`watch_security`]).
+async fn signed_at_last(client: &Client) -> Signature {
     let encryption = client.encryption();
     let mut states = verification_states(&encryption);
-    let mut delays = [5, 10, 20, 40].into_iter();
-    while !is_signed(client).await {
-        let ask = delays.next();
-        tokio::select! {
-            Some(_) = states.next() => {}
-            () = rt::sleep(Duration::from_secs(ask.unwrap_or_default())), if ask.is_some() => {
-                refresh_own_keys(client).await;
+    for delay in ASK_FOR_SIGNATURE {
+        let ask = rt::sleep(Duration::from_secs(delay));
+        pin_mut!(ask);
+        loop {
+            let signature = own_signature(client).await;
+            if signature != Signature::Missing {
+                return signature;
             }
-            else => pending().await,
+            tokio::select! {
+                Some(_) = states.next() => {}
+                () = &mut ask => break,
+            }
         }
+        refresh_own_keys(client).await;
     }
+    own_signature(client).await
 }
 
 /// After this device was verified: the other device sends it the signing keys it lacks. They
@@ -1577,6 +1621,8 @@ struct Flow {
     /// Has the SDK send what it queued; see [`send_queued`].
     hurry: Arc<Notify>,
     finished: Arc<AtomicBool>,
+    /// While it waits for the signing keys ([`await_signing_keys`]).
+    awaits_keys: Arc<AtomicBool>,
     peer: String,
     target: Target,
     own: bool,
@@ -1826,17 +1872,25 @@ impl Flow {
         // verification: it is the one being verified then, too. So is one that is signed,
         // but by an identity it has not confirmed.
         self.this_device = request.is_self_verification()
-            && !(is_signed(&client).await
-                && has_signing_keys(&client).await
-                && own_identity_verified(&client).await == Some(true));
+            && !(own_signature(&client).await == Signature::There
+                && has_signing_keys(&client).await);
         while let Ended::Replaced(new) = self.follow(&client, &request, &mut answers).await {
             request = new;
         }
         if self.last == Some(VerifyStage::Unsigned) {
-            signed_at_last(&client).await;
-            self.show(VerifyStage::Done);
+            match signed_at_last(&client).await {
+                Signature::There => self.show(VerifyStage::Done),
+                Signature::Unconfirmed => self.show(VerifyStage::Unconfirmed),
+                Signature::Missing => {}
+            }
         }
         if self.this_device && self.last == Some(VerifyStage::Done) {
+            self.awaits_keys.store(true, Ordering::SeqCst);
+            // (Also when a new verification or the end of the session stops this one.)
+            let awaits_keys = self.awaits_keys.clone();
+            let _over = crate::reply_guard::ReplyOnDrop::new(move || {
+                awaits_keys.store(false, Ordering::SeqCst);
+            });
             await_signing_keys(&client, &self.refresh).await;
         }
     }
@@ -2163,7 +2217,8 @@ impl Flow {
     ///
     /// This device is verified once the other one has signed it, too, which that does when it
     /// hears of our end of the comparison: only then the account's other devices, and other
-    /// people, count this one as verified.
+    /// people, count this one as verified. If the identity is replaced meanwhile, the comparison
+    /// confirmed the old one, and the new one's signature does not count.
     async fn finish_own(&mut self, client: &Client, other: &DeviceId, told: bool) {
         let verified = if self.this_device {
             let known = move || async move { own_identity_verified(client).await == Some(true) };
@@ -2171,15 +2226,20 @@ impl Flow {
         } else {
             noted(move || own_device_trusted(client, other)).await
         };
-        if verified && self.this_device && !is_signed(client).await {
-            self.show(VerifyStage::Saving);
-            if !signed_in_time(client).await {
-                tracing::info!("the other device has not signed this one in time");
-                self.show(VerifyStage::Unsigned);
-                return;
+        let mut signature = Signature::There;
+        if verified && self.this_device {
+            signature = own_signature(client).await;
+            if signature == Signature::Missing {
+                self.show(VerifyStage::Saving);
+                signature = signed_in_time(client).await;
             }
         }
-        self.show(if verified {
+        if signature == Signature::Missing {
+            tracing::info!("the other device has not signed this one in time");
+            self.show(VerifyStage::Unsigned);
+            return;
+        }
+        self.show(if verified && signature == Signature::There {
             VerifyStage::Done
         } else {
             tracing::info!(
@@ -3522,11 +3582,12 @@ pub(super) mod tests {
     }
 
     /// The same goes for a device that is verified and lacks the signing keys: a comparison
-    /// there verifies nobody. While the keys may still come, it does not say so.
+    /// there verifies nobody. While the keys may still come, it does not say so; that a
+    /// verification that is over still does something else is no reason to expect them.
     #[tokio::test]
     async fn a_request_to_a_device_without_the_signing_keys_is_left_to_the_others() {
         use crate::matrix::crypto_handle::tests::{FLOW, ours_unverified, them};
-        for keys_may_come in [false, true] {
+        for (runs, keys_may_come) in [(false, false), (true, false), (true, true)] {
             let (client, handle, ours) = ours_unverified().await;
             let encryption = client.encryption();
             let own = encryption.get_user_identity(ours.user).await;
@@ -3539,11 +3600,12 @@ pub(super) mod tests {
             ours.gets(&asked).await;
             let (tx, mut rx) = crate::matrix::matrix_event_channel();
             let mut verifier = Verifier::start(&client, &handle, tx);
-            if keys_may_come {
-                // This device was verified a moment ago, and waits for them.
+            if runs {
                 verifier.launch_for_test(std::future::pending());
                 let running = verifier.running.as_ref().unwrap();
                 running.finished.store(true, Ordering::SeqCst);
+                // This device was verified a moment ago, and waits for them.
+                running.awaits_keys.store(keys_may_come, Ordering::SeqCst);
             }
             verifier
                 .on_incoming(Incoming {
@@ -5757,6 +5819,7 @@ pub(super) mod tests {
                 flow: 1,
                 answers,
                 finished,
+                awaits_keys: Arc::default(),
                 task,
             });
             (verifier, told)
