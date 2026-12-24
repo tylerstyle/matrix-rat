@@ -11,7 +11,7 @@ use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
 use matrix_sdk::ruma::events::room::history_visibility::RoomHistoryVisibilityEventContent;
 use matrix_sdk::ruma::events::{EmptyStateKey, InitialStateEvent};
 use matrix_sdk::ruma::{OwnedRoomId, RoomId};
-use matrix_sdk_ui::timeline::RoomExt as _;
+use matrix_sdk_ui::timeline::{RoomExt as _, Timeline};
 use tokio::task::JoinHandle;
 
 use super::tests::say;
@@ -51,31 +51,50 @@ async fn room_with_a_past(owner: &Client) -> Room {
     room
 }
 
-/// The texts `client` can read in the room now, the older ones asked for.
-async fn readable(client: &Client, room_id: &RoomId) -> Vec<String> {
+/// What `client` sees of the room. One timeline, kept open, as in the app: it takes in a page
+/// of older messages only after `paginate_backwards` has returned, and a new one starts over.
+async fn opened(client: &Client, room_id: &RoomId) -> Timeline {
     let room = client.get_room(room_id).unwrap();
-    let timeline = room.timeline().await.unwrap();
-    let _ = timeline.paginate_backwards(50).await;
-    timeline
-        .items()
-        .await
+    room.timeline().await.unwrap()
+}
+
+/// The messages that can be read in it now.
+async fn readable(timeline: &Timeline) -> Vec<String> {
+    let items = timeline.items().await;
+    items
         .iter()
         .filter_map(|item| Some(item.as_event()?.content().as_message()?.body().to_owned()))
         .collect()
 }
 
-/// Waits until `client` reads `wanted` in the room.
-async fn reads(client: &Client, room_id: &RoomId, wanted: &str) -> bool {
+/// How many messages in it stay locked.
+async fn locked(timeline: &Timeline) -> usize {
+    let items = timeline.items().await;
+    items
+        .iter()
+        .filter_map(|item| item.as_event())
+        .filter(|event| event.content().is_unable_to_decrypt())
+        .count()
+}
+
+/// Goes back to the start of the room, until `there` is so.
+async fn shows(timeline: &Timeline, there: impl AsyncFn() -> bool) -> bool {
     tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            if readable(client, room_id).await.iter().any(|t| t == wanted) {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(250)).await;
+        while !there().await {
+            let _ = timeline.paginate_backwards(50).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
     })
     .await
     .is_ok()
+}
+
+/// Waits until `wanted` can be read in it.
+async fn reads(timeline: &Timeline, wanted: &str) -> bool {
+    shows(timeline, async || {
+        readable(timeline).await.iter().any(|text| text == wanted)
+    })
+    .await
 }
 
 /// Accepts the invitation to the room once the sync tells of it.
@@ -140,7 +159,7 @@ impl Person {
     /// Accepts the invitation and reads what was written before it.
     async fn reads_the_past(&self, room_id: &RoomId) -> bool {
         accept(&self.client, room_id).await;
-        reads(&self.client, room_id, OLD).await
+        reads(&opened(&self.client, room_id).await, OLD).await
     }
 
     async fn leaves(self) {
@@ -183,10 +202,15 @@ async fn bob_invited_with_past_messages_reads_them_and_carol_invited_without_doe
     accept(&carol.client, room_id).await;
 
     say(&room, "the next message").await;
-    assert!(reads(&bob.client, room_id, "the next message").await);
-    assert!(reads(&carol.client, room_id, "the next message").await);
-    // By now she has all she will get.
-    let hers = readable(&carol.client, room_id).await;
+    let (his, hers) = (
+        opened(&bob.client, room_id).await,
+        opened(&carol.client, room_id).await,
+    );
+    assert!(reads(&his, "the next message").await);
+    assert!(reads(&hers, "the next message").await);
+    // By now she has all she will get, and the old message is there for her to see.
+    assert!(shows(&hers, async || locked(&hers).await > 0).await);
+    let hers = readable(&hers).await;
     assert!(!hers.iter().any(|text| text == OLD), "{hers:?}");
     for person in [ann, bob, carol] {
         person.leaves().await;
