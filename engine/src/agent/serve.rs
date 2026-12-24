@@ -33,7 +33,9 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 
 use super::filetype;
-use super::proto::{self, Code, LineReader, Msg, Read, Refusal, Request, RoomInfo, Trust, Upload};
+use super::proto::{
+    self, Code, LineReader, Msg, Page, Read, Refusal, Request, RoomInfo, Trust, Upload,
+};
 use super::socket::{self, BindError, SocketFile};
 use crate::config::Config;
 use crate::logsafe;
@@ -106,7 +108,7 @@ impl Default for Limits {
 
 type Reply<T> = oneshot::Sender<Result<T, Refusal>>;
 /// Where the answer to a read goes: the room's id, and its messages.
-type ReadReply = Reply<(String, Vec<Msg>)>;
+type ReadReply = Reply<(String, Page)>;
 /// The same for a reaction: whether it was there before.
 type ReactReply = Reply<(String, bool)>;
 /// The same for a message with a file.
@@ -959,7 +961,7 @@ impl Hub {
                 if let Some((room_id, reply)) = self.reads.remove(&request) {
                     let _ = reply.send(
                         result
-                            .map(|messages| (room_id, messages))
+                            .map(|page| (room_id, page))
                             .map_err(|reason| Refusal::failed(&reason)),
                     );
                 }
@@ -1430,7 +1432,7 @@ impl HubHandle {
             .await
     }
 
-    pub async fn read(&self, room: String, limit: usize) -> Result<(String, Vec<Msg>), Refusal> {
+    pub async fn read(&self, room: String, limit: usize) -> Result<(String, Page), Refusal> {
         let wait = self.limits.ready + self.limits.answer;
         self.ask(wait, |reply| HubRequest::Read { room, limit, reply })
             .await
@@ -1463,7 +1465,7 @@ impl HubHandle {
         room: String,
         before: String,
         limit: usize,
-    ) -> Result<(String, Vec<Msg>), Refusal> {
+    ) -> Result<(String, Page), Refusal> {
         let wait = self.limits.ready + self.limits.answer;
         self.ask(wait, |reply| HubRequest::Page {
             room,
@@ -1664,7 +1666,7 @@ where
                 Err(refusal) => refuse(&mut writer, &refusal, &limits).await,
             },
             Ok(Request::Read { room, limit }) => match hub.read(room, limit).await {
-                Ok((room_id, messages)) => tell(&mut writer, &room_id, &messages, &limits).await,
+                Ok((room_id, page)) => tell(&mut writer, &room_id, &page, &limits).await,
                 Err(refusal) => refuse(&mut writer, &refusal, &limits).await,
             },
             Ok(Request::Listen { room }) => match hub.listen(room).await {
@@ -1688,7 +1690,7 @@ where
                 before,
                 limit,
             }) => match hub.page(room, before, limit).await {
-                Ok((room_id, messages)) => tell(&mut writer, &room_id, &messages, &limits).await,
+                Ok((room_id, page)) => tell(&mut writer, &room_id, &page, &limits).await,
                 Err(refusal) => refuse(&mut writer, &refusal, &limits).await,
             },
             Ok(Request::Edit {
@@ -1740,12 +1742,11 @@ async fn refuse<W: AsyncWrite + Unpin>(writer: &mut W, refusal: &Refusal, limits
 async fn tell<W: AsyncWrite + Unpin>(
     writer: &mut W,
     room_id: &str,
-    messages: &[Msg],
+    page: &Page,
     limits: &Limits,
 ) -> bool {
-    let header = proto::read_line(room_id, messages.len());
-    let mut going = say(writer, &header, limits).await;
-    for message in messages {
+    let mut going = say(writer, &proto::read_line(room_id, page), limits).await;
+    for message in &page.messages {
         going = going && say(writer, &proto::message_line(message), limits).await;
     }
     going

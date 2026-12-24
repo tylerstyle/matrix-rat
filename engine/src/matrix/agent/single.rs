@@ -13,6 +13,7 @@
 //! an event-focused timeline: the SDK keeps one of those for good for every message it
 //! was opened at, and `serve` runs for weeks.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -37,7 +38,7 @@ use super::super::collect::{self, Said, Vouched};
 use super::super::media::{self, Refused};
 use super::super::safety::IgnoredSet;
 use super::{PAGE_TIMEOUT, READ_BUDGET, READ_PAGES, SEND_TIMEOUT, content_of, strict_doubt};
-use crate::agent::proto::{self, MediaHint, Msg, Trust};
+use crate::agent::proto::{self, MediaHint, Msg, Page, Trust};
 use crate::model::{Message, Shield, UtdWhy};
 use crate::rt;
 use crate::time::Instant;
@@ -58,6 +59,9 @@ const AROUND: u32 = 20;
 
 const NO_SUCH: &str = "there is no such message in this room";
 const NO_FILE: &str = "there is no file in this message";
+const NO_LAST_EDIT: &str = "so many events claim to change this message that its sender's last \
+                            edit was not found, if there is one: what the message holds now is \
+                            not certain. Ask for it to be sent again as a new message";
 const TOO_LARGE: &str = "the file is larger than 25 MiB";
 const IN_THE_CLEAR: &str = "the file is not encrypted, so nothing says that it is the one that \
                             was sent";
@@ -301,6 +305,9 @@ fn told(vouched: &Vouched, encrypted: bool) -> Option<Msg> {
 struct Sighted {
     message: Msg,
     said: Said,
+    /// An edit by its sender is among what was looked at, readable or not. The newest are
+    /// looked at first, so the message says what the last one says.
+    edit_seen: bool,
 }
 
 /// The message `id` among `events`: itself, and the edits of it, oldest first, as the
@@ -333,14 +340,23 @@ async fn sighted(
         .into_iter()
         .find(|vouched| vouched.message.id == id.as_str())?;
     let mut message = told(&vouched, encrypted)?;
-    if unread && message.kind != "redacted" {
-        message.verified = false;
-        message.untrusted = Some("undecryptable".to_owned());
+    if unread {
+        holds_something_else(&mut message);
     }
     Some(Sighted {
         message,
         said: vouched.said,
+        edit_seen: unread || vouched.edit.is_some(),
     })
+}
+
+/// An edit of `message` by its sender cannot be read: nobody's word is taken for what it
+/// says. (One that was deleted says nothing.)
+fn holds_something_else(message: &mut Msg) {
+    if message.kind != "redacted" {
+        message.verified = false;
+        message.untrusted = Some("undecryptable".to_owned());
+    }
 }
 
 /// Whether the server sent an edit by `sender` along with `event` that cannot be read.
@@ -458,19 +474,27 @@ async fn event_of(room: &Room, id: &EventId) -> Result<TimelineEvent> {
     Ok(event)
 }
 
-/// What `sender` sent that relates to `id` in the way `kind`, newest first. What others
-/// sent is passed over, page by page. If there is no end of that, what was found by then
-/// has to do: it holds the newest, and a message comes with its last edit by itself, if
-/// the server sends that along. `None` when `sender` alone sent more than is looked at;
-/// `Err` when it cannot be loaded: what is missing could be what counts.
+/// What one sender sent that relates to a message.
+struct Related {
+    /// Newest first.
+    events: Vec<TimelineEvent>,
+    /// There was no end of what others sent: something of the sender's can stand behind it.
+    more: bool,
+}
+
+/// What `sender` sent that relates to `id` in the way `kind`. What others sent is passed
+/// over, page by page, and if there is no end of that, the answer says so. `None` when
+/// `sender` alone sent more than is looked at; `Err` when it cannot be loaded: what is
+/// missing could be what counts.
 async fn related(
     room: &Room,
     id: &EventId,
     kind: RelationType,
     sender: &UserId,
-) -> Result<Option<Vec<TimelineEvent>>> {
+) -> Result<Option<Related>> {
     let give_up = Instant::now() + LOOK_TIMEOUT;
     let mut all = Vec::new();
+    let mut more = true;
     let mut from: Option<String> = None;
     for asked in 0..RELATED_PAGES {
         let options = RelationsOptions {
@@ -490,6 +514,7 @@ async fn related(
         };
         // Some servers name a place to go on from until nothing comes from there.
         if page.chunk.is_empty() {
+            more = false;
             break;
         }
         let of_sender = |event: &TimelineEvent| event.sender().as_deref() == Some(sender);
@@ -498,10 +523,13 @@ async fn related(
             Some(_) if all.len() >= RELATED_MOST => return Ok(None),
             Some(next) if from.as_ref() != Some(&next) => from = Some(next),
             Some(_) => bail!("the server did not say all that belongs to the message"),
-            None => break,
+            None => {
+                more = false;
+                break;
+            }
         }
     }
-    Ok(Some(all))
+    Ok(Some(Related { events: all, more }))
 }
 
 /// Whether `room` is encrypted, asked of the server if the sync has not said it. One
@@ -512,18 +540,18 @@ async fn encrypted(room: &Room) -> bool {
     !matches!(state, Ok(Ok(EncryptionState::NotEncrypted)))
 }
 
-/// The message `id` of `room` as it stands now, edits and all.
-async fn look_up(room: &Room, id: &EventId, ignored: &IgnoredSet) -> Result<Sighted> {
+/// The message `id` of `room` as it stands now, edits and all; and whether that is certain.
+/// It is not if there was no end of edits by others and none by the sender was seen.
+async fn look_up(room: &Room, id: &EventId, ignored: &IgnoredSet) -> Result<(Sighted, bool)> {
     let event = event_of(room, id).await?;
     let sender = event.sender().ok_or_else(|| anyhow!(NO_SUCH))?;
     let mut events = vec![event];
-    let mut edits = related(room, id, RelationType::Replacement, &sender)
+    let edits = related(room, id, RelationType::Replacement, &sender)
         .await?
         .ok_or_else(|| anyhow!("too much belongs to the message"))?;
-    edits.reverse();
-    events.extend(edits);
+    events.extend(edits.events.into_iter().rev());
     let rules = room.clone_info().room_version_rules_or_default();
-    sighted(
+    let sighted = sighted(
         events,
         id,
         Some(room),
@@ -533,12 +561,21 @@ async fn look_up(room: &Room, id: &EventId, ignored: &IgnoredSet) -> Result<Sigh
         encrypted(room).await,
     )
     .await
-    .ok_or_else(|| anyhow!(NO_SUCH))
+    .ok_or_else(|| anyhow!(NO_SUCH))?;
+    let certain = !edits.more || sighted.edit_seen;
+    Ok((sighted, certain))
 }
 
-/// The message `id` and the file in it, with nothing of the file fetched.
+/// The message `id` as it stands now and the file in it, with nothing of the file fetched.
+/// Refused if it is not certain what the message holds now: that somebody else can keep it
+/// from being had does less harm than an older file in the place of the one that is meant.
 pub(super) async fn find(room: &Room, id: &str, ignored: &IgnoredSet) -> Result<Found> {
-    Ok(found(look_up(room, &parsed(id)?, ignored).await?))
+    let (sighted, certain) = look_up(room, &parsed(id)?, ignored).await?;
+    // (Of a deleted one nothing is left that could have been edited.)
+    if !certain && sighted.message.kind != "redacted" {
+        bail!(NO_LAST_EDIT);
+    }
+    Ok(found(sighted))
 }
 
 /// The id `id`, once the server has told that there is such an event in `room`: nothing
@@ -596,7 +633,9 @@ pub(super) async fn edit(
     ignored: &IgnoredSet,
 ) -> Result<String> {
     let id = parsed(id)?;
-    may_edit(&look_up(room, &id, ignored).await?, signature)?;
+    // (Whether an older edit was found makes no difference: the new one takes its place, and
+    // whose message it is stands in the message itself.)
+    may_edit(&look_up(room, &id, ignored).await?.0, signature)?;
     let content = EditedContent::RoomMessage(content_of(text)?.into());
     let content = rt::timeout(LOOK_TIMEOUT, room.make_edit_event(&id, content))
         .await
@@ -645,7 +684,7 @@ pub(super) async fn react(room: &Room, id: &str, key: &str, ignored: &IgnoredSet
     let reactions = related(room, &id, RelationType::Annotation, room.own_user_id()).await?;
     if reactions
         .iter()
-        .flatten()
+        .flat_map(|reactions| &reactions.events)
         .any(|event| is_reaction(event, room.own_user_id(), key))
     {
         return Ok(true);
@@ -667,14 +706,52 @@ pub(super) async fn react(room: &Room, id: &str, key: &str, ignored: &IgnoredSet
     }
 }
 
-/// The newest `limit` messages of `room` that stand before the message `before`, oldest
+/// The messages among `events`, oldest first, as far as these tell what each says now. One
+/// that came with an edit that cannot be read is nobody's word.
+async fn messages_in(
+    events: Vec<TimelineEvent>,
+    room: Option<&Room>,
+    own: &UserId,
+    rules: &matrix_sdk::ruma::room_version_rules::RoomVersionRules,
+    ignored: &IgnoredSet,
+    encrypted: bool,
+) -> Vec<Msg> {
+    let unread: HashSet<OwnedEventId> = events
+        .iter()
+        .filter(|event| {
+            let sender = event.sender();
+            sender.is_some_and(|sender| bundles_unread_edit(event, &sender))
+        })
+        .filter_map(|event| event.event_id().map(ToOwned::to_owned))
+        .collect();
+    let vouched = collect::vouched(events, rules, room, own, ignored).await;
+    let mut messages: Vec<Msg> = vouched
+        .iter()
+        .filter_map(|vouched| told(vouched, encrypted))
+        .collect();
+    for message in &mut messages {
+        if unread.iter().any(|id| id.as_str() == message.event_id) {
+            holds_something_else(message);
+        }
+    }
+    messages
+}
+
+/// The newest `limit` messages of `room` that stand before the event `before`, oldest
 /// first. The timelines of the room are not touched: what is loaded here is let go of.
+///
+/// Much of what a room holds is no message (reactions, edits, who joined). If there is
+/// nothing else as far as one call looks, the page says from where to go on; that nothing
+/// stands before it is only said when the server has nothing more to tell.
+///
+/// The messages say what they said by then: an edit that stands behind `before` is not
+/// among what is loaded here.
 pub(super) async fn page(
     room: &Room,
     before: &str,
     limit: usize,
     ignored: &IgnoredSet,
-) -> Result<Vec<Msg>> {
+) -> Result<Page> {
     let before = parsed(before)?;
     let give_up = Instant::now() + READ_BUDGET;
     let around = room.event_with_context(&before, false, AROUND.into(), None);
@@ -692,22 +769,37 @@ pub(super) async fn page(
     // Newest first, as the server tells them.
     let mut events = around.events_before;
     let mut from = around.prev_batch_token;
+    // Whether nothing stands before these.
+    let mut start = from.is_none() && events.is_empty();
     let mut pages = 0;
     loop {
         let mut raw = events.clone();
         raw.reverse();
-        let vouched = collect::vouched(raw, &rules, Some(room), room.own_user_id(), ignored).await;
-        let mut messages: Vec<Msg> = vouched
-            .iter()
-            .filter(|vouched| vouched.message.id != before.as_str())
-            .filter_map(|vouched| told(vouched, encrypted))
-            .collect();
+        let own = room.own_user_id();
+        let mut messages = messages_in(raw, Some(room), own, &rules, ignored, encrypted).await;
+        messages.retain(|message| message.event_id != before.as_str());
         let Some(token) = from
             .take()
             .filter(|_| messages.len() < limit && pages < READ_PAGES)
         else {
-            messages.drain(..messages.len().saturating_sub(limit));
-            return Ok(messages);
+            let cut = messages.len().saturating_sub(limit);
+            messages.drain(..cut);
+            let start = start && cut == 0;
+            let next = events
+                .iter()
+                .rev()
+                .filter_map(TimelineEvent::event_id)
+                .find(|id| *id != &*before)
+                .filter(|_| messages.is_empty() && !start)
+                .and_then(|id| proto::clean_id(id.as_str()));
+            if messages.is_empty() && !start && next.is_none() {
+                bail!("could not load older messages");
+            }
+            return Ok(Page {
+                messages,
+                start,
+                next,
+            });
         };
         pages += 1;
         let mut options = MessagesOptions::backward().from(token.as_str());
@@ -715,16 +807,23 @@ pub(super) async fn page(
         let until = give_up.min(Instant::now() + PAGE_TIMEOUT);
         match rt::timeout_at(until, room.messages(options)).await {
             Ok(Ok(page)) => {
-                events.extend(page.chunk);
                 // The start of the room has no place to go on from; the same place
                 // again would bring the same events.
+                start = match &page.end {
+                    None => true,
+                    Some(next) => *next == token && page.chunk.is_empty(),
+                };
                 from = page.end.filter(|next| *next != token);
+                events.extend(page.chunk);
             }
-            // What is there by then is the answer, unless there is nothing.
-            Ok(Err(err)) if messages.is_empty() => {
+            // What is there by then is the answer, if only from where to go on; unless
+            // there is nothing.
+            Ok(Err(err)) if messages.is_empty() && pages == 1 => {
                 return Err(err).context("could not load older messages");
             }
-            Err(_) if messages.is_empty() => bail!("loading older messages timed out"),
+            Err(_) if messages.is_empty() && pages == 1 => {
+                bail!("loading older messages timed out")
+            }
             Ok(Err(_)) | Err(_) => {}
         }
     }

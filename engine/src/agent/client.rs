@@ -19,7 +19,7 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use super::filetype;
 use super::keep::{Folder, NotKept};
 use super::proto::{
-    self, Item, LineReader, Msg, Read, Refusal, Request, RoomInfo, Standing, Trust, Upload,
+    self, Item, LineReader, Msg, Page, Read, Refusal, Request, RoomInfo, Standing, Trust, Upload,
 };
 use super::socket;
 use super::take::{self, Folders, Taken};
@@ -348,21 +348,24 @@ impl Conn {
         room: &str,
         limit: usize,
     ) -> Result<(String, Vec<Msg>), ClientError> {
-        self.messages(&Request::Read {
-            room: room.to_owned(),
-            limit,
-        })
-        .await
+        let (room_id, page) = self
+            .messages(&Request::Read {
+                room: room.to_owned(),
+                limit,
+            })
+            .await?;
+        Ok((room_id, page.messages))
     }
 
-    /// The `limit` messages of `room` that stand before `before`, oldest first, with
-    /// the room's id.
+    /// The `limit` messages of `room` that stand before `before`, with the room's id. They
+    /// say what they said when they were sent, unless the server sends an edit along: one
+    /// that stands behind `before` is not among them. [`Self::look_up`] has it.
     pub async fn page(
         &mut self,
         room: &str,
         before: &str,
         limit: usize,
-    ) -> Result<(String, Vec<Msg>), ClientError> {
+    ) -> Result<(String, Page), ClientError> {
         self.messages(&Request::Page {
             room: room.to_owned(),
             before: before.to_owned(),
@@ -371,7 +374,14 @@ impl Conn {
         .await
     }
 
-    async fn messages(&mut self, request: &Request) -> Result<(String, Vec<Msg>), ClientError> {
+    /// The message `event_id` of `room` as it stands now, with its last edit. Refused if
+    /// that cannot be found out.
+    pub async fn look_up(self, room: &str, event_id: &str) -> Result<Msg, ClientError> {
+        // (The first half of a download, which every `serve` that has pages knows.)
+        Ok(self.offer(room, event_id).await?.message)
+    }
+
+    async fn messages(&mut self, request: &Request) -> Result<(String, Page), ClientError> {
         let header = self.ask(request).await?;
         let room_id = room_of(&header)?;
         let items = self.items(&header, proto::READ_MAX).await?;
@@ -382,7 +392,16 @@ impl Conn {
                 Item::Changed(_) | Item::Gap | Item::Room(_) | Item::End(_) => None,
             })
             .collect();
-        Ok((room_id, messages))
+        let page = Page {
+            messages,
+            start: header.get("start").and_then(Value::as_bool) == Some(true),
+            next: header
+                .get("next")
+                .and_then(Value::as_str)
+                .filter(|next| proto::check_event("next", next).is_ok())
+                .map(str::to_owned),
+        };
+        Ok((room_id, page))
     }
 
     /// Listens to `room`: when this returns, everything that happens in the room

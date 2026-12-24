@@ -274,7 +274,8 @@ impl Msg {
         }
         // What contradicts the sender is turned away whatever else is said: what
         // the app shows, and what only the strict judgement found (the app's
-        // shield can say less than that: a lesser doubt, or none).
+        // shield can say less than that: a lesser doubt, or none). So is what may say
+        // something else by now: an edit of it cannot be read, or was not found out.
         let contradicted = self
             .warning
             .as_deref()
@@ -285,9 +286,12 @@ impl Msg {
                 )
             })
             .or_else(|| {
-                self.untrusted
-                    .as_deref()
-                    .filter(|why| matches!(*why, "identity_changed" | "sender_mismatch"))
+                self.untrusted.as_deref().filter(|why| {
+                    matches!(
+                        *why,
+                        "identity_changed" | "sender_mismatch" | "undecryptable" | EDITS_UNKNOWN
+                    )
+                })
             });
         match trust {
             Trust::AllowUnverified => contradicted,
@@ -322,6 +326,37 @@ impl Msg {
             Some(user) => self.standing(user.as_ref(), trust),
             None => Standing::Other,
         }
+    }
+}
+
+/// Messages of a room, oldest first, and how far back they go.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Page {
+    pub messages: Vec<Msg>,
+    /// Nothing stands before them: the room begins there. (Said of a `page` only.)
+    pub start: bool,
+    /// There are none, and the room goes on: so much stands there that is no message. This
+    /// is the event up to which was looked: a `page` before it goes on from there.
+    pub next: Option<String>,
+}
+
+impl From<Vec<Msg>> for Page {
+    fn from(messages: Vec<Msg>) -> Self {
+        Self {
+            messages,
+            ..Self::default()
+        }
+    }
+}
+
+/// Hand-written: ids stay out of logs.
+impl std::fmt::Debug for Page {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Page")
+            .field("messages", &self.messages.len())
+            .field("start", &self.start)
+            .field("next", &self.next.is_some())
+            .finish()
     }
 }
 
@@ -962,6 +997,10 @@ pub fn clean_id(id: &str) -> Option<String> {
     fine.then(|| id.to_owned())
 }
 
+/// Why a message is not taken as its sender's word (see [`Msg::untrusted`]) of which nobody
+/// could find out whether it was edited: it may say something else by now.
+pub const EDITS_UNKNOWN: &str = "edits_unknown";
+
 /// One line of text from outside, safe for a terminal and at most `max` characters;
 /// what is cut ends with `…`. For names and reasons, which are shown, never for ids.
 pub fn clean_line(text: &str, max: usize) -> String {
@@ -1267,8 +1306,17 @@ pub fn sent_line(event_id: &str) -> String {
     json!({ "ok": true, "event_id": event_id }).to_string()
 }
 
-pub fn read_line(room_id: &str, count: usize) -> String {
-    json!({ "ok": true, "room": room_id, "count": count }).to_string()
+/// What stands before the messages of `page`: how many there are, and how far back they go
+/// where that is known (see [`Page`]).
+pub fn read_line(room_id: &str, page: &Page) -> String {
+    let mut line = json!({ "ok": true, "room": room_id, "count": page.messages.len() });
+    if page.start {
+        line["start"] = true.into();
+    }
+    if let Some(next) = &page.next {
+        line["next"] = next.as_str().into();
+    }
+    line.to_string()
 }
 
 pub fn listening_line(room_id: &str) -> String {
@@ -1964,6 +2012,18 @@ mod tests {
                 judged("text", Some("unverified_device"), Some("identity_changed")),
                 Some("identity_changed"),
                 Some("identity_changed"),
+            ),
+            // What may say something else by now: an edit that cannot be read, or that
+            // nobody could ask for.
+            (
+                judged("text", None, Some("undecryptable")),
+                Some("undecryptable"),
+                Some("undecryptable"),
+            ),
+            (
+                judged("text", None, Some(EDITS_UNKNOWN)),
+                Some("edits_unknown"),
+                Some("edits_unknown"),
             ),
             // What says nothing never counts, whatever else is claimed about it.
             (
@@ -2699,13 +2759,28 @@ mod tests {
 
         let header = parse_header(&sent_line("$e:example.org")).unwrap().unwrap();
         assert_eq!(header["event_id"], "$e:example.org");
-        let header = parse_header(&read_line("!r:example.org", 3))
+        let page = |messages: usize| Page::from(vec![message(); messages]);
+        let header = parse_header(&read_line("!r:example.org", &page(3)))
             .unwrap()
             .unwrap();
         assert_eq!(
             (header["room"].as_str(), header["count"].as_u64()),
             (Some("!r:example.org"), Some(3))
         );
+        // How far back it goes is only said where it is known.
+        assert!(header.get("start").is_none() && header.get("next").is_none());
+        let empty = |start: bool, next: Option<&str>| {
+            let page = Page {
+                messages: Vec::new(),
+                start,
+                next: next.map(str::to_owned),
+            };
+            parse_header(&read_line("!r:example.org", &page))
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(empty(true, None)["start"], true);
+        assert_eq!(empty(false, Some("$e"))["next"], "$e");
         assert_eq!(parse_header(&count_line(2)).unwrap().unwrap()["count"], 2);
         assert_eq!(
             parse_header(&listening_line("!r:example.org"))
@@ -2722,8 +2797,13 @@ mod tests {
     #[test]
     fn debug_output_names_no_room_no_text_and_no_reason() {
         let shown = format!(
-            "{:?} {:?} {:?} {:?} {:?} {:?}",
+            "{:?} {:?} {:?} {:?} {:?} {:?} {:?}",
             message(),
+            Page {
+                messages: vec![message()],
+                start: false,
+                next: Some("$secret:example.org".into()),
+            },
             RoomInfo {
                 id: "!room:example.org".into(),
                 name: "Secret Garden".into(),

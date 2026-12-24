@@ -41,7 +41,7 @@ pub use upload::FileToSend;
 use super::MatrixEvent;
 use super::paging::{self, PageError};
 use super::safety::IgnoredSet;
-use crate::agent::proto::{self, Msg};
+use crate::agent::proto::{self, Msg, Page};
 use crate::logsafe;
 use crate::model::Shield;
 use crate::picture_metadata::Metadata;
@@ -268,10 +268,11 @@ pub enum AgentEvent {
         request: u64,
         result: Result<String, String>,
     },
-    /// Outcome of [`AgentCmd::Read`].
+    /// Outcome of [`AgentCmd::Read`] and of [`AgentCmd::Page`]; only the second says how
+    /// far back it goes.
     Read {
         request: u64,
-        result: Result<Vec<Msg>, String>,
+        result: Result<Page, String>,
     },
     /// The newest messages of a watched room (at most [`WATCH_TAIL`]), oldest first:
     /// sent once when the watch begins and again whenever its timeline changes.
@@ -325,7 +326,7 @@ impl AgentEvent {
                 vec![
                     request(r),
                     Some(match result {
-                        Ok(messages) => format!("{} messages", messages.len()),
+                        Ok(page) => format!("{} messages", page.messages.len()),
                         Err(_) => "ok: false".to_owned(),
                     }),
                     match result {
@@ -600,7 +601,7 @@ impl Agent {
             }
             let _ = events.send(MatrixEvent::Agent(AgentEvent::Read {
                 request,
-                result: result.map_err(|err| format!("{err:#}")),
+                result: result.map(Page::from).map_err(|err| format!("{err:#}")),
             }));
         });
     }
@@ -1372,7 +1373,11 @@ mod tests {
             },
             AgentEvent::Read {
                 request: 2,
-                result: Ok(vec![message.clone()]),
+                result: Ok(Page {
+                    messages: vec![message.clone()],
+                    start: false,
+                    next: Some("$codes:example.org".into()),
+                }),
             },
             AgentEvent::Read {
                 request: 2,
@@ -1648,7 +1653,7 @@ mod tests {
             match next(&mut events).await {
                 AgentEvent::Read { request, result } => {
                     assert_eq!(request, 7);
-                    assert!(result.expect("read").len() <= 5);
+                    assert!(result.expect("read").messages.len() <= 5);
                     break;
                 }
                 // The watched room may have news meanwhile.

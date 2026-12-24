@@ -387,7 +387,7 @@ async fn read_hands_out_the_messages_as_the_worker_tells_them() {
                 assert_eq!((room_id.as_str(), limit), (ROOM, 7));
                 fake.tell(MatrixEvent::Agent(AgentEvent::Read {
                     request,
-                    result: Ok(messages.clone()),
+                    result: Ok(messages.clone().into()),
                 }));
             }
             other => panic!("not a read: {other:?}"),
@@ -450,10 +450,20 @@ async fn what_names_a_message_reaches_the_worker_as_it_was_asked() {
 
     let (room_id, page) = conn.page(ROOM_NAME, "$3", 1).await.unwrap();
     assert_eq!(room_id, ROOM);
-    assert_eq!(page.len(), 1);
-    assert_eq!(page[0].event_id, "$2");
+    assert_eq!(page.messages.len(), 1);
+    assert_eq!(page.messages[0].event_id, "$2");
+    assert!(!page.start && page.next.is_none(), "{page:?}");
     let (_, page) = conn.page(ROOM, "$3", 100).await.unwrap();
-    assert_eq!(page.len(), 2);
+    assert_eq!(page.messages.len(), 2);
+    assert!(page.start && page.next.is_none(), "{page:?}");
+    // One that holds no message though the room goes on says from where.
+    world.quiet_before("$2", 1);
+    let (_, page) = conn.page(ROOM, "$2", 100).await.unwrap();
+    assert!(page.messages.is_empty() && !page.start, "{page:?}");
+    let next = page.next.expect("it goes on");
+    let (_, page) = conn.page(ROOM, &next, 100).await.unwrap();
+    assert_eq!(page.messages.len(), 1);
+    assert!(page.start, "{page:?}");
 
     let room_id = conn
         .edit(ROOM_NAME, "$2", "[builder] ", "[builder] 2")

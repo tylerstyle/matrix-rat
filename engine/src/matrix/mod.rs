@@ -8714,7 +8714,7 @@ mod tests {
             (
                 AgentEvent::Read {
                     request: 5,
-                    result: Ok(vec![told.clone()]),
+                    result: Ok(vec![told.clone()].into()),
                 },
                 "Agent(Read(request 5, 1 messages))",
             ),
