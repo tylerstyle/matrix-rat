@@ -17,7 +17,11 @@ use std::sync::Arc;
 use matrix_sdk::RefreshTokenError;
 use matrix_sdk::authentication::oauth::OAuthError;
 use matrix_sdk::authentication::oauth::error::OAuthAuthorizationCodeError;
+use matrix_sdk::encryption::identities::RequestVerificationError;
+use matrix_sdk::encryption::recovery::RecoveryError;
+use matrix_sdk::encryption::secret_storage::SecretStorageError;
 use matrix_sdk::ruma::api::error::Error as ServerError;
+use matrix_sdk_base::crypto::CryptoStoreError;
 
 #[cfg(not(target_family = "wasm"))]
 use crate::matrix::KeyringError;
@@ -55,6 +59,29 @@ impl Why {
     /// A word only names a family of failures; the others are the cause itself.
     fn is_precise(self) -> bool {
         !matches!(self, Self::Word(_))
+    }
+
+    /// For the user, after "Could not …: ". Our own words, as the log's: nothing of the
+    /// error's text is in them, which is written for programmers.
+    pub fn in_words(self) -> &'static str {
+        match self {
+            Self::Http { status: 429, .. } => "the server asks to slow down; try again in a moment",
+            Self::Http {
+                status: 401 | 403, ..
+            } => "the server does not allow it",
+            Self::Http { status: 500.., .. } => "the server has a problem; try again later",
+            Self::Http { .. } => "the server refused",
+            Self::Network(_) if self == PLAIN_HTTP => "the server points to an unencrypted address",
+            Self::Network(_) => "the server could not be reached",
+            Self::Io(_) => "a file could not be read or written",
+            Self::Word("timed out") => "it took too long",
+            Self::Word("not logged in") => "this device is not logged in",
+            Self::Word("unreadable answer") => "the server's answer could not be read",
+            Self::Word(word) if word.starts_with("store") => {
+                "this device could not read or write what it keeps"
+            }
+            Self::Word(_) => "something unexpected went wrong",
+        }
     }
 }
 
@@ -158,6 +185,25 @@ fn recognise(err: &(dyn Error + 'static)) -> Option<Why> {
     }
     if let Some(err) = find::<matrix_sdk::HttpError>(err) {
         return Some(http(err));
+    }
+    // These name the cause of the SDK's error in them, and not that error itself.
+    if let Some(RecoveryError::Sdk(err)) = find(err) {
+        return Some(sdk(err));
+    }
+    if let Some(RecoveryError::SecretStorage(err)) = find(err) {
+        return recognise(err);
+    }
+    if let Some(SecretStorageError::Sdk(err)) = find(err) {
+        return Some(sdk(err));
+    }
+    if let Some(SecretStorageError::Storage(err)) = find(err) {
+        return Some(store(err));
+    }
+    if let Some(RequestVerificationError::Sdk(err)) = find(err) {
+        return Some(sdk(err));
+    }
+    if let Some(err) = find::<CryptoStoreError>(err) {
+        return Some(store(err));
     }
     if let Some(err) = find::<matrix_sdk::reqwest::Error>(err) {
         return Some(network(err));
@@ -570,6 +616,41 @@ mod tests {
         ));
         let err = matrix_sdk::Error::StateStore(Box::new(backend));
         assert_eq!(kind(&err).to_string(), "store: DataCloneError");
+    }
+
+    /// What the windows of verification and recovery show of an error is ours, and says what
+    /// can be done about it where that is known.
+    #[test]
+    fn what_the_user_reads_of_an_error_is_in_our_own_words() {
+        let http = |status| Why::Http { status, code: None };
+        for (why, expected) in [
+            (http(403), "the server does not allow it"),
+            (http(404), "the server refused"),
+            (
+                http(429),
+                "the server asks to slow down; try again in a moment",
+            ),
+            (http(502), "the server has a problem; try again later"),
+            (
+                Why::Network("no connection"),
+                "the server could not be reached",
+            ),
+            (PLAIN_HTTP, "the server points to an unencrypted address"),
+            (TIMED_OUT, "it took too long"),
+            (STORE, "this device could not read or write what it keeps"),
+            (OTHER, "something unexpected went wrong"),
+        ] {
+            assert_eq!(why.in_words(), expected, "{why}");
+        }
+        // Also where the SDK wraps its error once more.
+        let inner = || matrix_sdk::Error::AuthenticationRequired;
+        for err in [
+            &RecoveryError::Sdk(inner()) as &(dyn Error + 'static),
+            &RecoveryError::SecretStorage(SecretStorageError::Sdk(inner())),
+            &RequestVerificationError::Sdk(inner()),
+        ] {
+            assert_eq!(kind(err).in_words(), "this device is not logged in");
+        }
     }
 
     #[test]

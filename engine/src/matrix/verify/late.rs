@@ -18,6 +18,7 @@ use matrix_sdk::ruma::{MilliSecondsSinceUnixEpoch, OwnedRoomId, OwnedUserId, Roo
 use tokio::sync::Notify;
 use tokio::sync::mpsc::UnboundedSender;
 
+use super::elsewhere::Elsewhere;
 use super::{CryptoHandle, Incoming, is_fresh, is_step};
 
 /// How many messages wait for their key at most; the oldest go first.
@@ -111,13 +112,14 @@ impl Unreadable {
 
 /// Reads the messages in `unread` as soon as their keys are there, and passes on what they
 /// say of a verification: requests to `requests`, steps to the SDK, whose answer `hurry`
-/// gets on its way.
+/// gets on its way, and what another device of ours has answered to `elsewhere`.
 pub(super) async fn watch(
     client: Client,
     crypto: CryptoHandle,
     unread: Arc<Unreadable>,
     requests: UnboundedSender<Incoming>,
     hurry: Arc<Notify>,
+    elsewhere: Arc<Elsewhere>,
 ) {
     let own = client.user_id().map(ToOwned::to_owned);
     // Before the first look, so that no key is missed. (`None`: nobody is signed in.)
@@ -145,6 +147,9 @@ pub(super) async fn watch(
             }
         }
         unread.put_back(unreadable);
+        for event in &read {
+            elsewhere.note_late(event, own.as_deref());
+        }
         for event in still_open(read, own.as_deref()) {
             if let Some(request) = Incoming::in_chat(&event, own.as_deref()) {
                 tracing::info!("a verification request came before its key");
@@ -210,13 +215,14 @@ impl Incoming {
 }
 
 #[cfg(all(test, not(target_family = "wasm")))]
-mod tests {
+pub(super) mod tests {
     use std::time::Duration;
 
     use matrix_sdk::config::SyncSettings;
     use matrix_sdk::ruma::TransactionId;
     use serde_json::{Value, json};
 
+    use super::super::own::members;
     use super::super::{LOOKS_AT_ONCE, LookAgain, Verifier, VerifyStage};
     use super::*;
     use crate::matrix::MatrixEvent;
@@ -226,17 +232,17 @@ mod tests {
 
     /// Our client at a server that hands out `syncs`, one after the other, and knows the
     /// keys of the other person.
-    struct Chat {
-        client: Client,
-        crypto: CryptoHandle,
-        ours: Side,
-        theirs: Side,
+    pub(in super::super) struct Chat {
+        pub client: Client,
+        pub crypto: CryptoHandle,
+        pub ours: Side,
+        pub theirs: Side,
         syncs: Arc<Mutex<VecDeque<Value>>>,
-        _server: fake::Server,
+        server: fake::Server,
     }
 
     impl Chat {
-        async fn new() -> Self {
+        pub async fn new() -> Self {
             let theirs = them().await;
             let syncs = Arc::new(Mutex::new(VecDeque::<Value>::new()));
             let (next, keys) = (syncs.clone(), theirs.published());
@@ -250,6 +256,12 @@ mod tests {
                         && request.body.contains(user.as_str())
                     {
                         keys.clone()
+                    } else if request.path.ends_with("/members") {
+                        json!({ "chunk": members() })
+                    } else if request.path.ends_with("/keys/claim") {
+                        json!({ "one_time_keys": {}, "failures": {} })
+                    } else if is_message(request) {
+                        json!({ "event_id": "$sent:localhost" })
                     } else {
                         return None;
                     };
@@ -264,12 +276,21 @@ mod tests {
                 ours,
                 theirs,
                 syncs,
-                _server: server,
+                server,
             }
         }
 
+        /// How many messages this device has sent to the chat.
+        pub fn messages_sent(&self) -> usize {
+            let requests = self.server.requests();
+            requests
+                .iter()
+                .filter(|request| is_message(request))
+                .count()
+        }
+
         /// The sync brings `to_device` and `messages`.
-        async fn brings(&self, to_device: &[&Value], messages: &[&Value]) {
+        pub async fn brings(&self, to_device: &[&Value], messages: &[&Value]) {
             let mut chat = fake::joined(false, vec![encryption()]);
             chat["timeline"]["events"] = json!(messages);
             // (Another name each time: the SDK takes no answer in twice.)
@@ -294,8 +315,12 @@ mod tests {
         }
     }
 
+    fn is_message(request: &fake::Request) -> bool {
+        request.method == "PUT" && request.path.contains("/send/")
+    }
+
     /// Whether the user is asked about a request in the next seconds.
-    async fn is_asked(
+    pub(in super::super) async fn is_asked(
         verifier: &mut Verifier,
         events: &mut crate::matrix::MatrixEventRx,
         within: Duration,
@@ -409,12 +434,21 @@ mod tests {
         verifier.abandon().await;
     }
 
-    fn message(kind: &str, sender: &str, id: &str, content: Value) -> AnyMessageLikeEvent {
-        serde_json::from_value(json!({
+    pub(in super::super) fn message(
+        kind: &str,
+        sender: &str,
+        id: &str,
+        content: Value,
+    ) -> AnyMessageLikeEvent {
+        serde_json::from_value(said(kind, sender, id, content)).unwrap()
+    }
+
+    /// The same, as a sync brings it.
+    pub(in super::super) fn said(kind: &str, sender: &str, id: &str, content: Value) -> Value {
+        json!({
             "type": kind, "sender": sender, "event_id": id, "room_id": room(),
             "origin_server_ts": MilliSecondsSinceUnixEpoch::now(), "content": content,
-        }))
-        .unwrap()
+        })
     }
 
     #[test]

@@ -137,6 +137,43 @@ impl CryptoHandle {
         true
     }
 
+    /// Ends the verification `flow` with `user` on this device alone, and tells nobody: another
+    /// device of ours is in the middle of it, or may still answer. As long as it is open here,
+    /// the SDK (0.21) ends it for everybody: together with the next request of theirs, and when
+    /// its time is up.
+    pub(super) async fn leave(&self, user: &UserId, flow: &str) {
+        let Some(inner) = self.inner.as_ref().and_then(Weak::upgrade) else {
+            return;
+        };
+        let machine = inner.olm_machine().await;
+        let request = machine
+            .as_ref()
+            .and_then(|machine| machine.get_verification_request(user, flow));
+        if let Some(request) =
+            request.filter(|request| !request.is_done() && !request.is_cancelled())
+        {
+            // What it hands back is the message that would tell them.
+            drop(request.cancel());
+        }
+    }
+
+    /// The requests of this device to `user` that are still open, by their ids.
+    pub(super) async fn asked(&self, user: &UserId) -> Vec<String> {
+        let Some(inner) = self.inner.as_ref().and_then(Weak::upgrade) else {
+            return Vec::new();
+        };
+        let machine = inner.olm_machine().await;
+        let requests = machine
+            .as_ref()
+            .map(|machine| machine.get_verification_requests(user));
+        requests
+            .into_iter()
+            .flatten()
+            .filter(|request| request.we_started() && !request.is_done() && !request.is_cancelled())
+            .map(|request| request.flow_id().as_str().to_owned())
+            .collect()
+    }
+
     /// Whether a verification with `user` is going on. The SDK ends it when it is told of
     /// another request of theirs, and that one with it.
     pub(super) async fn verifies(&self, user: &UserId) -> bool {
@@ -360,7 +397,7 @@ pub(super) mod tests {
         }
 
         /// What the SDK has queued for the room; and whether a signature waits there.
-        async fn sends_what_waits(&self) -> (Vec<AnyMessageLikeEvent>, bool) {
+        pub async fn sends_what_waits(&self) -> (Vec<AnyMessageLikeEvent>, bool) {
             let (mut events, mut signature) = (Vec::new(), false);
             for waiting in self.machine.outgoing_requests().await.unwrap() {
                 #[expect(clippy::wildcard_enum_match_arm, reason = "the rest is not looked at")]
@@ -494,6 +531,20 @@ pub(super) mod tests {
             (key, message)
         }
 
+        /// Begins the comparison that this side said yes to: what `other` gets.
+        pub async fn begins(&self, other: &Side) -> AnyMessageLikeEvent {
+            let request = self.machine.get_verification_request(other.user, FLOW);
+            let (_, start) = request.unwrap().start_sas().await.unwrap().unwrap();
+            self.sends_this(start).await
+        }
+
+        /// Agrees to the comparison that `other` began, if it is that one which counts here:
+        /// what `other` gets.
+        pub async fn agrees(&self, other: &Side) -> Option<AnyMessageLikeEvent> {
+            let accepted = self.sas_with(other).accept()?;
+            Some(self.sends_this(accepted).await)
+        }
+
         fn sas_with(&self, other: &Side) -> Sas {
             match self.machine.get_verification(other.user, FLOW) {
                 Some(Verification::SasV1(sas)) => *sas,
@@ -511,7 +562,12 @@ pub(super) mod tests {
         }
     }
 
-    fn event(sender: &UserId, kind: &str, id: &str, content: Value) -> AnyMessageLikeEvent {
+    pub(in crate::matrix) fn event(
+        sender: &UserId,
+        kind: &str,
+        id: &str,
+        content: Value,
+    ) -> AnyMessageLikeEvent {
         serde_json::from_value(json!({
             "type": kind,
             "event_id": id,
@@ -571,6 +627,17 @@ pub(super) mod tests {
         let (store, handle) =
             CryptoHandle::share(matrix_sdk_base::crypto::store::MemoryStore::new());
         let stores = StoreConfig::new(CrossProcessLockConfig::SingleProcess).crypto_store(store);
+        client_on(stores, handle, server, user, device).await
+    }
+
+    /// The same, on `stores`, among them the crypto store `handle` came with.
+    pub(in crate::matrix) async fn client_on(
+        stores: StoreConfig,
+        handle: CryptoHandle,
+        server: &str,
+        user: &UserId,
+        device: &DeviceId,
+    ) -> (Client, CryptoHandle, OlmMachine) {
         let builder = Client::builder()
             .homeserver_url(server)
             .request_config(RequestConfig::new().disable_retry());
@@ -604,6 +671,11 @@ pub(super) mod tests {
     pub(in crate::matrix) async fn them_on(device: &str) -> Side {
         let them = user_id!("@them:localhost");
         Side::new(them, OlmMachine::new(them, device.into()).await).await
+    }
+
+    /// Somebody else, whose name is `user`.
+    pub(in crate::matrix) async fn person(user: &'static UserId) -> Side {
+        Side::new(user, OlmMachine::new(user, device_id!("THEIRS")).await).await
     }
 
     pub(in crate::matrix) async fn up_to_the_emoji_at(server: &str) -> Two {

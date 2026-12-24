@@ -3729,9 +3729,9 @@ impl Worker {
             self.emit(MatrixEvent::CaughtUp);
         }
         // As the status line has it: not a stale "needs the key" of the SDK's
-        // (`verify::recovery_here`).
+        // (`verify::recovery_to_ask`).
         let mut recovery_states = verify::recovery_states(&client.encryption());
-        self.emit(MatrixEvent::Recovery(verify::recovery_here(client).await));
+        self.emit(MatrixEvent::Recovery(verify::recovery_to_ask(client).await));
 
         let mut rooms: Vector<RoomListItem> = Vector::new();
         let own_refresh = std::sync::Arc::new(tokio::sync::watch::Sender::new(0u64));
@@ -4400,7 +4400,7 @@ impl Worker {
                     }
                     report = history.next() => history.on_report(report),
                     Some(_) = recovery_states.next() => {
-                        self.emit(MatrixEvent::Recovery(verify::recovery_here(client).await));
+                        self.emit(MatrixEvent::Recovery(verify::recovery_to_ask(client).await));
                     }
                     change = session_changes.recv(), if session_open => {
                         if let Some(end) = on_session_change(change, &mut session_open)
@@ -4515,15 +4515,12 @@ impl Worker {
                         // Can take a while (downloads keys); must not block the loop.
                         let client = client.clone();
                         let events = self.events.clone();
-                        let then = devices.after_recovery(RecoveryKey::typed(&key));
+                        let key = RecoveryKey::typed(&key);
+                        let then = devices.after_recovery(key.clone());
                         while session_tasks.try_join_next().is_some() {}
                         session_tasks.spawn(async move {
                             let recovered = run_guarded_recover(events.clone(), async move {
-                                let recovery = client.encryption().recovery();
-                                match recovery.recover(key.trim()).await {
-                                    Ok(()) => Ok(recovery::recovered(&client).await),
-                                    Err(err) => Err(err.to_string()),
-                                }
+                                recovery::unlock(&client, &key).await
                             })
                             .await;
                             if recovered {

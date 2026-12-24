@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use matrix_sdk::authentication::matrix::MatrixSession;
 use matrix_sdk::authentication::oauth::{ClientId, OAuthSession, UserSession};
-use matrix_sdk::config::SyncSettings;
+use matrix_sdk::config::{StoreConfig, SyncSettings};
 use matrix_sdk::encryption::identities::UserIdentity;
 use matrix_sdk::ruma::api::client::keys::get_keys::v3::Response as KeysQueryResponse;
 use matrix_sdk::ruma::api::client::keys::upload_keys::v3::Response as KeysUploadResponse;
@@ -21,23 +21,28 @@ use matrix_sdk::ruma::events::secret::request::SecretName;
 use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{RoomId, TransactionId, UserId, device_id, user_id};
 use matrix_sdk::{AuthSession, Client};
+use matrix_sdk_base::cross_process_lock::CrossProcessLockConfig;
 use matrix_sdk_base::crypto::secret_storage::SecretStorageKey;
 use matrix_sdk_base::crypto::types::requests::{
     AnyIncomingResponse, AnyOutgoingRequest, OutgoingVerificationRequest, ToDeviceRequest,
 };
 use matrix_sdk_base::crypto::{
     DecryptionSettings, EncryptionSyncChanges, OlmMachine, Sas, TrustRequirement, Verification,
+    VerificationRequest,
 };
 use serde_json::{Value, json};
 
 use super::{
-    Answer, DeviceTrust, Identity, IdentityChecks, NoSignature, Security, SetUpOutcome,
-    THIS_DEVICE_FIRST, Target, UNPUBLISHED, Verifier, VerifyCmd, VerifyStage, VerifyUpdate,
-    no_signature, own_identity_verified, security, set_up_cross_signing, watch_security,
+    Answer, DeviceTrust, Identity, IdentityChecks, NoSignature, SET_UP_ELSEWHERE, Security,
+    SetUpOutcome, THIS_DEVICE_FIRST, TWO_AT_ONCE, Target, UNPUBLISHED, Verifier, VerifyCmd,
+    VerifyStage, VerifyUpdate, no_signature, own_identity_verified, recovery_to_ask, security,
+    set_up_cross_signing, watch_security,
 };
 use crate::identity::{IdentityKey, Warning};
+use crate::matrix::crypto_handle::CryptoHandle;
 use crate::matrix::crypto_handle::tests::{
-    FLOW, Side, Two, client_at, ours_at, room, session, them, them_on, up_to_the_emoji_with,
+    FLOW, Side, Two, client_at, client_on, event, ours_at, person, room, session, them, them_on,
+    up_to_the_emoji_with,
 };
 use crate::matrix::identity::{
     Identities, IdentityCmd, IdentityEvent, OWN_REPLACED, Watch as IdentityWatch, kept,
@@ -46,7 +51,10 @@ use crate::matrix::invite::tests::encryption;
 use crate::matrix::people::{self, UserVerifyStatus};
 use crate::matrix::recovery::tests::uploads;
 use crate::matrix::spaces::fake::{self, Reply};
-use crate::matrix::{MatrixEvent, MatrixEventRx, Recovered, RecoveryOutcome, recovery};
+use crate::matrix::verify::late::tests::said;
+use crate::matrix::{
+    MatrixEvent, MatrixEventRx, Recovered, RecoveryOutcome, RecoveryStatus, recovery,
+};
 
 fn me() -> &'static UserId {
     user_id!("@me:localhost")
@@ -66,6 +74,8 @@ struct Home {
     devices: serde_json::Map<String, Value>,
     /// `master_keys` and so on, each with the key itself.
     identity: serde_json::Map<String, Value>,
+    /// Who is in the chat is said a moment later than asked.
+    members_late: bool,
     /// It takes no identity without the account's password.
     wants_password: bool,
     /// It takes no identity before that was approved, and what it names for it.
@@ -77,6 +87,10 @@ struct Home {
     trips: Option<Trip>,
     /// It answers nothing any more.
     down: bool,
+    /// It passes messages between devices on, and its answers are lost on the way.
+    loses_answers: bool,
+    /// What it answers to the next messages between devices, which get no further.
+    refuses: VecDeque<Reply>,
     /// It takes keys, and does not say which ones there are.
     keeps_quiet: bool,
     /// The account data, by its type.
@@ -87,6 +101,8 @@ struct Home {
     chat: Option<Value>,
     for_us: Vec<Value>,
     from_us: VecDeque<Value>,
+    /// The other device cannot send its signatures now: they wait here.
+    held: Option<Vec<Value>>,
 }
 
 /// The server answers with an error.
@@ -156,6 +172,21 @@ impl Home {
         }
     }
 
+    /// The other device sends its signatures.
+    fn other_signs(&mut self, signed: Value) {
+        match &mut self.held {
+            Some(held) => held.push(signed),
+            None => self.sign(&signed),
+        }
+    }
+
+    /// It can send again, and does.
+    fn other_is_back(&mut self) {
+        for signed in self.held.take().into_iter().flatten() {
+            self.sign(&signed);
+        }
+    }
+
     fn answer(&mut self, request: &fake::Request) -> Option<Value> {
         let body = || serde_json::from_str::<Value>(&request.body).unwrap();
         let path = request.path.as_str();
@@ -197,11 +228,10 @@ impl Home {
         } else if let Some((_, rest)) = path.split_once("/sendToDevice/") {
             let kind = rest.split('/').next().unwrap();
             let to = &body()["messages"][me().as_str()];
-            for device in [OTHER, "*"] {
-                if to[device].is_object() {
-                    self.from_us
-                        .push_back(json!({ "type": kind, "sender": me(), "content": to[device] }));
-                }
+            let to = to.as_object().into_iter().flatten();
+            for (_, content) in to.filter(|(device, _)| *device != OURS && *device != THIRD) {
+                self.from_us
+                    .push_back(json!({ "type": kind, "sender": me(), "content": content }));
             }
             json!({})
         } else {
@@ -219,6 +249,18 @@ async fn serving(home: &Arc<Mutex<Home>>) -> fake::Server {
             let mut home = home.lock().unwrap();
             let path = request.path.as_str();
             if home.down || (home.keeps_quiet && path.ends_with("/keys/query")) {
+                return Some(Reply::Status(500, "{}".to_owned()));
+            }
+            if path.contains("/sendToDevice/")
+                && let Some(refused) = home.refuses.pop_front()
+            {
+                return Some(refused);
+            }
+            if home.members_late && path.ends_with("/members") {
+                return Some(Reply::Late(home.answer(request)?.to_string()));
+            }
+            if home.loses_answers && path.contains("/sendToDevice/") {
+                home.answer(request);
                 return Some(Reply::Status(500, "{}".to_owned()));
             }
             if path.ends_with("/keys/device_signing/upload")
@@ -252,7 +294,10 @@ async fn serving(home: &Arc<Mutex<Home>>) -> fake::Server {
             {
                 return Some(Reply::Json(content.to_string()));
             }
-            if request.method == "GET" && (kept.is_some() || path.ends_with("/room_keys/version")) {
+            // (A chat that is encrypted says so in the sync.)
+            let not_there = ["/room_keys/version", "/state/m.room.encryption/"];
+            let not_there = not_there.iter().any(|end| path.ends_with(end));
+            if request.method == "GET" && (kept.is_some() || not_there) {
                 let nothing = json!({ "errcode": "M_NOT_FOUND", "error": "nothing there" });
                 return Some(Reply::Status(404, nothing.to_string()));
             }
@@ -269,7 +314,7 @@ fn room_with() -> (&'static RoomId, &'static UserId) {
     (room(), user_id!("@them:localhost"))
 }
 
-fn members() -> Vec<Value> {
+pub(super) fn members() -> Vec<Value> {
     [me(), room_with().1]
         .map(|user| {
             let mut joined = fake::state(
@@ -337,10 +382,41 @@ struct Pair {
 impl Pair {
     /// The account's identity is that of the device `owner`.
     async fn new(owner: &str) -> Self {
+        Self::with(OTHER, owner).await
+    }
+
+    /// The same, and the other device is called `other`.
+    async fn with(other: &str, owner: &str) -> Self {
         let home = Arc::new(Mutex::new(Home::default()));
         let server = serving(&home).await;
-        let (client, crypto, ours) = client_at(&server.url, me(), device_id!("OURS")).await;
-        let other = OlmMachine::new(me(), device_id!("OTHER")).await;
+        let ours = client_at(&server.url, me(), device_id!("OURS")).await;
+        Self::of(ours, home, server, other, owner).await
+    }
+
+    /// The same, with stores in `dir` that have the fewest connections there can be: one to
+    /// write, and one to read.
+    async fn on_one_connection(dir: &std::path::Path, owner: &str) -> Self {
+        let home = Arc::new(Mutex::new(Home::default()));
+        let server = serving(&home).await;
+        let config = matrix_sdk::SqliteStoreConfig::new(dir).pool_max_size(2);
+        let state = matrix_sdk::SqliteStateStore::open_with_config(&config).await;
+        let crypto = matrix_sdk::SqliteCryptoStore::open_with_config(&config).await;
+        let (crypto, handle) = CryptoHandle::share(crypto.unwrap());
+        let stores = StoreConfig::new(CrossProcessLockConfig::SingleProcess)
+            .state_store(state.unwrap())
+            .crypto_store(crypto);
+        let ours = client_on(stores, handle, &server.url, me(), device_id!("OURS")).await;
+        Self::of(ours, home, server, OTHER, owner).await
+    }
+
+    async fn of(
+        (client, crypto, ours): (Client, CryptoHandle, OlmMachine),
+        home: Arc<Mutex<Home>>,
+        server: fake::Server,
+        other: &str,
+        owner: &str,
+    ) -> Self {
+        let other = OlmMachine::new(me(), other.into()).await;
         let third = OlmMachine::new(me(), device_id!("THIRD")).await;
         let owner = [&ours, &other, &third]
             .into_iter()
@@ -459,7 +535,8 @@ impl Pair {
                     if let Some(keys) = &request.device_keys {
                         let keys = serde_json::to_value(keys).unwrap();
                         let mut home = self.home.lock().unwrap();
-                        home.devices.insert(OTHER.to_owned(), keys);
+                        home.devices
+                            .insert(self.other.device_id().to_string(), keys);
                     }
                     let counts = json!({ "signed_curve25519": 50 });
                     let answer = KeysUploadResponse::new(serde_json::from_value(counts).unwrap());
@@ -470,7 +547,7 @@ impl Pair {
                 }
                 AnyOutgoingRequest::SignatureUpload(request) => {
                     let signed = serde_json::to_value(&request.signed_keys).unwrap();
-                    self.home.lock().unwrap().sign(&signed);
+                    self.home.lock().unwrap().other_signs(signed);
                     let answer = SignaturesResponse::new();
                     self.other
                         .mark_request_as_sent(id, AnyIncomingResponse::SignatureUpload(&answer))
@@ -654,12 +731,38 @@ impl Pair {
             .await;
     }
 
+    /// The other person asks in the chat to verify us: what the user is told instead of being
+    /// asked.
+    async fn is_asked_by_them(&mut self, id: &str) -> String {
+        let asked = json!({
+            "msgtype": "m.key.verification.request", "body": "", "from_device": "THEIRS",
+            "methods": ["m.sas.v1"], "to": me(),
+        });
+        let mut chat = fake::joined(false, vec![encryption()]);
+        chat["timeline"]["events"] =
+            json!([said("m.room.message", room_with().1.as_str(), id, asked)]);
+        self.home.lock().unwrap().chat = Some(chat);
+        self.until("a word on the request", |pair| {
+            !pair.failed.is_empty() || pair.stage() == Some(&VerifyStage::Requested)
+        })
+        .await;
+        self.failed.pop().expect("the user is asked")
+    }
+
+    /// Whether the last verification still does something, over or not.
+    fn is_busy(&self) -> bool {
+        let running = self.verifier.running.as_ref();
+        running.is_some_and(|running| !running.task.is_finished())
+    }
+
+    /// The request that is open on the other device.
+    fn asked(&self) -> Option<VerificationRequest> {
+        let requests = self.other.get_verification_requests(me());
+        requests.into_iter().find(|request| !request.is_cancelled())
+    }
+
     fn their_sas(&self) -> Option<Sas> {
-        let request = self
-            .other
-            .get_verification_requests(me())
-            .into_iter()
-            .find(|request| !request.is_cancelled())?;
+        let request = self.asked()?;
         match self
             .other
             .get_verification(me(), request.flow_id().as_str())
@@ -669,15 +772,44 @@ impl Pair {
         }
     }
 
+    /// Our device asks the other one, `other`, which says yes; ours has not heard that yet.
+    async fn is_accepted(&mut self, other: &str) -> VerificationRequest {
+        let device_id = other.to_owned();
+        self.verifier
+            .handle(VerifyCmd::RequestDevice { device_id })
+            .await;
+        self.until("the request arrives", |pair| pair.asked().is_some())
+            .await;
+        let request = self.asked().unwrap();
+        let ready = request.accept_with_methods(vec![VerificationMethod::SasV1]);
+        self.sends_this(ready.unwrap()).await;
+        request
+    }
+
+    /// How often our device has begun a comparison.
+    fn beginnings(&self) -> usize {
+        let sent = self.server.requests().into_iter();
+        sent.filter(|request| {
+            let begins = "/sendToDevice/m.key.verification.start/";
+            request.path.contains(begins)
+        })
+        .count()
+    }
+
+    /// Our device syncs, and the other one has heard nothing of it so far.
+    async fn only_ours_syncs(&mut self) {
+        let synced = self.client.sync_once(SyncSettings::default()).await;
+        synced.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
     /// Our device asks as `command` says, the other one accepts, and both get as far as
     /// the emoji.
     async fn we_ask(&mut self, command: VerifyCmd) -> Sas {
         self.verifier.handle(command).await;
-        self.until("the request arrives", |pair| {
-            !pair.other.get_verification_requests(me()).is_empty()
-        })
-        .await;
-        let request = self.other.get_verification_requests(me()).remove(0);
+        self.until("the request arrives", |pair| pair.asked().is_some())
+            .await;
+        let request = self.asked().unwrap();
         let ready = request
             .accept_with_methods(vec![VerificationMethod::SasV1])
             .unwrap();
@@ -689,14 +821,20 @@ impl Pair {
         self.up_to_the_emoji(sas).await
     }
 
-    /// The other device asks ours, which accepts.
-    async fn they_ask(&mut self) -> Sas {
+    /// The other device asks ours.
+    async fn other_asks(&self) -> VerificationRequest {
         let ours = self.other.get_device(me(), device_id!("OURS"), None).await;
         let (request, asked) = ours
             .unwrap()
             .unwrap()
             .request_verification_with_methods(vec![VerificationMethod::SasV1]);
         self.sends_this(asked).await;
+        request
+    }
+
+    /// The other device asks ours, which accepts.
+    async fn they_ask(&mut self) -> Sas {
+        let request = self.other_asks().await;
         self.until("the request arrives", |pair| {
             pair.stage() == Some(&VerifyStage::Requested)
         })
@@ -725,7 +863,7 @@ impl Pair {
         }
         if let Some(signature) = signature {
             let signed = serde_json::to_value(&signature.signed_keys).unwrap();
-            self.home.lock().unwrap().sign(&signed);
+            self.home.lock().unwrap().other_signs(signed);
         }
     }
 
@@ -790,6 +928,103 @@ async fn a_verified_device_verifies_this_one() {
     pair.verifier.abandon().await;
 }
 
+/// The other one said that they match, too, and went away before it had signed this one:
+/// nobody else counts this device as verified, so it does not call itself that, until the
+/// signature is there.
+#[tokio::test(flavor = "multi_thread")]
+async fn this_device_is_not_called_verified_before_the_other_one_has_signed_it() {
+    let mut pair = Pair::new(OTHER).await;
+    pair.home.lock().unwrap().held = Some(Vec::new());
+    let sas = pair.we_ask(VerifyCmd::Request).await;
+    pair.both_confirm(&sas).await;
+    assert_eq!(pair.ended(), (THIS, "Unsigned".to_owned()));
+    let done = |update: &VerifyUpdate| update.stage == VerifyStage::Done;
+    assert!(!pair.stages.iter().any(done), "{:?}", pair.stages);
+    assert!(!pair.was_verified(), "{:?}", pair.status);
+    assert!(!pair.home.lock().unwrap().held.as_ref().unwrap().is_empty());
+    pair.home.lock().unwrap().other_is_back();
+    pair.until("the signature", |pair| pair.stages.iter().any(done))
+        .await;
+    assert_eq!(pair.ended(), (THIS, "Done".to_owned()));
+    assert_eq!(pair.in_the_end().await, DeviceTrust::Verified);
+    pair.verifier.abandon().await;
+}
+
+/// The account's identity is replaced while this device waits for that signature, and the new
+/// one signs it: that is not the one that was confirmed here.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_identity_that_took_the_place_of_the_confirmed_one_does_not_verify_this_device() {
+    for waits in [VerifyStage::Saving, VerifyStage::Unsigned] {
+        let mut pair = Pair::new(OTHER).await;
+        pair.home.lock().unwrap().held = Some(Vec::new());
+        let sas = pair.we_ask(VerifyCmd::Request).await;
+        pair.answers(Answer::Match).await;
+        pair.they_confirm(&sas).await;
+        pair.until("it waits", |pair| pair.stage() == Some(&waits))
+            .await;
+        // (This device sees both at once.)
+        pair.home.lock().unwrap().down = true;
+        makes_the_identity(&pair.third, &pair.home).await;
+        pair.the_third_signs(OURS).await;
+        pair.home.lock().unwrap().down = false;
+        pair.until("the end", |pair| !pair.is_busy()).await;
+        pair.take_events();
+        assert_eq!(pair.ended(), (THIS, "Unconfirmed".to_owned()), "{waits:?}");
+        assert_eq!(pair.in_the_end().await, DeviceTrust::Unverified);
+        let done = |update: &VerifyUpdate| update.stage == VerifyStage::Done;
+        assert!(!pair.stages.iter().any(done), "{:?}", pair.stages);
+        assert!(!pair.was_verified(), "{:?}", pair.status);
+        let own = pair.client.encryption().get_own_device().await;
+        assert!(own.unwrap().unwrap().is_cross_signed_by_owner());
+        pair.verifier.abandon().await;
+    }
+}
+
+/// A device that nobody has signed yet is sent no signing keys: a request of another person is
+/// for the devices that have them, while the signature is waited for and after that. It is
+/// waited for so long, and no longer; then the status says that it came.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_that_waits_for_its_signature_expects_no_keys() {
+    let refused = crate::verify::asked_without_keys(room_with().1.as_str());
+    let mut pair = Pair::new(OTHER).await;
+    pair.knows_them(them().await.published()).await;
+    pair.home.lock().unwrap().held = Some(Vec::new());
+    let sas = pair.we_ask(VerifyCmd::Request).await;
+    pair.both_confirm(&sas).await;
+    assert_eq!(pair.ended(), (THIS, "Unsigned".to_owned()));
+    assert_eq!(pair.is_asked_by_them("$first:localhost").await, refused);
+    assert!(pair.is_busy());
+    pair.until("it has waited long enough", |pair| !pair.is_busy())
+        .await;
+    assert_eq!(pair.is_asked_by_them("$second:localhost").await, refused);
+    assert_eq!(pair.ended(), (THIS, "Unsigned".to_owned()));
+    let told = pair.stages.len();
+    pair.home.lock().unwrap().other_is_back();
+    pair.until("the signature", |pair| pair.was_verified())
+        .await;
+    assert_eq!(pair.stages.len(), told, "{:?}", pair.stages);
+    pair.verifier.abandon().await;
+}
+
+/// Nor does one whose request did not get out, while it takes that back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_that_takes_its_request_back_expects_no_keys() {
+    let refused = crate::verify::asked_without_keys(room_with().1.as_str());
+    let mut pair = Pair::new(OTHER).await;
+    pair.knows_them(them().await.published()).await;
+    pair.knows_our_own().await;
+    pair.home.lock().unwrap().refuses = [Reply::Status(500, "{}".to_owned()), Reply::Never].into();
+    pair.verifier.handle(VerifyCmd::Request).await;
+    pair.until("the end", |pair| {
+        pair.stage().is_some_and(VerifyStage::is_final)
+    })
+    .await;
+    assert_eq!(pair.is_asked_by_them("$asked:localhost").await, refused);
+    assert!(pair.is_busy());
+    assert_eq!(pair.ended(), (THIS, "Cancelled".to_owned()));
+    pair.verifier.abandon().await;
+}
+
 /// The same when the other one asks.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_verified_device_that_asks_verifies_this_one() {
@@ -809,6 +1044,249 @@ async fn this_verified_device_verifies_another() {
     pair.both_confirm(&sas).await;
     assert_eq!(pair.ended(), (THE_OTHER, "Done".to_owned()));
     assert_eq!(pair.in_the_end().await, DeviceTrust::Verified);
+    pair.verifier.abandon().await;
+}
+
+/// The other side begins the comparison, too, as ours does or together with its yes.
+#[derive(Clone, Copy, Debug)]
+enum Begins {
+    AtTheSameTime,
+    WithTheYes,
+}
+
+/// Of two beginnings the one of the smaller device id counts: the other one's, or ours.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_devices_that_both_begin_compare() {
+    for (other, begins) in [
+        (OTHER, Begins::AtTheSameTime),
+        (OTHER, Begins::WithTheYes),
+        ("YONDER", Begins::AtTheSameTime),
+        ("YONDER", Begins::WithTheYes),
+    ] {
+        let case = format!("{other} {begins:?}");
+        let mut pair = Pair::with(other, other).await;
+        let request = pair.is_accepted(other).await;
+        if matches!(begins, Begins::AtTheSameTime) {
+            // Only our device syncs, so the other one has not heard of its beginning.
+            let began = std::time::Instant::now();
+            while pair.beginnings() == 0 {
+                assert!(began.elapsed() < Duration::from_secs(40), "{case}");
+                pair.only_ours_syncs().await;
+            }
+        }
+        let (sas, start) = request.start_sas().await.unwrap().unwrap();
+        pair.sends_this(start).await;
+        let sas = match begins {
+            Begins::AtTheSameTime if other > OURS => {
+                let begun = |sas: &Sas| {
+                    matches!(
+                        sas.state(),
+                        matrix_sdk_base::crypto::SasState::Started { .. }
+                    )
+                };
+                pair.until("ours counts", |pair| {
+                    pair.their_sas().is_some_and(|sas| begun(&sas))
+                })
+                .await;
+                let sas = pair.their_sas().unwrap();
+                pair.sends_this(sas.accept().unwrap()).await;
+                sas
+            }
+            Begins::AtTheSameTime | Begins::WithTheYes => sas,
+        };
+        let sas = pair.up_to_the_emoji(sas).await;
+        // And no second time, once the other side has begun.
+        let ours = pair.client.encryption();
+        let ours = ours
+            .get_verification_request(me(), request.flow_id().as_str())
+            .await;
+        super::begin(&ours.unwrap()).await.unwrap();
+        let expected = usize::from(matches!(begins, Begins::AtTheSameTime));
+        assert_eq!(pair.beginnings(), expected, "{case}");
+        pair.both_confirm(&sas).await;
+        assert_eq!(pair.ended(), (THIS, "Done".to_owned()), "{case}");
+        assert!(pair.failed.is_empty(), "{case}: {:?}", pair.failed);
+        pair.verifier.abandon().await;
+    }
+}
+
+/// The user, or the other one, ends it in the moment between the yes and the beginning.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_comparison_does_not_begin_after_the_end() {
+    for ours in [true, false] {
+        let mut pair = Pair::new(OTHER).await;
+        let request = pair.is_accepted(OTHER).await;
+        pair.until("the yes arrives", |pair| {
+            pair.stage() == Some(&VerifyStage::Starting)
+        })
+        .await;
+        if ours {
+            pair.answers(Answer::Cancel).await;
+        } else {
+            pair.sends_this(request.cancel().unwrap()).await;
+        }
+        pair.until("the end", |pair| {
+            matches!(pair.stage(), Some(VerifyStage::Cancelled { .. }))
+        })
+        .await;
+        assert!(!pair.is_busy());
+        pair.until("both know", |_| request.is_cancelled()).await;
+        tokio::time::sleep(super::BEGIN_AFTER * 2).await;
+        assert_eq!(pair.beginnings(), 0, "ours: {ours}");
+        assert!(pair.failed.is_empty(), "{:?}", pair.failed);
+        pair.verifier.abandon().await;
+    }
+}
+
+/// The same with another person, in the chat with them: there the smaller user id counts.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_people_who_both_begin_compare() {
+    for (them, begins) in [
+        (user_id!("@ann:localhost"), Begins::AtTheSameTime),
+        (user_id!("@ann:localhost"), Begins::WithTheYes),
+        (user_id!("@them:localhost"), Begins::AtTheSameTime),
+        (user_id!("@them:localhost"), Begins::WithTheYes),
+    ] {
+        let case = format!("{them} {begins:?}");
+        let theirs = person(them).await;
+        let (client, handle, ours, _home, server) =
+            known_to_the_server(&theirs, fake::joined(false, Vec::new())).await;
+        // We ask, and they say yes.
+        let (_request, asked) = ours.asks_for_real(&theirs).await;
+        let (kind, yes) = theirs.accepts(&ours, &asked).await;
+        let yes = event(them, &kind, "$yes:localhost", yes);
+        let (tx, mut events) = crate::matrix::matrix_event_channel();
+        let mut verifier = Verifier::start(&client, &handle, tx);
+        let request = client
+            .encryption()
+            .get_verification_request(them, FLOW)
+            .await;
+        verifier.launch(Some(request.unwrap()), Target::User(them.to_owned()));
+        ours.gets(&yes).await;
+
+        let mut their_beginning = None;
+        if matches!(begins, Begins::WithTheYes) {
+            ours.gets(&theirs.begins(&ours).await).await;
+            their_beginning = Some(());
+        }
+        let (mut heard, mut stage) = (0, None);
+        let compared = async {
+            loop {
+                let sent = sent_to_the_chat(&server);
+                if their_beginning.is_none() && !sent.is_empty() {
+                    ours.gets(&theirs.begins(&ours).await).await;
+                    their_beginning = Some(());
+                }
+                for (kind, content) in &sent[heard..] {
+                    theirs
+                        .gets(&event(ours.user, kind, "$ours:localhost", content.clone()))
+                        .await;
+                    if let Some(agreed) = theirs.agrees(&ours).await {
+                        ours.gets(&agreed).await;
+                    }
+                }
+                heard = sent.len();
+                for theirs in theirs.sends_what_waits().await.0 {
+                    ours.gets(&theirs).await;
+                }
+                // What waits to be sent goes with a sync.
+                let synced = client.sync_once(SyncSettings::default()).await;
+                synced.unwrap();
+                while let Ok(event) = events.try_recv() {
+                    if let MatrixEvent::Verification(update) = event {
+                        stage = Some(update.stage);
+                    }
+                }
+                if matches!(stage, Some(VerifyStage::Compare { .. })) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let compared = tokio::time::timeout(Duration::from_secs(20), compared).await;
+        let sent = sent_to_the_chat(&server);
+        if compared.is_err() {
+            let kinds: Vec<_> = sent.iter().map(|(kind, _)| kind).collect();
+            panic!("no comparison: {case} {stage:?} {kinds:?}");
+        }
+        let beginnings = sent.iter().filter(|(kind, _)| kind.ends_with(".start"));
+        let expected = usize::from(matches!(begins, Begins::AtTheSameTime));
+        assert_eq!(beginnings.count(), expected, "{case}");
+        verifier.abandon().await;
+    }
+}
+
+/// What our side has sent to the chat so far: the kind and the content of each.
+fn sent_to_the_chat(server: &fake::Server) -> Vec<(String, Value)> {
+    let sent = server.requests().into_iter().filter_map(|request| {
+        let (_, rest) = request.path.split_once("/send/")?;
+        let kind = rest.split('/').next()?.to_owned();
+        Some((kind, serde_json::from_str(&request.body).unwrap()))
+    });
+    sent.collect()
+}
+
+/// A request that could not be sent, or whose sending was not confirmed, is over at once, and
+/// the next one is not taken for a second one at the same time.
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_request_that_was_not_sent_the_next_one_counts() {
+    for arrived in [false, true] {
+        let mut pair = Pair::new(OTHER).await;
+        {
+            let mut home = pair.home.lock().unwrap();
+            (home.down, home.loses_answers) = (!arrived, arrived);
+        }
+        pair.verifier.handle(VerifyCmd::Request).await;
+        let over = async {
+            while !pair.stage().is_some_and(VerifyStage::is_final) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                pair.take_events();
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), over)
+            .await
+            .expect("it is never over");
+        assert_eq!(pair.ended(), (THIS, "Cancelled".to_owned()));
+        {
+            let mut home = pair.home.lock().unwrap();
+            (home.down, home.loses_answers) = (false, false);
+        }
+        let sas = pair.we_ask(VerifyCmd::Request).await;
+        pair.both_confirm(&sas).await;
+        assert_eq!(pair.ended(), (THIS, "Done".to_owned()), "{arrived}");
+        pair.verifier.abandon().await;
+    }
+}
+
+/// Both devices ask before they hear of each other: that ends both requests, and it was not the
+/// user who did it.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_requests_at_the_same_time_are_not_called_cancelled_by_the_user() {
+    let ended = |pair: &Pair, reason: &str| {
+        let reason = reason.to_owned();
+        pair.stage() == Some(&VerifyStage::Cancelled { reason })
+    };
+    let mut pair = Pair::new(OTHER).await;
+    pair.verifier.handle(VerifyCmd::Request).await;
+    pair.other_asks().await;
+    pair.until("the end", |pair| {
+        pair.stage().is_some_and(VerifyStage::is_final)
+    })
+    .await;
+    assert!(ended(&pair, TWO_AT_ONCE), "{:?}", pair.stages);
+
+    // The button is the user's.
+    pair.verifier.handle(VerifyCmd::Request).await;
+    pair.until("the request is out", |pair| {
+        pair.stage() == Some(&VerifyStage::Waiting) && pair.asked().is_some()
+    })
+    .await;
+    pair.answers(Answer::Cancel).await;
+    pair.until("the end", |pair| {
+        pair.stage().is_some_and(VerifyStage::is_final)
+    })
+    .await;
+    assert!(ended(&pair, "You cancelled the verification"));
     pair.verifier.abandon().await;
 }
 
@@ -898,6 +1376,40 @@ async fn a_replaced_identity_is_said_until_this_device_is_verified_again() {
     assert_eq!(pair.ended(), (THIS, "Done".to_owned()));
     assert_eq!(pair.in_the_end().await, DeviceTrust::Verified);
     assert!(!pair.status.last().unwrap().replaced);
+    pair.verifier.abandon().await;
+}
+
+/// While it is replaced, the app is not told to ask for the recovery key, which this device
+/// does lack: the key the user has may be the one of the identity before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaced_identity_is_no_reason_to_ask_for_the_recovery_key() {
+    let mut pair = Pair::new(OURS).await;
+    assert_eq!(pair.in_the_end().await, DeviceTrust::Verified);
+    {
+        let kept = SecretStorageKey::new();
+        let mut home = pair.home.lock().unwrap();
+        let default = json!({ "key": kept.key_id() });
+        home.data
+            .insert("m.secret_storage.default_key".to_owned(), default);
+        let about = serde_json::to_value(kept.event_content()).unwrap();
+        home.data.insert(kept.event_type().to_string(), about);
+    }
+    makes_the_identity(&pair.other, &pair.home).await;
+    pair.until("the news", |pair| {
+        pair.status
+            .last()
+            .is_some_and(|status| status.replaced && status.recovery == RecoveryStatus::NeedsKey)
+    })
+    .await;
+    assert_eq!(recovery_to_ask(&pair.client).await, RecoveryStatus::Unknown);
+    // Known for sure again, and the keys still not here: now the key is what helps.
+    let own = pair.client.encryption().get_user_identity(me()).await;
+    own.unwrap().unwrap().verify().await.unwrap();
+    pair.until_own(true).await;
+    assert_eq!(
+        recovery_to_ask(&pair.client).await,
+        RecoveryStatus::NeedsKey
+    );
     pair.verifier.abandon().await;
 }
 
@@ -1137,6 +1649,61 @@ async fn a_recovery_key_without_the_main_key_does_not_verify_this_device() {
     }
 }
 
+/// A recovery key that does not do is answered with what is wrong with it, in the few words its
+/// window has room for on a narrow screen.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_wrong_with_a_recovery_key_is_said_in_plain_words() {
+    let pair = Pair::new(OTHER).await;
+    let kept = SecretStorageKey::new();
+    let keys = pair.other.export_cross_signing_keys().await.unwrap();
+    let main = keys.unwrap().master_key.take().unwrap();
+    let name = SecretName::CrossSigningMasterKey;
+    let locked = kept.encrypt(main.into_bytes(), &name);
+    let unlock = async |typed: &str| {
+        let said = recovery::unlock(&pair.client, &recovery::RecoveryKey::typed(typed)).await;
+        said.unwrap_err()
+    };
+    assert_eq!(
+        unlock(&kept.to_base58()).await,
+        "Your account has no recovery set up."
+    );
+    {
+        let mut home = pair.home.lock().unwrap();
+        let default = json!({ "key": kept.key_id() });
+        home.data
+            .insert("m.secret_storage.default_key".to_owned(), default);
+        let about = serde_json::to_value(kept.event_content()).unwrap();
+        home.data.insert(kept.event_type().to_string(), about);
+        let locked = json!({ "encrypted": { kept.key_id(): locked } });
+        home.data.insert(name.to_string(), locked);
+    }
+    let right = kept.to_base58();
+    let mut mistyped = right.clone();
+    let last = mistyped.pop().unwrap();
+    mistyped.push(if last == 'a' { 'b' } else { 'a' });
+    for no_key in ["EsTc 1234", "correct horse battery staple", "", &mistyped] {
+        assert_eq!(unlock(no_key).await, recovery::NOT_A_KEY, "{no_key}");
+    }
+    let another = SecretStorageKey::new().to_base58();
+    assert_eq!(unlock(&another).await, recovery::WRONG_KEY);
+    // The account has another identity by now, and its recovery still keeps the old one.
+    makes_the_identity(&pair.third, &pair.home).await;
+    assert_eq!(unlock(&right).await, recovery::KEY_OF_OLD_IDENTITY);
+    pair.home.lock().unwrap().down = true;
+    assert_eq!(
+        unlock(&right).await,
+        "Could not unlock your history: the server has a problem; try again later"
+    );
+    for said in [
+        recovery::NOT_A_KEY,
+        recovery::WRONG_KEY,
+        recovery::KEY_OF_OLD_IDENTITY,
+    ] {
+        assert!(crate::text::wrap_at_spaces(said, 30).len() <= 3, "{said}");
+    }
+    pair.verifier.abandon().await;
+}
+
 /// What was looked at once the other person was verified, before anything changed again.
 #[derive(Debug, Clone, Copy)]
 enum Looked {
@@ -1226,6 +1793,23 @@ async fn meets_at_the_server(
     theirs: Side,
     before: Option<Side>,
 ) -> (Two, Arc<Mutex<Home>>, fake::Server) {
+    let chat = fake::joined(false, vec![encryption()]);
+    let (client, handle, ours, home, server) =
+        known_to_the_server(before.as_ref().unwrap_or(&theirs), chat).await;
+    if let Some(before) = before {
+        ours.meets(&before).await;
+        home.lock().unwrap().them = theirs.published();
+    }
+    let two = up_to_the_emoji_with((client, handle, ours), theirs).await;
+    (two, home, server)
+}
+
+/// Our verified device, which is in the `chat` with them, and a server that has the keys of
+/// both.
+async fn known_to_the_server(
+    theirs: &Side,
+    chat: Value,
+) -> (Client, CryptoHandle, Side, Arc<Mutex<Home>>, fake::Server) {
     let home = Arc::new(Mutex::new(Home::default()));
     let server = serving(&home).await;
     let (client, handle, ours) = ours_at(&server.url).await;
@@ -1237,17 +1821,12 @@ async fn meets_at_the_server(
             home.identity
                 .insert(kind.to_owned(), keys[kind][me().as_str()].take());
         }
-        home.them = before.as_ref().unwrap_or(&theirs).published();
-        home.chat = Some(fake::joined(false, vec![encryption()]));
+        home.them = theirs.published();
+        home.chat = Some(chat);
     }
     let joined = client.sync_once(SyncSettings::default()).await;
     joined.unwrap();
-    if let Some(before) = before {
-        ours.meets(&before).await;
-        home.lock().unwrap().them = theirs.published();
-    }
-    let two = up_to_the_emoji_with((client, handle, ours), theirs).await;
-    (two, home, server)
+    (client, handle, ours, home, server)
 }
 
 /// How a verification of the other person ends here once both have said that the emoji match.
@@ -1893,7 +2472,7 @@ async fn setting_up_goes_not_over_what_another_app_made() {
                 other => panic!("{other:?}"),
             }
         };
-        assert!(said.contains("Another app"), "{said}");
+        assert_eq!(said, SET_UP_ELSEWHERE);
         {
             let home = home.lock().unwrap();
             assert_eq!(home.identity["master_keys"]["keys"], theirs);
@@ -2004,7 +2583,7 @@ async fn the_password_comes_after_another_app_was_noticed() {
                 other => panic!("{other:?}"),
             }
         };
-        assert!(said.contains("Another app"), "{said}");
+        assert_eq!(said, SET_UP_ELSEWHERE);
         let there = home.lock().unwrap().identity["master_keys"]["keys"].clone();
         assert_eq!(there, theirs);
     }
@@ -2195,6 +2774,62 @@ async fn a_person_who_changed_while_our_own_was_another_is_looked_at_again_in_an
 #[tokio::test(flavor = "multi_thread")]
 async fn a_person_who_changed_while_our_own_was_another_is_looked_at_again_when_a_room_opens() {
     changes_while_our_own_identity_is_another(false).await;
+}
+
+/// Our own identity is known for sure and becomes another one, over and over, while the chat with
+/// the other person is watched; `meanwhile` comes before each time. Nothing may wait for good for
+/// what the watch has begun and does not go on with, neither the sync nor the watch itself.
+async fn goes_on_while_our_own_changes(mut pair: Pair, meanwhile: impl Fn(&Pair)) {
+    pair.knows_them(them().await.published()).await;
+    let (tx, mut warnings) = crate::matrix::matrix_event_channel();
+    let mut people = Identities::new(pair.client.clone(), tx);
+    people.handle(watch());
+    pair.warned(&mut warnings, None).await;
+    let goes_on = async {
+        for _ in 0..3 {
+            meanwhile(&pair);
+            pair.knows_our_own().await;
+            meanwhile(&pair);
+            makes_the_identity(&pair.third, &pair.home).await;
+            pair.until_own(false).await;
+        }
+        // And the list is still kept.
+        pair.home.lock().unwrap().them = them().await.published();
+        pair.they_are_looked_up().await;
+        pair.warned(&mut warnings, Some(Warning::Changed)).await;
+    };
+    let went_on = tokio::time::timeout(Duration::from_secs(60), goes_on).await;
+    assert!(went_on.is_ok(), "all of them wait");
+    people.stop();
+    pair.verifier.abandon().await;
+}
+
+/// A store has one connection to read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_watched_room_keeps_no_connection_that_the_others_wait_for() {
+    let dir = Folder::new("one-connection");
+    let pair = Pair::on_one_connection(&dir.0, OTHER).await;
+    goes_on_while_our_own_changes(pair, |_| {}).await;
+}
+
+/// The SDK asks for the members of the room, once for all who want them, and the answer takes a
+/// moment. In that time more people come than any channel between the SDK and the watch holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_watched_room_waits_for_no_list_of_members_that_it_asked_for_itself() {
+    let pair = Pair::new(OTHER).await;
+    pair.home.lock().unwrap().members_late = true;
+    let chat = |pair: &Pair| {
+        let chat = pair.client.get_room(room_with().0).unwrap();
+        chat.mark_members_missing();
+        let crowd = (0..100).map(|n| {
+            let user = format!("@crowd{n}:localhost");
+            let mut joined = fake::state("m.room.member", &user, json!({ "membership": "join" }));
+            joined["sender"] = json!(user);
+            joined
+        });
+        pair.home.lock().unwrap().chat = Some(fake::joined(false, crowd.collect()));
+    };
+    goes_on_while_our_own_changes(pair, chat).await;
 }
 
 /// They are verified while no room is watched, after they were looked at in one: what was

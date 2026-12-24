@@ -924,9 +924,10 @@ mod tests {
             lineage: Default::default(),
         }]));
 
-        // Verification saw flow 3 and dismissed flow 1 earlier.
+        // Verification saw flow 3, and flow 1 was dismissed and ended unsigned earlier.
         app.verify.newest = 3;
         app.verify.dismissed = Some(1);
+        app.verify.unsigned = Some(1);
         app.verify.deferred = true;
         app.open_modal(Modal::Verify(crate::verify::VerifyPopup::flow()));
 
@@ -951,6 +952,7 @@ mod tests {
         app.on_matrix(MatrixEvent::SessionRestarting);
         assert_eq!(app.verify.newest, 0);
         assert_eq!(app.verify.dismissed, None);
+        assert_eq!(app.verify.unsigned, None);
         assert!(!app.verify.deferred);
         assert!(
             app.modal.is_none(),
