@@ -694,25 +694,28 @@ fn split_colon_pieces(mut rest: &str) -> Vec<&str> {
             break;
         }
         let mut depth = 0usize;
-        let mut split_at = None;
-        for (idx, b) in trimmed.bytes().enumerate() {
-            match b {
-                b'[' => depth += 1,
-                b']' => depth = depth.saturating_sub(1),
-                b':' if depth == 0 => {
-                    let after = &trimmed[idx + 1..];
-                    if !after.starts_with("//") && !is_port_prefix(after) {
-                        split_at = Some(idx);
+        let mut split = None;
+        for (idx, ch) in trimmed.char_indices() {
+            match ch {
+                '[' => depth += 1,
+                ']' => depth = depth.saturating_sub(1),
+                ':' if depth == 0 => {
+                    if let Some((head, tail)) = trimmed.split_at_checked(idx)
+                        && let Some(after) = tail.strip_prefix(':')
+                        && !after.starts_with("//")
+                        && !is_port_prefix(after)
+                    {
+                        split = Some((head, after));
                         break;
                     }
                 }
                 _ => {}
             }
         }
-        match split_at {
-            Some(idx) => {
-                out.push(&trimmed[..idx]);
-                rest = &trimmed[idx + 1..];
+        match split {
+            Some((head, after)) => {
+                out.push(head);
+                rest = after;
             }
             None => {
                 out.push(trimmed);
