@@ -14,8 +14,8 @@ use crate::fuzzing::{Check, TARGETS};
 use crate::time::Instant;
 
 /// Cases in `fuzz/regressions/` that fail until their fix lands: (target, file). Their
-/// findings are in the reasons of their ignored tests below.
-const OPEN: &[(&str, &str)] = &[("app_events", "page-up-from-the-oldest-under-the-room-list")];
+/// findings are in the reasons of their ignored tests below. None at the moment.
+const OPEN: &[(&str, &str)] = &[];
 
 /// Longer than this for one case is work growing faster than its input, not a slow
 /// machine: the unoptimised test build takes well under a second for every seed.
@@ -129,9 +129,9 @@ fn every_case_the_fuzzers_found_stays_fixed() {
     );
 }
 
+/// The chat's scroll position stands at its maximum until a frame draws the chat, which it
+/// does not under the room list of a narrow window: PageUp added to it (app.rs).
 #[test]
-#[ignore = "PageUp adds to a scroll position that \"jump to the oldest\" left at its maximum, \
-            when the room list covers the chat and no frame has brought it back (app.rs)"]
 fn a_page_up_after_the_jump_to_the_oldest_under_the_room_list_stays_there() {
     replay_case("app_events", "page-up-from-the-oldest-under-the-room-list");
 }

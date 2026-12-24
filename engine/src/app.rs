@@ -6057,7 +6057,10 @@ impl App {
             Action::Back => self.back(),
             Action::CloseChat => self.leave_for_room_list(),
             Action::PageUp => {
-                self.timeline.scroll += self.timeline.page.saturating_sub(1).max(1);
+                // At the oldest message already, it may stand at the most there is until the
+                // next draw.
+                let step = self.timeline.page.saturating_sub(1).max(1);
+                self.timeline.scroll = self.timeline.scroll.saturating_add(step);
                 self.timeline.older_armed = true;
             }
             Action::PageDown => {
@@ -12446,6 +12449,28 @@ mod tests {
             !screen_text(&terminal).contains("No messages yet"),
             "an empty room it is not"
         );
+    }
+
+    /// On a phone the room list covers the chat: how far it is scrolled is only set right
+    /// when it is drawn again. PageUp before that still ends at the oldest message.
+    #[test]
+    fn jump_to_the_oldest_and_page_up_under_the_room_list_end_at_the_oldest_message() {
+        let (mut app, _, _commands) = connected();
+        let mut terminal = Terminal::new(TestBackend::new(41, 23)).unwrap();
+        let messages: Vec<Message> = (0..80)
+            .map(|n| remote(&n.to_string(), "ann", &format!("message no. {n}.")))
+            .collect();
+        app.on_matrix(timeline(&app, messages));
+        redraw(&mut app, &mut terminal);
+        find(&terminal, "message no. 79.");
+        app.set_focus(Pane::Sidebar);
+        redraw(&mut app, &mut terminal);
+        assert!(!screen_text(&terminal).contains("message no."));
+        app.perform(Action::JumpToOldest);
+        app.perform(Action::PageUp);
+        app.set_focus(Pane::Composer);
+        redraw(&mut app, &mut terminal);
+        find(&terminal, "message no. 0.");
     }
 
     /// In a room with more than a screen of messages, older history that could not be
