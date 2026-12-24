@@ -17,7 +17,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use matrix_sdk::deserialized_responses::{
-    EncryptionInfo, ShieldState, ShieldStateCode, TimelineEvent,
+    EncryptionInfo, ShieldState, ShieldStateCode, TimelineEvent, UnsignedDecryptionResult,
+    UnsignedEventLocation,
 };
 use matrix_sdk::room::edit::EditedContent;
 use matrix_sdk::room::reply::{EnforceThread, Reply};
@@ -29,7 +30,7 @@ use matrix_sdk::ruma::events::relation::{Annotation, RelationType};
 use matrix_sdk::ruma::events::room::message::{AddMentions, MessageType, RoomMessageEventContent};
 use matrix_sdk::ruma::events::room::{EncryptedFile, MediaSource};
 use matrix_sdk::ruma::events::{AnySyncMessageLikeEvent, AnySyncTimelineEvent};
-use matrix_sdk::ruma::{EventId, OwnedEventId, OwnedRoomId};
+use matrix_sdk::ruma::{EventId, OwnedEventId, OwnedRoomId, UserId};
 use matrix_sdk::{Client, Room};
 
 use super::super::collect::{self, Said, Vouched};
@@ -45,8 +46,13 @@ use crate::time::Instant;
 const LOOK_TIMEOUT: Duration = Duration::from_secs(30);
 /// Events asked for at a time: edits, reactions, older messages.
 const PAGE: u32 = 100;
-/// How often the edits of a message, or the reactions to it, are asked for at most.
-const RELATED_PAGES: usize = 5;
+/// How often the edits of a message, or the reactions to it, are asked for at most: what
+/// others sent is passed over, and there can be much of it.
+const RELATED_PAGES: usize = 20;
+/// After so many pages a server that fails or is slow is not waited for any more.
+const RELATED_ENOUGH: usize = 5;
+/// The most edits of one sender to one message that are looked at.
+const RELATED_MOST: usize = 500;
 /// The events asked for around the message that a page stands before.
 const AROUND: u32 = 20;
 
@@ -306,7 +312,7 @@ async fn sighted(
     events: Vec<TimelineEvent>,
     id: &EventId,
     room: Option<&Room>,
-    own: &matrix_sdk::ruma::UserId,
+    own: &UserId,
     rules: &matrix_sdk::ruma::room_version_rules::RoomVersionRules,
     ignored: &IgnoredSet,
     encrypted: bool,
@@ -316,9 +322,11 @@ async fn sighted(
         .find(|event| event.event_id() == Some(id))?
         .sender()?;
     let unread = events.iter().any(|event| {
-        event.event_id() != Some(id)
-            && event.kind.is_utd()
-            && event.sender().as_ref() == Some(&sender)
+        if event.event_id() == Some(id) {
+            bundles_unread_edit(event, &sender)
+        } else {
+            event.kind.is_utd() && event.sender().as_ref() == Some(&sender)
+        }
     });
     let vouched = collect::vouched(events, rules, room, own, ignored)
         .await
@@ -332,6 +340,23 @@ async fn sighted(
     Some(Sighted {
         message,
         said: vouched.said,
+    })
+}
+
+/// Whether the server sent an edit by `sender` along with `event` that cannot be read.
+fn bundles_unread_edit(event: &TimelineEvent, sender: &UserId) -> bool {
+    let edit = event
+        .kind
+        .unsigned_encryption_map()
+        .and_then(|along| along.get(&UnsignedEventLocation::RelationsReplace));
+    if !matches!(edit, Some(UnsignedDecryptionResult::UnableToDecrypt(_))) {
+        return false;
+    }
+    let unsigned = event.raw().get_field::<serde_json::Value>("unsigned");
+    unsigned.ok().flatten().is_none_or(|unsigned| {
+        unsigned
+            .pointer("/m.relations/m.replace/sender")
+            .is_none_or(|by| by.as_str() == Some(sender.as_str()))
     })
 }
 
@@ -433,13 +458,21 @@ async fn event_of(room: &Room, id: &EventId) -> Result<TimelineEvent> {
     Ok(event)
 }
 
-/// What relates to `id` in the way `kind`, newest first: a few pages. `Err` when there
-/// is more than that, or when it cannot be loaded: what is missing could be what counts.
-async fn related(room: &Room, id: &EventId, kind: RelationType) -> Result<Vec<TimelineEvent>> {
+/// What `sender` sent that relates to `id` in the way `kind`, newest first. What others
+/// sent is passed over, page by page. If there is no end of that, what was found by then
+/// has to do: it holds the newest, and a message comes with its last edit by itself, if
+/// the server sends that along. `None` when `sender` alone sent more than is looked at;
+/// `Err` when it cannot be loaded: what is missing could be what counts.
+async fn related(
+    room: &Room,
+    id: &EventId,
+    kind: RelationType,
+    sender: &UserId,
+) -> Result<Option<Vec<TimelineEvent>>> {
     let give_up = Instant::now() + LOOK_TIMEOUT;
     let mut all = Vec::new();
     let mut from: Option<String> = None;
-    for _ in 0..RELATED_PAGES {
+    for asked in 0..RELATED_PAGES {
         let options = RelationsOptions {
             from: from.clone(),
             dir: Direction::Backward,
@@ -447,22 +480,28 @@ async fn related(room: &Room, id: &EventId, kind: RelationType) -> Result<Vec<Ti
             include_relations: IncludeRelations::RelationsOfType(kind.clone()),
             recurse: false,
         };
-        let page = rt::timeout_at(give_up, room.relations(id.to_owned(), options))
-            .await
-            .map_err(|_| anyhow!("loading what belongs to the message timed out"))?
-            .context("could not load what belongs to the message")?;
+        let page = match rt::timeout_at(give_up, room.relations(id.to_owned(), options)).await {
+            Ok(Ok(page)) => page,
+            Ok(Err(_)) | Err(_) if asked >= RELATED_ENOUGH => break,
+            Ok(Err(err)) => {
+                return Err(err).context("could not load what belongs to the message");
+            }
+            Err(_) => bail!("loading what belongs to the message timed out"),
+        };
         // Some servers name a place to go on from until nothing comes from there.
         if page.chunk.is_empty() {
-            return Ok(all);
+            break;
         }
-        all.extend(page.chunk);
+        let of_sender = |event: &TimelineEvent| event.sender().as_deref() == Some(sender);
+        all.extend(page.chunk.into_iter().filter(of_sender));
         match page.next_batch_token {
+            Some(_) if all.len() >= RELATED_MOST => return Ok(None),
             Some(next) if from.as_ref() != Some(&next) => from = Some(next),
             Some(_) => bail!("the server did not say all that belongs to the message"),
-            None => return Ok(all),
+            None => break,
         }
     }
-    bail!("too much belongs to the message")
+    Ok(Some(all))
 }
 
 /// Whether `room` is encrypted, asked of the server if the sync has not said it. One
@@ -475,8 +514,12 @@ async fn encrypted(room: &Room) -> bool {
 
 /// The message `id` of `room` as it stands now, edits and all.
 async fn look_up(room: &Room, id: &EventId, ignored: &IgnoredSet) -> Result<Sighted> {
-    let mut events = vec![event_of(room, id).await?];
-    let mut edits = related(room, id, RelationType::Replacement).await?;
+    let event = event_of(room, id).await?;
+    let sender = event.sender().ok_or_else(|| anyhow!(NO_SUCH))?;
+    let mut events = vec![event];
+    let mut edits = related(room, id, RelationType::Replacement, &sender)
+        .await?
+        .ok_or_else(|| anyhow!("too much belongs to the message"))?;
     edits.reverse();
     events.extend(edits);
     let rules = room.clone_info().room_version_rules_or_default();
@@ -567,7 +610,7 @@ pub(super) async fn edit(
 }
 
 /// Whether `event` is the reaction `key` of `own`.
-fn is_reaction(event: &TimelineEvent, own: &matrix_sdk::ruma::UserId, key: &str) -> bool {
+fn is_reaction(event: &TimelineEvent, own: &UserId, key: &str) -> bool {
     matches!(
         event.raw().deserialize(),
         Ok(AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::Reaction(
@@ -598,9 +641,11 @@ pub(super) async fn react(room: &Room, id: &str, key: &str, ignored: &IgnoredSet
         "undecryptable" => bail!("the message cannot be read here"),
         _ => {}
     }
-    let reactions = related(room, &id, RelationType::Annotation).await?;
+    // (If it is there and was not among these, the server says so when it is sent.)
+    let reactions = related(room, &id, RelationType::Annotation, room.own_user_id()).await?;
     if reactions
         .iter()
+        .flatten()
         .any(|event| is_reaction(event, room.own_user_id(), key))
     {
         return Ok(true);

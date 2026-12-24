@@ -601,28 +601,149 @@ async fn a_message_is_told_with_its_file_and_nothing_of_the_file_is_asked_for() 
     assert!(find(&room, "$1", &ignored).await.is_err());
 }
 
-/// More edits than are looked at: which of them is the latest is not known, so none is
-/// taken for it.
+/// `$1` as [`holding`] has it, but with no end of what `related` makes of a page's number.
+fn flooded(
+    sender: &'static str,
+    content: Value,
+    related: impl Fn(usize) -> Vec<Value> + Send + Sync + 'static,
+) -> impl Fn(&fake::Request) -> Option<fake::Reply> + Send + Sync + 'static {
+    let rest = holding(sender, content, Vec::new());
+    move |request| {
+        if !request.path.contains("/relations/") {
+            return rest(request);
+        }
+        let page = request
+            .query
+            .split('&')
+            .find_map(|part| part.strip_prefix("from=p"))
+            .map_or(0, |page| page.parse::<usize>().unwrap());
+        json_of(json!({ "chunk": related(page), "next_batch": format!("p{}", page + 1) }))
+    }
+}
+
+fn pages_asked(server: &fake::Server) -> usize {
+    let asked = server.requests();
+    let pages = asked.iter().filter(|r| r.path.contains("/relations/"));
+    pages.count()
+}
+
+/// More edits by the sender than are looked at: which of them is the latest is not known,
+/// so none is taken for it.
 #[tokio::test]
 async fn a_message_with_no_end_of_edits_is_not_judged() {
-    let server = server(|request| {
-        if request.path.contains("/relations/") {
-            let edit = raw("$2", EVE, instead(text("x")));
-            let next = format!("t{}", request.query.len());
-            return json_of(json!({ "chunk": [edit], "next_batch": next }));
-        }
-        holding(ANN, text("x"), Vec::new())(request)
-    })
-    .await;
+    let edits = |_| {
+        let edit = raw("$2", ANN, instead(text("x")));
+        std::iter::repeat_n(edit, PAGE as usize).collect()
+    };
+    let server = server(flooded(ANN, text("x"), edits)).await;
     let room = room_of(&server).await;
     let told = why(find(&room, "$1", &IgnoredSet::default()).await);
     assert!(told.contains("belongs to the message"), "{told}");
-    let asked = server
-        .requests()
-        .iter()
-        .filter(|request| request.path.contains("/relations/"))
-        .count();
-    assert!(asked <= RELATED_PAGES, "{asked}");
+    let asked = pages_asked(&server);
+    assert!(asked <= RELATED_MOST / PAGE as usize, "{asked}");
+}
+
+/// What others send as edits of a message is none, however much of it there is: the
+/// message is found and can be edited, as its sender's own edits have it.
+#[tokio::test]
+async fn no_end_of_edits_by_others_keeps_nobody_from_a_message() {
+    let ignored = IgnoredSet::default();
+    let others = |_| vec![raw("$9", EVE, instead(picture("evil", "e.png", None))); 3];
+    let one = || picture("one", "a.png", Some(3));
+    let two = || raw("$2", ANN, instead(picture("two", "b.png", Some(3))));
+
+    let server = server(flooded(ANN, one(), others)).await;
+    let room = room_of(&server).await;
+    let found = find(&room, "$1", &ignored).await.unwrap();
+    assert_eq!(found.file.unwrap().id(), "one");
+    assert!(!found.message.edited);
+    assert!(pages_asked(&server) <= RELATED_PAGES);
+
+    // An edit of the sender's between them.
+    let server = self::server(flooded(ANN, one(), move |page| {
+        let mut chunk = others(page);
+        if page == RELATED_ENOUGH + 1 {
+            chunk.insert(1, two());
+        }
+        chunk
+    }))
+    .await;
+    let room = room_of(&server).await;
+    let found = find(&room, "$1", &ignored).await.unwrap();
+    assert_eq!(found.file.unwrap().id(), "two");
+    assert!(found.message.edited);
+
+    // One that is further back than is looked: the server sends it along.
+    let server = self::server(move |request| {
+        let reply = flooded(ANN, one(), others)(request);
+        if request.path.ends_with("/event/$1") {
+            let mut event = raw("$1", ANN, one());
+            event["room_id"] = ROOM.into();
+            event["unsigned"] = json!({ "m.relations": { "m.replace": two() } });
+            return json_of(event);
+        }
+        reply
+    })
+    .await;
+    let room = room_of(&server).await;
+    let found = find(&room, "$1", &ignored).await.unwrap();
+    assert_eq!(found.file.unwrap().id(), "two");
+    assert!(found.message.edited);
+
+    // The server stops answering when enough was looked at.
+    let server = self::server(move |request| {
+        if request.query.contains(&format!("from=p{RELATED_ENOUGH}")) {
+            return Some(fake::Reply::Status(400, "{}".to_owned()));
+        }
+        flooded(ANN, one(), others)(request)
+    })
+    .await;
+    let room = room_of(&server).await;
+    let found = find(&room, "$1", &ignored).await.unwrap();
+    assert_eq!(found.file.unwrap().id(), "one");
+
+    // What an agent said can be changed.
+    let server = self::server(flooded(fake::ME, text("[a] 50 %"), others)).await;
+    let room = room_of(&server).await;
+    edit(&room, "$1", "[a] ", "[a] done", &ignored)
+        .await
+        .unwrap();
+    assert_eq!(sent(&server, "m.room.message").len(), 1);
+}
+
+/// The last edit, as the server sends it along with a message, cannot be read: the
+/// message holds something else now, and nobody's word is taken for what it says.
+#[tokio::test]
+async fn an_edit_sent_along_that_cannot_be_read_puts_the_message_in_doubt() {
+    let with_edit_of = |by: &str| {
+        let mut event = raw("$1", ANN, picture("one", "a.png", None));
+        event["room_id"] = "!room:localhost".into();
+        event["unsigned"] = json!({ "m.relations": { "m.replace": {
+            "type": "m.room.encrypted", "event_id": "$2", "sender": by,
+            "origin_server_ts": 2_000, "content": { "algorithm": "m.megolm.v1.aes-sha2" },
+        } } });
+        let locked = UnsignedDecryptionResult::UnableToDecrypt(UnableToDecryptInfo {
+            session_id: Some("s".into()),
+            reason: UnableToDecryptReason::MissingMegolmSession {
+                withheld_code: None,
+            },
+        });
+        TimelineEvent::from_decrypted(
+            DecryptedRoomEvent {
+                event: Raw::from_json_string(event.to_string()).unwrap(),
+                encryption_info: came(ANN, VerificationState::Verified),
+                unsigned_encryption_info: Some(
+                    [(UnsignedEventLocation::RelationsReplace, locked)].into(),
+                ),
+            },
+            None,
+        )
+    };
+    let (_, why) = judged(vec![with_edit_of(ANN)]).await;
+    assert_eq!(why.as_deref(), Some("undecryptable"));
+    // Somebody else's is no edit of it.
+    let (file, why) = judged(vec![with_edit_of(EVE)]).await;
+    assert_eq!((file.as_deref(), why), (Some("one"), None));
 }
 
 /// An answer goes to the room's main timeline, also when the message it answers stands
@@ -733,6 +854,13 @@ async fn a_reaction_is_sent_once_and_never_taken_back() {
     .await;
     let room = room_of(&server).await;
     assert!(react(&room, "$1", "ok", &ignored).await.unwrap());
+
+    // So much is there that nobody finds an end of it: it is given all the same.
+    let others = move |_| vec![reaction("$9", EVE, "no"); 3];
+    let server = self::server(flooded(ANN, text("ready?"), others)).await;
+    let room = room_of(&server).await;
+    assert!(!react(&room, "$1", "ok", &ignored).await.unwrap());
+    assert_eq!(sent(&server, "m.reaction").len(), 1);
 
     // Nothing is said about a message that is gone.
     let server = self::server(|request| {
