@@ -1047,6 +1047,54 @@ mod tests {
         assert!(app.modal.is_none());
     }
 
+    /// Found on a phone held sideways, where a window has three rows: "Accept" and "Decline"
+    /// without a word about who asks.
+    #[test]
+    fn however_short_the_window_who_asks_and_the_password_show() {
+        let short = |app: &mut App, button: &str, whole: &str| {
+            let mut shortest = usize::MAX;
+            for columns in [36, 41, 60, 80, 110] {
+                for rows in 6..40 {
+                    let mut short = Terminal::new(TestBackend::new(columns, rows)).unwrap();
+                    let text = redraw(app, &mut short);
+                    let Some(at) = text.lines().position(|line| line.contains(button)) else {
+                        continue;
+                    };
+                    let shown = text.lines().position(|line| line.contains(whole));
+                    assert!(
+                        shown.is_some_and(|shown| shown < at),
+                        "{columns}x{rows}: {whole:?} not above {button:?} in\n{text}"
+                    );
+                    let top = text
+                        .lines()
+                        .position(|line| line.contains(" Verify this device "));
+                    shortest = shortest.min(at - top.unwrap_or(0));
+                }
+            }
+            shortest
+        };
+        let (mut app, _, _commands) = connected();
+        app.set_platform(crate::platform::Platform::Browser);
+        app.set_key_bar(true);
+        app.on_matrix(update(1, VerifyStage::Requested));
+        let shortest = short(&mut app, " Accept ", "“Phone (ABCDEFGH)”");
+        assert!(shortest <= 3, "no short window was among them: {shortest}");
+
+        let (mut app, _, _commands) = connected();
+        app.set_platform(crate::platform::Platform::Browser);
+        app.set_key_bar(true);
+        app.on_matrix(MatrixEvent::Security(Security {
+            identity: Identity::Missing,
+            ..unverified()
+        }));
+        app.perform(crate::action::Action::StartVerification);
+        app.on_matrix(MatrixEvent::CrossSigningSetUp(
+            SetUpOutcome::NeedsPassword { rejected: false },
+        ));
+        // (Its title has the words of the first button.)
+        short(&mut app, " Close ", "Password");
+    }
+
     #[test]
     fn verify_password_edits_mid_text_and_clicks_to_place() {
         let (mut app, mut terminal, mut commands) = connected();
