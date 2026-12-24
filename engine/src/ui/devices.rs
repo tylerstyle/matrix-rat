@@ -113,6 +113,21 @@ pub(super) fn draw_dialog(frame: &mut Frame, app: &mut App, area: Rect, dialog: 
     };
     let inner = popup(frame, app, area, rect, dialog.title, dialog.footer);
     let inner_height = inner.height as usize;
+    // The paste button only where the buttons and a line of the words have their rows too:
+    // the key bar has one as well.
+    let first_words = usize::from(!body.is_empty());
+    let room_to_paste = inner_height > first_words + fields + button_count;
+    let (paste_rows, fixed) = if room_to_paste {
+        (paste_rows, fixed)
+    } else {
+        (0, fixed - paste_rows)
+    };
+    // Shorter than those and a first line of the words (a phone held sideways): the gaps go
+    // before that line, and before a button does.
+    let gap = u16::from(inner_height >= fixed + first_words);
+    let gaps =
+        usize::from(fields > 0) + usize::from(button_count > 0) + usize::from(!note.is_empty());
+    let fixed = if gap == 1 { fixed } else { fixed - gaps };
     // The blank first row only while everything fits; then the words that fit.
     let top = usize::from(inner_height > fixed + body.len());
     let body = fit_lines(body, inner_height.saturating_sub(fixed + top), inner_width);
@@ -126,7 +141,7 @@ pub(super) fn draw_dialog(frame: &mut Frame, app: &mut App, area: Rect, dialog: 
     }
     let mut cursor = None;
     if fields > 0 {
-        y += 1;
+        y += gap;
         for spec in dialog.fields {
             let field_row = row(inner, y);
             let (at, value_rect) = field(
@@ -149,7 +164,7 @@ pub(super) fn draw_dialog(frame: &mut Frame, app: &mut App, area: Rect, dialog: 
         }
     }
     if button_count > 0 {
-        y += 1;
+        y += gap;
         for ((text, click, focused), (button_row, x)) in dialog.buttons.into_iter().zip(placed) {
             let line = row(inner, y + button_row);
             let start = line.x + x;
@@ -167,7 +182,7 @@ pub(super) fn draw_dialog(frame: &mut Frame, app: &mut App, area: Rect, dialog: 
         }
         y += button_count as u16;
     }
-    y += 1;
+    y += gap;
     let note_limit = inner.height.saturating_sub(paste_rows as u16);
     for line in note {
         if y >= note_limit {
@@ -176,7 +191,7 @@ pub(super) fn draw_dialog(frame: &mut Frame, app: &mut App, area: Rect, dialog: 
         crate::ui::draw_line(frame.buffer_mut(), row(inner, y), &line);
         y += 1;
     }
-    if paste_rows == 1 && inner.height > 1 {
+    if paste_rows == 1 {
         draw_paste_text(frame, app, row(inner, inner.height - 1));
     }
     if let Some(cursor) = cursor {
@@ -283,7 +298,8 @@ pub fn draw_sessions(frame: &mut Frame, app: &mut App, area: Rect, state: &mut S
                 }
                 None if sign_out.password.is_some() => {
                     body.push((
-                        format!("The server asks for your account password to sign out {name}."),
+                        // The name first: a flat window has only the first line.
+                        format!("Sign out {name}: the server asks for your account password."),
                         Role::Text,
                     ));
                     buttons.push((" Sign out ", Click::Confirm, true));
@@ -410,15 +426,26 @@ fn sessions_list(frame: &mut Frame, app: &mut App, area: Rect, state: &mut Sessi
         "Sessions",
         "r rename · v verify · Del sign out · a addresses · n add · Esc close",
     );
-    // Where the screen is short, the words give way before the last two sessions do, and
-    // with them the blank row below them.
-    let kept = 1 + below + sessions.len().min(2) * per;
+    // Where the screen is short (a phone held sideways), two sessions and the buttons for
+    // the selected one come first, or one line of the words if there is none. The rest gives
+    // way: the words with the blank row below them, the blank row below the list, and last
+    // the button for a new session, which the palette has too.
+    let tall = inner.height as usize;
+    let button_count = button_count.min(inner.height.saturating_sub(1));
+    let first_words = usize::from(sessions.is_empty());
+    let mut spare =
+        tall.saturating_sub(button_count as usize + first_words + sessions.len().min(2) * per);
+    let add_rows = 1 + why_below.len();
+    let add_shown = spare >= add_rows;
+    let below = button_count as usize + if add_shown { add_rows } else { 0 };
+    spare = spare.saturating_sub(if add_shown { add_rows } else { 0 });
+    let blank = spare.min(1);
     let head = fit_lines(
         head,
-        (inner.height as usize).saturating_sub(kept + 1),
+        first_words + spare.saturating_sub(blank + 1),
         inner_width,
     );
-    let gap = u16::from(!head.is_empty());
+    let gap = u16::from(!head.is_empty() && !sessions.is_empty());
     let mut y = 0u16;
     for (text, role) in head {
         let line = Line::from(Span::styled(text, theme.style(role)));
@@ -427,10 +454,14 @@ fn sessions_list(frame: &mut Frame, app: &mut App, area: Rect, state: &mut Sessi
     }
     y += gap;
     // The list, with a blank row and the buttons below it.
-    let rows = (inner.height as usize).saturating_sub(y as usize + 1 + below) / per;
-    state.page = rows;
+    let list_rows = tall.saturating_sub(y as usize + blank + below);
+    // Not even one whole session: the first lines of one, its name before all.
+    let rows = (list_rows / per).max(list_rows.min(1));
+    let per = per.min(list_rows.max(1));
     let selected = state.selected_index(sessions);
-    if state.reveal {
+    // Also where fewer fit than before (the phone turned): the buttons below are for the
+    // selected one.
+    if state.reveal || state.page != rows {
         state.reveal = false;
         if selected < state.scroll {
             state.scroll = selected;
@@ -438,6 +469,7 @@ fn sessions_list(frame: &mut Frame, app: &mut App, area: Rect, state: &mut Sessi
             state.scroll = selected + 1 - rows;
         }
     }
+    state.page = rows;
     state.scroll = state.scroll.min(sessions.len().saturating_sub(rows));
     for (offset, session) in sessions.iter().skip(state.scroll).take(rows).enumerate() {
         let index = state.scroll + offset;
@@ -507,7 +539,7 @@ fn sessions_list(frame: &mut Frame, app: &mut App, area: Rect, state: &mut Sessi
                 theme.style(Role::Muted),
             )));
         }
-        for (line, below) in more.iter().zip(1..) {
+        for (line, below) in more.iter().take(per - 1).zip(1..) {
             let at = row(inner, y + (offset * per) as u16 + below);
             crate::ui::draw_line(frame.buffer_mut(), at, line);
             app.hits.add(at, click);
@@ -516,6 +548,9 @@ fn sessions_list(frame: &mut Frame, app: &mut App, area: Rect, state: &mut Sessi
     // Buttons for the selected session.
     let first = inner.height.saturating_sub(below as u16);
     for ((text, click), (button_row, x)) in buttons.into_iter().zip(placed) {
+        if button_row >= button_count {
+            break;
+        }
         let line = row(inner, first + button_row);
         let start = line.x + x;
         let w = (width(text) as u16).min(line.right().saturating_sub(start));
@@ -524,6 +559,9 @@ fn sessions_list(frame: &mut Frame, app: &mut App, area: Rect, state: &mut Sessi
         app.hits.add(rect, HitId::Do(Action::Devices(click)));
     }
     // Below them: a new session, or why not.
+    if !add_shown {
+        return;
+    }
     let at = row(inner, first + button_count);
     let rect = Rect::new(at.x, at.y, (width(ADD) as u16).min(at.width), at.height);
     if offered {

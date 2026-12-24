@@ -131,15 +131,16 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup_state: &mut Veri
     let inner = popup(frame, app, area, rect, &title, footer);
     let theme = &app.theme;
     let paste_rows = u16::from(show_paste && inner.height >= 5);
-    let buttons_row_idx = inner.height.saturating_sub(2 + paste_rows);
-    let body_stop = if has_field {
-        buttons_row_idx.saturating_sub(2)
-    } else {
-        buttons_row_idx
-    };
+    let field_rows = |gap: u16| if has_field { 1 + gap } else { 0 };
+    // Where hardly a word would be left (a phone held sideways), the blank rows around the
+    // words, the field and the buttons go: who asks has to be read before "Accept".
+    let words = inner.height.saturating_sub(3 + paste_rows + field_rows(1));
+    let gap = u16::from(words as usize >= lines.len().min(2));
+    let buttons_row_idx = inner.height.saturating_sub(1 + gap + paste_rows);
+    let body_stop = buttons_row_idx.saturating_sub(field_rows(gap));
     let mut body_drawn = 0u16;
     for (n, line) in lines.into_iter().enumerate() {
-        let at = row(inner, 1 + n as u16);
+        let at = row(inner, gap + n as u16);
         // Keep the last rows for the password field, buttons, and Paste text when space is short.
         if at.y >= inner.y + body_stop {
             break;
@@ -148,7 +149,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup_state: &mut Veri
         body_drawn = n as u16 + 1;
     }
     if has_field {
-        let field_y = (2 + body_drawn).min(buttons_row_idx.saturating_sub(1));
+        let field_y = (2 * gap + body_drawn).min(buttons_row_idx.saturating_sub(1));
         let at = row(inner, field_y);
         let focused_field = popup_state.field_focused;
         if let Some(password) = popup_state.password.as_mut() {

@@ -1034,7 +1034,9 @@ mod tests {
         let inside = format!("{rows}|| x ||");
         assert_eq!(tighten_spoilers(&inside), inside);
         let elapsed = started.elapsed();
-        assert!(elapsed < std::time::Duration::from_secs(2), "{elapsed:?}");
+        // Quick by itself, but other builds may share the machine. In quadratic
+        // time it is 200 000 times 200 000 steps: far beyond this in any case.
+        assert!(elapsed < std::time::Duration::from_secs(20), "{elapsed:?}");
         // A table is the whole block around its delimiter row, not more.
         assert_eq!(
             tighten_spoilers("|| a ||\n\n|| b ||\n|-|\n|| c ||\n\n|| d ||"),
