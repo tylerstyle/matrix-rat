@@ -277,8 +277,9 @@ struct State {
     pages: usize,
     /// No page before a message is to be had.
     pages_fail: bool,
-    /// How often one message was looked up, and whether that fails or gets no answer.
-    finds: usize,
+    /// The messages that were looked up one by one, and whether that fails or gets no
+    /// answer.
+    finds: Vec<String>,
     finds_fail: bool,
     finds_hang: bool,
     /// Messages that a page shows as they were: their edit stands further on in the room.
@@ -400,6 +401,12 @@ impl World {
         tell_watched(&state, &self.fake.events);
     }
 
+    /// The server has let go of the message `event_id`, and knows nothing of it any more.
+    pub fn remove(&self, event_id: &str) {
+        let mut state = self.state.lock().unwrap();
+        state.messages.retain(|known| known.event_id != event_id);
+    }
+
     /// The texts sent to the room so far.
     pub fn sent(&self) -> Vec<String> {
         self.state.lock().unwrap().sent.clone()
@@ -508,7 +515,12 @@ impl World {
 
     /// How often one message was looked up on its own.
     pub fn finds(&self) -> usize {
-        self.state.lock().unwrap().finds
+        self.state.lock().unwrap().finds.len()
+    }
+
+    /// The messages that were looked up on their own, in the order they were asked for.
+    pub fn found(&self) -> Vec<String> {
+        self.state.lock().unwrap().finds.clone()
     }
 
     /// From now on no message can be looked up on its own, or it can again.
@@ -687,7 +699,7 @@ fn file_sent(state: &mut State, request: u64, file: FileToSend) -> AgentEvent {
 }
 
 const NO_ROOM: &str = "the account is not in this room";
-const NO_MESSAGE: &str = "there is no such message in this room";
+const NO_MESSAGE: &str = super::proto::NO_SUCH_MESSAGE;
 
 /// The worker's part: answers what `serve` asks about [`ROOM`], and notes the rest.
 async fn play(
@@ -871,7 +883,7 @@ async fn play(
             AgentCmd::Find {
                 request, event_id, ..
             } => {
-                state.finds += 1;
+                state.finds.push(event_id.clone());
                 if state.finds_hang {
                     continue;
                 }

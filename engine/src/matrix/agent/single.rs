@@ -57,7 +57,7 @@ const RELATED_MOST: usize = 500;
 /// The events asked for around the message that a page stands before.
 const AROUND: u32 = 20;
 
-const NO_SUCH: &str = "there is no such message in this room";
+const NO_SUCH: &str = proto::NO_SUCH_MESSAGE;
 const NO_FILE: &str = "there is no file in this message";
 const NO_LAST_EDIT: &str = "so many events claim to change this message that its sender's last \
                             edit was not found, if there is one: what the message holds now is \

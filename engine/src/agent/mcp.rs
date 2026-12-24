@@ -64,6 +64,8 @@ const CATCH_UP: Duration = Duration::from_secs(20);
 /// [`Server::looked_up`]): so many at once, and for how long in all.
 const LOOK_UPS: usize = 4;
 const LOOK_UP: Duration = Duration::from_secs(10);
+/// How long until a `serve` that is busy is asked again.
+const BUSY_PAUSE: Duration = Duration::from_millis(200);
 /// So often a wait takes the next ones in place of those that turned out to be no news.
 const LOOK_UP_ROUNDS: usize = 3;
 /// How long a wait pauses when a later part of it could not begin.
@@ -238,6 +240,8 @@ struct Ledger {
     /// What a wait left out of a long backlog, and said so: it counts as seen. (Not one
     /// that was told from where to look: what that leaves out stays owed.)
     left_out: Bounded<()>,
+    /// The last message of the last look: up to there the room is known, but for the gaps.
+    last: Option<String>,
 }
 
 impl Ledger {
@@ -248,15 +252,32 @@ impl Ledger {
             owed: Bounded::new(OPEN_MAX),
             handed: Bounded::new(OPEN_MAX),
             left_out: Bounded::new(OPEN_MAX),
+            last: None,
         }
     }
 
-    /// There is a gap. If there are too many, the oldest makes way.
-    fn open(&mut self, gap: Gap) {
-        if self.gaps.len() >= GAPS_MAX {
-            self.gaps.pop_front();
+    /// There is a gap before `before`, where a look ended that began with the message `first`
+    /// and reached nothing that is known. If there are too many, it becomes one with the
+    /// last of them, which is older, as all that is known.
+    fn open(&mut self, before: String, first: String) {
+        if self.gaps.len() >= GAPS_MAX
+            && let Some(last) = self.gaps.back_mut()
+        {
+            last.before = before;
+            last.first = first;
+            last.joined = true;
+            last.owed.clear();
+            return;
         }
-        self.gaps.push_back(gap);
+        // (No look has shown anything: then it is the agent's own question that is known.)
+        let far = self.last.as_ref().or(self.known.order.back()).cloned();
+        self.gaps.push_back(Gap {
+            before,
+            first,
+            far,
+            joined: false,
+            owed: Vec::new(),
+        });
     }
 
     /// Where in `messages`, which has no holes, the part begins that a look may take for
@@ -264,13 +285,8 @@ impl Ledger {
     /// reach over it, what stands before its end is a piece of the gap: that is for the
     /// agent to read.
     fn sound_from(&self, messages: &[Msg]) -> usize {
-        let at = |id: &str| messages.iter().position(|message| message.event_id == id);
-        let known = messages
-            .iter()
-            .position(|message| self.known.has(&message.event_id));
         let gaps = self.gaps.iter().filter(|gap| gap.owed.is_empty());
-        gaps.filter_map(|gap| at(&gap.first))
-            .filter(|end| known.is_none_or(|known| known >= *end))
+        gaps.filter_map(|gap| gap.open_in(messages, &self.known))
             .max()
             .unwrap_or(0)
     }
@@ -301,7 +317,8 @@ fn said_by(message: &Msg) -> u64 {
 /// How many messages are remembered as seen, and as owed or handed over.
 const KNOWN_MAX: usize = 4000;
 const OPEN_MAX: usize = 1000;
-/// How many gaps are. (The agent has been told of a gap long before so many are open.)
+/// How many gaps are. What finds no room among them is not dropped: see [`Ledger::open`]
+/// and [`Server::give_up`].
 const GAPS_MAX: usize = 32;
 
 /// What is remembered of a message that the agent is owed.
@@ -326,6 +343,11 @@ struct Gap {
     /// The first message after it. (The same, unless so much stands there that is no
     /// message that a page ended in the middle of it.)
     first: String,
+    /// The message at its far end: the last that was known when it opened, or the oldest
+    /// that is owed. It goes on no further, also when that is not remembered as known.
+    far: Option<String>,
+    /// It is more than one gap, and what is known lies between them: only `far` ends it.
+    joined: bool,
     /// What is owed and stands in it, oldest first: that is all of it. Empty: nobody
     /// knows what does, and it goes back to what is known.
     owed: Vec<String>,
@@ -334,8 +356,18 @@ struct Gap {
 impl Gap {
     /// Whether it does not go on behind `id`, which was shown to the agent.
     fn ends_at(&self, id: &str, known: &Bounded<()>) -> bool {
-        self.owed.first().is_some_and(|first| first == id)
-            || (known.has(id) && !self.owed.iter().any(|owed| owed == id))
+        self.far.as_deref() == Some(id)
+            || (!self.joined && known.has(id) && !self.owed.iter().any(|owed| owed == id))
+    }
+
+    /// Where in `messages`, which have no holes, it ends, if they do not reach over it.
+    fn open_in(&self, messages: &[Msg], known: &Bounded<()>) -> Option<usize> {
+        let end = messages.iter().position(|m| m.event_id == self.first)?;
+        let before = messages[..end].iter();
+        let over = before
+            .map(|m| &m.event_id)
+            .any(|id| self.ends_at(id, known));
+        (!over).then_some(end)
     }
 }
 
@@ -493,15 +525,26 @@ const HIDDEN: &str = "\"hidden_characters\": true on a message says that charact
                       from elsewhere can hold some): what is left is what people see of it, and \
                       if that seems odd, ask.";
 
-/// And about what no look at the room has shown.
+/// And about what no look at the room has shown: all of it where it is read, and a pointer
+/// to that where it is waited for.
 const GAPS: &str = "\"gap\": true says that a part of the room was not looked at, because so \
                     much came since you last looked, or because it could not be loaded: a \
                     message to you can stand before gap_before_event_id that nothing here tells \
-                    of. Every answer says so until you have read that part: call read_messages \
-                    with before_event_id set to that id, and go on with the id that its answer \
-                    names until gap is no longer there (also when an answer holds no message: \
-                    that is not the beginning of the room). Without that id the room could not \
-                    be loaded just now: read again.";
+                    of. Every read and wait says so until you have read that part: call \
+                    read_messages with before_event_id set to that id and limit 100, and go on \
+                    with the id that its answer names until gap is no longer there (also when an \
+                    answer holds no message: that is not the beginning of the room). If that is \
+                    a lot, you may stop and tell the user that you have not read all of it: the \
+                    field stays and does no harm. Without that id the room could not be loaded: \
+                    read again once, and if that does not help, after the next message (one of \
+                    yours will do).";
+const GAPS_IN_SHORT: &str = "\"gap\": true says that a message to you can stand before \
+                             gap_before_event_id that was not looked at: call read_messages with \
+                             before_event_id set to that id; its description says more.";
+
+/// What `read_messages` says besides, once, when nobody can read on in a gap.
+const GAP_LOST: &str = ". The part of the room before it that you had not read cannot be read \
+                        any more; it is not told as a gap again";
 
 /// What a wait says when `serve` did not answer before the wait's end.
 const NO_ANSWER: &str = "matrix-rat serve did not answer in time; try again";
@@ -808,9 +851,14 @@ impl Server {
                 " untrusted_from_user says how many came that name the user as sender, could \
                  not be taken as theirs and were not shown to you yet: read further back for \
                  them. \"untrusted\": \"edits_unknown\" means that nobody could find out \
-                 whether that message was edited since: read it again later."
+                 whether that message was edited since: read it again later, or ask for it \
+                 anew."
             }
             None => "",
+        };
+        let whose = match self.config.user() {
+            Some(_) => "a message of anyone but the user",
+            None => "a message",
         };
         let first = match self.config.send {
             Some(_) => "send_message or send_media",
@@ -855,7 +903,8 @@ impl Server {
                      Deleted messages and messages that could not be decrypted are listed \
                      as such. With before_event_id: the messages before that one instead, to \
                      read further back; that does not change what wait_for_message takes for \
-                     new. earlier_messages_not_shown says how many messages came that would end \
+                     new, and {whose} can say there what it said before a later edit. \
+                     earlier_messages_not_shown says how many messages came that would end \
                      a wait and are not among those shown: wait_for_message hands them \
                      over.{unshown} {GAPS} \
                      {caution}"
@@ -886,16 +935,18 @@ impl Server {
                      the time is up. New means: after what you have seen of the room, which \
                      is up to your first {first}, your last read_messages or the \
                      last message handed to you (or after after_event_id); a message handed to you \
-                     that was edited since is new again, and so is an older one that \
+                     that was edited since is new again (not one that you read with \
+                     before_event_id), and so is an older one that \
                      only now arrived or only now counts as the user's (look at its \
                      timestamp_ms: it may answer an earlier question). Returns \
                      {{\"status\":\"new\",\"messages\":[…]}} (at most {WAIT_MESSAGES} at a \
                      time, the newest: earlier_messages_not_shown says how many older ones \
-                     there are besides, which count as seen then; read_messages has them, \
-                     further back with before_event_id) or \
+                     there are besides; after a full {WAIT_MESSAGES} they count as seen, and \
+                     read_messages has them, further back with before_event_id; after fewer, or \
+                     with after_event_id, the next wait hands them over) or \
                      {{\"status\":\"nothing new\",\"messages\":[]}}.{doubts} Nothing wakes you \
                      while you are not waiting: call it again to go on waiting. A reaction \
-                     to a message does not end the wait. {GAPS} reply_to is the message that \
+                     to a message does not end the wait. {GAPS_IN_SHORT} reply_to is the message that \
                      one answers; {ANSWERS} {HIDDEN} {caution}"
                 ),
                 "inputSchema": {
@@ -1244,18 +1295,18 @@ impl Server {
     /// fails to give it, or from a `serve` that is too old: what is there without it has
     /// to do.
     async fn page(&self, room: &str, before: &str, until: Instant) -> Option<Page> {
-        let page = async {
+        let page = patiently(|| async move {
             let mut conn = Conn::open(&self.config.socket).await?;
             conn.page(room, before, proto::READ_MAX).await
-        };
+        });
         let (_, page) = tokio::time::timeout_at(until, page).await.ok()?.ok()?;
         Some(page)
     }
 
     /// The messages `ids` as they stand now, by their ids. A message that comes from a page
     /// of older ones says what it said by then: an edit that was sent later is an event of
-    /// its own, further on in the room. Each is asked for on its own, [`LOOK_UPS`] at a time;
-    /// what is not in the answer could not be found out by `until`.
+    /// its own, further on in the room. Each is asked for on its own, [`LOOK_UPS`] at a time
+    /// and in this order; what is not in the answer could not be found out by `until`.
     async fn looked_up(
         &self,
         room: &str,
@@ -1263,8 +1314,12 @@ impl Server {
         until: Instant,
     ) -> HashMap<String, Msg> {
         let look_up = |id: String| async move {
-            let conn = Conn::open(&self.config.socket).await.ok()?;
-            conn.look_up(room, &id).await.ok()
+            let id = id.as_str();
+            let look_up = patiently(|| async move {
+                let conn = Conn::open(&self.config.socket).await?;
+                conn.look_up(room, id).await
+            });
+            look_up.await.ok()
         };
         let mut looks = std::pin::pin!(
             futures::stream::iter(ids)
@@ -1289,7 +1344,7 @@ impl Server {
             return;
         }
         let counting = |message: &Msg| self.weigh(message).is_ok();
-        let ids = messages.iter().filter(|message| counting(message));
+        let ids = messages.iter().rev().filter(|message| counting(message));
         let ids: Vec<String> = ids.map(|message| message.event_id.clone()).collect();
         if ids.is_empty() {
             return;
@@ -1324,30 +1379,35 @@ impl Server {
     }
 
     /// What is `behind` and still owed is a gap from now on, for the agent to read: the
-    /// wait that should have handed it over is at its end.
+    /// wait that should have handed it over is at its end. What finds no room among the gaps
+    /// stays owed, and the next wait tries again.
     fn give_up(&self, behind: Vec<(String, String)>) {
         let mut ledger = lock_or_recover(&self.ledger);
-        let mut gaps: Vec<Gap> = Vec::new();
+        let Ledger { gaps, owed, .. } = &mut *ledger;
         for (id, next) in behind {
-            if !ledger.owed.has(&id) {
+            if !owed.has(&id) {
                 continue;
             }
-            ledger.owed.take(&id);
-            match gaps.last_mut() {
-                Some(gap) if gap.before == id => {
+            let room = gaps.len() < GAPS_MAX;
+            match gaps.back_mut() {
+                // (It stands directly behind another that is given up.)
+                Some(gap) if !gap.owed.is_empty() && gap.before == id => {
                     gap.before.clone_from(&next);
                     gap.first = next;
-                    gap.owed.push(id);
+                    gap.owed.push(id.clone());
                 }
-                _ => gaps.push(Gap {
-                    before: next.clone(),
-                    first: next,
-                    owed: vec![id],
-                }),
+                _ if room => {
+                    gaps.push_back(Gap {
+                        before: next.clone(),
+                        first: next,
+                        far: Some(id.clone()),
+                        joined: false,
+                        owed: vec![id.clone()],
+                    });
+                }
+                _ => continue,
             }
-        }
-        for gap in gaps {
-            ledger.open(gap);
+            owed.take(&id);
         }
     }
 
@@ -1365,6 +1425,12 @@ impl Server {
         owed.filter(|(_, owed)| !owed.counts && !owed.shown)
             .map(|(id, _)| id.clone())
             .collect()
+    }
+
+    /// Whether the message `id`, which does not count as the user's, was shown to the agent.
+    fn has_been_shown(&self, id: &str) -> bool {
+        let ledger = lock_or_recover(&self.ledger);
+        ledger.owed.kept.get(id).is_some_and(|owed| owed.shown)
     }
 
     /// Whether something may have come between what looks have shown so far and
@@ -1385,26 +1451,19 @@ impl Server {
         let mut ledger = lock_or_recover(&self.ledger);
         let ever_before = !ledger.known.kept.is_empty();
         let from = ledger.sound_from(messages);
-        let known = messages
-            .iter()
-            .position(|message| ledger.known.has(&message.event_id));
-        if let Some(known) = known {
-            ledger.gaps.retain(|gap| {
-                let end = messages.iter().position(|m| m.event_id == gap.first);
-                !gap.owed.is_empty() || end.is_none_or(|end| known >= end)
-            });
-        }
-        let none_known = known.is_none();
+        let Ledger { known, gaps, .. } = &mut *ledger;
+        gaps.retain(|gap| {
+            !gap.owed.is_empty()
+                || !holds(messages, &gap.first)
+                || gap.open_in(messages, known).is_some()
+        });
+        let none_known = !messages.iter().any(|m| known.has(&m.event_id));
         if ever_before
             && none_known
             && let Some(oldest) = messages.first()
         {
             if let Some(left) = &newest.left {
-                ledger.open(Gap {
-                    before: left.clone(),
-                    first: oldest.event_id.clone(),
-                    owed: Vec::new(),
-                });
+                ledger.open(left.clone(), oldest.event_id.clone());
             }
             // What was the room's last message until now stands before all of these.
             for owed in ledger.owed.kept.values_mut() {
@@ -1424,6 +1483,9 @@ impl Server {
                     owed.next = messages.get(at + 1).map(|next| next.event_id.clone());
                 }
             }
+        }
+        if let Some(last) = messages.last() {
+            ledger.last = Some(last.event_id.clone());
         }
         Look {
             ever_before,
@@ -1470,6 +1532,23 @@ impl Server {
             true
         });
         open
+    }
+
+    /// The messages before `before` were asked for and `err` came. If the server has no such
+    /// event (any more), nobody can read on from there: a gap that ends before it is not
+    /// named again, so that others are. Whether there was one.
+    fn lose_gap(&self, before: &str, err: &ClientError) -> bool {
+        let gone = matches!(
+            err,
+            ClientError::Refused(refusal) if refusal.message == proto::NO_SUCH_MESSAGE
+        );
+        if !gone {
+            return false;
+        }
+        let mut ledger = lock_or_recover(&self.ledger);
+        let open = ledger.gaps.len();
+        ledger.gaps.retain(|gap| gap.before != before);
+        ledger.gaps.len() < open
     }
 
     /// Says in the answer of a tool that a part of the room was not looked at, if there
@@ -1866,12 +1945,16 @@ impl Server {
     /// Whatever of it is owed to the agent stays owed. Only a gap that it leads through
     /// is noted as read.
     async fn older_messages(&self, before: &str, limit: usize) -> Result<Value, String> {
-        let (room_id, mut page) = Conn::open(&self.config.socket)
+        let asked = Conn::open(&self.config.socket)
             .await
             .map_err(|err| self.told(err))?
             .page(&self.room(), before, limit)
-            .await
-            .map_err(|err| self.told(err))?;
+            .await;
+        let (room_id, mut page) = asked.map_err(|err| {
+            let lost = self.lose_gap(before, &err);
+            let told = self.told(err);
+            if lost { told + GAP_LOST } else { told }
+        })?;
         self.pin(&room_id);
         self.bring_up_to_date(&room_id, &mut page.messages).await;
         self.shown_back(&page.messages);
@@ -2062,10 +2145,11 @@ impl Server {
             self.hand(&found);
             json!({ "status": "new", "messages": self.all_shown(&found) })
         };
-        // A long backlog is not poured out at once. What is left out counts as seen, also
-        // what was owed (it would come with the next wait, after what is handed over now),
-        // and `read_messages` has it. But a call that says itself from where has seen
-        // nothing by that: the next wait hands it over.
+        // A long backlog is not poured out at once. What is left out of a full answer counts
+        // as seen, also what was owed (it would come with the next wait, after what is handed
+        // over now), and `read_messages` has it. But a call that says itself from where has
+        // seen nothing by that, and what an answer had room for was not looked up yet: the
+        // next wait hands it over (it is owed).
         let mut earlier = 0;
         if named {
             for (it, next) in left_out {
@@ -2073,7 +2157,7 @@ impl Server {
                     self.put_off(&message, next);
                 }
             }
-        } else if !found.is_empty() {
+        } else if found.len() == WAIT_MESSAGES {
             earlier = left_out.len();
             self.release(left_out.iter().map(|(it, _)| it.id()));
         }
@@ -2086,7 +2170,8 @@ impl Server {
         doubted.extend(self.doubted_unshown());
         doubted.sort();
         doubted.dedup();
-        doubted.retain(|id| !holds(&found, id));
+        // Nor does what `read_messages` has shown by reading back.
+        doubted.retain(|id| !holds(&found, id) && !self.has_been_shown(id));
         Self::tell_doubted(&mut answer, doubted.len());
         self.tell_gap(&mut answer, None, blank);
         Ok(answer)
@@ -2279,7 +2364,9 @@ impl Server {
             if batch.is_empty() {
                 break;
             }
-            let ids = batch.iter().map(|(it, _)| it.id().to_owned()).collect();
+            // (The newest first, should the time not do for all.)
+            let ids = batch.iter().rev();
+            let ids = ids.map(|(it, _)| it.id().to_owned()).collect();
             let mut now = self.looked_up(&room_id, ids, until).await;
             let mut failed = false;
             let newer = std::mem::take(&mut found);
@@ -2480,6 +2567,22 @@ impl Waiting {
         match self {
             Self::Owed(id) => id,
             Self::As(message) => &message.event_id,
+        }
+    }
+}
+
+/// What `ask` gets from `serve`. As long as that has no place for one more connection it is
+/// asked again: for how long is the caller's to say.
+async fn patiently<T, F>(ask: impl Fn() -> F) -> Result<T, ClientError>
+where
+    F: Future<Output = Result<T, ClientError>>,
+{
+    loop {
+        match ask().await {
+            Err(ClientError::Refused(refusal)) if refusal.code == Code::Busy => {
+                tokio::time::sleep(BUSY_PAUSE).await;
+            }
+            answer => return answer,
         }
     }
 }

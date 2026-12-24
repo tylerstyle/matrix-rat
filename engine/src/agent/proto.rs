@@ -997,6 +997,10 @@ pub fn clean_id(id: &str) -> Option<String> {
     fine.then(|| id.to_owned())
 }
 
+/// Why the worker does nothing with a message: the server knows none by that id, or says
+/// that it is not the account's to see. `mcp` tells it from other failures by this text.
+pub const NO_SUCH_MESSAGE: &str = "there is no such message in this room";
+
 /// Why a message is not taken as its sender's word (see [`Msg::untrusted`]) of which nobody
 /// could find out whether it was edited: it may say something else by now.
 pub const EDITS_UNKNOWN: &str = "edits_unknown";

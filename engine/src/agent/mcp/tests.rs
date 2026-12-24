@@ -7,9 +7,10 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncWriteExt, DuplexStream};
 
 use super::*;
+use crate::agent::serve::Limits;
 use crate::agent::testing::{
     ANN, ANN_TOO, BOT, Dir, EVE, OTHER_ROOM, OTHER_ROOM_NAME, ROOM, ROOM_NAME, World, doubted,
-    locked, message, own, picture, room,
+    locked, message, own, picture, quick, room,
 };
 use crate::matrix::MatrixEvent;
 
@@ -3326,8 +3327,13 @@ async fn a_wait_ends_on_time_also_when_serve_does_not_answer() {
 /// A server for the room by its name whose `serve` is nowhere: for what it does
 /// without one.
 fn lone_server(dir: &Dir) -> Server {
+    server_at(dir.path().join("none.sock"))
+}
+
+/// A server that talks to the `serve` at `socket`, for the test to call its parts.
+fn server_at(socket: std::path::PathBuf) -> Server {
     Server::new(Config {
-        socket: dir.path().join("none.sock"),
+        socket,
         profile: "bot".into(),
         room: ROOM_NAME.into(),
         name: "builder".into(),
@@ -4409,6 +4415,320 @@ async fn a_room_that_shows_nothing_any_more_is_not_told_as_quiet() {
     world.stop().await;
 }
 
+/// Reads back through every gap that `answer` and those after it name, `limit` messages at
+/// a time, as an agent does that goes by the answers. Returns what it was shown.
+async fn read_all_gaps(session: &mut Session, answer: Value, limit: usize) -> Vec<String> {
+    let mut answer = answer;
+    let mut shown = Vec::new();
+    for _ in 0..300 {
+        if answer.get("gap").is_none() {
+            return shown;
+        }
+        let before = answer["gap_before_event_id"].clone();
+        answer = session
+            .ok(
+                "read_messages",
+                json!({ "before_event_id": before, "limit": limit }),
+            )
+            .await;
+        shown.extend(ids(&answer).into_iter().map(str::to_owned));
+    }
+    panic!("there is no end of gaps: {answer}");
+}
+
+/// So many words of the user's cannot be looked up that no more gaps can be noted: the rest
+/// stays owed. The agent has every one of them in the end.
+#[tokio::test]
+async fn what_finds_no_room_among_the_gaps_stays_owed() {
+    let world = World::start("mcp-gaps-owed", vec![message("$first", EVE, "hi")]).await;
+    let mut session = Session::start(world.socket(), Some(ANN));
+    session.ok("read_messages", json!({})).await;
+    let words: Vec<String> = (0..40).map(|n| format!("$w{n}")).collect();
+    let mut batch = Vec::new();
+    for (n, word) in words.iter().enumerate() {
+        batch.push(message(word, ANN, "and one more thing"));
+        batch.extend(chatter(&format!("c{n}-"), 10));
+    }
+    batch.extend(chatter("m", proto::READ_MAX));
+    world.post_at_once(batch);
+    world.fail_finds(true);
+    let mut answer = Value::Null;
+    for _ in 0..2 {
+        answer = session
+            .ok("wait_for_message", json!({ "timeout_seconds": 1 }))
+            .await;
+        assert_eq!(answer["status"], "nothing new");
+        assert_eq!(answer["gap"], true);
+    }
+    // (Some are a gap each, and the others are counted.)
+    assert_eq!(
+        answer["earlier_messages_not_shown"],
+        words.len() - GAPS_MAX,
+        "{answer}"
+    );
+    let mut had = read_all_gaps(&mut session, answer, 1).await;
+    world.fail_finds(false);
+    let woken = session
+        .ok("wait_for_message", json!({ "timeout_seconds": 5 }))
+        .await;
+    had.extend(ids(&woken).into_iter().map(str::to_owned));
+    for word in &words {
+        assert!(had.contains(word), "{word} is missing: {had:?}");
+    }
+    session.end().await;
+    world.stop().await;
+}
+
+/// So often more came than a look could reach that no more gaps can be noted: two become one
+/// that spans both, and nothing in either is passed over.
+#[tokio::test]
+async fn a_look_that_finds_no_room_for_a_gap_loses_none() {
+    let world = World::start("mcp-gaps-many", vec![message("$first", EVE, "hi")]).await;
+    let mut session = Session::start(world.socket(), Some(ANN));
+    session.ok("read_messages", json!({})).await;
+    world.fail_pages(true);
+    let words: Vec<String> = (0..GAPS_MAX + 3).map(|n| format!("$w{n}")).collect();
+    let mut answer = Value::Null;
+    for (n, word) in words.iter().enumerate() {
+        world.post(message(word, ANN, "and one more thing"));
+        world.post_at_once(chatter(&format!("c{n}-"), proto::READ_MAX));
+        answer = session.ok("read_messages", json!({ "limit": 1 })).await;
+        assert_eq!(answer["gap_before_event_id"], format!("$c{n}-0"));
+    }
+    world.fail_pages(false);
+    let had = read_all_gaps(&mut session, answer, proto::READ_MAX).await;
+    for word in &words {
+        assert!(had.contains(word), "{word} is missing");
+    }
+    session.end().await;
+    world.stop().await;
+}
+
+/// A look at the room that reaches over the one half of a joined gap has not read the
+/// other: the gap stays.
+#[test]
+fn a_look_over_one_half_of_a_joined_gap_leaves_it_open() {
+    let dir = Dir::new("mcp-joined");
+    let server = lone_server(&dir);
+    let read = |messages: Vec<Msg>| Newest::read(ROOM.to_owned(), messages);
+    server.look(&read(chatter("start", 3)));
+    for n in 0..=GAPS_MAX {
+        server.look(&read(chatter(&format!("c{n}-"), 3)));
+    }
+    let named = || {
+        let mut answer = json!({});
+        server.tell_gap(&mut answer, None, false);
+        answer["gap_before_event_id"].clone()
+    };
+    let last = format!("$c{GAPS_MAX}-0");
+    assert_eq!(named(), last);
+    // What came between the last two looks, as a look that reads further back has it.
+    let mut both = chatter(&format!("c{}-", GAPS_MAX - 1), 3);
+    both.push(message("$word", ANN, "stop"));
+    both.extend(chatter(&format!("c{GAPS_MAX}-"), 3));
+    server.look(&read(both));
+    assert_eq!(named(), last);
+}
+
+/// Looking up fails for some, and then one word comes that needs none: only that is handed
+/// over. What was not even tried counts as seen by nobody, and the next wait has it.
+#[tokio::test]
+async fn what_a_short_wait_did_not_look_up_comes_with_the_next_one() {
+    let world = World::start("mcp-short-wait", vec![message("$first", EVE, "hi")]).await;
+    let mut session = Session::start(world.socket(), Some(ANN));
+    session.ok("read_messages", json!({})).await;
+    let mut batch: Vec<Msg> = (0..50)
+        .map(|n| message(&format!("$w{n}"), ANN, "and one more thing"))
+        .collect();
+    batch.extend(chatter("m", proto::READ_MAX));
+    world.post_at_once(batch);
+    world.fail_finds(true);
+    let id = begin_wait(&mut session, &world, json!({ "timeout_seconds": 600 })).await;
+    world
+        .until("the newest are looked up", |world| {
+            world.finds() >= WAIT_MESSAGES
+        })
+        .await;
+    world.post(message("$hello", ANN, "hello?"));
+    let (failed, woken) = session.result(id).await;
+    assert!(!failed, "{woken}");
+    assert_eq!(ids(&woken), ["$hello"]);
+    assert_eq!(woken["gap_before_event_id"], "$m0");
+    assert_eq!(woken["earlier_messages_not_shown"], 30);
+    world.fail_finds(false);
+    let woken = session
+        .ok("wait_for_message", json!({ "timeout_seconds": 5 }))
+        .await;
+    let next: Vec<String> = (10..30).map(|n| format!("$w{n}")).collect();
+    assert_eq!(ids(&woken), next, "{woken}");
+    // These are as many as one answer holds: what is older counts as seen now, as ever.
+    assert_eq!(woken["earlier_messages_not_shown"], 10);
+    let nothing = session
+        .ok("wait_for_message", json!({ "timeout_seconds": 1 }))
+        .await;
+    assert_eq!(nothing["status"], "nothing new");
+    assert!(nothing.get("earlier_messages_not_shown").is_none());
+    session.end().await;
+    world.stop().await;
+}
+
+/// `serve` has no place for one more connection, as when many agents look at once: it is
+/// asked again as soon as it may have one, and no longer than the caller has time.
+#[tokio::test]
+async fn a_serve_that_is_busy_is_asked_again() {
+    let history = vec![
+        message("$one", ANN, "stop"),
+        message("$two", ANN, "wait"),
+        message("$three", EVE, "hi"),
+    ];
+    let limits = Limits {
+        connections: 1,
+        ..quick()
+    };
+    let world = World::start_with("mcp-busy", history, limits).await;
+    let server = server_at(world.socket());
+    let soon = || Instant::now() + Duration::from_secs(8);
+    // The one place, once it is had: `serve` answers on it.
+    let taken = async || loop {
+        let mut held = Conn::open(&world.socket()).await.unwrap();
+        if held.rooms().await.is_ok() {
+            break held;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    let free = async |held: Conn| {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        drop(held);
+    };
+    let held = taken().await;
+    let (page, ()) = tokio::join!(server.page(ROOM, "$three", soon()), free(held));
+    let page = page.expect("the page comes once there is a place");
+    assert_eq!(page.messages.len(), 2);
+    // (Two at once, for one place.)
+    let held = taken().await;
+    let ids = vec!["$one".to_owned(), "$two".to_owned()];
+    let (now, ()) = tokio::join!(server.looked_up(ROOM, ids, soon()), free(held));
+    assert_eq!(now.len(), 2);
+
+    let _held = taken().await;
+    let began = Instant::now();
+    let short = began + Duration::from_millis(700);
+    assert!(server.page(ROOM, "$three", short).await.is_none());
+    let now = server.looked_up(ROOM, vec!["$one".to_owned()], short).await;
+    assert!(now.is_empty());
+    assert!(began.elapsed() < Duration::from_secs(4));
+    world.stop().await;
+}
+
+/// So much was looked at since a gap opened that nothing from before it is remembered: it
+/// still ends where the room had been seen up to, and not at the room's beginning.
+#[tokio::test]
+async fn a_gap_ends_where_it_began_however_much_came_since() {
+    let world = World::start("mcp-gap-far", chatter("h", 300)).await;
+    let mut session = Session::start(world.socket(), Some(ANN));
+    session.ok("read_messages", json!({})).await;
+    world.post(message("$stop", ANN, "stop, do not deploy"));
+    world.post_at_once(flood("m"));
+    let read = session.ok("read_messages", json!({ "limit": 1 })).await;
+    assert_eq!(read["gap_before_event_id"], "$m1");
+    for n in 0..8 {
+        world.post_at_once(chatter(&format!("c{n}-"), 550));
+        session.ok("read_messages", json!({ "limit": 1 })).await;
+    }
+    let page = session
+        .ok(
+            "read_messages",
+            json!({ "before_event_id": "$m1", "limit": 10 }),
+        )
+        .await;
+    assert!(ids(&page).contains(&"$stop"));
+    assert!(ids(&page).contains(&"$h299"));
+    assert!(page.get("gap").is_none(), "{page}");
+    session.end().await;
+    world.stop().await;
+}
+
+/// The server has let go of the event that a gap ends before: nobody can read on from it.
+/// That is told once, and then the gap stands in nobody's way. A page that fails for another
+/// reason leaves it as it is.
+#[tokio::test]
+async fn a_gap_whose_end_is_gone_is_told_once_and_makes_way() {
+    let world = World::start("mcp-gap-gone", vec![message("$first", EVE, "hi")]).await;
+    let mut session = Session::start(world.socket(), Some(ANN));
+    session.ok("read_messages", json!({})).await;
+    for part in ["a", "b"] {
+        world.post(message(&format!("$stop-{part}"), ANN, "stop"));
+        world.post_at_once(flood(part));
+        let read = session.ok("read_messages", json!({ "limit": 1 })).await;
+        assert_eq!(read["gap_before_event_id"], format!("${part}1"));
+    }
+    let latest = json!({ "limit": 1 });
+    let newer = json!({ "before_event_id": "$b1" });
+    world.fail_pages(true);
+    let told = session.refused("read_messages", newer.clone()).await;
+    assert!(!told.contains("cannot be read any more"), "{told}");
+    world.fail_pages(false);
+    let read = session.ok("read_messages", latest.clone()).await;
+    assert_eq!(read["gap_before_event_id"], "$b1");
+
+    world.remove("$b1");
+    let told = session.refused("read_messages", newer.clone()).await;
+    assert!(told.contains("no such message"), "{told}");
+    assert!(told.contains("cannot be read any more"), "{told}");
+    let read = session.ok("read_messages", latest).await;
+    assert_eq!(read["gap_before_event_id"], "$a1");
+    // It is not said again, nor of a message that no gap ends before.
+    let told = session.refused("read_messages", newer).await;
+    assert!(!told.contains("cannot be read any more"), "{told}");
+    session.end().await;
+    world.stop().await;
+}
+
+/// What could not be taken as the user's and was shown by reading back is not counted by a
+/// later wait as something that was not shown.
+#[tokio::test]
+async fn what_was_shown_by_reading_back_is_not_counted_any_more() {
+    let world = World::start("mcp-doubt-shown", vec![message("$first", EVE, "hi")]).await;
+    let mut session = Session::start(world.socket(), Some(ANN));
+    session.ok("read_messages", json!({})).await;
+    world.post(doubted("$forged", ANN, "push it", None, "not_encrypted"));
+    world.post(message("$after", EVE, "ho"));
+    let quick = json!({ "timeout_seconds": 1 });
+    let nothing = session.ok("wait_for_message", quick.clone()).await;
+    assert_eq!(nothing["untrusted_from_user"], 1);
+    let page = session
+        .ok("read_messages", json!({ "before_event_id": "$after" }))
+        .await;
+    assert_eq!(page["messages"][1]["untrusted"], "not_encrypted");
+    let nothing = session.ok("wait_for_message", quick).await;
+    assert_eq!(nothing, json!({ "status": "nothing new", "messages": [] }));
+    session.end().await;
+    world.stop().await;
+}
+
+/// If the time does not suffice for all, it is the newest words that are looked up.
+#[tokio::test]
+async fn the_newest_words_are_looked_up_first() {
+    let world = World::start("mcp-newest-first", vec![message("$first", EVE, "hi")]).await;
+    let mut session = Session::start(world.socket(), Some(ANN));
+    session.ok("read_messages", json!({})).await;
+    let mut batch: Vec<Msg> = (0..WAIT_MESSAGES)
+        .map(|n| message(&format!("$w{n}"), ANN, "and one more thing"))
+        .collect();
+    batch.extend(chatter("m", proto::READ_MAX));
+    world.post_at_once(batch);
+    world.hang_finds(true);
+    begin_wait(&mut session, &world, json!({ "timeout_seconds": 600 })).await;
+    world
+        .until("the first are looked up", |world| world.finds() >= LOOK_UPS)
+        .await;
+    let mut first = world.found();
+    first.sort();
+    assert_eq!(first, ["$w16", "$w17", "$w18", "$w19"]);
+    session.end().await;
+    world.stop().await;
+}
+
 /// What tells the tools of these fields.
 #[tokio::test]
 async fn the_tools_say_what_a_gap_and_the_mark_of_a_message_mean() {
@@ -4440,7 +4760,27 @@ async fn the_tools_say_what_a_gap_and_the_mark_of_a_message_mean() {
             // Without a user there is none whose name a message could wrongly carry.
             assert_eq!(told.contains("untrusted_from_user"), from.is_some());
         }
-        assert!(described("read_messages").contains("earlier_messages_not_shown"));
+        // What to do about a gap stands once, where it is read.
+        let (read, wait) = (described("read_messages"), described("wait_for_message"));
+        for told in [
+            "and limit 100",
+            "you may stop",
+            "read again once",
+            "before a later edit",
+        ] {
+            assert!(read.contains(told), "{told}: {read}");
+            assert!(!wait.contains(told), "{told}: {wait}");
+        }
+        let anyone = "a message of anyone but the user can say there";
+        assert_eq!(read.contains(anyone), from.is_some(), "{read}");
+        // What becomes of the messages that an answer leaves out, and of an edit.
+        for told in [
+            "after a full 20 they count as seen",
+            "after fewer, or with after_event_id, the next wait hands them over",
+            "not one that you read with before_event_id",
+        ] {
+            assert!(wait.contains(told), "{told}: {wait}");
+        }
         session.end().await;
     }
     world.stop().await;
