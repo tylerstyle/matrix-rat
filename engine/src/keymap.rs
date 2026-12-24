@@ -139,6 +139,7 @@ macro_rules! action_table {
                 | Action::Setting(_)
                 | Action::SeekAudio(Dir::Up | Dir::Down)
                 | Action::ShowCrashNote
+                | Action::ReadNotice
                 | Action::RestartWorker
                 | Action::ApplyUpdate => None,
             }

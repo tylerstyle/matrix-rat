@@ -3435,7 +3435,8 @@ impl std::fmt::Debug for CrashNotePopup {
 pub struct ToastPopup {
     pub text: String,
     /// When it opened, if it did so by itself: it closes only [`GUARD`] after that, so that a
-    /// key meant for what was there before does not close it unread.
+    /// key meant for what was there before does not close it unread. And never by a key that
+    /// somebody presses who goes on writing.
     unasked: Option<Instant>,
     /// First row shown, where the text has more than fit ([`Self::page`]).
     pub scroll: usize,
@@ -3462,6 +3463,11 @@ impl ToastPopup {
         }
     }
 
+    /// The user did not ask for it.
+    pub fn is_unasked(&self) -> bool {
+        self.unasked.is_some()
+    }
+
     /// Nobody can have read it yet.
     pub fn just_opened(&self) -> bool {
         self.unasked.is_some_and(|since| since.elapsed() < GUARD)
@@ -3474,7 +3480,7 @@ impl ToastPopup {
     /// The guard time is over.
     #[cfg(test)]
     pub fn settle(&mut self) {
-        self.unasked = None;
+        self.unasked = self.unasked.and_then(|since| since.checked_sub(GUARD));
     }
 }
 

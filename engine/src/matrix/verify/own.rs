@@ -320,6 +320,8 @@ struct Pair {
     failed: Vec<String>,
     /// The identity of the other person that the last warning was about.
     told: Option<IdentityKey>,
+    /// What the app was told of people while an answer was waited for.
+    unread: Vec<MatrixEvent>,
     server: fake::Server,
 }
 
@@ -350,6 +352,7 @@ impl Pair {
             status: Vec::new(),
             failed: Vec::new(),
             told: None,
+            unread: Vec::new(),
             server,
         };
         // Each gets to know the other.
@@ -547,7 +550,9 @@ impl Pair {
     async fn warned(&mut self, warnings: &mut MatrixEventRx, wanted: Option<Warning>) {
         let mut last = None;
         for _ in 0..200 {
-            while let Ok(event) = warnings.try_recv() {
+            let mut news = std::mem::take(&mut self.unread);
+            news.extend(std::iter::from_fn(|| warnings.try_recv().ok()));
+            for event in news {
                 if let MatrixEvent::Identity(IdentityEvent::Changed { people, .. }) = event {
                     last = Some(people.first().map(|person| person.warning));
                     self.told = people.first().and_then(|person| person.key);
@@ -565,7 +570,7 @@ impl Pair {
     /// Decides what `warning` asks for (to accept the new identity of the other person, or to
     /// withdraw their verification), about the identity that was told: what is said.
     async fn decides(
-        &self,
+        &mut self,
         people: &mut Identities,
         warnings: &mut MatrixEventRx,
         warning: Warning,
@@ -578,10 +583,10 @@ impl Pair {
         });
         let answer = async {
             loop {
-                if let Some(MatrixEvent::Identity(IdentityEvent::Resolved { result, .. })) =
-                    warnings.recv().await
-                {
-                    return result;
+                match warnings.recv().await.expect("no answer comes any more") {
+                    MatrixEvent::Identity(IdentityEvent::Resolved { result, .. }) => return result,
+                    // The list can be told anew before the answer.
+                    other => self.unread.push(other),
                 }
             }
         };

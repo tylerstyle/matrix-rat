@@ -227,6 +227,8 @@ mod tests {
         app.on_event(press(KeyCode::Tab));
         app.on_matrix(MatrixEvent::NewLogin);
         session_begins(&mut app);
+        // (The server took a moment to answer.)
+        app.after_a_pause();
         (app, commands)
     }
 

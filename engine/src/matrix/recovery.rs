@@ -1331,7 +1331,7 @@ pub(super) mod tests {
     }
 
     /// As [`answer`], and keeps the last encryption status that came before it.
-    async fn answer_and_status(
+    pub(in crate::matrix) async fn answer_and_status(
         events: &mut crate::matrix::MatrixEventRx,
         request: u64,
         status: &mut Option<Security>,

@@ -1540,6 +1540,7 @@ fn the_reauth_form_offers_to_log_out() {
                     },
                     reason: "Log in again.".to_owned(),
                 });
+                app.after_a_pause();
             };
             ask(&mut app);
             let (_, screen) = render(&mut app, 100, 30);
@@ -2505,6 +2506,7 @@ fn a_blocked_start_offers_try_again_first_and_says_a_login_makes_a_new_device() 
             hold: Hold::Unreadable,
             reason: "Could not open local encrypted store.".into(),
         });
+        app.after_a_pause();
         key(&mut app, KeyCode::Tab);
         let Some(Modal::Login(form)) = &app.modal else {
             panic!("no login screen");

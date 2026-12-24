@@ -166,11 +166,9 @@ pub use threads::ThreadPage;
 pub use upload::OutgoingFile;
 // For the app, which does not record yet: so far only tests make one.
 pub use upload::VoiceMeta;
-#[cfg(test)]
-pub(crate) use verify::SET_UP_ELSEWHERE;
 pub use verify::{
-    Answer, BackupStatus, DeviceTrust, Identity, SasEmoji, Security, SetUpOutcome,
-    THIS_DEVICE_FIRST, VerifyCmd, VerifyStage, VerifyUpdate,
+    Answer, BackupStatus, DeviceTrust, Identity, SET_UP_ELSEWHERE, SasEmoji, Security,
+    SetUpOutcome, THIS_DEVICE_FIRST, VerifyCmd, VerifyStage, VerifyUpdate,
 };
 
 use std::time::Duration;

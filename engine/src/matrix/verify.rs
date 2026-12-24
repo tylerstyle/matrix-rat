@@ -1418,7 +1418,7 @@ pub(super) enum OnServer {
 
 /// Said when encryption was to be set up, and the account has an identity of another app by
 /// now.
-pub(crate) const SET_UP_ELSEWHERE: &str = "Verify this device with your other app: it has set up \
+pub const SET_UP_ELSEWHERE: &str = "Verify this device with your other app: it has set up \
                                     encryption for your account meanwhile.";
 
 /// Asks the server about the identity that was made here, if it is not known to have reached

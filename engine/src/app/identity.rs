@@ -654,6 +654,38 @@ mod tests {
         assert_eq!(asked_for(&mut commands).1, BOB);
     }
 
+    /// The list waits a moment before it decides about the next person, and that is all it
+    /// waits: it is the same window as before, so the first Enter after that counts, however
+    /// soon after another key it comes, and what only shows something never waits.
+    #[test]
+    fn a_list_that_changed_takes_the_first_key_after_its_own_wait() {
+        let (mut app, mut commands) = connected();
+        app.on_tick();
+        let (carol, bob) = (
+            || person(CAROL, "Carol", Warning::VerifiedChanged),
+            || person(BOB, "Bob", Warning::Changed),
+        );
+        listed(&mut app, vec![carol(), bob()]);
+        identity_commands(&mut commands);
+        app.perform(Action::IdentityChanges);
+        some_time_later(&mut app);
+        screen(&mut app, 80, 24);
+        key(&mut app, KeyCode::Enter);
+        let (request, user) = asked_for(&mut commands);
+        assert_eq!(user, CAROL);
+        done(&mut app, request);
+        app.toast = None;
+        // Too early to decide about Bob, whom the list did not show there before.
+        key(&mut app, KeyCode::Enter);
+        assert!(identity_commands(&mut commands).is_empty());
+        // No key was dropped for the change, and a step in the list is taken at once.
+        assert!(app.toast.is_none(), "{:?}", app.toast);
+        some_time_later(&mut app);
+        key(&mut app, KeyCode::Down);
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(asked_for(&mut commands).1, BOB);
+    }
+
     /// Details decide nothing, and are of the person whose row or button it was: they open at
     /// once, also right after the list changed.
     #[test]
