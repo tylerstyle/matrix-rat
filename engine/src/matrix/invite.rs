@@ -1154,7 +1154,7 @@ pub(in crate::matrix) mod tests {
                 let one_less = |quiet: usize| quiet.checked_sub(1);
                 let quiet = self
                     .quiet
-                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, one_less);
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, one_less);
                 return Some(if quiet.is_ok() {
                     Reply::Never
                 } else {

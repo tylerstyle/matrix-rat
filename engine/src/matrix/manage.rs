@@ -1499,15 +1499,7 @@ impl Manager {
                 user_id,
                 share,
                 despite,
-            } => self.spawn_invitation(
-                Some(request),
-                room_id,
-                user_id,
-                "invite",
-                Change::Invite,
-                share,
-                despite,
-            ),
+            } => self.spawn_invitation(Some(request), room_id, user_id, share, despite),
             ManageCmd::Kick {
                 room_id,
                 user_id,
@@ -1553,15 +1545,9 @@ impl Manager {
             // One click, so the room's own setting decides: who may read the past gets it,
             // which the line above the requests says before, and the answer after. Only where
             // there is something to say about the person does it stop to ask.
-            ManageCmd::AcceptKnock { room_id, user_id } => self.spawn_invitation(
-                None,
-                room_id,
-                user_id,
-                "accept that join request",
-                Change::AcceptKnock,
-                true,
-                None,
-            ),
+            ManageCmd::AcceptKnock { room_id, user_id } => {
+                self.spawn_invitation(None, room_id, user_id, true, None)
+            }
             ManageCmd::DeclineKnock { room_id, user_id } => {
                 self.spawn_member_action(
                     room_id,
@@ -2075,17 +2061,21 @@ impl Manager {
         );
     }
 
+    /// Without a `request`, it accepts what `user_id` asked for: to join.
+    ///
     /// Without a budget around it: see [`super::invite::invite`], which bounds what can be.
     fn spawn_invitation(
         &mut self,
         request: Option<u64>,
         room_id: String,
         user_id: String,
-        what: &'static str,
-        change: Change,
         share: bool,
         despite: Option<Doubt>,
     ) {
+        let (change, what) = match request {
+            Some(_) => (Change::Invite, "invite"),
+            None => (Change::AcceptKnock, "accept that join request"),
+        };
         let client = self.client.clone();
         let events = self.events.clone();
         let refresh = self.refresh.clone();
