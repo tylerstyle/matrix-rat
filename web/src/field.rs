@@ -1235,8 +1235,8 @@ pub fn field_focus_plan(
 
 /// Whether the app took a field for a secret away by itself, and shows another field now, one
 /// for another secret included. The focus does not go on to that one: what the keyboard still
-/// sends was typed for the first. (What the user does in a form, from one field to the next or
-/// showing what is typed, is a gesture.)
+/// sends was typed for the first. (Going from one field of a form to the next is a gesture of
+/// the user's.)
 fn secret_field_went(
     before: Option<FieldTarget>,
     after: Option<FieldTarget>,
