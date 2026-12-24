@@ -822,6 +822,9 @@ pub struct App {
     next_gen: u64,
     /// The open room was picked by the app, not by the user.
     auto_opened: bool,
+    /// The room to pick with the first list of rooms, if it is in it (see
+    /// `set_reopen_room`).
+    reopen_room: Option<String>,
     /// No chat is open: the user closed it (see `close_chat`). `active` then only
     /// remembers the room that was left, for the room list's cursor; nothing treats
     /// it as open (see `open_index`).
@@ -1487,6 +1490,7 @@ impl App {
             generation: 0,
             next_gen: 0,
             auto_opened: true,
+            reopen_room: None,
             chat_closed: false,
             esc_closes_chat: true,
             rooms_bar: true,
@@ -2574,6 +2578,12 @@ impl App {
         self.dirty = true;
     }
 
+    /// The room that was open when the page was loaded anew: the first list of rooms opens
+    /// it instead of the topmost one. Without a word if it is not there any more.
+    pub fn set_reopen_room(&mut self, room_id: String) {
+        self.reopen_room = Some(room_id);
+    }
+
     /// The room currently open in the chat pane, if any (used by the browser shell to
     /// clear that room's notifications when the user opens it).
     pub fn open_room_id(&self) -> Option<&str> {
@@ -3619,6 +3629,7 @@ impl App {
         }
         self.recent_emoji = Default::default();
         self.offline_drafts.clear();
+        self.reopen_room = None;
         self.explicit_logout = true;
         #[cfg(not(target_family = "wasm"))]
         {
@@ -7974,6 +7985,7 @@ impl App {
             .as_ref()
             .and_then(|id| old_kinds.get(id))
             .is_some_and(|kind| kind.is_pending());
+        let mut reopened = None;
         match position(&self.rooms, &open_id) {
             Some(index) => {
                 self.active = index;
@@ -8004,11 +8016,19 @@ impl App {
                 self.auto_opened = true;
                 self.threads.open = None;
                 self.close_timeline_viewer();
-                self.active = self
-                    .rooms
-                    .iter()
-                    .position(|room| !room.is_pending())
+                // (An empty list decides nothing about the room to open again.)
+                let again = (!self.rooms.is_empty())
+                    .then(|| self.reopen_room.take())
+                    .flatten()
+                    .and_then(|id| {
+                        self.rooms
+                            .iter()
+                            .position(|room| room.id == id && !room.is_pending())
+                    });
+                self.active = again
+                    .or_else(|| self.rooms.iter().position(|room| !room.is_pending()))
                     .unwrap_or(0);
+                reopened = again;
                 self.timeline = TimelineState::default();
                 if matches!(self.compose_mode, ComposeMode::Edit(_)) {
                     self.end_edit();
@@ -8073,10 +8093,12 @@ impl App {
                 }
             }
         }
-        if let Some(index) = position(&self.rooms, &cursor_id)
+        if let Some(index) = reopened.or_else(|| position(&self.rooms, &cursor_id))
             && let Some(at) = self.visible_rooms().iter().position(|i| *i == index)
         {
             self.sidebar.cursor = at;
+            // It may be far down the list.
+            self.sidebar.reveal_cursor |= reopened.is_some();
         }
         if self.chat_closed {
             // The room that was left, where it is now; if it is gone, the one under
@@ -10958,6 +10980,58 @@ mod tests {
         app.on_event(key(KeyCode::Esc));
         assert!(app.chat_closed());
         assert_eq!(app.rooms[0].draft, "half");
+    }
+
+    /// A reload of the page opened the room with the newest message, and what was being
+    /// written in the other one looked lost (phone finding F16).
+    #[test]
+    fn the_first_list_opens_the_room_that_was_open_before() {
+        let list = || {
+            MatrixEvent::Rooms(vec![
+                summary("!i", "Invited", RoomCategory::Invite, 0),
+                summary("!a", "Alpha", RoomCategory::Room, 3),
+                summary("!b", "Beta", RoomCategory::Room, 0),
+            ])
+        };
+        let started = |reopen: Option<&str>| {
+            let (handle, commands) = MatrixHandle::for_test();
+            let config = crate::config::Config::default();
+            let mut app = App::new(&config, std::path::PathBuf::new(), Some(handle));
+            if let Some(id) = reopen {
+                app.set_reopen_room(id.to_owned());
+            }
+            app.on_matrix(MatrixEvent::LoggedIn {
+                user_id: "@me:example.org".into(),
+            });
+            (app, commands)
+        };
+        let (mut app, mut commands) = started(Some("!b"));
+        // An empty list decides nothing yet.
+        app.on_matrix(MatrixEvent::Rooms(Vec::new()));
+        app.on_matrix(list());
+        assert_eq!(app.open_room_id(), Some("!b"));
+        assert_eq!(app.cursor_room(), Some(app.active));
+        assert!(app.sidebar.reveal_cursor);
+        assert_eq!(app.rooms[1].unread, 3, "the other one is not read");
+        assert!(
+            drain(&mut commands)
+                .iter()
+                .any(|c| c.starts_with("OpenRoom"))
+        );
+        // Once: a later list keeps whatever is open.
+        app.open_room(1);
+        app.on_matrix(list());
+        assert_eq!(app.open_room_id(), Some("!a"));
+        // Left since, an invitation, or nothing remembered: the first conversation.
+        for reopen in [Some("!gone"), Some("!i"), None] {
+            let (mut app, _commands) = started(reopen);
+            app.on_matrix(list());
+            assert_eq!(app.open_room_id(), Some("!a"), "{reopen:?}");
+        }
+        // Of an account that is logged out: forgotten.
+        let (mut app, _commands) = started(Some("!b"));
+        app.on_matrix(MatrixEvent::LoggedOut);
+        assert_eq!(app.reopen_room, None);
     }
 
     #[test]

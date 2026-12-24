@@ -788,7 +788,9 @@ There is no command that lists or removes profiles; a profile is its two folders
   way yet to open one again. A session the server ended stays in `mr.session`, without
   its tokens, until a login sets it aside or a logout deletes it. The stores a logout
   leaves for the next start to delete are listed in `mr.logged_out` until they are
-  gone. A profile last used by a newer
+  gone. The room that is open is kept for this tab alone (`mr.open_room` in
+  `sessionStorage`, its ID), so that a reload opens it again; closing the tab or a logout
+  forgets it. A profile last used by a newer
   matrix-rat (it marks the profile's form in a `format` file beside `session.json`, in
   the browser under `mr.format`) is left alone: nothing of it is opened or changed, the
   login screen offers only **Try again** and names the version to use, and `serve`
