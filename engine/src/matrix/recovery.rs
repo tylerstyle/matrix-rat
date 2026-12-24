@@ -39,8 +39,8 @@ use zeroize::Zeroizing;
 
 use super::devices::password_offered;
 use super::verify::{
-    MadeHere, SET_UP_ELSEWHERE, identity_is_out, identity_not_made, identity_published, made_here,
-    making_identity, own_identity_verified,
+    OnServer, SET_UP_ELSEWHERE, identity_is_out, identity_not_made, making_identity, on_server,
+    own_identity_verified,
 };
 use crate::rt;
 
@@ -232,18 +232,12 @@ async fn publish_identity(
     password: Option<Zeroizing<String>>,
 ) -> Result<(), RecoveryOutcome> {
     let encryption = client.encryption();
-    let there = match made_here(client).await {
-        Ok(MadeHere::Another) => {
+    match on_server(client, user_id).await {
+        Ok(OnServer::Nothing) => {}
+        Ok(OnServer::Ours) => return Ok(()),
+        Ok(OnServer::Another) => {
             return Err(RecoveryOutcome::Failed(SET_UP_ELSEWHERE.to_owned()));
         }
-        Ok(MadeHere::Published) => Ok(true),
-        Ok(MadeHere::Waiting) => Ok(false),
-        Ok(MadeHere::NotMarked) => identity_published(client, user_id).await,
-        Err(err) => Err(err),
-    };
-    match there {
-        Ok(true) => return Ok(()),
-        Ok(false) => {}
         Err(err) => return Err(failed(SET_UP_FAILED, &err)),
     }
     making_identity(client).await;

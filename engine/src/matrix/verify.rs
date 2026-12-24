@@ -1320,19 +1320,33 @@ pub(super) async fn set_up_cross_signing(
         tracing::warn!(why = %crate::logsafe::kind(&err), "could not set up cross-signing");
         SetUpOutcome::Failed(format!("Could not set up encryption: {err}"))
     };
-    let again = match made_here(client).await {
-        Ok(MadeHere::Another) => return SetUpOutcome::Failed(SET_UP_ELSEWHERE.to_owned()),
-        // The one that was made here before is still to be uploaded. (If the server cannot be
-        // asked, trying says so.)
-        Ok(MadeHere::Waiting) | Err(_) => true,
-        Ok(MadeHere::NotMarked | MadeHere::Published) => false,
+    let Some(user_id) = client.user_id() else {
+        return SetUpOutcome::Failed("Not logged in".to_owned());
+    };
+    let there = match &password {
+        // Nothing more to ask, the first time: the SDK looks itself whether there is one.
+        None => made_here(client).await,
+        Some(_) => on_server(client, user_id).await.map(Some),
+    };
+    let again = match there {
+        Ok(None) => false,
+        Ok(Some(OnServer::Nothing)) => true,
+        Ok(Some(OnServer::Ours)) => {
+            refresh_own_keys(client).await;
+            return SetUpOutcome::Done;
+        }
+        Ok(Some(OnServer::Another)) => {
+            return SetUpOutcome::Failed(SET_UP_ELSEWHERE.to_owned());
+        }
+        Err(err) => return failed(err),
     };
     making_identity(client).await;
-    let first = match &password {
-        None if !again => encryption.bootstrap_cross_signing_if_needed(None).await,
+    let first = if again {
         // An attempt before created the keys here already; upload those, and get the
         // server's session for the password along the way.
-        _ => encryption.bootstrap_cross_signing(None).await,
+        encryption.bootstrap_cross_signing(None).await
+    } else {
+        encryption.bootstrap_cross_signing_if_needed(None).await
     };
     let err = match first {
         Ok(()) => {
@@ -1348,7 +1362,7 @@ pub(super) async fn set_up_cross_signing(
     let Some(info) = err.as_uiaa_response() else {
         return failed(err);
     };
-    let (Some(password), Some(user_id)) = (password, client.user_id()) else {
+    let Some(password) = password else {
         return SetUpOutcome::NeedsPassword { rejected: false };
     };
     let mut auth = Password::new(
@@ -1403,16 +1417,14 @@ pub(super) async fn identity_not_made(client: &Client) {
     }
 }
 
-/// What the server has, where an identity made here is marked as [`UNPUBLISHED`].
-pub(super) enum MadeHere {
-    /// None is marked: the server was not asked.
-    NotMarked,
-    /// The account has no identity there yet.
-    Waiting,
-    /// It is there: the mark is gone.
-    Published,
-    /// The account has another one, which was fetched. The mark stays until that one took the
-    /// place of the one made here ([`own_identity_replaced`]).
+/// The account's identity on the server, next to the one this device knows for sure.
+pub(super) enum OnServer {
+    /// The account has none there yet.
+    Nothing,
+    /// The same one: if it was marked as [`UNPUBLISHED`], it is no more.
+    Ours,
+    /// Another one, which was fetched. A mark stays until that one took the place of the one
+    /// made here ([`own_identity_replaced`]).
     Another,
 }
 
@@ -1422,16 +1434,22 @@ pub(super) const SET_UP_ELSEWHERE: &str = "Another app has set up encryption for
                                            meanwhile. Verify this device with it.";
 
 /// Asks the server about the identity that was made here, if it is not known to have reached
-/// it. Told apart by the key: that there is one does not say whose it is.
-pub(super) async fn made_here(client: &Client) -> matrix_sdk::Result<MadeHere> {
-    let Some(user_id) = client.user_id() else {
-        return Ok(MadeHere::NotMarked);
-    };
-    if !identity_unpublished(client).await {
-        return Ok(MadeHere::NotMarked);
+/// it. `None`: it is, or none was made here.
+async fn made_here(client: &Client) -> matrix_sdk::Result<Option<OnServer>> {
+    match client.user_id() {
+        Some(user_id) if identity_unpublished(client).await => {
+            on_server(client, user_id).await.map(Some)
+        }
+        _ => Ok(None),
     }
+}
+
+/// Asks the server for the account's identity, also before one is uploaded: never over another
+/// one, nor while it does not answer. Told apart by the key: that there is one does not say
+/// whose it is.
+pub(super) async fn on_server(client: &Client, user_id: &UserId) -> matrix_sdk::Result<OnServer> {
     let Some(theirs) = published_master_key(client, user_id).await? else {
-        return Ok(MadeHere::Waiting);
+        return Ok(OnServer::Nothing);
     };
     let ours = client.encryption().get_user_identity(user_id).await?;
     let ours = ours.filter(|ours| ours.is_verified());
@@ -1440,10 +1458,10 @@ pub(super) async fn made_here(client: &Client) -> matrix_sdk::Result<MadeHere> {
     let theirs = theirs.ok().and_then(|theirs| theirs.get_first_key());
     if ours.is_some() && ours == theirs {
         identity_is_out(client).await;
-        return Ok(MadeHere::Published);
+        return Ok(OnServer::Ours);
     }
     refresh_own_keys(client).await;
-    Ok(MadeHere::Another)
+    Ok(OnServer::Another)
 }
 
 /// The server has the identity that was made here, or there is none that it could have.
@@ -2628,8 +2646,8 @@ async fn watch_security(
     }
 }
 
-/// While the server cannot be asked whether it has the identity that was made here, it is
-/// tried again this often: nothing else may come that says so.
+/// While the server does not answer which identity the account has, it is asked again this
+/// often: nothing else may come that says so.
 const ASK_AGAIN: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 30_000 });
 
 /// What the server said about the account's cross-signing identity.
@@ -2642,17 +2660,14 @@ struct IdentityChecks {
     /// This device is verified, and whatever was made here is not marked as
     /// [`UNPUBLISHED`] any more.
     out: bool,
-    /// It is marked, and the server could not be asked about it.
+    /// The server did not answer which identity the account has.
     unasked: bool,
 }
 
 /// Whether the server has the account's cross-signing identity. Asked directly, because
 /// the SDK keeps an identity it created locally even when the upload failed (a server
 /// that wants a password, and the user gave none).
-pub(super) async fn identity_published(
-    client: &Client,
-    user_id: &UserId,
-) -> matrix_sdk::Result<bool> {
+async fn identity_published(client: &Client, user_id: &UserId) -> matrix_sdk::Result<bool> {
     Ok(published_master_key(client, user_id).await?.is_some())
 }
 
@@ -2702,44 +2717,19 @@ async fn signed_device(client: &Client) -> DeviceTrust {
     }
 }
 
-async fn security(client: &Client, user_id: &UserId, checks: &mut IdentityChecks) -> Security {
+/// Whether the account has an identity, where none is marked as [`UNPUBLISHED`]. `holds_keys`:
+/// this device has the signing keys of one, and is not signed by it.
+async fn known_identity(
+    client: &Client,
+    user_id: &UserId,
+    holds_keys: bool,
+    checks: &mut IdentityChecks,
+) -> Identity {
     let encryption = client.encryption();
-    let device = match encryption.get_own_device().await {
-        Ok(Some(device)) if device.is_cross_signed_by_owner() => signed_device(client).await,
-        Ok(Some(_)) => DeviceTrust::Unverified,
-        _ => match encryption.verification_state().get() {
-            VerificationState::Verified => signed_device(client).await,
-            VerificationState::Unverified => DeviceTrust::Unverified,
-            VerificationState::Unknown => DeviceTrust::Unknown,
-        },
-    };
-    checks.unasked = false;
-    let device = match device {
-        // Signed by an identity made here, which the server may have refused all the same: the
-        // keys of a device that was not known there yet go up on their own.
-        DeviceTrust::Verified if !checks.out => match made_here(client).await {
-            Ok(MadeHere::NotMarked | MadeHere::Published) => {
-                checks.out = true;
-                device
-            }
-            Ok(MadeHere::Waiting | MadeHere::Another) => DeviceTrust::Unverified,
-            // Offline: it cannot be told.
-            Err(_) => {
-                checks.unasked = true;
-                DeviceTrust::Unknown
-            }
-        },
-        DeviceTrust::Verified | DeviceTrust::Unverified | DeviceTrust::Unknown => device,
-    };
-    let cross_signing = client.encryption().cross_signing_status().await;
-    let signing_keys = cross_signing
-        .as_ref()
-        .is_some_and(|status| status.has_self_signing && status.has_user_signing);
-    let master_key = cross_signing.is_some_and(|status| status.has_master);
-    let identity = match encryption.get_user_identity(user_id).await {
-        // Made here but maybe never uploaded: only the server can tell. (Once this
-        // device is signed by it, it is on the server.)
-        Ok(Some(_)) if signing_keys && device != DeviceTrust::Verified && !checks.published => {
+    match encryption.get_user_identity(user_id).await {
+        // Made here but maybe never uploaded, by an earlier matrix-rat that did not mark it:
+        // only the server can tell.
+        Ok(Some(_)) if holds_keys && !checks.published => {
             match identity_published(client, user_id).await {
                 Ok(true) => {
                     checks.published = true;
@@ -2762,9 +2752,71 @@ async fn security(client: &Client, user_id: &UserId, checks: &mut IdentityChecks
                 checks.confirmed_missing = true;
                 Identity::Missing
             }
-            Err(_) => Identity::Unknown,
+            Err(_) => {
+                checks.unasked = true;
+                Identity::Unknown
+            }
         },
         Err(_) => Identity::Unknown,
+    }
+}
+
+async fn security(client: &Client, user_id: &UserId, checks: &mut IdentityChecks) -> Security {
+    let encryption = client.encryption();
+    let device = match encryption.get_own_device().await {
+        Ok(Some(device)) if device.is_cross_signed_by_owner() => signed_device(client).await,
+        Ok(Some(_)) => DeviceTrust::Unverified,
+        _ => match encryption.verification_state().get() {
+            VerificationState::Verified => signed_device(client).await,
+            VerificationState::Unverified => DeviceTrust::Unverified,
+            VerificationState::Unknown => DeviceTrust::Unknown,
+        },
+    };
+    let cross_signing = client.encryption().cross_signing_status().await;
+    let mut signing_keys = cross_signing
+        .as_ref()
+        .is_some_and(|status| status.has_self_signing && status.has_user_signing);
+    let mut master_key = cross_signing.is_some_and(|status| status.has_master);
+    // An identity made here may never have got out: only the server can tell. A device can be
+    // signed by it all the same, since the keys of one that was not known there yet go up on
+    // their own.
+    let to_ask = match device {
+        DeviceTrust::Verified => !checks.out,
+        DeviceTrust::Unverified | DeviceTrust::Unknown => signing_keys && !checks.published,
+    };
+    let made = if to_ask {
+        made_here(client).await
+    } else {
+        Ok(None)
+    };
+    checks.unasked = made.is_err();
+    let device = match (&made, device) {
+        (Ok(None | Some(OnServer::Ours)), DeviceTrust::Verified) => {
+            checks.out = true;
+            device
+        }
+        (Ok(Some(OnServer::Nothing | OnServer::Another)), DeviceTrust::Verified) => {
+            DeviceTrust::Unverified
+        }
+        (Err(_), DeviceTrust::Verified) => DeviceTrust::Unknown,
+        (_, DeviceTrust::Unverified | DeviceTrust::Unknown) => device,
+    };
+    let identity = match made {
+        Ok(Some(OnServer::Nothing)) => Identity::Missing,
+        Ok(Some(OnServer::Ours)) => {
+            checks.published = true;
+            Identity::Present
+        }
+        Ok(Some(OnServer::Another)) => {
+            // The keys here are those of the one that was made here.
+            (signing_keys, master_key) = (false, false);
+            Identity::Present
+        }
+        Err(_) => Identity::Unknown,
+        Ok(None) => {
+            let holds_keys = signing_keys && device != DeviceTrust::Verified;
+            known_identity(client, user_id, holds_keys, checks).await
+        }
     };
     let backup = match encryption.backups().state() {
         BackupState::Unknown => BackupStatus::Inactive,

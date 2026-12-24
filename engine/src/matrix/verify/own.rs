@@ -63,6 +63,8 @@ struct Home {
     wants_password: bool,
     /// It answers nothing any more.
     down: bool,
+    /// It takes keys, and does not say which ones there are.
+    keeps_quiet: bool,
     /// The account data, by its type.
     data: serde_json::Map<String, Value>,
     /// The keys of the other person, as the server answers with them.
@@ -181,7 +183,7 @@ async fn serving(home: &Arc<Mutex<Home>>) -> fake::Server {
         Box::new(move |request| {
             let mut home = home.lock().unwrap();
             let path = request.path.as_str();
-            if home.down {
+            if home.down || (home.keeps_quiet && path.ends_with("/keys/query")) {
                 return Some(Reply::Status(500, "{}".to_owned()));
             }
             if path.ends_with("/keys/device_signing/upload")
@@ -1336,6 +1338,32 @@ async fn the_identity_made_here_is_known_by_its_key() {
     assert_eq!(mark.unwrap(), None);
 }
 
+/// What the user hears of `client` while `home` is down at first, until `there`.
+async fn hears(
+    client: Client,
+    home: &Mutex<Home>,
+    there: impl Fn(&Security) -> bool,
+) -> Vec<Security> {
+    home.lock().unwrap().down = true;
+    let (tx, mut events) = crate::matrix::matrix_event_channel();
+    let watching = tokio::spawn(watch_security(client, tx, Arc::default(), Arc::default()));
+    let mut said: Vec<Security> = Vec::new();
+    let end = async {
+        while !said.last().is_some_and(&there) {
+            if let Some(MatrixEvent::Security(now)) = events.recv().await {
+                said.push(now);
+                // (What wakes it at the start anyway is over by then.)
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                home.lock().unwrap().down = false;
+            }
+        }
+    };
+    let end = tokio::time::timeout(Duration::from_secs(20), end).await;
+    watching.abort();
+    assert!(end.is_ok(), "{said:?}");
+    said
+}
+
 /// The server cannot be asked at the start whether it has the identity: nothing is said of this
 /// device until it can.
 #[tokio::test(flavor = "multi_thread")]
@@ -1347,25 +1375,25 @@ async fn a_device_is_not_called_verified_before_the_server_could_be_asked() {
     assert!(!sets_up(&client, false, None).await);
     let store = client.state_store();
     store.set_custom_value(UNPUBLISHED, vec![1]).await.unwrap();
-    home.lock().unwrap().down = true;
-    let (tx, mut events) = crate::matrix::matrix_event_channel();
-    let watching = tokio::spawn(watch_security(client, tx, Arc::default(), Arc::default()));
-    let mut said = Vec::new();
-    let end = async {
-        while said.last() != Some(&DeviceTrust::Verified) {
-            if let Some(MatrixEvent::Security(now)) = events.recv().await {
-                said.push(now.device);
-                // (What wakes it at the start anyway is over by then.)
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                home.lock().unwrap().down = false;
-            }
-        }
-    };
-    let end = tokio::time::timeout(Duration::from_secs(20), end).await;
-    watching.abort();
-    assert!(end.is_ok(), "{said:?}");
+    let said = hears(client, &home, |now| now.device == DeviceTrust::Verified).await;
+    let mut said: Vec<_> = said.iter().map(|now| (now.device, now.identity)).collect();
     said.dedup();
-    assert_eq!(said, [DeviceTrust::Unknown, DeviceTrust::Verified]);
+    let unknown = (DeviceTrust::Unknown, Identity::Unknown);
+    assert_eq!(said, [unknown, (DeviceTrust::Verified, Identity::Present)]);
+}
+
+/// The same where nothing is known of an identity: it is asked for again, too.
+#[tokio::test(flavor = "multi_thread")]
+async fn whether_there_is_an_identity_is_asked_until_the_server_answers() {
+    let home = Arc::new(Mutex::new(Home::default()));
+    let other = OlmMachine::new(me(), device_id!("OTHER")).await;
+    makes_the_identity(&other, &home).await;
+    let server = serving(&home).await;
+    let dir = Folder::new("asked-until");
+    let client = kept_in(&dir.0, &server.url, false).await;
+    let said = hears(client, &home, |now| now.identity != Identity::Unknown).await;
+    assert_eq!(said.first().unwrap().identity, Identity::Unknown);
+    assert_eq!(said.last().unwrap().identity, Identity::Present);
 }
 
 /// Another app made the account's identity while ours waited for the password: it stays the
@@ -1402,6 +1430,179 @@ async fn setting_up_goes_not_over_what_another_app_made() {
         }
         let (identity, _, replaced) = stands(&client).await;
         assert_eq!((identity, replaced), (Identity::Present, false));
+    }
+}
+
+/// How often `server` was asked for what `path` ends with.
+fn asked(server: &fake::Server, path: &str) -> usize {
+    let requests = server.requests();
+    let same = requests
+        .iter()
+        .filter(|request| request.path.ends_with(path));
+    same.count()
+}
+
+/// While the server does not say what it has, nothing is uploaded: another app may have made
+/// the account's identity.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_set_up_while_the_server_does_not_say_what_it_has() {
+    for (with_recovery, password) in [
+        (false, None),
+        (false, Some(PASSWORD)),
+        (true, None),
+        (true, Some(PASSWORD)),
+    ] {
+        let home = Arc::new(Mutex::new(Home::default()));
+        home.lock().unwrap().wants_password = true;
+        let server = serving(&home).await;
+        let dir = Folder::new("not-asked");
+        let client = kept_in(&dir.0, &server.url, true).await;
+        assert!(sets_up(&client, with_recovery, None).await);
+        let other = OlmMachine::new(me(), device_id!("OTHER")).await;
+        makes_the_identity(&other, &home).await;
+        let theirs = home.lock().unwrap().identity["master_keys"]["keys"].clone();
+        home.lock().unwrap().keeps_quiet = true;
+        let before = asked(&server, "/keys/device_signing/upload");
+        let password = password.map(|password| password.to_owned().into());
+        let failed = if with_recovery {
+            let outcome = recovery::set_up(&client, password).await;
+            matches!(outcome, RecoveryOutcome::Failed(_))
+        } else {
+            let outcome = set_up_cross_signing(&client, password).await;
+            matches!(outcome, SetUpOutcome::Failed(_))
+        };
+        assert!(failed, "with recovery: {with_recovery}");
+        assert_eq!(asked(&server, "/keys/device_signing/upload"), before);
+        let there = home.lock().unwrap().identity["master_keys"]["keys"].clone();
+        assert_eq!(there, theirs);
+    }
+}
+
+/// The identity made here got out, and the answer was lost: with the password it is not
+/// uploaded once more.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_got_out_is_not_uploaded_again() {
+    let home = Arc::new(Mutex::new(Home::default()));
+    let server = serving(&home).await;
+    let dir = Folder::new("not-again");
+    let client = kept_in(&dir.0, &server.url, true).await;
+    assert!(!sets_up(&client, false, None).await);
+    for marked in [true, false] {
+        if marked {
+            let store = client.state_store();
+            store.set_custom_value(UNPUBLISHED, vec![1]).await.unwrap();
+        }
+        let before = asked(&server, "/keys/device_signing/upload");
+        let password = Some(PASSWORD.to_owned().into());
+        let outcome = set_up_cross_signing(&client, password).await;
+        assert!(matches!(outcome, SetUpOutcome::Done), "{outcome:?}");
+        assert_eq!(asked(&server, "/keys/device_signing/upload"), before);
+        let mark = client.state_store().get_custom_value(UNPUBLISHED).await;
+        assert_eq!(mark.unwrap(), None);
+    }
+}
+
+/// While the password was awaited, another app made the account's identity, and a sync brought
+/// it: ours is forgotten by then, and the password still does not put one over it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_password_comes_after_another_app_was_noticed() {
+    for with_recovery in [false, true] {
+        let home = Arc::new(Mutex::new(Home::default()));
+        home.lock().unwrap().wants_password = true;
+        let server = serving(&home).await;
+        let dir = Folder::new("noticed");
+        let client = kept_in(&dir.0, &server.url, true).await;
+        assert!(sets_up(&client, with_recovery, None).await);
+        let other = OlmMachine::new(me(), device_id!("OTHER")).await;
+        makes_the_identity(&other, &home).await;
+        let theirs = home.lock().unwrap().identity["master_keys"]["keys"].clone();
+        let not_verified = (Identity::Present, DeviceTrust::Unverified, false);
+        assert_eq!(stands(&client).await, not_verified);
+        let mark = client.state_store().get_custom_value(UNPUBLISHED).await;
+        assert_eq!(mark.unwrap(), None);
+
+        let password = Some(PASSWORD.to_owned().into());
+        let said = if with_recovery {
+            match recovery::set_up(&client, password).await {
+                RecoveryOutcome::Failed(said) => said,
+                other => panic!("{other:?}"),
+            }
+        } else {
+            match set_up_cross_signing(&client, password).await {
+                SetUpOutcome::Failed(said) => said,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert!(said.contains("Another app"), "{said}");
+        let there = home.lock().unwrap().identity["master_keys"]["keys"].clone();
+        assert_eq!(there, theirs);
+    }
+}
+
+/// The first time on a new account, nothing is asked before the upload that could fail.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_time_is_not_asked_about() {
+    let home = Arc::new(Mutex::new(Home::default()));
+    let server = serving(&home).await;
+    let dir = Folder::new("first-time");
+    let client = kept_in(&dir.0, &server.url, true).await;
+    let before = server.requests().len();
+    assert!(!sets_up(&client, false, None).await);
+    let requests = server.requests().split_off(before);
+    let upload = requests
+        .iter()
+        .position(|request| request.path.ends_with("/keys/device_signing/upload"))
+        .expect("the upload");
+    let queries = |request: &&fake::Request| request.path.ends_with("/keys/query");
+    // The SDK's own look at who there is.
+    assert_eq!(requests[..upload].iter().filter(queries).count(), 1);
+}
+
+/// What the server has of the identity made here is asked once for one status, and that answer
+/// is what both the device and the identity go by.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_answer_says_how_the_device_and_the_identity_stand() {
+    use DeviceTrust as D;
+    use Identity as I;
+    // Whether the server knew the device before counts for whether it is signed.
+    for known in [false, true] {
+        let home = Arc::new(Mutex::new(Home::default()));
+        home.lock().unwrap().wants_password = true;
+        let server = serving(&home).await;
+        let dir = Folder::new("one-answer");
+        let client = kept_in(&dir.0, &server.url, known).await;
+        assert!(sets_up(&client, false, None).await);
+        // (The device comes back as it is there.)
+        stands(&client).await;
+
+        let once = async |checks: &mut IdentityChecks| {
+            let before = asked(&server, "/keys/query");
+            let now = security(&client, me(), checks).await;
+            let asked = asked(&server, "/keys/query") - before;
+            (now, asked)
+        };
+        home.lock().unwrap().down = true;
+        let mut checks = IdentityChecks::default();
+        let (now, times) = once(&mut checks).await;
+        let device = if known { D::Unverified } else { D::Unknown };
+        assert_eq!((now.device, now.identity), (device, I::Unknown));
+        assert_eq!(times, 1, "not answered; device known: {known}");
+        home.lock().unwrap().down = false;
+        let (now, times) = once(&mut checks).await;
+        assert_eq!((now.device, now.identity), (D::Unverified, I::Missing));
+        assert_eq!(times, 1, "none there; device known: {known}");
+
+        // Another app's: what this device holds signs nothing for that one.
+        let other = OlmMachine::new(me(), device_id!("OTHER")).await;
+        makes_the_identity(&other, &home).await;
+        let (now, times) = once(&mut checks).await;
+        assert_eq!((now.device, now.identity), (D::Unverified, I::Present));
+        assert!(!now.signing_keys && !now.master_key && !now.replaced);
+        assert_eq!(times, 2, "it is fetched, too; device known: {known}");
+        let (again, times) = once(&mut checks).await;
+        assert_eq!((again.device, again.identity), (now.device, now.identity));
+        assert!(!again.signing_keys && !again.replaced);
+        assert_eq!(times, 0, "that is settled; device known: {known}");
     }
 }
 
