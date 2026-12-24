@@ -397,7 +397,7 @@ pub(super) mod tests {
         }
 
         /// What the SDK has queued for the room; and whether a signature waits there.
-        async fn sends_what_waits(&self) -> (Vec<AnyMessageLikeEvent>, bool) {
+        pub async fn sends_what_waits(&self) -> (Vec<AnyMessageLikeEvent>, bool) {
             let (mut events, mut signature) = (Vec::new(), false);
             for waiting in self.machine.outgoing_requests().await.unwrap() {
                 #[expect(clippy::wildcard_enum_match_arm, reason = "the rest is not looked at")]
@@ -531,6 +531,20 @@ pub(super) mod tests {
             (key, message)
         }
 
+        /// Begins the comparison that this side said yes to: what `other` gets.
+        pub async fn begins(&self, other: &Side) -> AnyMessageLikeEvent {
+            let request = self.machine.get_verification_request(other.user, FLOW);
+            let (_, start) = request.unwrap().start_sas().await.unwrap().unwrap();
+            self.sends_this(start).await
+        }
+
+        /// Agrees to the comparison that `other` began, if it is that one which counts here:
+        /// what `other` gets.
+        pub async fn agrees(&self, other: &Side) -> Option<AnyMessageLikeEvent> {
+            let accepted = self.sas_with(other).accept()?;
+            Some(self.sends_this(accepted).await)
+        }
+
         fn sas_with(&self, other: &Side) -> Sas {
             match self.machine.get_verification(other.user, FLOW) {
                 Some(Verification::SasV1(sas)) => *sas,
@@ -548,7 +562,12 @@ pub(super) mod tests {
         }
     }
 
-    fn event(sender: &UserId, kind: &str, id: &str, content: Value) -> AnyMessageLikeEvent {
+    pub(in crate::matrix) fn event(
+        sender: &UserId,
+        kind: &str,
+        id: &str,
+        content: Value,
+    ) -> AnyMessageLikeEvent {
         serde_json::from_value(json!({
             "type": kind,
             "event_id": id,
@@ -652,6 +671,11 @@ pub(super) mod tests {
     pub(in crate::matrix) async fn them_on(device: &str) -> Side {
         let them = user_id!("@them:localhost");
         Side::new(them, OlmMachine::new(them, device.into()).await).await
+    }
+
+    /// Somebody else, whose name is `user`.
+    pub(in crate::matrix) async fn person(user: &'static UserId) -> Side {
+        Side::new(user, OlmMachine::new(user, device_id!("THEIRS")).await).await
     }
 
     pub(in crate::matrix) async fn up_to_the_emoji_at(server: &str) -> Two {

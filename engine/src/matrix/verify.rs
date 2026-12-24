@@ -1181,6 +1181,7 @@ impl Verifier {
             crypto: self.crypto.clone(),
             elsewhere: self.elsewhere.clone(),
             early: None,
+            begins: false,
             said_no: false,
             last: None,
         };
@@ -1608,6 +1609,20 @@ type SasStream = Pin<Box<dyn Stream<Item = SasState> + Send>>;
 #[cfg(target_family = "wasm")]
 type SasStream = Pin<Box<dyn Stream<Item = SasState>>>;
 
+/// Our device begins the comparison by itself this long after the other one's yes. That one
+/// may have begun, too, and then its beginning comes with the same news and counts.
+const BEGIN_AFTER: Duration = Duration::from_millis(250);
+
+/// Begins the emoji comparison, unless the other side has, or the request is over: the SDK
+/// (0.21) takes a second beginning from here for another verification at the same time, and
+/// ends both.
+async fn begin(request: &VerificationRequest) -> matrix_sdk::Result<()> {
+    if matches!(request.state(), VerificationRequestState::Ready { .. }) {
+        request.start_sas().await?;
+    }
+    Ok(())
+}
+
 /// How often a comparison is looked at that the other side has finished already, and for
 /// how long: half a minute, which its confirmation has to arrive.
 const LOOK_AGAIN: Duration = Duration::from_millis(250);
@@ -1635,6 +1650,8 @@ struct Flow {
     /// The other side was done before the comparison was over here: how often it was
     /// looked at since our own confirmation.
     early: Option<u32>,
+    /// Ours was the request, the other side said yes, and the comparison is to begin.
+    begins: bool,
     /// The user ended it here.
     said_no: bool,
     /// The stage last sent to the UI.
@@ -1952,6 +1969,12 @@ impl Flow {
                         reason: ANSWERED_ELSEWHERE.to_owned(),
                     });
                 }
+                () = rt::sleep(BEGIN_AFTER), if self.begins => {
+                    self.begins = false;
+                    if let Err(err) = begin(request).await {
+                        self.fail("start the emoji comparison", err);
+                    }
+                }
                 () = rt::sleep(LOOK_AGAIN), if self.early.is_some() => {
                     if let Some(sas) = &sas {
                         self.catch_up(request, sas).await;
@@ -2077,9 +2100,7 @@ impl Flow {
                 if request.we_started() {
                     // Whoever asked begins the comparison, like Element X does.
                     self.show(VerifyStage::Starting);
-                    if let Err(err) = request.start_sas().await {
-                        self.fail("start the emoji comparison", err);
-                    }
+                    self.begins = true;
                 } else {
                     self.show(VerifyStage::Ready);
                 }
@@ -2160,10 +2181,10 @@ impl Flow {
             }
             SasState::Started { .. } => {
                 // The other side began the comparison: the user already agreed to verify.
+                // Also where ours was the request (`we_started` says no more than that): if
+                // both begin, one of the two beginnings counts, and it may be the other one.
                 self.show(VerifyStage::Starting);
-                if !sas.we_started()
-                    && let Err(err) = sas.accept().await
-                {
+                if let Err(err) = sas.accept().await {
                     self.fail("accept the emoji comparison", err);
                 }
             }
@@ -2292,10 +2313,8 @@ impl Flow {
                 .accept_with_methods(vec![VerificationMethod::SasV1])
                 .await
                 .map_err(|e| ("accept the request", e)),
-            (Answer::Start, None) => request
-                .start_sas()
+            (Answer::Start, None) => begin(request)
                 .await
-                .map(|_| ())
                 .map_err(|e| ("start the emoji comparison", e)),
             (Answer::Start, Some(_)) => Ok(()),
             (Answer::Match, Some(sas)) => {

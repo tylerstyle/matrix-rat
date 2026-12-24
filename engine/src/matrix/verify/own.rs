@@ -41,7 +41,7 @@ use super::{
 use crate::identity::{IdentityKey, Warning};
 use crate::matrix::crypto_handle::CryptoHandle;
 use crate::matrix::crypto_handle::tests::{
-    FLOW, Side, Two, client_at, client_on, ours_at, room, session, them, them_on,
+    FLOW, Side, Two, client_at, client_on, event, ours_at, person, room, session, them, them_on,
     up_to_the_emoji_with,
 };
 use crate::matrix::identity::{
@@ -228,11 +228,10 @@ impl Home {
         } else if let Some((_, rest)) = path.split_once("/sendToDevice/") {
             let kind = rest.split('/').next().unwrap();
             let to = &body()["messages"][me().as_str()];
-            for device in [OTHER, "*"] {
-                if to[device].is_object() {
-                    self.from_us
-                        .push_back(json!({ "type": kind, "sender": me(), "content": to[device] }));
-                }
+            let to = to.as_object().into_iter().flatten();
+            for (_, content) in to.filter(|(device, _)| *device != OURS && *device != THIRD) {
+                self.from_us
+                    .push_back(json!({ "type": kind, "sender": me(), "content": content }));
             }
             json!({})
         } else {
@@ -295,7 +294,10 @@ async fn serving(home: &Arc<Mutex<Home>>) -> fake::Server {
             {
                 return Some(Reply::Json(content.to_string()));
             }
-            if request.method == "GET" && (kept.is_some() || path.ends_with("/room_keys/version")) {
+            // (A chat that is encrypted says so in the sync.)
+            let not_there = ["/room_keys/version", "/state/m.room.encryption/"];
+            let not_there = not_there.iter().any(|end| path.ends_with(end));
+            if request.method == "GET" && (kept.is_some() || not_there) {
                 let nothing = json!({ "errcode": "M_NOT_FOUND", "error": "nothing there" });
                 return Some(Reply::Status(404, nothing.to_string()));
             }
@@ -380,10 +382,15 @@ struct Pair {
 impl Pair {
     /// The account's identity is that of the device `owner`.
     async fn new(owner: &str) -> Self {
+        Self::with(OTHER, owner).await
+    }
+
+    /// The same, and the other device is called `other`.
+    async fn with(other: &str, owner: &str) -> Self {
         let home = Arc::new(Mutex::new(Home::default()));
         let server = serving(&home).await;
         let ours = client_at(&server.url, me(), device_id!("OURS")).await;
-        Self::of(ours, home, server, owner).await
+        Self::of(ours, home, server, other, owner).await
     }
 
     /// The same, with stores in `dir` that have the fewest connections there can be: one to
@@ -399,16 +406,17 @@ impl Pair {
             .state_store(state.unwrap())
             .crypto_store(crypto);
         let ours = client_on(stores, handle, &server.url, me(), device_id!("OURS")).await;
-        Self::of(ours, home, server, owner).await
+        Self::of(ours, home, server, OTHER, owner).await
     }
 
     async fn of(
         (client, crypto, ours): (Client, CryptoHandle, OlmMachine),
         home: Arc<Mutex<Home>>,
         server: fake::Server,
+        other: &str,
         owner: &str,
     ) -> Self {
-        let other = OlmMachine::new(me(), device_id!("OTHER")).await;
+        let other = OlmMachine::new(me(), other.into()).await;
         let third = OlmMachine::new(me(), device_id!("THIRD")).await;
         let owner = [&ours, &other, &third]
             .into_iter()
@@ -527,7 +535,8 @@ impl Pair {
                     if let Some(keys) = &request.device_keys {
                         let keys = serde_json::to_value(keys).unwrap();
                         let mut home = self.home.lock().unwrap();
-                        home.devices.insert(OTHER.to_owned(), keys);
+                        home.devices
+                            .insert(self.other.device_id().to_string(), keys);
                     }
                     let counts = json!({ "signed_curve25519": 50 });
                     let answer = KeysUploadResponse::new(serde_json::from_value(counts).unwrap());
@@ -761,6 +770,37 @@ impl Pair {
             Some(Verification::SasV1(sas)) => Some(*sas),
             Some(_) | None => None,
         }
+    }
+
+    /// Our device asks the other one, `other`, which says yes; ours has not heard that yet.
+    async fn is_accepted(&mut self, other: &str) -> VerificationRequest {
+        let device_id = other.to_owned();
+        self.verifier
+            .handle(VerifyCmd::RequestDevice { device_id })
+            .await;
+        self.until("the request arrives", |pair| pair.asked().is_some())
+            .await;
+        let request = self.asked().unwrap();
+        let ready = request.accept_with_methods(vec![VerificationMethod::SasV1]);
+        self.sends_this(ready.unwrap()).await;
+        request
+    }
+
+    /// How often our device has begun a comparison.
+    fn beginnings(&self) -> usize {
+        let sent = self.server.requests().into_iter();
+        sent.filter(|request| {
+            let begins = "/sendToDevice/m.key.verification.start/";
+            request.path.contains(begins)
+        })
+        .count()
+    }
+
+    /// Our device syncs, and the other one has heard nothing of it so far.
+    async fn only_ours_syncs(&mut self) {
+        let synced = self.client.sync_once(SyncSettings::default()).await;
+        synced.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
     /// Our device asks as `command` says, the other one accepts, and both get as far as
@@ -1005,6 +1045,185 @@ async fn this_verified_device_verifies_another() {
     assert_eq!(pair.ended(), (THE_OTHER, "Done".to_owned()));
     assert_eq!(pair.in_the_end().await, DeviceTrust::Verified);
     pair.verifier.abandon().await;
+}
+
+/// The other side begins the comparison, too, as ours does or together with its yes.
+#[derive(Clone, Copy, Debug)]
+enum Begins {
+    AtTheSameTime,
+    WithTheYes,
+}
+
+/// Of two beginnings the one of the smaller device id counts: the other one's, or ours.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_devices_that_both_begin_compare() {
+    for (other, begins) in [
+        (OTHER, Begins::AtTheSameTime),
+        (OTHER, Begins::WithTheYes),
+        ("YONDER", Begins::AtTheSameTime),
+        ("YONDER", Begins::WithTheYes),
+    ] {
+        let case = format!("{other} {begins:?}");
+        let mut pair = Pair::with(other, other).await;
+        let request = pair.is_accepted(other).await;
+        if matches!(begins, Begins::AtTheSameTime) {
+            // Only our device syncs, so the other one has not heard of its beginning.
+            let began = std::time::Instant::now();
+            while pair.beginnings() == 0 {
+                assert!(began.elapsed() < Duration::from_secs(40), "{case}");
+                pair.only_ours_syncs().await;
+            }
+        }
+        let (sas, start) = request.start_sas().await.unwrap().unwrap();
+        pair.sends_this(start).await;
+        let sas = match begins {
+            Begins::AtTheSameTime if other > OURS => {
+                let begun = |sas: &Sas| {
+                    matches!(
+                        sas.state(),
+                        matrix_sdk_base::crypto::SasState::Started { .. }
+                    )
+                };
+                pair.until("ours counts", |pair| {
+                    pair.their_sas().is_some_and(|sas| begun(&sas))
+                })
+                .await;
+                let sas = pair.their_sas().unwrap();
+                pair.sends_this(sas.accept().unwrap()).await;
+                sas
+            }
+            Begins::AtTheSameTime | Begins::WithTheYes => sas,
+        };
+        let sas = pair.up_to_the_emoji(sas).await;
+        // And no second time, once the other side has begun.
+        let ours = pair.client.encryption();
+        let ours = ours
+            .get_verification_request(me(), request.flow_id().as_str())
+            .await;
+        super::begin(&ours.unwrap()).await.unwrap();
+        let expected = usize::from(matches!(begins, Begins::AtTheSameTime));
+        assert_eq!(pair.beginnings(), expected, "{case}");
+        pair.both_confirm(&sas).await;
+        assert_eq!(pair.ended(), (THIS, "Done".to_owned()), "{case}");
+        assert!(pair.failed.is_empty(), "{case}: {:?}", pair.failed);
+        pair.verifier.abandon().await;
+    }
+}
+
+/// The user, or the other one, ends it in the moment between the yes and the beginning.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_comparison_does_not_begin_after_the_end() {
+    for ours in [true, false] {
+        let mut pair = Pair::new(OTHER).await;
+        let request = pair.is_accepted(OTHER).await;
+        pair.until("the yes arrives", |pair| {
+            pair.stage() == Some(&VerifyStage::Starting)
+        })
+        .await;
+        if ours {
+            pair.answers(Answer::Cancel).await;
+        } else {
+            pair.sends_this(request.cancel().unwrap()).await;
+        }
+        pair.until("the end", |pair| {
+            matches!(pair.stage(), Some(VerifyStage::Cancelled { .. }))
+        })
+        .await;
+        assert!(!pair.is_busy());
+        pair.until("both know", |_| request.is_cancelled()).await;
+        tokio::time::sleep(super::BEGIN_AFTER * 2).await;
+        assert_eq!(pair.beginnings(), 0, "ours: {ours}");
+        assert!(pair.failed.is_empty(), "{:?}", pair.failed);
+        pair.verifier.abandon().await;
+    }
+}
+
+/// The same with another person, in the chat with them: there the smaller user id counts.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_people_who_both_begin_compare() {
+    for (them, begins) in [
+        (user_id!("@ann:localhost"), Begins::AtTheSameTime),
+        (user_id!("@ann:localhost"), Begins::WithTheYes),
+        (user_id!("@them:localhost"), Begins::AtTheSameTime),
+        (user_id!("@them:localhost"), Begins::WithTheYes),
+    ] {
+        let case = format!("{them} {begins:?}");
+        let theirs = person(them).await;
+        let (client, handle, ours, _home, server) =
+            known_to_the_server(&theirs, fake::joined(false, Vec::new())).await;
+        // We ask, and they say yes.
+        let (_request, asked) = ours.asks_for_real(&theirs).await;
+        let (kind, yes) = theirs.accepts(&ours, &asked).await;
+        let yes = event(them, &kind, "$yes:localhost", yes);
+        let (tx, mut events) = crate::matrix::matrix_event_channel();
+        let mut verifier = Verifier::start(&client, &handle, tx);
+        let request = client
+            .encryption()
+            .get_verification_request(them, FLOW)
+            .await;
+        verifier.launch(Some(request.unwrap()), Target::User(them.to_owned()));
+        ours.gets(&yes).await;
+
+        let mut their_beginning = None;
+        if matches!(begins, Begins::WithTheYes) {
+            ours.gets(&theirs.begins(&ours).await).await;
+            their_beginning = Some(());
+        }
+        let (mut heard, mut stage) = (0, None);
+        let compared = async {
+            loop {
+                let sent = sent_to_the_chat(&server);
+                if their_beginning.is_none() && !sent.is_empty() {
+                    ours.gets(&theirs.begins(&ours).await).await;
+                    their_beginning = Some(());
+                }
+                for (kind, content) in &sent[heard..] {
+                    theirs
+                        .gets(&event(ours.user, kind, "$ours:localhost", content.clone()))
+                        .await;
+                    if let Some(agreed) = theirs.agrees(&ours).await {
+                        ours.gets(&agreed).await;
+                    }
+                }
+                heard = sent.len();
+                for theirs in theirs.sends_what_waits().await.0 {
+                    ours.gets(&theirs).await;
+                }
+                // What waits to be sent goes with a sync.
+                let synced = client.sync_once(SyncSettings::default()).await;
+                synced.unwrap();
+                while let Ok(event) = events.try_recv() {
+                    if let MatrixEvent::Verification(update) = event {
+                        stage = Some(update.stage);
+                    }
+                }
+                if matches!(stage, Some(VerifyStage::Compare { .. })) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let compared = tokio::time::timeout(Duration::from_secs(20), compared).await;
+        let sent = sent_to_the_chat(&server);
+        if compared.is_err() {
+            let kinds: Vec<_> = sent.iter().map(|(kind, _)| kind).collect();
+            panic!("no comparison: {case} {stage:?} {kinds:?}");
+        }
+        let beginnings = sent.iter().filter(|(kind, _)| kind.ends_with(".start"));
+        let expected = usize::from(matches!(begins, Begins::AtTheSameTime));
+        assert_eq!(beginnings.count(), expected, "{case}");
+        verifier.abandon().await;
+    }
+}
+
+/// What our side has sent to the chat so far: the kind and the content of each.
+fn sent_to_the_chat(server: &fake::Server) -> Vec<(String, Value)> {
+    let sent = server.requests().into_iter().filter_map(|request| {
+        let (_, rest) = request.path.split_once("/send/")?;
+        let kind = rest.split('/').next()?.to_owned();
+        Some((kind, serde_json::from_str(&request.body).unwrap()))
+    });
+    sent.collect()
 }
 
 /// A request that could not be sent, or whose sending was not confirmed, is over at once, and
@@ -1574,6 +1793,23 @@ async fn meets_at_the_server(
     theirs: Side,
     before: Option<Side>,
 ) -> (Two, Arc<Mutex<Home>>, fake::Server) {
+    let chat = fake::joined(false, vec![encryption()]);
+    let (client, handle, ours, home, server) =
+        known_to_the_server(before.as_ref().unwrap_or(&theirs), chat).await;
+    if let Some(before) = before {
+        ours.meets(&before).await;
+        home.lock().unwrap().them = theirs.published();
+    }
+    let two = up_to_the_emoji_with((client, handle, ours), theirs).await;
+    (two, home, server)
+}
+
+/// Our verified device, which is in the `chat` with them, and a server that has the keys of
+/// both.
+async fn known_to_the_server(
+    theirs: &Side,
+    chat: Value,
+) -> (Client, CryptoHandle, Side, Arc<Mutex<Home>>, fake::Server) {
     let home = Arc::new(Mutex::new(Home::default()));
     let server = serving(&home).await;
     let (client, handle, ours) = ours_at(&server.url).await;
@@ -1585,17 +1821,12 @@ async fn meets_at_the_server(
             home.identity
                 .insert(kind.to_owned(), keys[kind][me().as_str()].take());
         }
-        home.them = before.as_ref().unwrap_or(&theirs).published();
-        home.chat = Some(fake::joined(false, vec![encryption()]));
+        home.them = theirs.published();
+        home.chat = Some(chat);
     }
     let joined = client.sync_once(SyncSettings::default()).await;
     joined.unwrap();
-    if let Some(before) = before {
-        ours.meets(&before).await;
-        home.lock().unwrap().them = theirs.published();
-    }
-    let two = up_to_the_emoji_with((client, handle, ours), theirs).await;
-    (two, home, server)
+    (client, handle, ours, home, server)
 }
 
 /// How a verification of the other person ends here once both have said that the emoji match.
