@@ -18,7 +18,7 @@ use crate::lineedit::LineEdit;
 use crate::matrix::{Identity, Session};
 use crate::recovery::{KEY_BUTTONS, Refusal, SaveForm, SetUpForm, SetUpStep, ShownKey, key_rows};
 use crate::scroll;
-use crate::text::{sanitize_line, truncate, width, wrap};
+use crate::text::{sanitize_line, split_at_width, truncate, width, wrap};
 use crate::theme::Role;
 
 const LIST_WIDTH: u16 = 90;
@@ -1211,9 +1211,11 @@ fn fewer_buttons(
 }
 
 /// The recovery key, until the user says it is saved. Where the screen is short, the
-/// words above it go first, then the gaps and the end of what the buttons did, then buttons
-/// that have a key of their own: the whole key and " I've saved it ", the only way out,
-/// always show. While the key is being saved, the file's name and its buttons go before it.
+/// words above it go first, then the tip about the file, the gaps, the end of what the
+/// buttons did, and buttons that have a key of their own: the whole key and " I've saved
+/// it ", the only way out, stay. While the key is being saved, what has the focus stays with
+/// it, the file's name or the buttons, before the other of the two: Enter and Esc work from
+/// either. Only where the key has no room even so, it is cut, and says so.
 fn draw_key(frame: &mut Frame, app: &mut App, area: Rect, shown: &mut ShownKey) {
     let inner_width = DIALOG_WIDTH
         .min(area.width.saturating_sub(2))
@@ -1255,13 +1257,6 @@ fn draw_key(frame: &mut Frame, app: &mut App, area: Rect, shown: &mut ShownKey) 
             notes.push(("Saving…".to_owned(), Role::Muted));
         } else if let Some(error) = &save.error {
             notes.push((error.clone(), Role::Error));
-        } else {
-            notes.push((
-                "Only you can read the file. Nothing is overwritten: a file of that name \
-                 that exists already stays, and this one gets a number."
-                    .to_owned(),
-                Role::Muted,
-            ));
         }
     } else if let Some(note) = &shown.note {
         notes.push((note.clone(), Role::Muted));
@@ -1274,6 +1269,19 @@ fn draw_key(frame: &mut Frame, app: &mut App, area: Rect, shown: &mut ShownKey) 
             Role::Error,
         ));
     }
+    // What became of saving the file, if anything did yet.
+    let news = shown
+        .save
+        .as_ref()
+        .is_some_and(|save| save.request.is_some() || save.error.is_some());
+    if saving && !news {
+        notes.push((
+            "Only you can read the file. Nothing is overwritten: a file of that name \
+             that exists already stays, and this one gets a number."
+                .to_owned(),
+            Role::Muted,
+        ));
+    }
     let note_lines: Vec<Line> = notes
         .iter()
         .flat_map(|(text, role)| {
@@ -1283,7 +1291,7 @@ fn draw_key(frame: &mut Frame, app: &mut App, area: Rect, shown: &mut ShownKey) 
         })
         .collect();
     // The rows below the words: the key, a gap, the field, the buttons, the notes.
-    let field_rows = usize::from(saving);
+    let mut field_rows = usize::from(saving);
     let fixed = rows.len()
         + 1
         + field_rows
@@ -1311,17 +1319,29 @@ fn draw_key(frame: &mut Frame, app: &mut App, area: Rect, shown: &mut ShownKey) 
     let inner = popup(frame, app, area, rect, title, footer);
     let inner_height = inner.height as usize;
     // The buttons that show, in their order.
-    let all: Vec<usize> = (0..labels.len()).collect();
-    let (buttons, placed) = if inner_height >= rows.len() + field_rows + button_count {
-        (all, placed)
+    let first_note = usize::from(news);
+    let fits = |others: usize| inner_height >= rows.len() + others + first_note;
+    let (mut buttons, mut placed) = if fits(field_rows + button_count) {
+        ((0..labels.len()).collect(), placed)
     } else {
         fewer_buttons(&labels, focus, inner_width)
     };
-    let button_count = placed.last().map_or(0, |(row, _)| *row as usize + 1);
+    let rows_of = |placed: &[(u16, u16)]| placed.last().map_or(0, |(row, _)| *row as usize + 1);
+    if saving && !fits(field_rows + rows_of(&placed)) {
+        if focus.is_some() {
+            field_rows = 0;
+        } else {
+            (buttons, placed) = (Vec::new(), Vec::new());
+        }
+    }
+    let button_count = rows_of(&placed);
     let mut left = inner_height.saturating_sub(button_count + field_rows);
-    // An error of the file being saved is news, the key above it is not.
-    let first_note = usize::from(saving && !note_lines.is_empty());
-    let key_rows = rows.len().min(left.saturating_sub(first_note));
+    // A key that is cut anyway leaves a row to the news.
+    let key_rows = if rows.len() <= left {
+        rows.len()
+    } else {
+        left.saturating_sub(first_note).max(1).min(left)
+    };
     left -= key_rows;
     let note_rows = note_lines.len().min(left);
     left -= note_rows;
@@ -1340,7 +1360,12 @@ fn draw_key(frame: &mut Frame, app: &mut App, area: Rect, shown: &mut ShownKey) 
     y += u16::from(words);
     let cut = key_rows < rows.len();
     for (n, part) in rows.into_iter().take(key_rows).enumerate() {
-        let more = if cut && n + 1 == key_rows { "…" } else { "" };
+        // The sign that it goes on has a column of its own.
+        let (part, more) = if cut && n + 1 == key_rows {
+            (split_at_width(part, inner_width.saturating_sub(3)).0, "…")
+        } else {
+            (part, "")
+        };
         crate::ui::draw_line(
             frame.buffer_mut(),
             row(inner, y),
@@ -1354,7 +1379,9 @@ fn draw_key(frame: &mut Frame, app: &mut App, area: Rect, shown: &mut ShownKey) 
     }
     y += gap;
     let mut cursor = None;
-    if let Some(save) = &mut shown.save {
+    if let Some(save) = &mut shown.save
+        && field_rows > 0
+    {
         let field_row = row(inner, y);
         let (at, value_rect) = field(
             frame,
