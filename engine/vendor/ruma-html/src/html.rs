@@ -1063,7 +1063,14 @@ mod tests {
         );
         let ok = Html::parse_with_limits(quoted_ok, limits);
         assert!(!ok.limits_exceeded());
-        assert_eq!(ok.to_string(), quoted_ok);
+        assert_eq!(
+            ok.to_string(),
+            concat!(
+                r#"<a data-mx-maths="a + b &gt; c and d &lt; e" "#,
+                r#"href="https://example.org/a/b/c" "#,
+                r#"title="one two three four five six &gt; seven &lt; eight = nine / ten">x</a>"#,
+            )
+        );
 
         // Unquoted URL with slashes also counts as one attribute.
         let unquoted = "<a href=https://example.org/a/b/c/d title='a b c d' rel=nofollow>x</a>";
