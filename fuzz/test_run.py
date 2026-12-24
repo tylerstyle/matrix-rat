@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Tests of fuzz/run.sh with stand-ins for cargo, rustc and the fuzz targets (stdlib only,
-no Rust needed):
+"""Tests of fuzz/run.sh and fuzz/nightly.sh with stand-ins for cargo, rustc and the fuzz
+targets (stdlib only, no Rust needed):
 
     python3 -I -B fuzz/test_run.py
 """
@@ -10,13 +10,17 @@ from __future__ import annotations
 import importlib.util
 import os
 import shutil
+import signal
 import stat
 import subprocess
 import tempfile
+import time
 import unittest
+import unittest.mock
 from pathlib import Path
 
 RUN_SH = Path(__file__).resolve().parent / "run.sh"
+NIGHTLY_SH = RUN_SH.with_name("nightly.sh")
 FLAGS = "--fuzz-dir fuzz --release --debug-assertions --sanitizer none"
 
 # `cargo fuzz build|run` as run.sh calls it: each call is written down; a run copies its
@@ -35,13 +39,17 @@ while [ $# -gt 0 ]; do
     *) target=$1; break ;;
   esac
 done
-[ "$command" = build ] && exit 0
+[ "$command" = build ] && exit "${STUB_BUILD:-0}"
 [ "$command" = run ] || exit 91
 scenario="$STUB_SCENARIOS/$target"
 for case in "$scenario"/artifacts/*; do
   [ -f "$case" ] && cp "$case" "fuzz/artifacts/$target/"
 done
 echo "#64: cov: 1 ft: 1 corp: 1/1b exec/s: 0 rss: 1Mb"
+if [ -f "$scenario/hangs" ]; then
+  echo $$ >"$scenario/pid"
+  exec sleep 60
+fi
 exit "$(cat "$scenario/status" 2>/dev/null || echo 0)"
 """
 
@@ -50,12 +58,14 @@ echo "host: stub-host"
 """
 
 # A built fuzz target, given one case (the last argument): the case's first word says how
-# it fails, `panic <file:line:column>`, `timeout`, or anything else for not at all.
+# it fails, `panic <file:line:column>`, `rule <its name>` (a panic at one place for all),
+# `timeout`, or anything else for not at all.
 TARGET = r"""#!/bin/sh
 for input; do :; done
 read -r kind place rest <"$input"
 case "$kind" in
   panic) echo "thread '<unnamed>' panicked at /build/matrix-rat/$place:"; echo "the message"; exit 77 ;;
+  rule) echo "finding: $place $rest"; echo "panicked at engine/src/one.rs:1:1:"; exit 77 ;;
   timeout) echo "==1== ERROR: libFuzzer: timeout after 2 seconds"; exit 70 ;;
   *) exit 0 ;;
 esac
@@ -79,6 +89,7 @@ class RunScript(unittest.TestCase):
         self.calls = root / "calls"
         (self.fuzz / "fuzz_targets").mkdir(parents=True)
         shutil.copy2(RUN_SH, self.fuzz / "run.sh")
+        shutil.copy2(NIGHTLY_SH, self.fuzz / "nightly.sh")
         program(self.bin / "cargo", CARGO)
         program(self.bin / "cargo-fuzz", "#!/bin/sh\nexit 0\n")
         program(self.bin / "rustc", RUSTC)
@@ -97,7 +108,7 @@ class RunScript(unittest.TestCase):
         for name, case in artifacts.items():
             (folder / name.replace("_", "-")).write_text(case + "\n")
 
-    def run_script(self, *args: str, bashopts: str | None = None) -> subprocess.CompletedProcess[str]:
+    def environment(self) -> dict[str, str]:
         env = {
             key: value
             for key, value in os.environ.items()
@@ -106,10 +117,16 @@ class RunScript(unittest.TestCase):
         env["PATH"] = f"{self.bin}{os.pathsep}{env.get('PATH', '')}"
         env["STUB_CALLS"] = str(self.calls)
         env["STUB_SCENARIOS"] = str(self.scenarios)
+        return env
+
+    def run_script(
+        self, *args: str, script: str = "run.sh", bashopts: str | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        env = self.environment()
         if bashopts is not None:
             env["BASHOPTS"] = bashopts
         return subprocess.run(
-            ["bash", str(self.fuzz / "run.sh"), *args],
+            ["bash", str(self.fuzz / script), *args],
             capture_output=True,
             text=True,
             env=env,
@@ -170,6 +187,19 @@ class RunScript(unittest.TestCase):
         self.assertIn("fuzz/regressions/alpha/crash-a  (engine/src/a.rs:1:5)", done.stdout)
         self.assertNotIn("Nothing new found.", done.stdout)
 
+    def test_what_a_target_calls_its_finding_tells_cases_apart(self) -> None:
+        self.scenario(
+            "alpha",
+            1,
+            crash_a="rule FocusShown, Settings",
+            crash_b="rule FocusShown, Settings",
+            crash_c="rule FocusShown, Keys",
+        )
+        done = self.run_script("alpha", "5", "--keep-going")
+        self.assertEqual(done.returncode, 1, done.stderr)
+        self.assertEqual(self.kept("alpha"), ["crash-a", "crash-c"])
+        self.assertIn("crash-c  (FocusShown, Keys)", done.stdout)
+
     def test_a_fault_a_kept_case_shows_explains_the_failed_run_and_is_not_kept_again(self) -> None:
         known = self.fuzz / "regressions" / "alpha" / "known"
         known.parent.mkdir(parents=True)
@@ -210,6 +240,115 @@ class RunScript(unittest.TestCase):
                 f"fuzz run {FLAGS} beta fuzz/work/beta fuzz/corpus/beta",
             ],
         )
+
+    def test_a_build_alone_runs_no_target(self) -> None:
+        done = self.run_script("--build")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.calls_made(), [f"fuzz build {FLAGS}"])
+        self.assertEqual(self.run_script("--build", "5").returncode, 2)
+
+    def nightly(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return self.run_script(*args, script="nightly.sh")
+
+    def seconds_given(self) -> list[str]:
+        """The time each run was given, by the calls written down."""
+        return [
+            word.removeprefix("-max_total_time=")
+            for call in self.calls_made()
+            for word in call.split()
+            if word.startswith("-max_total_time=")
+        ]
+
+    def test_a_quiet_night_runs_every_target_and_ends_with_zero(self) -> None:
+        done = self.nightly("60", "2")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn("2 targets, 2 at once, 60 s each", done.stdout)
+        self.assertIn("nothing new found.", done.stdout)
+        for target in ("alpha", "beta"):
+            self.assertRegex(done.stdout, rf"{target} +64 runs  nothing new")
+        # Built once for all, first.
+        self.assertEqual(self.calls_made()[0], f"fuzz build {FLAGS}")
+
+    def test_targets_that_take_turns_share_the_time(self) -> None:
+        done = self.nightly("61", "1")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.seconds_given(), ["30", "30"])
+
+    def test_no_more_run_at_once_than_there_are_targets(self) -> None:
+        done = self.nightly("60", "9")
+        self.assertIn("2 targets, 2 at once, 60 s each", done.stdout)
+        self.assertEqual(self.seconds_given(), ["60", "60"])
+
+    def test_without_a_number_as_many_run_as_there_are_cores_to_spare(self) -> None:
+        program(self.bin / "nproc", "#!/bin/sh\necho 1\n")
+        done = self.nightly("60")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("2 targets, 1 at once, 30 s each", done.stdout)
+
+    def test_a_night_lists_what_is_new_and_ends_with_one(self) -> None:
+        self.scenario(
+            "beta",
+            1,
+            crash_a="panic engine/src/a.rs:1:5",
+            crash_b="panic engine/src/b.rs:2:7 and more",
+        )
+        done = self.nightly("60", "2")
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertEqual(self.kept("beta"), ["crash-a", "crash-b"])
+        self.assertRegex(done.stdout, r"alpha +64 runs  nothing new")
+        self.assertRegex(done.stdout, r"beta +64 runs  2 NEW")
+        self.assertIn("2 new findings, 0 failed runs", done.stdout)
+        self.assertIn("fuzz/regressions/beta/crash-a  (engine/src/a.rs:1:5)", done.stdout)
+        self.assertNotIn("quiet night", done.stdout)
+
+    def test_a_night_with_a_failed_run_ends_with_three_and_still_lists_the_rest(self) -> None:
+        self.scenario("alpha", 1)
+        self.scenario("beta", 1, crash_a="panic engine/src/a.rs:1:5")
+        done = self.nightly("60", "1")
+        self.assertEqual(done.returncode, 3, done.stdout + done.stderr)
+        self.assertRegex(done.stdout, r"alpha .*FAILED: see fuzz/work/alpha.log")
+        self.assertIn("1 new findings, 1 failed runs", done.stdout)
+        self.assertIn("fuzz/regressions/beta/crash-a", done.stdout)
+
+    def test_a_night_whose_build_fails_runs_nothing_and_ends_with_three(self) -> None:
+        with unittest.mock.patch.dict(os.environ, STUB_BUILD="101"):
+            done = self.nightly("60", "2")
+        self.assertEqual(done.returncode, 3, done.stdout)
+        self.assertIn("could not be built", done.stderr)
+        self.assertEqual(self.calls_made(), [f"fuzz build {FLAGS}"])
+
+    def test_a_night_without_a_time_or_with_too_little_is_refused_before_a_build(self) -> None:
+        for args in ((), ("0",), ("x",), ("60", "0"), ("60", "2", "3"), ("1", "1")):
+            with self.subTest(args=args):
+                self.assertEqual(self.nightly(*args).returncode, 2)
+        self.assertEqual(self.calls_made(), [])
+
+    def test_a_night_that_is_stopped_stops_its_fuzzers(self) -> None:
+        self.scenario("alpha", 0)
+        (self.scenarios / "alpha" / "hangs").write_text("")
+        pid_file = self.scenarios / "alpha" / "pid"
+        night = subprocess.Popen(
+            ["bash", str(self.fuzz / "nightly.sh"), "60", "2"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=self.environment(),
+        )
+        try:
+            for _ in range(200):
+                if pid_file.exists() and pid_file.read_text().strip():
+                    break
+                time.sleep(0.05)
+            fuzzer = int(pid_file.read_text())
+            night.send_signal(signal.SIGTERM)
+            self.assertEqual(night.wait(timeout=20), 143)
+        finally:
+            night.kill()
+            night.wait()
+        for _ in range(100):
+            if not Path(f"/proc/{fuzzer}").exists():
+                break
+            time.sleep(0.05)
+        self.assertFalse(Path(f"/proc/{fuzzer}").exists(), "the fuzzer still runs")
 
 
 class AnimationSeeds(unittest.TestCase):

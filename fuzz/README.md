@@ -6,7 +6,8 @@ lines of `serve`'s socket. The fuzzers here feed each of those readers random in
 up from seeds, for as long as they are let, and stop at what breaks a rule the reader
 keeps: a panic, nothing on screen that acts on the terminal, rows no wider than asked,
 caps that hold, ids that read again as ids, an input that takes too long or too much
-memory.
+memory. One target, `app_events`, feeds the app itself: keys, clicks and window sizes, and
+what every window keeps to after each of them.
 
 This folder is a Cargo workspace of its own with its own `Cargo.lock`: libFuzzer and its
 build never reach the app's build, its lock, `cargo deny` or `scripts/check.sh`. The
@@ -19,6 +20,7 @@ function per target, holding the checks), which the app is never built with.
 nix-shell fuzz/shell.nix --run 'fuzz/run.sh all 1800'          # every target, 30 minutes each
 nix-shell fuzz/shell.nix --run 'fuzz/run.sh rich_html 60'      # one target, a minute
 nix-shell fuzz/shell.nix --run 'fuzz/run.sh all 1800 --keep-going'   # collect every finding
+nix-shell fuzz/shell.nix --run 'fuzz/nightly.sh 10800'         # every target side by side, three hours in all
 ```
 
 Before a release every target runs for 30 minutes on the build machine. A finding is
@@ -45,6 +47,16 @@ found; an allocator in `src/lib.rs` refuses any single allocation over 512 MiB (
 taken from the input unchecked), which `-malloc_limit_mb` cannot see without a sanitizer,
 and `-rss_limit_mb=2048` bounds the rest.
 
+## A night
+
+`nightly.sh <seconds> [<at once>]` builds the targets once and runs them side by side, as
+many as there are cores to spare or `<at once>`; where that is fewer than all, they take
+turns and share the time. The time is that of the fuzzing: the build comes before it, and
+trying the found cases again after it. New cases land in `regressions/<target>/` as with
+`run.sh`, and at the end there is a line for each target and the list of what is new. It
+exits with 0 for a quiet night, 1 when something new was found, 3 when the build or a run
+failed, 2 for a usage error. Nothing starts it by itself.
+
 ## The targets
 
 | target | reads | input |
@@ -65,9 +77,30 @@ and `-rss_limit_mb=2048` bounds the rest.
 | `keys` | a key in the `[keys]` config | text |
 | `edit_marks` | the mentions and emoji an edit starts with | HTML |
 | `osc11` | the terminal's replies at start | bytes |
+| `app_events` | the demo app with keys, clicks, scrolls, pastes, window sizes from 20x6 to 200x60, waits and news from the worker, drawn after each; the rules are in `engine/src/app/random.rs` | window, kind of app, size, then three bytes for each event |
 | `webm_opus` | differential check of streaming `WebmOpusStream` vs whole-slice `remux_bounded` / salvage across arbitrary chunk splits | split header, WebM bytes |
 
 `corpus/<target>/` holds the seeds (taken from the unit tests; those of `animation` are
 written by `animation_seeds.py`); `regressions/<target>/` what was found. A new target needs its function in `engine/src/fuzzing.rs` (and its line
 in `TARGETS`), `fuzz_targets/<target>.rs`, a `[[bin]]` in `Cargo.toml` and seeds; a test
 checks that they agree.
+
+### `app_events`
+
+The same bytes are always the same run: the app goes by a clock of the run's own, finds no
+programs, keeps its things in memory, and what it asks of the machine is dropped. After
+every event the rules are checked (every click target is on the screen and in its window, what
+has the focus can be seen, a window shows its way out, `Esc` leads home, a button that asks to
+be pressed again stays where it is, the palette opens). What does not hold yet is in the
+table `KNOWN` there, each with its shortest input: the rule is off for exactly that, and a
+test fails when an entry holds after all, so that it is taken out. A finding that is not
+fixed at once goes into that table, not into `OPEN`. The steps of a case:
+
+```sh
+STEPS=1 RUN="$(od -An -v -tx1 fuzz/regressions/app_events/<file>)" \
+  cargo test -p matrix-rat-engine --lib one_run_by_its_bytes -- --nocapture
+```
+
+With `STRICT=1` as well, it stops at what the table knows too: that shows the entry's frame.
+The test `random_keys_clicks_and_sizes_break_no_window` plays a fixed set of such runs with
+every build.
