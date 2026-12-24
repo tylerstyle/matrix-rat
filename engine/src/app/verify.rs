@@ -401,13 +401,13 @@ impl App {
         let refused = self.verify.request_refused(now).is_some();
         self.verify.security = Some(security);
         let buttons_change = self.verify.request_refused(now).is_some() != refused;
-        // The comparison did confirm the account's identity, and only the store was slow.
+        // The comparison did confirm the account's identity, and only the store was slow; or the
+        // other device's signature came after all.
         let confirmed = security.device == DeviceTrust::Verified
-            && self
-                .verify
-                .flow
-                .as_ref()
-                .is_some_and(|flow| flow.stage == VerifyStage::Unconfirmed && flow.this_device);
+            && self.verify.flow.as_ref().is_some_and(|flow| {
+                flow.this_device
+                    && matches!(flow.stage, VerifyStage::Unconfirmed | VerifyStage::Unsigned)
+            });
         if confirmed && let Some(flow) = &mut self.verify.flow {
             flow.stage = VerifyStage::Done;
             self.verify.done_at = Some(now);
@@ -476,7 +476,14 @@ impl App {
                 std::mem::discriminant(&f.stage) != std::mem::discriminant(&update.stage)
             });
         let final_stage = update.stage.is_final();
-        let summary = end_note(&update);
+        let summary = if self.verify.unsigned == Some(update.flow) {
+            None
+        } else {
+            end_note(&update)
+        };
+        if update.stage == VerifyStage::Unsigned {
+            self.verify.unsigned = Some(update.flow);
+        }
         let incoming = update.stage == VerifyStage::Requested;
         if !same_flow {
             self.verify.came_at = Some(Instant::now());
@@ -829,20 +836,68 @@ mod tests {
         let screen = redraw(&mut app, &mut terminal);
         find(&screen, "✓ This device is now verified");
         assert!(app.verify.done_at.is_some());
+    }
 
-        // Closed before that, notes say the same.
-        let note = |app: &App| app.toast.as_ref().map(|(text, _)| text.clone());
-        app.modal = None;
-        app.on_matrix(update(3, VerifyStage::Unsigned));
+    /// The signature comes after all, or the recovery key helped: an open window says so, and
+    /// without one there is one note, whether the worker or the status is first. Much later
+    /// there is only the status.
+    #[test]
+    fn a_device_that_is_verified_late_is_said_to_be_once() {
+        let done = || update(1, VerifyStage::Done);
+        let status = || MatrixEvent::Security(without_keys());
+        let orders: [&[fn() -> MatrixEvent]; 3] = [&[done, status], &[status, done], &[status]];
+        for open in [true, false] {
+            for (n, order) in orders.iter().enumerate() {
+                let (mut app, mut terminal, _commands) = connected();
+                app.on_matrix(MatrixEvent::Security(unverified()));
+                app.on_matrix(update(1, compare()));
+                app.on_matrix(update(1, VerifyStage::Unsigned));
+                if !open {
+                    pause(&mut app);
+                    app.verify_button(Button::Close);
+                    assert!(app.modal.is_none());
+                }
+                let mut notes = Vec::new();
+                for event in *order {
+                    app.toast = None;
+                    app.on_matrix(event());
+                    notes.extend(app.toast.take().map(|(text, _)| text));
+                }
+                if open {
+                    assert!(notes.is_empty(), "{n}: {notes:?}");
+                    let screen = redraw(&mut app, &mut terminal);
+                    find(&screen, "✓ This device is now verified");
+                    assert!(app.verify.done_at.is_some());
+                } else {
+                    assert_eq!(notes, ["This device is now verified"], "{n}");
+                }
+            }
+        }
+    }
+
+    /// Where the window was never there, the note about its end is the first word of it. That
+    /// the identity was replaced since is for the status to say, too.
+    #[test]
+    fn a_device_that_is_not_signed_is_said_to_be_once() {
+        let (mut app, mut terminal, _commands) = connected();
+        app.on_matrix(MatrixEvent::Security(unverified()));
+        let mut note = |stage| {
+            app.toast = None;
+            app.on_matrix(update(1, stage));
+            app.toast.take().map(|(text, _)| text)
+        };
         assert_eq!(
-            note(&app).as_deref(),
+            note(VerifyStage::Unsigned).as_deref(),
             Some("Not verified yet: “Phone (ABCDEFGH)” has not confirmed this device")
         );
-        app.on_matrix(update(3, VerifyStage::Done));
-        assert_eq!(
-            note(&app).as_deref(),
-            Some("Verified: this device is now trusted")
-        );
+        assert_eq!(note(VerifyStage::Unconfirmed), None);
+        // In its window it shows.
+        app.on_matrix(update(2, compare()));
+        app.on_matrix(update(2, VerifyStage::Unsigned));
+        app.on_matrix(update(2, VerifyStage::Unconfirmed));
+        let screen = redraw(&mut app, &mut terminal);
+        find(&screen, "that did not confirm your account's");
+        assert!(!screen.contains("Not verified yet"), "{screen}");
     }
 
     /// The comparison went well, but the other device is not verified itself (or the
@@ -2313,13 +2368,14 @@ mod tests {
         type_in(&mut app, "EsTx");
         drain(&mut commands);
         app.on_matrix(update(1, VerifyStage::Done));
+        app.on_matrix(MatrixEvent::Security(without_keys()));
         type_in(&mut app, " 1234");
         let Some(Modal::Recovery(form)) = &app.modal else {
             panic!("another window: {:?}", app.modal);
         };
         assert_eq!(form.key.as_str(), "EsTx 1234");
         let note = app.toast.as_ref().map(|(text, _)| text.as_str());
-        assert_eq!(note, Some("Verified: this device is now trusted"));
+        assert_eq!(note, Some("This device is now verified"));
         assert!(drain(&mut commands).is_empty());
     }
 

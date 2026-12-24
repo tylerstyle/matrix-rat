@@ -43,6 +43,10 @@ pub struct VerifyState {
     pub last_key: Option<Instant>,
     /// A request came in while something was typed; its popup opens once nothing is.
     pub deferred: bool,
+    /// The verification that ended without the other device's signature on this one, which the
+    /// user was told. What still becomes of it shows in its window; without one, the status of
+    /// the device says it.
+    pub unsigned: Option<u64>,
     /// When the first news of `flow` came.
     pub came_at: Option<Instant>,
     /// When a verification of this device last reached Done. A new one of this device clears
