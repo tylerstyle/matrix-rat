@@ -114,8 +114,8 @@ pub enum Doubt {
     /// They have another identity (this one) than the one known here, and it was neither
     /// accepted nor verified since: what the app marks as changed.
     Changed(IdentityKey),
-    /// The user had verified them, and that no longer holds. The SDK sends them no keys,
-    /// whatever the user says.
+    /// The user had verified them, and that no longer holds, as either of the two has another
+    /// identity now. The SDK sends them no keys, whatever the user says.
     NoLongerVerified,
     /// The server did not say in time which identity they have now.
     Unchecked,
@@ -617,9 +617,9 @@ fn not_shared(what: &'static str, err: &matrix_sdk::Error) -> InviteFailed {
         Stopped::Either => "Could not share past messages or send the invitation",
     };
     tracing::warn!(why = %crate::logsafe::kind(err), "could not {what} with past messages");
-    let (why, instead) = if is_changed_identity(err) {
+    let (why, instead) = if is_lapsed_verification(err) {
         (
-            "this person's identity changed since you verified them".to_owned(),
+            "your verification of this person no longer counts".to_owned(),
             "Verify them again",
         )
     } else {
@@ -633,9 +633,10 @@ fn not_shared(what: &'static str, err: &matrix_sdk::Error) -> InviteFailed {
     }
 }
 
-/// Whether the keys were kept back because the invited person, whom the user had verified,
-/// has another identity now.
-fn is_changed_identity(err: &matrix_sdk::Error) -> bool {
+/// Whether the keys were kept back because the user had verified the invited person and that
+/// no longer holds: either of the two has another identity now, and the error does not say
+/// which.
+fn is_lapsed_verification(err: &matrix_sdk::Error) -> bool {
     matches!(
         err,
         matrix_sdk::Error::OlmError(olm) if matches!(
@@ -1657,8 +1658,8 @@ pub(in crate::matrix) mod tests {
         }
         assert_eq!(
             not_shared("invite", &changed).text,
-            "Not invited. Past messages could not be shared: this person's identity changed \
-             since you verified them. Verify them again, or turn sharing off."
+            "Not invited. Past messages could not be shared: your verification of this person no \
+             longer counts. Verify them again, or turn sharing off."
         );
     }
 
