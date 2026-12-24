@@ -15,7 +15,7 @@ use crate::theme::{Role, Theme};
 use crate::time::Instant;
 use crate::verify::{
     Approval, Button, Hint, PeopleRefusal, PopupKind, REPLACED_ASKED, VerifyPopup, VerifyState,
-    describe, replaced, still_checking, stuck, unconfirmed,
+    describe, replaced, still_checking, stuck, unconfirmed, unsigned,
 };
 
 const WIDTH: u16 = 66;
@@ -503,6 +503,13 @@ fn flow_body(
             rows
         }
         VerifyStage::Confirmed => vec![text(format!("Waiting for {other} to confirm…"))],
+        VerifyStage::Saving if flow.own => vec![
+            text(format!(
+                "The emoji match. Waiting for {other} to confirm this one…"
+            )),
+            Row::Blank,
+            muted("Keep the app open there until this is done."),
+        ],
         VerifyStage::Saving => vec![
             text("You both confirmed. Storing it on your server…".to_owned()),
             muted("Keep matrix-rat open until this is done."),
@@ -542,6 +549,10 @@ fn flow_body(
                 muted(detail)
             };
             vec![Row::Text(headline, Role::StatusOk), Row::Blank, detail]
+        }
+        VerifyStage::Unsigned => {
+            let (headline, detail) = unsigned(flow, buttons);
+            vec![text(headline), Row::Blank, muted(&detail)]
         }
         VerifyStage::Unconfirmed => {
             let (headline, detail) = unconfirmed(flow, buttons);
@@ -801,7 +812,12 @@ mod tests {
         insta::assert_snapshot!("verify_compare_other_device", render(&mut app, 100, 24));
         app.on_matrix(update(VerifyStage::Done));
         insta::assert_snapshot!("verify_done", render(&mut app, 100, 24));
-        // The comparison went well, but verified nothing.
+        // The comparison went well, and the other device has yet to sign this one.
+        app.on_matrix(update(VerifyStage::Saving));
+        insta::assert_snapshot!("verify_awaits_the_signature", render(&mut app, 100, 24));
+        app.on_matrix(update(VerifyStage::Unsigned));
+        insta::assert_snapshot!("verify_unsigned", render(&mut app, 100, 24));
+        // It went well, but verified nothing.
         app.on_matrix(update(VerifyStage::Unconfirmed));
         insta::assert_snapshot!("verify_unconfirmed", render(&mut app, 100, 24));
         app.on_matrix(MatrixEvent::Verification(VerifyUpdate {

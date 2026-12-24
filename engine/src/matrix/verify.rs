@@ -179,12 +179,17 @@ pub enum VerifyStage {
     },
     /// We said they match; the other side has not yet.
     Confirmed,
-    /// Both sides did; our signature on the other person is on its way to the server.
-    /// Only there it lasts: the SDK holds it in memory until it is sent.
+    /// Both sides did, and a signature is on its way. Ours on the other person, to the server:
+    /// only there it lasts, the SDK holds it in memory until it is sent. Or that of the
+    /// account's other device on this one.
     Saving,
-    /// What was to be verified is: this device knows the account's own identity for sure,
-    /// or trusts the other device or person.
+    /// What was to be verified is: this device knows the account's own identity for sure and
+    /// is signed by it, or trusts the other device or person.
     Done,
+    /// This device knows the account's identity for sure since the comparison, but the other
+    /// device has not signed it: nobody else counts it as verified. It may still do that
+    /// (it may have lost its connection just then); [`Done`](Self::Done) follows if it does.
+    Unsigned,
     /// Between two devices of the account: the comparison went well, but it did not verify
     /// what it was for. This device still does not know the account's identity for sure
     /// (the other one is not verified itself, or the identity is a new one), or it does not
@@ -198,7 +203,7 @@ impl VerifyStage {
     pub fn is_final(&self) -> bool {
         matches!(
             self,
-            Self::Done | Self::Unconfirmed | Self::Cancelled { .. }
+            Self::Done | Self::Unsigned | Self::Unconfirmed | Self::Cancelled { .. }
         )
     }
 }
@@ -216,6 +221,7 @@ impl std::fmt::Debug for VerifyStage {
             Self::Confirmed => f.write_str("Confirmed"),
             Self::Saving => f.write_str("Saving"),
             Self::Done => f.write_str("Done"),
+            Self::Unsigned => f.write_str("Unsigned"),
             Self::Unconfirmed => f.write_str("Unconfirmed"),
             Self::Cancelled { .. } => f.write_str("Cancelled"),
         }
@@ -913,7 +919,7 @@ impl Verifier {
     }
 
     /// This device was verified a moment ago, and the last verification still waits for what
-    /// its other device sends it then ([`await_own_signature`]).
+    /// its other device sends it then ([`await_signing_keys`]).
     fn keys_may_come(&self) -> bool {
         self.running
             .as_ref()
@@ -1470,37 +1476,71 @@ async fn has_signing_keys(client: &Client) -> bool {
         .is_some_and(|status| status.has_self_signing && status.has_user_signing)
 }
 
-/// After this device was verified: the other device uploads its signature for this
-/// one a moment after the verification ends, and sends the signing keys this one
-/// lacks. Look until both are there.
-///
-/// Only the signature can be fetched (`/keys/query`), and only while it is missing:
-/// the keys come by themselves, and the handler for them asks for a new status
-/// already; looking here as well costs the server nothing.
-async fn await_own_signature(client: &Client, refresh: &Notify) {
-    let mut signed = false;
+/// The account's identity has signed this device, as far as is known here.
+async fn is_signed(client: &Client) -> bool {
+    matches!(
+        client.encryption().get_own_device().await,
+        Ok(Some(device)) if device.is_cross_signed_by_owner()
+    )
+}
+
+/// How long the other device has to sign this one while the window says that it is waited
+/// for. It does that as soon as it hears that the comparison is over, which takes a second or
+/// two.
+const SIGNED_WITHIN: Duration = Duration::from_secs(12);
+
+/// Whether the account's identity signs this device in time ([`SIGNED_WITHIN`]). The server is
+/// asked again and again: the signature otherwise shows up when it next mentions a change.
+async fn signed_in_time(client: &Client) -> bool {
+    let asking = async {
+        for delay in [300, 700, 1000, 2000, 3000, 4000] {
+            rt::sleep(Duration::from_millis(delay)).await;
+            if !is_signed(client).await {
+                refresh_own_keys(client).await;
+            }
+            if is_signed(client).await {
+                return true;
+            }
+        }
+        false
+    };
+    rt::timeout(SIGNED_WITHIN, asking).await.unwrap_or(false)
+}
+
+/// Ends once the account's identity has signed this device, however late: the server is asked
+/// a few more times, and then it says so itself with a sync.
+async fn signed_at_last(client: &Client) {
+    let encryption = client.encryption();
+    let mut states = verification_states(&encryption);
+    let mut delays = [5, 10, 20, 40].into_iter();
+    while !is_signed(client).await {
+        let ask = delays.next();
+        tokio::select! {
+            Some(_) = states.next() => {}
+            () = rt::sleep(Duration::from_secs(ask.unwrap_or_default())), if ask.is_some() => {
+                refresh_own_keys(client).await;
+            }
+            else => pending().await,
+        }
+    }
+}
+
+/// After this device was verified: the other device sends it the signing keys it lacks. They
+/// come by themselves, and the handler for them asks for a new status already; looking here as
+/// well costs the server nothing.
+async fn await_signing_keys(client: &Client, refresh: &Notify) {
     for delay in [0, 1, 2, 4, 8, 16] {
         rt::sleep(Duration::from_secs(delay)).await;
-        signed = matches!(
-            client.encryption().get_own_device().await,
-            Ok(Some(device)) if device.is_cross_signed_by_owner()
-        );
-        if signed && has_signing_keys(client).await {
-            // The status shows both at once, now.
-            refresh.notify_one();
+        let there = has_signing_keys(client).await;
+        refresh.notify_one();
+        if there {
             return;
         }
-        if !signed && delay <= 8 {
-            refresh_own_keys(client).await;
-        }
-        refresh.notify_one();
     }
-    if signed {
-        // The race of matrix-sdk 0.20 (our requests for the secrets overtook our done,
-        // and the other device refused them), or the other device never sent them; the
-        // status says so, and the app offers the way out.
-        tracing::info!("this device is verified, but its signing keys did not come");
-    }
+    // The race of matrix-sdk 0.20 (our requests for the secrets overtook our done, and the
+    // other device refused them), or the other device never sent them; the status says so, and
+    // the app offers the way out.
+    tracing::info!("this device is verified, but its signing keys did not come");
 }
 
 /// `Sas::changes`, boxed: `Send` on native, as the verification's task must be, and not in
@@ -1771,16 +1811,18 @@ impl Flow {
         // verification: it is the one being verified then, too. So is one that is signed,
         // but by an identity it has not confirmed.
         self.this_device = request.is_self_verification()
-            && !(matches!(
-                client.encryption().get_own_device().await,
-                Ok(Some(device)) if device.is_cross_signed_by_owner()
-            ) && has_signing_keys(&client).await
+            && !(is_signed(&client).await
+                && has_signing_keys(&client).await
                 && own_identity_verified(&client).await == Some(true));
         while let Ended::Replaced(new) = self.follow(&client, &request, &mut answers).await {
             request = new;
         }
+        if self.last == Some(VerifyStage::Unsigned) {
+            signed_at_last(&client).await;
+            self.show(VerifyStage::Done);
+        }
         if self.this_device && self.last == Some(VerifyStage::Done) {
-            await_own_signature(&client, &self.refresh).await;
+            await_signing_keys(&client, &self.refresh).await;
         }
     }
 
@@ -2059,6 +2101,10 @@ impl Flow {
     /// (`told`: it vouched for the account's), and a device that is gone or has other keys by
     /// now. So the store is asked, for a moment: the SDK writes there just after it says that
     /// the comparison is over.
+    ///
+    /// This device is verified once the other one has signed it, too, which that does when it
+    /// hears of our end of the comparison: only then the account's other devices, and other
+    /// people, count this one as verified.
     async fn finish_own(&mut self, client: &Client, other: &DeviceId, told: bool) {
         let verified = if self.this_device {
             let known = move || async move { own_identity_verified(client).await == Some(true) };
@@ -2066,6 +2112,14 @@ impl Flow {
         } else {
             noted(move || own_device_trusted(client, other)).await
         };
+        if verified && self.this_device && !is_signed(client).await {
+            self.show(VerifyStage::Saving);
+            if !signed_in_time(client).await {
+                tracing::info!("the other device has not signed this one in time");
+                self.show(VerifyStage::Unsigned);
+                return;
+            }
+        }
         self.show(if verified {
             VerifyStage::Done
         } else {

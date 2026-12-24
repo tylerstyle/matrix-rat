@@ -81,6 +81,8 @@ struct Home {
     chat: Option<Value>,
     for_us: Vec<Value>,
     from_us: VecDeque<Value>,
+    /// The other device cannot send its signatures now: they wait here.
+    held: Option<Vec<Value>>,
 }
 
 impl Home {
@@ -126,6 +128,21 @@ impl Home {
                     known["signatures"][user][key] = signature.clone();
                 }
             }
+        }
+    }
+
+    /// The other device sends its signatures.
+    fn other_signs(&mut self, signed: Value) {
+        match &mut self.held {
+            Some(held) => held.push(signed),
+            None => self.sign(&signed),
+        }
+    }
+
+    /// It can send again, and does.
+    fn other_is_back(&mut self) {
+        for signed in self.held.take().into_iter().flatten() {
+            self.sign(&signed);
         }
     }
 
@@ -412,7 +429,7 @@ impl Pair {
                 }
                 AnyOutgoingRequest::SignatureUpload(request) => {
                     let signed = serde_json::to_value(&request.signed_keys).unwrap();
-                    self.home.lock().unwrap().sign(&signed);
+                    self.home.lock().unwrap().other_signs(signed);
                     let answer = SignaturesResponse::new();
                     self.other
                         .mark_request_as_sent(id, AnyIncomingResponse::SignatureUpload(&answer))
@@ -645,7 +662,7 @@ impl Pair {
         }
         if let Some(signature) = signature {
             let signed = serde_json::to_value(&signature.signed_keys).unwrap();
-            self.home.lock().unwrap().sign(&signed);
+            self.home.lock().unwrap().other_signs(signed);
         }
     }
 
@@ -707,6 +724,28 @@ async fn a_verified_device_verifies_this_one() {
     assert_eq!(pair.ended(), (THIS, "Done".to_owned()));
     assert_eq!(pair.in_the_end().await, DeviceTrust::Verified);
     assert!(!pair.was_replaced(), "{:?}", pair.status);
+    pair.verifier.abandon().await;
+}
+
+/// The other one said that they match, too, and went away before it had signed this one:
+/// nobody else counts this device as verified, so it does not call itself that, until the
+/// signature is there.
+#[tokio::test(flavor = "multi_thread")]
+async fn this_device_is_not_called_verified_before_the_other_one_has_signed_it() {
+    let mut pair = Pair::new(OTHER).await;
+    pair.home.lock().unwrap().held = Some(Vec::new());
+    let sas = pair.we_ask(VerifyCmd::Request).await;
+    pair.both_confirm(&sas).await;
+    assert_eq!(pair.ended(), (THIS, "Unsigned".to_owned()));
+    assert_eq!(pair.in_the_end().await, DeviceTrust::Unverified);
+    let done = |update: &VerifyUpdate| update.stage == VerifyStage::Done;
+    assert!(!pair.stages.iter().any(done), "{:?}", pair.stages);
+    assert!(!pair.home.lock().unwrap().held.as_ref().unwrap().is_empty());
+    pair.home.lock().unwrap().other_is_back();
+    pair.until("the signature", |pair| pair.stages.iter().any(done))
+        .await;
+    assert_eq!(pair.ended(), (THIS, "Done".to_owned()));
+    assert_eq!(pair.in_the_end().await, DeviceTrust::Verified);
     pair.verifier.abandon().await;
 }
 

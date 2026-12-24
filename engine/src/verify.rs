@@ -291,6 +291,28 @@ pub fn unconfirmed(flow: &VerifyUpdate, buttons: &[Button]) -> (String, String) 
     )
 }
 
+/// What to say while the other device has not signed this one after a comparison that went well
+/// ([`VerifyStage::Unsigned`]): the headline and what to do. `buttons`: the ones shown with it.
+pub fn unsigned(flow: &VerifyUpdate, buttons: &[Button]) -> (String, String) {
+    let peer = &flow.peer;
+    let way = match (
+        buttons.contains(&Button::VerifyAgain),
+        buttons.contains(&Button::RecoveryKey),
+    ) {
+        (true, true) => "verify again, or enter your recovery key.",
+        (true, false) => "verify again.",
+        (false, true) => "enter your recovery key.",
+        (false, false) => "start a verification of this session on that device.",
+    };
+    (
+        format!("Not verified yet: your device “{peer}” has not confirmed this one."),
+        format!(
+            "The emoji matched. “{peer}” may have lost its connection just then: once it is \
+             back, this can still turn into “verified” by itself. If it does not, {way}"
+        ),
+    )
+}
+
 /// The same in one line, for when the popup is closed.
 fn unconfirmed_note(flow: &VerifyUpdate) -> String {
     if flow.this_device {
@@ -312,6 +334,10 @@ pub fn end_note(flow: &VerifyUpdate) -> Option<String> {
         }
         VerifyStage::Done if flow.own => Some(format!("Verified your device “{}”", flow.peer)),
         VerifyStage::Done => Some(format!("Verified {}", flow.peer)),
+        VerifyStage::Unsigned => Some(format!(
+            "Not verified yet: “{}” has not confirmed this device",
+            flow.peer
+        )),
         VerifyStage::Unconfirmed => Some(unconfirmed_note(flow)),
         VerifyStage::Cancelled { reason } => Some(format!("Verification ended: {reason}")),
         VerifyStage::Requested
@@ -607,6 +633,7 @@ impl VerifyPopup {
                     &[B::Cancel]
                 }
                 // This device is where it was: the ways to verify it.
+                Some(VerifyStage::Unsigned) => fix_buttons(&state.security.unwrap_or_default()),
                 Some(VerifyStage::Unconfirmed)
                     if state.flow.as_ref().is_some_and(|flow| flow.this_device) =>
                 {

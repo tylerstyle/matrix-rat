@@ -713,8 +713,8 @@ mod tests {
         find(&screen, "Waiting for");
         app.on_matrix(update(1, VerifyStage::Saving));
         let screen = redraw(&mut app, &mut terminal);
-        find(&screen, "Storing it on your server");
-        find(&screen, "Keep matrix-rat open");
+        find(&screen, "confirm this one…");
+        find(&screen, "Keep the app open there");
         app.on_matrix(update(1, VerifyStage::Done));
         let screen = redraw(&mut app, &mut terminal);
         find(&screen, "verified");
@@ -739,6 +739,57 @@ mod tests {
         app.on_matrix(update(1, VerifyStage::Done));
         let screen = redraw(&mut app, &mut terminal);
         find(&screen, "Verified: this device is now trusted");
+    }
+
+    /// The emoji matched, and the other device has not signed this one: it is not verified, and
+    /// so say the popup, the status line and the note, until it has.
+    #[test]
+    fn a_device_the_other_one_has_not_signed_is_not_shown_as_verified() {
+        let (mut app, mut terminal, mut commands) = connected();
+        app.on_matrix(MatrixEvent::Security(unverified()));
+        app.on_matrix(update(1, compare()));
+        app.on_matrix(update(1, VerifyStage::Saving));
+        let good = ["✓", "now verified", "unlocks shortly", "now trusted"];
+        let screen = redraw(&mut app, &mut terminal);
+        find(&screen, "Waiting for your device");
+        for good in good {
+            assert!(!screen.contains(good), "{good}: {screen}");
+        }
+        app.on_matrix(update(1, VerifyStage::Unsigned));
+        let screen = redraw(&mut app, &mut terminal);
+        find(&screen, "Not verified yet");
+        for good in good {
+            assert!(!screen.contains(good), "{good}: {screen}");
+        }
+        assert!(app.verify.active().is_none() && app.verify.done_at.is_none());
+        // The way out is there, and leads to a new request.
+        wait_guard(&mut app);
+        app.on_event(key(KeyCode::BackTab));
+        app.on_event(key(KeyCode::BackTab));
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(drain(&mut commands), ["Verification(Request)"]);
+
+        // The signature comes late: the same window says so.
+        app.on_matrix(update(2, compare()));
+        app.on_matrix(update(2, VerifyStage::Unsigned));
+        app.on_matrix(update(2, VerifyStage::Done));
+        let screen = redraw(&mut app, &mut terminal);
+        find(&screen, "✓ This device is now verified");
+        assert!(app.verify.done_at.is_some());
+
+        // Closed before that, notes say the same.
+        let note = |app: &App| app.toast.as_ref().map(|(text, _)| text.clone());
+        app.modal = None;
+        app.on_matrix(update(3, VerifyStage::Unsigned));
+        assert_eq!(
+            note(&app).as_deref(),
+            Some("Not verified yet: “Phone (ABCDEFGH)” has not confirmed this device")
+        );
+        app.on_matrix(update(3, VerifyStage::Done));
+        assert_eq!(
+            note(&app).as_deref(),
+            Some("Verified: this device is now trusted")
+        );
     }
 
     /// The comparison went well, but the other device is not verified itself (or the
