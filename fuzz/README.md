@@ -93,11 +93,12 @@ The same bytes are always the same run: the app goes by a clock of the run's own
 programs, keeps its things in memory, and what it asks of the machine is dropped. After
 every event the rules are checked (every click target is on the screen and in its window, what
 has the focus can be seen, a window shows its way out, `Esc` leads home, a button that asks to
-be pressed again stays where it is, the palette opens). What does not hold yet is in the
-table `KNOWN` there, each with its shortest input: the rule is off for exactly that, and a
-test fails when an entry holds after all, so that it is taken out. A rule that is broken
-and not fixed at once goes into that table; a panic of the app goes into `OPEN`, as with
-the other targets. The steps of a case:
+be pressed again stays where it is and its question can be read, a new recovery key is whole
+or says that it is cut, the palette opens). What does not hold yet is in the table `KNOWN`
+there, each with its shortest input: the rule is off for exactly that, and a test fails when
+an entry holds after all, so that it is taken out. A rule that is broken and not fixed at once
+goes into that table; a panic of the app goes into `OPEN`, as with the other targets. The
+steps of a case:
 
 ```sh
 STEPS=1 RUN="$(od -An -v -tx1 fuzz/regressions/app_events/<file>)" \

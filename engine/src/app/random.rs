@@ -24,6 +24,10 @@
 //! 7. A button that asks to be pressed again stays under the pointer that pressed it.
 //! 8. A window with a list shows a row of it: its buttons are for the selected one.
 //! 9. The palette opens from the main view and from the find bar.
+//! 10. While a button waits to be pressed again, the words that say so can be read whole.
+//! 11. A new recovery key can be read whole where its window has the rows for it and for a
+//!     button (two, where they do not fit beside each other); in a lower one it says that it
+//!     is cut.
 //!
 //! `STEPS=1` in the environment prints each step of a run as it is taken, and the frame in
 //! which a rule was broken or the last one, for a case the fuzzer found. All of it is the demo's and this
@@ -61,6 +65,7 @@ use crate::model::demo_rooms;
 use crate::people::OwnProfilePopup;
 use crate::platform::Platform;
 use crate::qr_login::Step;
+use crate::recovery::SaveForm;
 use crate::storage::MemStorage;
 use crate::theme::{DEFAULT_THEME, Theme};
 use crate::time::given::GivenClock;
@@ -181,6 +186,8 @@ pub(crate) enum Rule {
     AskedAgainInPlace,
     ListShown,
     PaletteOpens,
+    QuestionShown,
+    KeyShown,
 }
 
 /// A rule that did not hold.
@@ -243,7 +250,7 @@ impl Known {
 
 #[rustfmt::skip]
 const KNOWN: &[Known] = &{
-    use Rule::{FocusShown, InsideTheWindow, OnTheScreen};
+    use Rule::{FocusShown, InsideTheWindow, OnTheScreen, QuestionShown};
     [
         // What has the focus has no room in narrow windows.
         Known::new(FocusShown, "Settings", "the field ", (32, 0), "e8009a000a5d2b"),
@@ -256,6 +263,9 @@ const KNOWN: &[Known] = &{
         Known::new(FocusShown, "RoomInfo EncryptConfirm", "Do(Manage(SettingSlot(", (36, 0), "f2004600000000"),
         Known::new(FocusShown, "RoomInfo Picture", "Do(Manage(SettingSlot(", (28, 0), "cd00be00050000"),
         Known::new(FocusShown, "RoomInfo Permissions", "Do(Manage(SettingSlot(", (28, 0), "5900b200000000"),
+        // The end of a question is cut that has one line and is wider than the window.
+        Known::new(QuestionShown, "Keywords", "Del again removes", (35, 0), "b8000a00"),
+        Known::new(QuestionShown, "RoomInfo Addresses", "Del or click again", (36, 0), "cf000a00"),
         // The label in front of a field reaches past the window it is in.
         Known::new(OnTheScreen, "Settings", "InputLabel(", (30, 0), "e80022000ac803"),
         Known::new(InsideTheWindow, "Settings", "InputLabel(", (30, 0), "7b0016000a7200"),
@@ -292,6 +302,8 @@ pub(crate) fn check(data: &[u8]) {
         Rule::AskedAgainInPlace => panic!("a button moved as it asked again: {at}"),
         Rule::ListShown => panic!("a window shows no row of its list: {at}"),
         Rule::PaletteOpens => panic!("the palette did not open: {at}"),
+        Rule::QuestionShown => panic!("a question is open and cannot be read: {at}"),
+        Rule::KeyShown => panic!("a recovery key is cut: {at}"),
     }
 }
 
@@ -385,6 +397,13 @@ impl<'a> Run<'a> {
             let (handle, commands) = MatrixHandle::for_test();
             run.app.is_demo = false;
             run.app.matrix = Some(handle);
+            // Whose account it is; the settings show it below its label where it is long.
+            let account = if kind & 16 == 0 {
+                "@alice:example.org"
+            } else {
+                "@alice.of.the.long.name:matrix.example.org"
+            };
+            run.app.user_id = Some(account.to_owned());
             run.commands = Some(commands);
         }
         run.fit_key_bar();
@@ -947,7 +966,62 @@ impl<'a> Run<'a> {
             let at = format!("the window at {window:?}");
             self.broken(Rule::ListShown, "a row".to_owned(), at)?;
         }
-        Ok(())
+        let frame = targets[frame].0;
+        if let Some(words) = ui::question_words(&self.app)
+            && !self.text_in(frame).contains(&words)
+        {
+            let at = format!("the window at {frame:?}");
+            self.broken(Rule::QuestionShown, words, at)?;
+        }
+        self.key_rule(frame)
+    }
+
+    /// What stands in the window `frame`, line after line, without its lines and signs.
+    fn text_in(&self, frame: Rect) -> String {
+        let buffer = self.terminal.backend().buffer();
+        let mut text = String::new();
+        for y in frame.top()..frame.bottom() {
+            let cells = (frame.left()..frame.right()).filter_map(|x| buffer.cell((x, y)));
+            text.extend(cells.map(ratatui::buffer::Cell::symbol));
+            text.push(' ');
+        }
+        let words = text
+            .split([' ', '│', '▲', '▼'])
+            .filter(|word| !word.is_empty());
+        words.collect::<Vec<_>>().join(" ")
+    }
+
+    /// The rule for a new recovery key, in its window `frame`.
+    fn key_rule(&self, frame: Rect) -> Result<(), Broken> {
+        let Some(Modal::Keys(popup)) = &self.app.modal else {
+            return Ok(());
+        };
+        let KeysStage::Key(shown) = &popup.stage else {
+            return Ok(());
+        };
+        let text = self.text_in(frame);
+        let key = shown.key().as_str();
+        if text.contains(key) {
+            return Ok(());
+        }
+        // The window's border and margin, and those of the key.
+        let width = usize::from(frame.width).saturating_sub(4 + 2);
+        let parts = crate::recovery::key_rows(key, width);
+        let rows = usize::from(frame.height).saturating_sub(2);
+        // The button with the focus and the way out may stand below each other.
+        let on = |id: HitId| matches!(id, HitId::Do(Action::Devices(_)));
+        let buttons = self.app.hits.entries().iter().filter(|(_, id)| on(*id));
+        let mut buttons: Vec<u16> = buttons.map(|(rect, _)| rect.y).collect();
+        buttons.dedup();
+        let least = parts.len() + buttons.len().clamp(1, 2);
+        // What stands there of it, up to the sign that it goes on.
+        let start = key.split(' ').next().unwrap_or(key);
+        let cut = text.find(start).and_then(|at| text[at..].split_once('…'));
+        if rows < least && cut.is_some_and(|(part, _)| key.starts_with(part)) {
+            return Ok(());
+        }
+        let at = format!("the window at {frame:?}");
+        self.broken(Rule::KeyShown, "the key".to_owned(), at)
     }
 
     fn focus_rule(&self, targets: &[(Rect, HitId)]) -> Result<(), Broken> {
@@ -1336,7 +1410,15 @@ fn focused_button(app: &App) -> Option<HitId> {
                 }
             }
             KeysStage::SetUp(form) => form.focused().map(devices),
-            KeysStage::Key(shown) => shown.save.is_none().then(|| devices(shown.focused())),
+            KeysStage::Key(shown) => match &shown.save {
+                None => Some(devices(shown.focused())),
+                Some(save) if save.request.is_some() => None,
+                Some(save) => match save.focus {
+                    SaveForm::CONFIRM => Some(devices(DevicesClick::Confirm)),
+                    SaveForm::CANCEL => Some(devices(DevicesClick::Cancel)),
+                    _ => None,
+                },
+            },
             KeysStage::Catch(form) => form.focused().map(devices),
         },
         Modal::PollForm(form) => Some(HitId::PollFormSlot(form.focus)),
@@ -1557,6 +1639,10 @@ mod tests {
         ]),
         ("the reason of a ban, a role", &[
             "c50104000a7504", "84000300", "1f010200", "8d000300",
+        ]),
+        ("a question or a recovery key that could not be read", &[
+            "b2010200", "af000000170200", "001e2c62003f490ad490", "b8000000",
+            "cf1e17000a0103", "cf18ac000a0203", "000f0202050f030001000a0100",
         ]),
         ("a new room, a room's preview", &[
             "65010200000100", "65010300120303000306", "7f0102000a14000a1c00",
