@@ -2252,7 +2252,16 @@ fn every_popup_draws_non_empty_at_smallest_phone_sizes() {
     );
 }
 
-const SWEEP_SIZES: [(u16, u16); 6] = [(36, 23), (41, 23), (41, 12), (41, 8), (100, 8), (80, 24)];
+const SWEEP_SIZES: [(u16, u16); 8] = [
+    (36, 23),
+    (41, 23),
+    (41, 12),
+    (41, 8),
+    (100, 8),
+    (80, 24),
+    (36, 14),
+    (36, 11),
+];
 
 fn full_room_details_for_sweep() -> crate::matrix::RoomDetails {
     use crate::matrix::{
@@ -2964,66 +2973,26 @@ fn sweep_popup_geometry_issues(
     issues
 }
 
-/// Pre-existing 1.9.0 blank-interior findings: `draw_addresses_subview` and
-/// `draw_permissions_subview` return an empty popup frame when `info.details` is `None`.
-/// Remove entries here once 1.9.1 renders `"Loading…"`.
-const KNOWN_1_9_1_BLANK_INTERIOR_FIXTURES: &[&str] = &[
-    "room info addresses confirm delete",
-    "extra: room info permissions no details",
-];
-
 #[test]
 fn popup_geometry_hitmap_and_overlap_sweep() {
     let mut all_fixtures = fixtures();
     all_fixtures.extend(extra_sweep_fixtures());
     let mut unexpected = Vec::new();
-    let mut seen_known = BTreeSet::new();
     let mut checked = 0usize;
     for platform in [Platform::Browser, Platform::Terminal] {
         for (w, h) in SWEEP_SIZES {
             for fixture in &all_fixtures {
                 checked += 1;
-                for issue in sweep_popup_geometry_issues(fixture, platform, w, h) {
-                    if issue.contains("has blank interior")
-                        && KNOWN_1_9_1_BLANK_INTERIOR_FIXTURES.contains(&fixture.name)
-                    {
-                        seen_known.insert((fixture.name, platform.is_browser(), w, h));
-                    } else {
-                        unexpected.push(issue);
-                    }
-                }
-            }
-        }
-    }
-    let mut missing_known = Vec::new();
-    for &name in KNOWN_1_9_1_BLANK_INTERIOR_FIXTURES {
-        for platform in [Platform::Browser, Platform::Terminal] {
-            for (w, h) in SWEEP_SIZES {
-                if !seen_known.contains(&(name, platform.is_browser(), w, h)) {
-                    missing_known.push(format!("{name} ({platform:?} {w}x{h})"));
-                }
+                unexpected.extend(sweep_popup_geometry_issues(fixture, platform, w, h));
             }
         }
     }
     assert!(
-        unexpected.is_empty() && missing_known.is_empty(),
-        "popup geometry sweep checked {checked} combinations:\nunexpected ({}):\n{}\nfixed known (remove from KNOWN_1_9_1_BLANK_INTERIOR_FIXTURES) ({}):\n{}",
-        unexpected.len(),
-        unexpected.join("\n"),
-        missing_known.len(),
-        missing_known.join("\n")
+        unexpected.is_empty(),
+        "popup geometry sweep checked {checked} combinations:\n{}",
+        unexpected.join("\n")
     );
 }
-
-/// Pre-existing 1.9.0 finding: `RoomInfo` main view reports `text_focus = Some("Filter")`
-/// while `Members filter` is absent (`details == None`) or scrolled below the 12-row phone
-/// popup.
-const KNOWN_1_9_1_OFFSCREEN_INFO_FILTER: &[(&str, u16, u16, usize)] = &[
-    ("room info main", 36, 23, 13),
-    ("room info main", 41, 23, 13),
-    ("extra: room info populated", 36, 23, 10),
-    ("extra: room info populated", 41, 23, 10),
-];
 
 #[test]
 fn key_interactive_popups_keep_controls_visible_on_narrow_phones() {
@@ -3072,8 +3041,6 @@ fn key_interactive_popups_keep_controls_visible_on_narrow_phones() {
     let mut all_fixtures = fixtures();
     all_fixtures.extend(extra_sweep_fixtures());
     let mut unexpected = Vec::new();
-    let mut offscreen_counts: std::collections::BTreeMap<(&str, u16, u16), usize> =
-        std::collections::BTreeMap::new();
 
     for (w, h) in [(36u16, 23u16), (41, 23)] {
         for name in target_names {
@@ -3112,18 +3079,10 @@ fn key_interactive_popups_keep_controls_visible_on_narrow_phones() {
             if let Some(focus) = app.text_focus()
                 && !controls.iter().any(|(_, id)| matches!(id, HitId::Input(_)))
             {
-                if focus.label() == "Filter"
-                    && KNOWN_1_9_1_OFFSCREEN_INFO_FILTER
-                        .iter()
-                        .any(|&(n, kw, kh, _)| n == name && kw == w && kh == h)
-                {
-                    *offscreen_counts.entry((name, w, h)).or_default() += 1;
-                } else {
-                    unexpected.push(format!(
-                        "{name} ({w}x{h}): text_focus {:?} is Some but no HitId::Input rendered in popup",
-                        focus.label()
-                    ));
-                }
+                unexpected.push(format!(
+                    "{name} ({w}x{h}): text_focus {:?} is Some but no HitId::Input rendered in popup",
+                    focus.label()
+                ));
             }
             // Step Tab up to 12 times and ensure any focused text input stays visible inside pop.
             for step in 0..12 {
@@ -3157,80 +3116,21 @@ fn key_interactive_popups_keep_controls_visible_on_narrow_phones() {
                             }
                     });
                     if !has_input {
-                        if focus.label() == "Filter"
-                            && KNOWN_1_9_1_OFFSCREEN_INFO_FILTER
-                                .iter()
-                                .any(|&(n, kw, kh, _)| n == name && kw == w && kh == h)
-                        {
-                            *offscreen_counts.entry((name, w, h)).or_default() += 1;
-                        } else {
-                            unexpected.push(format!(
-                                "{name} ({w}x{h}) tab {step}: text_focus {:?} is Some but no Input inside {pop:?}",
-                                focus.label()
-                            ));
-                        }
+                        unexpected.push(format!(
+                            "{name} ({w}x{h}) tab {step}: text_focus {:?} is Some but no Input inside {pop:?}",
+                            focus.label()
+                        ));
                     }
                 }
             }
         }
     }
-    let mut known_mismatch = Vec::new();
-    for &(name, w, h, want) in KNOWN_1_9_1_OFFSCREEN_INFO_FILTER {
-        let got = offscreen_counts.get(&(name, w, h)).copied().unwrap_or(0);
-        if got != want {
-            known_mismatch.push(format!(
-                "{name} ({w}x{h}): expected {want} off-screen Filter reports, got {got}"
-            ));
-        }
-    }
     assert!(
-        unexpected.is_empty() && known_mismatch.is_empty(),
-        "narrow-phone interactive popup check:\nunexpected ({}):\n{}\nknown count mismatch (update KNOWN_1_9_1_OFFSCREEN_INFO_FILTER) ({}):\n{}",
-        unexpected.len(),
-        unexpected.join("\n"),
-        known_mismatch.len(),
-        known_mismatch.join("\n")
+        unexpected.is_empty(),
+        "narrow-phone interactive popup check:\n{}",
+        unexpected.join("\n")
     );
 }
-
-/// Pre-existing 1.9.0 button clipping/drop/overwrite findings (`PollVote` compact status
-/// row overwrite, `Verify` non-wrapping buttons, `Login` browser reauth non-wrapping
-/// buttons). Each entry must still reproduce; remove entries here as 1.9.1 fixes them.
-const KNOWN_1_9_1_BUTTON_ISSUES: &[&str] = &[
-    // F1: PollVote compact status row overwrites Vote and Cancel buttons.
-    "poll vote (Browser 41x12): PollVote button \"Vote\" overwritten/clipped",
-    "poll vote (Browser 41x12): PollVote button \"Cancel\" overwritten/clipped",
-    "poll vote (Browser 41x8): PollVote button \"Vote\" overwritten/clipped",
-    "poll vote (Browser 41x8): PollVote button \"Cancel\" overwritten/clipped",
-    "poll vote (Browser 100x8): PollVote button \"Vote\" overwritten/clipped",
-    "poll vote (Browser 100x8): PollVote button \"Cancel\" overwritten/clipped",
-    "poll vote (Terminal 41x8): PollVote button \"Vote\" overwritten/clipped",
-    "poll vote (Terminal 41x8): PollVote button \"Cancel\" overwritten/clipped",
-    "poll vote (Terminal 100x8): PollVote button \"Vote\" overwritten/clipped",
-    "poll vote (Terminal 100x8): PollVote button \"Cancel\" overwritten/clipped",
-    // F2: Verify fix_buttons do not wrap (RecoveryKey truncated, Close dropped).
-    "extra: verify keys missing (Browser 36x23): truncated Verify button RecoveryKey",
-    "extra: verify keys missing (Browser 36x23): missing Verify button Close",
-    "extra: verify keys missing (Browser 41x23): truncated Verify button RecoveryKey",
-    "extra: verify keys missing (Browser 41x23): missing Verify button Close",
-    "extra: verify keys missing (Browser 41x12): truncated Verify button RecoveryKey",
-    "extra: verify keys missing (Browser 41x12): missing Verify button Close",
-    "extra: verify keys missing (Browser 41x8): truncated Verify button RecoveryKey",
-    "extra: verify keys missing (Browser 41x8): missing Verify button Close",
-    "extra: verify keys missing (Terminal 36x23): truncated Verify button RecoveryKey",
-    "extra: verify keys missing (Terminal 36x23): missing Verify button Close",
-    "extra: verify keys missing (Terminal 41x23): truncated Verify button RecoveryKey",
-    "extra: verify keys missing (Terminal 41x23): missing Verify button Close",
-    "extra: verify keys missing (Terminal 41x12): truncated Verify button RecoveryKey",
-    "extra: verify keys missing (Terminal 41x12): missing Verify button Close",
-    "extra: verify keys missing (Terminal 41x8): truncated Verify button RecoveryKey",
-    "extra: verify keys missing (Terminal 41x8): missing Verify button Close",
-    // F3: Verify compare flow does not wrap ("They don't match" truncated at 36 cols).
-    "verify compare flow (Terminal 36x23): truncated Verify button Mismatch",
-    // F4: Login browser reauth does not wrap ("Log out" truncated at 36 cols).
-    "extra: login reauth browser (Browser 36x23): truncated Login button",
-    "extra: login reauth browser (Terminal 36x23): truncated Login button",
-];
 
 #[test]
 fn popup_buttons_fit_without_truncation_or_drop_at_phone_sizes() {
@@ -3387,29 +3287,9 @@ fn popup_buttons_fit_without_truncation_or_drop_at_phone_sizes() {
             }
         }
     }
-    let mut unexpected = Vec::new();
-    let mut seen_known: BTreeSet<&str> = BTreeSet::new();
-    for issue in issues {
-        if let Some(&key) = KNOWN_1_9_1_BUTTON_ISSUES
-            .iter()
-            .find(|&&k| issue.starts_with(k))
-        {
-            seen_known.insert(key);
-        } else {
-            unexpected.push(issue);
-        }
-    }
-    let missing_known: Vec<&str> = KNOWN_1_9_1_BUTTON_ISSUES
-        .iter()
-        .copied()
-        .filter(|k| !seen_known.contains(k))
-        .collect();
     assert!(
-        unexpected.is_empty() && missing_known.is_empty(),
-        "button truncation/drop check:\nunexpected ({}):\n{}\nfixed known (remove from KNOWN_1_9_1_BUTTON_ISSUES) ({}):\n{}",
-        unexpected.len(),
-        unexpected.join("\n"),
-        missing_known.len(),
-        missing_known.join("\n")
+        issues.is_empty(),
+        "button truncation/drop check:\n{}",
+        issues.join("\n")
     );
 }
