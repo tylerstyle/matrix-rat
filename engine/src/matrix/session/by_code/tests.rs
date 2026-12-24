@@ -751,6 +751,29 @@ async fn the_token_of_a_login_elsewhere_is_not_sent_to_this_machine() {
     }
 }
 
+/// A login typed with `http://` ends over it as well; no other does, and none on this
+/// machine that did not begin here.
+#[test]
+fn a_token_goes_over_plain_http_only_where_its_login_did() {
+    let (elsewhere, here) = ("http://matrix.example.org", "http://localhost:6167");
+    let secure = "https://matrix.example.org";
+    let account = "http://account.example.org/revoke";
+    for (start, plain_http, at, told) in [
+        (elsewhere, true, account, true),
+        (elsewhere, true, "https://account.example.org/revoke", true),
+        (elsewhere, true, "http://127.0.0.1:8080/revoke", false),
+        (elsewhere, true, "http://localhost/revoke", false),
+        (elsewhere, true, "https://127.0.0.1/revoke", false),
+        (elsewhere, false, account, false),
+        (secure, false, account, false),
+        (secure, false, "https://account.example.org/revoke", true),
+        (here, true, "http://127.0.0.1:8080/revoke", true),
+    ] {
+        let (start, at) = (Url::parse(start).unwrap(), Url::parse(at).unwrap());
+        assert_eq!(may_be_told(&start, plain_http, &at), told, "{start} {at}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_token_is_sent_only_to_the_address_the_server_named() {
     let (server, state) = server().await;

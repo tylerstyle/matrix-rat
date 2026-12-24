@@ -26,14 +26,14 @@ pub use super::auth::{
     ActiveSession, Blocked, Hold, ReauthDecision, ReauthKind, ReauthOutcome, ReauthTarget,
     RestoreOutcome, verify_reauth_identity,
 };
-use super::auth::{format, other_account, same_account};
+use super::auth::{format, other_account, renews, same_account};
 use super::crypto_handle::CryptoHandle;
 use super::keyring::{
     KeyringBackend, KeyringKey, PassphraseFileStore, ResolvePassphraseError, SecretServiceKeyring,
     SecretStoreMode, prepare_passphrase_for_save, resolve_passphrase, write_and_verify_keyring,
 };
-use super::saving::{LOGOUT_MOST, Saving, session_of};
-use super::{Left, MatrixEvent, WorkerOptions};
+use super::saving::{LOGOUT_MOST, NotKept, Saving, session_of};
+use super::{MatrixEvent, WorkerOptions};
 use crate::paths::Paths;
 
 pub(super) mod by_code;
@@ -2602,20 +2602,25 @@ async fn run_oauth_login(
     Ok(())
 }
 
-/// Logs the login by the browser of `client` out again: what is left of its device, `None`
+/// Logs the login by the browser of `client` out again: what became of it, `None`
 /// where there is none to log out. `renewed` is the user and the device of a login again:
 /// that device stays, as with a password ([`Saving::ask`]); so does one whose user the
 /// server did not get to say, for it was asked to be that device.
-async fn undo_browser_login(client: Client, renewed: Option<(String, String)>) -> Option<Left> {
-    let stays = match (&renewed, session_of(&client)) {
-        (Some(renewed), Some(session)) => session == *renewed,
+async fn undo_browser_login(client: Client, renewed: Option<(String, String)>) -> Option<NotKept> {
+    let session = session_of(&client);
+    let stays = match (&renewed, &session) {
+        (Some((of, old)), Some((user, device))) => renews((of, old), (user, device)),
         (Some(_), None) => true,
         (None, _) => false,
     };
     if stays {
         return None;
     }
-    by_code::end_browser_login(&client, LOGOUT_MOST).await
+    let left = by_code::end_browser_login(&client, LOGOUT_MOST).await?;
+    Some(NotKept {
+        left,
+        account: session.map(|(user, _)| user),
+    })
 }
 
 /// OAuth 2.0 login: the user approves in a browser, which then redirects to a

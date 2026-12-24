@@ -230,13 +230,14 @@ You need an existing Matrix account; matrix-rat does not register new ones.
 3. **Chat:** pick a room with the mouse or `Ctrl-K`, type, press `Enter`.
 
 `Esc` stops a login with a password or by the browser. Once matrix-rat has begun to save it,
-it is too late for that: the login is finished, and the login screen says so. Closing the app
-at that moment waits for it as well, a few seconds at most.
+or to log one out again that failed, it is too late for that, and the login screen says so.
+Closing the app at that moment waits for it as well, a few seconds at most.
 
-A login that cannot be saved (the disk is full, or the keyring refuses) does not stay on your
-account: matrix-rat logs it out again and says so. Where that could not be done, it says that
-the login may be left in your account's list of devices, where you can sign it out from
-another device.
+A new login that cannot be saved (the disk is full, or the keyring refuses) does not stay on
+your account: matrix-rat logs it out again and says so. Where that could not be done, it names
+the account whose list of devices may still have it, where you can sign it out. An expired
+session that you log in again keeps its device, also when that cannot be saved: signing it out
+would lose its keys. Try again then.
 
 An expired session is logged in again as the account it belongs to. If you come back as
 another one (your browser may still be signed in there), matrix-rat says so, logs that login

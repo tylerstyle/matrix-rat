@@ -12103,7 +12103,10 @@ mod tests {
 
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         redraw(&mut app, &mut terminal);
-        find(&terminal, "It is too late to stop");
+        find(
+            &terminal,
+            "This login cannot be stopped any more; it is over in",
+        );
         assert!(!screen_text(&terminal).contains("Esc cancel"));
         // No key and no button does anything until it is done.
         assert!(!app.has_dismissible_overlay());
@@ -12115,7 +12118,14 @@ mod tests {
         app.perform(Action::LoginQr);
         assert!(names_sent(&mut commands).is_empty());
         redraw(&mut app, &mut terminal);
-        find(&terminal, "It is too late to stop");
+        find(
+            &terminal,
+            "This login cannot be stopped any more; it is over in",
+        );
+        let mut phone = Terminal::new(TestBackend::new(36, 23)).unwrap();
+        redraw(&mut app, &mut phone);
+        find(&phone, "This login cannot be stopped");
+        find(&phone, "any more; it is over in a");
 
         app.on_matrix(MatrixEvent::LoggedIn {
             user_id: "@alice:example.org".into(),

@@ -28,6 +28,7 @@ use crate::matrix::auth::{https_or_loopback, names_this_machine};
 use crate::matrix::grant::{CodeData, PATIENCE};
 use crate::matrix::qr_login::{Left, QrLoginEnd, QrLoginStep};
 use crate::matrix::requests::STEP;
+use crate::matrix::saving::LOGOUT_CLOSING;
 use crate::rt;
 
 /// Whether the login goes on, as the worker says.
@@ -64,7 +65,7 @@ impl Default for Times {
             patience: PATIENCE,
             keys: Duration::from_secs(2 * 60),
             log_out: Duration::from_secs(10),
-            log_out_closing: Duration::from_millis(1500),
+            log_out_closing: LOGOUT_CLOSING,
             rename: Duration::from_secs(5),
         }
     }
@@ -232,6 +233,14 @@ async fn room_for_it(paths: &Paths) -> std::result::Result<(), QrLoginEnd> {
 /// server on this machine.
 fn may_go_on(start: &Url, now: &Url) -> bool {
     https_or_loopback(now) && (names_this_machine(start) || !names_this_machine(now))
+}
+
+/// Whether the token of a login that began at `start` may be sent to `at`, where the
+/// server says a login ends: by the same rule as for the login itself, so a server
+/// elsewhere does not get one sent to this machine. Where the user typed `http://`
+/// (`plain_http`), the login went over it, and its end may, too.
+fn may_be_told(start: &Url, plain_http: bool, at: &Url) -> bool {
+    may_go_on(start, at) || (plain_http && at.scheme() == "http" && !names_this_machine(at))
 }
 
 /// What sends the requests of a login by code. The SDK takes the homeserver the other
@@ -612,13 +621,8 @@ impl WayOut {
     /// a server on this machine is reached, and once: a login that waited for people has
     /// asked often, and "too many requests" is not the end here.
     async fn log_out(&self, out_of_time: impl Future<Output = ()>) -> bool {
-        // By the same rule as for the login itself: a server elsewhere does not get a
-        // token sent to this machine.
-        let may_be_told = |at: &&Url| {
-            may_go_on(&self.start, at)
-                || (self.plain_http && at.scheme() == "http" && !names_this_machine(at))
-        };
-        let Some(at) = self.at.as_ref().filter(may_be_told) else {
+        let told = |at: &&Url| may_be_told(&self.start, self.plain_http, at);
+        let Some(at) = self.at.as_ref().filter(told) else {
             tracing::warn!("no address to log out a device whose login was not completed");
             return false;
         };

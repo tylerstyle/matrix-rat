@@ -203,7 +203,7 @@ async fn logged_out_when_not_saved(renewed: Option<(&str, &str)>) -> bool {
     saving.ask(&client, renewed, login.send()).await.unwrap();
     assert!(!was_asked(&server, "logout"), "logged out while under way");
     drop(saving);
-    if renewed == Some((fake::ME, "NEW")) {
+    if renewed.is_some_and(|(user, device)| device == "NEW" && user != "@bob:localhost") {
         // Long enough for the others.
         tokio::time::sleep(Duration::from_millis(500)).await;
     } else {
@@ -219,6 +219,7 @@ async fn a_session_not_saved_is_logged_out_but_never_the_device_that_is_renewed(
     assert!(logged_out_when_not_saved(Some(("@bob:localhost", "NEW"))).await);
     // Logging this one out would delete the device, and its keys with it.
     assert!(!logged_out_when_not_saved(Some((fake::ME, "NEW"))).await);
+    assert!(!logged_out_when_not_saved(Some(("@ALICE:localhost", "NEW"))).await);
 }
 
 #[tokio::test(flavor = "multi_thread")]

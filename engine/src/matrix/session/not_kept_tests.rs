@@ -11,16 +11,31 @@ use super::https_tests::{LOGIN, TOKEN, WHOAMI, approve_page, asked, with_browser
 use super::stop_tests::{LONG, beside, files, remove, worker};
 use super::tests::{end, temp_paths};
 use super::*;
+use crate::matrix::auth::{other_account_without_session, shown_account};
 use crate::matrix::saving::Through;
 use crate::matrix::spaces::fake::{self, Reply, Request};
-use crate::matrix::{LoginNext, MatrixCmd, MatrixEventRx, Secret};
+use crate::matrix::{Left, LoginNext, MatrixCmd, MatrixEventRx, Secret};
 
 const LOGOUT: &str = "/_matrix/client/v3/logout";
 const REVOKE: &str = "/oauth/revoke";
 const BOB: &str = "@bob:localhost";
 const LOGGED_OUT: &str = " The login was not kept: its new session was logged out again.";
-const LEFT: &str = " The login was not kept, and its new session could not be logged out again: it \
-     may be left in your account's list of devices. Sign it out from another device.";
+
+/// Said of a session of `account` that could not be logged out.
+fn left(account: &str) -> String {
+    format!(
+        " The login was not kept, but its new session may be left in the list of devices of \
+         {account}: sign it out there."
+    )
+}
+
+fn then(keeps: bool, account: &str) -> String {
+    if keeps {
+        left(account)
+    } else {
+        LOGGED_OUT.to_owned()
+    }
+}
 
 /// What the server does with a login by password and with one by the browser.
 #[derive(Default)]
@@ -33,7 +48,7 @@ struct Does {
     keeps: AtomicBool,
     /// It does not say who logged in by the browser.
     silent: AtomicBool,
-    /// Its tokens take a moment.
+    /// Its answer to a login takes a moment.
     slow: AtomicBool,
 }
 
@@ -45,6 +60,13 @@ impl Does {
             let body = json!({ "errcode": "M_FORBIDDEN", "error": "x" });
             Reply::Status(403, body.to_string())
         };
+        let in_time = |session| {
+            if on(&self.slow) {
+                Reply::Late(session)
+            } else {
+                Reply::Json(session)
+            }
+        };
         match request.path.as_str() {
             LOGIN => {
                 let asked: serde_json::Value = serde_json::from_str(&request.body).unwrap();
@@ -54,7 +76,7 @@ impl Does {
                     "access_token": "token",
                     "device_id": device.or(asked["device_id"].as_str()).unwrap_or("NEW"),
                 });
-                Some(Reply::Json(session.to_string()))
+                Some(in_time(session.to_string()))
             }
             TOKEN => {
                 let tokens = json!({
@@ -63,12 +85,7 @@ impl Does {
                     "token_type": "Bearer",
                     "expires_in": 300,
                 });
-                let tokens = tokens.to_string();
-                Some(if on(&self.slow) {
-                    Reply::Late(tokens)
-                } else {
-                    Reply::Json(tokens)
-                })
+                Some(in_time(tokens.to_string()))
             }
             WHOAMI if on(&self.silent) => Some(refused()),
             WHOAMI => Some(Reply::Json(json!({ "user_id": user }).to_string())),
@@ -206,7 +223,7 @@ async fn a_login_that_cannot_be_saved_is_logged_out_again_and_the_user_is_told()
                 panic!("it was saved");
             };
             assert!(said.starts_with("could not write "), "{said}");
-            let then = if keeps { LEFT } else { LOGGED_OUT };
+            let then = then(keeps, fake::ME);
             assert!(said.ends_with(&format!(").{then}")), "{said}");
             logged_out_once(kind, &server);
             remove(&paths);
@@ -256,7 +273,9 @@ async fn a_login_again_as_another_account_is_refused_and_changes_nothing() {
             let Err(said) = ends(&paths, Some(waits.clone()), again(kind)).await else {
                 panic!("another account took the profile");
             };
-            let then = if keeps { LEFT } else { LOGGED_OUT };
+            // The list of devices is the other account's: in the profile's own one, the
+            // device of that name is the one whose keys are here.
+            let then = then(keeps, BOB);
             let why = "You logged in as @bob:localhost, but this session is \
                  @alice:localhost's. Log in as that account (if your browser picks the \
                  other, sign out there first), or choose \"Log out\" to use another one.";
@@ -276,6 +295,25 @@ async fn a_login_again_as_another_account_is_refused_and_changes_nothing() {
             logged_out_once(kind, &server);
             remove(&paths);
         }
+    }
+}
+
+/// The account as another server program may spell it: it is not taken for the same one,
+/// but the device of that name may well be the one whose keys are here.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_again_under_another_spelling_never_logs_its_own_device_out() {
+    for kind in KINDS {
+        let (server, does) = server().await;
+        let (paths, waits) = profile("other-spelling", kind, &server, &does).await;
+        *does.user.lock().unwrap() = Some("@Alice:localhost");
+        let Err(said) = ends(&paths, Some(waits), again(kind)).await else {
+            panic!("another account took the profile");
+        };
+        assert!(said.starts_with("You logged in as @Alice:"), "{said}");
+        assert!(!said.contains("not kept"), "{said}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        not_logged_out(&server);
+        remove(&paths);
     }
 }
 
@@ -318,6 +356,16 @@ async fn a_browser_login_nobody_confirms_is_logged_out_unless_it_may_be_the_old_
     assert!(said.starts_with("login was refused: "), "{said}");
     assert!(said.ends_with(LOGGED_OUT), "{said}");
     logged_out_once(kind, &server);
+
+    // Nor is it known whose list of devices it may be left in.
+    does.keeps.store(true, Ordering::SeqCst);
+    let Err(said) = ends(&paths, None, login(kind, &server)).await else {
+        panic!("nobody said who logged in");
+    };
+    assert!(
+        said.ends_with(&left("the account you logged in as")),
+        "{said}"
+    );
     remove(&paths);
 }
 
@@ -366,7 +414,10 @@ async fn an_app_that_closes_waits_a_moment_for_the_logout_of_a_login_that_failed
                 hangs.notify_one();
                 go.notified().await;
                 gone.store(true, Ordering::SeqCst);
-                Some(Left::Nothing)
+                Some(NotKept {
+                    left: Left::Nothing,
+                    account: None,
+                })
             }
         };
         let login = async {
@@ -392,15 +443,134 @@ async fn an_app_that_closes_waits_a_moment_for_the_logout_of_a_login_that_failed
     }
 }
 
-/// With names as long as they may be, on a phone and in the smallest terminal: all of it
-/// is there to read, and "Log out" with it.
-#[test]
-fn what_is_said_of_another_account_fits_a_phone_and_a_small_terminal() {
+/// The app closes after a login was sent, and before anything of it is saved: it waits a
+/// moment for the logout of the session the server made, and for no server longer.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_that_closes_waits_a_moment_for_the_logout_of_a_login_not_begun_to_be_saved() {
+    for answers in [true, false] {
+        let saving = Saving::default();
+        let sent = Arc::new(Notify::new());
+        let gone = Arc::new(AtomicBool::new(false));
+        let undo = {
+            let gone = gone.clone();
+            async move {
+                let takes = if answers {
+                    Duration::from_millis(200)
+                } else {
+                    LONG
+                };
+                tokio::time::sleep(takes).await;
+                gone.store(true, Ordering::SeqCst);
+                None
+            }
+        };
+        let login = async {
+            saving.see(async { Ok(()) }, undo).await?;
+            sent.notify_one();
+            std::future::pending::<Result<()>>().await
+        };
+        let mut closed = None;
+        let through = beside(login, &saving, LONG, async |commands, _| {
+            sent.notified().await;
+            commands.send(MatrixCmd::Shutdown).unwrap();
+            closed = Some(std::time::Instant::now());
+        })
+        .await;
+        let waited = closed.unwrap().elapsed();
+        assert!(matches!(through, Through::Closing(None)));
+        assert_eq!(gone.load(Ordering::SeqCst), answers);
+        assert!(waited < Duration::from_secs(5), "{waited:?}");
+    }
+
+    // Where nothing was sent there is nothing to wait for.
+    let saving = Saving::default();
+    let login = std::future::pending::<Result<()>>();
+    let started = std::time::Instant::now();
+    let through = beside(login, &saving, LONG, async |commands, _| {
+        commands.send(MatrixCmd::Shutdown).unwrap();
+    })
+    .await;
+    assert!(matches!(through, Through::Closing(None)));
+    assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+/// The same with a server, for both kinds of login: its answer is still on its way.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_sent_when_the_app_closes_is_logged_out_before_the_worker_ends() {
+    for kind in KINDS {
+        let (server, does) = server().await;
+        does.slow.store(true, Ordering::SeqCst);
+        let paths = temp_paths("quit-sent");
+        let (mut worker, commands, mut events) = worker(&paths);
+        let sent = match kind {
+            ReauthKind::Password => LOGIN,
+            ReauthKind::Browser => TOKEN,
+        };
+        let command = login(kind, &server);
+        let quitting = async {
+            if kind == ReauthKind::Browser {
+                let Some(MatrixEvent::BrowserLoginUrl(page)) = events.recv().await else {
+                    panic!("no page is opened");
+                };
+                approve_page(&page).await;
+            }
+            while asked(&server, sent).is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            commands.send(MatrixCmd::Shutdown).unwrap();
+        };
+        let ended = async {
+            tokio::join!(
+                worker.wait_for_login(None, None, None, Some(command)),
+                quitting
+            )
+        };
+        let (next, ()) = tokio::time::timeout(LONG, ended).await.expect("it went on");
+        assert!(next.is_none(), "the worker went on");
+        logged_out_once(kind, &server);
+        assert!(!paths.session_file().exists());
+        remove(&paths);
+    }
+}
+
+/// `form`, drawn in every size it has to fit, in a terminal and in the browser.
+fn drawn(form: &crate::modal::LoginForm) -> Vec<String> {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
+    use crate::platform::Platform;
+
+    let draw = |(width, height, platform)| {
+        let mut app = crate::app::App::demo();
+        app.platform = platform;
+        app.modal = Some(crate::modal::Modal::Login(form.clone()));
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let cells = terminal.backend().buffer().content().iter();
+        cells.map(|cell| cell.symbol()).collect()
+    };
+    [Platform::Terminal, Platform::Browser]
+        .into_iter()
+        .flat_map(|platform| [(36, 23, platform), (80, 24, platform)])
+        .map(draw)
+        .collect()
+}
+
+/// With names as long as they may be, on a phone and in the smallest terminal: all of it
+/// is there to read, and "Log out" with it, where there is a session to log out.
+#[test]
+fn what_is_said_of_another_account_fits_a_phone_and_a_small_terminal() {
+    use crate::modal::LoginForm;
+
     // Without the breaks and the frame between them.
     let letters = |text: &str| -> String { text.chars().filter(|c| c.is_alphanumeric()).collect() };
+    let whole = |screen: &str, first: &str| {
+        for part in [first, "sign it out there"] {
+            assert!(letters(screen).contains(&letters(part)), "{screen}");
+        }
+    };
     let long = |letter: &str| format!("@{}:example.org", letter.repeat(240));
     for (expected, actual) in [
         (
@@ -409,33 +579,27 @@ fn what_is_said_of_another_account_fits_a_phone_and_a_small_terminal() {
         ),
         (long("a"), long("b")),
     ] {
-        let why = super::super::auth::other_account(&expected, &actual);
+        let left = left(&shown_account(&actual));
+        let why = other_account(&expected, &actual);
         for kind in KINDS {
-            for (width, height) in [(36, 23), (80, 24)] {
-                let mut app = crate::app::App::demo();
-                let target = ReauthTarget {
-                    homeserver: "https://matrix.example.org".into(),
-                    user_id: expected.clone(),
-                    device_id: "OLD".into(),
-                    kind,
-                    client_id: None,
-                };
-                let form = crate::modal::LoginForm::reauth(target, format!("{why}{LEFT}"));
-                app.modal = Some(crate::modal::Modal::Login(form));
-                let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-                terminal
-                    .draw(|frame| crate::ui::draw(frame, &mut app))
-                    .unwrap();
-                let cells = terminal.backend().buffer().content().iter();
-                let screen: String = cells.map(|cell| cell.symbol()).collect();
-                for part in ["You logged in as", "Sign it out from another device"] {
-                    assert!(
-                        letters(&screen).contains(&letters(part)),
-                        "{width}x{height}: {screen}"
-                    );
-                }
-                assert!(screen.contains(" Log out "), "{width}x{height}: {screen}");
+            let target = ReauthTarget {
+                homeserver: "https://matrix.example.org".into(),
+                user_id: expected.clone(),
+                device_id: "OLD".into(),
+                kind,
+                client_id: None,
+            };
+            for screen in drawn(&LoginForm::reauth(target, format!("{why}{left}"))) {
+                whole(&screen, "You logged in as");
+                assert!(screen.contains(" Log out "), "{screen}");
             }
+        }
+
+        // The browser app's, where another tab has logged the session out meanwhile.
+        let why = other_account_without_session(&expected, &actual);
+        assert!(!why.contains("Log out"), "{why}");
+        for screen in drawn(&LoginForm::new(Some(format!("{why}{left}")))) {
+            whole(&screen, "Log in again as the one you want.");
         }
     }
 }

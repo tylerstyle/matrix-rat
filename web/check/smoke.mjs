@@ -1088,6 +1088,12 @@ async function afterStart(page, account, wait = 20000) {
   return (await putAwayOffers(page, everyStart ? wait : 0)).free;
 }
 
+// How often the screen `text` says `said`, over the breaks of its lines and the frame.
+function timesSaid(text, said) {
+  const letters = (t) => t.replace(/[^A-Za-z0-9@]/g, "");
+  return letters(text).split(letters(said)).length - 1;
+}
+
 function isSyncedScreen(t, requireRooms = true) {
   const bottom = t.split("\n").slice(-2).join("\n");
   return t.includes("Rooms")
@@ -1173,6 +1179,84 @@ if (part("plain")) {
   after = await page.eval(KEPT);
   ok("and its client id is dropped from the cache", !after.pending && after.clients === null);
   await page.screenshot("1-not-back.png");
+
+  // The account service gives tokens, and the homeserver is asked whose they are (all
+  // faked: nothing leaves the page). `whoami` is its answer, `revokes` the status of each
+  // answer to a revocation. What the page asked for, and what its login screen says then.
+  secret("smoke-access-1", "smoke-refresh-1");
+  const comesBack = async (state, login, whoami, revokes, said) => {
+    const script = await page.cmd("Page.addScriptToEvaluateOnNewDocument", { source: `(() => {
+      const origFetch = window.fetch;
+      const revokes = ${JSON.stringify(revokes)};
+      window.__back = { tokens: 0, whoami: 0, revoked: [] };
+      const answer = (url, status, body) => {
+        const resp = new Response(JSON.stringify(body),
+          { status, headers: { 'Content-Type': 'application/json' } });
+        Object.defineProperty(resp, 'url', { value: url });
+        return resp;
+      };
+      window.fetch = async function (input, init) {
+        const url = typeof input === 'string' ? input : (input && input.url) || '';
+        if (url === 'https://account.example.org/token') {
+          window.__back.tokens += 1;
+          return answer(url, 200, { access_token: 'smoke-access-1', refresh_token: 'smoke-refresh-1',
+            token_type: 'Bearer', expires_in: 300 });
+        }
+        if (url === 'https://matrix.example.org/_matrix/client/v3/account/whoami') {
+          window.__back.whoami += 1;
+          return answer(url, ${whoami.status}, ${JSON.stringify(whoami.body)});
+        }
+        if (url === 'https://account.example.org/revoke') {
+          const form = new URLSearchParams(await new Request(input, init).text());
+          window.__back.revoked.push(form.get('token_type_hint') +
+            (form.get('token') === 'smoke-refresh-1' ? ' (the refresh token)' : ' (another)'));
+          return answer(url, revokes.shift() || 400, {});
+        }
+        return origFetch(input, init);
+      }; })()` });
+    await page.eval(`(() => { sessionStorage.setItem('mr.oauth.pending',
+      ${JSON.stringify(JSON.stringify({ ...JSON.parse(pending(state)), ...login }))}); return true; })()`);
+    await page.navigate(new URL(`?code=c0de&state=${state}`, pageUrl).href);
+    const there = await page.waitText(said, 30000);
+    const asked = await page.eval("window.__back");
+    await page.cmd("Page.removeScriptToEvaluateOnNewDocument", { identifier: script.identifier });
+    return { there, asked, text: await page.text() };
+  };
+  const unsaid = { status: 500, body: { errcode: "M_UNKNOWN", error: "faked" } };
+  const again = { reauth: true, reauth_user: "@me:example.org" };
+  const loggedOut = "The login was not kept: its new session was logged out again.";
+  const REFUSED_LOGIN = "The homeserver refused the new login";
+
+  // A login again whose user the homeserver does not say may be of the device whose keys
+  // are here: it is not ended.
+  let came = await comesBack("5tate5", again, unsaid, [200], REFUSED_LOGIN);
+  ok("a login again that the homeserver does not confirm is not revoked: it may be the device in use",
+    came.there && came.asked?.tokens === 1 && came.asked?.whoami === 1 && came.asked?.revoked.length === 0 &&
+      timesSaid(came.text, "The login was not kept") === 0,
+    JSON.stringify({ there: came.there, ...came.asked }));
+  // A new login is: with its refresh token alone, and it is said once. A server may refuse
+  // the second token of a login that is over.
+  came = await comesBack("5tate6", {}, unsaid, [200, 400], REFUSED_LOGIN);
+  ok("a new login that the homeserver does not confirm is revoked with one token, and said to be, once",
+    came.there && came.asked?.revoked.join() === "refresh_token (the refresh token)" &&
+      timesSaid(came.text, loggedOut) === 1 && timesSaid(came.text, "The login was not kept") === 1,
+    JSON.stringify({ there: came.there, ...came.asked, said: timesSaid(came.text, loggedOut) }));
+  await page.screenshot("1-not-confirmed.png");
+  // A login again as another account, the session gone meanwhile (logged out in another
+  // tab), and the account service does not end it: whose list of devices has it, and no
+  // word of a "Log out", which this screen has not.
+  came = await comesBack("5tate7", again,
+    { status: 200, body: { user_id: "@other:example.org", device_id: "SMOKEDEVICE" } }, [400],
+    "You logged in as @other:example.org");
+  ok("a login again as another account, the session gone, names both and whose list of devices may have it",
+    came.there && came.asked?.revoked.length === 1 &&
+      timesSaid(came.text, "but this login was for @me:example.org. Log in again as the one you want.") === 1 &&
+      timesSaid(came.text, "but its new session may be left in the list of devices of @other:example.org: sign it out there.") === 1 &&
+      timesSaid(came.text, "Log out") === 0,
+    JSON.stringify({ there: came.there, ...came.asked }));
+  await page.screenshot("1-other-account.png");
+  after = await page.eval(KEPT);
+  ok("nothing of a login that is not kept stays in the page", !after.record && !after.passphrase && !after.pending);
 }
 
 // --- 1b. The test build's leftovers (step 19): offline / refused / corrupt ----------
@@ -9231,12 +9315,13 @@ if (sessionUrl && part("session")) {
     (await page.waitText("Re-authenticate session"));
   await sleep(500);
   const other = await page.eval("window.__other");
+  const otherOut = timesSaid(await page.text(), "The login was not kept: its new session was logged out again.");
   const afterOther = await page.eval("JSON.stringify(Object.entries(localStorage).sort())");
   await page.screenshot("9-reauth-other-account.png");
   await page.eval("window.fetch = window.__origFetchOther; true");
   ok("a login again that ends in another account is refused, logged out once, and changes nothing",
-    otherSaid && other?.logins === 1 && other?.logouts === 1 && afterOther === beforeOther,
-    JSON.stringify({ otherSaid, ...other, same: afterOther === beforeOther }));
+    otherSaid && otherOut === 1 && other?.logins === 1 && other?.logouts === 1 && afterOther === beforeOther,
+    JSON.stringify({ otherSaid, otherOut, ...other, same: afterOther === beforeOther }));
   await page.type("alicepass");
   await page.key("Enter", "Enter", 13);
   const back = await page.waitFor(synced, "the sync after logging in again", 60000) &&

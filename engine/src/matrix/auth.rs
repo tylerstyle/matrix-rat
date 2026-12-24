@@ -262,16 +262,38 @@ pub(super) fn same_account(expected: &str, actual: &str) -> bool {
     }
 }
 
+/// Whether the session of `new` (user and device) may be the one a login again was for,
+/// `target`, so that logging it out could delete the device whose keys are here. The case
+/// of the user id does not count: a device too many in the list is the smaller harm.
+pub(super) fn renews(target: (&str, &str), new: (&str, &str)) -> bool {
+    target.1 == new.1 && target.0.eq_ignore_ascii_case(new.0)
+}
+
+/// A user id as the login screen names it: it can be 255 bytes long, and the form is as
+/// narrow as a phone.
+pub(super) fn shown_account(id: &str) -> String {
+    crate::text::truncate(&crate::text::sanitize_line(id), 40)
+}
+
 /// Said on the form of a login again that came back as `actual`, not as `expected`, whose
 /// session it is for. That form has a button "Log out".
 pub(super) fn other_account(expected: &str, actual: &str) -> String {
-    // An id can be 255 bytes long; the form is as narrow as a phone.
-    let shown = |id: &str| crate::text::truncate(&crate::text::sanitize_line(id), 40);
     format!(
         "You logged in as {}, but this session is {}'s. Log in as that account (if your browser \
          picks the other, sign out there first), or choose \"Log out\" to use another one.",
-        shown(actual),
-        shown(expected)
+        shown_account(actual),
+        shown_account(expected)
+    )
+}
+
+/// The same where the session is gone meanwhile (another tab logged it out): the ordinary
+/// login screen opens.
+#[cfg(any(target_family = "wasm", test))]
+pub(super) fn other_account_without_session(expected: &str, actual: &str) -> String {
+    format!(
+        "You logged in as {}, but this login was for {}. Log in again as the one you want.",
+        shown_account(actual),
+        shown_account(expected)
     )
 }
 

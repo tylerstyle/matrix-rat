@@ -21,6 +21,7 @@ use matrix_sdk::{Client, SendOutsideWasm};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::oneshot;
 
+use super::auth::renews;
 use super::{
     Left, MatrixCmd, MatrixEvent, MatrixEventTx, NOT_CONNECTED, WorkerOptions, refuse_send,
     wait_panic_abandon,
@@ -38,28 +39,51 @@ pub(super) const CLOSING_MOST: Duration = Duration::from_secs(5);
 /// How long the server may take to log out a session that was not saved.
 pub(super) const LOGOUT_MOST: Duration = Duration::from_secs(30);
 
-/// Said after why a login was not kept, where its session was logged out again, and where
-/// it could not be.
+/// The same while the app closes and nothing is changed here yet.
+pub(super) const LOGOUT_CLOSING: Duration = Duration::from_millis(1500);
+
+/// Said after why a login was not kept, where its session was logged out again.
 const NOT_KEPT: &str = "The login was not kept: its new session was logged out again.";
-const NOT_KEPT_LEFT: &str = "The login was not kept, and its new session could not be logged \
-     out again: it may be left in your account's list of devices. Sign it out from another \
-     device.";
+
+/// The session of a login that was not kept. It names somebody, so it has no `Debug`.
+pub(super) struct NotKept {
+    /// What is left of it on the server.
+    pub left: Left,
+    /// The account it is of, if the server said so.
+    pub account: Option<String>,
+}
+
+impl NotKept {
+    /// What the user is told of it. The account is named: a login again as another one can
+    /// have given that a device with the very name of the one whose keys are here.
+    fn words(&self) -> String {
+        if self.left == Left::Nothing {
+            return NOT_KEPT.to_owned();
+        }
+        let account = self.account.as_deref().map_or_else(
+            || "the account you logged in as".to_owned(),
+            super::auth::shown_account,
+        );
+        format!(
+            "The login was not kept, but its new session may be left in the list of devices of \
+             {account}: sign it out there."
+        )
+    }
+}
 
 /// Whether a login has begun to change what is kept here, and what becomes of the session
 /// the server made for it.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(super) struct Saving {
     begun: Arc<AtomicBool>,
     /// To the task of [`Self::see`], which can log that session out again.
     made: Mutex<Option<oneshot::Sender<Undo>>>,
-    /// What is left of the session of a login that was not kept; `None`: there was none,
-    /// or it is kept.
-    left: Mutex<Option<Left>>,
+    /// `None`: there was none, or it is kept.
+    not_kept: Mutex<Option<NotKept>>,
 }
 
 /// To log a session out again, and to tell how that went.
-#[derive(Debug)]
-struct Undo(oneshot::Sender<Option<Left>>);
+struct Undo(oneshot::Sender<Option<NotKept>>);
 
 impl Saving {
     /// Said right before the first change, and again before any that may be it.
@@ -83,17 +107,23 @@ impl Saving {
         let client = client.clone();
         let renewed = renewed.map(|(user, device)| (user.to_owned(), device.to_owned()));
         self.see(request, async move {
-            let session = session_of(&client)?;
-            if Some(session) == renewed {
+            let (user, device) = session_of(&client)?;
+            if renewed.is_some_and(|(of, old)| renews((&of, &old), (&user, &device))) {
                 return None;
             }
-            let why = match rt::timeout(LOGOUT_MOST, client.matrix_auth().logout()).await {
-                Ok(Ok(_)) => return Some(Left::Nothing),
-                Ok(Err(err)) => crate::logsafe::kind(&err),
-                Err(_) => crate::logsafe::TIMED_OUT,
+            let stays = |why: crate::logsafe::Why| {
+                tracing::warn!(%why, "could not log out a session that was not saved");
+                Left::Device
             };
-            tracing::warn!(%why, "could not log out a session that was not saved");
-            Some(Left::Device)
+            let left = match rt::timeout(LOGOUT_MOST, client.matrix_auth().logout()).await {
+                Ok(Ok(_)) => Left::Nothing,
+                Ok(Err(err)) => stays(crate::logsafe::kind(&err)),
+                Err(_) => stays(crate::logsafe::TIMED_OUT),
+            };
+            Some(NotKept {
+                left,
+                account: Some(user),
+            })
         })
         .await
     }
@@ -108,7 +138,7 @@ impl Saving {
     pub(super) async fn see<T>(
         &self,
         request: impl Future<Output = matrix_sdk::Result<T>> + SendOutsideWasm + 'static,
-        undo: impl Future<Output = Option<Left>> + SendOutsideWasm + 'static,
+        undo: impl Future<Output = Option<NotKept>> + SendOutsideWasm + 'static,
     ) -> matrix_sdk::Result<()> {
         let (made, fate) = oneshot::channel();
         let (answer, answered) = oneshot::channel();
@@ -143,30 +173,30 @@ impl Saving {
         self.begins();
         let (tell, told) = oneshot::channel();
         if made.send(Undo(tell)).is_ok()
-            && let Ok(left) = told.await
+            && let Ok(not_kept) = told.await
         {
-            *lock_or_recover(&self.left) = left;
+            *lock_or_recover(&self.not_kept) = not_kept;
         }
     }
 
-    /// The login gave its session back itself (`auth/browser.rs`), and this is `left` of
-    /// it: that is not done once more.
+    /// The login gave its session back itself (`auth/browser.rs`), and this became of it:
+    /// that is not done once more.
     #[cfg(target_family = "wasm")]
-    pub(super) fn given_back(&self, left: Left) {
+    pub(super) fn given_back(&self, not_kept: NotKept) {
         self.begins();
         drop(lock_or_recover(&self.made).take());
-        *lock_or_recover(&self.left) = Some(left);
+        *lock_or_recover(&self.not_kept) = Some(not_kept);
     }
 
     /// What the login screen says of the login that failed with `err`.
     pub(super) fn words(&self, err: &anyhow::Error) -> String {
         let why = format!("{err:#}");
-        let then = match *lock_or_recover(&self.left) {
-            None => return why,
-            Some(Left::Nothing) => NOT_KEPT,
-            Some(Left::IfApproved | Left::Device) => NOT_KEPT_LEFT,
-        };
-        format!("{}. {then}", why.trim_end_matches(['.', ' ']))
+        match &*lock_or_recover(&self.not_kept) {
+            None => why,
+            Some(not_kept) => {
+                format!("{}. {}", why.trim_end_matches(['.', ' ']), not_kept.words())
+            }
+        }
     }
 }
 
@@ -188,9 +218,10 @@ pub(super) enum Through<T> {
 /// Runs `login` beside the command channel, so that Esc and quitting work at every stage,
 /// up to where it began to be saved ([`Saving`]); `urls` is what it has to say meanwhile
 /// (the page the user is to open). One that fails ends once its session is logged out
-/// again. An app that closes after that waits for it, for `closing_most`. A page that lost
-/// the session to another one ends at once, also then: the write fence keeps what it still
-/// does off the other's session.
+/// again. An app that closes after that waits for it, for `closing_most`; before that, the
+/// login is over, and the app waits for the logout of a session the server may have made
+/// already, for [`LOGOUT_CLOSING`]. A page that lost the session to another one ends at
+/// once, also then: the write fence keeps what it still does off the other's session.
 pub(super) async fn see_through<T>(
     login: impl Future<Output = Result<T>>,
     saving: &Saving,
@@ -200,14 +231,13 @@ pub(super) async fn see_through<T>(
     events: &MatrixEventTx,
     options: &mut WorkerOptions,
 ) -> Through<T> {
-    let login = async {
+    let mut login = Box::pin(async {
         let result = login.await;
         if result.is_err() {
             saving.undo().await;
         }
         result
-    };
-    tokio::pin!(login);
+    });
     // Once the app closes: until when the login is waited for.
     let mut closes_at: Option<Instant> = None;
     let mut open = true;
@@ -249,6 +279,9 @@ pub(super) async fn see_through<T>(
                 Some(MatrixCmd::Abandon) => return Through::Closing(None),
                 Some(MatrixCmd::Shutdown) | None => {
                     if !saving.begun() {
+                        drop(login);
+                        // After Esc its task goes on by itself; here it ends with the app.
+                        let _ = rt::timeout(LOGOUT_CLOSING, saving.undo()).await;
                         return Through::Closing(None);
                     }
                     // Nothing comes after the end of the channel.

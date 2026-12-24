@@ -144,10 +144,10 @@ impl LoginForm {
     }
 
     /// What the form says when Esc came too late ([`Self::too_late_to_stop`]).
-    const TOO_LATE: &str = "It is too late to stop: this login is being saved…";
+    const TOO_LATE: &str = "This login cannot be stopped any more; it is over in a moment.";
 
-    /// The login the user stopped had begun to be saved, and is finished (the form is
-    /// under way again: Esc had given it back).
+    /// The login the user stopped had begun to be saved, or failed and is being logged out
+    /// again, and is finished (the form is under way again: Esc had given it back).
     pub fn stopped_too_late(&mut self) {
         self.code = None;
         self.browser_url = None;
