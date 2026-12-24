@@ -1239,9 +1239,9 @@ pub enum MatrixEvent {
         reason: String,
     },
     LoginFailed(String),
-    /// The login the user stopped ([`MatrixCmd::CancelLogin`]) had begun to be saved, and
-    /// is finished: [`Self::LoggedIn`] or [`Self::LoginFailed`] follows. One that was
-    /// stopped in time ends without a word.
+    /// The login the user stopped ([`MatrixCmd::CancelLogin`]) had begun to be saved, or
+    /// failed and is being logged out again, and is finished: [`Self::LoggedIn`] or
+    /// [`Self::LoginFailed`] follows. One that was stopped in time ends without a word.
     LoginTooLateToStop,
     /// Whether the session's refreshed tokens are saved: `false` when a save failed
     /// (the worker tries again every [`TOKENS_RETRY`] until one works), `true` once one
@@ -3518,7 +3518,7 @@ impl Worker {
                 }
                 saving::Through::Ended(Err(err)) => {
                     tracing::warn!(why = %crate::logsafe::kind_any(&err), "login failed");
-                    let _ = events.send(MatrixEvent::LoginFailed(format!("{err:#}")));
+                    let _ = events.send(MatrixEvent::LoginFailed(saving.words(&err)));
                 }
                 // By the user: nothing to report.
                 saving::Through::Stopped => {}

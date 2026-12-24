@@ -646,7 +646,8 @@ pub(super) async fn dismiss_hint(client: &Client) {
 
 /// Writes the text of the recovery key file into `dir` under `name` (or `name (1)`…
 /// where that is taken): private (0600), never over another file
-/// ([`crate::files::write_new`]).
+/// ([`crate::files::write_new`]). What an earlier run that was cut off while it wrote left
+/// in that folder goes first.
 #[cfg(not(target_family = "wasm"))]
 pub(super) async fn save_key(
     dir: std::path::PathBuf,
@@ -654,6 +655,7 @@ pub(super) async fn save_key(
     text: Zeroizing<String>,
 ) -> Result<std::path::PathBuf, String> {
     let written = tokio::task::spawn_blocking(move || {
+        crate::files::remove_leftovers(&dir);
         crate::files::write_new(Path::new(&dir), &name, text.as_bytes())
     })
     .await;
@@ -734,6 +736,33 @@ pub(super) mod tests {
             .unwrap_err();
         assert!(err.starts_with("Could not save the file"), "{err}");
         assert_eq!(std::fs::read_to_string(&first).unwrap(), "first");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn what_an_earlier_run_left_half_written_goes_when_a_key_is_saved() {
+        let dir = std::env::temp_dir().join(format!(
+            "matrix-rat-recovery-key-leftover-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // A program that has ended.
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let _ = child.wait();
+        let left = dir.join(format!(".matrix-rat-{}-123-0.part", child.id()));
+        // One this program writes now, and a file of the user's.
+        let writing = dir.join(format!(".matrix-rat-{}-456-1.part", std::process::id()));
+        let mine = dir.join("holiday.part");
+        for path in [&left, &writing, &mine] {
+            std::fs::write(path, b"half").unwrap();
+        }
+        let text = Zeroizing::new("the key".to_owned());
+        let saved = save_key(dir.clone(), "key.txt".into(), text).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&saved).unwrap(), "the key");
+        assert!(!left.exists(), "it stays");
+        assert!(writing.exists() && mine.exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

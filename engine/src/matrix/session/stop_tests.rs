@@ -18,7 +18,7 @@ use crate::matrix::{
     ActiveClientSlot, LoginNext, MatrixCmd, MatrixEventRx, Secret, Worker, matrix_event_channel,
 };
 
-const LONG: Duration = Duration::from_secs(20);
+pub(super) const LONG: Duration = Duration::from_secs(20);
 
 /// A server that lets `fake::ME` in, as the device `NEW`.
 async fn server() -> fake::Server {
@@ -47,7 +47,7 @@ fn password_login(server: &fake::Server) -> MatrixCmd {
 }
 
 /// A worker of the profile, which does not run by itself.
-fn worker(paths: &Paths) -> (Worker, UnboundedSender<MatrixCmd>, MatrixEventRx) {
+pub(super) fn worker(paths: &Paths) -> (Worker, UnboundedSender<MatrixCmd>, MatrixEventRx) {
     let (commands, command_rx) = unbounded_channel();
     let (events, events_rx) = matrix_event_channel();
     let worker = Worker {
@@ -94,7 +94,7 @@ async fn next_start(
     }
 }
 
-fn remove(paths: &Paths) {
+pub(super) fn remove(paths: &Paths) {
     let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
 }
 
@@ -203,7 +203,7 @@ async fn logged_out_when_not_saved(renewed: Option<(&str, &str)>) -> bool {
     saving.ask(&client, renewed, login.send()).await.unwrap();
     assert!(!was_asked(&server, "logout"), "logged out while under way");
     drop(saving);
-    if renewed == Some((fake::ME, "NEW")) {
+    if renewed.is_some_and(|(user, device)| device == "NEW" && user != "@bob:localhost") {
         // Long enough for the others.
         tokio::time::sleep(Duration::from_millis(500)).await;
     } else {
@@ -219,6 +219,7 @@ async fn a_session_not_saved_is_logged_out_but_never_the_device_that_is_renewed(
     assert!(logged_out_when_not_saved(Some(("@bob:localhost", "NEW"))).await);
     // Logging this one out would delete the device, and its keys with it.
     assert!(!logged_out_when_not_saved(Some((fake::ME, "NEW"))).await);
+    assert!(!logged_out_when_not_saved(Some(("@ALICE:localhost", "NEW"))).await);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -339,7 +340,7 @@ impl KeyringBackend for Hangs {
 
 /// `login` as the worker runs it, with `beside` going on at the same time (it has the
 /// app's end of both channels). An app that closes waits for `closing_most`.
-async fn beside<T>(
+pub(super) async fn beside<T>(
     login: impl Future<Output = Result<T>>,
     saving: &Saving,
     closing_most: Duration,
@@ -378,7 +379,7 @@ async fn too_late(events: &mut MatrixEventRx) {
 }
 
 /// Every file below `dir`, with what is in it.
-fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+pub(super) fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     let mut found = BTreeMap::new();
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
