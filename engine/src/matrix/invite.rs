@@ -1444,7 +1444,12 @@ pub(in crate::matrix) mod tests {
         enum Says {
             Nobody,
             Has(&'static str),
+            /// It does not say.
             Nothing,
+            /// An answer without what was asked for.
+            Blank,
+            /// Not in time.
+            Silence,
         }
         #[derive(Debug, Clone, Copy, PartialEq)]
         enum Told {
@@ -1454,7 +1459,7 @@ pub(in crate::matrix) mod tests {
             Earlier,
             Unknown,
         }
-        use Says::{Has, Nobody, Nothing};
+        use Says::{Blank, Has, Nobody, Nothing, Silence};
         for (before, after, expected) in [
             (Nobody, Nobody, Told::NotInvited),
             (Nobody, Has("invite"), Told::Invited),
@@ -1464,6 +1469,8 @@ pub(in crate::matrix) mod tests {
             (Has("invite"), Has("invite"), Told::Earlier),
             (Has("join"), Nothing, Told::Earlier),
             (Nobody, Nothing, Told::Unknown),
+            (Nobody, Blank, Told::Unknown),
+            (Nobody, Silence, Told::Unknown),
             (Nothing, Nothing, Told::Unknown),
             (Nothing, Has("invite"), Told::Unknown),
             (Nothing, Nobody, Told::NotInvited),
@@ -1481,6 +1488,8 @@ pub(in crate::matrix) mod tests {
                         Has(known) => Reply::Json(json!({ "membership": known }).to_string()),
                         Nobody => error(404, "M_NOT_FOUND"),
                         Nothing => error(403, "M_FORBIDDEN"),
+                        Blank => Reply::Json("{}".to_owned()),
+                        Silence => Reply::Never,
                     });
                 }
                 answering.answer(request)
@@ -1488,7 +1497,11 @@ pub(in crate::matrix) mod tests {
             .await;
             meet_bob(&client).await;
             bobs.next_on_upload.store(true, Ordering::SeqCst);
-            let result = invite(&client, ROOM, BOB, "invite", true, None, BUDGET).await;
+            let budget = match after {
+                Silence => Duration::from_secs(5),
+                Nobody | Has(_) | Nothing | Blank => BUDGET,
+            };
+            let result = invite(&client, ROOM, BOB, "invite", true, None, budget).await;
             let shown = format!("{before:?}, {after:?}: {result:?}");
             assert_eq!(
                 result == Ok(PastShared::Changed),
