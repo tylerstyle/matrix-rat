@@ -2598,7 +2598,7 @@ impl App {
     /// The room currently open at the bottom of its main timeline (not scrolled up,
     /// not detached, not viewing a thread, and not covered by a modal/help/viewer), so
     /// returning to a visible tab clears notifications only when the newest main-timeline
-    /// messages are actually in view.
+    /// messages are actually in view. Not one that the app may still change for another.
     pub fn open_room_at_main_bottom(&self) -> Option<&str> {
         if self.chat_closed
             || self.modal.is_some()
@@ -2608,6 +2608,7 @@ impl App {
             || self.timeline.scroll != 0
             || self.timeline.detached
             || self.thread_open()
+            || self.first_room_may_change()
         {
             return None;
         }

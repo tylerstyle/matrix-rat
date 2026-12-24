@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use super::App;
 use crate::input::{InputEvent, KeyEventKind, MouseEventKind};
+use crate::modal::Modal;
 use crate::time::Instant;
 
 /// A room that has been open this long stays, also if the server's first answer takes
@@ -83,8 +84,20 @@ impl App {
             && self.attachments().is_empty()
     }
 
+    /// A window that the app opens by itself is over the room: for the recovery key, a
+    /// verification, or this device's keys. Nobody reads the room behind it, and what is
+    /// done in it is not done with the room. (Every other window is there because the user
+    /// asked for it, and may be about the room.)
+    fn first_room_covered(&self) -> bool {
+        matches!(
+            self.modal,
+            Some(Modal::Recovery(_) | Modal::Verify(_) | Modal::Keys(_))
+        )
+    }
+
     /// The user did something: the room on screen is the one it was done with. (A mouse
-    /// that only moves, a key or button that comes up, and the window say nothing.)
+    /// that only moves, a key or button that comes up, and the terminal's or browser's
+    /// window say nothing.)
     pub(super) fn first_room_used(&mut self, event: &InputEvent) {
         let used = match event {
             InputEvent::Key(key) => key.kind != KeyEventKind::Release,
@@ -97,13 +110,17 @@ impl App {
             | InputEvent::Scroll { .. } => true,
             InputEvent::Resize(..) | InputEvent::FocusGained | InputEvent::FocusLost => false,
         };
-        if used {
+        if used && !self.first_room_covered() {
             self.keep_first_room();
         }
     }
 
-    /// Every tick: the time in which the room may change is over.
+    /// Every tick: the time in which the room may change is over. It counts from when the
+    /// room can be seen.
     pub(super) fn first_room_tick(&mut self) {
+        if self.first_room_covered() && matches!(self.first_room, FirstRoom::Open(_)) {
+            self.first_room = FirstRoom::Open(Instant::now());
+        }
         if !self.first_room_may_change() {
             self.keep_first_room();
         }
@@ -152,6 +169,7 @@ impl App {
         self.clear_room_notice_cooldown(&id);
         if let Some(at) = self.visible_rooms().iter().position(|index| *index == top) {
             self.sidebar.cursor = at;
+            self.sidebar.reveal_cursor = true;
         }
         self.dirty = true;
     }
@@ -538,6 +556,151 @@ mod tests {
         }
     }
 
+    /// The app asks for the recovery key by itself, before the room behind the window is
+    /// decided.
+    fn asked_for_the_key() -> Started {
+        let (mut app, commands) = logged_in();
+        list(&mut app, &["!a"]);
+        app.on_matrix(MatrixEvent::Recovery(
+            crate::matrix::RecoveryStatus::NeedsKey,
+        ));
+        // It waits for a pause in the typing (the login was typed).
+        app.verify.last_key = None;
+        app.on_tick();
+        assert!(matches!(app.modal, Some(Modal::Recovery(_))));
+        (app, commands)
+    }
+
+    #[test]
+    fn what_is_done_in_a_window_the_app_opened_leaves_the_room_behind_it_open_to_change() {
+        type Do = fn(&mut App);
+        let deeds: [Do; 4] = [
+            // Typing the key, and pasting it.
+            |app| app.on_event(press(KeyCode::Char('E'))),
+            |app| app.on_event(InputEvent::Paste("EsTc 1234".to_owned())),
+            // "Later".
+            |app| {
+                app.on_event(press(KeyCode::Esc));
+                assert!(app.modal.is_none());
+            },
+            // The key was right.
+            |app| {
+                app.on_event(press(KeyCode::Char('E')));
+                app.on_matrix(MatrixEvent::RecoverResult(Ok(())));
+                assert!(app.modal.is_none());
+            },
+        ];
+        for (nth, deed) in deeds.into_iter().enumerate() {
+            let (mut app, _commands) = asked_for_the_key();
+            deed(&mut app);
+            caught_up(&mut app);
+            list(&mut app, &["!b", "!a"]);
+            assert_eq!(app.open_room_id(), Some("!b"), "deed {nth}");
+            assert!(app.composer.is_empty());
+        }
+
+        // So it is in the window of a verification that another device began, and in the
+        // one that offers to set up recovery.
+        let windows = [
+            Modal::Verify(crate::verify::VerifyPopup::flow()),
+            Modal::Keys(Box::default()),
+        ];
+        for window in windows {
+            let (mut app, _commands) = logged_in();
+            list(&mut app, &["!a"]);
+            app.open_modal(window);
+            app.on_event(press(KeyCode::Down));
+            caught_up(&mut app);
+            list(&mut app, &["!b", "!a"]);
+            assert_eq!(app.open_room_id(), Some("!b"));
+        }
+
+        // Once it is closed, the room is on screen, and the next key is for the room.
+        let (mut app, _commands) = asked_for_the_key();
+        app.on_event(press(KeyCode::Esc));
+        app.on_event(press(KeyCode::Down));
+        caught_up(&mut app);
+        list(&mut app, &["!b", "!a"]);
+        assert_eq!(app.open_room_id(), Some("!a"));
+    }
+
+    /// Typing a recovery key takes longer than a room may be open and still change.
+    #[test]
+    fn the_time_for_a_change_does_not_run_behind_a_window_the_app_opened() {
+        let long_ago = || Instant::now().checked_sub(FIRST_ROOM_MOST).unwrap();
+        let (mut app, _commands) = asked_for_the_key();
+        app.first_room = FirstRoom::Open(long_ago());
+        app.on_tick();
+        app.on_event(press(KeyCode::Esc));
+        app.on_tick();
+        caught_up(&mut app);
+        list(&mut app, &["!b", "!a"]);
+        assert_eq!(app.open_room_id(), Some("!b"));
+
+        // The order settles there all the same.
+        let (mut app, _commands) = asked_for_the_key();
+        caught_up(&mut app);
+        settled(&mut app);
+        list(&mut app, &["!b", "!a"]);
+        app.on_event(press(KeyCode::Esc));
+        assert_eq!(app.open_room_id(), Some("!a"));
+        assert_eq!(app.room_to_remember(), Some("!a"));
+    }
+
+    /// A window that the user opened may be about the room that is open, also when it was
+    /// opened before any room was there.
+    #[test]
+    fn what_is_done_in_a_window_the_user_opened_keeps_the_room() {
+        let (mut app, _commands) = logged_in();
+        app.on_event(InputEvent::Shell(ShellCommand::Palette));
+        assert!(matches!(app.modal, Some(Modal::Palette(_))));
+        list(&mut app, &["!a"]);
+        app.on_event(press(KeyCode::Down));
+        caught_up(&mut app);
+        list(&mut app, &["!b", "!a"]);
+        assert_eq!(app.open_room_id(), Some("!a"));
+
+        // One that opens a room keeps that one.
+        let (mut app, _commands) = logged_in();
+        app.on_matrix(MatrixEvent::Rooms(vec![
+            room("!a", "Alpha"),
+            room("!z", "Zebra crossing"),
+        ]));
+        app.on_event(InputEvent::Shell(ShellCommand::Palette));
+        for c in "zebra".chars() {
+            app.on_event(press(KeyCode::Char(c)));
+        }
+        app.on_event(press(KeyCode::Enter));
+        assert_eq!(app.open_room_id(), Some("!z"));
+        caught_up(&mut app);
+        list(&mut app, &["!b", "!a", "!z"]);
+        assert_eq!(app.open_room_id(), Some("!z"));
+    }
+
+    /// Favourites and people stand above the other rooms: the topmost room by its newest
+    /// message can be far down in the list.
+    #[test]
+    fn the_list_scrolls_to_the_room_that_took_the_place() {
+        let (mut app, _commands) = logged_in();
+        let mut terminal = terminal(40, 24);
+        let favourites = || {
+            (0..40).map(|n| RoomSummary {
+                category: RoomCategory::Favourite,
+                ..room(&format!("!f{n}"), &format!("Fav {n}"))
+            })
+        };
+        app.on_matrix(MatrixEvent::Rooms(favourites().collect()));
+        app.set_focus(Pane::Sidebar);
+        assert!(draw(&mut app, &mut terminal).contains("Fav 0"));
+        caught_up(&mut app);
+        let mut rooms = vec![room("!b", "Beta")];
+        rooms.extend(favourites());
+        app.on_matrix(MatrixEvent::Rooms(rooms));
+        assert_eq!(app.open_room_id(), Some("!b"));
+        let screen = draw(&mut app, &mut terminal);
+        assert!(screen.contains("Beta"), "{screen}");
+    }
+
     #[test]
     fn a_room_nobody_chose_is_not_read_and_not_remembered() {
         let (mut app, mut commands) = logged_in();
@@ -547,6 +710,7 @@ mod tests {
         draw(&mut app, &mut terminal);
         assert_eq!(app.open_room_id(), Some("!a"));
         assert_eq!(app.room_to_remember(), None);
+        assert_eq!(app.open_room_at_main_bottom(), None);
         // The answer is in, and for a moment this room is on top.
         caught_up(&mut app);
         draw(&mut app, &mut terminal);
@@ -570,6 +734,7 @@ mod tests {
         settled(&mut app);
         assert!(app.dirty);
         assert_eq!(app.room_to_remember(), Some("!b"));
+        assert_eq!(app.open_room_at_main_bottom(), Some("!b"));
         assert_eq!(app.first_unread_event(), Some("$four"));
         draw(&mut app, &mut terminal);
         let mut seen = sent(&mut commands);
