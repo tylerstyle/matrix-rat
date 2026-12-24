@@ -9125,6 +9125,7 @@ if (sessionUrl && part("session")) {
     mrOauthPending: sessionStorage.getItem('mr.oauth.pending'),
     mrOauthClients: localStorage.getItem('mr.oauth.clients'),
     mrNote: sessionStorage.getItem('mr.note'),
+    mrOpenRoom: sessionStorage.getItem('mr.open_room'),
     mrwKeys: [...Object.keys(localStorage), ...Object.keys(sessionStorage)].filter((k) => k.startsWith('mrw.')),
   }))()`);
   const expectedHomeserver = homeserver.replace(/\/$/, "");
@@ -9137,6 +9138,7 @@ if (sessionUrl && part("session")) {
     afterLogout.mrOauthPending === null &&
     afterLogout.mrOauthClients === null &&
     afterLogout.mrNote === null &&
+    afterLogout.mrOpenRoom === null &&
     afterLogout.mrwKeys.length === 0;
   ok("all session/account mr.* and mrw.* storage keys are gone after logout (only mr.homeserver URL kept & prefilled)",
     accountKeysGone && afterLogout.mrHomeserver === expectedHomeserver &&
@@ -9628,6 +9630,25 @@ if (sessionUrl && part("session")) {
     const reloadDraftRestored = reloadRoomReopened && await page.waitText(reloadDraft, 10000);
     ok("a draft typed a moment before a reload survives it (stored at beforeunload)",
       reloadDraftRestored, `draft=${reloadDraft}`);
+
+    // 2c. A reload opens the room that was open, whichever has the newest message (phone
+    // finding F16): two rooms, of which one at most is on top of the list.
+    const reopened = [];
+    for (const name of ["Test Lounge", "Step 12 Check"]) {
+      await page.key("k", "KeyK", 75, 2);
+      await sleep(100);
+      await page.type(name);
+      await page.waitFor((t) => t.split("\n").slice(2).some((l) => l.slice(0, 26).includes(name)),
+        `${name} in the filtered list`, 30000);
+      await page.key("Enter", "Enter", 13);
+      const opened = await page.waitFor((t) => t.split("\n")[0].includes(name), `${name} opened`, 30000);
+      await page.navigate(sessionUrl);
+      await page.waitFor(synced, `synced after a reload in ${name}`, 60000);
+      await afterStart(page, "alice");
+      reopened.push(opened && await page.waitFor((t) => t.split("\n")[0].includes(name),
+        `${name} open again after the reload`, 10000));
+    }
+    ok("a reload opens the room that was open before", reopened.every(Boolean), JSON.stringify(reopened));
     // Clear the draft so it does not linger.
     await page.key("3", "Digit3", 51, 1);
     await sleep(50);

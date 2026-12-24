@@ -620,6 +620,13 @@ pub(crate) fn session_set(key: &str, value: &str) -> bool {
         .is_some_and(|storage| storage.set_item(key, value).is_ok())
 }
 
+/// Removes a single key from `sessionStorage`, if it can.
+pub(crate) fn session_remove(key: &str) {
+    if let Some(storage) = window().and_then(|w| w.session_storage().ok()).flatten() {
+        let _ = storage.remove_item(key);
+    }
+}
+
 /// Tests whether `sessionStorage` is currently writable via a tiny probe write/remove (`L5`).
 pub(crate) fn session_storage_writable() -> bool {
     const PROBE: &str = "mr._probe";
