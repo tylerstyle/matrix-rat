@@ -18,7 +18,7 @@ use crate::matrix::{
     MatrixHandle, RecoveryStatus, RoomMember, Security,
 };
 use crate::modal::{Modal, Setting, SettingsMenu};
-use crate::model::{ItemRef, RoomKind};
+use crate::model::{ItemRef, RoomKind, SendState};
 use crate::platform::Platform;
 use crate::ui;
 use crate::ui::hit::HitId;
@@ -320,46 +320,60 @@ fn a_second_tap_starts_a_chat_and_declines_an_invitation_also_on_a_phone() {
     }
 }
 
-/// With all that the question can say: what is lost, and that messages are caught.
+/// Whatever the question says is lost, with messages that are caught or not.
 #[test]
 fn a_second_tap_on_log_out_logs_out() {
-    for size in SIZES {
-        for selected in [Setting::IgnoredUsers, Setting::Logout] {
-            let mut screen = Screen::new(size);
-            screen.app.on_matrix(MatrixEvent::Security(Security {
-                backup: BackupStatus::Inactive,
-                recovery: RecoveryStatus::Ready,
-                ..Security::default()
-            }));
-            let menu = SettingsMenu::select_on(selected, false, Platform::Browser);
-            screen.app.modal = Some(Modal::Settings(menu));
-            screen.draw();
-            let sent = screen.tap_twice("Log out", "Enter again logs out", |screen| {
-                let sent = screen.sent();
-                let [MatrixCmd::Devices(DevicesCmd::CatchesAfterLogout { request })] =
-                    sent.as_slice()
-                else {
-                    panic!("{sent:?}");
-                };
-                screen
-                    .app
-                    .on_matrix(MatrixEvent::Devices(DevicesEvent::CatchesAfterLogout {
-                        request: *request,
-                        caught: true,
-                    }));
-                screen.draw();
-            });
-            let Some(sent) = sent else {
-                assert_eq!(selected, Setting::IgnoredUsers, "{}", screen.text());
-                continue;
-            };
-            assert!(
-                matches!(sent.as_slice(), [MatrixCmd::Logout]),
-                "{size:?}, from {selected:?}: {sent:?}\n{}",
-                screen.text()
-            );
+    // The last ones: where the settings just about fit.
+    let sizes = SIZES.into_iter().chain([(136, 10), (41, 58), (41, 64)]);
+    for size in sizes {
+        for unsent in [false, true] {
+            for backup in [BackupStatus::Enabled, BackupStatus::Inactive] {
+                for selected in [Setting::Profile, Setting::Sessions, Setting::Logout] {
+                    log_out(size, unsent, backup, selected);
+                }
+            }
         }
     }
+}
+
+/// Two taps on "Log out" in the settings, opened at the row `selected`.
+fn log_out(size: (u16, u16), unsent: bool, backup: BackupStatus, selected: Setting) {
+    let mut screen = Screen::new(size);
+    let app = &mut screen.app;
+    if unsent {
+        let room = app.active;
+        app.rooms[room].messages[0].state = SendState::Sending;
+    }
+    app.on_matrix(MatrixEvent::Security(Security {
+        backup,
+        recovery: RecoveryStatus::Ready,
+        ..Security::default()
+    }));
+    let menu = SettingsMenu::select_on(selected, false, Platform::Browser);
+    app.modal = Some(Modal::Settings(menu));
+    screen.draw();
+    let what = format!("{size:?}, unsent: {unsent}, {backup:?}, from {selected:?}");
+    let sent = screen.tap_twice("Log out", "Enter again logs out", |screen| {
+        let sent = screen.sent();
+        let [MatrixCmd::Devices(DevicesCmd::CatchesAfterLogout { request })] = sent.as_slice()
+        else {
+            panic!("{what}: {sent:?}");
+        };
+        let request = *request;
+        let caught = true;
+        let answer = DevicesEvent::CatchesAfterLogout { request, caught };
+        screen.app.on_matrix(MatrixEvent::Devices(answer));
+        screen.draw();
+    });
+    let Some(sent) = sent else {
+        assert_ne!(selected, Setting::Logout, "{what}\n{}", screen.text());
+        return;
+    };
+    assert!(
+        matches!(sent.as_slice(), [MatrixCmd::Logout]),
+        "{what}: {sent:?}\n{}",
+        screen.text()
+    );
 }
 
 /// The entry of the open menu that is selected.
