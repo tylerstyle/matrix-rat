@@ -2793,20 +2793,20 @@ impl App {
             }
         }
         match (to_be_read, result) {
-            // It stays there, beside the list of members that says more.
-            (_, Err(failed)) if asked_here && matches!(self.modal, Some(Modal::RoomInfo(_))) => {
-                self.setting_view_error(failed.text);
-                // What was shown ahead of the answer is not true; look again.
-                self.manage(ManageCmd::Info {
-                    room_id: room_id.to_owned(),
-                });
-            }
+            // In place of the room's info, which has a few lines for it and does not scroll.
             (Some(text), _) if asked_here => {
                 self.close_manage();
                 self.open_note(&text);
             }
             (Some(text), _) => self.tell_until_read(&text),
             (None, Ok(_)) => self.show_toast(done),
+            (None, Err(failed)) if asked_here && matches!(self.modal, Some(Modal::RoomInfo(_))) => {
+                self.setting_view_error(failed.text);
+                // What was shown ahead of the answer is not true; look again.
+                self.manage(ManageCmd::Info {
+                    room_id: room_id.to_owned(),
+                });
+            }
             (None, Err(failed)) => self.show_toast(format!("{user_id}: {}", failed.text)),
         }
     }
@@ -6179,14 +6179,74 @@ mod tests {
                 assert_eq!(toast(&app), format!("{ERIN}: {}", failed.text));
             }
         }
-        // Where the person was let in it is said there: the members are beside it.
+        // Any other failure to let someone in is said where they were let in.
         accepting_carol(&mut app, &mut commands);
-        accepted(&mut app, Err(maybe()));
-        assert_eq!(info(&app).error, Some(maybe().text));
+        let failed = InviteFailed::for_test("Could not accept that join request: no luck");
+        accepted(&mut app, Err(failed.clone()));
+        assert_eq!(info(&app).error, Some(failed.text));
         assert!(matches!(
             sent(&mut commands).as_slice(),
             [ManageCmd::Info { .. }]
         ));
+    }
+
+    /// The room's info has a few lines for what went wrong, and none in a low window: what may
+    /// have gone out is told in its place, where all of it can be read.
+    #[test]
+    fn what_may_have_gone_out_to_someone_let_in_can_be_read_to_its_end_on_a_phone() {
+        const WIDTH: u16 = 41;
+        let out = "Their devices may already have the keys to past messages";
+        let changed = "and their identity changed while these were sent: ask them whether they \
+                       reset it.";
+        for said in [
+            format!(
+                "It is not known whether {CAROL} was let in (the server could not be reached): \
+                 look at the member list. {out}, {changed}"
+            ),
+            format!("Could not accept that join request: not allowed. {out}."),
+            format!("Could not accept that join request: not allowed. {out}, {changed}"),
+        ] {
+            let (mut app, _terminal, mut commands) = connected();
+            accepting_carol(&mut app, &mut commands);
+            let failed = InviteFailed {
+                to_be_read: true,
+                ..InviteFailed::for_test(&said)
+            };
+            accepted(&mut app, Err(failed));
+            // Whom and what it is about comes first, as it is not beside it any more.
+            let told = format!("{CAROL} · Rats: {said}");
+            for height in [23, 9] {
+                let mut terminal = Terminal::new(TestBackend::new(WIDTH, height)).unwrap();
+                // Without the frame, and what is left free beside it and in it.
+                let lines = crate::text::wrap(&told, usize::from(WIDTH) - 6);
+                let mut shown = String::new();
+                for _ in &lines {
+                    shown.push_str(&screen(&mut app, &mut terminal));
+                    app.on_event(key(KeyCode::Down));
+                }
+                for line in &lines {
+                    find(&shown, line.trim_end());
+                }
+                app.on_event(key(KeyCode::Home));
+            }
+            assert!(matches!(
+                sent(&mut commands).as_slice(),
+                [ManageCmd::StopInfo]
+            ));
+            seen(&mut app);
+            app.on_event(key(KeyCode::Enter));
+            assert!(app.modal.is_none());
+            // Nothing of the wait is left when the room's info is opened again.
+            app.on_event(key(KeyCode::F(4)));
+            assert!(matches!(
+                sent(&mut commands).as_slice(),
+                [ManageCmd::Info { .. }]
+            ));
+            assert_eq!(info(&app).pending, None);
+            assert_eq!(info(&app).busy, None);
+            assert_eq!(info(&app).error, None);
+            assert!(info(&app).details.is_none());
+        }
     }
 
     /// One line, and no question: it holds for whoever is let in.

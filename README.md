@@ -1398,8 +1398,9 @@ There is no command that lists or removes profiles; a profile is its two folders
   window is open. It closes with `Enter`, `Esc` or a click beside it, not with a key you go on
   writing with. The invitation goes out last: if sharing fails, the person is not invited, and the
   popup stays open to try again or to invite without past messages. If the invitation itself fails,
-  their devices may already have the keys, which the popup then says, and turning sharing off does
-  not take them back; without being in the room they cannot get the messages.
+  their devices may already have the keys, which the popup then says (after a join request, a window
+  in place of Room info), and turning sharing off does not take them back; without being in the room
+  they cannot get the messages.
   The person's identity is looked at right before that, and watched until the invitation is out: if
   it changes before the keys are sent, nothing is sent and you are asked; if it changes after that,
   the answer says so. When the answer to an invitation gets lost, with past messages or without,
