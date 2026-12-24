@@ -2836,11 +2836,16 @@ pub(super) async fn recovery_here(client: &Client) -> RecoveryStatus {
 pub(super) mod tests {
     use std::time::Duration;
 
+    use matrix_sdk::config::SyncSettings;
+    use matrix_sdk::encryption::identities::Device;
     use matrix_sdk::ruma::api::client::account::register::v3::Request as RegisterRequest;
     use matrix_sdk::ruma::api::client::uiaa::{AuthData, RegistrationToken};
+    use matrix_sdk::ruma::events::secret::request::{
+        RequestAction, SecretName, ToDeviceSecretRequestEvent,
+    };
 
     use super::*;
-    use crate::matrix::{MatrixCmd, MatrixHandle, spawn};
+    use crate::matrix::{DevicesCmd, DevicesEvent, MatrixCmd, MatrixHandle, SessionTrust, spawn};
     use crate::paths::Paths;
 
     /// Whether this device is verified, and recovery's state, keep no waker for the
@@ -4004,9 +4009,9 @@ pub(super) mod tests {
         pair.shut_down().await;
     }
 
-    /// A plain SDK client (A) and a matrix-rat worker (B) on one new account, B verified
-    /// without the signing keys: the state the race leaves, but every time.
-    struct Unkeyed {
+    /// A plain SDK client (A) that has the account's signing keys, and a matrix-rat worker
+    /// (B), on one new account.
+    struct Beside {
         root: std::path::PathBuf,
         a: Client,
         a_sync: JoinHandle<()>,
@@ -4014,80 +4019,229 @@ pub(super) mod tests {
         recovery_key: Option<String>,
         b: MatrixHandle,
         b_events: crate::matrix::MatrixEventRx,
+        /// What B said last about how it stands.
+        b_status: Security,
     }
 
-    /// A sets up cross-signing (and recovery, if asked), B logs in, and A signs B's
-    /// device by hand (`Device::verify`), with no verification and so no keys sent.
-    async fn unkeyed(prefix: &str, recovery: bool) -> Unkeyed {
-        let (name, password) = new_account(prefix).await;
-        let root = std::env::temp_dir().join(format!("matrix-rat-{name}"));
-        let (a, a_sync) = plain_login(&name, &password).await;
-        let recovery_key = if recovery {
-            Some(
-                a.encryption()
-                    .recovery()
-                    .enable()
-                    .await
-                    .expect("recovery on A"),
-            )
-        } else {
-            None
-        };
-        let (b, mut b_events) = spawn(worker_paths(&root, "b"));
-        b.send(MatrixCmd::LoginPassword {
-            homeserver: homeserver(),
-            username: name,
-            password: password.into(),
-        });
-        wait_for(&mut b_events, "B unverified with A present", |e| {
-            matches!(e, MatrixEvent::Security(s)
-                if s.identity == Identity::Present
-                    && s.device == DeviceTrust::Unverified
-                    && s.other_devices)
-        })
-        .await;
-        let user_id = a.user_id().unwrap().to_owned();
-        let own = a.device_id().unwrap().to_owned();
-        let device = tokio::time::timeout(Duration::from_secs(30), async {
-            loop {
-                let devices = a.encryption().get_user_devices(&user_id).await.unwrap();
-                if let Some(device) = devices.devices().find(|d| d.device_id() != own) {
-                    return device;
-                }
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-        })
-        .await
-        .expect("A never saw B");
-        device.verify().await.expect("A signs B");
-        // Changed keys do not end a waiting sync request on Continuwuity 26.11, and its
-        // answer comes only once the 30 seconds of the next one are over as well: B may
-        // learn of the signature a whole minute later.
-        let mut status = None;
-        let limit = Duration::from_secs(100);
-        let verified = came_within(&mut b_events, "B verified", limit, |e| {
-            if let MatrixEvent::Security(s) = e
-                && s.device == DeviceTrust::Verified
-            {
-                status = Some(*s);
-            }
-            status.is_some()
-        })
-        .await;
-        assert!(verified, "B never learned that A signed it");
-        let status = status.unwrap();
-        assert!(crate::verify::keys_missing(&status), "{status:?}");
-        Unkeyed {
-            root,
-            a,
-            a_sync,
-            recovery_key,
-            b,
-            b_events,
+    impl Beside {
+        /// A sets up cross-signing (and recovery, if asked), and B logs in after it, and
+        /// after `before_b`, which gets the name and the password of the account.
+        async fn new<F: Future<Output = ()>>(
+            prefix: &str,
+            recovery: bool,
+            before_b: impl FnOnce(String, String) -> F,
+        ) -> Self {
+            let (name, password) = new_account(prefix).await;
+            let root = std::env::temp_dir().join(format!("matrix-rat-{name}"));
+            let (a, a_sync) = plain_login(&name, &password).await;
+            let recovery_key = if recovery {
+                let enabled = a.encryption().recovery().enable().await;
+                Some(enabled.expect("recovery on A"))
+            } else {
+                None
+            };
+            before_b(name.clone(), password.clone()).await;
+            let (b, b_events) = spawn(worker_paths(&root, "b"));
+            b.send(MatrixCmd::LoginPassword {
+                homeserver: homeserver(),
+                username: name,
+                password: password.into(),
+            });
+            let mut beside = Self {
+                root,
+                a,
+                a_sync,
+                recovery_key,
+                b,
+                b_events,
+                b_status: Security::default(),
+            };
+            beside
+                .stands("unverified with A present", |s| {
+                    s.identity == Identity::Present
+                        && s.device == DeviceTrust::Unverified
+                        && s.other_devices
+                })
+                .await;
+            beside
         }
-    }
 
-    impl Unkeyed {
+        /// Waits for an event of B's that the check accepts, and notes how B stands.
+        async fn wait(
+            &mut self,
+            what: &str,
+            mut check: impl FnMut(&MatrixEvent, &Security) -> bool,
+        ) {
+            // Changed keys do not end a waiting sync request on Continuwuity 26.11, and its
+            // answer comes only once the 30 seconds of the next one are over as well: B may
+            // learn of a signature a whole minute later.
+            let limit = Duration::from_secs(100);
+            let status = &mut self.b_status;
+            let came = came_within(&mut self.b_events, what, limit, |event| {
+                if let MatrixEvent::Security(now) = event {
+                    *status = *now;
+                }
+                check(event, status)
+            })
+            .await;
+            assert!(came, "B: timed out waiting for {what}: {:?}", self.b_status);
+        }
+
+        /// Waits until B stands as the check wants it.
+        async fn stands(&mut self, what: &str, check: impl Fn(&Security) -> bool) {
+            if !check(&self.b_status) {
+                self.wait(what, |_, status| check(status)).await;
+            }
+        }
+
+        /// This session in B's list of them, and whether B knows the identity behind the
+        /// signatures in it for sure.
+        fn listed(event: &MatrixEvent) -> Option<(crate::matrix::Session, bool)> {
+            match event {
+                MatrixEvent::Devices(DevicesEvent::List { list: Ok(list), .. }) => {
+                    let own = list.sessions.iter().find(|session| session.current)?;
+                    Some((own.clone(), list.vouched))
+                }
+                _ => None,
+            }
+        }
+
+        fn list_sessions(&self, watch: Option<u64>) {
+            self.b.send(MatrixCmd::Devices(DevicesCmd::Watch(watch)));
+        }
+
+        /// B's device as `client`, another one of the account, knows it, once it does.
+        async fn known_to(&mut self, client: &Client) -> Device {
+            self.list_sessions(Some(1));
+            let mut listed = None;
+            self.wait("its sessions", |event, _| {
+                listed = Self::listed(event);
+                listed.is_some()
+            })
+            .await;
+            self.list_sessions(None);
+            let (own, _) = listed.expect("just seen");
+            assert_eq!(own.trust, SessionTrust::Unverified);
+            let user_id = client.user_id().unwrap();
+            let device_id = OwnedDeviceId::from(own.device_id);
+            let encryption = client.encryption();
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    // Its sync may tell of B's keys much later.
+                    encryption.request_user_identity(user_id).await.unwrap();
+                    let device = encryption.get_device(user_id, &device_id).await;
+                    if let Some(device) = device.unwrap() {
+                        return device;
+                    }
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+            })
+            .await
+            .expect("B's keys never came")
+        }
+
+        /// A signs B's device by hand (`Device::verify`): the two compare nothing, and A
+        /// sends no keys. Returns once B has the signature, as its list of sessions says:
+        /// whether it knows the identity that made it for sure.
+        async fn signed_by_a(&mut self) -> bool {
+            let a = self.a.clone();
+            let device = self.known_to(&a).await;
+            self.list_sessions(Some(2));
+            device.verify().await.expect("A signs B");
+            let mut vouched = None;
+            self.wait("the signature of A", |event, _| {
+                vouched = Self::listed(event)
+                    .filter(|(own, _)| own.trust == SessionTrust::Verified)
+                    .map(|(_, vouched)| vouched);
+                vouched.is_some()
+            })
+            .await;
+            self.list_sessions(None);
+            vouched.expect("just seen")
+        }
+
+        /// B asks for a verification with `ask`, `other` answers it, and both say that they
+        /// match. Until B says so, nothing changes in how it stands. B confirms first, the
+        /// order with the window (`Order::NewFirst`), on purpose: where A signed B before, it
+        /// answers B's requests for the keys whatever the order.
+        async fn compared_with(&mut self, other: &Client, ask: VerifyCmd) {
+            let b_confirmed = Arc::new(Notify::new());
+            let answering = tokio::spawn(answer_one_request(
+                other.clone(),
+                Some(b_confirmed.clone()),
+                None,
+            ));
+            self.b.send(MatrixCmd::Verification(ask));
+            let before = self.b_status.device;
+            let run = async {
+                let mut answered = false;
+                loop {
+                    let update = match self.b_events.recv().await.expect("worker stopped") {
+                        MatrixEvent::Security(now) => {
+                            assert!(answered || now.device == before, "too early: {now:?}");
+                            self.b_status = now;
+                            continue;
+                        }
+                        MatrixEvent::Error(err) | MatrixEvent::ActionFailed(err) => panic!("{err}"),
+                        MatrixEvent::Verification(update) => update,
+                        _ => continue,
+                    };
+                    eprintln!("B: flow {} {:?}", update.flow, update.stage);
+                    // It is this device that is verified (again).
+                    assert!(update.own && update.this_device, "{update:?}");
+                    match update.stage {
+                        VerifyStage::Compare { .. } => {
+                            answered = true;
+                            self.b.send(MatrixCmd::Verification(VerifyCmd::Answer {
+                                flow: update.flow,
+                                answer: Answer::Match,
+                            }));
+                        }
+                        VerifyStage::Confirmed => b_confirmed.notify_one(),
+                        VerifyStage::Done => return,
+                        VerifyStage::Unconfirmed => panic!("it verified nothing"),
+                        VerifyStage::Cancelled { reason } => panic!("cancelled: {reason}"),
+                        _ => {}
+                    }
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(90), run)
+                .await
+                .expect("timed out during the verification");
+            tokio::time::timeout(Duration::from_secs(10), answering)
+                .await
+                .expect("the other device did not finish")
+                .expect("the other device failed");
+        }
+
+        /// The way out with another device: B asks A for a verification, and gets the
+        /// signing keys.
+        async fn verified_by_a(&mut self) {
+            let a = self.a.clone();
+            self.compared_with(&a, VerifyCmd::Request).await;
+            self.stands("the signing keys", with_keys).await;
+        }
+
+        /// The way out with the recovery key: it brings the signing keys and the backup key.
+        async fn recovered(&mut self) {
+            let key = self.recovery_key.take().expect("a recovery key");
+            self.stands("that it needs the recovery key", |s| {
+                s.recovery == RecoveryStatus::NeedsKey
+            })
+            .await;
+            self.b.send(MatrixCmd::Recover { key: key.into() });
+            let mut recovered = false;
+            self.wait("the signing keys and the backup", |event, status| {
+                match event {
+                    MatrixEvent::RecoverResult(Ok(_)) => recovered = true,
+                    MatrixEvent::RecoverResult(Err(err)) => panic!("recovery failed: {err}"),
+                    _ => {}
+                }
+                recovered && with_keys(status) && status.backup == BackupStatus::Enabled
+            })
+            .await;
+        }
+
         async fn shut_down(mut self) {
             self.b.send(MatrixCmd::Shutdown);
             while self.b_events.recv().await.is_some() {}
@@ -4096,96 +4250,119 @@ pub(super) mod tests {
         }
     }
 
-    /// The way out with another device: B, verified without the signing keys, asks
-    /// for a verification again, and gets them. B confirms first, the order with the
-    /// window (`Order::NewFirst`), on purpose: A trusts B already, so it answers B's
-    /// requests whatever the order.
+    /// B, signed by hand from A: it has the signature, and stays unverified, because it never
+    /// compared the identity that made it with anything.
+    async fn signed_by_hand(prefix: &str, recovery: bool) -> Beside {
+        let mut beside = Beside::new(prefix, recovery, |_, _| async {}).await;
+        assert!(!beside.signed_by_a().await, "B knows the identity for sure");
+        assert_eq!(beside.b_status.device, DeviceTrust::Unverified);
+        assert!(!beside.b_status.signing_keys, "{:?}", beside.b_status);
+        beside
+    }
+
+    /// A device that was only signed by hand is verified by a comparison, as any other.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver"]
+    async fn signed_by_hand_is_unverified_until_it_compared() {
+        trace();
+        let mut beside = signed_by_hand("ratbyhand", false).await;
+        beside.verified_by_a().await;
+        beside.shut_down().await;
+    }
+
+    /// The same with the recovery key.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver"]
+    async fn signed_by_hand_is_unverified_until_it_recovered() {
+        trace();
+        let mut beside = signed_by_hand("ratbyhandkey", true).await;
+        beside.recovered().await;
+        beside.shut_down().await;
+    }
+
+    /// B, verified without the signing keys: the state the race leaves, but every time. B
+    /// compares with a third device (C), which knows the account's identity for sure and has
+    /// none of the signing keys. A gets B's requests for them and refuses, for good, since it
+    /// does not trust B yet. Only then A signs B, by hand, and sends no keys with that.
+    async fn unkeyed(prefix: &str, recovery: bool) -> Beside {
+        let mut third = None;
+        let mut beside = Beside::new(prefix, recovery, |name, password| {
+            let third = &mut third;
+            async move {
+                let c = another_login(&name, &password).await;
+                let user_id = c.user_id().unwrap();
+                let identity = c.encryption().request_user_identity(user_id).await.unwrap();
+                let identity = identity.expect("the identity on C");
+                identity.verify().await.expect("C trusts the identity");
+                let status = c.encryption().cross_signing_status().await.unwrap();
+                assert!(!status.has_self_signing && !status.has_user_signing);
+                let c_sync = syncing(&c);
+                *third = Some((c, c_sync));
+            }
+        })
+        .await;
+        let (c, c_sync) = third.expect("C");
+        // The SDK has answered a request, or not, by when the handler for it runs.
+        let (tx, mut asked) = unbounded_channel();
+        beside
+            .a
+            .add_event_handler(move |ev: ToDeviceSecretRequestEvent| {
+                let tx = tx.clone();
+                async move {
+                    if let RequestAction::Request(wanted) = ev.content.action {
+                        let _ = tx.send(wanted.name);
+                    }
+                }
+            });
+        // C can only answer a device that it knows. (It is not signed itself, so a request
+        // to all the verified devices would not reach it.)
+        beside.known_to(&c).await;
+        let device_id = c.device_id().unwrap().to_string();
+        beside
+            .compared_with(&c, VerifyCmd::RequestDevice { device_id })
+            .await;
+        c_sync.abort();
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let mut open = vec![
+                SecretName::CrossSigningMasterKey,
+                SecretName::CrossSigningSelfSigningKey,
+                SecretName::CrossSigningUserSigningKey,
+                SecretName::RecoveryKey,
+            ];
+            while !open.is_empty() {
+                let name = asked.recv().await.expect("A stopped");
+                open.retain(|wanted| *wanted != name);
+            }
+        })
+        .await
+        .expect("B never asked A for the keys");
+        assert!(beside.signed_by_a().await, "B knows the identity");
+        beside
+            .stands("that it is verified", |s| s.device == DeviceTrust::Verified)
+            .await;
+        let status = &beside.b_status;
+        assert!(crate::verify::keys_missing(status), "{status:?}");
+        beside
+    }
+
+    /// B, verified without the signing keys, asks for a verification again, and gets them.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs a local homeserver"]
     async fn verified_without_keys_verify_again() {
         trace();
-        let mut unkeyed = unkeyed("ratagain", false).await;
-        let b_confirmed = Arc::new(Notify::new());
-        let answering = tokio::spawn(answer_one_request(
-            unkeyed.a.clone(),
-            Some(b_confirmed.clone()),
-            None,
-        ));
-        unkeyed.b.send(MatrixCmd::Verification(VerifyCmd::Request));
-        let mut keys = false;
-        let run = async {
-            loop {
-                let update = match unkeyed.b_events.recv().await.expect("worker stopped") {
-                    MatrixEvent::Security(s) => {
-                        keys = with_keys(&s);
-                        continue;
-                    }
-                    MatrixEvent::Error(err) | MatrixEvent::ActionFailed(err) => panic!("{err}"),
-                    MatrixEvent::Verification(update) => update,
-                    _ => continue,
-                };
-                eprintln!("B: flow {} {:?}", update.flow, update.stage);
-                // It is this device that is verified (again).
-                assert!(update.own && update.this_device, "{update:?}");
-                match update.stage {
-                    VerifyStage::Compare { .. } => {
-                        unkeyed.b.send(MatrixCmd::Verification(VerifyCmd::Answer {
-                            flow: update.flow,
-                            answer: Answer::Match,
-                        }));
-                    }
-                    VerifyStage::Confirmed => b_confirmed.notify_one(),
-                    VerifyStage::Done => return,
-                    VerifyStage::Cancelled { reason } => panic!("cancelled: {reason}"),
-                    _ => {}
-                }
-            }
-        };
-        tokio::time::timeout(Duration::from_secs(90), run)
-            .await
-            .expect("timed out during the verification");
-        tokio::time::timeout(Duration::from_secs(10), answering)
-            .await
-            .expect("A did not finish")
-            .expect("A failed");
-        if !keys {
-            wait_for(
-                &mut unkeyed.b_events,
-                "B with the signing keys",
-                |e| matches!(e, MatrixEvent::Security(s) if with_keys(s)),
-            )
-            .await;
-        }
-        unkeyed.shut_down().await;
+        let mut beside = unkeyed("ratagain", false).await;
+        beside.verified_by_a().await;
+        beside.shut_down().await;
     }
 
-    /// The way out with the recovery key: it brings the signing keys and the backup key.
+    /// The same with the recovery key.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs a local homeserver"]
     async fn verified_without_keys_recovery_key() {
         trace();
-        let mut unkeyed = unkeyed("ratrecover", true).await;
-        let key = unkeyed.recovery_key.take().expect("a recovery key");
-        unkeyed.b.send(MatrixCmd::Recover { key: key.into() });
-        let (mut recovered, mut keys, mut backup) = (false, false, false);
-        wait_for(
-            &mut unkeyed.b_events,
-            "B recovered, with the signing keys and the backup",
-            |e| {
-                match e {
-                    MatrixEvent::RecoverResult(Ok(_)) => recovered = true,
-                    MatrixEvent::RecoverResult(Err(err)) => panic!("recovery failed: {err}"),
-                    MatrixEvent::Security(s) => {
-                        keys = with_keys(s);
-                        backup = s.backup == BackupStatus::Enabled;
-                    }
-                    _ => {}
-                }
-                recovered && keys && backup
-            },
-        )
-        .await;
-        unkeyed.shut_down().await;
+        let mut beside = unkeyed("ratrecover", true).await;
+        beside.recovered().await;
+        beside.shut_down().await;
     }
 
     /// The other device as a plain SDK client (like Element would be): answers one
@@ -4253,7 +4430,6 @@ pub(super) mod tests {
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs a local homeserver"]
     async fn history_unlocks_after_verification() {
-        use matrix_sdk::config::SyncSettings;
         use matrix_sdk::ruma::api::client::room::create_room::v3::Request as CreateRoom;
         use matrix_sdk::ruma::events::InitialStateEvent;
         use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
@@ -4448,7 +4624,24 @@ pub(super) mod tests {
         name: &str,
         password: &str,
     ) -> (Client, JoinHandle<()>) {
-        use matrix_sdk::config::SyncSettings;
+        let client = another_login(name, password).await;
+        assert_eq!(
+            set_up_cross_signing(&client, Some(password.to_owned().into())).await,
+            SetUpOutcome::Done
+        );
+        let syncing = syncing(&client);
+        (client, syncing)
+    }
+
+    fn syncing(client: &Client) -> JoinHandle<()> {
+        let client = client.clone();
+        tokio::spawn(async move {
+            let _ = client.sync(SyncSettings::default()).await;
+        })
+    }
+
+    /// A plain SDK client logged in to the account, and no more than that: it has synced once.
+    async fn another_login(name: &str, password: &str) -> Client {
         let client = Client::builder()
             .homeserver_url(homeserver())
             .build()
@@ -4464,17 +4657,7 @@ pub(super) mod tests {
             .sync_once(SyncSettings::default())
             .await
             .expect("sync");
-        assert_eq!(
-            set_up_cross_signing(&client, Some(password.to_owned().into())).await,
-            SetUpOutcome::Done
-        );
-        let syncing = tokio::spawn({
-            let client = client.clone();
-            async move {
-                let _ = client.sync(SyncSettings::default()).await;
-            }
-        });
-        (client, syncing)
+        client
     }
 
     /// An encrypted direct chat from `client` with `user`.

@@ -1013,6 +1013,7 @@ mod on_a_server {
     };
 
     mod login_here;
+    mod not_kept;
 
     const LONG: Duration = Duration::from_secs(60);
 

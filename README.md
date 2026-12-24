@@ -230,8 +230,19 @@ You need an existing Matrix account; matrix-rat does not register new ones.
 3. **Chat:** pick a room with the mouse or `Ctrl-K`, type, press `Enter`.
 
 `Esc` stops a login with a password or by the browser. Once matrix-rat has begun to save it,
-it is too late for that: the login is finished, and the login screen says so. Closing the app
-at that moment waits for it as well, a few seconds at most.
+or to log one out again that failed, it is too late for that, and the login screen says so.
+Closing the app at that moment waits for it as well, a few seconds at most.
+
+A new login that cannot be saved (the disk is full, or the keyring refuses) does not stay on
+your account: matrix-rat logs it out again and says so. Where that could not be done, it names
+the account whose list of devices may still have it, where you can sign it out. An expired
+session that you log in again keeps its device, also when that cannot be saved: signing it out
+would lose its keys. Try again then.
+
+An expired session is logged in again as the account it belongs to. If you come back as
+another one (your browser may still be signed in there), matrix-rat says so, logs that login
+out again and changes nothing. To use another account in this profile, choose **Log out**
+first.
 
 A homeserver typed with `http://` is not encrypted on the way: others on the network can read
 your password, the key of your login, who you write to and when (messages in encrypted rooms
@@ -473,7 +484,17 @@ it off (`Tab`, then `Space`, or a click) they read only what is written from the
 sent cannot be taken back. Where there is nothing to choose, a line says what holds in that room:
 its **Who can read history** setting shows newcomers only what comes after them, the room is not
 encrypted and they can read it all, or this device or account cannot share yet (verify it, or set
-up recovery). Accepting a join request shares in the same way, and says so.
+up recovery). Accepting a join request shares in the same way: a line above the requests says so
+beforehand, and the answer says that it happened.
+
+Before past messages go to someone you have met before, matrix-rat asks the server which
+encryption identity they have now. If it changed, the switch goes off and the popup says why: most
+people reset it themselves, so ask them, and turn the switch on if you want to share all the same
+(which takes the reason on screen and a moment to read it). If the server does not say, the switch
+goes off too, and says that instead; if it only cannot reach the person's own server, matrix-rat does
+not get to see that, and goes by the identity it knows. Someone you had verified, and whose
+verification no longer holds, gets no past messages until you verify them again or withdraw the
+verification. Accepting a join request opens the same popup in these cases.
 
 **When someone's encryption identity changes** (they reset it, or someone may be listening
 in), the room says so above its messages: `"⚠ Bob's identity changed"` with
@@ -1385,10 +1406,16 @@ There is no command that lists or removes profiles; a profile is its two folders
   for messages that were written while the room's history was open to new members, in an
   encrypted file that only the person's own verified devices can open (someone without
   one is invited and gets nothing, which is said). It can take a while in a big room; the popup
-  can be closed meanwhile. The invitation goes out last: if sharing fails, the person is not
-  invited, and the popup stays open to try again or to invite without past messages. If the server
-  refuses the invitation itself, their devices may already have the keys, which the popup then
-  says; without being in the room they cannot get the messages.
+  can be closed meanwhile. If something has to be said about the person first, they are not invited
+  yet: a window says so then, after a note if you are typing or another window is open. The invitation
+  goes out last: if sharing fails, the person is not invited, and the popup stays open to try again
+  or to invite without past messages. If the server refuses the invitation itself, their devices may
+  already have the keys, which the popup then says; without being in the room they cannot get the
+  messages.
+  The person's identity is looked at right before that, and watched until the invitation is out: if
+  it changes before the keys are sent, nothing is sent and you are asked; if it changes after that,
+  the answer says so. Where the server gives no answer to whether the invitation went out, that is
+  what is said: the member list shows it.
   History others share with you is read as soon as you accept their invitation.
 - **"⚠ Bob's identity changed"** does not stop you from writing to Bob: the Matrix library
   matrix-rat builds on shares a room's keys with all of a person's devices. Accepting a new
