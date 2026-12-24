@@ -560,12 +560,12 @@ fn flow_body(
         }
         VerifyStage::Cancelled { reason } => vec![Row::Text(format!("✕ {reason}"), Role::Error)],
     };
-    let footer = if flow.stage.is_final() && buttons.len() > 1 {
+    let closes =
+        flow.stage.is_final() || matches!(flow.stage, VerifyStage::Saving | VerifyStage::Requested);
+    let footer = if closes && buttons.len() > 1 {
         "Tab move · Enter choose · Esc close"
-    } else if flow.stage.is_final() || flow.stage == VerifyStage::Saving || refused.is_some() {
+    } else if closes {
         "Enter or Esc close"
-    } else if flow.stage == VerifyStage::Requested {
-        "Tab move · Enter choose · Esc decline"
     } else {
         "Tab move · Enter choose · Esc cancel"
     };

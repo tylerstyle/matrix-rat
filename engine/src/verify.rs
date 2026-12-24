@@ -146,6 +146,12 @@ impl VerifyState {
         self.people_refusal(now)
     }
 
+    /// Someone asks, and that was not answered here yet.
+    pub fn requested(&self) -> bool {
+        self.active()
+            .is_some_and(|flow| flow.stage == VerifyStage::Requested)
+    }
+
     /// Another person asks, and this device cannot answer that.
     pub fn request_refused(&self, now: Instant) -> Option<PeopleRefusal> {
         self.active()
@@ -653,17 +659,11 @@ impl VerifyPopup {
         self.kind == PopupKind::SetUp && self.password.is_some() && !state.setting_up
     }
 
-    /// What Esc does: decline, cancel or close, whichever fits. (A request that cannot be
-    /// answered here is not declined: that would end it for the user's other devices, too.)
+    /// What Esc does: cancel or close, whichever fits. (A request that was not answered here is
+    /// only closed: to decline it would end it for the user's other devices, too.)
     pub fn escape(&self, state: &VerifyState) -> Button {
         match (self.kind, state.active().map(|f| &f.stage)) {
-            (PopupKind::Flow, Some(VerifyStage::Requested))
-                if state.request_refused(Instant::now()).is_some() =>
-            {
-                Button::Close
-            }
-            (PopupKind::Flow, Some(VerifyStage::Requested)) => Button::Decline,
-            (PopupKind::Flow, Some(VerifyStage::Saving)) => Button::Close,
+            (PopupKind::Flow, Some(VerifyStage::Requested | VerifyStage::Saving)) => Button::Close,
             (PopupKind::Flow, Some(_)) => Button::Cancel,
             _ => Button::Close,
         }
@@ -731,7 +731,7 @@ mod tests {
         let state = flow(VerifyStage::Requested);
         assert_eq!(popup.buttons(&state), [Button::Accept, Button::Decline]);
         assert_eq!(popup.focused(&state), Some(Button::Decline));
-        assert_eq!(popup.escape(&state), Button::Decline);
+        assert_eq!(popup.escape(&state), Button::Close);
         popup.step(&state, 1);
         assert_eq!(popup.focused(&state), Some(Button::Accept));
 

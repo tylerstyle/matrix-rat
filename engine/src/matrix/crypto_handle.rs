@@ -137,6 +137,26 @@ impl CryptoHandle {
         true
     }
 
+    /// Ends the verification `flow` with `user` on this device alone, and tells nobody: another
+    /// device of ours is in the middle of it, or may still answer. As long as it is open here,
+    /// the SDK (0.21) ends it for everybody: together with the next request of theirs, and when
+    /// its time is up.
+    pub(super) async fn leave(&self, user: &UserId, flow: &str) {
+        let Some(inner) = self.inner.as_ref().and_then(Weak::upgrade) else {
+            return;
+        };
+        let machine = inner.olm_machine().await;
+        let request = machine
+            .as_ref()
+            .and_then(|machine| machine.get_verification_request(user, flow));
+        if let Some(request) =
+            request.filter(|request| !request.is_done() && !request.is_cancelled())
+        {
+            // What it hands back is the message that would tell them.
+            drop(request.cancel());
+        }
+    }
+
     /// Whether a verification with `user` is going on. The SDK ends it when it is told of
     /// another request of theirs, and that one with it.
     pub(super) async fn verifies(&self, user: &UserId) -> bool {

@@ -14,6 +14,9 @@ use crate::verify::{
     still_checking, stuck,
 };
 
+/// A note after a request was closed without an answer.
+const LEFT_OPEN: &str = "Not answered here: another device of yours still can";
+
 impl App {
     /// The verification popup is showing the running verification.
     fn flow_popup_open(&self) -> bool {
@@ -139,9 +142,12 @@ impl App {
                 self.close_verify_popup();
                 command
             }
-            // Another person's request that cannot be answered here: left as it is, for the
-            // user's other devices, and out of the way of verifying this one.
-            Button::Close if self.verify.request_refused(Instant::now()).is_some() => {
+            // A request that was not answered here, or cannot be: left as it is, for the user's
+            // other devices, and out of the way of verifying this one.
+            Button::Close if self.verify.requested() => {
+                if self.verify.request_refused(Instant::now()).is_none() {
+                    self.show_toast(LEFT_OPEN);
+                }
                 let command = answer(Answer::Leave);
                 self.verify.dismissed = flow;
                 self.verify.flow = None;
@@ -1327,14 +1333,16 @@ mod tests {
     }
 
     #[test]
-    fn esc_declines_and_later_updates_are_ignored() {
+    fn esc_leaves_a_request_to_other_devices_and_later_updates_are_ignored() {
         let (mut app, mut terminal, mut commands) = connected();
         app.on_matrix(update(4, VerifyStage::Requested));
         redraw(&mut app, &mut terminal);
-        // Esc needs no guard: it only ever says no.
+        // Esc needs no guard: it answers nothing.
         app.on_event(key(KeyCode::Esc));
-        assert_eq!(drain(&mut commands), ["Verification(Answer(4, Cancel))"]);
+        assert_eq!(drain(&mut commands), ["Verification(Answer(4, Leave))"]);
         assert!(app.modal.is_none());
+        let toast = app.toast.take().map(|(text, _)| text);
+        assert_eq!(toast.as_deref(), Some(LEFT_OPEN));
         app.on_matrix(update(
             4,
             VerifyStage::Cancelled {
@@ -1347,6 +1355,20 @@ mod tests {
         app.on_matrix(update(5, compare()));
         app.on_event(key(KeyCode::Esc));
         assert_eq!(drain(&mut commands), ["Verification(Answer(5, Cancel))"]);
+    }
+
+    /// The button is the user's word: the other side is told.
+    #[test]
+    fn decline_says_no_for_all_devices() {
+        let (mut app, mut terminal, mut commands) = connected();
+        app.on_matrix(update(4, VerifyStage::Requested));
+        let screen = redraw(&mut app, &mut terminal);
+        find(&screen, "Esc close");
+        wait_guard(&mut app);
+        let (col, row) = find(&screen, "Decline");
+        app.on_event(click(col + 2, row));
+        assert_eq!(drain(&mut commands), ["Verification(Answer(4, Cancel))"]);
+        assert!(app.modal.is_none() && app.toast.is_none());
     }
 
     #[test]

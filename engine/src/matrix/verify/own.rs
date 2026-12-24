@@ -250,7 +250,7 @@ fn room_with() -> (&'static RoomId, &'static UserId) {
     (room(), user_id!("@them:localhost"))
 }
 
-fn members() -> Vec<Value> {
+pub(super) fn members() -> Vec<Value> {
     [me(), room_with().1]
         .map(|user| {
             let mut joined = fake::state(
