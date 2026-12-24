@@ -4270,6 +4270,76 @@ if (part("viewport")) {
       ok("safe-area insets: #term, #bar, #overlay, overlay #field, and room taps respect insets",
         fitsInset(sg) && termInside && overlayClear && safeErr <= 2.0 && fitsInset(wideTerm) && tappedRight,
         JSON.stringify({ safeLayout, safeErr: Number(safeErr.toFixed(2)), targetName, tappedRight }));
+
+      // The bottom inset and an open keyboard together, with the numbers measured on an
+      // iPhone (a web app on the home screen): 402x812 without the keyboard, 402x416 with it,
+      // and a bottom inset of 34 in both. While the keyboard covers that edge the page must
+      // not keep the inset free, whether the keyboard shrinks the layout along with the
+      // visual viewport (home screen, Android) or the visual viewport alone (Safari).
+      await safePage.cmd("Emulation.setSafeAreaInsetsOverride", {
+        insets: { top: 0, bottom: 34, left: 0, right: 0 },
+      });
+      const phoneSize = (width, height) => safePage.cmd("Emulation.setDeviceMetricsOverride", {
+        width, height, screenWidth: 402, screenHeight: 874, deviceScaleFactor: 1, mobile: true,
+      });
+      const bottom = () => safePage.eval(`(() => {
+        const rows = document.querySelectorAll('#term_ratzilla_grid > *');
+        const body = document.body.getBoundingClientRect();
+        const term = document.getElementById('term').getBoundingClientRect();
+        const cell = rows.length ? rows[rows.length - 1].getBoundingClientRect() : null;
+        return {
+          open: document.body.classList.contains('mr-kbd-open'),
+          pad: parseFloat(getComputedStyle(document.body).paddingBottom) || 0,
+          free: Math.round((body.bottom - term.bottom) * 10) / 10,
+          rest: cell ? Math.round((term.bottom - cell.bottom) * 10) / 10 : null,
+          cellH: cell ? cell.height : 0,
+          height: Math.round(body.height),
+          typing: !!document.activeElement && document.activeElement.id === 'field-text',
+          visual: window.visualViewport.height,
+          layout: document.documentElement.clientHeight,
+        };
+      })()`);
+      const settled = async (want) => {
+        let seen = null;
+        for (let i = 0; i < 40; i++) {
+          seen = await bottom();
+          if (want(seen)) return { ok: true, seen };
+          await sleep(100);
+        }
+        return { ok: false, seen };
+      };
+      const free = (height) => (s) => s.height === height && s.open && s.pad === 0 && s.free < 0.5 &&
+        s.rest !== null && s.rest < s.cellH;
+      const kept = (height) => (s) => s.height === height && !s.open && s.pad === 34 && s.free >= 33.5;
+      await phoneSize(402, 812);
+      const before = await settled(kept(812));
+      const field = (await safePage.fieldState()).rect;
+      await safePage.tap(field.left + field.width / 2, field.top + field.height / 2, 9);
+      const typing = await settled((s) => s.typing && kept(812)(s));
+      await phoneSize(402, 416);
+      const open = await settled(free(416));
+      await phoneSize(874, 150);
+      const turned = await settled(free(150));
+      await phoneSize(402, 416);
+      const back = await settled(free(416));
+      await phoneSize(402, 812);
+      const gone = await settled(kept(812));
+      ok("safe-area insets: a keyboard that shrinks the layout too leaves no margin above it, also when turned",
+        before.ok && typing.ok && open.ok && turned.ok && back.ok && gone.ok,
+        JSON.stringify({ before, typing, open, turned, back, gone }));
+
+      const visualOnly = (height) => safePage.eval(`(() => {
+        const vv = window.visualViewport;
+        if (${height}) Object.defineProperty(vv, 'height', { configurable: true, get: () => ${height} });
+        else delete vv.height;
+        vv.dispatchEvent(new Event('resize'));
+      })()`);
+      await visualOnly(416);
+      const over = await settled((s) => s.layout === 812 && free(416)(s));
+      await visualOnly(0);
+      const overGone = await settled(kept(812));
+      ok("safe-area insets: a keyboard over the layout leaves no margin above it",
+        over.ok && overGone.ok, JSON.stringify({ over, overGone }));
     }
   } finally {
     await safePage.cmd("Emulation.setSafeAreaInsetsOverride", {

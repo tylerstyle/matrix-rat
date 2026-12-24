@@ -10,9 +10,16 @@
 /// full layout size instead of shrinking the grid to the zoomed window.
 pub const ZOOM_EPSILON: f64 = 0.01;
 
-/// Minimum difference (CSS pixels) between the layout viewport height and the visual
-/// viewport height to treat the on-screen soft keyboard as open.
+/// How much height (CSS pixels) has to be missing to treat the on-screen soft keyboard as
+/// open: of the visual viewport against the layout viewport ([`soft_keyboard_open`]) or
+/// against the page's own height before ([`KeyboardTracker`]).
 pub const KEYBOARD_OPEN_THRESHOLD_PX: f64 = 120.0;
+
+/// The part of the screen's height below which a page as wide as the screen is taken to
+/// have a soft keyboard under it, when it is first seen at that width with a text field
+/// focused (turned while typing). Browser bars alone leave more than four fifths, the
+/// flattest keyboard (a tablet held upright) about 70 %.
+const KEYBOARD_SCREEN_SHARE: f64 = 0.75;
 
 /// Fixed chrome heights (in CSS pixels) around `#term` inside `body`.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -97,6 +104,102 @@ pub fn soft_keyboard_open(layout_h: f64, metrics: VisualViewportMetrics) -> bool
         return false;
     }
     layout_h - metrics.height >= KEYBOARD_OPEN_THRESHOLD_PX
+}
+
+/// What the page looks like at one moment, for [`KeyboardTracker::update`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KeyboardSample {
+    /// Height of the layout viewport.
+    pub layout_h: f64,
+    pub metrics: VisualViewportMetrics,
+    /// Whether a control that brings up the keyboard has the focus.
+    pub text_focused: bool,
+    /// Width and height of the screen, in either order (iOS never turns them), if known.
+    pub screen: Option<(f64, f64)>,
+}
+
+impl KeyboardSample {
+    /// The screen's height at the page's width, if the page is as wide as the screen.
+    fn screen_height(self) -> Option<f64> {
+        let (a, b) = self.screen?;
+        let (short, long) = (a.min(b), a.max(b));
+        if (self.metrics.width - long).abs() <= 1.0 {
+            Some(short)
+        } else if (self.metrics.width - short).abs() <= 1.0 {
+            Some(long)
+        } else {
+            None
+        }
+    }
+}
+
+/// Tells from one sample to the next whether the on-screen soft keyboard is open.
+///
+/// Where the keyboard covers only the visual viewport, [`soft_keyboard_open`] sees it at
+/// once. Browsers that follow the page's `interactive-widget=resizes-content` (Chrome on
+/// Android, web apps on the iOS home screen) shrink the layout viewport along with it, and
+/// the two heights stay equal; there, the page's own height before is what tells.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct KeyboardTracker {
+    /// The width `full` was seen at.
+    width: f64,
+    /// The height without a keyboard.
+    full: f64,
+    /// The smallest height since the keyboard opened, while it is open.
+    low: Option<f64>,
+}
+
+impl KeyboardTracker {
+    /// Takes the next sample and says whether the keyboard is open. A pinch-zoomed page and
+    /// invalid values never count as open, and leave what is known as it is.
+    pub fn update(&mut self, sample: KeyboardSample) -> bool {
+        if viewport_pin(sample.metrics).is_none() {
+            return false;
+        }
+        self.follow(sample);
+        self.low.is_some() || soft_keyboard_open(sample.layout_h, sample.metrics)
+    }
+
+    fn follow(&mut self, sample: KeyboardSample) {
+        let height = sample.metrics.height;
+        if (sample.metrics.width - self.width).abs() > 0.5 {
+            // Turned, or a window of another size: the height before says nothing here.
+            self.width = sample.metrics.width;
+            let typing = sample.text_focused || self.low.is_some();
+            self.low = match sample.screen_height() {
+                Some(screen) if typing && height < screen * KEYBOARD_SCREEN_SHARE => Some(height),
+                Some(_) => None,
+                None => self.low.map(|_| height),
+            };
+            self.full = match (self.low, sample.screen_height()) {
+                (None, _) => height,
+                (Some(_), Some(screen)) => screen,
+                (Some(_), None) => self.full.max(height + KEYBOARD_OPEN_THRESHOLD_PX),
+            };
+            return;
+        }
+        match self.low {
+            // Open until the height comes back, not until the focus goes: the keyboard's way
+            // down takes a moment, and another field may take the focus before it is gone.
+            Some(low) => {
+                let low = low.min(height);
+                let back = height - low >= KEYBOARD_OPEN_THRESHOLD_PX
+                    || self.full - height < KEYBOARD_OPEN_THRESHOLD_PX;
+                self.low = (!back).then_some(low);
+                if back {
+                    self.full = height;
+                }
+            }
+            None if sample.text_focused => {
+                self.full = self.full.max(height);
+                if self.full - height >= KEYBOARD_OPEN_THRESHOLD_PX {
+                    self.low = Some(height);
+                }
+            }
+            // No keyboard without a text field: a window made lower, a split screen.
+            None => self.full = height,
+        }
+    }
 }
 
 /// Whether transitioning from `before` to `after` changes the pinned container's width or
@@ -556,6 +659,108 @@ mod tests {
         assert_eq!(wide_glyph_scale(9.0, 18.0, 60.0, 60.0), 0.5);
         assert_eq!(wide_glyph_scale(0.0, 18.0, 20.0, 20.0), 1.0);
         assert_eq!(wide_glyph_scale(9.0, f32::NAN, 20.0, 20.0), 1.0);
+    }
+
+    /// A sample whose layout viewport is as high as the visual one, on a 402x874 phone.
+    fn resized(width: f64, height: f64, text_focused: bool) -> KeyboardSample {
+        KeyboardSample {
+            layout_h: height,
+            metrics: vv(width, height, 0.0, 0.0, 1.0),
+            text_focused,
+            screen: Some((402.0, 874.0)),
+        }
+    }
+
+    #[test]
+    fn a_keyboard_that_shrinks_the_layout_too_counts_as_open() {
+        // Measured in a web app on the iOS home screen: 812 px without the keyboard, 416
+        // with it, for the layout viewport and the visual one alike.
+        let mut keyboard = KeyboardTracker::default();
+        assert!(!keyboard.update(resized(402.0, 812.0, false)));
+        assert!(!keyboard.update(resized(402.0, 812.0, true)));
+        assert!(keyboard.update(resized(402.0, 416.0, true)));
+        // Its row of suggestions comes and goes.
+        assert!(keyboard.update(resized(402.0, 372.0, true)));
+        assert!(keyboard.update(resized(402.0, 416.0, true)));
+        assert!(!keyboard.update(resized(402.0, 812.0, true)));
+        assert!(keyboard.update(resized(402.0, 416.0, true)));
+        assert!(!keyboard.update(resized(402.0, 812.0, false)));
+    }
+
+    #[test]
+    fn the_keyboard_stays_open_while_the_focus_moves_from_one_field_to_the_next() {
+        let mut keyboard = KeyboardTracker::default();
+        keyboard.update(resized(402.0, 812.0, false));
+        assert!(keyboard.update(resized(402.0, 416.0, true)));
+        assert!(keyboard.update(resized(402.0, 416.0, false)));
+        assert!(keyboard.update(resized(402.0, 416.0, true)));
+        assert!(keyboard.update(resized(402.0, 416.0, false)));
+        assert!(!keyboard.update(resized(402.0, 812.0, false)));
+    }
+
+    #[test]
+    fn turning_the_phone_while_typing_keeps_the_keyboard_open() {
+        let mut keyboard = KeyboardTracker::default();
+        keyboard.update(resized(402.0, 812.0, false));
+        assert!(keyboard.update(resized(402.0, 416.0, true)));
+        assert!(keyboard.update(resized(874.0, 150.0, true)));
+        assert!(!keyboard.update(resized(874.0, 402.0, true)));
+        assert!(keyboard.update(resized(874.0, 150.0, true)));
+        assert!(keyboard.update(resized(402.0, 416.0, true)));
+        assert!(!keyboard.update(resized(402.0, 812.0, false)));
+        // Turned with a field focused and no keyboard on the screen (a real one is
+        // connected), with the browser's bars taking their part.
+        assert!(!keyboard.update(resized(874.0, 340.0, true)));
+        assert!(!keyboard.update(resized(402.0, 714.0, true)));
+    }
+
+    #[test]
+    fn a_lower_window_is_not_a_keyboard() {
+        // Without a text field focused: a split screen, a window made lower.
+        let mut keyboard = KeyboardTracker::default();
+        keyboard.update(resized(402.0, 812.0, false));
+        assert!(!keyboard.update(resized(402.0, 500.0, false)));
+        // A field takes the focus there: still none until the height shrinks again, and
+        // none once it is back at the half of the screen.
+        assert!(!keyboard.update(resized(402.0, 500.0, true)));
+        assert!(keyboard.update(resized(402.0, 200.0, true)));
+        assert!(!keyboard.update(resized(402.0, 500.0, true)));
+        assert!(!keyboard.update(resized(402.0, 500.0, false)));
+    }
+
+    #[test]
+    fn a_window_narrower_than_the_screen_keeps_the_keyboard_through_a_new_width() {
+        let mut keyboard = KeyboardTracker::default();
+        keyboard.update(resized(600.0, 700.0, false));
+        assert!(keyboard.update(resized(600.0, 400.0, true)));
+        assert!(keyboard.update(resized(500.0, 420.0, true)));
+        assert!(!keyboard.update(resized(500.0, 700.0, true)));
+        // Another width without a keyboard is no reason to see one.
+        assert!(!keyboard.update(resized(700.0, 300.0, true)));
+    }
+
+    #[test]
+    fn a_keyboard_over_the_layout_is_seen_as_before_and_zoom_and_bad_values_change_nothing() {
+        let mut keyboard = KeyboardTracker::default();
+        let over = |height: f64, scale: f64| KeyboardSample {
+            layout_h: 844.0,
+            metrics: vv(390.0, height, 0.0, 0.0, scale),
+            text_focused: false,
+            screen: None,
+        };
+        assert!(!keyboard.update(over(844.0, 1.0)));
+        assert!(keyboard.update(over(440.0, 1.0)));
+        assert!(!keyboard.update(over(844.0, 1.0)));
+
+        let mut keyboard = KeyboardTracker::default();
+        keyboard.update(resized(402.0, 812.0, false));
+        assert!(keyboard.update(resized(402.0, 416.0, true)));
+        let known = keyboard;
+        assert!(!keyboard.update(over(220.0, 2.0)));
+        assert!(!keyboard.update(over(f64::NAN, 1.0)));
+        assert!(!keyboard.update(over(0.0, 1.0)));
+        assert_eq!(keyboard, known);
+        assert!(keyboard.update(resized(402.0, 416.0, true)));
     }
 
     #[test]

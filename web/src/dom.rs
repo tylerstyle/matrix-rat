@@ -21,7 +21,7 @@ use web_sys::{
 };
 
 use crate::page;
-use crate::viewport::{self, ViewportPin, VisualViewportMetrics};
+use crate::viewport::{self, KeyboardSample, ViewportPin, VisualViewportMetrics};
 
 pub(crate) fn window() -> Option<Window> {
     web_sys::window()
@@ -712,9 +712,36 @@ pub(crate) fn visual_viewport_metrics(viewport: &VisualViewport) -> VisualViewpo
     }
 }
 
-/// Layout viewport height in CSS pixels (stays full height on iOS Safari while the soft
-/// keyboard shrinks `visualViewport.height`).
-pub(crate) fn layout_viewport_height() -> f64 {
+/// What [`crate::viewport::KeyboardTracker`] needs to know about the page as it is now.
+pub(crate) fn keyboard_sample(metrics: VisualViewportMetrics) -> KeyboardSample {
+    let screen = window()
+        .and_then(|window| window.screen().ok())
+        .and_then(|screen| Some((screen.width().ok()?, screen.height().ok()?)));
+    KeyboardSample {
+        layout_h: layout_viewport_height(),
+        metrics,
+        text_focused: text_control_focused(),
+        screen: screen.map(|(width, height)| (f64::from(width), f64::from(height))),
+    }
+}
+
+/// Whether the focused element is one that brings up the on-screen keyboard.
+fn text_control_focused() -> bool {
+    let Some(active) = document().and_then(|document| document.active_element()) else {
+        return false;
+    };
+    if let Some(input) = active.dyn_ref::<HtmlInputElement>() {
+        return matches!(
+            input.type_().as_str(),
+            "text" | "password" | "search" | "email" | "url" | "tel" | "number"
+        );
+    }
+    active.tag_name().eq_ignore_ascii_case("textarea")
+}
+
+/// Layout viewport height in CSS pixels (stays at full height where the soft keyboard
+/// shrinks only `visualViewport.height`, as in iOS Safari).
+fn layout_viewport_height() -> f64 {
     let doc_h = document()
         .and_then(|d| d.document_element())
         .map(|el| f64::from(el.client_height()))
