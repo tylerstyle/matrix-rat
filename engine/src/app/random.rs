@@ -264,9 +264,9 @@ const KNOWN: &[Known] = &{
         // What has the focus is not scrolled to, or has no room: in low windows (a phone
         // held sideways, or with its keyboard up) ...
         Known::new(FocusShown, "RoomInfo", "the field Filter", ANY, "c8000000"),
-        Known::new(FocusShown, "RoomInfo", "the field Name", (32, 26), "c4005e000a3239"),
-        Known::new(FocusShown, "RoomInfo", "the field Topic", (32, 26), "570612900a0700170200"),
-        Known::new(FocusShown, "RoomInfo", "the field Your name", (32, 26), "5706021b0a0228"),
+        Known::new(FocusShown, "RoomInfo", "the field Name", (37, 26), "c4005e000a3239"),
+        Known::new(FocusShown, "RoomInfo", "the field Topic", (37, 26), "570612900a0700170200"),
+        Known::new(FocusShown, "RoomInfo", "the field Your name", (37, 26), "5706021b0a0228"),
         Known::new(FocusShown, "RoomInfo", "the field Reason", (0, 20), "c50104000a7504"),
         Known::new(FocusShown, "RoomInfo", "Do(Manage(RoleOption(", (0, 24), "84000300"),
         Known::new(FocusShown, "UserInfo", "the field Reason", (0, 24), "1f010200"),
@@ -277,8 +277,8 @@ const KNOWN: &[Known] = &{
         Known::new(FocusShown, "New Create", "the field Address", (0, 20), "65010300120303000306"),
         Known::new(FocusShown, "New CreateSpace", "Do(Manage(", (0, 20), "7f0102000a14000a1c00"),
         Known::new(FocusShown, "New CreateSpace", "the field Address", (0, 20), "0001000000000012210000010005020017dd7b1203d8000000160300"),
-        Known::new(FocusShown, "Saved Remind", "the field Remind at", (25, 24), "bd010200"),
-        Known::new(FocusShown, "Saved Remind", "ReminderChoice(", (28, 24), "50000300190000"),
+        Known::new(FocusShown, "Saved Remind", "the field Remind at", (26, 24), "bd010200"),
+        Known::new(FocusShown, "Saved Remind", "ReminderChoice(", (30, 26), "50000300190000"),
         Known::new(FocusShown, "Keys Status", "Do(Devices(", (0, 20), "ad010000170202"),
         Known::new(FocusShown, "Keys Export", "Do(Devices(", (0, 16), "a901030005000100b709"),
         Known::new(FocusShown, "Keys Import", "Do(Devices(", (0, 16), "3d00000017020000b303"),
@@ -347,10 +347,7 @@ fn play(data: &[u8], known: &[Known]) -> Result<(), Broken> {
     let mut run = Run::new(head, known);
     run.draw();
     run.rules()?;
-    for event in events.chunks_exact(EVENT).take(MOST_EVENTS) {
-        let &[kind, a, b] = event else {
-            break;
-        };
+    for &[kind, a, b] in events.as_chunks::<EVENT>().0.iter().take(MOST_EVENTS) {
         run.event(kind, a, b)?;
         if run.over {
             return Ok(());
@@ -404,9 +401,12 @@ impl<'a> Run<'a> {
             size_from(a, b)
         };
         let backend = TestBackend::new(width, height);
-        #[expect(
-            clippy::expect_used,
-            reason = "the backend is a buffer in memory: nothing about it can fail"
+        #[cfg_attr(
+            not(test),
+            expect(
+                clippy::expect_used,
+                reason = "the backend is a buffer in memory: nothing about it can fail"
+            )
         )]
         let terminal = Terminal::new(backend).expect("a terminal in memory");
         let mut run = Self {
@@ -485,9 +485,12 @@ impl<'a> Run<'a> {
 
     fn draw(&mut self) {
         let app = &mut self.app;
-        #[expect(
-            clippy::expect_used,
-            reason = "the backend is a buffer in memory: nothing about it can fail"
+        #[cfg_attr(
+            not(test),
+            expect(
+                clippy::expect_used,
+                reason = "the backend is a buffer in memory: nothing about it can fail"
+            )
         )]
         self.terminal
             .draw(|frame| ui::draw(frame, app))
@@ -582,7 +585,7 @@ impl<'a> Run<'a> {
             }
             20 => {
                 let (column, row) = self.cell(a, b);
-                let kind = if a % 2 == 0 {
+                let kind = if a.is_multiple_of(2) {
                     MouseEventKind::ScrollUp
                 } else {
                     MouseEventKind::ScrollDown
@@ -770,10 +773,10 @@ impl<'a> Run<'a> {
                     .map(|n| format!("@person{n}:example.org"))
                     .collect(),
             ),
-            9 => MatrixEvent::SessionSaved(detail % 2 == 0),
+            9 => MatrixEvent::SessionSaved(detail.is_multiple_of(2)),
             10 => MatrixEvent::Paginated {
                 generation,
-                reached_start: detail % 2 == 0,
+                reached_start: detail.is_multiple_of(2),
             },
             11 => MatrixEvent::Spaces(vec![SpaceSummary {
                 id: "!space:example.org".to_owned(),
@@ -787,11 +790,15 @@ impl<'a> Run<'a> {
                     .map(|room| room.id.clone())
                     .collect(),
                 children: Vec::new(),
-                can_edit: detail % 2 == 0,
+                can_edit: detail.is_multiple_of(2),
             }]),
-            12 => MatrixEvent::RecoverResult(if detail % 2 == 0 { Ok(()) } else { Err(text) }),
+            12 => MatrixEvent::RecoverResult(if detail.is_multiple_of(2) {
+                Ok(())
+            } else {
+                Err(text)
+            }),
             _ => MatrixEvent::NeedLogin {
-                reason: (detail % 2 == 0).then_some(text),
+                reason: detail.is_multiple_of(2).then_some(text),
             },
         };
         self.say(format_args!("{news:?}"));
@@ -1417,8 +1424,8 @@ mod tests {
         run.draw();
         run.rules()?;
         look(&run);
-        for event in events.chunks_exact(EVENT) {
-            run.event(event[0], event[1], event[2])?;
+        for &[kind, a, b] in events.as_chunks::<EVENT>().0 {
+            run.event(kind, a, b)?;
             if run.over {
                 return Ok(());
             }

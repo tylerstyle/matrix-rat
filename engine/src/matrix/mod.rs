@@ -76,11 +76,11 @@ mod upload;
 mod verify;
 use stores::measure_stores;
 
-pub use access::{AllowLock, RoomAllow, RoomGuestAccess};
 #[cfg(test)]
 pub use access::AllowedSpace;
 #[cfg(any(test, feature = "fuzzing"))]
 pub use access::KnownRules;
+pub use access::{AllowLock, RoomAllow, RoomGuestAccess};
 #[cfg(not(target_family = "wasm"))]
 pub use agent::{
     AgentCmd, AgentEvent, FileToSend, Found, HeldFile, MAX_WATCHED as AGENT_MAX_WATCHED,
