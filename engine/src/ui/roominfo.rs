@@ -3384,7 +3384,6 @@ pub(super) fn role_chooser_rows(chooser: &RoleChooser, room: usize) -> usize {
 /// In a low window the line above it goes first; then the options scroll, and the heading
 /// goes where the chosen one needs its row. What is asked about the last admin takes the
 /// heading's row, so that the option to choose again stays where it is.
-#[expect(clippy::too_many_arguments)]
 pub(super) fn draw_role_chooser(
     frame: &mut Frame,
     app: &mut App,
@@ -3407,8 +3406,8 @@ pub(super) fn draw_role_chooser(
     if whole {
         prompt_rule(frame, theme, area, rows as u16);
     }
-    let mut y = area.bottom() - shown as u16;
-    if heading && y > area.y {
+    let top = area.bottom() - shown as u16;
+    if heading && top > area.y {
         let (head, role) = if chooser.confirm_last_admin {
             (
                 "Last admin! Press Enter again to demote yourself.".to_owned(),
@@ -3425,7 +3424,7 @@ pub(super) fn draw_role_chooser(
                 fit(&head, room),
                 theme.style(role).add_modifier(Modifier::BOLD),
             )),
-            Rect::new(area.x, y - 1, area.width, 1),
+            Rect::new(area.x, top - 1, area.width, 1),
         );
     }
     let first = lines
@@ -3433,7 +3432,8 @@ pub(super) fn draw_role_chooser(
         .position(|(index, _)| *index == chooser.selected)
         .unwrap_or(0);
     chooser.scroll = scroll::to_show(chooser.scroll, first..first + chosen, shown, lines.len());
-    for (index, line) in lines.into_iter().skip(chooser.scroll).take(shown) {
+    let lines = lines.into_iter().skip(chooser.scroll).take(shown);
+    for ((index, line), y) in lines.zip(top..) {
         let style = if index == chooser.selected {
             theme.style(Role::Pill)
         } else {
@@ -3443,7 +3443,6 @@ pub(super) fn draw_role_chooser(
         frame.buffer_mut().set_style(r, style);
         frame.render_widget(Line::from(Span::styled(line, style)), r);
         app.hits.add(r, option_hit(index));
-        y += 1;
     }
 }
 

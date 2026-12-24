@@ -484,10 +484,11 @@ impl<'a> Run<'a> {
         // Whatever comes now, only the click below makes a button ask, and only a wait
         // leaves the screen alone.
         let asked = self.asked.take();
+        let scrolled = self.scrolled;
         self.scrolled = match kind % 32 {
             19..=21 => true,
             // What comes by itself, a new size, a wait, the focus of the window.
-            22..=24 | 28..=31 => self.scrolled,
+            22..=24 | 28..=31 => scrolled,
             _ => false,
         };
         match kind % 32 {
@@ -496,6 +497,8 @@ impl<'a> Run<'a> {
                     && !leaves(binding.action)
                 {
                     self.key(KeyEvent::new(binding.code, binding.mods))?;
+                } else {
+                    self.scrolled = scrolled;
                 }
             }
             5..=8 => {
@@ -531,6 +534,8 @@ impl<'a> Run<'a> {
                         MouseButton::Left
                     };
                     self.click(column, row, button)?;
+                } else {
+                    self.scrolled = scrolled;
                 }
             }
             18 => {
