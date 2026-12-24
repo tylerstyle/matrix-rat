@@ -157,7 +157,8 @@ impl App {
                     Input::Key
                 }
             }
-            InputEvent::Paste(_) => Input::Text,
+            // (The paste button, too: what it brings is for the place where the keys went.)
+            InputEvent::Paste(_) | InputEvent::Shell(ShellCommand::Paste) => Input::Text,
             // (The caret moved, or the field shows what the app put there.)
             InputEvent::Edit { text, .. } if self.active_text_matches(text) => Input::Other,
             InputEvent::Edit { .. } => Input::Text,
@@ -170,10 +171,7 @@ impl App {
             // place of the one before. A tap on it is told apart ([`App::field_tapped`]).
             InputEvent::Shell(ShellCommand::FocusText) => Input::Other,
             InputEvent::Shell(
-                ShellCommand::Palette
-                | ShellCommand::Paste
-                | ShellCommand::RecordVoice
-                | ShellCommand::ViewerStep(_),
+                ShellCommand::Palette | ShellCommand::RecordVoice | ShellCommand::ViewerStep(_),
             ) => Input::Click,
             InputEvent::Mouse(mouse) if matches!(mouse.kind, MouseEventKind::Down(_)) => {
                 let left = mouse.kind == MouseEventKind::Down(MouseButton::Left);
@@ -221,9 +219,10 @@ impl App {
         let Some(went) = &mut self.keys_went else {
             return false;
         };
-        // For what is typed, the pause counts from this one on.
-        went.text |= input == Input::Text;
-        if went.text {
+        // For what is typed, the pause counts from this one on. No other key makes it longer: a
+        // held arrow or Esc after Esc counts again as soon as it is over.
+        if input == Input::Text {
+            went.text = true;
             self.verify.last_key = Some(Instant::now());
         }
         if !std::mem::replace(&mut went.told, true) && self.toast.is_none() {
@@ -237,25 +236,27 @@ impl App {
     /// where the user put them.
     pub(super) fn note_keys_went(&mut self, input: Input, before: &Place) {
         let to = self.keys_place();
-        let (text, told) = self
+        let (text, moved) = self
             .keys_went
             .as_ref()
-            .map_or((false, false), |went| (went.text, went.told));
-        let (text, told) = match input {
+            .map_or((false, false), |went| (went.text, went.moved));
+        let text = match input {
             Input::Text | Input::Key => {
                 self.verify.last_key = Some(Instant::now());
                 // A character that is a shortcut where it went is no text.
-                (input == Input::Text && before.field.is_some(), false)
+                input == Input::Text && before.field.is_some()
             }
-            Input::Click => (text, false),
-            Input::Other if to != *before => (text, told),
-            Input::Other => return,
+            Input::Click => text,
+            // It does not say that the user has seen where the app moved the keys: a page may
+            // give the message box the focus that the messages had behind a window.
+            Input::Other if moved || to == *before => return,
+            Input::Other => text,
         };
         self.keys_went = Some(KeysWent {
             to,
             moved: false,
             text,
-            told,
+            told: false,
         });
     }
 
@@ -315,9 +316,9 @@ impl App {
         self.keys_moved_by_user();
     }
 
-    /// Whether a shell with a text field of its own is to write it anew, asked after each piece
-    /// of work: it holds an [`InputEvent::Edit`] that went nowhere, or what was typed for the
-    /// place where the keys went before.
+    /// Whether a shell with a text field of its own is to write it anew, asked each time it
+    /// shows there what the app has: it holds an [`InputEvent::Edit`] that went nowhere, or what
+    /// was typed for the place where the keys went before.
     pub fn take_field_stale(&mut self) -> bool {
         let place = self.keys_place();
         let moved = self.field_place.as_ref() != Some(&place);
@@ -746,6 +747,27 @@ mod tests {
         assert!(app.verify.last_key > pressed);
     }
 
+    /// After text, too: only more of it makes the wait longer.
+    #[test]
+    fn after_text_a_held_arrow_and_escape_after_escape_are_free_when_the_pause_is_over() {
+        for code in [KeyCode::Down, KeyCode::Esc] {
+            let (mut app, _commands) = writing_a_topic();
+            app.on_matrix(MatrixEvent::Manage(ManageEvent::Gone {
+                room_id: RATS.into(),
+            }));
+            let held_back = |app: &App| app.keys_went.as_ref().is_some_and(|went| went.moved);
+            // One every 100 ms.
+            for _ in 0..10 {
+                press(&mut app, code, KeyModifiers::NONE);
+                assert!(held_back(&app), "{code:?}");
+                let last = app.verify.last_key.expect("a key was pressed");
+                app.verify.last_key = last.checked_sub(TEXT_PAUSE / 10);
+            }
+            press(&mut app, code, KeyModifiers::NONE);
+            assert!(!held_back(&app), "{code:?} is still held back");
+        }
+    }
+
     #[test]
     fn what_is_typed_before_the_first_list_goes_along_to_the_first_room() {
         let (mut app, _commands) = started();
@@ -805,6 +827,72 @@ mod tests {
                 assert!(app.take_field_stale(), "it holds what went nowhere");
             }
         }
+    }
+
+    /// The window was opened from the messages, which take no text: with the page's focus the
+    /// message box would.
+    #[test]
+    fn a_page_that_moves_the_focus_to_the_message_box_does_not_end_the_wait() {
+        let (mut app, mut commands) = writing_a_topic();
+        app.focus = Pane::Timeline;
+        app.on_matrix(MatrixEvent::Manage(ManageEvent::Gone {
+            room_id: RATS.into(),
+        }));
+        assert!(app.modal.is_none());
+        app.on_event(InputEvent::Shell(ShellCommand::FocusText));
+        assert_eq!(app.focus, Pane::Composer);
+        type_in(&mut app, "mice");
+        enter(&mut app);
+        assert!(app.composer.is_empty(), "{:?}", app.composer.text());
+        assert_eq!(sent(&mut commands), Vec::<String>::new());
+        // What the user goes to ends it.
+        app.field_tapped();
+        type_in(&mut app, "mice");
+        assert_eq!(app.composer.text(), "mice");
+    }
+
+    /// Ctrl+Q shows a recovery key that waited for the end of the message, instead of quitting:
+    /// from then on the keys are for that window, also when it closes by itself.
+    #[test]
+    fn what_is_typed_for_a_window_that_ctrl_q_opened_does_not_go_on_in_the_message() {
+        let (mut app, mut commands) = connected();
+        app.devices.pending_key = Some(crate::recovery::ShownKey::new(
+            crate::matrix::RecoveryKey::new("EsTx Test Key1".to_owned()),
+            false,
+            false,
+        ));
+        type_in(&mut app, "draft");
+        press(&mut app, KeyCode::Char('q'), KeyModifiers::CONTROL);
+        assert!(app.recovery_key_shown() && !app.should_quit());
+        app.by_itself(|app| app.modal = None);
+        type_in(&mut app, "c");
+        enter(&mut app);
+        assert_eq!(app.composer.text(), "draft");
+        assert_eq!(sent(&mut commands), Vec::<String>::new());
+    }
+
+    /// What the button brings comes a moment later, and it would be asked for in the place that
+    /// is there now.
+    #[test]
+    fn the_paste_button_counts_as_typing_and_not_as_a_click() {
+        let paste = InputEvent::Shell(ShellCommand::Paste);
+        let asked = |app: &mut App| {
+            app.take_os_requests()
+                .iter()
+                .any(|request| matches!(request, crate::app::OsRequest::ReadClipboard { .. }))
+        };
+        let (mut app, _commands) = connected();
+        type_in(&mut app, "see you at ");
+        app.on_event(paste.clone());
+        assert!(asked(&mut app), "for the message");
+        app.on_matrix(MatrixEvent::Rooms(vec![room(CATS, "Cats")]));
+        app.on_event(paste.clone());
+        assert!(!asked(&mut app), "for another room");
+        type_in(&mut app, "eight");
+        assert!(app.composer.is_empty(), "it did not end the wait");
+        after(&mut app, TEXT_PAUSE);
+        app.on_event(paste);
+        assert!(asked(&mut app));
     }
 
     #[test]

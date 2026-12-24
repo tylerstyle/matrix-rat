@@ -1872,16 +1872,27 @@ impl Shell {
     }
 
     /// Mirrors `App::text_focus()` into `#field` without holding the `App` borrow while
-    /// touching the DOM (since `.focus()` may fire synchronous DOM listeners).
+    /// touching the DOM (since `.focus()` may fire synchronous DOM listeners). What the field
+    /// holds is written anew, also in the middle of a composition, with `force_sync` and when
+    /// it was typed for another place or went nowhere (`App::take_field_stale`, asked here for
+    /// every caller).
     fn sync_field(&self, gesture: GestureFocus, force_sync: bool) {
         if !self.field.active() && !self.field.has_secret_dirty() {
             return;
         }
-        let (focus, phone_enter_sends) = self.app.try_borrow().map_or((None, false), |app| {
-            (app.text_focus(), app.phone_enter_sends())
-        });
-        self.field
-            .sync(focus.as_ref(), gesture, force_sync, phone_enter_sends);
+        let (focus, stale, phone_enter_sends) =
+            self.app
+                .try_borrow_mut()
+                .map_or((None, false, false), |mut app| {
+                    let stale = app.take_field_stale();
+                    (app.text_focus(), stale, app.phone_enter_sends())
+                });
+        self.field.sync(
+            focus.as_ref(),
+            gesture,
+            force_sync || stale,
+            phone_enter_sends,
+        );
     }
 
     /// Whether the app handles `key` in its current screen (docs/WEB-PHASE-2.md §2).
@@ -2432,9 +2443,7 @@ impl Shell {
             // where `devicePixelRatio` changes without dispatching `MediaQueryList.change`.
             self.on_dpr_change();
         }
-        // What the page's field holds was typed for another place, or went nowhere.
-        let stale = self.app.borrow_mut().take_field_stale();
-        self.sync_field(gesture, force_sync || stale);
+        self.sync_field(gesture, force_sync);
     }
 
     /// After the work: a frame if the app changed, a timer for the earliest search

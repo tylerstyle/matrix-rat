@@ -1233,17 +1233,21 @@ pub fn field_focus_plan(
     }
 }
 
-/// Whether the app took a field for a secret away by itself, and shows another field now. The
-/// focus does not go on to that one: what the keyboard still sends was typed for the secret.
+/// Whether the app took a field for a secret away by itself, and shows another field now, one
+/// for another secret included. The focus does not go on to that one: what the keyboard still
+/// sends was typed for the first. (What the user does in a form, from one field to the next or
+/// showing what is typed, is a gesture.)
 fn secret_field_went(
     before: Option<FieldTarget>,
     after: Option<FieldTarget>,
     gesture: GestureFocus,
 ) -> bool {
-    let secret = |target: Option<FieldTarget>| {
-        target.is_some_and(|target| matches!(target.kind, TextKind::Secret { .. }))
-    };
-    matches!(gesture, GestureFocus::None) && secret(before) && !secret(after)
+    let field = |target: FieldTarget| (target.kind, target.label);
+    matches!(gesture, GestureFocus::None)
+        && before.is_some_and(|before| {
+            matches!(before.kind, TextKind::Secret { .. })
+                && after.map(field) != Some(field(before))
+        })
 }
 
 impl FieldFocusPlan {
@@ -3576,9 +3580,9 @@ mod tests {
     /// now.
     #[test]
     fn the_focus_does_not_go_on_by_itself_from_a_secret_to_another_field() {
-        let secret = |kind| FieldTarget {
+        let secret = |kind, label| FieldTarget {
             kind,
-            label: "Recovery key",
+            label,
             focused: true,
             auto_focus: true,
         };
@@ -3588,29 +3592,54 @@ mod tests {
             focused: true,
             auto_focus: true,
         };
-        for kind in [TextKind::ACCOUNT_PASSWORD, TextKind::PASSPHRASE] {
-            for after in [COMPOSER, name] {
-                let (before, after) = (Some(secret(kind)), Some(after));
+        let secrets = [
+            secret(TextKind::RECOVERY_KEY, "Recovery key"),
+            secret(TextKind::ACCOUNT_PASSWORD, "Password"),
+            secret(TextKind::PASSPHRASE, "Passphrase"),
+            secret(TextKind::PASSPHRASE, "Again"),
+        ];
+        for before in secrets {
+            for after in [COMPOSER, name].into_iter().chain(secrets) {
+                let same = before == after;
                 assert_eq!(
-                    field_focus_plan(before, after, GestureFocus::None, true),
-                    FieldFocusPlan::Release
+                    field_focus_plan(Some(before), Some(after), GestureFocus::None, true),
+                    if same {
+                        FieldFocusPlan::Keep
+                    } else {
+                        FieldFocusPlan::Release
+                    },
+                    "{} to {}",
+                    before.label,
+                    after.label
                 );
                 // The user's own way there keeps the keyboard open.
-                assert_eq!(
-                    field_focus_plan(before, after, GestureFocus::Preserve, true),
-                    FieldFocusPlan::Focus
-                );
+                for gesture in [GestureFocus::Preserve, GestureFocus::KeyOrBar] {
+                    assert!(
+                        field_focus_plan(Some(before), Some(after), gesture, true).ends_focused(),
+                        "{} to {}",
+                        before.label,
+                        after.label
+                    );
+                }
             }
-            // From one secret to the next in the same form, and to where it was.
-            assert_ne!(
-                field_focus_plan(
-                    Some(secret(kind)),
-                    Some(secret(TextKind::PASSPHRASE)),
-                    GestureFocus::None,
-                    true
-                ),
-                FieldFocusPlan::Release
-            );
+        }
+    }
+
+    /// `#field` is written in one place, and what it holds is asked about there: an open
+    /// composition keeps its text only as long as that is for the same place.
+    #[test]
+    fn whatever_writes_the_field_asks_whether_what_it_holds_is_stale() {
+        let shell = include_str!("shell.rs");
+        let (before, rest) = shell
+            .split_once("    fn sync_field(")
+            .expect("the function");
+        let (body, after) = rest.split_once("\n    }\n").expect("its end");
+        assert!(body.contains(".take_field_stale()") && body.contains("force_sync || stale"));
+        for elsewhere in [before, after] {
+            let code: String = elsewhere.split_whitespace().collect();
+            for other in [".take_field_stale()", "self.field.sync(", "field().sync("] {
+                assert!(!code.contains(other), "{other}");
+            }
         }
     }
 
