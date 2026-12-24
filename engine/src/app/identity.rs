@@ -239,7 +239,8 @@ impl App {
         if let Some(Modal::Identities(popup)) = &mut self.modal {
             popup.select(index, self.identities.people.len());
         }
-        if !self.identities.armed() {
+        // Details only show something, and about the very person they were asked for.
+        if matches!(click, Click::Resolve(_)) && !self.identities.armed() {
             return;
         }
         let person = self.identities.people[index].clone();
@@ -284,7 +285,8 @@ impl App {
             KeyCode::PageDown => popup.step(page, count),
             KeyCode::Home => popup.select(0, count),
             KeyCode::End => popup.select(count.saturating_sub(1), count),
-            // Held down, it decides nothing.
+            // Held down, it decides nothing. A press that comes too early for a decision
+            // counts for that, too: the key may be down until it no longer is.
             KeyCode::Enter => {
                 if popup.enter()
                     && kind != KeyEventKind::Repeat
@@ -650,6 +652,37 @@ mod tests {
         some_time_later(&mut app);
         key(&mut app, KeyCode::Enter);
         assert_eq!(asked_for(&mut commands).1, BOB);
+    }
+
+    /// Details decide nothing, and are of the person whose row or button it was: they open at
+    /// once, also right after the list changed.
+    #[test]
+    fn details_of_a_changed_person_open_at_once() {
+        for by_key in [true, false] {
+            let (mut app, mut commands) = connected();
+            app.on_tick();
+            listed(&mut app, vec![person(BOB, "Bob", Warning::Changed)]);
+            app.perform(Action::IdentityChanges);
+            app.identities.settle();
+            screen(&mut app, 80, 24);
+            let number = app.identities.people[0].number;
+            let details = HitId::Do(Action::Identity(Click::Details(number)));
+            let bobs = app.hits.rect_of(details).expect("Bob's details");
+            let carol = person(CAROL, "Carol", Warning::VerifiedChanged);
+            comes(&mut app, vec![carol, person(BOB, "Bob", Warning::Changed)]);
+            assert!(!app.identities.armed());
+            identity_commands(&mut commands);
+            if by_key {
+                key(&mut app, KeyCode::Char('i'));
+            } else {
+                at(&mut app, bobs);
+            }
+            let Some(Modal::UserInfo(popup)) = &app.modal else {
+                panic!("no details, by_key: {by_key}");
+            };
+            assert_eq!(popup.user_id, BOB, "by_key: {by_key}");
+            assert!(identity_commands(&mut commands).is_empty());
+        }
     }
 
     /// The banner names somebody else now, where its button was before.
