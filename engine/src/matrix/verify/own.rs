@@ -30,8 +30,8 @@ use serde_json::{Value, json};
 
 use super::{
     Answer, DeviceTrust, Identity, IdentityChecks, NoSignature, Security, SetUpOutcome,
-    THIS_DEVICE_FIRST, Target, Verifier, VerifyCmd, VerifyStage, VerifyUpdate, no_signature,
-    own_identity_verified, security, set_up_cross_signing,
+    THIS_DEVICE_FIRST, Target, UNPUBLISHED, Verifier, VerifyCmd, VerifyStage, VerifyUpdate,
+    no_signature, own_identity_verified, security, set_up_cross_signing, watch_security,
 };
 use crate::identity::Warning;
 use crate::matrix::crypto_handle::tests::{
@@ -61,6 +61,8 @@ struct Home {
     identity: serde_json::Map<String, Value>,
     /// It takes no identity without the account's password.
     wants_password: bool,
+    /// It answers nothing any more.
+    down: bool,
     /// The account data, by its type.
     data: serde_json::Map<String, Value>,
     /// The keys of the other person, as the server answers with them.
@@ -179,6 +181,9 @@ async fn serving(home: &Arc<Mutex<Home>>) -> fake::Server {
         Box::new(move |request| {
             let mut home = home.lock().unwrap();
             let path = request.path.as_str();
+            if home.down {
+                return Some(Reply::Status(500, "{}".to_owned()));
+            }
             if path.ends_with("/keys/device_signing/upload")
                 && home.wants_password
                 && !request.body.contains(PASSWORD)
@@ -1201,7 +1206,12 @@ async fn kept_in(dir: &std::path::Path, server: &str, known: bool) -> Client {
 async fn stands(client: &Client) -> (Identity, DeviceTrust, bool) {
     let keys = client.encryption();
     keys.request_user_identity(me()).await.unwrap();
-    let now = security(client, me(), &mut IdentityChecks::default()).await;
+    says(client, &mut IdentityChecks::default()).await
+}
+
+/// What is said of it now.
+async fn says(client: &Client, checks: &mut IdentityChecks) -> (Identity, DeviceTrust, bool) {
+    let now = security(client, me(), checks).await;
     (now.identity, now.device, now.replaced)
 }
 
@@ -1273,4 +1283,141 @@ async fn an_identity_that_got_out_with_the_password_counts() {
         let (_, _, replaced) = stands(&client).await;
         assert!(replaced, "with recovery: {with_recovery}");
     }
+}
+
+/// The state is asked for as matrix-rat starts, before a sync has brought anything: what the
+/// server has is told apart by its key then, not by there being one.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_identity_of_another_app_is_not_taken_for_the_one_made_here() {
+    for with_recovery in [false, true] {
+        let home = Arc::new(Mutex::new(Home::default()));
+        home.lock().unwrap().wants_password = true;
+        let server = serving(&home).await;
+        let dir = Folder::new("another-one");
+        // Its keys go up with the signature of the identity then, and come back so: only that
+        // the identity did not get out says that it is not verified.
+        let client = kept_in(&dir.0, &server.url, false).await;
+        assert!(sets_up(&client, with_recovery, None).await);
+        let not_there = (Identity::Missing, DeviceTrust::Unverified, false);
+        assert_eq!(stands(&client).await, not_there);
+        let device = client.encryption().get_own_device().await.unwrap();
+        assert!(device.unwrap().is_cross_signed_by_owner());
+        drop(client);
+
+        let other = OlmMachine::new(me(), device_id!("OTHER")).await;
+        makes_the_identity(&other, &home).await;
+        let client = kept_in(&dir.0, &server.url, false).await;
+        let mut checks = IdentityChecks::default();
+        let not_verified = (Identity::Present, DeviceTrust::Unverified, false);
+        assert_eq!(says(&client, &mut checks).await, not_verified, "at first");
+        client.sync_once(SyncSettings::default()).await.unwrap();
+        assert_eq!(says(&client, &mut checks).await, not_verified, "synced");
+    }
+}
+
+/// The server took the identity, and matrix-rat ended before that was noted: it is known by its
+/// key at the next start.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_identity_made_here_is_known_by_its_key() {
+    let home = Arc::new(Mutex::new(Home::default()));
+    let server = serving(&home).await;
+    let dir = Folder::new("known-by-its-key");
+    let client = kept_in(&dir.0, &server.url, true).await;
+    assert!(!sets_up(&client, false, None).await);
+    let store = client.state_store();
+    store.set_custom_value(UNPUBLISHED, vec![1]).await.unwrap();
+    drop(client);
+
+    let client = kept_in(&dir.0, &server.url, false).await;
+    let verified = (Identity::Present, DeviceTrust::Verified, false);
+    let mut checks = IdentityChecks::default();
+    assert_eq!(says(&client, &mut checks).await, verified);
+    let mark = client.state_store().get_custom_value(UNPUBLISHED).await;
+    assert_eq!(mark.unwrap(), None);
+}
+
+/// The server cannot be asked at the start whether it has the identity: nothing is said of this
+/// device until it can.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_is_not_called_verified_before_the_server_could_be_asked() {
+    let home = Arc::new(Mutex::new(Home::default()));
+    let server = serving(&home).await;
+    let dir = Folder::new("asked-later");
+    let client = kept_in(&dir.0, &server.url, true).await;
+    assert!(!sets_up(&client, false, None).await);
+    let store = client.state_store();
+    store.set_custom_value(UNPUBLISHED, vec![1]).await.unwrap();
+    home.lock().unwrap().down = true;
+    let (tx, mut events) = crate::matrix::matrix_event_channel();
+    let watching = tokio::spawn(watch_security(client, tx, Arc::default(), Arc::default()));
+    let mut said = Vec::new();
+    let end = async {
+        while said.last() != Some(&DeviceTrust::Verified) {
+            if let Some(MatrixEvent::Security(now)) = events.recv().await {
+                said.push(now.device);
+                // (What wakes it at the start anyway is over by then.)
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                home.lock().unwrap().down = false;
+            }
+        }
+    };
+    let end = tokio::time::timeout(Duration::from_secs(20), end).await;
+    watching.abort();
+    assert!(end.is_ok(), "{said:?}");
+    said.dedup();
+    assert_eq!(said, [DeviceTrust::Unknown, DeviceTrust::Verified]);
+}
+
+/// Another app made the account's identity while ours waited for the password: it stays the
+/// account's, and it is said that there is one.
+#[tokio::test(flavor = "multi_thread")]
+async fn setting_up_goes_not_over_what_another_app_made() {
+    for with_recovery in [false, true] {
+        let home = Arc::new(Mutex::new(Home::default()));
+        home.lock().unwrap().wants_password = true;
+        let server = serving(&home).await;
+        let dir = Folder::new("not-over-another");
+        let client = kept_in(&dir.0, &server.url, true).await;
+        assert!(sets_up(&client, with_recovery, None).await);
+        let other = OlmMachine::new(me(), device_id!("OTHER")).await;
+        makes_the_identity(&other, &home).await;
+        let theirs = home.lock().unwrap().identity["master_keys"]["keys"].clone();
+        let password = || Some(PASSWORD.to_owned().into());
+        let said = if with_recovery {
+            match recovery::set_up(&client, password()).await {
+                RecoveryOutcome::Failed(said) => said,
+                other => panic!("{other:?}"),
+            }
+        } else {
+            match set_up_cross_signing(&client, password()).await {
+                SetUpOutcome::Failed(said) => said,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert!(said.contains("Another app"), "{said}");
+        {
+            let home = home.lock().unwrap();
+            assert_eq!(home.identity["master_keys"]["keys"], theirs);
+            assert!(home.data.is_empty(), "nothing of ours is kept there");
+        }
+        let (identity, _, replaced) = stands(&client).await;
+        assert_eq!((identity, replaced), (Identity::Present, false));
+    }
+}
+
+/// No identity was made at all, since the server could not be asked first: then there is none
+/// that waits to get out.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_attempt_that_made_nothing_leaves_no_note() {
+    let home = Arc::new(Mutex::new(Home::default()));
+    let server = serving(&home).await;
+    let dir = Folder::new("made-nothing");
+    let client = kept_in(&dir.0, &server.url, true).await;
+    home.lock().unwrap().down = true;
+    let outcome = set_up_cross_signing(&client, None).await;
+    assert!(matches!(outcome, SetUpOutcome::Failed(_)), "{outcome:?}");
+    let made = client.encryption().get_user_identity(me()).await.unwrap();
+    assert!(made.is_none());
+    let mark = client.state_store().get_custom_value(UNPUBLISHED).await;
+    assert_eq!(mark.unwrap(), None);
 }

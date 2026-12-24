@@ -38,7 +38,10 @@ use matrix_sdk_base::crypto::vodozemac::{Ed25519PublicKey, Ed25519SecretKey};
 use zeroize::Zeroizing;
 
 use super::devices::password_offered;
-use super::verify::{identity_is_out, identity_published, making_identity, own_identity_verified};
+use super::verify::{
+    MadeHere, SET_UP_ELSEWHERE, identity_is_out, identity_not_made, identity_published, made_here,
+    making_identity, own_identity_verified,
+};
 use crate::rt;
 
 // ----- what the UI sees ---------------------------------------------------------------
@@ -229,7 +232,16 @@ async fn publish_identity(
     password: Option<Zeroizing<String>>,
 ) -> Result<(), RecoveryOutcome> {
     let encryption = client.encryption();
-    match identity_published(client, user_id).await {
+    let there = match made_here(client).await {
+        Ok(MadeHere::Another) => {
+            return Err(RecoveryOutcome::Failed(SET_UP_ELSEWHERE.to_owned()));
+        }
+        Ok(MadeHere::Published) => Ok(true),
+        Ok(MadeHere::Waiting) => Ok(false),
+        Ok(MadeHere::NotMarked) => identity_published(client, user_id).await,
+        Err(err) => Err(err),
+    };
+    match there {
         Ok(true) => return Ok(()),
         Ok(false) => {}
         Err(err) => return Err(failed(SET_UP_FAILED, &err)),
@@ -241,7 +253,10 @@ async fn publish_identity(
             identity_is_out(client).await;
             return Ok(());
         }
-        Err(err) => err,
+        Err(err) => {
+            identity_not_made(client).await;
+            err
+        }
     };
     let Some(info) = err.as_uiaa_response() else {
         return Err(failed(SET_UP_FAILED, &err));
