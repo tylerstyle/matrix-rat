@@ -739,6 +739,7 @@ mod tests {
         wait_for_room_joined(&mut ev2, &room_id).await;
 
         h1.send(MatrixCmd::Manage(ManageCmd::Invite {
+            request: 1,
             room_id: room_id.clone(),
             user_id: bob_id.clone(),
             share: true,
@@ -792,6 +793,7 @@ mod tests {
         .expect("timed out creating room2");
         wait_for_room_joined(&mut ev1, &room2_id).await;
         h1.send(MatrixCmd::Manage(ManageCmd::Invite {
+            request: 1,
             room_id: room2_id.clone(),
             user_id: bob_id.clone(),
             share: true,

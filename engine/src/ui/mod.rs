@@ -5231,6 +5231,79 @@ mod tests {
         }
     }
 
+    /// In a window with next to no height the field gives way: the reason why the switch
+    /// went off is on screen, or the switch cannot be turned on.
+    #[test]
+    fn why_sharing_was_turned_off_is_on_screen_in_the_lowest_window() {
+        use crate::manage::{NewPopup, Stage};
+        use crate::matrix::{Doubt, IdentityKey, PastMessages};
+        use crate::modal::Modal;
+
+        let app_with = |doubt: &Doubt| {
+            let mut popup = NewPopup::new(Stage::Invite);
+            popup.room = Some(("!rats:example.org".into(), "Rats".into()));
+            popup.user = crate::lineedit::LineEdit::from("@erin:example.org");
+            popup.past = Some(PastMessages::Shareable);
+            popup.error = Some(format!("{} Not invited yet.", doubt.reason()));
+            popup.set_doubt("@erin:example.org".into(), doubt.clone());
+            let mut app = App::demo();
+            app.set_platform(crate::platform::Platform::Browser);
+            app.set_coarse_pointer(true);
+            app.set_key_bar(true);
+            app.modal = Some(Modal::New(Box::new(popup)));
+            app
+        };
+        for (width, height) in [(36, 14), (36, 11), (41, 12), (41, 8), (100, 8)] {
+            for doubt in [
+                Doubt::Changed(IdentityKey::for_test("another key")),
+                Doubt::NoLongerVerified,
+                Doubt::Unchecked,
+            ] {
+                let mut app = app_with(&doubt);
+                let view = render(&mut app, width, height);
+                assert!(
+                    view.contains(doubt.headline()),
+                    "{doubt:?}, {width}x{height}:\n{view}"
+                );
+                assert_eq!(
+                    view.contains("[ ] Share past messages"),
+                    doubt != Doubt::NoLongerVerified,
+                    "{doubt:?}, {width}x{height}:\n{view}"
+                );
+                assert!(view.contains(" Invite "), "{width}x{height}:\n{view}");
+            }
+        }
+        // However low: what cannot be read cannot be agreed to, and what can be read can.
+        for width in [36, 41, 100] {
+            for height in 3..=30 {
+                for found in [0, 5] {
+                    let doubt = Doubt::Unchecked;
+                    let mut app = app_with(&doubt);
+                    if let Some(Modal::New(popup)) = &mut app.modal {
+                        popup.user_results = (0..found)
+                            .map(|n| crate::matrix::UserMatch {
+                                user_id: format!("@erin{n}:example.org"),
+                                display_name: None,
+                                avatar: None,
+                            })
+                            .collect();
+                    }
+                    let view = render(&mut app, width, height);
+                    let Some(Modal::New(popup)) = &mut app.modal else {
+                        panic!("the popup is gone")
+                    };
+                    popup.settle();
+                    assert!(popup.flip(NewPopup::SHARE));
+                    assert_eq!(
+                        popup.share_past,
+                        view.contains(doubt.headline()),
+                        "{width}x{height}, {found} found:\n{view}"
+                    );
+                }
+            }
+        }
+    }
+
     /// The invitation's popup with its switch for past messages: at 80x24, on a phone's
     /// width, and with next to no height left by the keyboard.
     #[test]

@@ -13436,6 +13436,7 @@ mod tests {
             cleanup_rooms.push(room_id.clone());
 
             alice.manage(ManageCmd::Invite {
+                request: 1,
                 room_id: room_id.clone(),
                 user_id: bob.user_id.clone(),
                 share: true,
@@ -14091,6 +14092,7 @@ mod tests {
             cleanup_rooms.push(room_id.clone());
 
             alice.manage(ManageCmd::Invite {
+                request: 1,
                 room_id: room_id.clone(),
                 user_id: bob_user_id.clone(),
                 share: true,

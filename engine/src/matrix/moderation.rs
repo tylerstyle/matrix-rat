@@ -1625,6 +1625,7 @@ mod tests {
         bob_id: &str,
     ) {
         alice.send(MatrixCmd::Manage(ManageCmd::Invite {
+            request: 1,
             room_id: room_id.to_owned(),
             user_id: bob_id.to_owned(),
             share: true,
@@ -1721,6 +1722,7 @@ mod tests {
 
         let outcome = AssertUnwindSafe(async {
             h_a.send(MatrixCmd::Manage(ManageCmd::Invite {
+                request: 1,
                 room_id: room_id.clone(),
                 user_id: bob_id.clone(),
                 share: true,
@@ -2264,6 +2266,7 @@ mod tests {
 
         let outcome = AssertUnwindSafe(async {
             h_a.send(MatrixCmd::Manage(ManageCmd::Invite {
+                request: 1,
                 room_id: room_id.clone(),
                 user_id: bob_id.clone(),
                 share: true,

@@ -286,12 +286,12 @@ impl App {
         let own = self.user_id.clone();
         let live = self.worker_live();
         let mut past_unknown = false;
-        let mut inviting = None;
         let request = self.next_request();
         let Some(Modal::New(popup)) = &mut self.modal else {
             return;
         };
-        if popup.busy.is_some() {
+        // A key pressed for the switch as it was a moment ago sends nothing with it as it is.
+        if popup.busy.is_some() || popup.just_doubted() {
             return;
         }
         popup.error = None;
@@ -340,14 +340,14 @@ impl App {
                     return Err(PAST_NOT_YET.to_owned());
                 }
                 let share = popup.share_offered() && popup.share_past;
-                inviting = Some(user_id.clone());
                 let busy = if share {
-                    "Sharing past messages, then inviting. This can take a while; closed, it \
-                     goes on."
+                    "Sharing past messages, then inviting. This can take a while. Closed, it \
+                     goes on, and tells you if it has to ask."
                 } else {
                     "Inviting…"
                 };
                 let command = ManageCmd::Invite {
+                    request,
                     room_id,
                     user_id,
                     share,
@@ -415,7 +415,6 @@ impl App {
                 if let Some(Modal::New(popup)) = &mut self.modal {
                     popup.busy = Some(busy);
                     popup.request = Some(request);
-                    popup.inviting = inviting;
                 }
                 let offline_reason = self.offline_or_demo_reason();
                 if !self.manage(command)
@@ -2610,11 +2609,12 @@ impl App {
                 }
             }
             ManageEvent::Invited {
+                request,
                 room_id,
                 user_id,
                 change,
                 result,
-            } => self.on_invited(&room_id, &user_id, change, result),
+            } => self.on_invited(request, &room_id, &user_id, change, result),
             ManageEvent::Gone { room_id } => self.info_gone(&room_id),
             ManageEvent::Access {
                 request,
@@ -2646,6 +2646,7 @@ impl App {
     /// request to join.
     fn on_invited(
         &mut self,
+        request: Option<u64>,
         room_id: &str,
         user_id: &str,
         change: Change,
@@ -2655,14 +2656,13 @@ impl App {
             Ok(past) => invited_text(change == Change::AcceptKnock, *past),
             Err(_) => "",
         };
-        // The popup that waits for this very person; one closed and opened again since is
-        // about someone else.
+        // The popup that waits for this very invitation; one closed and opened again since is
+        // about another, be it of the same person.
         if let Some(Modal::New(popup)) = &mut self.modal
-            && change == Change::Invite
             && popup.stage == Stage::Invite
             && popup.busy.is_some()
-            && popup.inviting.as_deref() == Some(user_id)
-            && popup.room.as_ref().is_some_and(|(id, _)| id == room_id)
+            && request.is_some()
+            && popup.request == request
         {
             match result {
                 // Not a note that is gone after a moment: the keys cannot be taken back.
@@ -2683,7 +2683,7 @@ impl App {
                 // It stays open, to correct a mistake or to invite without past messages.
                 Err(failed) => {
                     popup.busy = None;
-                    popup.inviting = None;
+                    popup.request = None;
                     popup.error = Some(failed.text);
                     if let Some(doubt) = failed.doubt {
                         popup.set_doubt(user_id.to_owned(), doubt);
@@ -2718,12 +2718,29 @@ impl App {
                 return;
             }
         }
+        // Too much depends on these for a note that is gone after a moment, and that does not
+        // say who is meant.
+        let to_be_read = match &result {
+            Ok(PastShared::Changed) => Some(format!("{user_id}: {done}")),
+            Err(InviteFailed {
+                doubt: Some(doubt), ..
+            }) => Some(format!("{user_id} is not invited yet. {}", doubt.reason())),
+            Ok(_) | Err(_) => None,
+        };
+        if let Some(text) = &to_be_read
+            && self.nothing_open()
+        {
+            self.tell_until_read(text);
+            return;
+        }
         let stays = result == Ok(PastShared::Changed);
         self.change_done(
             room_id,
             change,
             done,
-            result.map(|_| ()).map_err(|failed| failed.text),
+            result
+                .map(|_| ())
+                .map_err(|failed| to_be_read.unwrap_or(failed.text)),
         );
         // As above: longer than the moment a note is shown for.
         if stays
@@ -2731,6 +2748,40 @@ impl App {
             && info.room_id == room_id
         {
             info.notice = Some(done.to_owned());
+        }
+    }
+
+    /// No window, viewer or help page is in the way of another one.
+    fn nothing_open(&self) -> bool {
+        self.modal.is_none() && !self.help_open && !self.images.viewer_open() && !self.video_open()
+    }
+
+    /// Opens a window with `text` that stays until it is closed. While the user is typing
+    /// it would take their keys, and the next Enter would close it: so it is a toast then,
+    /// and the window comes at the next pause.
+    fn tell_until_read(&mut self, text: &str) {
+        // It names a person, by what a server calls them.
+        let text = crate::text::sanitize_line(text);
+        if self.verify.typing() {
+            self.show_toast(text.as_str());
+            self.tell_later = Some(match self.tell_later.take() {
+                Some(earlier) => format!("{earlier} {text}"),
+                None => text,
+            });
+            return;
+        }
+        self.composer.set_selection(None);
+        self.modal = Some(Modal::Toast(ToastPopup { text }));
+        self.dirty = true;
+    }
+
+    pub(super) fn tell_later_tick(&mut self) {
+        if self.tell_later.is_some()
+            && !self.verify.typing()
+            && self.nothing_open()
+            && let Some(text) = self.tell_later.take()
+        {
+            self.tell_until_read(&text);
         }
     }
 
@@ -5132,11 +5183,26 @@ mod tests {
         answer_past(app, commands, past);
     }
 
-    /// The worker's answer to an invitation of `user_id` to the room.
+    /// The worker's answer to the invitation of `user_id` that the popup waits for, or to an
+    /// earlier one if there is none.
     fn invited(app: &mut App, user_id: &str, result: Result<PastShared, InviteFailed>) {
+        let request = match &app.modal {
+            Some(Modal::New(popup)) => popup.request,
+            _ => Some(0),
+        };
+        invited_as(app, request, user_id, result);
+    }
+
+    fn invited_as(
+        app: &mut App,
+        request: Option<u64>,
+        user_id: &str,
+        result: Result<PastShared, InviteFailed>,
+    ) {
         answer(
             app,
             ManageEvent::Invited {
+                request,
                 room_id: ROOM.into(),
                 user_id: user_id.into(),
                 change: Change::Invite,
@@ -5462,6 +5528,7 @@ mod tests {
         inviting(&mut app, &mut commands, PastMessages::Shareable);
         type_text(&mut app, ERIN);
         app.on_event(key(KeyCode::Enter));
+        let erins = new_popup(&app).request;
         app.on_event(key(KeyCode::Esc));
         assert!(app.modal.is_none());
         inviting(&mut app, &mut commands, PastMessages::Shareable);
@@ -5469,7 +5536,7 @@ mod tests {
         app.on_event(key(KeyCode::Enter));
         assert_eq!(sent(&mut commands).len(), 1);
         // Erin's: told, and Fay's is still awaited.
-        invited(&mut app, ERIN, Err(not_shared()));
+        invited_as(&mut app, erins, ERIN, Err(not_shared()));
         assert_eq!(
             toast(&app),
             "Not invited. Past messages could not be shared: no luck."
@@ -5509,6 +5576,20 @@ mod tests {
         app.tick_user_search();
     }
 
+    /// What is on screen, once the user had a moment to read it.
+    fn read(app: &mut App, terminal: &mut Terminal<TestBackend>) -> String {
+        let text = screen(app, terminal);
+        if let Some(Modal::New(popup)) = &mut app.modal {
+            popup.settle();
+        }
+        text
+    }
+
+    /// The user has not touched a key for a while.
+    fn hands_off(app: &mut App) {
+        app.verify.last_key = Instant::now().checked_sub(crate::verify::TYPING_PAUSE);
+    }
+
     /// The number of the last question about `person`, if there was one.
     fn asked_about(commands: &mut UnboundedReceiver<MatrixCmd>, person: &str) -> Option<u64> {
         sent(commands)
@@ -5545,9 +5626,9 @@ mod tests {
     fn a_changed_identity_turns_sharing_off_until_the_user_turns_it_on() {
         let (mut app, mut terminal, mut commands) = connected();
         doubting_erin(&mut app, &mut commands, Some(another_identity()));
-        let text = screen(&mut app, &mut terminal);
+        let text = read(&mut app, &mut terminal);
         find(&text, "[ ] Share past messages");
-        find(&text, "Their identity changed. Most people reset it");
+        find(&text, "Identity changed. Most people reset it themselves");
         find(&text, "They can read only what is written from now on.");
         // As it stands, she is invited without them.
         app.on_event(key(KeyCode::Enter));
@@ -5559,12 +5640,13 @@ mod tests {
         assert_eq!(toast(&app), "Invitation sent");
 
         doubting_erin(&mut app, &mut commands, Some(another_identity()));
+        read(&mut app, &mut terminal);
         app.on_event(key(KeyCode::Tab));
         app.on_event(key(KeyCode::Char(' ')));
-        let text = screen(&mut app, &mut terminal);
+        let text = read(&mut app, &mut terminal);
         find(&text, "[x] Share past messages");
         // The reason stays in view while it is decided.
-        find(&text, "Their identity changed. Most people reset it");
+        find(&text, "Identity changed. Most people reset it themselves");
         app.on_event(key(KeyCode::Enter));
         let asked = sent(&mut commands);
         let [
@@ -5584,9 +5666,9 @@ mod tests {
     fn a_person_who_could_not_be_checked_turns_sharing_off_without_a_word_of_a_change() {
         let (mut app, mut terminal, mut commands) = connected();
         doubting_erin(&mut app, &mut commands, Some(Doubt::Unchecked));
-        let text = screen(&mut app, &mut terminal);
+        let text = read(&mut app, &mut terminal);
         find(&text, "[ ] Share past messages");
-        find(&text, "Their identity could not be checked in time.");
+        find(&text, "Identity not checked.");
         assert!(!text.contains("changed"), "{text}");
         app.on_event(key(KeyCode::Tab));
         app.on_event(key(KeyCode::Char(' ')));
@@ -5624,9 +5706,9 @@ mod tests {
     fn someone_no_longer_verified_gets_no_switch_and_the_popup_says_what_helps() {
         let (mut app, mut terminal, mut commands) = connected();
         doubting_erin(&mut app, &mut commands, Some(Doubt::NoLongerVerified));
-        let text = screen(&mut app, &mut terminal);
+        let text = read(&mut app, &mut terminal);
         assert!(!text.contains("Share past messages"), "{text}");
-        find(&text, "You had verified them, and that no longer holds.");
+        find(&text, "No longer verified. Verify them again, or withdraw");
         find(&text, "They can read only what is written from now on.");
         // No way to it by keys either.
         app.on_event(key(KeyCode::Tab));
@@ -5716,7 +5798,7 @@ mod tests {
         assert!(popup.busy.is_none());
         assert!(!popup.share_past);
         assert_eq!(popup.focus, NewPopup::SHARE);
-        let text = screen(&mut app, &mut terminal);
+        let text = read(&mut app, &mut terminal);
         find(&text, "[ ] Share past messages");
         find(&text, "Not invited yet.");
         app.on_event(key(KeyCode::Char(' ')));
@@ -5754,14 +5836,33 @@ mod tests {
         app.on_event(key(KeyCode::Esc));
         assert!(app.modal.is_none());
 
-        // Closed meanwhile: a note, which is not in the way of what is being typed.
+        // Closed meanwhile, and somebody is typing: a note, and the window when they pause.
         inviting(&mut app, &mut commands, PastMessages::Shareable);
         type_text(&mut app, ERIN);
         app.on_event(key(KeyCode::Enter));
         app.on_event(key(KeyCode::Esc));
         invited(&mut app, ERIN, Ok(PastShared::Changed));
+        let said = format!("{ERIN}: {said}");
         assert!(app.modal.is_none());
-        assert!(toast(&app).starts_with(said), "{}", toast(&app));
+        assert!(toast(&app).starts_with(&said), "{}", toast(&app));
+        // Another one's before that: neither is lost.
+        invited(&mut app, CAROL, Err(doubtful(Doubt::Unchecked)));
+        let hers = format!("{CAROL} is not invited yet.");
+        assert!(toast(&app).starts_with(&hers), "{}", toast(&app));
+        app.on_tick();
+        assert!(app.modal.is_none());
+        hands_off(&mut app);
+        app.on_tick();
+        let Some(Modal::Toast(told)) = &app.modal else {
+            panic!("nothing is told: {:?}", app.modal)
+        };
+        assert!(told.text.starts_with(&said), "{}", told.text);
+        assert!(told.text.contains(&hers), "{}", told.text);
+        app.on_event(key(KeyCode::Esc));
+        // Once.
+        hands_off(&mut app);
+        app.on_tick();
+        assert!(app.modal.is_none());
 
         // A request to join, in the room's info.
         let (mut app, _terminal, mut commands) = connected();
@@ -5784,9 +5885,9 @@ mod tests {
         let popup = new_popup(&app);
         assert_eq!(popup.user.as_str(), CAROL);
         assert_eq!(popup.focus, NewPopup::SHARE);
-        let text = screen(&mut app, &mut terminal);
+        let text = read(&mut app, &mut terminal);
         find(&text, "[ ] Share past messages");
-        find(&text, "Their identity changed. Most people reset it");
+        find(&text, "Identity changed. Most people reset it themselves");
         // Enter alone accepts her without the past.
         app.on_event(key(KeyCode::Enter));
         assert!(sent(&mut commands).iter().any(|command| matches!(
@@ -5797,9 +5898,9 @@ mod tests {
         let (mut app, mut terminal, mut commands) = connected();
         accepting_carol(&mut app, &mut commands);
         accepted(&mut app, Err(doubtful(Doubt::NoLongerVerified)));
-        let text = screen(&mut app, &mut terminal);
+        let text = read(&mut app, &mut terminal);
         assert!(!text.contains("Share past messages"), "{text}");
-        find(&text, "You had verified them, and that no longer holds.");
+        find(&text, "No longer verified. Verify them again, or withdraw");
     }
 
     /// One line, and no question: it holds for whoever is let in.
@@ -5830,7 +5931,7 @@ mod tests {
             if let Some(Modal::RoomInfo(info)) = &mut app.modal {
                 info.select(InfoRow::KnockRequest(0));
             }
-            let text = screen(&mut app, &mut terminal);
+            let text = read(&mut app, &mut terminal);
             let heading = find(&text, "Join requests (1)");
             assert_eq!(
                 text.contains(ACCEPTED_READ_PAST),
@@ -5841,6 +5942,126 @@ mod tests {
                 assert_eq!(find(&text, ACCEPTED_READ_PAST).1, heading.1 + 1);
             }
         }
+    }
+
+    /// The answer can come at any moment, also as the user reaches for the switch or Enter.
+    #[test]
+    fn what_was_meant_for_the_switch_as_it_was_does_nothing_to_it_as_it_is() {
+        let (mut app, mut terminal, mut commands) = connected();
+        doubting_erin(&mut app, &mut commands, Some(another_identity()));
+        // Seen, but only just.
+        screen(&mut app, &mut terminal);
+        app.on_event(key(KeyCode::Enter));
+        assert!(sent(&mut commands).is_empty());
+        assert!(new_popup(&app).busy.is_none());
+        click_on(&mut app, &mut terminal, "Share past messages");
+        assert!(!new_popup(&app).share_past);
+        app.on_event(key(KeyCode::Char(' ')));
+        assert!(!new_popup(&app).share_past);
+        find(&read(&mut app, &mut terminal), "Identity changed.");
+        app.on_event(key(KeyCode::Char(' ')));
+        assert!(new_popup(&app).share_past);
+        app.on_event(key(KeyCode::Enter));
+        assert!(matches!(
+            sent(&mut commands).as_slice(),
+            [ManageCmd::Invite { share: true, .. }]
+        ));
+    }
+
+    /// Turned on, it says "despite": so the reason has to have been there to be read.
+    #[test]
+    fn sharing_is_not_turned_on_where_the_reason_against_it_is_not_on_screen() {
+        let (mut app, mut terminal, mut commands) = connected();
+        doubting_erin(&mut app, &mut commands, Some(another_identity()));
+        let settle = |app: &mut App| match &mut app.modal {
+            Some(Modal::New(popup)) => popup.settle(),
+            other => panic!("the new popup is not open: {other:?}"),
+        };
+        settle(&mut app);
+        app.on_event(key(KeyCode::Tab));
+        // Not drawn yet.
+        app.on_event(key(KeyCode::Char(' ')));
+        assert!(!new_popup(&app).share_past);
+        // Something else is said in its place: then the reason comes back first.
+        if let Some(Modal::New(popup)) = &mut app.modal {
+            popup.error = Some("Could not invite: not allowed".into());
+        }
+        screen(&mut app, &mut terminal);
+        app.on_event(key(KeyCode::Char(' ')));
+        assert!(!new_popup(&app).share_past);
+        find(&screen(&mut app, &mut terminal), "Identity changed.");
+        app.on_event(key(KeyCode::Char(' ')));
+        assert!(new_popup(&app).share_past);
+        // Off again is always possible.
+        if let Some(Modal::New(popup)) = &mut app.modal {
+            popup.error = None;
+        }
+        screen(&mut app, &mut terminal);
+        app.on_event(key(KeyCode::Char(' ')));
+        assert!(!new_popup(&app).share_past);
+    }
+
+    /// The popup says "closed, it goes on, and tells you if it has to ask".
+    #[test]
+    fn an_invitation_that_stops_after_its_popup_was_closed_is_told_until_it_was_read() {
+        let said = format!("{ERIN} is not invited yet. Identity changed.");
+        let (mut app, mut terminal, mut commands) = connected();
+        let closed = |app: &mut App, commands: &mut UnboundedReceiver<MatrixCmd>| {
+            inviting(app, commands, PastMessages::Shareable);
+            type_text(app, ERIN);
+            app.on_event(key(KeyCode::Enter));
+            app.on_event(key(KeyCode::Esc));
+            assert!(app.modal.is_none());
+        };
+        closed(&mut app, &mut commands);
+        hands_off(&mut app);
+        invited(&mut app, ERIN, Err(doubtful(another_identity())));
+        assert!(matches!(&app.modal, Some(Modal::Toast(told)) if told.text.starts_with(&said)));
+        find(&screen(&mut app, &mut terminal), "is not invited yet.");
+        app.on_event(key(KeyCode::Enter));
+        assert!(app.modal.is_none());
+        // Another window is open: that one stays, and a note says who it is about.
+        closed(&mut app, &mut commands);
+        app.on_event(key(KeyCode::F(4)));
+        assert!(matches!(app.modal, Some(Modal::RoomInfo(_))));
+        hands_off(&mut app);
+        invited(&mut app, ERIN, Err(doubtful(another_identity())));
+        assert!(matches!(app.modal, Some(Modal::RoomInfo(_))));
+        assert!(toast(&app).starts_with(&said), "{}", toast(&app));
+    }
+
+    /// The same person can be invited again while the first answer is still to come.
+    #[test]
+    fn an_answer_counts_for_the_invitation_it_belongs_to_also_with_the_same_person() {
+        let (mut app, mut terminal, mut commands) = connected();
+        inviting(&mut app, &mut commands, PastMessages::Shareable);
+        type_text(&mut app, ERIN);
+        app.on_event(key(KeyCode::Enter));
+        let first = new_popup(&app).request;
+        app.on_event(key(KeyCode::Esc));
+        inviting(&mut app, &mut commands, PastMessages::Shareable);
+        type_text(&mut app, ERIN);
+        app.on_event(key(KeyCode::Enter));
+        let second = new_popup(&app).request;
+        assert_ne!(first, second);
+        invited_as(&mut app, first, ERIN, Err(doubtful(another_identity())));
+        assert!(new_popup(&app).busy.is_some());
+        assert_eq!(new_popup(&app).doubt(), None);
+        invited_as(&mut app, second, ERIN, Err(doubtful(another_identity())));
+        assert!(new_popup(&app).busy.is_none());
+        read(&mut app, &mut terminal);
+        app.on_event(key(KeyCode::Char(' ')));
+        app.on_event(key(KeyCode::Enter));
+        let asked = sent(&mut commands);
+        assert!(matches!(
+            asked.last(),
+            Some(ManageCmd::Invite { request, share: true, .. })
+                if Some(*request) == new_popup(&app).request
+        ));
+        // Late, and answered already: it says nothing of the one on its way.
+        invited_as(&mut app, second, ERIN, Err(doubtful(another_identity())));
+        assert!(new_popup(&app).busy.is_some());
+        assert!(new_popup(&app).share_past);
     }
 
     /// Between the popup and the invitation the room can stop showing its past.
@@ -5895,6 +6116,7 @@ mod tests {
         answer(
             app,
             ManageEvent::Invited {
+                request: None,
                 room_id: ROOM.into(),
                 user_id: CAROL.into(),
                 change: Change::AcceptKnock,
@@ -8391,6 +8613,7 @@ mod tests {
                 if room_id == ROOM && user_id == carol
         ));
         app.on_matrix(MatrixEvent::Manage(ManageEvent::Invited {
+            request: None,
             room_id: ROOM.into(),
             user_id: carol.into(),
             change: Change::AcceptKnock,

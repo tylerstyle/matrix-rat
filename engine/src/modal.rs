@@ -3659,7 +3659,6 @@ pub(crate) mod tests {
         new.dir_query = typed("#secret:example.org");
         new.room = Some(("!secret-room:example.org".into(), "Secret Room".into()));
         new.error = Some("secret.example.org refused".into());
-        new.inviting = Some("@alice:secret.example.org".into());
 
         let info = crate::manage::InfoPopup::new(
             "!secret-room:example.org",

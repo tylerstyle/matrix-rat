@@ -15,6 +15,7 @@ use crate::matrix::{
 };
 use crate::model::RoomKind;
 use crate::time::Instant;
+use crate::verify::GUARD;
 
 // ----- addresses ---------------------------------------------------------------------
 
@@ -514,6 +515,12 @@ pub struct PersonCheck {
     doubt: Option<Doubt>,
     /// What the switch said before that, which holds for everybody else.
     share_usual: bool,
+    /// When this was said: the switch and the button take nothing for a moment
+    /// ([`crate::verify::GUARD`]), so that a key meant for the switch as it was does not
+    /// turn it on again.
+    since: Instant,
+    /// What there is to say was on screen when the popup was drawn last.
+    on_screen: bool,
 }
 
 /// Action button inside the Room Preview screen.
@@ -658,9 +665,6 @@ pub struct NewPopup {
     pub share_past: bool,
     /// What is known of the person in the field, once the worker was asked.
     pub check: Option<PersonCheck>,
-    /// The person whose invitation is awaited: an answer about someone invited before,
-    /// from a popup closed since, is not this one's.
-    pub inviting: Option<String>,
     /// Number of the request whose answer is awaited; answers to others are not ours.
     pub request: Option<u64>,
     /// Type-ahead user search matches shown under the user ID field.
@@ -761,7 +765,6 @@ impl NewPopup {
             past_asked: None,
             share_past: true,
             check: None,
-            inviting: None,
             request: None,
             user_results: Vec::new(),
             user_selected: None,
@@ -842,7 +845,13 @@ impl NewPopup {
             (Stage::Create | Stage::CreateSpace, Self::ACCESS) => self.public = !self.public,
             (Stage::Create, Self::EXTRA) if !self.public => self.encrypted = !self.encrypted,
             (Stage::Invite, Self::SHARE) if self.share_offered() => {
-                self.share_past = !self.share_past;
+                if self.just_doubted() {
+                    return true;
+                }
+                // Only somebody who can read why it is off has been told.
+                if self.share_past || self.doubt_on_screen() {
+                    self.share_past = !self.share_past;
+                }
                 // What failed was failing to share: not the news any more. What there is to
                 // say about the person stays, whichever way the switch is.
                 self.error = self.doubt().map(|doubt| doubt.reason().to_owned());
@@ -865,6 +874,39 @@ impl NewPopup {
     /// What there is to say about the person in the field before the past is shared with them.
     pub fn doubt(&self) -> Option<&Doubt> {
         self.check.as_ref()?.doubt.as_ref()
+    }
+
+    /// Something was said about the person only a moment ago.
+    pub fn just_doubted(&self) -> bool {
+        self.check
+            .as_ref()
+            .is_some_and(|check| check.doubt.is_some() && check.since.elapsed() < GUARD)
+    }
+
+    /// Nothing there is to say about the person is missing on the screen.
+    fn doubt_on_screen(&self) -> bool {
+        self.check
+            .as_ref()
+            .is_none_or(|check| check.doubt.is_none() || check.on_screen)
+    }
+
+    /// The popup was drawn with these `lines` of its message in view.
+    pub fn message_drawn(&mut self, lines: &[String]) {
+        if let Some(check) = &mut self.check
+            && let Some(doubt) = &check.doubt
+        {
+            check.on_screen = lines.join(" ").contains(doubt.headline());
+        }
+    }
+
+    /// The guard time is over.
+    #[cfg(test)]
+    pub fn settle(&mut self) {
+        if let Some(check) = &mut self.check
+            && let Some(before) = check.since.checked_sub(GUARD)
+        {
+            check.since = before;
+        }
     }
 
     /// The person in the field, if the past could go to them and nobody asked yet how they
@@ -891,6 +933,8 @@ impl NewPopup {
             request: Some(request),
             doubt: None,
             share_usual: self.share_past,
+            since: Instant::now(),
+            on_screen: false,
         });
     }
 
@@ -924,6 +968,8 @@ impl NewPopup {
             request: None,
             doubt: Some(doubt),
             share_usual: self.share_past,
+            since: Instant::now(),
+            on_screen: false,
         });
         self.share_past = false;
         self.focus = self.focus.min(self.slots() - 1);

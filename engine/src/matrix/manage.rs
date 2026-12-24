@@ -117,6 +117,7 @@ pub enum ManageCmd {
     },
     /// Invite someone. Answered with [`ManageEvent::Invited`].
     Invite {
+        request: u64,
         room_id: String,
         user_id: String,
         /// Send them the keys to past messages first, where the room's can be shared.
@@ -547,6 +548,8 @@ pub enum ManageEvent {
     /// Someone was invited, or not: by [`ManageCmd::Invite`] or [`ManageCmd::AcceptKnock`],
     /// as `change` says.
     Invited {
+        /// Of the invitation; a request to join that was accepted has none.
+        request: Option<u64>,
         room_id: String,
         user_id: String,
         change: Change,
@@ -1491,11 +1494,20 @@ impl Manager {
                 );
             }
             ManageCmd::Invite {
+                request,
                 room_id,
                 user_id,
                 share,
                 despite,
-            } => self.spawn_invitation(room_id, user_id, "invite", Change::Invite, share, despite),
+            } => self.spawn_invitation(
+                Some(request),
+                room_id,
+                user_id,
+                "invite",
+                Change::Invite,
+                share,
+                despite,
+            ),
             ManageCmd::Kick {
                 room_id,
                 user_id,
@@ -1542,6 +1554,7 @@ impl Manager {
             // which the line above the requests says before, and the answer after. Only where
             // there is something to say about the person does it stop to ask.
             ManageCmd::AcceptKnock { room_id, user_id } => self.spawn_invitation(
+                None,
                 room_id,
                 user_id,
                 "accept that join request",
@@ -2065,6 +2078,7 @@ impl Manager {
     /// Without a budget around it: see [`super::invite::invite`], which bounds what can be.
     fn spawn_invitation(
         &mut self,
+        request: Option<u64>,
         room_id: String,
         user_id: String,
         what: &'static str,
@@ -2077,6 +2091,7 @@ impl Manager {
         let refresh = self.refresh.clone();
         let budget = self.task_budget;
         let fallback = ManageEvent::Invited {
+            request,
             room_id: room_id.clone(),
             user_id: user_id.clone(),
             change,
@@ -2100,6 +2115,7 @@ impl Manager {
                     bump_refresh(&refresh, &room_id);
                 }
                 let _ = events.send(MatrixEvent::Manage(ManageEvent::Invited {
+                    request,
                     room_id,
                     user_id,
                     change,
@@ -4510,6 +4526,7 @@ pub(super) mod tests {
         let text = format!("{command:?}");
         assert!(!text.contains("Secret") && !text.contains("heist"));
         let command = ManageCmd::Invite {
+            request: 7,
             room_id: "!r:example.org".into(),
             user_id: "@bob:example.org".into(),
             share: true,
@@ -4522,6 +4539,7 @@ pub(super) mod tests {
         // Nor which identity somebody has: only that there was something to say about it.
         let changed = || Doubt::Changed(super::super::IdentityKey::for_test("bobs secret key"));
         let command = ManageCmd::Invite {
+            request: 7,
             room_id: "!r:example.org".into(),
             user_id: "@bob:example.org".into(),
             share: true,
@@ -4552,6 +4570,7 @@ pub(super) mod tests {
         assert_eq!(format!("{command:?}"), "PastMessages(request 2)");
         // Who was invited where, and what the server said, stay out as well.
         let event = ManageEvent::Invited {
+            request: Some(7),
             room_id: "!secret:example.org".into(),
             user_id: "@bob:example.org".into(),
             change: Change::Invite,
@@ -4828,6 +4847,7 @@ pub(super) mod tests {
 
         // Invite bob: he is listed as invited, after us.
         manage(ManageCmd::Invite {
+            request: 1,
             room_id: room_id.clone(),
             user_id: bob_id.clone(),
             share: true,
@@ -6375,6 +6395,7 @@ pub(super) mod tests {
             cleanup_rooms.push(room_id.clone());
 
             alice.manage(ManageCmd::Invite {
+                request: 1,
                 room_id: room_id.clone(),
                 user_id: bob_id,
                 share: true,
@@ -6637,6 +6658,7 @@ pub(super) mod tests {
             cleanup_rooms.push(room_id.clone());
 
             alice.manage(ManageCmd::Invite {
+                request: 1,
                 room_id: space_id.clone(),
                 user_id: bob_id,
                 share: true,

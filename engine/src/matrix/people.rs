@@ -3796,6 +3796,7 @@ mod tests {
             .await;
             created = Some(room_id.clone());
             handle.send(MatrixCmd::Manage(ManageCmd::Invite {
+                request: 1,
                 room_id: room_id.clone(),
                 user_id: bob_id.clone(),
                 share: true,

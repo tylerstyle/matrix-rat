@@ -1003,6 +1003,9 @@ pub struct App {
     /// [`TOAST_TRUNCATED_TIME`].
     pub(crate) toast_truncated: bool,
     pub(crate) toast_room: Option<(String, Instant)>,
+    /// Said as a toast while the user was typing, and to be said again in a window that
+    /// stays, at the next pause ([`App::tell_until_read`]).
+    pub(crate) tell_later: Option<String>,
     pub(crate) screen: Rect,
     pub(crate) should_quit: bool,
     pub(crate) suspend_requested: bool,
@@ -1573,6 +1576,7 @@ impl App {
             toast: None,
             toast_truncated: false,
             toast_room: None,
+            tell_later: None,
             screen: Rect::default(),
             should_quit: false,
             suspend_requested: false,
@@ -4329,6 +4333,7 @@ impl App {
         self.session_unsaved = false;
         self.earlier_stores = 0;
         self.verify = Default::default();
+        self.tell_later = None;
         self.logged_out = true;
         self.spaces.clear();
         self.space = None;
@@ -9596,6 +9601,7 @@ impl App {
         self.tick_fs_queries();
         self.older_retry_tick(crate::time::Instant::now());
         self.verify_tick();
+        self.tell_later_tick();
         // Also after a window closed by itself (`on_event` sees the others close).
         self.gallery_back();
         self.end_lost_gallery_walk();
@@ -17276,6 +17282,10 @@ mod tests {
         );
         app.modal = Some(Modal::New(Box::new(invitation)));
         shown.push(format!("{app:?} {:?}", app.text_focus()));
+        // And what became of one, waiting to be told.
+        app.tell_later = Some("@bob:private.example is not invited yet.".into());
+        shown.push(format!("{app:?}"));
+        app.tell_later = None;
 
         // A waiting voice note, a draft playback, and a running recording with private
         // folders/commands: none of them leak into Debug.

@@ -391,6 +391,7 @@ fn one_field(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) 
         .saturating_add(list_rows)
         .saturating_add(u16::from(show_search));
     let height = hint_slot.saturating_add(controls_full).saturating_add(2);
+    form.message_drawn(&[]);
     let Some(rect) = centered(area, 66, height) else {
         return;
     };
@@ -403,6 +404,10 @@ fn one_field(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) 
     let inner = popup(frame, app, area, rect, form.stage.title(), keys);
     let theme = app.theme.clone();
     let has_msg = busy || form.error.is_some();
+    // Why the switch went off has to be on screen, or it stays off: where the window is that
+    // low, the people found give way to it, and then the field.
+    let doubted = !busy && form.doubt().is_some();
+    let field_row = u16::from(!doubted || inner.height > switch_row + 2);
 
     let (hint_h, input_y, shown_list_rows, past_y, note_h, btn_row, msg_row) = if inner.height
         >= hint_slot.saturating_add(controls_full)
@@ -416,9 +421,13 @@ fn one_field(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) 
         // so the input, the switch, the action button, and any error/status always stay
         // visible. What is left goes to the rest of the error, to what the switch
         // means, and then to the explanation.
-        let msg_min = u16::from(has_msg);
+        let msg_min = if doubted {
+            msg_lines.min(inner.height.saturating_sub(field_row + switch_row + 1))
+        } else {
+            u16::from(has_msg)
+        };
         let shown_list_rows = list_rows.min(inner.height.saturating_sub(2 + switch_row + msg_min));
-        let min_controls = 1 + shown_list_rows + switch_row + 1 + msg_min;
+        let min_controls = field_row + shown_list_rows + switch_row + 1 + msg_min;
         let ib_gap = u16::from(inner.height > min_controls);
         let bm_gap = u16::from(has_msg && inner.height >= min_controls + 2);
         let controls = min_controls + ib_gap + bm_gap;
@@ -437,7 +446,7 @@ fn one_field(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) 
             _ => (0, 0),
         };
         let iy = hh + hgap;
-        let py = iy + 1 + shown_list_rows;
+        let py = iy + field_row + shown_list_rows;
         let by = py + switch_row + note_h + ib_gap;
         let my = by + 1 + bm_gap;
         (hh, iy, shown_list_rows, py, note_h, by, my)
@@ -449,7 +458,7 @@ fn one_field(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) 
             row(inner, i as u16),
         );
     }
-    let input = row(inner, input_y);
+    let input = row(inner, if field_row > 0 { input_y } else { u16::MAX });
     app.hits.add(input, hit(Click::Slot(0)));
     let value = match form.stage {
         Stage::Direct
@@ -505,6 +514,9 @@ fn one_field(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) 
         app.hits.add(rect, hit(Click::Submit));
     }
     message(frame, &theme, form, inner, msg_row);
+    let said = message_text(form).map_or_else(Vec::new, |(text, _)| wrap(&text, inner_w));
+    let rows = usize::from(inner.height.saturating_sub(msg_row)).min(said.len());
+    form.message_drawn(&said[..rows]);
     if let Some(cursor) = cursor {
         frame.set_cursor_position(cursor);
     }
