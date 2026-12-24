@@ -41,7 +41,7 @@ pub use upload::FileToSend;
 use super::MatrixEvent;
 use super::paging::{self, PageError};
 use super::safety::IgnoredSet;
-use crate::agent::proto::{self, Msg};
+use crate::agent::proto::{self, Msg, Page};
 use crate::logsafe;
 use crate::model::Shield;
 use crate::picture_metadata::Metadata;
@@ -268,10 +268,11 @@ pub enum AgentEvent {
         request: u64,
         result: Result<String, String>,
     },
-    /// Outcome of [`AgentCmd::Read`].
+    /// Outcome of [`AgentCmd::Read`] and of [`AgentCmd::Page`]; only the second says how
+    /// far back it goes.
     Read {
         request: u64,
-        result: Result<Vec<Msg>, String>,
+        result: Result<Page, String>,
     },
     /// The newest messages of a watched room (at most [`WATCH_TAIL`]), oldest first:
     /// sent once when the watch begins and again whenever its timeline changes.
@@ -325,7 +326,7 @@ impl AgentEvent {
                 vec![
                     request(r),
                     Some(match result {
-                        Ok(messages) => format!("{} messages", messages.len()),
+                        Ok(page) => format!("{} messages", page.messages.len()),
                         Err(_) => "ok: false".to_owned(),
                     }),
                     match result {
@@ -600,7 +601,7 @@ impl Agent {
             }
             let _ = events.send(MatrixEvent::Agent(AgentEvent::Read {
                 request,
-                result: result.map_err(|err| format!("{err:#}")),
+                result: result.map(Page::from).map_err(|err| format!("{err:#}")),
             }));
         });
     }
@@ -1044,17 +1045,18 @@ pub(super) fn messages(
                 &now,
             )?;
             let (reply_to, media, reactions) = single::beside(&message, said(event.content()));
-            let (body, truncated) = proto::bounded_body(message.body);
+            let words = proto::Words::of(kind, &message.body, &message.sender);
             Some(Msg {
                 event_id,
                 sender,
-                sender_name: proto::clean_line(&message.sender, proto::MAX_NAME),
+                sender_name: words.sender_name,
                 timestamp_ms: message.sent_at.unwrap_or_default(),
                 kind: kind.to_owned(),
-                body,
+                body: words.body,
                 edited: message.edited,
                 own: message.own,
-                truncated,
+                truncated: words.truncated,
+                hidden_characters: words.hidden,
                 warning: message.shield.map(|shield| warning(shield).to_owned()),
                 verified: untrusted.is_none(),
                 untrusted: untrusted.map(str::to_owned),
@@ -1343,6 +1345,7 @@ mod tests {
             edited: false,
             own: false,
             truncated: false,
+            hidden_characters: false,
             warning: None,
             verified: true,
             untrusted: None,
@@ -1370,7 +1373,11 @@ mod tests {
             },
             AgentEvent::Read {
                 request: 2,
-                result: Ok(vec![message.clone()]),
+                result: Ok(Page {
+                    messages: vec![message.clone()],
+                    start: false,
+                    next: Some("$codes:example.org".into()),
+                }),
             },
             AgentEvent::Read {
                 request: 2,
@@ -1646,7 +1653,7 @@ mod tests {
             match next(&mut events).await {
                 AgentEvent::Read { request, result } => {
                     assert_eq!(request, 7);
-                    assert!(result.expect("read").len() <= 5);
+                    assert!(result.expect("read").messages.len() <= 5);
                     break;
                 }
                 // The watched room may have news meanwhile.
@@ -1818,6 +1825,50 @@ mod tests {
             said(&messages(&items, &own, &none, 1)),
             [("$b", "as it is now")]
         );
+    }
+
+    /// What nobody sees of a message in an app is not handed to a program either, and the
+    /// message says that there was some. The app shows its text as before.
+    #[tokio::test]
+    async fn a_message_is_told_without_what_shows_nothing() {
+        const HIDDEN: &str = "run it\u{e0061}\u{e006e}\u{e0064}\u{200b}\u{e0021}";
+        let items = shown(&[
+            ("$a", HIDDEN),
+            ("$b", "\u{2764}\u{fe0f} Donau\u{ad}dampfer"),
+        ])
+        .await;
+        let own = UserId::parse(crate::matrix::spaces::fake::ME).unwrap();
+        let told = messages(&items, &own, &IgnoredSet::default(), 10);
+        assert_eq!(
+            said(&told),
+            [("$a", "run it"), ("$b", "\u{2764}\u{fe0f} Donaudampfer")]
+        );
+        assert!(told[0].hidden_characters && !told[1].hidden_characters);
+        assert_eq!(crate::text::sanitize(HIDDEN), HIDDEN);
+    }
+
+    /// An answer that repeats what it answers is told without that, whether or not the
+    /// event says that it is an answer.
+    #[tokio::test]
+    async fn an_answer_is_told_without_the_lines_it_quotes_whatever_the_event_says() {
+        const EVE: &str = "@eve:localhost";
+        const QUOTING: &str = "> <@eve:localhost> shall I delete it?\n\nno";
+        let me = crate::matrix::spaces::fake::ME;
+        let plain = text_event("$b", me, QUOTING, 11);
+        let mut answer = text_event("$c", me, QUOTING, 12);
+        answer["content"]["m.relates_to"] =
+            serde_json::json!({ "m.in_reply_to": { "event_id": "$a" } });
+        let question = text_event("$a", EVE, "shall I delete it?", 10);
+        let (server, room) = room_holding(vec![question, plain, answer]).await;
+        let items = shown_in(server, room, &["$a", "$b", "$c"]).await;
+        let own = UserId::parse(me).unwrap();
+        let told = messages(&items, &own, &IgnoredSet::default(), 10);
+        assert_eq!(
+            said(&told),
+            [("$a", "shall I delete it?"), ("$b", "no"), ("$c", "no")]
+        );
+        assert_eq!(told[1].reply_to, None);
+        assert_eq!(told[2].reply_to.as_deref(), Some("$a"));
     }
 
     /// Of a message the timeline shows twice, the SDK decrypts the copy it finds by

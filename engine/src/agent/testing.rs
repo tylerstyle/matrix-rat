@@ -1,7 +1,7 @@
 //! For the tests of the agent channel: a folder of their own, and a `serve` whose
 //! worker is the test itself (a pair of channels in place of the SDK).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -9,11 +9,11 @@ use std::time::Duration;
 
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
-use super::proto::{MediaHint, Msg, Reaction};
+use super::proto::{MediaHint, Msg, Page, Reaction};
 use super::serve::{Limits, Served};
 use crate::matrix::{
-    AgentCmd, AgentEvent, FileToSend, Found, HeldFile, MatrixCmd, MatrixEvent, MatrixHandle,
-    RoomCategory, RoomSummary,
+    AGENT_WATCH_TAIL, AgentCmd, AgentEvent, FileToSend, Found, HeldFile, MatrixCmd, MatrixEvent,
+    MatrixHandle, RoomCategory, RoomSummary,
 };
 
 /// A fresh folder for one test, removed at its end. Its path is short: a socket's
@@ -103,6 +103,7 @@ pub fn message(event_id: &str, sender: &str, body: &str) -> Msg {
         edited: false,
         own: false,
         truncated: false,
+        hidden_characters: false,
         warning: None,
         verified: true,
         untrusted: None,
@@ -271,8 +272,24 @@ struct State {
     sent: Vec<String>,
     /// The rooms the worker was asked about.
     rooms: Vec<String>,
-    /// How many reads were answered.
+    /// How many reads were answered, and how many pages before a message.
     reads: usize,
+    pages: usize,
+    /// No page before a message is to be had.
+    pages_fail: bool,
+    /// The messages that were looked up one by one, and whether that fails or gets no
+    /// answer.
+    finds: Vec<String>,
+    finds_fail: bool,
+    finds_hang: bool,
+    /// Messages that a page shows as they were: their edit stands further on in the room.
+    unedited: HashMap<String, Msg>,
+    /// Messages that a read does not show yet: the sync has not brought them.
+    unsynced: HashSet<String>,
+    /// Before the message of this id stand so many pages of events that are no messages.
+    quiet: HashMap<String, usize>,
+    /// A read shows nothing: the room's messages cannot be loaded.
+    blank: bool,
     /// What the worker was asked that is not the agent channel's business.
     odd: Vec<String>,
     /// By the id of its message: what the sender calls a file, and its bytes.
@@ -342,6 +359,23 @@ impl World {
         tell_watched(&state, &self.fake.events);
     }
 
+    /// So much is written while the sync was away that it comes in one piece: of that
+    /// the worker tells a watch the room's newest [`AGENT_WATCH_TAIL`] and no more.
+    pub fn post_at_once(&self, messages: impl IntoIterator<Item = Msg>) {
+        self.post_telling(messages, AGENT_WATCH_TAIL);
+    }
+
+    /// `messages` are written in one piece, of which the worker tells a watch the last
+    /// `told`.
+    pub fn post_telling(&self, messages: impl IntoIterator<Item = Msg>, told: usize) {
+        let mut state = self.state.lock().unwrap();
+        state.messages.extend(messages);
+        let from = state.messages.len().saturating_sub(told);
+        if state.watched {
+            self.fake.watched(state.messages[from..].to_vec());
+        }
+    }
+
     /// Older messages are loaded into the room, or one missed in a gap of the sync:
     /// `message` appears before the one with the id `before`.
     pub fn insert_before(&self, before: &str, message: Msg) {
@@ -365,6 +399,12 @@ impl World {
             .expect("the message is in the room");
         change(message);
         tell_watched(&state, &self.fake.events);
+    }
+
+    /// The server has let go of the message `event_id`, and knows nothing of it any more.
+    pub fn remove(&self, event_id: &str) {
+        let mut state = self.state.lock().unwrap();
+        state.messages.retain(|known| known.event_id != event_id);
     }
 
     /// The texts sent to the room so far.
@@ -463,6 +503,77 @@ impl World {
         self.state.lock().unwrap().reads
     }
 
+    /// How many pages before a message the worker was asked for.
+    pub fn pages(&self) -> usize {
+        self.state.lock().unwrap().pages
+    }
+
+    /// From now on no page before a message is to be had, or they are again.
+    pub fn fail_pages(&self, fail: bool) {
+        self.state.lock().unwrap().pages_fail = fail;
+    }
+
+    /// How often one message was looked up on its own.
+    pub fn finds(&self) -> usize {
+        self.state.lock().unwrap().finds.len()
+    }
+
+    /// The messages that were looked up on their own, in the order they were asked for.
+    pub fn found(&self) -> Vec<String> {
+        self.state.lock().unwrap().finds.clone()
+    }
+
+    /// From now on no message can be looked up on its own, or it can again.
+    pub fn fail_finds(&self, fail: bool) {
+        self.state.lock().unwrap().finds_fail = fail;
+    }
+
+    /// From now on nobody hears whether a message was found, or they do again.
+    pub fn hang_finds(&self, hang: bool) {
+        self.state.lock().unwrap().finds_hang = hang;
+    }
+
+    /// The message `event_id` is edited to say `body`. The edit stands at the room's end,
+    /// so a page of older messages holds the message without it.
+    pub fn edit_later(&self, event_id: &str, body: &str) {
+        let mut state = self.state.lock().unwrap();
+        let message = state
+            .messages
+            .iter_mut()
+            .find(|message| message.event_id == event_id)
+            .expect("the message is in the room");
+        let before = message.clone();
+        message.body = body.to_owned();
+        message.edited = true;
+        state.unedited.entry(event_id.to_owned()).or_insert(before);
+        tell_watched(&state, &self.fake.events);
+    }
+
+    /// The sync has not brought the message `event_id` yet, or it has: a read does not
+    /// show it, and the server knows it.
+    pub fn unsynced(&self, event_id: &str, unsynced: bool) {
+        let mut state = self.state.lock().unwrap();
+        if unsynced {
+            state.unsynced.insert(event_id.to_owned());
+        } else {
+            state.unsynced.remove(event_id);
+        }
+    }
+
+    /// Before the message `event_id` stand `pages` pages of events that are no messages.
+    pub fn quiet_before(&self, event_id: &str, pages: usize) {
+        self.state
+            .lock()
+            .unwrap()
+            .quiet
+            .insert(event_id.to_owned(), pages);
+    }
+
+    /// From now on a read shows no message, or it does again.
+    pub fn blank(&self, blank: bool) {
+        self.state.lock().unwrap().blank = blank;
+    }
+
     /// Waits until the worker has answered `reads` reads in all. (A wait listens
     /// first and reads then: once its read is answered, what is posted is news.)
     pub async fn until_reads(&self, reads: usize) {
@@ -492,6 +603,45 @@ impl World {
         self.fake.stop().await;
         self.player.abort();
     }
+}
+
+/// The `limit` messages before `before`. As with the real worker, a page ends where so much
+/// stands that is no message that it is not looked through at once.
+fn page_of(state: &State, before: &str, limit: usize) -> Option<Page> {
+    // Inside such a part of the room: `$quiet-<how many more>-<the message after it>`.
+    let (before, inside) = match before.strip_prefix("$quiet-") {
+        Some(rest) => {
+            let (left, id) = rest.split_once('-')?;
+            (id, left.parse::<usize>().ok())
+        }
+        None => (before, None),
+    };
+    let at = state.messages.iter().position(|m| m.event_id == before)?;
+    let quiet = |id: &str| state.quiet.get(id).copied().unwrap_or(0);
+    let left = inside.unwrap_or_else(|| quiet(before));
+    if left > 0 {
+        return Some(Page {
+            next: Some(format!("$quiet-{}-{before}", left - 1)),
+            ..Page::default()
+        });
+    }
+    let mut from = at;
+    while from > 0 && at - from < limit {
+        from -= 1;
+        if quiet(&state.messages[from].event_id) > 0 {
+            break;
+        }
+    }
+    let messages: Vec<Msg> = state.messages[from..at]
+        .iter()
+        .map(|m| state.unedited.get(&m.event_id).unwrap_or(m).clone())
+        .collect();
+    let start = from == 0 && messages.first().is_none_or(|m| quiet(&m.event_id) == 0);
+    Some(Page {
+        messages,
+        start,
+        next: None,
+    })
 }
 
 fn tell_watched(state: &State, events: &crate::matrix::MatrixEventTx) {
@@ -549,7 +699,7 @@ fn file_sent(state: &mut State, request: u64, file: FileToSend) -> AgentEvent {
 }
 
 const NO_ROOM: &str = "the account is not in this room";
-const NO_MESSAGE: &str = "there is no such message in this room";
+const NO_MESSAGE: &str = super::proto::NO_SUCH_MESSAGE;
 
 /// The worker's part: answers what `serve` asks about [`ROOM`], and notes the rest.
 async fn play(
@@ -611,11 +761,18 @@ async fn play(
             }
             AgentCmd::Read { request, limit, .. } => {
                 state.reads += 1;
-                let skip = state.messages.len().saturating_sub(limit);
+                let limit = if state.blank { 0 } else { limit };
+                let messages: Vec<Msg> = state
+                    .messages
+                    .iter()
+                    .filter(|message| !state.unsynced.contains(&message.event_id))
+                    .cloned()
+                    .collect();
+                let skip = messages.len().saturating_sub(limit);
                 tell(AgentEvent::Read {
                     request,
                     result: if known {
-                        Ok(state.messages[skip..].to_vec())
+                        Ok(messages[skip..].to_vec().into())
                     } else {
                         Err(NO_ROOM.to_owned())
                     },
@@ -664,13 +821,17 @@ async fn play(
                 before,
                 limit,
                 ..
-            } => tell(AgentEvent::Read {
-                request,
-                result: match place(&state, &before) {
-                    Some(at) => Ok(state.messages[at.saturating_sub(limit)..at].to_vec()),
-                    None => Err(NO_MESSAGE.to_owned()),
-                },
-            }),
+            } => {
+                state.pages += 1;
+                tell(AgentEvent::Read {
+                    request,
+                    result: match page_of(&state, &before, limit) {
+                        _ if state.pages_fail => Err("could not load older messages".to_owned()),
+                        Some(page) if known => Ok(page),
+                        _ => Err(NO_MESSAGE.to_owned()),
+                    },
+                });
+            }
             AgentCmd::Edit {
                 request,
                 event_id,
@@ -722,7 +883,12 @@ async fn play(
             AgentCmd::Find {
                 request, event_id, ..
             } => {
+                state.finds.push(event_id.clone());
+                if state.finds_hang {
+                    continue;
+                }
                 let result = match place(&state, &event_id).map(|at| &state.messages[at]) {
+                    _ if state.finds_fail => Err("could not load the message".to_owned()),
                     None => Err(NO_MESSAGE.to_owned()),
                     Some(message) => {
                         let file = state.files.get(&event_id);
