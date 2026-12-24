@@ -1824,15 +1824,26 @@ pub(super) mod tests {
     #[test]
     fn however_short_a_dialog_its_field_and_buttons_show() {
         let mut shortest = usize::MAX;
-        let (mut app, _, _commands) = with_sessions();
+        let (mut app, _, mut commands) = with_sessions();
         app.set_platform(crate::platform::Platform::Browser);
         app.set_key_bar(true);
         app.on_event(key(KeyCode::Down));
-        for (open, title) in [
-            (KeyCode::Char('r'), " Rename session "),
-            (KeyCode::Delete, " Sign out a session "),
+        for (stage, title) in [
+            ("rename", " Rename session "),
+            ("sign out", " Sign out a session "),
+            ("password", " Sign out a session "),
         ] {
-            app.on_event(key(open));
+            match stage {
+                "rename" => app.on_event(key(KeyCode::Char('r'))),
+                "sign out" => app.on_event(key(KeyCode::Delete)),
+                _ => {
+                    let request = ask_to_sign_out(&mut app, &mut commands);
+                    app.on_matrix(devices(DevicesEvent::SignedOut {
+                        request,
+                        outcome: SignOutOutcome::NeedsPassword,
+                    }));
+                }
+            }
             for columns in [36, 41, 60, 80, 110] {
                 for rows in 6..40 {
                     let mut short = Terminal::new(TestBackend::new(columns, rows)).unwrap();
@@ -1844,10 +1855,11 @@ pub(super) mod tests {
                         .lines()
                         .skip_while(|line| !line.contains(title))
                         .collect();
-                    for whole in ["Element", " Cancel "] {
+                    let field = (stage == "password").then_some("Password");
+                    for whole in ["Element", " Cancel "].into_iter().chain(field) {
                         assert!(
                             window.iter().any(|line| line.contains(whole)),
-                            "{columns}x{rows}: {whole:?} not in\n{text}"
+                            "{stage}, {columns}x{rows}: {whole:?} not in\n{text}"
                         );
                     }
                     let buttons = window.iter().position(|line| line.contains(" Cancel "));
@@ -2031,7 +2043,7 @@ pub(super) mod tests {
         }));
         let text = screen(&mut app, &mut terminal);
         insta::assert_snapshot!("sessions_sign_out_password", text);
-        find(&text, "asks for your account password");
+        find(&text, "(PHONEDEVICE): the server asks for your");
         // No password, nothing sent.
         app.on_event(key(KeyCode::Enter));
         assert!(drain(&mut commands).is_empty());

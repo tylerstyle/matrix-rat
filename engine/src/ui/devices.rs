@@ -113,8 +113,18 @@ pub(super) fn draw_dialog(frame: &mut Frame, app: &mut App, area: Rect, dialog: 
     };
     let inner = popup(frame, app, area, rect, dialog.title, dialog.footer);
     let inner_height = inner.height as usize;
-    // Shorter than even those (a phone held sideways): the gaps go before a button does.
-    let gap = u16::from(inner_height >= fixed);
+    // The paste button only where the buttons and a line of the words have their rows too:
+    // the key bar has one as well.
+    let first_words = usize::from(!body.is_empty());
+    let room_to_paste = inner_height > first_words + fields + button_count;
+    let (paste_rows, fixed) = if room_to_paste {
+        (paste_rows, fixed)
+    } else {
+        (0, fixed - paste_rows)
+    };
+    // Shorter than those and a first line of the words (a phone held sideways): the gaps go
+    // before that line, and before a button does.
+    let gap = u16::from(inner_height >= fixed + first_words);
     let gaps =
         usize::from(fields > 0) + usize::from(button_count > 0) + usize::from(!note.is_empty());
     let fixed = if gap == 1 { fixed } else { fixed - gaps };
@@ -181,7 +191,7 @@ pub(super) fn draw_dialog(frame: &mut Frame, app: &mut App, area: Rect, dialog: 
         crate::ui::draw_line(frame.buffer_mut(), row(inner, y), &line);
         y += 1;
     }
-    if paste_rows == 1 && inner.height > 1 {
+    if paste_rows == 1 {
         draw_paste_text(frame, app, row(inner, inner.height - 1));
     }
     if let Some(cursor) = cursor {
@@ -288,7 +298,8 @@ pub fn draw_sessions(frame: &mut Frame, app: &mut App, area: Rect, state: &mut S
                 }
                 None if sign_out.password.is_some() => {
                     body.push((
-                        format!("The server asks for your account password to sign out {name}."),
+                        // The name first: a flat window has only the first line.
+                        format!("Sign out {name}: the server asks for your account password."),
                         Role::Text,
                     ));
                     buttons.push((" Sign out ", Click::Confirm, true));
