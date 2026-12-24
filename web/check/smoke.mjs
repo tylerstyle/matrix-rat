@@ -10388,6 +10388,8 @@ if (sessionUrl && part("session")) {
         let gridHasKey = false;
         if (openedRecovery && recKb.keys?.paste) {
           await recPhone.eval(`navigator.clipboard.writeText(${JSON.stringify(sampleKey)})`);
+          // The window opened by itself: what is pressed within 0.4 s was for what was there before.
+          await sleep(500);
           await recPhone.pressBar("paste", 42);
           await sleep(200);
           pastedVal = await recPhone.eval("document.getElementById('field-secret')?.value ?? ''");
@@ -23170,6 +23172,9 @@ if (sessionUrl && part("phone-live")) {
       "[...document.querySelectorAll('#field textarea, #field input')].map((el) => el.value).join('|')",
     );
     const insert = (page, text) => page.cmd("Input.insertText", { text });
+    // `insert` brings several characters at once, as a swiped word: after a change of the screen
+    // the app takes the next one as new when nothing came for this long (3 s there).
+    const WORDS_PAUSE = 3200;
     const keysHere = "This device has its keys now";
     const KEYS_CHECK =
       "phone-live: the window for the recovery key says that the keys have come, and what is still being typed goes nowhere";
@@ -23244,7 +23249,7 @@ if (sessionUrl && part("phone-live")) {
       await insert(dPage, "qwqw");
       await dPage.type("qwqw");
       await dPage.key("Enter", "Enter", 13);
-      await sleep(1400);
+      await sleep(WORDS_PAUSE);
       await insert(dPage, "q");
       await dPage.type("q");
       await sleep(200);
@@ -23301,7 +23306,7 @@ if (sessionUrl && part("phone-live")) {
       await look("composed");
       await insert(dPage, `${word}xw`);
       await look("inserted");
-      await sleep(1400);
+      await sleep(WORDS_PAUSE);
       await look("waited");
       // One more key after the pause: the page's field holds that, and nothing of before.
       await insert(dPage, "z");
