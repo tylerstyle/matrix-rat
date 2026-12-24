@@ -1834,6 +1834,7 @@ function runScaffold({
   let qsaCount = 0;
   let swRegCount = 0;
   let swControllerListeners = [];
+  const swMessageListeners = [];
   const consoleLogs = [];
   const initiallyHidden = new Set([
     "bar", "bar-update", "bar-reload", "video-overlay",
@@ -1898,7 +1899,7 @@ function runScaffold({
     return el;
   };
   const ids = [
-    "term", "bar", "bar-update", "bar-update-text", "bar-reload", "splash",
+    "term", "avatars", "bar", "bar-update", "bar-update-text", "bar-reload", "splash",
     "field", "field-text", "field-line", "field-secret",
     "video-overlay", "video-player",
     "overlay", "overlay-text", "overlay-note", "overlay-hint",
@@ -1979,6 +1980,7 @@ function runScaffold({
   const swObj = {
     addEventListener(ev, fn) {
       if (ev === "controllerchange") swControllerListeners.push(fn);
+      if (ev === "message") swMessageListeners.push(fn);
     },
     getRegistration() {
       swRegCount += 1;
@@ -2043,6 +2045,7 @@ function runScaffold({
     byId: (id) => attrsMap.get(id),
     localStorage,
     sessionStorage,
+    swMessageListeners,
     storage,
     sessionStore,
     consoleLogs,
@@ -2495,62 +2498,119 @@ async function checkBarReload() {
   assert.ok(byId("overlay-hint").textContent.includes("copy it now"), byId("overlay-hint").textContent);
 }
 
-// 6b. What the app had drawn goes when it stops, however it stops. A login that then ends in
-//     another tab (its record is gone, or the whole storage) loads the stopped page again;
-//     a page that still runs waits for its stop; nothing else in the storage does it.
+// 6b. What the app had drawn goes when it stops, however it stops. When this page's login
+//     then ends in another tab, the stopped page loads again: its record is gone, ended by
+//     the server, or another login's. A page that still runs waits for its stop; new tokens,
+//     a soft logout and other keys change nothing, nor does a page without a login of its own.
 {
-  const gone = (run) => ({ storageArea: run.localStorage, key: "mr.session", newValue: null });
+  const RECORD = { version: 1, user: "@a:example.invalid", device: "ONE", tokens: { access: "t1" } };
+  const start = (options) => {
+    const run = runScaffold(options);
+    run.touch = (record, event = {}) => {
+      if (record === null) run.storage.delete("mr.session");
+      else run.storage.set("mr.session", typeof record === "string" ? record : JSON.stringify(record));
+      run.windowObj.dispatchEvent("storage", { storageArea: run.localStorage, key: "mr.session", ...event });
+    };
+    run.storage.set("mr.session", JSON.stringify(RECORD));
+    return run;
+  };
   const stops = {
     clean: (run) => run.api.markCleanStopped(),
     teardown: (run) => run.api.teardown(),
     trap: (run) => run.api.recordTrap("js-error"),
   };
+  const ends = {
+    "logged out": null,
+    "ended by the server": { version: 1, user: RECORD.user, device: "ONE", ended: true },
+    "another device": { ...RECORD, device: "TWO" },
+    "another account": { ...RECORD, user: "@b:example.invalid" },
+  };
+  const goesOn = {
+    "new tokens": { ...RECORD, tokens: { access: "t2", refresh: "r2" } },
+    "a soft logout": { version: 1, user: RECORD.user, device: "ONE", soft_logout: true },
+    "one that cannot be read": "{ cut short",
+    "one of another form": { version: 99 },
+  };
   for (const [name, stop] of Object.entries(stops)) {
-    const run = runScaffold();
-    run.byId("term").textContent = "what a room said";
-    run.sessionStore.set("mr.open_room", "a room's ID");
-    stop(run);
-    assert.strictEqual(run.byId("term").textContent, "", name);
-    for (const other of [
-      { storageArea: run.localStorage, key: "mr.session", newValue: "{}" },
-      { storageArea: run.localStorage, key: "mr.passphrase", newValue: null },
-      { storageArea: run.sessionStorage, key: "mr.session", newValue: null },
-      { storageArea: run.sessionStorage, key: null, newValue: null },
-    ]) {
-      run.windowObj.dispatchEvent("storage", other);
+    for (const [what, record] of Object.entries(ends)) {
+      const about = name + ", " + what;
+      const run = start();
+      run.api.noteOwnLogin(true);
+      run.byId("term").textContent = "what a room said";
+      run.byId("avatars").textContent = "its pictures";
+      run.sessionStore.set("mr.open_room", "a room's ID");
+      stop(run);
+      assert.strictEqual(run.byId("term").textContent, "", about);
+      assert.strictEqual(run.byId("avatars").textContent, "", about);
+      for (const other of Object.values(goesOn)) run.touch(other);
+      run.windowObj.dispatchEvent("storage", { storageArea: run.localStorage, key: "mr.passphrase", newValue: null });
+      assert.strictEqual(run.getReloadCount(), 0, about + ": the login lives");
+      assert.ok(run.sessionStore.has("mr.open_room"), about + ": the login lives");
+      // Another tab's sessionStorage has nothing to do with it.
+      run.touch(record, { storageArea: run.sessionStorage });
+      assert.strictEqual(run.getReloadCount(), 0, about);
+      run.touch(record);
+      assert.strictEqual(run.getReloadCount(), 1, about);
+      assert.strictEqual(run.sessionStore.get("mr.logged_out_elsewhere"), "1", about);
+      assert.ok(!run.sessionStore.has("mr.open_room"), about);
+      run.touch(null);
+      assert.strictEqual(run.getReloadCount(), 1, about + ": once");
+
+      // The word of the record before the one to stop.
+      const early = start();
+      early.api.noteOwnLogin(true);
+      early.byId("term").textContent = "what a room said";
+      early.touch(record);
+      assert.strictEqual(early.getReloadCount(), 0, about + ": it still runs");
+      assert.strictEqual(early.byId("term").textContent, "what a room said", about);
+      stop(early);
+      assert.strictEqual(early.getReloadCount(), 1, about);
     }
-    assert.strictEqual(run.getReloadCount(), 0, name);
-    assert.ok(run.sessionStore.has("mr.open_room"), name + ": the login lives");
-    run.windowObj.dispatchEvent("storage", gone(run));
-    assert.strictEqual(run.getReloadCount(), 1, name);
-    assert.strictEqual(run.sessionStore.get("mr.logged_out_elsewhere"), "1", name);
-    assert.ok(!run.sessionStore.has("mr.open_room"), name + ": the login ended");
+
+    // Logged out elsewhere while this page waited or ran, then a login here: the stop
+    // that follows is about that one, which lives.
+    for (const before of [false, true]) {
+      const again = start();
+      if (before) again.api.noteOwnLogin(true);
+      again.touch(null);
+      again.storage.set("mr.session", JSON.stringify({ ...RECORD, device: "TWO" }));
+      again.api.noteOwnLogin(true);
+      stop(again);
+      again.touch({ ...RECORD, device: "TWO", tokens: { access: "t3" } });
+      assert.strictEqual(again.getReloadCount(), 0, name + ": the new login lives");
+      again.touch(null);
+      assert.strictEqual(again.getReloadCount(), 1, name + ": until it ends");
+    }
+
+    // Its own logout, or a page that never had a login: another tab's changes nothing.
+    for (const words of [[], [true, false]]) {
+      const none = start();
+      for (const word of words) none.api.noteOwnLogin(word);
+      stop(none);
+      none.touch(null);
+      assert.strictEqual(none.getReloadCount(), 0, name + ": no login of its own");
+    }
+
+    // The record goes at this page's own logout before the app says so: a stop in between
+    // is not another tab's logout.
+    const own = start();
+    own.api.noteOwnLogin(true);
+    own.storage.delete("mr.session");
+    stop(own);
+    assert.strictEqual(own.getReloadCount(), 0, name + ": its own logout");
   }
 
-  const emptied = runScaffold();
+  const emptied = start();
+  emptied.api.noteOwnLogin(true);
   emptied.api.markCleanStopped();
-  emptied.windowObj.dispatchEvent("storage", { storageArea: emptied.localStorage, key: null, newValue: null });
+  emptied.touch(null, { key: null });
   assert.strictEqual(emptied.getReloadCount(), 1);
 
-  for (const [name, stop] of Object.entries(stops)) {
-    const run = runScaffold();
-    run.byId("term").textContent = "what a room said";
-    run.windowObj.dispatchEvent("storage", gone(run));
-    assert.strictEqual(run.getReloadCount(), 0, name + ": it still runs");
-    assert.strictEqual(run.byId("term").textContent, "what a room said", name);
-    stop(run);
-    assert.strictEqual(run.getReloadCount(), 1, name);
-  }
-
-  const demo = runScaffold({ search: "?demo" });
-  demo.api.markCleanStopped();
-  demo.windowObj.dispatchEvent("storage", gone(demo));
-  assert.strictEqual(demo.getReloadCount(), 0);
-
   // Without a place for the mark the page still loads again (and then starts).
-  const full = runScaffold({ failSessionStorage: true });
+  const full = start({ failSessionStorage: true });
+  full.api.noteOwnLogin(true);
   full.api.markCleanStopped();
-  full.windowObj.dispatchEvent("storage", gone(full));
+  full.touch(null);
   assert.strictEqual(full.getReloadCount(), 1);
 }
 
@@ -2574,6 +2634,13 @@ async function checkBarReload() {
   // Stopped cleanly: a late error of the browser's changes nothing of it.
   assert.strictEqual(run.api.recordTrap("js-error"), false);
   assert.strictEqual(run.storage.has("mr.crash_note"), false);
+  // A click on a notification is not for this page: it tells the service worker so.
+  const answers = [];
+  const ports = [{ postMessage: (answer) => answers.push(answer) }];
+  for (const data of [null, { type: "notice-click" }, { type: "notice-probe" }]) {
+    for (const fn of run.swMessageListeners) fn({ data, ports });
+  }
+  assert.strictEqual(JSON.stringify(answers), JSON.stringify([{ owns: false, ready: false, pending: false }]));
 }
 
 Promise.all([checkBarReload(), checkRegisterStop()]).catch((err) => { console.error(err); process.exit(1); });

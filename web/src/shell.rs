@@ -2033,6 +2033,15 @@ impl Shell {
         self.settle();
     }
 
+    /// A session is kept from here on: the browser is asked to keep it, and the loader
+    /// knows whose it is.
+    fn on_logged_in(&self) {
+        dom::note_own_login(true);
+        if !self.storage_kept.replace(true) {
+            wasm_bindgen_futures::spawn_local(dom::keep_storage());
+        }
+    }
+
     /// Tears down session-owned DOM and media resources when a session ends at `event`.
     fn on_session_ended(self: &Rc<Self>, event: &MatrixEvent) {
         if matches!(event, MatrixEvent::LoggedOut) {
@@ -2051,6 +2060,7 @@ impl Shell {
         files_dom::revoke_pending_downloads();
         notify_dom::clear_notice_key_cache();
         if page::nobody_logged_in(event) {
+            dom::note_own_login(false);
             notify_dom::close_all_notifications(self);
         }
         if let Ok(mut avatars) = self.avatars.try_borrow_mut() {
@@ -2169,9 +2179,8 @@ impl Shell {
             self.syntaxes_state.set(page::SyntaxFetchState::Idle);
             self.maybe_fetch_syntaxes();
         }
-        if logged_in && !self.storage_kept.replace(true) {
-            // A session is kept from here on: the browser is asked to keep it.
-            wasm_bindgen_futures::spawn_local(dom::keep_storage());
+        if logged_in {
+            self.on_logged_in();
         }
         self.sync_field(GestureFocus::None, false);
         self.drain();
@@ -2401,9 +2410,8 @@ impl Shell {
             self.cancel_composition_state();
         }
         self.carry_out(effects);
-        if logged_in && !self.storage_kept.replace(true) {
-            // A session is kept from here on: the browser is asked to keep it.
-            wasm_bindgen_futures::spawn_local(dom::keep_storage());
+        if logged_in {
+            self.on_logged_in();
         }
         if is_tick
             && self

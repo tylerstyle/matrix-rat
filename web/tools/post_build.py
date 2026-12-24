@@ -382,7 +382,8 @@ const crashOverlay = (() => {{
   let runNoteLocked = false;
   let stopped = false;
   let cleanStopped = false;
-  let loginEnded = false;
+  let ownLogin = null;
+  let recordTouched = false;
   let teardownRan = false;
   let lockReleasePending = false;
   let stopHandler = null;
@@ -501,20 +502,45 @@ const crashOverlay = (() => {{
 
   // What the app had drawn goes when it stops: the overlay only lies over it.
   const emptyScreen = () => {{
-    try {{
-      const term = byId("term");
-      if (term) term.textContent = "";
-    }} catch (_) {{}}
+    for (const id of ["term", "avatars"]) {{
+      try {{
+        const el = byId(id);
+        if (el) el.textContent = "";
+      }} catch (_) {{}}
+    }}
   }};
 
-  // The login ended in another tab (its record is gone). A page that stopped still has
-  // the chat, and an unsent draft, in its memory: it loads again, which lets go of all of
-  // it, and says why (showLoggedOutElsewhere). The room it had open is forgotten, as in the
-  // tab that logs out. While the page still runs, only noted: the word of the record may
-  // come before the one that this page has to stop.
+  // Whose login the saved record is (engine/src/matrix/auth/record.rs): `null` where nobody
+  // is logged in (no record, or one whose session the server ended), `undefined` where that
+  // cannot be told. By the account and the device: the tokens in it change all the time.
+  const savedLogin = () => {{
+    try {{
+      const raw = localStorage.getItem("mr.session");
+      if (raw === null) return null;
+      const {{ user, device, ended }} = JSON.parse(raw);
+      if (ended === true) return null;
+      if (typeof user === "string" && typeof device === "string") return JSON.stringify([user, device]);
+    }} catch (_) {{}}
+    return undefined;
+  }};
+
+  // The app's word that a login runs on this page now (its record is written by then), or
+  // that it has ended here. What other tabs did to the record before was about another one.
+  const noteOwnLogin = (runs) => {{
+    ownLogin = (runs === true && savedLogin()) || null;
+    recordTouched = false;
+  }};
+
+  // The login of this page ended in another tab: its record is gone, ended or another
+  // login's. A page that stopped still has the chat, and an unsent draft, in its memory: it
+  // loads again, which lets go of all of it, and says why (showLoggedOutElsewhere). The room
+  // it had open is forgotten, as in the tab that logs out. Looked at when another tab touches
+  // the record and when this page stops: either may come first.
   const reloadIfLoginEnded = () => {{
-    if (!stopped || !loginEnded) return;
-    loginEnded = false;
+    if (!stopped || !recordTouched || ownLogin === null) return;
+    const saved = savedLogin();
+    if (saved === undefined || saved === ownLogin) return;
+    ownLogin = null;
     try {{
       sessionStorage.removeItem(OPEN_ROOM_KEY);
     }} catch (_) {{}}
@@ -972,6 +998,15 @@ const crashOverlay = (() => {{
     }}
     showStopped(LOGGED_OUT_ELSEWHERE_MSG);
     cleanStopped = true;
+    // The service worker asks every page whether a click on a notification is for it, and
+    // waits for one that does not answer: this one will never have the session.
+    try {{
+      navigator.serviceWorker.addEventListener("message", (ev) => {{
+        const port = ev.ports && ev.ports[0];
+        if (!port || !ev.data || ev.data.type !== "notice-probe") return;
+        port.postMessage({{ owns: false, ready: false, pending: false }});
+      }});
+    }} catch (_) {{}}
     return true;
   }};
 
@@ -1113,16 +1148,15 @@ const crashOverlay = (() => {{
       recordTrap(classifyTrap(ev && ev.reason, "unhandled-rejection"));
     }});
     // Other tabs' changes only: the browser tells a page nothing of its own. A key of
-    // `null` is a storage emptied as a whole. The demo has no login.
+    // `null` is a storage emptied as a whole.
     window.addEventListener("storage", (ev) => {{
       try {{
         if (!ev || ev.storageArea !== localStorage) return;
-        const gone = ev.key === null || (ev.key === "mr.session" && ev.newValue === null);
-        if (!gone || isDemoSearch(location.search)) return;
       }} catch (_) {{
         return;
       }}
-      loginEnded = true;
+      if (ev.key !== null && ev.key !== "mr.session") return;
+      recordTouched = true;
       reloadIfLoginEnded();
     }});
   }}
@@ -1191,6 +1225,7 @@ const crashOverlay = (() => {{
     recordTrap,
     recordCrashLoop,
     markCleanStopped,
+    noteOwnLogin,
     showLoggedOutElsewhere,
     teardown,
     deferLockRelease,

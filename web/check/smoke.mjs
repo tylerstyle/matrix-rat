@@ -21190,7 +21190,8 @@ if (part("browser-crash-safety")) {
 // --- 9. The end of a session: a freeze, a logout, another tab's --------------------
 // Tokens refreshed while the page was frozen are in the record once it runs again; the
 // notifications go with the login (and only with it); a tab that stopped shows nothing of
-// the chat any more, and lets go of all it held when the login ends in the other tab.
+// the chat any more, and lets go of all it held when the login ends in the other tab (a
+// logout, or the server's end of it), and only then.
 if (sessionUrl && part("session-end")) {
   const homeserver = new URL(sessionUrl).origin;
   const inOldDocument = "window.__endOld === 1";
@@ -21226,6 +21227,8 @@ if (sessionUrl && part("session-end")) {
 
   const tabA = await Page.open("end-a", null);
   let tabB = null;
+  let tabC = null;
+  let laterToken = "";
   let spacer = null;
   let token = "";
   let roomId = "";
@@ -21303,9 +21306,9 @@ if (sessionUrl && part("session-end")) {
     const marker = `end-known-message-${Date.now()}`;
     const draft = `end-unsent-draft-${Date.now()}`;
     secret(marker, draft);
-    const api = (method, path, body) => fetch(`${homeserver}/_matrix/client/v3/${path}`, {
+    const api = (method, path, body, as = token) => fetch(`${homeserver}/_matrix/client/v3/${path}`, {
       method,
-      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      headers: { Authorization: `Bearer ${as}`, "Content-Type": "application/json" },
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(10000),
     });
@@ -21408,7 +21411,9 @@ if (sessionUrl && part("session-end")) {
       JSON.stringify({ roomAgain, typed, running, stopped: !!stopped?.shown, ...afterStop }));
     await tabA.screenshot("end-stopped.png");
 
-    // 9d. The logout in the other tab.
+    // 9d. The logout in the other tab. (A third tab waits at "Use here" meanwhile: for 9f.)
+    tabC = await Page.open("end-c", sessionUrl, 1280, 800, "dark", tabA.browserContextId);
+    const waits = await tabC.waitOverlay((o) => o.shown && o.button === "Use here", "Use here");
     const shownAgain = await showNotifications(tabB);
     await tabA.eval("window.__endOld = 1");
     await tabB.eval(`(() => {
@@ -21454,6 +21459,19 @@ if (sessionUrl && part("session-end")) {
         afterEnd.term === 0 && !afterEnd.marker && !afterEnd.draft && leftKeys.length === 0 && !overlayB.shown,
       JSON.stringify({ tabAReloaded, text: said?.text, ...afterEnd, leftKeys, otherTab: overlayB.shown ? overlayB.text : null }));
     await tabA.screenshot("end-logged-out-elsewhere.png");
+    // The service worker asks the pages whose a click on a notification is, and waits for
+    // one that does not answer as for one that is still starting.
+    const answers = await evalInWorker(tabA.browserContextId, homeserver, `(async () => {
+      const list = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+      return Promise.all(list.map((client) => new Promise((resolve) => {
+        const channel = new MessageChannel();
+        setTimeout(() => resolve("none"), 1000);
+        channel.port1.onmessage = (ev) => resolve(ev.data.pending ? "starting" : "answered");
+        client.postMessage({ type: "notice-probe" }, [channel.port2]);
+      })));
+    })()`);
+    ok("session-end: every tab answers the service worker, also the one that says it was logged out",
+      answers.length === 3 && answers.every((answer) => answer === "answered"), answers.join(" "));
 
     // 9e. Notifications that outlived the logout (the page was gone before the browser
     //     had listed them): the next start without a session closes them.
@@ -21464,8 +21482,65 @@ if (sessionUrl && part("session-end")) {
     ok("session-end: a start without a session closes the notifications an earlier login left",
       shownWithout === 3 && loginScreen && leftAfterStart === 0,
       JSON.stringify({ shownWithout, loginScreen, leftAfterStart }));
+
+    // 9f. The tab that waited at "Use here" during the logout takes over and logs in; then
+    //     it is taken over itself. That login lives: the tab offers its unsent draft, and
+    //     says nothing of a logout.
+    await tabC.cmd("Page.bringToFront");
+    if (waits?.button === "Use here") await tabC.clickOverlayButton();
+    await tabC.waitText("Log in to Matrix", 60000);
+    await tabC.clearField();
+    await tabC.type(homeserver);
+    await tabC.key("Tab", "Tab", 9);
+    await tabC.type("bob");
+    await tabC.key("Tab", "Tab", 9);
+    await tabC.type("bobpass");
+    await tabC.key("Enter", "Enter", 13);
+    const loggedInAgain = (await tabC.waitFor((t) => isSyncedScreen(t), "the login after the logout", 60000)) &&
+      (await afterLogin(tabC, "bob"));
+    const later = await tabC.eval("JSON.parse(localStorage.getItem('mr.session'))");
+    if (later) {
+      laterToken = later.tokens?.access ?? "";
+      secret(later.store, laterToken);
+      secrets.push(later.device);
+    }
+    const roomThere = await openRoom(tabC, roomName, marker);
+    await tabC.key("3", "Digit3", 51, 1);
+    await sleep(100);
+    await tabC.type(draft);
+    const typedAgain = await tabC.waitText(draft, 5000);
+    await tabC.eval("window.__endOld = 1");
+    await tabB.navigate(sessionUrl);
+    const choiceB = await tabB.waitOverlay((o) => o.shown && o.button === "Use here", "Use here");
+    await tabB.cmd("Page.bringToFront");
+    if (choiceB?.button === "Use here") await tabB.clickOverlayButton();
+    const runsInB = (await tabB.waitFor((t) => isSyncedScreen(t), "the later session in the other tab", 60000)) &&
+      (await afterStart(tabB, "bob"));
+    const stoppedC = await tabC.waitOverlay((o) => o.shown && o.text.includes("this page stopped"), "the later tab's stop");
+    const sameC = await tabC.eval(inOldDocument);
+    const afterStopC = await tabC.eval(left);
+    ok("session-end: a tab that saw a logout and was logged in to again keeps its unsent draft at a later takeover",
+      loggedInAgain && roomThere && typedAgain && runsInB && sameC === true &&
+        stoppedC?.text === "matrix-rat was opened in another tab or window; this page stopped. Reload to use it here." &&
+        afterStopC.term === 0 && !afterStopC.marker && afterStopC.draft,
+      JSON.stringify({ loggedInAgain, roomThere, typedAgain, runsInB, sameC, text: stoppedC?.text, ...afterStopC }));
+
+    // 9g. The server ends that login (its device is logged out from elsewhere): the same as
+    //     a logout for the stopped tab.
+    // (Whatever the app asks for just then is refused, with the sync.)
+    expectedFailures.push({ under: "/_matrix/client/", status: 401,
+      after: "session-end: a tab that saw a logout and was logged in to again keeps its unsent draft at a later takeover" });
+    await api("POST", "logout", {}, laterToken);
+    const endedInB = await tabB.waitText("Log in to Matrix", 60000);
+    const tabCReloaded = await reloaded(tabC, 10000);
+    const saidC = await tabC.waitOverlay((o) => o.shown && o.text.includes("logged out in another tab"), "the end's word", 10000);
+    const afterEndC = await tabC.eval(left);
+    ok("session-end: a login that the server ended loads the stopped tab again, too",
+      sameC === true && endedInB && tabCReloaded && !!saidC?.shown && afterEndC.term === 0 && !afterEndC.marker && !afterEndC.draft,
+      JSON.stringify({ endedInB, tabCReloaded, text: saidC?.text, ...afterEndC }));
   } finally {
     if (spacer) await spacer.close().catch(() => {});
+    if (tabC) await tabC.close().catch(() => {});
     if (tabB) await tabB.close().catch(() => {});
     await tabA.close().catch(() => {});
     if (token) {
@@ -21477,7 +21552,7 @@ if (sessionUrl && part("session-end")) {
           password: "bobpass", initial_device_display_name: "smoke session-end cleanup" }),
         signal: AbortSignal.timeout(10000),
       }).then((res) => res.json()).catch(() => null);
-      for (const old of [token, login?.access_token]) {
+      for (const old of [token, laterToken, login?.access_token]) {
         if (!old) continue;
         secret(old);
         const post = (path) => fetch(`${homeserver}/_matrix/client/v3/${path}`, {
@@ -21486,7 +21561,7 @@ if (sessionUrl && part("session-end")) {
           body: "{}",
           signal: AbortSignal.timeout(10000),
         }).catch(() => {});
-        if (old !== token && roomId) {
+        if (old === login?.access_token && roomId) {
           await post(`rooms/${encodeURIComponent(roomId)}/leave`);
           await post(`rooms/${encodeURIComponent(roomId)}/forget`);
         }
@@ -23001,7 +23076,7 @@ const unexpected = networkLines.filter((line) => line.level === "error" &&
   !(line.text.includes("status of 404") && line.path.startsWith("/_matrix/client/")) &&
   !(line.media && notThere(line) && mediaMissing.has(line.media)) &&
   !pushOfferAsked(line) &&
-  !expectedFailures.some((f) => line.path === f.path && line.text.includes(`status of ${f.status}`) && (!f.after || line.after === f.after)) &&
+  !expectedFailures.some((f) => (f.under ? line.path.startsWith(f.under) : line.path === f.path) && line.text.includes(`status of ${f.status}`) && (!f.after || line.after === f.after)) &&
   !(line.offline && /ERR_INTERNET_DISCONNECTED|Failed to fetch/i.test(line.text)));
 ok("failed requests: only the Matrix API's 404s and media the server does not have", unexpected.length === 0,
   `${networkLines.length} line(s) of the browser's, ${unexpected.length} unexpected; ` +
