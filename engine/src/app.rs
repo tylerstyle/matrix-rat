@@ -1,5 +1,7 @@
 //! Application state and input handling. The event loop is the shell's (`shell::terminal`).
 
+#[cfg(all(test, not(target_family = "wasm")))]
+mod again;
 mod attach;
 mod big_upload;
 mod catching;
@@ -3533,9 +3535,8 @@ impl App {
                     self.forget_what_the_account_kept();
                     self.show_toast("Logging out…");
                 } else {
-                    menu.confirm_logout = true;
                     // The question does not wait for the answer.
-                    menu.logout_asked = Some(request);
+                    menu.ask_logout(request);
                     self.devices.next_request = request;
                     self.send_matrix(MatrixCmd::Devices(
                         crate::matrix::DevicesCmd::CatchesAfterLogout { request },
@@ -3543,6 +3544,15 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Whether messages may be caught after a logout: not where it is known that they are not.
+    pub(crate) fn may_catch(&self) -> bool {
+        use crate::matrix::Catching;
+        !matches!(
+            self.devices.catching,
+            Some(Catching::Off | Catching::Unsupported)
+        )
     }
 
     /// What the "Log out" of the login screen (of a session to log in to again) says:
@@ -8157,6 +8167,23 @@ impl App {
 
     pub fn on_event(&mut self, event: InputEvent) {
         self.typing_from = Some(self.composer_mark());
+        // After a look around with the wheel a field may be out of sight that still has the
+        // keys. What is done next brings it back.
+        let acts = match &event {
+            InputEvent::Mouse(mouse) => matches!(mouse.kind, MouseEventKind::Down(_)),
+            InputEvent::Scroll { .. } | InputEvent::FocusGained | InputEvent::FocusLost => false,
+            InputEvent::Key(key) => key.kind != KeyEventKind::Release,
+            InputEvent::Paste(_)
+            | InputEvent::Edit { .. }
+            | InputEvent::Shell(_)
+            | InputEvent::Resize(..) => true,
+        };
+        if acts
+            && let Some(Modal::RoomInfo(info)) = &mut self.modal
+            && info.editing.is_some()
+        {
+            info.reveal = true;
+        }
         match event {
             InputEvent::Key(key) if key.kind != KeyEventKind::Release => {
                 self.on_key(key);

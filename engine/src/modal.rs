@@ -2109,6 +2109,8 @@ pub struct SettingsMenu {
     pub show_theme_pair: bool,
     /// Where the app runs; determines which rows are shown.
     pub platform: crate::platform::Platform,
+    /// How it was drawn last: the row that asks before a logout stays where it was.
+    pub drawn: Option<crate::scroll::Drawn>,
 }
 
 impl SettingsMenu {
@@ -2172,6 +2174,15 @@ impl SettingsMenu {
         }
         self.stay_logged_in();
         self.editing = None;
+    }
+
+    /// Asks before a logout; `request` asks the worker what goes with the question.
+    pub fn ask_logout(&mut self, request: u64) {
+        self.confirm_logout = true;
+        self.logout_asked = Some(request);
+        if let Some(drawn) = &mut self.drawn {
+            drawn.asked = None;
+        }
     }
 
     /// Withdraws the question of a logout, with what was asked for it.

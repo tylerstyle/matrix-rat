@@ -14,6 +14,7 @@ use crate::matrix::{
     RoomJoinRule, RoomKnockRequest, RoomMember, RoomPermissions, SpaceChild,
 };
 use crate::model::RoomKind;
+use crate::scroll::Drawn;
 use crate::time::Instant;
 
 // ----- addresses ---------------------------------------------------------------------
@@ -1618,6 +1619,8 @@ pub struct RoleChooser {
     pub admin_count: usize,
     pub options: Vec<(i64, &'static str)>,
     pub selected: usize,
+    /// First line of the options shown, where not all of them fit (as of the last draw).
+    pub scroll: usize,
     pub confirm_last_admin: bool,
 }
 
@@ -1654,6 +1657,7 @@ impl RoleChooser {
             admin_count,
             options,
             selected,
+            scroll: 0,
             confirm_last_admin: false,
         }
     }
@@ -1671,10 +1675,14 @@ impl RoleChooser {
         self.options.get(self.selected).copied()
     }
 
+    /// Chooses an option. The one that asks to be chosen again still asks: this may be the
+    /// second time.
     pub fn select(&mut self, index: usize) -> bool {
         if index < self.options.len() {
+            if index != self.selected {
+                self.confirm_last_admin = false;
+            }
             self.selected = index;
-            self.confirm_last_admin = false;
             true
         } else {
             false
@@ -1928,6 +1936,8 @@ pub struct InfoPopup {
     pub page: usize,
     /// Ask the next draw to bring the selected row into view.
     pub reveal: bool,
+    /// How it was drawn last: a row that asks stays where it was.
+    pub drawn: Option<Drawn>,
     /// Whether the collapsible Room settings section above Members is expanded.
     pub settings_open: bool,
     /// Active Room Settings sub-dialog (JoinRule / History / EncryptConfirm / Picture / Addresses / Permissions).
@@ -1983,6 +1993,7 @@ impl InfoPopup {
             scroll: 0,
             page: 10,
             reveal: true,
+            drawn: None,
             settings_open: false,
             setting_view: None,
             listed: Asked::default(),
@@ -2038,6 +2049,18 @@ impl InfoPopup {
     pub fn wait_for(&mut self, pending: Pending, label: &'static str) {
         self.busy = Some(label);
         self.pending = Some(pending);
+    }
+
+    /// Asks `question` about the selected row. It stands alone: what was open to be chosen
+    /// or typed there closes.
+    pub fn ask(&mut self, question: Confirm) {
+        self.ban_prompt = None;
+        self.role_chooser = None;
+        self.confirm = Some(question);
+        self.reveal = true;
+        if let Some(drawn) = &mut self.drawn {
+            drawn.asked = None;
+        }
     }
 
     /// Ends the wait if `answer` is the one waited for.
@@ -2674,6 +2697,7 @@ impl InfoPopup {
         }
         self.scroll = (self.scroll as isize + lines).max(0) as usize;
         self.reveal = false;
+        self.drawn = None;
     }
 
     /// How leaving is called for this kind of room.

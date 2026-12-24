@@ -1845,7 +1845,7 @@ impl App {
             InfoRow::Invite => return self.open_new(Stage::Invite),
             InfoRow::Leave => {
                 if confirmed != Some(Confirm::Leave) {
-                    info.confirm = Some(Confirm::Leave);
+                    info.ask(Confirm::Leave);
                     return;
                 }
                 (ManageCmd::Leave { room_id }, Pending::Leave, "Leaving…")
@@ -1865,7 +1865,7 @@ impl App {
                     Some(_) => {}
                 }
                 if confirmed != Some(Confirm::RemoveFromSpace) {
-                    info.confirm = Some(Confirm::RemoveFromSpace);
+                    info.ask(Confirm::RemoveFromSpace);
                     return;
                 }
                 return self.remove_from_selected_space();
@@ -1989,7 +1989,7 @@ impl App {
         }
         let user_id = member.user_id;
         if info.confirm != Some(Confirm::Remove(user_id.clone())) {
-            info.confirm = Some(Confirm::Remove(user_id));
+            info.ask(Confirm::Remove(user_id));
             return;
         }
         info.confirm = None;
@@ -2075,7 +2075,7 @@ impl App {
         }
         let user_id = req.user_id;
         if info.confirm != Some(Confirm::DeclineKnock(user_id.clone())) {
-            info.confirm = Some(Confirm::DeclineKnock(user_id));
+            info.ask(Confirm::DeclineKnock(user_id));
             return;
         }
         info.confirm = None;
@@ -2185,7 +2185,7 @@ impl App {
         }
         let user_id = member.user_id;
         if info.confirm != Some(Confirm::Unban(user_id.clone())) {
-            info.confirm = Some(Confirm::Unban(user_id));
+            info.ask(Confirm::Unban(user_id));
             return;
         }
         info.confirm = None;
@@ -2319,7 +2319,7 @@ impl App {
             Confirm::Ignore(user_id.clone())
         };
         if info.confirm.as_ref() != Some(&expected) {
-            info.confirm = Some(expected);
+            info.ask(expected);
             return;
         }
         info.confirm = None;
@@ -2519,7 +2519,7 @@ impl App {
                     );
                     if let Some(row) = row {
                         info.select(row);
-                        info.confirm = Some(Confirm::NewChat(user_id));
+                        info.ask(Confirm::NewChat(user_id));
                     }
                 }
             }
@@ -6763,24 +6763,32 @@ mod tests {
             &screen(&mut app, &mut terminal),
             "this device forgets the room",
         );
-        // Too low for the line the question stands on: withdrawn, so that a second
+        // Too low and narrow for the question beside its row: withdrawn, so that a second
         // Enter is a first one again.
-        let mut low = Terminal::new(TestBackend::new(60, 7)).unwrap();
-        screen(&mut app, &mut low);
+        let mut small = Terminal::new(TestBackend::new(22, 6)).unwrap();
+        screen(&mut app, &mut small);
         assert_eq!(info(&app).confirm, None);
         app.on_event(key(KeyCode::Enter));
-        screen(&mut app, &mut low);
+        screen(&mut app, &mut small);
         app.on_event(key(KeyCode::Enter));
-        screen(&mut app, &mut low);
+        screen(&mut app, &mut small);
         assert!(sent(&mut commands).is_empty());
-        // Too narrow for the keys of the question: the same.
-        let mut narrow = Terminal::new(TestBackend::new(26, 20)).unwrap();
+        // As low, but wide enough: it stands on the list.
+        let mut low = Terminal::new(TestBackend::new(60, 7)).unwrap();
         app.on_event(key(KeyCode::Enter));
-        screen(&mut app, &mut narrow);
-        assert_eq!(info(&app).confirm, None);
-        // Narrow, but the keys fit: the explanation is what gets cut.
+        let text = screen(&mut app, &mut low);
+        find(&text, "Enter again to leave, Esc to stay");
+        find(&text, "› Leave room");
+        assert_eq!(info(&app).confirm, Some(Confirm::Leave));
+        // As narrow, but high enough: on more lines.
+        let mut narrow = Terminal::new(TestBackend::new(22, 20)).unwrap();
+        let text = screen(&mut app, &mut narrow);
+        find(&text, "Enter again to");
+        find(&text, "leave, Esc to");
+        find(&text, "› Leave room");
+        assert_eq!(info(&app).confirm, Some(Confirm::Leave));
+        // The explanation is what gets cut.
         let mut tight = Terminal::new(TestBackend::new(46, 20)).unwrap();
-        app.on_event(key(KeyCode::Enter));
         let text = screen(&mut app, &mut tight);
         find(&text, "Enter again to leave, Esc to stay");
         assert_eq!(info(&app).confirm, Some(Confirm::Leave));

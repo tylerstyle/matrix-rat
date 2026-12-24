@@ -126,6 +126,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut Menu) {
         menu.quick_react_shown = false;
         return;
     };
+    menu.first = first;
     // In the browser, `#avatars` clips around the box instead of dropping partially covered
     // pictures; in the terminal `background_covered` already holds untransmitted images back.
     super::add_overlay_cutout(frame, app, rect);

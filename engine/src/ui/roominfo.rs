@@ -21,6 +21,7 @@ use crate::matrix::{
     PreviewMembership, RoomAllow, RoomGuestAccess, RoomHistory, RoomJoinRule, RoomKnockRequest,
     RoomMember, RoomRetention, SpaceChild,
 };
+use crate::scroll::{self, Drawn, Stay};
 use crate::text::{sanitize_line, truncate, width, wrap, wrap_at_spaces};
 use crate::theme::{Role, Theme};
 
@@ -918,7 +919,14 @@ fn preview(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
         4
     };
     let tail_rows = if msg_lines > 0 { 1 + msg_lines } else { 0 };
-    let desired_h = (body_rows + u16::from(has_reason) * 2 + 1 + tail_rows + 2).max(7);
+    let labels: Vec<&str> = form
+        .preview_buttons()
+        .iter()
+        .map(|btn| btn.label())
+        .collect();
+    let placed = super::devices::button_rows(&labels, inner_w);
+    let button_rows = placed.last().map_or(0, |(row, _)| row + 1);
+    let desired_h = (body_rows + u16::from(has_reason) * 2 + button_rows + tail_rows + 2).max(7);
     let Some(rect) = centered(area, 66, desired_h) else {
         return;
     };
@@ -926,6 +934,12 @@ fn preview(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
     let theme = app.theme.clone();
     let busy = form.busy.is_some();
     let mut y = 0u16;
+    // The reason and the buttons always show, right below one another in a low window: what
+    // is said of the room gives way to them.
+    let content = inner
+        .height
+        .saturating_sub(button_rows + u16::from(has_reason));
+    let below_head = if content > 2 { 2 } else { 1 };
 
     if form.preview_loading {
         let target = truncate(&sanitize_line(&form.preview_target), inner.width as usize);
@@ -933,14 +947,16 @@ fn preview(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
             Line::from(Span::styled(target, theme.style(Role::TitleFocused))),
             row(inner, y),
         );
-        y += 2;
-        frame.render_widget(
-            Line::from(Span::styled(
-                "Loading room preview…",
-                theme.style(Role::Muted),
-            )),
-            row(inner, y),
-        );
+        y = below_head;
+        if y < content {
+            frame.render_widget(
+                Line::from(Span::styled(
+                    "Loading room preview…",
+                    theme.style(Role::Muted),
+                )),
+                row(inner, y),
+            );
+        }
         y += 2;
     } else if let Some(p) = &form.preview {
         let clean_name = p.name.as_deref().map(sanitize_line);
@@ -1018,7 +1034,7 @@ fn preview(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
         ];
         const LABEL_W: usize = 13;
         for (label, value, role) in facts {
-            if y + usize::from(form.preview_has_reason()) as u16 * 2 + 2 >= inner.height {
+            if y + u16::from(has_reason) * 2 + 1 + button_rows >= inner.height {
                 break;
             }
             let r = row(inner, y);
@@ -1040,21 +1056,25 @@ fn preview(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
             Line::from(Span::styled(target, theme.style(Role::TitleFocused))),
             row(inner, y),
         );
-        y += 2;
-        frame.render_widget(
-            Line::from(Span::styled(
-                truncate(
-                    "Preview unavailable; you can still try joining or asking to join.",
-                    inner.width as usize,
-                ),
-                theme.style(Role::Muted),
-            )),
-            row(inner, y),
-        );
+        y = below_head;
+        if y < content {
+            frame.render_widget(
+                Line::from(Span::styled(
+                    truncate(
+                        "Preview unavailable; you can still try joining or asking to join.",
+                        inner.width as usize,
+                    ),
+                    theme.style(Role::Muted),
+                )),
+                row(inner, y),
+            );
+        }
         y += 2;
     }
 
     let mut cursor = None;
+    let gap = u16::from(has_reason && y + 2 + button_rows <= inner.height);
+    y = y.min(content - gap.min(content));
     if form.preview_has_reason() && y < inner.height {
         let reason_rect = row(inner, y);
         app.hits.add(reason_rect, hit(Click::Slot(0)));
@@ -1074,27 +1094,21 @@ fn preview(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
                 .add(val_rect, HitId::Input(InputTarget::NewField(0)));
         }
         cursor = c;
-        y += 2;
+        y += 1 + gap;
     }
 
-    let btn_row = row(inner, y);
-    if !busy && btn_row.width > 0 {
+    if !busy {
         let base = usize::from(form.preview_has_reason());
-        let mut x = btn_row.x;
-        for (idx, btn) in form.preview_buttons().into_iter().enumerate() {
-            let label = btn.label();
-            let w = (width(label) as u16).min(btn_row.right().saturating_sub(x));
-            if w == 0 {
-                break;
-            }
-            let r = Rect::new(x, btn_row.y, w, 1);
-            let focused = form.focus == base + idx;
-            button(frame, &theme, r, label, focused);
+        for (idx, (label, (line, x))) in labels.into_iter().zip(placed).enumerate() {
+            let line = row(inner, y + line);
+            let start = line.x + x;
+            let w = (width(label) as u16).min(line.right().saturating_sub(start));
+            let r = Rect::new(start, line.y, w, line.height);
+            button(frame, &theme, r, label, form.focus == base + idx);
             app.hits.add(r, hit(Click::PreviewBtn(idx)));
-            x = x.saturating_add(w + 2);
         }
     }
-    message(frame, &theme, form, inner, y + 2);
+    message(frame, &theme, form, inner, y + button_rows + 1);
     if let Some(c) = cursor {
         frame.set_cursor_position(c);
     }
@@ -1234,9 +1248,20 @@ fn create(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
     let busy = form.busy.is_some();
     let focus = form.focus;
     let focused = |slot: usize| !busy && focus == slot;
-    // Every other row when there is room.
+    // Every other row when there is room; where there is none for all, the one with the
+    // focus is in sight.
     let pitch = if inner.height >= 12 { 2 } else { 1 };
-    let at = |slot: usize| row(inner, (pitch - 1) + slot as u16 * pitch);
+    let first = scroll::to_show(
+        0,
+        focus..focus + 1,
+        inner.height as usize,
+        NewPopup::BUTTON + 1,
+    );
+    let at = |slot: usize| {
+        slot.checked_sub(first).map_or(Rect::default(), |line| {
+            row(inner, (pitch - 1) + line as u16 * pitch)
+        })
+    };
     let mut cursor = None;
 
     for (slot, label, value) in [
@@ -1406,6 +1431,123 @@ enum Entry {
     Row(usize, InfoRow),
     /// The heading of the member list, with the filter.
     Members,
+}
+
+/// What the window says about the selected row, a hint or a question, and how much of the
+/// list stands beside it.
+pub(super) struct Words {
+    pub(super) lines: Vec<String>,
+    /// The row of the window the first line is on.
+    pub(super) top: u16,
+    /// Rows of the list, from the top of the window, those under the words included.
+    pub(super) listed: usize,
+    /// The sign that the list goes on, at the end of the last row.
+    pub(super) more: &'static str,
+}
+
+impl Words {
+    pub(super) fn rows(&self) -> std::ops::Range<u16> {
+        self.top..self.top + self.lines.len() as u16
+    }
+}
+
+/// The most rows a hint or a question takes.
+const MOST_HINT_ROWS: usize = 4;
+
+/// The sign that a list of `total` lines goes on after the first `listed_to`.
+pub(super) fn more_after(listed_to: usize, total: usize) -> &'static str {
+    if listed_to < total { " ↓ more" } else { "" }
+}
+
+/// Where the row that asks stands, and the question `prompt` beside it, in a window of
+/// `height` rows of `room` columns. The row stays where it was (`stay`), or else is brought
+/// into view. Of the list: the line that row is, the line it goes from now, all its lines.
+/// `None` where the keys the question names cannot be read whole.
+pub(super) fn ask(
+    prompt: &str,
+    room: usize,
+    height: u16,
+    stay: Option<Stay>,
+    (line, scroll, total): (usize, usize, usize),
+) -> Option<(Stay, Words)> {
+    let rows_of = |lines: usize| lines.min(MOST_HINT_ROWS).min(usize::from(height) - 1);
+    if height < 2 {
+        return None;
+    }
+    let stay = stay.unwrap_or_else(|| {
+        let lines = wrap_hint_with_more(prompt, room, " ↓ more", MOST_HINT_ROWS).len();
+        let rows = usize::from(height) - rows_of(lines);
+        let first = scroll::to_show(scroll, line..line + 1, rows, total);
+        Stay {
+            row: (line - first) as u16,
+            first,
+            blank: 0,
+        }
+    });
+    // With the sign beside the question if there is room for both.
+    let place = |beside: bool| {
+        let mut words = Words {
+            lines: Vec::new(),
+            top: height,
+            listed: usize::from(height),
+            more: "",
+        };
+        for _ in 0..3 {
+            let more = if beside { words.more } else { "" };
+            let lines = wrap_hint_with_more(prompt, room, more, MOST_HINT_ROWS).len();
+            let rows = scroll::question_rows(height, stay.row..stay.row + 1, lines);
+            // Above the row, it leaves the last line to the sign.
+            let at_the_end = rows.end == height;
+            let end = if at_the_end {
+                rows.start
+            } else {
+                (height - 1).max(stay.row + 1)
+            };
+            let more = if at_the_end && beside { words.more } else { "" };
+            words.lines = wrap_hint_with_more(prompt, room, more, rows.len());
+            words.top = rows.start;
+            words.listed = usize::from(end);
+            words.more = if end < height && (beside || !at_the_end) {
+                more_after(stay.first + usize::from(end - stay.blank.min(end)), total)
+            } else {
+                ""
+            };
+        }
+        words
+    };
+    let keys = confirm_keys(prompt);
+    [true, false]
+        .into_iter()
+        .map(place)
+        .find(|words| words.lines.join(" ").starts_with(keys))
+        .map(|words| (stay, words))
+}
+
+/// Draws [`Words`] in the window `inner`.
+pub(super) fn draw_words(frame: &mut Frame, theme: &Theme, inner: Rect, words: &Words, role: Role) {
+    // The sign has the end of the last line, whatever else stands there.
+    let more_w = width(words.more);
+    let room = inner.width as usize;
+    for (line, y) in words.lines.iter().zip(words.top..) {
+        let space = if y + 1 == inner.height {
+            room.saturating_sub(more_w)
+        } else {
+            room
+        };
+        crate::ui::draw_line(
+            frame.buffer_mut(),
+            row(inner, y),
+            &Line::from(Span::styled(fit(line, space), theme.style(role))),
+        );
+    }
+    if more_w > 0 && inner.height > 0 {
+        let last = row(inner, inner.height - 1);
+        let w = (more_w as u16).min(last.width);
+        frame.render_widget(
+            Line::from(Span::styled(words.more, theme.style(Role::Muted))),
+            Rect::new(last.right() - w, last.y, w, 1),
+        );
+    }
 }
 
 fn fact(theme: &Theme, label: &str, value: String, role: Role, room: usize) -> Entry {
@@ -1700,33 +1842,18 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
     }
 
     // Bottom rows are kept for the selected row's hint (wrapped when narrow) and "↓ more";
-    // inline moderation prompts sit just above them.
+    // inline moderation prompts sit just above them. They have what the keys act on, so
+    // in a low window the list gives way to them, down to one row.
     let has_status = inner.height >= 4;
+    let height = inner.height as usize;
     let prompt_rows: usize = if let Some(chooser) = &info.role_chooser {
         role_chooser_rows(chooser, room)
     } else if info.ban_prompt.is_some() {
-        3
+        BAN_PROMPT_ROWS
     } else {
         0
     };
-    let max_prompt = inner.height.saturating_sub(u16::from(has_status) + 2) as usize;
-    let prompt_rows = prompt_rows.min(max_prompt);
-    // A question is only open while it can be read: without the line it stands on,
-    // or with its keys cut off, the second press must not count.
-    if let Some(prompt) = confirm_prompt(info)
-        && (!has_status || width(confirm_keys(&prompt)) > room)
-    {
-        info.confirm = None;
-    }
-    let joined = info.selected_child().map(|child| app.child_joined(child));
-    let (hint_text, hint_role) = status_text(info, current, joined);
-    let max_status_rows = if has_status {
-        (inner.height as usize)
-            .saturating_sub(prompt_rows + 2)
-            .clamp(1, 4)
-    } else {
-        0
-    };
+    let prompt_rows = prompt_rows.min(height.saturating_sub(usize::from(has_status) + 1));
     // What has to be in view: the selected row, or, while a filter is typed that
     // nobody matches, the line it is typed on. A row chosen since is shown.
     let typing_blind = info.typing_blind();
@@ -1735,92 +1862,125 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
         Entry::Row(index, _) => !typing_blind && *index == info.selected,
         Entry::Text(_) => false,
     });
-    let mut status_rows = if has_status {
-        let guess_page = info.page.max(1).min(
-            (inner.height as usize)
-                .saturating_sub(1 + prompt_rows)
-                .max(1),
-        );
-        let guess_more = if info.scroll + guess_page < entries.len() {
-            " ↓ more"
-        } else {
-            ""
-        };
-        wrap_hint_with_more(&hint_text, room, guess_more, max_status_rows)
-            .len()
-            .max(1)
+    // The row that asks stays where it was. A question is only open while it can be read:
+    // where it cannot, the second press must not count.
+    let asked = confirm_prompt(info).and_then(|prompt| {
+        let line = selected_line.unwrap_or(info.scroll);
+        let stay = Drawn::stay(info.drawn, inner, Some(line));
+        let list = (line, info.scroll, entries.len());
+        ask(&sanitize_line(&prompt), room, inner.height, stay, list)
+    });
+    if asked.is_none() {
+        info.confirm = None;
+    }
+    let blank = asked.as_ref().map_or(0, |(stay, _)| stay.blank);
+    let joined = info.selected_child().map(|child| app.child_joined(child));
+    let (hint_text, hint_role) = status_text(info, current, joined);
+    let max_status_rows = if has_status {
+        height
+            .saturating_sub(prompt_rows + 2)
+            .clamp(1, MOST_HINT_ROWS)
     } else {
         0
     };
-    let initial_page = (inner.height as usize)
-        .saturating_sub(status_rows + prompt_rows)
-        .max(1);
-    // Decide once before the hint-height loop whether to scroll the selected row into view,
-    // so changing `status_rows` between passes cannot flip reveal on/off or leave `info.scroll`
-    // stale when the loop finishes its iterations.
-    let reveal = info.reveal || info.page != initial_page;
-    let compute_scroll = |base_scroll: usize, cur_page: usize| -> usize {
-        let mut scroll = base_scroll;
-        if reveal && let Some(line) = selected_line {
-            if info.selected == 0 && line < cur_page && !typing_blind {
-                // The first row: show the description above it as well.
-                scroll = 0;
-            } else if line < scroll + 1 {
-                // With the line above it, which may be the members' heading.
-                scroll = line.saturating_sub(1);
-            } else if line >= scroll + cur_page {
-                scroll = line + 1 - cur_page;
-            }
-        }
-        scroll.min(entries.len().saturating_sub(cur_page))
-    };
-
-    let mut hint_lines: Vec<String> = Vec::new();
-    let mut last_scroll = info.scroll;
-    for _ in 0..3 {
-        let cur_page = (inner.height as usize)
-            .saturating_sub(status_rows + prompt_rows)
-            .max(1);
-        let scroll = compute_scroll(info.scroll, cur_page);
-        last_scroll = scroll;
-        let pass_more = if scroll + cur_page < entries.len() {
-            " ↓ more"
-        } else {
-            ""
-        };
-        if !has_status {
-            break;
-        }
-        let lines = wrap_hint_with_more(&hint_text, room, pass_more, max_status_rows);
-        let next_rows = lines.len().max(1);
-        hint_lines = lines;
-        if next_rows == status_rows {
-            break;
-        }
-        status_rows = next_rows;
-    }
-    // Rebuild `page` from the final `status_rows` and always commit the final scroll so
-    // the hint can never overlap the last row even when the loop runs all three passes.
-    let page = (inner.height as usize)
-        .saturating_sub(status_rows + prompt_rows)
-        .max(1);
-    let final_scroll = compute_scroll(last_scroll, page);
-    let more = if final_scroll + page < entries.len() {
-        " ↓ more"
+    let more_after = |listed_to: usize| more_after(listed_to, entries.len());
+    let words = if let Some((stay, words)) = asked {
+        info.scroll = stay.first;
+        info.page = height.saturating_sub(words.lines.len()).max(1);
+        words
     } else {
-        ""
+        let mut status_rows = if has_status {
+            let guess_page = info
+                .page
+                .max(1)
+                .min(height.saturating_sub(1 + prompt_rows).max(1));
+            let guess_more = more_after(info.scroll + guess_page);
+            wrap_hint_with_more(&hint_text, room, guess_more, max_status_rows)
+                .len()
+                .max(1)
+        } else {
+            0
+        };
+        let initial_page = height.saturating_sub(status_rows + prompt_rows).max(1);
+        // Decide once before the hint-height loop whether to scroll the selected row into view,
+        // so changing `status_rows` between passes cannot flip reveal on/off or leave `info.scroll`
+        // stale when the loop finishes its iterations.
+        let reveal = info.reveal
+            || info.page != initial_page
+            || info.drawn.is_some_and(|drawn| drawn.inner != inner);
+        let compute_scroll = |base_scroll: usize, cur_page: usize| -> usize {
+            let mut scroll = base_scroll;
+            if reveal && let Some(line) = selected_line {
+                if info.selected == 0 && line < cur_page && !typing_blind {
+                    // The first row: show the description above it as well.
+                    scroll = 0;
+                } else if line < scroll + 1 {
+                    // With the line above it, which may be the members' heading.
+                    scroll = line.saturating_sub(1);
+                } else if line >= scroll + cur_page {
+                    scroll = line + 1 - cur_page;
+                }
+            }
+            scroll.min(entries.len().saturating_sub(cur_page))
+        };
+
+        let mut last_scroll = info.scroll;
+        for _ in 0..3 {
+            let cur_page = height.saturating_sub(status_rows + prompt_rows).max(1);
+            let scroll = compute_scroll(info.scroll, cur_page);
+            last_scroll = scroll;
+            if !has_status {
+                break;
+            }
+            let pass_more = more_after(scroll + cur_page);
+            let next_rows = wrap_hint_with_more(&hint_text, room, pass_more, max_status_rows)
+                .len()
+                .max(1);
+            if next_rows == status_rows {
+                break;
+            }
+            status_rows = next_rows;
+        }
+        // Rebuild `page` from the final `status_rows` and always commit the final scroll so
+        // the hint can never overlap the last row even when the loop runs all three passes.
+        let page = height.saturating_sub(status_rows + prompt_rows).max(1);
+        let final_scroll = compute_scroll(last_scroll, page);
+        let more = more_after(final_scroll + page);
+        let lines = if has_status {
+            wrap_hint_with_more(&hint_text, room, more, status_rows)
+        } else {
+            Vec::new()
+        };
+        info.scroll = final_scroll;
+        info.page = page;
+        Words {
+            top: inner.height.saturating_sub(lines.len() as u16),
+            lines,
+            listed: page,
+            more: if has_status { more } else { "" },
+        }
     };
-    if has_status {
-        hint_lines = wrap_hint_with_more(&hint_text, room, more, status_rows);
-    }
-    info.scroll = final_scroll;
     info.reveal = false;
-    info.page = page;
+    let mut drawn = Drawn {
+        inner,
+        first: info.scroll,
+        blank,
+        rows: words.listed,
+        asked: None,
+    };
+    if info.confirm.is_some() {
+        drawn.asked = selected_line.and_then(|line| drawn.row_of(line));
+    }
+    info.drawn = Some(drawn);
 
     let busy = info.busy.is_some();
     let mut cursor = None;
-    for (n, entry) in entries.iter().skip(info.scroll).take(page).enumerate() {
-        let rect = Rect::new(inner.x, inner.y + n as u16, inner.width, 1);
+    let listed = words.listed.saturating_sub(usize::from(blank));
+    for (entry, y) in entries.iter().skip(info.scroll).take(listed).zip(blank..) {
+        if words.rows().contains(&y) {
+            continue;
+        }
+        let rect = Rect::new(inner.x, inner.y + y, inner.width, 1);
         match entry {
             Entry::Text(line) => crate::ui::draw_line(frame.buffer_mut(), rect, line),
             Entry::Members => {
@@ -1881,61 +2041,36 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
         }
     }
 
-    if let Some(prompt) = &mut info.ban_prompt
-        && prompt_rows >= 2
-    {
-        if let Some(at) = draw_ban_prompt(
+    // They stand above the hint, however many rows that took.
+    let prompt_area = Rect {
+        height: inner.height - words.lines.len() as u16,
+        ..inner
+    };
+    if let Some(prompt) = &mut info.ban_prompt {
+        let at = draw_ban_prompt(
             frame,
             app,
             &theme,
-            inner,
-            status_rows as u16,
+            prompt_area,
             prompt_rows,
             prompt,
             InputTarget::BanReason,
             hit(Click::Submit),
-        ) {
-            cursor = Some(at);
-        }
-    } else if let Some(chooser) = &info.role_chooser
-        && prompt_rows >= 2
-    {
+        );
+        cursor = at.or(cursor);
+    } else if let Some(chooser) = &mut info.role_chooser {
         draw_role_chooser(
             frame,
             app,
             &theme,
-            inner,
-            status_rows as u16,
+            prompt_area,
             prompt_rows,
             chooser,
             |idx| hit(Click::RoleOption(idx)),
         );
     }
 
-    if has_status && !hint_lines.is_empty() {
-        let top = inner.height.saturating_sub(hint_lines.len() as u16);
-        let last = hint_lines.len() - 1;
-        let more_w = width(more);
-        for (idx, line) in hint_lines.iter().enumerate() {
-            let rect = row(inner, top + idx as u16);
-            if idx == last {
-                let space = room.saturating_sub(more_w);
-                crate::ui::draw_line(
-                    frame.buffer_mut(),
-                    rect,
-                    &Line::from(vec![
-                        Span::styled(fit(line, space), theme.style(hint_role)),
-                        Span::styled(more, theme.style(Role::Muted)),
-                    ]),
-                );
-            } else {
-                frame.render_widget(
-                    Line::from(Span::styled(fit(line, room), theme.style(hint_role))),
-                    rect,
-                );
-            }
-        }
-    }
+    draw_words(frame, &theme, inner, &words, hint_role);
     if info.setting_view.is_some() {
         draw_setting_subview(frame, app, area, info);
     } else if let Some(cursor) = cursor {
@@ -3115,46 +3250,47 @@ fn draw_pill_buttons(
     }
 }
 
-/// Inline ban-reason prompt drawn at the bottom of Room Info and User Info.
+/// Rows of [`draw_ban_prompt`]: a line, a heading, the field.
+pub(super) const BAN_PROMPT_ROWS: usize = 3;
+
+/// Inline ban-reason prompt drawn on the last `rows` rows of `area` in Room Info and User
+/// Info. In a low window the line above it goes first, then its heading: the field has the
+/// focus.
 #[expect(clippy::too_many_arguments)]
 pub(super) fn draw_ban_prompt(
     frame: &mut Frame,
     app: &mut App,
     theme: &Theme,
-    inner: Rect,
-    status_rows: u16,
-    prompt_rows: usize,
+    area: Rect,
+    rows: usize,
     prompt: &mut BanPrompt,
     reason_target: InputTarget,
     submit_hit: HitId,
 ) -> Option<Position> {
-    let top = inner.bottom() - status_rows - prompt_rows as u16;
-    frame.render_widget(
-        Line::from(Span::styled(
-            "─".repeat(inner.width as usize),
-            theme.style(Role::Border),
-        )),
-        Rect::new(inner.x, top, inner.width, 1),
-    );
-    let label_y = top + 1;
-    let limit = inner.bottom() - status_rows;
-    if label_y < limit {
+    let rows = (rows as u16).min(area.height);
+    if rows == 0 {
+        return None;
+    }
+    if rows >= 3 {
+        prompt_rule(frame, theme, area, rows);
+    }
+    let input_y = area.bottom() - 1;
+    if rows >= 2 {
+        let at = Rect::new(area.x, input_y - 1, area.width, 1);
         let head = format!("Ban {} — Reason (optional):", sanitize_line(&prompt.name));
         frame.render_widget(
             Line::from(Span::styled(
-                fit(&head, inner.width as usize),
+                fit(&head, area.width as usize),
                 theme.style(Role::Error).add_modifier(Modifier::BOLD),
             )),
-            Rect::new(inner.x, label_y, inner.width, 1),
+            at,
         );
-    }
-    let input_y = top + 2;
-    if input_y >= limit {
-        return None;
+        // The heading and the "› " mark are the field's label.
+        app.hits.add(at, HitId::InputLabel(reason_target));
     }
     let btn = " [Ban] ";
     let btn_w = width(btn) as u16;
-    let field_w = inner.width.saturating_sub(btn_w + 1);
+    let field_w = area.width.saturating_sub(btn_w + 1);
     let max_cols = field_w.saturating_sub(2) as usize;
     let view = prompt.reason.view(max_cols, false);
     let field_text = if prompt.reason.is_empty() {
@@ -3170,128 +3306,134 @@ pub(super) fn draw_ban_prompt(
     };
     crate::ui::draw_line(
         frame.buffer_mut(),
-        Rect::new(inner.x, input_y, field_w, 1),
+        Rect::new(area.x, input_y, field_w, 1),
         &field_text,
     );
-    // The heading and the "› " mark are the field's label.
-    if label_y < limit {
-        app.hits.add(
-            Rect::new(inner.x, label_y, inner.width, 1),
-            HitId::InputLabel(reason_target),
-        );
-    }
     app.hits.add(
-        Rect::new(inner.x, input_y, 2.min(field_w), 1),
+        Rect::new(area.x, input_y, 2.min(field_w), 1),
         HitId::InputLabel(reason_target),
     );
     app.hits.add(
-        Rect::new(inner.x + 2, input_y, field_w.saturating_sub(2), 1),
+        Rect::new(area.x + 2, input_y, field_w.saturating_sub(2), 1),
         HitId::Input(reason_target),
     );
     let cursor = Position::new(
-        (inner.x + 2 + view.cursor_col as u16).min(inner.x + field_w.saturating_sub(1)),
+        (area.x + 2 + view.cursor_col as u16).min(area.x + field_w.saturating_sub(1)),
         input_y,
     );
-    let btn_rect = Rect::new(inner.x + field_w + 1, input_y, btn_w, 1);
+    let btn_rect = Rect::new(area.x + field_w + 1, input_y, btn_w, 1);
     let bstyle = theme.style(Role::Error).add_modifier(Modifier::BOLD);
     frame.render_widget(Line::from(Span::styled(btn, bstyle)), btn_rect);
     app.hits.add(btn_rect, submit_hit);
     Some(cursor)
 }
 
-/// Total rows needed for [`draw_role_chooser`] at `room` columns, including wrapped
-/// option lines so choices never truncate on narrow screens.
-pub(super) fn role_chooser_rows(chooser: &RoleChooser, room: usize) -> usize {
-    let options: usize = chooser
-        .options
-        .iter()
-        .map(|&(level, label)| {
-            let current_mark = if level == chooser.current_level {
-                " (current)"
-            } else {
-                ""
-            };
-            super::wrap_choice("▸ ", &format!("{label} ({level}){current_mark}"), room).len()
-        })
-        .sum();
-    2 + options + usize::from(chooser.confirm_last_admin)
-}
-
-/// Inline role picker drawn at the bottom of Room Info and User Info.
-#[expect(clippy::too_many_arguments)]
-pub(super) fn draw_role_chooser(
-    frame: &mut Frame,
-    app: &mut App,
-    theme: &Theme,
-    inner: Rect,
-    status_rows: u16,
-    prompt_rows: usize,
-    chooser: &RoleChooser,
-    option_hit: impl Fn(usize) -> HitId,
-) {
-    let top = inner.bottom() - status_rows - prompt_rows as u16;
+/// The line between the list and a prompt on the last `rows` rows of `area`.
+fn prompt_rule(frame: &mut Frame, theme: &Theme, area: Rect, rows: u16) {
     frame.render_widget(
         Line::from(Span::styled(
-            "─".repeat(inner.width as usize),
+            "─".repeat(area.width as usize),
             theme.style(Role::Border),
         )),
-        Rect::new(inner.x, top, inner.width, 1),
+        Rect::new(area.x, area.bottom() - rows, area.width, 1),
     );
-    let head = format!("Change role for {}", sanitize_line(&chooser.name));
-    frame.render_widget(
-        Line::from(Span::styled(
-            fit(&head, inner.width as usize),
-            theme.style(Role::TitleFocused).add_modifier(Modifier::BOLD),
-        )),
-        Rect::new(inner.x, top + 1, inner.width, 1),
-    );
-    let mut y = top + 2;
-    let limit = inner.bottom() - status_rows;
-    let room = inner.width as usize;
-    for (idx, opt) in chooser.options.iter().enumerate() {
-        if y >= limit {
-            break;
-        }
-        let active = idx == chooser.selected;
-        let hit_id = option_hit(idx);
-        let style = if active {
-            theme.style(Role::Pill)
+}
+
+/// The lines of the options of [`draw_role_chooser`] at `room` columns, each with the index
+/// of its option: wrapped, so that choices never truncate on narrow screens.
+fn role_lines(chooser: &RoleChooser, room: usize) -> Vec<(usize, String)> {
+    let mut lines = Vec::new();
+    for (index, &(level, label)) in chooser.options.iter().enumerate() {
+        let prefix = if index == chooser.selected {
+            "▸ "
         } else {
-            theme.style(Role::Text)
+            "  "
         };
-        let (level, label) = *opt;
-        let prefix = if active { "▸ " } else { "  " };
         let current_mark = if level == chooser.current_level {
             " (current)"
         } else {
             ""
         };
         let body = format!("{label} ({level}){current_mark}");
-        for (line_prefix, part) in super::wrap_choice(prefix, &body, room) {
-            if y >= limit {
-                break;
-            }
-            let r = Rect::new(inner.x, y, inner.width, 1);
-            frame.buffer_mut().set_style(r, style);
-            frame.render_widget(
-                Line::from(Span::styled(format!("{line_prefix}{part}"), style)),
-                r,
-            );
-            app.hits.add(r, hit_id);
-            y += 1;
-        }
+        lines.extend(
+            super::wrap_choice(prefix, &body, room)
+                .into_iter()
+                .map(|(prefix, part)| (index, format!("{prefix}{part}"))),
+        );
     }
-    if chooser.confirm_last_admin && y < limit {
+    lines
+}
+
+/// Total rows needed for [`draw_role_chooser`] at `room` columns: a line, a heading, the
+/// options.
+pub(super) fn role_chooser_rows(chooser: &RoleChooser, room: usize) -> usize {
+    2 + role_lines(chooser, room).len()
+}
+
+/// Inline role picker drawn on the last `rows` rows of `area` in Room Info and User Info.
+/// In a low window the line above it goes first; then the options scroll, and the heading
+/// goes where the chosen one needs its row. What is asked about the last admin takes the
+/// heading's row, so that the option to choose again stays where it is.
+#[expect(clippy::too_many_arguments)]
+pub(super) fn draw_role_chooser(
+    frame: &mut Frame,
+    app: &mut App,
+    theme: &Theme,
+    area: Rect,
+    rows: usize,
+    chooser: &mut RoleChooser,
+    option_hit: impl Fn(usize) -> HitId,
+) {
+    let room = area.width as usize;
+    let lines = role_lines(chooser, room);
+    let rows = rows.min(area.height as usize);
+    let whole = rows >= 2 + lines.len();
+    let chosen = lines
+        .iter()
+        .filter(|(index, _)| *index == chooser.selected)
+        .count();
+    let heading = whole || chooser.confirm_last_admin || rows > chosen;
+    let shown = rows.saturating_sub(usize::from(whole) + usize::from(heading));
+    if whole {
+        prompt_rule(frame, theme, area, rows as u16);
+    }
+    let mut y = area.bottom() - shown as u16;
+    if heading && y > area.y {
+        let (head, role) = if chooser.confirm_last_admin {
+            (
+                "Last admin! Press Enter again to demote yourself.".to_owned(),
+                Role::Error,
+            )
+        } else {
+            (
+                format!("Change role for {}", sanitize_line(&chooser.name)),
+                Role::TitleFocused,
+            )
+        };
         frame.render_widget(
             Line::from(Span::styled(
-                fit(
-                    "Last admin! Press Enter again to demote yourself.",
-                    inner.width as usize,
-                ),
-                theme.style(Role::Error).add_modifier(Modifier::BOLD),
+                fit(&head, room),
+                theme.style(role).add_modifier(Modifier::BOLD),
             )),
-            Rect::new(inner.x, y, inner.width, 1),
+            Rect::new(area.x, y - 1, area.width, 1),
         );
+    }
+    let first = lines
+        .iter()
+        .position(|(index, _)| *index == chooser.selected)
+        .unwrap_or(0);
+    chooser.scroll = scroll::to_show(chooser.scroll, first..first + chosen, shown, lines.len());
+    for (index, line) in lines.into_iter().skip(chooser.scroll).take(shown) {
+        let style = if index == chooser.selected {
+            theme.style(Role::Pill)
+        } else {
+            theme.style(Role::Text)
+        };
+        let r = Rect::new(area.x, y, area.width, 1);
+        frame.buffer_mut().set_style(r, style);
+        frame.render_widget(Line::from(Span::styled(line, style)), r);
+        app.hits.add(r, option_hit(index));
+        y += 1;
     }
 }
 

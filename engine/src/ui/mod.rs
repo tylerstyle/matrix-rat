@@ -5440,6 +5440,7 @@ mod tests {
                     (0, "Default member"),
                 ],
                 selected: 0,
+                scroll: 0,
                 confirm_last_admin: false,
             });
             app.modal = Some(Modal::RoomInfo(Box::new(info)));
