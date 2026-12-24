@@ -705,8 +705,13 @@ impl App {
     /// the user pauses typing (what they type would go into its key field, and an Enter
     /// would send it as a key), and until nothing else is open, the help included: it
     /// never takes the place of the login form or of another popup (the emoji picker
-    /// has a search field of its own). Its Unlock counts only after the guard time.
+    /// has a search field of its own). Its Unlock counts only after the guard time. A device
+    /// on which the account's identity was replaced is not asked: the window for that is the
+    /// way on.
     pub(super) fn recovery_prompt_tick(&mut self) {
+        if self.recovery_due && self.verify.security.is_some_and(|now| now.replaced) {
+            self.recovery_due = false;
+        }
         if !self.recovery_due
             || self.recovery_prompted
             || self.logged_out

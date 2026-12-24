@@ -895,6 +895,43 @@ mod tests {
         ));
     }
 
+    /// Nor is the recovery key asked for by itself then: the one the user has may belong to the
+    /// identity before. Not after this device is verified again either, for the word from before.
+    #[test]
+    fn a_replaced_identity_does_not_ask_for_the_recovery_key_by_itself() {
+        let needs_key = || MatrixEvent::Recovery(RecoveryStatus::NeedsKey);
+        let security = |replaced| {
+            MatrixEvent::Security(Security {
+                replaced,
+                recovery: RecoveryStatus::NeedsKey,
+                ..unverified()
+            })
+        };
+        for told_first in [true, false] {
+            let (mut app, _terminal, _commands) = connected();
+            // A half written message: the question would wait for the pause.
+            app.on_event(key(KeyCode::Char('h')));
+            let mut news = [security(true), needs_key()];
+            if !told_first {
+                news.reverse();
+            }
+            for event in news {
+                app.on_matrix(event);
+            }
+            stop_typing(&mut app);
+            app.on_tick();
+            assert!(app.modal.is_none(), "{told_first}: {:?}", app.modal);
+            app.on_matrix(security(false));
+            app.on_tick();
+            assert!(app.modal.is_none(), "{told_first}: {:?}", app.modal);
+        }
+        // A device that lacks the key for another reason is asked as ever.
+        let (mut app, _terminal, _commands) = connected();
+        app.on_matrix(security(false));
+        app.on_matrix(needs_key());
+        assert!(matches!(app.modal, Some(Modal::Recovery(_))));
+    }
+
     /// Where the window is too low for all of it, what matters most is still there.
     #[test]
     fn a_low_window_keeps_the_warning_about_a_replaced_identity() {

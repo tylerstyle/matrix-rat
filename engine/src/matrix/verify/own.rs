@@ -34,8 +34,8 @@ use serde_json::{Value, json};
 use super::{
     Answer, DeviceTrust, Identity, IdentityChecks, NoSignature, Security, SetUpOutcome,
     THIS_DEVICE_FIRST, TWO_AT_ONCE, Target, UNPUBLISHED, Verifier, VerifyCmd, VerifyStage,
-    VerifyUpdate, no_signature, own_identity_verified, security, set_up_cross_signing,
-    watch_security,
+    VerifyUpdate, no_signature, own_identity_verified, recovery_to_ask, security,
+    set_up_cross_signing, watch_security,
 };
 use crate::identity::{IdentityKey, Warning};
 use crate::matrix::crypto_handle::tests::{
@@ -47,7 +47,9 @@ use crate::matrix::identity::{
 use crate::matrix::invite::tests::encryption;
 use crate::matrix::people::{self, UserVerifyStatus};
 use crate::matrix::spaces::fake::{self, Reply};
-use crate::matrix::{MatrixEvent, MatrixEventRx, Recovered, RecoveryOutcome, recovery};
+use crate::matrix::{
+    MatrixEvent, MatrixEventRx, Recovered, RecoveryOutcome, RecoveryStatus, recovery,
+};
 
 fn me() -> &'static UserId {
     user_id!("@me:localhost")
@@ -935,6 +937,40 @@ async fn a_replaced_identity_is_said_until_this_device_is_verified_again() {
     assert_eq!(pair.ended(), (THIS, "Done".to_owned()));
     assert_eq!(pair.in_the_end().await, DeviceTrust::Verified);
     assert!(!pair.status.last().unwrap().replaced);
+    pair.verifier.abandon().await;
+}
+
+/// While it is replaced, the app is not told to ask for the recovery key, which this device
+/// does lack: the key the user has may be the one of the identity before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaced_identity_is_no_reason_to_ask_for_the_recovery_key() {
+    let mut pair = Pair::new(OURS).await;
+    assert_eq!(pair.in_the_end().await, DeviceTrust::Verified);
+    {
+        let kept = SecretStorageKey::new();
+        let mut home = pair.home.lock().unwrap();
+        let default = json!({ "key": kept.key_id() });
+        home.data
+            .insert("m.secret_storage.default_key".to_owned(), default);
+        let about = serde_json::to_value(kept.event_content()).unwrap();
+        home.data.insert(kept.event_type().to_string(), about);
+    }
+    makes_the_identity(&pair.other, &pair.home).await;
+    pair.until("the news", |pair| {
+        pair.status
+            .last()
+            .is_some_and(|status| status.replaced && status.recovery == RecoveryStatus::NeedsKey)
+    })
+    .await;
+    assert_eq!(recovery_to_ask(&pair.client).await, RecoveryStatus::Unknown);
+    // Known for sure again, and the keys still not here: now the key is what helps.
+    let own = pair.client.encryption().get_user_identity(me()).await;
+    own.unwrap().unwrap().verify().await.unwrap();
+    pair.until_own(true).await;
+    assert_eq!(
+        recovery_to_ask(&pair.client).await,
+        RecoveryStatus::NeedsKey
+    );
     pair.verifier.abandon().await;
 }
 

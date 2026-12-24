@@ -3711,9 +3711,9 @@ impl Worker {
             self.emit(MatrixEvent::CaughtUp);
         }
         // As the status line has it: not a stale "needs the key" of the SDK's
-        // (`verify::recovery_here`).
+        // (`verify::recovery_to_ask`).
         let mut recovery_states = verify::recovery_states(&client.encryption());
-        self.emit(MatrixEvent::Recovery(verify::recovery_here(client).await));
+        self.emit(MatrixEvent::Recovery(verify::recovery_to_ask(client).await));
 
         let mut rooms: Vector<RoomListItem> = Vector::new();
         let own_refresh = std::sync::Arc::new(tokio::sync::watch::Sender::new(0u64));
@@ -4374,7 +4374,7 @@ impl Worker {
                     }
                     report = history.next() => history.on_report(report),
                     Some(_) = recovery_states.next() => {
-                        self.emit(MatrixEvent::Recovery(verify::recovery_here(client).await));
+                        self.emit(MatrixEvent::Recovery(verify::recovery_to_ask(client).await));
                     }
                     change = session_changes.recv(), if session_open => {
                         if let Some(end) = on_session_change(change, &mut session_open)

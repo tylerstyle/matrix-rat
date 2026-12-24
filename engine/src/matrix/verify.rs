@@ -2976,6 +2976,18 @@ pub(super) async fn recovery_here(client: &Client) -> RecoveryStatus {
     status
 }
 
+/// What the app is told of recovery, to ask for the recovery key by itself: as
+/// [`recovery_here`], but nothing is asked for while the account's identity is one that took
+/// the place of the one this device had verified. Then the way on is to look at who replaced
+/// it, and the key the user has may belong to the identity before.
+pub(super) async fn recovery_to_ask(client: &Client) -> RecoveryStatus {
+    let status = recovery_here(client).await;
+    if status == RecoveryStatus::NeedsKey && own_identity_replaced(client).await {
+        return RecoveryStatus::Unknown;
+    }
+    status
+}
+
 #[cfg(test)]
 pub(super) mod tests {
     use std::time::Duration;
