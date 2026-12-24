@@ -77,7 +77,8 @@ all of them, and older versions most.
   `http://` goes on as it is.
 - **No leftovers.** A login that is not kept is logged out again on the server, and you are told.
   An expired session can only be logged in again as the account it belongs to.
-- **After a login the topmost room opens**, not whichever arrived first.
+- **After a login the topmost room opens**, not whichever arrived first. If you have already begun
+  to do something, the room on screen stays.
 
 ### Phones and small windows
 
