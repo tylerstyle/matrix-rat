@@ -932,6 +932,31 @@ mod tests {
         assert!(matches!(app.modal, Some(Modal::Recovery(_))));
     }
 
+    /// Opened by hand there, it does not take this device for a new one, and says which of two
+    /// keys it is about.
+    #[test]
+    fn after_a_replaced_identity_the_newer_recovery_key_is_asked_for() {
+        for replaced in [true, false] {
+            for width in [36, 41, 100] {
+                let (mut app, _terminal, _commands) = connected();
+                app.on_matrix(MatrixEvent::Security(Security {
+                    replaced,
+                    ..unverified()
+                }));
+                app.open_modal(Modal::Recovery(RecoveryForm::default()));
+                let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+                let said = words(&redraw(&mut app, &mut terminal));
+                assert_eq!(
+                    !said.contains("This is a new device"),
+                    replaced,
+                    "{width}: {said}"
+                );
+                let newer = said.contains("the one from before does not fit any more");
+                assert_eq!(newer, replaced, "{width}: {said}");
+            }
+        }
+    }
+
     /// Where the window is too low for all of it, what matters most is still there.
     #[test]
     fn a_low_window_keeps_the_warning_about_a_replaced_identity() {

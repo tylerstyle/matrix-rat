@@ -1908,11 +1908,17 @@ fn login_short(
 }
 
 fn recovery(frame: &mut Frame, app: &mut App, area: Rect, form: &mut RecoveryForm) {
-    const EXPLANATION: &str = "This is a new device. Enter your recovery key (or passphrase) \
-        so it can read your encrypted messages.";
+    // The key of the identity before opens nothing that would verify this device.
+    let explanation = if app.verify.security.is_some_and(|now| now.replaced) {
+        "Your account's identity was replaced. Enter the recovery key (or passphrase) made after \
+         that: the one from before does not fit any more."
+    } else {
+        "This is a new device. Enter your recovery key (or passphrase) so it can read your \
+         encrypted messages."
+    };
     let box_w = 70u16.min(area.width.saturating_sub(2));
     let inner_w = box_w.saturating_sub(4).max(1) as usize;
-    let expl_lines = crate::text::wrap_at_spaces(EXPLANATION, inner_w);
+    let expl_lines = crate::text::wrap_at_spaces(explanation, inner_w);
     let full_expl = u16::try_from(expl_lines.len()).unwrap_or(u16::MAX);
     // Spacious layout: top blank(1) + explanation + blank(1) + field(1) + blank(1) +
     // buttons(1) + blank(1) + status(3) + 2 borders = 11 + full_expl (13 on desktop).
