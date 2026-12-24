@@ -45,7 +45,7 @@ use crate::logsafe::Why;
 use crate::matrix::crypto_handle::CryptoHandle;
 use crate::matrix::media_store::LeanMediaStore;
 use crate::matrix::saving::Saving;
-use crate::matrix::{MatrixCmd, MatrixEvent, WorkerOptions};
+use crate::matrix::{Left, MatrixCmd, MatrixEvent, WorkerOptions};
 use crate::paths::Paths;
 
 /// The device's name in the account's sessions.
@@ -96,8 +96,7 @@ const STORES_GONE_REAUTH: &str = "The local stores of this session are gone, so 
 /// given back.
 const STORES_GONE_RELOGIN: &str = "The local stores of this session were gone, so the \
      session was ended; log in again.";
-const RELOGIN_NOT_KEPT: &str = "The login again was not kept: the saved session here is \
-     another one, or could not be read.";
+const NOT_THIS_SESSIONS: &str = "The saved session here is another one, or could not be read.";
 const NO_WHOAMI: &str = "Could not reach the homeserver; try again here.";
 const WHOAMI_REFUSED: &str = "The homeserver refused the new login; try again here.";
 const NOT_CONFIRMED: &str = "The homeserver did not confirm the new login; try again here.";
@@ -314,8 +313,11 @@ impl Unkept {
         }
     }
 
-    /// Best effort, and said in the console by its kind only.
-    async fn give_back(self) {
+    /// Best effort, and said in the console by its kind only; `saving` has the words for
+    /// the user.
+    async fn give_back(self, saving: &Saving) {
+        // Nobody stops this, nor does it once more.
+        saving.given_back(Left::Device);
         let http = matrix_sdk::reqwest::Client::new();
         let given = match &self.to {
             GiveBack::Logout { homeserver } => {
@@ -369,6 +371,7 @@ impl Unkept {
             },
         };
         page::log_kind(if given {
+            saving.given_back(Left::Nothing);
             "the tokens of a login not kept were given back"
         } else {
             "the tokens of a login not kept could not be given back"
@@ -581,7 +584,7 @@ async fn commit_fresh(
     match commit_new_stores(local, new, options).await {
         Ok(session) => Ok(session),
         Err(err) => {
-            unkept.give_back().await;
+            unkept.give_back(saving).await;
             Err(err)
         }
     }
@@ -750,12 +753,12 @@ async fn finish_reauth(
         }
         (Relogin::NotKept, _, _) => {
             page::log_kind("logged in again, but the saved session is not this one's: not kept");
-            new.unkept().give_back().await;
-            bail!(RELOGIN_NOT_KEPT)
+            new.unkept().give_back(saving).await;
+            bail!(NOT_THIS_SESSIONS)
         }
         (Relogin::Keep | Relogin::StoresGone, _, _) => {
             page::log_kind("logged in again, but the device's stores are gone");
-            new.unkept().give_back().await;
+            new.unkept().give_back(saving).await;
             match again {
                 Again::Form => bail!(STORES_GONE_REAUTH),
                 Again::Redirect => {
@@ -1306,19 +1309,26 @@ async fn finish_redirect(
         client_id: pending.client_id.clone(),
     };
 
+    // A page's start: there is nobody to stop it.
+    let saving = Saving::default();
+
     // Who the token is for: the account, and the device the stores are made for (the
     // server's, whichever this login asked for).
     let (user, device) = match whoami(&http, &homeserver, &granted.access_token).await {
         Ok(who) => who,
         Err(note) => {
-            Unkept::new(
-                give_back,
-                &granted.access_token,
-                granted.refresh_token.as_deref(),
-            )
-            .give_back()
-            .await;
-            return Err(note.to_owned());
+            // A login again was asked to be the device whose stores are here: without a
+            // word from the server that it is not, giving the tokens back could end it.
+            if !pending.reauth {
+                Unkept::new(
+                    give_back,
+                    &granted.access_token,
+                    granted.refresh_token.as_deref(),
+                )
+                .give_back(&saving)
+                .await;
+            }
+            return Err(saving.words(&anyhow!(note)));
         }
     };
     if device != pending.device_id {
@@ -1349,8 +1359,6 @@ async fn finish_redirect(
             user: UserSession { meta, tokens },
         })),
     };
-    // A page's start: there is nobody to stop it.
-    let saving = Saving::default();
     let committed = if pending.reauth {
         // A login again of the account and device this login was started for (from the
         // tab's `Pending`, not the current record, which another tab may have replaced
@@ -1364,9 +1372,9 @@ async fn finish_redirect(
                 // tokens of the same device are not given back (that would end it).
                 page::log_kind("the stores' passphrase could not be read: nothing changed");
                 if (new.user.as_str(), new.device.as_str()) != target {
-                    new.unkept().give_back().await;
+                    new.unkept().give_back(&saving).await;
                 }
-                return Err(PASSPHRASE_UNREAD.to_owned());
+                return Err(saving.words(&anyhow!(PASSPHRASE_UNREAD)));
             }
         };
         finish_reauth(
@@ -1388,7 +1396,7 @@ async fn finish_redirect(
             .await
             .map(|session| (session, None))
     };
-    committed.map_err(|err| err.to_string())
+    committed.map_err(|err| saving.words(&err))
 }
 
 /// `/account/whoami` for `access_token`: the account and the device. Err: what the

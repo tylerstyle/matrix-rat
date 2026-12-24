@@ -18,7 +18,7 @@ use crate::matrix::{
     ActiveClientSlot, LoginNext, MatrixCmd, MatrixEventRx, Secret, Worker, matrix_event_channel,
 };
 
-const LONG: Duration = Duration::from_secs(20);
+pub(super) const LONG: Duration = Duration::from_secs(20);
 
 /// A server that lets `fake::ME` in, as the device `NEW`.
 async fn server() -> fake::Server {
@@ -47,7 +47,7 @@ fn password_login(server: &fake::Server) -> MatrixCmd {
 }
 
 /// A worker of the profile, which does not run by itself.
-fn worker(paths: &Paths) -> (Worker, UnboundedSender<MatrixCmd>, MatrixEventRx) {
+pub(super) fn worker(paths: &Paths) -> (Worker, UnboundedSender<MatrixCmd>, MatrixEventRx) {
     let (commands, command_rx) = unbounded_channel();
     let (events, events_rx) = matrix_event_channel();
     let worker = Worker {
@@ -94,7 +94,7 @@ async fn next_start(
     }
 }
 
-fn remove(paths: &Paths) {
+pub(super) fn remove(paths: &Paths) {
     let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
 }
 
@@ -339,7 +339,7 @@ impl KeyringBackend for Hangs {
 
 /// `login` as the worker runs it, with `beside` going on at the same time (it has the
 /// app's end of both channels). An app that closes waits for `closing_most`.
-async fn beside<T>(
+pub(super) async fn beside<T>(
     login: impl Future<Output = Result<T>>,
     saving: &Saving,
     closing_most: Duration,

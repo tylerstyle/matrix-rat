@@ -233,6 +233,11 @@ You need an existing Matrix account; matrix-rat does not register new ones.
 it is too late for that: the login is finished, and the login screen says so. Closing the app
 at that moment waits for it as well, a few seconds at most.
 
+A login that cannot be saved (the disk is full, or the keyring refuses) does not stay on your
+account: matrix-rat logs it out again and says so. Where that could not be done, it says that
+the login may be left in your account's list of devices, where you can sign it out from
+another device.
+
 A homeserver typed with `http://` is not encrypted on the way: others on the network can read
 your password, the key of your login, who you write to and when (messages in encrypted rooms
 stay unreadable). The login screen says so under the address, unless the server is on this

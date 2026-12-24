@@ -22,23 +22,25 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::UnboundedSender;
 use url::Url;
 
-use super::auth::format;
 pub use super::auth::{
     ActiveSession, Blocked, Hold, ReauthDecision, ReauthKind, ReauthOutcome, ReauthTarget,
     RestoreOutcome, verify_reauth_identity,
 };
+use super::auth::format;
 use super::crypto_handle::CryptoHandle;
 use super::keyring::{
     KeyringBackend, KeyringKey, PassphraseFileStore, ResolvePassphraseError, SecretServiceKeyring,
     SecretStoreMode, prepare_passphrase_for_save, resolve_passphrase, write_and_verify_keyring,
 };
-use super::saving::Saving;
-use super::{MatrixEvent, WorkerOptions};
+use super::saving::{LOGOUT_MOST, Saving, session_of};
+use super::{Left, MatrixEvent, WorkerOptions};
 use crate::paths::Paths;
 
 pub(super) mod by_code;
 #[cfg(test)]
 mod https_tests;
+#[cfg(test)]
+mod not_kept_tests;
 #[cfg(test)]
 mod stop_tests;
 #[cfg(test)]
@@ -2546,6 +2548,7 @@ async fn run_oauth_login(
     at: LoginAt<'_>,
     events: &UnboundedSender<MatrixEvent>,
     reauth: Option<&ReauthTarget>,
+    saving: &Saving,
 ) -> Result<()> {
     client.oauth().server_metadata().await.map_err(|err| {
         let not_offered = "this homeserver does not offer browser login; use a password";
@@ -2583,11 +2586,29 @@ async fn run_oauth_login(
 
     let query = redirect.await;
     let query = query.ok_or_else(|| anyhow!("the browser did not complete the login"))?;
-    oauth
-        .finish_login(query.into())
+    let finishing = async move { oauth.finish_login(query.into()).await };
+    let renewed = reauth.map(|target| (target.user_id.clone(), target.device_id.clone()));
+    saving
+        .see(finishing, undo_browser_login(client.clone(), renewed))
         .await
         .map_err(|err| at.failed(&err, format!("login was refused: {err}")))?;
     Ok(())
+}
+
+/// Logs the login by the browser of `client` out again: what is left of its device, `None`
+/// where there is none to log out. `renewed` is the user and the device of a login again:
+/// that device stays, as with a password ([`Saving::ask`]); so does one whose user the
+/// server did not get to say, for it was asked to be that device.
+async fn undo_browser_login(client: Client, renewed: Option<(String, String)>) -> Option<Left> {
+    let stays = match (&renewed, session_of(&client)) {
+        (Some(renewed), Some(session)) => session == *renewed,
+        (Some(_), None) => true,
+        (None, _) => false,
+    };
+    if stays {
+        return None;
+    }
+    by_code::end_browser_login(&client, LOGOUT_MOST).await
 }
 
 /// OAuth 2.0 login: the user approves in a browser, which then redirects to a
@@ -2606,7 +2627,7 @@ pub(super) async fn login_browser_tracked(
     }
     let at = LoginAt::Typed(homeserver.trim());
     let client = discover_memory_client(at).await?;
-    run_oauth_login(&client, at, events, None).await?;
+    run_oauth_login(&client, at, events, None, saving).await?;
     commit_fresh_session_tracked(
         paths,
         client,
@@ -2635,7 +2656,7 @@ pub(super) async fn reauth_browser_tracked(
 ) -> Result<ReauthOutcome> {
     let at = LoginAt::Again(&target.homeserver);
     let client = discover_memory_client(at).await?;
-    run_oauth_login(&client, at, events, Some(target)).await?;
+    run_oauth_login(&client, at, events, Some(target), saving).await?;
     finish_reauth_tracked(
         paths,
         client,

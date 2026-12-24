@@ -732,6 +732,7 @@ async fn the_token_of_a_login_elsewhere_is_not_sent_to_this_machine() {
         let way_out = WayOut {
             http: revoking_client(&start).unwrap(),
             start,
+            plain_http: false,
             at: Some(Url::parse(&at).unwrap()),
             client_id: "client".into(),
             kind: "refresh_token",
@@ -741,7 +742,7 @@ async fn the_token_of_a_login_elsewhere_is_not_sent_to_this_machine() {
         let came = tokio::select! {
             biased;
             _ = here.accept() => true,
-            gone = way_out.log_out(&mut stopping, &times) => {
+            gone = way_out.log_out(out_of_time(&mut stopping, &times)) => {
                 assert!(!gone);
                 false
             }

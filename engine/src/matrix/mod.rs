@@ -3501,7 +3501,7 @@ impl Worker {
                 }
                 saving::Through::Ended(Err(err)) => {
                     tracing::warn!(why = %crate::logsafe::kind_any(&err), "login failed");
-                    let _ = events.send(MatrixEvent::LoginFailed(format!("{err:#}")));
+                    let _ = events.send(MatrixEvent::LoginFailed(saving.words(&err)));
                 }
                 // By the user: nothing to report.
                 saving::Through::Stopped => {}
