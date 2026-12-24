@@ -4119,6 +4119,7 @@ impl App {
         self.verify.flow = None;
         self.verify.newest = 0;
         self.verify.dismissed = None;
+        self.verify.unsigned = None;
         self.verify.deferred = false;
         if matches!(
             &self.modal,
