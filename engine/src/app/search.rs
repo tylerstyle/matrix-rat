@@ -3,7 +3,7 @@
 //! the oldest loaded one loads older history and keeps looking.
 
 use super::App;
-use crate::action::Pane;
+use crate::action::{Action, Pane};
 use crate::input::{KeyCode, KeyModifiers};
 use crate::lineedit::{EditKeys, LineEdit};
 use crate::matrix::MatrixCmd;
@@ -426,6 +426,10 @@ impl App {
     }
 
     pub(super) fn on_search_key(&mut self, code: KeyCode, mods: KeyModifiers) {
+        if let Some(action) = self.find_bar_way_out(code, mods) {
+            self.perform(action);
+            return;
+        }
         let Some(Modal::Search(bar)) = &mut self.modal else {
             return;
         };
@@ -440,6 +444,27 @@ impl App {
                     self.search_restart();
                 }
             }
+        }
+    }
+
+    /// What a key opens in the find bar's place. The bar's own keys and those of its
+    /// text line come first.
+    pub(super) fn find_bar_way_out(&self, code: KeyCode, mods: KeyModifiers) -> Option<Action> {
+        if (code, mods) == (KeyCode::Char('f'), KeyModifiers::CONTROL)
+            || Self::is_line_edit_chord(code, mods)
+        {
+            return None;
+        }
+        self.keymap
+            .lookup_from_find_bar(code, mods)
+            .filter(|a| a.available_on(self.platform))
+    }
+
+    /// Closes the find bar for what opens only where no popup is
+    /// ([`Action::replaces_find_bar`]).
+    pub(super) fn leave_find_bar(&mut self) {
+        if matches!(self.modal, Some(Modal::Search(_))) {
+            self.close_search();
         }
     }
 
@@ -476,7 +501,6 @@ impl App {
 mod tests {
 
     use super::*;
-    use crate::action::Action;
     use crate::input::{InputEvent, KeyEvent};
     use crate::matrix::{MatrixEvent, MatrixHandle};
     use crate::model::{ItemRef, Message, Room};
@@ -509,6 +533,82 @@ mod tests {
         app.active = 0;
         app.screen = ratatui::layout::Rect::new(0, 0, 100, 30);
         (app, commands)
+    }
+
+    /// On a phone the key bar's menu button is the way to the palette, and it stays in
+    /// use beside the find bar. It did nothing there, and neither did the keys. (A click
+    /// anywhere else closes the find bar.)
+    #[test]
+    fn the_palette_and_the_settings_take_the_find_bars_place() {
+        use crate::ui::hit::HitId;
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let ctrl = |c| InputEvent::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+        let is_palette = |app: &App| matches!(app.modal, Some(Modal::Palette(_)));
+        let is_settings = |app: &App| matches!(app.modal, Some(Modal::Settings(_)));
+
+        // The keys. Without a match the view is as before the search.
+        let (mut app, _commands) = app_with(&["one", "two", "three"]);
+        app.set_focus(Pane::Timeline);
+        app.timeline.selected = Some(1);
+        app.perform(Action::Search);
+        app.on_event(key(KeyCode::Char('x')));
+        app.on_event(ctrl('p'));
+        assert!(is_palette(&app), "{:?}", app.modal);
+        assert_eq!(app.timeline.selected, Some(1));
+        app.on_event(key(KeyCode::Esc));
+        assert!(app.modal.is_none());
+
+        app.perform(Action::Search);
+        app.on_event(key(KeyCode::F(2)));
+        assert!(is_settings(&app), "{:?}", app.modal);
+        app.on_event(key(KeyCode::Esc));
+
+        // What was found stays selected, and the palette acts on it.
+        app.perform(Action::Search);
+        for c in "three".chars() {
+            app.on_event(key(KeyCode::Char(c)));
+        }
+        app.on_event(key(KeyCode::Enter));
+        assert!(bar(&app).hit.is_some());
+        app.on_event(ctrl('p'));
+        assert!(is_palette(&app));
+        assert_eq!(app.timeline.selected, Some(2));
+        app.on_event(key(KeyCode::Esc));
+
+        // The keys of the text line stay with it, also when a shortcut has the same.
+        let config = crate::config::Config::parse("[keys.global]\npalette = \"ctrl-u\"\n").unwrap();
+        app.keymap = crate::keymap::Keymap::from_config(&config).0;
+        app.perform(Action::Search);
+        app.on_event(key(KeyCode::Char('x')));
+        app.on_event(ctrl('u'));
+        assert!(bar(&app).query.is_empty());
+
+        // The phone's menu button.
+        let mut app = App::demo();
+        app.set_platform(crate::platform::Platform::Browser);
+        app.set_key_bar(true);
+        let mut terminal = Terminal::new(TestBackend::new(41, 23)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        app.perform(Action::Search);
+        assert!(matches!(app.modal, Some(Modal::Search(_))));
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let button = app
+            .hits
+            .rect_of(HitId::KeyBar(crate::keybar::BarKey::Palette))
+            .expect("the menu button");
+        app.on_event(InputEvent::Mouse(crate::input::MouseEvent {
+            kind: crate::input::MouseEventKind::Down(crate::input::MouseButton::Left),
+            column: button.x,
+            row: button.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(is_palette(&app), "{:?}", app.modal);
     }
 
     fn bar(app: &App) -> &SearchBar {

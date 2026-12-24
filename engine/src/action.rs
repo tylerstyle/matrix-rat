@@ -261,6 +261,12 @@ pub enum Action {
 }
 
 impl Action {
+    /// Whether it opens only where no popup is, but takes the find bar's place: a phone's
+    /// key bar stays in use beside the find bar, and so do these keys.
+    pub fn replaces_find_bar(self) -> bool {
+        matches!(self, Action::OpenPalette | Action::OpenSettings)
+    }
+
     /// Whether the action is about the open chat: its messages, its composer, or the
     /// room as the one that is open. With no chat open (see `App::close_chat`) there
     /// is nothing for it to act on, so it is not performed and the command palette
