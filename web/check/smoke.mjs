@@ -9198,10 +9198,10 @@ if (sessionUrl && part("session")) {
   await page.eval(`(() => {
     const origFetch = window.fetch;
     window.__origFetchOther = origFetch;
-    window.__other = { logins: 0, logouts: 0 };
-    const answer = (url, body) => {
+    window.__other = { logins: 0, logouts: 0, asked: 0 };
+    const answer = (url, body, status = 200) => {
       const resp = new Response(JSON.stringify(body),
-        { status: 200, headers: { 'Content-Type': 'application/json' } });
+        { status, headers: { 'Content-Type': 'application/json' } });
       Object.defineProperty(resp, 'url', { value: url });
       return Promise.resolve(resp);
     };
@@ -9214,12 +9214,15 @@ if (sessionUrl && part("session")) {
           access_token: 'not-a-token' });
       }
       const sent = new Headers((init && init.headers) || (input && input.headers) || {});
-      if (method === 'POST' && url.endsWith('/_matrix/client/v3/logout') &&
-          sent.get('Authorization') === 'Bearer not-a-token') {
+      if (sent.get('Authorization') !== 'Bearer not-a-token') return origFetch(input, init);
+      if (method === 'POST' && url.endsWith('/_matrix/client/v3/logout')) {
         window.__other.logouts += 1;
         return answer(url, {});
       }
-      return origFetch(input, init);
+      // What else that login asks for: the server does not know its token.
+      window.__other.asked += 1;
+      if (url.endsWith('/_matrix/client/versions')) return origFetch(url);
+      return answer(url, { errcode: 'M_NOT_FOUND', error: 'faked' }, 404);
     };
     return true; })()`);
   await page.type("alicepass");
