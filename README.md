@@ -807,7 +807,9 @@ There is no command that lists or removes profiles; a profile is its two folders
   leaves for the next start to delete are listed in `mr.logged_out` until they are
   gone. The room that is open is kept for this tab alone (`mr.open_room` in
   `sessionStorage`, its ID), so that a reload opens it again; closing the tab or a logout
-  forgets it. A profile last used by a newer
+  forgets it. A tab that had stopped and loads itself again because its login ended in another
+  tab keeps a mark for that moment there, too (`mr.logged_out_elsewhere`, nothing of the
+  account). A profile last used by a newer
   matrix-rat (it marks the profile's form in a `format` file beside `session.json`, in
   the browser under `mr.format`) is left alone: nothing of it is opened or changed, the
   login screen offers only **Try again** and names the version to use, and `serve`

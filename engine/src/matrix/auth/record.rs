@@ -2037,6 +2037,24 @@ mod tests {
         assert_eq!(set_aside(&unread), Err(NotSetAside::Refused));
     }
 
+    /// The page's loader tells by these names whose login the record is, and whether the
+    /// server ended it (`savedLogin` in `web/tools/post_build.py`).
+    #[test]
+    fn the_loader_reads_the_login_off_the_record_by_its_names() {
+        let kv = MemoryKv::default();
+        let named = |kv: &MemoryKv| {
+            let record: serde_json::Value =
+                serde_json::from_str(&kv.peek(RECORD).unwrap()).unwrap();
+            serde_json::json!([record["user"], record["device"], record["ended"]])
+        };
+        oauth_record().write(&kv).unwrap();
+        let running = serde_json::json!(["@alice:example.org", "DEVICEA", null]);
+        assert_eq!(named(&kv), running);
+        keep_ended(&kv);
+        let ended = serde_json::json!(["@alice:example.org", "DEVICEA", true]);
+        assert_eq!(named(&kv), ended);
+    }
+
     /// The server ending the session keeps its record in place, ended and without
     /// tokens, with its passphrase: the next start keeps its stores, also where no
     /// place to set it aside is free; a record that cannot be written is left as it is.

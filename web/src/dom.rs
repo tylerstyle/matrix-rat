@@ -187,6 +187,12 @@ pub(crate) fn mark_clean_stopped() {
     let _ = call_crash_overlay("markCleanStopped", None);
 }
 
+/// Tells the loader that a login runs on this page now, or that it has ended here: once the
+/// page has stopped, it loads itself again when that login ends in another tab.
+pub(crate) fn note_own_login(runs: bool) {
+    let _ = call_crash_overlay("noteOwnLogin", Some(&JsValue::from_bool(runs)));
+}
+
 /// Focuses `el` with `{ preventScroll: true }` (falling back to plain `focus()`) so tall
 /// landscape phone overlays do not scroll "matrix-rat stopped." off the top (`#21`).
 fn focus_no_scroll(el: &HtmlElement) {

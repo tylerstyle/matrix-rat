@@ -83,6 +83,9 @@ pub use access::{AllowedSpace, KnownRules};
 pub use agent::{
     AgentCmd, AgentEvent, FileToSend, Found, HeldFile, MAX_WATCHED as AGENT_MAX_WATCHED,
 };
+// For the tests of the agent channel: how much of a batch a watch is told.
+#[cfg(all(test, not(target_family = "wasm")))]
+pub use agent::WATCH_TAIL as AGENT_WATCH_TAIL;
 pub use auth::{Hold, SecretStoreMode};
 // For the login screen, which says what a server on plain http means.
 pub(crate) use auth::https_or_loopback;
@@ -3546,6 +3549,9 @@ impl Worker {
         // panics, `run_session`'s loop observes it and respawns with bounded backoff,
         // saving once immediately on recovery so no rotated token is lost (`A4-5`), while
         // preserving H1's async off-thread save, retry timer, and `SessionSaved` notice.
+        // A resume asks it for the save that was put off: tokens refreshed while the page
+        // was frozen were not written.
+        let save_tokens_again = std::sync::Arc::new(tokio::sync::Notify::new());
         let mut token_saver = {
             let client = client.clone();
             let saving = TokenSave {
@@ -3558,6 +3564,7 @@ impl Worker {
             };
             let fenced = std::sync::Arc::clone(&self.fenced);
             let events = self.events.clone();
+            let again = std::sync::Arc::clone(&save_tokens_again);
             crate::reply_guard::SupervisedTask::new("session::token_saver", move |set, save_now| {
                 let changes = client.subscribe_to_session_changes();
                 let saving = saving.clone();
@@ -3566,26 +3573,17 @@ impl Worker {
                 set.spawn(keep_tokens_saved_with_initial(
                     changes,
                     save_now,
+                    std::sync::Arc::clone(&again),
                     move || {
                         let saving = saving.clone();
                         let fenced = std::sync::Arc::clone(&fenced);
-                        async move {
-                            if fenced.load(std::sync::atomic::Ordering::SeqCst)
-                                || is_browser_write_fenced_any()
-                            {
-                                return true;
-                            }
-                            match saving.save().await {
-                                Ok(()) => true,
-                                Err(err) => {
-                                    tracing::error!(
-                                        why = %crate::logsafe::kind_any(&err),
-                                        "could not save refreshed tokens"
-                                    );
-                                    false
-                                }
-                            }
-                        }
+                        save_unless_fenced(
+                            move || {
+                                fenced.load(std::sync::atomic::Ordering::SeqCst)
+                                    || is_browser_write_fenced_any()
+                            },
+                            saving.save(),
+                        )
                     },
                     move |saved| {
                         let _ = events.send(MatrixEvent::SessionSaved(saved));
@@ -4420,6 +4418,9 @@ impl Worker {
                     }
                     Some(MatrixCmd::ResumeSync) => {
                         if !self.is_fenced() {
+                            // The session is this page's again: what was refreshed
+                            // meanwhile is written now, before anything can end the page.
+                            save_tokens_again.notify_one();
                             let was_paused = std::mem::replace(&mut sync_paused, false);
                             if was_paused {
                                 invitations.resume();
@@ -4768,6 +4769,8 @@ impl Worker {
         if matches!(end, SessionEnd::Shutdown)
             && !self.is_fenced()
             && let Err(err) = saving.save().await
+            // Refused for a fence that came up meanwhile: nothing failed.
+            && !self.is_fenced()
         {
             tracing::error!(why = %crate::logsafe::kind_any(&err), "could not save the session");
         }
@@ -5650,39 +5653,93 @@ impl TokenWrites {
     }
 }
 
+/// What came of a save of the session's tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TokensSave {
+    Saved,
+    Failed,
+    /// Nothing was written: the write fence is up, so the saved session is not this
+    /// page's to change. Still to be saved once the fence is down; nothing failed.
+    Fenced,
+}
+
+/// Runs `save` unless the write fence is up (`fenced`).
+async fn save_unless_fenced(
+    fenced: impl Fn() -> bool,
+    save: impl Future<Output = Result<()>>,
+) -> TokensSave {
+    if fenced() {
+        return TokensSave::Fenced;
+    }
+    match save.await {
+        Ok(()) => TokensSave::Saved,
+        // It came up while the save waited for its turn, and the save was refused.
+        Err(_) if fenced() => TokensSave::Fenced,
+        Err(err) => {
+            tracing::error!(
+                why = %crate::logsafe::kind_any(&err),
+                "could not save refreshed tokens"
+            );
+            TokensSave::Failed
+        }
+    }
+}
+
 #[cfg(test)]
-async fn keep_tokens_saved<F: Future<Output = bool>>(
+async fn keep_tokens_saved<F: Future<Output = TokensSave>>(
     changes: tokio::sync::broadcast::Receiver<SessionChange>,
     save: impl FnMut() -> F,
     tell: impl Fn(bool),
     retry: Duration,
 ) {
-    keep_tokens_saved_with_initial(changes, false, save, tell, retry).await;
+    let again = std::sync::Arc::default();
+    keep_tokens_saved_with_initial(changes, false, again, save, tell, retry).await;
 }
 
 /// Runs the token-saver loop, saving immediately when `save_now` is true (after a
-/// supervised restart), on every `TokensRefreshed`/`Lagged` broadcast, and every
-/// `retry` after a failed save. Starts with unknown saved state (`None`) so the first
+/// supervised restart), on every `TokensRefreshed`/`Lagged` broadcast, and after a save that
+/// failed or was [fenced](TokensSave::Fenced) every `retry` and when `again` asks for it (a
+/// resume; with nothing to make up for it saves nothing: the record may have newer tokens
+/// than this client by then). Starts with unknown saved state (`None`) so the first
 /// save of each saver instance always reports `SessionSaved(saved)` and clears any stale
-/// `"session not saved"` status left from an earlier saver or worker.
-async fn keep_tokens_saved_with_initial<F: Future<Output = bool>>(
+/// `"session not saved"` status left from an earlier saver or worker. A fenced save is not
+/// told: the page is frozen or gone, and nothing went wrong.
+async fn keep_tokens_saved_with_initial<F: Future<Output = TokensSave>>(
     mut changes: tokio::sync::broadcast::Receiver<SessionChange>,
     mut save_now: bool,
+    again: std::sync::Arc<tokio::sync::Notify>,
     mut save: impl FnMut() -> F,
     tell: impl Fn(bool),
     retry: Duration,
 ) {
     use tokio::sync::broadcast::error::RecvError;
     let mut last_saved: Option<bool> = None;
+    // Whether the last save wrote nothing, so that the tokens are still to be saved.
+    let mut owed = false;
     loop {
         if save_now {
             save_now = false;
         } else {
-            let change = if last_saved == Some(false) {
-                // The time to try again is a reason to save as good as news.
-                rt::timeout(retry, changes.recv()).await.ok()
-            } else {
-                Some(changes.recv().await)
+            // The time to try again, or being asked to, is a reason to save as good as news.
+            let try_again = async {
+                if owed {
+                    rt::sleep(retry).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+            // Being asked comes first: after a freeze the time to try again is often over
+            // at the same moment, and one save answers both.
+            let change = tokio::select! {
+                biased;
+                () = again.notified() => {
+                    if !owed {
+                        continue;
+                    }
+                    None
+                }
+                change = changes.recv() => Some(change),
+                () = try_again => None,
             };
             match change {
                 // Having missed news means tokens may have changed: save.
@@ -5691,7 +5748,13 @@ async fn keep_tokens_saved_with_initial<F: Future<Output = bool>>(
                 Some(Err(RecvError::Closed)) => break,
             }
         }
-        let saved = save().await;
+        let outcome = save().await;
+        owed = outcome != TokensSave::Saved;
+        let saved = match outcome {
+            TokensSave::Saved => true,
+            TokensSave::Failed => false,
+            TokensSave::Fenced => continue,
+        };
         if last_saved != Some(saved) {
             last_saved = Some(saved);
             tell(saved);
@@ -7458,6 +7521,7 @@ mod tests {
                 set.spawn(keep_tokens_saved_with_initial(
                     rx,
                     save_now,
+                    Arc::default(),
                     move || {
                         let saves = Arc::clone(&saves);
                         let attempts = Arc::clone(&attempts);
@@ -7467,7 +7531,7 @@ mod tests {
                                 panic!("synthetic token_saver panic");
                             }
                             saves.fetch_add(1, Ordering::SeqCst);
-                            true
+                            TokensSave::Saved
                         }
                     },
                     |_| {},
@@ -8682,6 +8746,7 @@ mod tests {
             edited: false,
             own: false,
             truncated: false,
+            hidden_characters: false,
             warning: None,
             verified: true,
             untrusted: None,
@@ -8715,7 +8780,7 @@ mod tests {
             (
                 AgentEvent::Read {
                     request: 5,
-                    result: Ok(vec![told.clone()]),
+                    result: Ok(vec![told.clone()].into()),
                 },
                 "Agent(Read(request 5, 1 messages))",
             ),
@@ -9764,6 +9829,10 @@ mod tests {
         /// Before [`Self::refuse_refresh`] does so, one refresh is answered with new
         /// tokens, which run out like the first ones.
         refresh_once: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        /// The next message sent is held until [`Self::let_send_go`] says so, then answered
+        /// as one with an access token that ran out.
+        expire_send: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        let_send_go: std::sync::Arc<tokio::sync::Notify>,
         task: tokio::task::JoinHandle<()>,
     }
 
@@ -9805,6 +9874,8 @@ mod tests {
             let pos_failures = Arc::new(AtomicUsize::new(0));
             let refuse_refresh = Arc::new(AtomicBool::new(false));
             let refresh_once = Arc::new(AtomicBool::new(false));
+            let expire_send = Arc::new(AtomicBool::new(false));
+            let let_send_go = Arc::new(tokio::sync::Notify::new());
 
             let es = expire_soft.clone();
             let eh = expire_hard.clone();
@@ -9820,6 +9891,8 @@ mod tests {
             let pos_failed = pos_failures.clone();
             let used_refresh = refuse_refresh.clone();
             let good_refresh = refresh_once.clone();
+            let expiring_send = expire_send.clone();
+            let send_goes = let_send_go.clone();
             let task = tokio::spawn(async move {
                 loop {
                     let Ok((mut stream, _)) = listener.accept().await else {
@@ -9841,6 +9914,8 @@ mod tests {
                     let pos_failed = pos_failed.clone();
                     let used_refresh = used_refresh.clone();
                     let good_refresh = good_refresh.clone();
+                    let expiring_send = expiring_send.clone();
+                    let send_goes = send_goes.clone();
                     tokio::spawn(async move {
                         let mut buf = vec![0u8; 8192];
                         let n = stream.read(&mut buf).await.unwrap_or(0);
@@ -9958,7 +10033,13 @@ mod tests {
                             }
                         } else if method == "PUT" && path.contains("/send/m.room.message/") {
                             let n = sent.fetch_add(1, Ordering::SeqCst);
-                            if failing.load(Ordering::SeqCst) {
+                            if expiring_send.swap(false, Ordering::SeqCst) {
+                                send_goes.notified().await;
+                                (
+                                    "401 Unauthorized",
+                                    r#"{"errcode":"M_UNKNOWN_TOKEN","error":"expired","soft_logout":true}"#.to_owned(),
+                                )
+                            } else if failing.load(Ordering::SeqCst) {
                                 (
                                     "503 Service Unavailable",
                                     r#"{"errcode":"M_UNKNOWN","error":"unavailable"}"#.to_owned(),
@@ -10002,6 +10083,8 @@ mod tests {
                 fresh_syncs,
                 refuse_refresh,
                 refresh_once,
+                expire_send,
+                let_send_go,
                 task,
             }
         }
@@ -10038,13 +10121,14 @@ mod tests {
         use std::sync::{Arc, Mutex};
         let (news, changes) = tokio::sync::broadcast::channel(4);
         // Taken from the end: fails twice, then works; later fails once, then works.
-        let results = Arc::new(Mutex::new(vec![true, false, true, false, false]));
+        use TokensSave::{Failed, Saved};
+        let results = Arc::new(Mutex::new(vec![Saved, Failed, Saved, Failed, Failed]));
         let told = Arc::new(Mutex::new(Vec::new()));
         let saver = tokio::spawn(keep_tokens_saved(
             changes,
             {
                 let results = results.clone();
-                move || std::future::ready(results.lock().unwrap().pop().unwrap_or(true))
+                move || std::future::ready(results.lock().unwrap().pop().unwrap_or(Saved))
             },
             {
                 let told = told.clone();
@@ -10082,6 +10166,155 @@ mod tests {
             format!("{:?}", MatrixEvent::SessionSaved(false)),
             "SessionSaved(false)"
         );
+    }
+
+    /// A token saver behind a write fence that is up, with news of refreshed tokens.
+    struct FencedSaver {
+        news: tokio::sync::broadcast::Sender<SessionChange>,
+        fenced: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        saves: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        told: std::sync::Arc<std::sync::Mutex<Vec<bool>>>,
+        again: std::sync::Arc<tokio::sync::Notify>,
+        saver: tokio::task::JoinHandle<()>,
+    }
+
+    impl FencedSaver {
+        fn start() -> Self {
+            use std::sync::Arc;
+            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+            let (news, changes) = tokio::sync::broadcast::channel(4);
+            let fenced = Arc::new(AtomicBool::new(true));
+            let saves = Arc::new(AtomicUsize::new(0));
+            let told = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let again = Arc::new(tokio::sync::Notify::new());
+            let saver = tokio::spawn(keep_tokens_saved_with_initial(
+                changes,
+                false,
+                again.clone(),
+                {
+                    let (fenced, saves) = (fenced.clone(), saves.clone());
+                    move || {
+                        let (fenced, saves) = (fenced.clone(), saves.clone());
+                        save_unless_fenced(move || fenced.load(Ordering::SeqCst), async move {
+                            saves.fetch_add(1, Ordering::SeqCst);
+                            Ok(())
+                        })
+                    }
+                },
+                {
+                    let told = told.clone();
+                    move |saved| told.lock().unwrap().push(saved)
+                },
+                TOKENS_RETRY,
+            ));
+            news.send(SessionChange::TokensRefreshed).unwrap();
+            Self {
+                news,
+                fenced,
+                saves,
+                told,
+                again,
+                saver,
+            }
+        }
+
+        fn saves(&self) -> usize {
+            self.saves.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn fence_down(&self) {
+            self.fenced
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        /// The saver ends with the news.
+        async fn end(self) {
+            drop(self.news);
+            self.saver.await.unwrap();
+        }
+    }
+
+    /// Tokens refreshed while the write fence is up are still to be saved: once, at the next
+    /// try after the fence is down, and at once when a resume asks for it. The user is told
+    /// of no failure, as nothing failed.
+    #[tokio::test(start_paused = true)]
+    async fn a_save_the_fence_put_off_is_made_once_when_the_fence_is_down() {
+        for asked in [false, true] {
+            let saver = FencedSaver::start();
+            // Between two tries, so that none is due at the same time as a check here.
+            tokio::time::sleep(TOKENS_RETRY * 5 + TOKENS_RETRY / 2).await;
+            assert_eq!(saver.saves(), 0, "fenced: nothing is saved");
+            assert!(
+                saver.told.lock().unwrap().is_empty(),
+                "and no failure is told"
+            );
+
+            saver.fence_down();
+            if asked {
+                saver.again.notify_one();
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            } else {
+                tokio::time::sleep(TOKENS_RETRY).await;
+            }
+            assert_eq!(saver.saves(), 1, "asked: {asked}");
+            tokio::time::sleep(TOKENS_RETRY * 5).await;
+            assert_eq!(saver.saves(), 1, "saved once, not again");
+            assert_eq!(*saver.told.lock().unwrap(), [true]);
+            saver.end().await;
+        }
+    }
+
+    /// After a long freeze the time to try again is over at the moment the resume asks: one
+    /// save answers both. (Many times over, as the two would otherwise take turns by chance.)
+    #[tokio::test(start_paused = true)]
+    async fn a_resume_at_the_time_of_the_next_try_saves_once() {
+        for _ in 0..64 {
+            let saver = FencedSaver::start();
+            tokio::time::sleep(TOKENS_RETRY * 5).await;
+            saver.fence_down();
+            saver.again.notify_one();
+            tokio::time::sleep(TOKENS_RETRY * 5).await;
+            assert_eq!(saver.saves(), 1);
+            saver.end().await;
+        }
+    }
+
+    /// A resume with nothing to make up for saves nothing: another page may have refreshed
+    /// the tokens while this one was frozen.
+    #[tokio::test(start_paused = true)]
+    async fn a_resume_after_which_no_save_is_owed_saves_nothing() {
+        let saver = FencedSaver::start();
+        saver.fence_down();
+        tokio::time::sleep(TOKENS_RETRY * 2).await;
+        assert_eq!(saver.saves(), 1, "the refreshed tokens");
+        saver.again.notify_one();
+        tokio::time::sleep(TOKENS_RETRY * 5).await;
+        assert_eq!(saver.saves(), 1, "nothing was put off");
+        // The next news is saved as ever.
+        saver.news.send(SessionChange::TokensRefreshed).unwrap();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(saver.saves(), 2);
+        saver.end().await;
+    }
+
+    /// The fence comes up while a save waits for its turn, and the save is refused for it:
+    /// put off, not failed. A save refused without a fence did fail.
+    #[tokio::test]
+    async fn a_save_refused_because_the_fence_came_up_is_not_a_failed_one() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        for (comes_up, outcome) in [(true, TokensSave::Fenced), (false, TokensSave::Failed)] {
+            let fenced = AtomicBool::new(false);
+            let save = async {
+                fenced.store(comes_up, Ordering::SeqCst);
+                Err(anyhow!("refused"))
+            };
+            assert_eq!(
+                save_unless_fenced(|| fenced.load(Ordering::SeqCst), save).await,
+                outcome
+            );
+        }
     }
 
     /// A start that could not open the saved session tidies nothing away and waits:
@@ -12515,6 +12748,111 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// A page is frozen while a message is on its way, whose answer says that the access
+    /// token ran out: the new tokens come while the fence is up, and nothing of them is
+    /// written. The resume writes them at once, with the fence down, not at a later try.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tokens_refreshed_while_the_page_is_frozen_are_saved_at_the_resume() {
+        use std::sync::atomic::Ordering;
+
+        let server = MockMatrixServer::start_with_room(false).await;
+        // Logins get a refresh token, and one refresh is answered with new tokens.
+        server.refuse_refresh.store(true, Ordering::SeqCst);
+        server.refresh_once.store(true, Ordering::SeqCst);
+        let root =
+            std::env::temp_dir().join(format!("matrix-rat-frozen-refresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = Paths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            log_dir: root.join("log"),
+            runtime_dir: root.join("run"),
+            profile: "frozenrefresh".into(),
+        };
+        paths.create_dirs().unwrap();
+        let (handle, mut events) =
+            spawn_with(paths.clone(), WorkerOptions::agent(SecretStoreMode::File));
+        assert!(matches!(
+            events.recv().await.unwrap(),
+            MatrixEvent::NeedLogin { .. }
+        ));
+        handle.send(MatrixCmd::LoginPassword {
+            homeserver: server.base_url.clone(),
+            username: "alice".into(),
+            password: String::from("pw").into(),
+        });
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let (mut synced, mut saw_room) = (false, false);
+            while !(synced && saw_room) {
+                match events.recv().await.expect("worker stopped") {
+                    MatrixEvent::LoginFailed(e) | MatrixEvent::Error(e) => panic!("{e}"),
+                    MatrixEvent::Sync(SyncStatus::Synced) => synced = true,
+                    MatrixEvent::Rooms(rooms) => {
+                        saw_room |= rooms.iter().any(|room| room.id == "!room:localhost");
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("initial sync with room");
+        let saved = || std::fs::read_to_string(paths.session_file()).unwrap();
+        assert!(saved().contains("\"ref_1\""), "the login's refresh token");
+
+        // A message is on its way when the page is frozen.
+        server.expire_send.store(true, Ordering::SeqCst);
+        handle.send(MatrixCmd::Send {
+            send: 1,
+            room_id: "!room:localhost".to_owned(),
+            message: crate::format::parse("hello"),
+            reply_to: None,
+        });
+        let until = async |what: &str, most: Duration, done: &dyn Fn() -> bool| {
+            tokio::time::timeout(most, async {
+                while !done() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{what}"));
+        };
+        let sent = || server.messages.load(Ordering::SeqCst);
+        let while_waiting = Duration::from_secs(15);
+        until("the message is on its way", while_waiting, &|| sent() == 1).await;
+        handle.arm_write_fence();
+        handle.send(MatrixCmd::PauseSync);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+
+        // Its answer brings new tokens, with which it goes again.
+        server.let_send_go.notify_one();
+        until("sent again, with new tokens", while_waiting, &|| {
+            sent() == 2
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(
+            saved().contains("\"ref_1\""),
+            "nothing is written while the fence is up"
+        );
+
+        // Well before a failed save would be tried again (`TOKENS_RETRY`).
+        handle.disarm_write_fence();
+        handle.send(MatrixCmd::ResumeSync);
+        until("the resume saves the new tokens", TOKENS_RETRY / 3, &|| {
+            saved().contains("\"ref_1_again\"")
+        })
+        .await;
+
+        handle.send(MatrixCmd::Shutdown);
+        while let Some(event) = events.recv().await {
+            assert!(
+                !matches!(event, MatrixEvent::SessionSaved(false)),
+                "a save put off by the fence is no failed one"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// A burst past the 32-command freeze buffer refuses the 33rd command with an explicit
     /// failure notice instead of silently dropping the oldest buffered command, and delivers
     /// the first 32 commands in FIFO order once resumed.
@@ -13319,7 +13657,8 @@ mod tests {
         let saver = tokio::spawn(keep_tokens_saved_with_initial(
             changes,
             true,
-            || std::future::ready(true),
+            Arc::default(),
+            || std::future::ready(TokensSave::Saved),
             move |saved| told_clone.lock().unwrap().push(saved),
             Duration::from_millis(20),
         ));

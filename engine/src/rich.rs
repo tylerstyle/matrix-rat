@@ -12,6 +12,8 @@ use std::borrow::Cow;
 
 use unicode_segmentation::UnicodeSegmentation;
 
+mod links;
+
 use crate::text::{cap_marks, is_blank, sanitize, sanitize_line, truncate, unsafe_char, width};
 
 /// Stands in for a custom emoji whose name is not known.
@@ -2141,6 +2143,15 @@ pub fn from_html_checked(html: &str, limits: RichLimits) -> Option<Rich> {
     }
     builder.finish_table();
     builder.end_line();
+    if builder.exceeded {
+        return None;
+    }
+    links::annotate_mismatched(
+        &mut builder.rich,
+        &mut builder.segments,
+        limits.max_segments,
+        &mut builder.exceeded,
+    );
     if builder.exceeded {
         return None;
     }

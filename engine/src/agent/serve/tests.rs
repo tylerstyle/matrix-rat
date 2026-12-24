@@ -10,7 +10,7 @@ use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 use super::*;
-use crate::agent::client::{ClientError, Conn, Listener};
+use crate::agent::client::{ClientError, Conn, Listener, Told};
 use crate::agent::proto::Item;
 use crate::agent::testing::{
     ANN, BOT, Dir, EVE, Fake, OTHER_ROOM, ROOM, ROOM_NAME, World, doubted, message, own, picture,
@@ -207,7 +207,8 @@ async fn send_finds_the_room_and_tells_what_became_of_the_message() {
     addressed.alias = Some("#lobby:example.org".into());
     let mut invite = room("!invite:example.org", "Party");
     invite.category = RoomCategory::Invite;
-    // A room whose address is what another room is called.
+    // A room whose address is what another room is called: that name stands in for no
+    // address, and neither does one that nobody has.
     let mut hall = room("!hall:example.org", "Hall");
     hall.alias = Some("#hall:example.org".into());
     // Rooms whose ids cannot be handed out as they are: too long, or not clean.
@@ -220,6 +221,9 @@ async fn send_finds_the_room_and_tells_what_became_of_the_message() {
         invite,
         hall,
         room("!nothall:example.org", "#hall:example.org"),
+        room("!noaddr:example.org", "#ops:example.org"),
+        // As rooms are called that come from elsewhere: a name.
+        room("!general:example.org", "#general"),
         // Named after the id of another room, to be taken for it.
         room("!copycat:example.org", ROOM),
         room(&long_id, "Long"),
@@ -228,7 +232,7 @@ async fn send_finds_the_room_and_tells_what_became_of_the_message() {
     let mut conn = Conn::open(&fake.socket).await.unwrap();
     // Listed are the rooms that can be named: an id is never cut or cleaned.
     let listed = conn.rooms().await.unwrap();
-    assert_eq!(listed.len(), 7);
+    assert_eq!(listed.len(), 9);
     assert!(
         listed
             .iter()
@@ -242,6 +246,8 @@ async fn send_finds_the_room_and_tells_what_became_of_the_message() {
         ("#lobby:example.org", "!addr:example.org"),
         ("Lobby", "!addr:example.org"),
         ("  Agents ", ROOM),
+        ("#hall:example.org", "!hall:example.org"),
+        ("#general", "!general:example.org"),
     ] {
         let text = "**done** with /etc/hosts";
         let (sent, ()) = tokio::join!(conn.send(asked, text), async {
@@ -301,8 +307,8 @@ async fn send_finds_the_room_and_tells_what_became_of_the_message() {
         ("!invite:example.org", Code::NotFound),
         ("agents", Code::NotFound),
         ("Twins", Code::Ambiguous),
-        // The address of one room and the name of another: not guessed.
-        ("#hall:example.org", Code::Ambiguous),
+        // An address that no room has, though one is called that.
+        ("#ops:example.org", Code::NotFound),
         // A room whose id cannot be handed out cannot be reached, by name or by id.
         ("Long", Code::NotFound),
         (long_id.as_str(), Code::NotFound),
@@ -381,7 +387,7 @@ async fn read_hands_out_the_messages_as_the_worker_tells_them() {
                 assert_eq!((room_id.as_str(), limit), (ROOM, 7));
                 fake.tell(MatrixEvent::Agent(AgentEvent::Read {
                     request,
-                    result: Ok(messages.clone()),
+                    result: Ok(messages.clone().into()),
                 }));
             }
             other => panic!("not a read: {other:?}"),
@@ -444,10 +450,20 @@ async fn what_names_a_message_reaches_the_worker_as_it_was_asked() {
 
     let (room_id, page) = conn.page(ROOM_NAME, "$3", 1).await.unwrap();
     assert_eq!(room_id, ROOM);
-    assert_eq!(page.len(), 1);
-    assert_eq!(page[0].event_id, "$2");
+    assert_eq!(page.messages.len(), 1);
+    assert_eq!(page.messages[0].event_id, "$2");
+    assert!(!page.start && page.next.is_none(), "{page:?}");
     let (_, page) = conn.page(ROOM, "$3", 100).await.unwrap();
-    assert_eq!(page.len(), 2);
+    assert_eq!(page.messages.len(), 2);
+    assert!(page.start && page.next.is_none(), "{page:?}");
+    // One that holds no message though the room goes on says from where.
+    world.quiet_before("$2", 1);
+    let (_, page) = conn.page(ROOM, "$2", 100).await.unwrap();
+    assert!(page.messages.is_empty() && !page.start, "{page:?}");
+    let next = page.next.expect("it goes on");
+    let (_, page) = conn.page(ROOM, &next, 100).await.unwrap();
+    assert_eq!(page.messages.len(), 1);
+    assert!(page.start, "{page:?}");
 
     let room_id = conn
         .edit(ROOM_NAME, "$2", "[builder] ", "[builder] 2")
@@ -1244,14 +1260,51 @@ async fn a_message_told_again_says_that_it_changed() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(told, (corrected.clone(), true));
+    assert_eq!(told, Told::Changed(corrected.clone()));
     let newer = message("$newer", ANN, "again");
     fake.watched(vec![old, corrected, newer.clone()]);
     let told = tokio::time::timeout(Duration::from_secs(10), listener.next_told())
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(told, (newer, false));
+    assert_eq!(told, Told::New(newer.clone()));
+    fake.stop().await;
+}
+
+/// The worker tells a room's newest messages, and none of them was there before: more
+/// may have come than that. A listener is told so, in a line of its own that a client
+/// which does not know it passes over.
+#[tokio::test]
+async fn a_listener_is_told_when_something_may_be_missing() {
+    let mut fake = Fake::ready("batch", quick()).await;
+    let listening = tokio::spawn({
+        let socket = fake.socket.clone();
+        async move { Conn::open(&socket).await.unwrap().listen(ROOM).await }
+    });
+    assert!(matches!(fake.asked().await, AgentCmd::Watch { .. }));
+    let first = message("$first", ANN, "hello");
+    fake.watched(vec![first.clone()]);
+    let mut listener = listening.await.unwrap().unwrap();
+    let mut told = async || {
+        tokio::time::timeout(Duration::from_secs(10), listener.next_told())
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let (one, two) = (message("$one", ANN, "1"), message("$two", ANN, "2"));
+    fake.watched(vec![first, one.clone()]);
+    assert_eq!(told().await, Told::New(one));
+    fake.watched(vec![two.clone()]);
+    assert_eq!(told().await, Told::Gap);
+    assert_eq!(told().await, Told::New(two.clone()));
+    let three = message("$three", ANN, "3");
+    fake.watched(vec![two, three.clone()]);
+    assert_eq!(told().await, Told::New(three));
+    // Who asks only for messages gets those.
+    let last = message("$last", ANN, "4");
+    fake.watched(vec![last.clone()]);
+    let next = tokio::time::timeout(Duration::from_secs(10), listener.next());
+    assert_eq!(next.await.unwrap().unwrap(), last);
     fake.stop().await;
 }
 
@@ -1289,7 +1342,8 @@ async fn a_listener_that_does_not_read_is_dropped_and_nothing_piles_up() {
         "{header}"
     );
 
-    // Far more than the socket and the backlog hold, and nobody reads.
+    // Far more than the socket and the backlog hold, and nobody reads. (Each comes without
+    // what was there before it, so that something may be missing before each.)
     let body = "x".repeat(16 * 1024);
     const FLOOD: usize = 1500;
     for n in 0..FLOOD {
@@ -1303,6 +1357,7 @@ async fn a_listener_that_does_not_read_is_dropped_and_nothing_piles_up() {
         match raw.hear().await {
             Read::Line(line) => match proto::parse_item(&line) {
                 Some(Item::Message(_)) => heard += 1,
+                Some(Item::Gap) => {}
                 Some(Item::End(refusal)) => assert_eq!(refusal.code, Code::TooSlow),
                 _ => panic!("neither a message nor the end: {} bytes", line.len()),
             },
@@ -2151,6 +2206,7 @@ async fn worker_crashed_and_eof_refuse_listeners_and_requests_with_stopping() {
             Some(News::End(refusal)) => assert_eq!(refusal.code, Code::Stopping),
             Some(News::Message(_)) => panic!("expected News::End(Code::Stopping), got Message"),
             Some(News::Changed(_)) => panic!("expected News::End(Code::Stopping), got Changed"),
+            Some(News::Gap) => panic!("expected News::End(Code::Stopping), got Gap"),
             None => panic!("expected News::End(Code::Stopping), got channel close"),
         }
     }
