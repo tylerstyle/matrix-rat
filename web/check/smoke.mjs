@@ -6735,12 +6735,11 @@ if (part("scheme")) {
 
   // The settings come from the browser's storage (mr.config): a theme for a light system.
   const page = await Page.open("scheme", null, 1280, 800, "dark");
-  await page.navigate(pageUrl);
-  await page.eval(`localStorage.setItem('mr.config', 'theme_light = "solarized-light"\\n')`);
-  // The app's own page, loaded for that, keeps its colours, maybe only as it is being left:
-  // they go in the demo's document, before its first script.
+  // Stored in the demo's own document, before its first script: the app's own page never runs
+  // in this storage. It keeps its colours, and once more as it is being left, some
+  // milliseconds after the next document has started.
   await page.cmd("Page.addScriptToEvaluateOnNewDocument", { source:
-    "localStorage.removeItem('mr.page_colors.dark'); localStorage.removeItem('mr.page_colors.light');" });
+    `localStorage.setItem('mr.config', 'theme_light = "solarized-light"\\n')` });
   await page.navigate(demoUrl);
   await page.waitText("Rooms");
   const dark = await page.background();
