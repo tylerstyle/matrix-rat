@@ -679,6 +679,9 @@ pub struct Palette {
     /// Whether `Action::PlayAudio` was offered as "Stop audio" when the palette opened
     /// (decided alongside its label so choosing it only ever stops playback).
     pub audio_is_stop: bool,
+    /// The one person the entries about a changed identity named when the palette opened
+    /// (their [`crate::identity::ChangedPerson::number`]; 0 is nobody).
+    pub changed_person: u64,
 }
 
 /// Hand-written: the entries are the names of rooms, spaces and themes; only how
@@ -735,6 +738,7 @@ impl Palette {
             pick: None,
             message_target: None,
             audio_is_stop: stop_audio,
+            changed_person: 0,
         };
         palette.refilter();
         palette
@@ -788,6 +792,7 @@ impl Palette {
             pick: Some(pick),
             message_target: None,
             audio_is_stop: false,
+            changed_person: 0,
         };
         palette.refilter();
         palette

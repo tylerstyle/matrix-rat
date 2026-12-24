@@ -10,12 +10,12 @@ use crate::action::Action;
 use crate::app::App;
 use crate::matrix::{DeviceTrust, SasEmoji, VerifyStage, VerifyUpdate};
 use crate::modal::Modal;
-use crate::text::{width, wrap_at_spaces};
+use crate::text::{sanitize_line, width, wrap_at_spaces};
 use crate::theme::{Role, Theme};
 use crate::time::Instant;
 use crate::verify::{
-    Button, Hint, PeopleRefusal, PopupKind, REPLACED_ASKED, VerifyPopup, VerifyState, describe,
-    replaced, still_checking, stuck, unconfirmed,
+    Approval, Button, Hint, PeopleRefusal, PopupKind, REPLACED_ASKED, VerifyPopup, VerifyState,
+    describe, replaced, still_checking, stuck, unconfirmed,
 };
 
 const WIDTH: u16 = 66;
@@ -333,6 +333,37 @@ fn replaced_body(buttons: &[Button]) -> (String, &'static str, Vec<Row>) {
 }
 
 fn set_up_body(state: &VerifyState, popup: &VerifyPopup) -> (String, &'static str, Vec<Row>) {
+    let title = "Set up encryption".to_owned();
+    match popup.approval.as_ref().filter(|_| !state.setting_up) {
+        None => {}
+        Some(Approval::Page(url)) => {
+            let rows = vec![
+                Row::Text(crate::recovery::APPROVE.to_owned(), Role::Text),
+                Row::Blank,
+                Row::Text(sanitize_line(url), Role::StatusKey),
+            ];
+            return (title, "Tab move · Enter choose · Esc close", rows);
+        }
+        Some(Approval::Nowhere) => {
+            let rows = vec![
+                Row::Text(
+                    "Your server wants a confirmation that matrix-rat cannot give (single \
+                     sign-on, or an account service), and names no web page for it. Nothing was \
+                     changed."
+                        .to_owned(),
+                    Role::Text,
+                ),
+                Row::Blank,
+                Row::Text(
+                    "Set up encryption in another app such as Element (Settings → Encryption), \
+                     then verify this device with it."
+                        .to_owned(),
+                    Role::Text,
+                ),
+            ];
+            return (title, "Enter or Esc close", rows);
+        }
+    }
     let mut rows = vec![
         Row::Text(
             "Your account has no cross-signing keys yet. Create them now, on this device?"
@@ -361,11 +392,7 @@ fn set_up_body(state: &VerifyState, popup: &VerifyPopup) -> (String, &'static st
             rows.push(Row::Text(error.to_owned(), Role::Error));
         }
     }
-    (
-        "Set up encryption".to_owned(),
-        "Tab move · Enter choose · Esc close",
-        rows,
-    )
+    (title, "Tab move · Enter choose · Esc close", rows)
 }
 
 /// Why there is nothing to type any more in the window called `title`.

@@ -136,6 +136,12 @@ pub fn reset_refusal(security: Option<Security>) -> Option<Refusal> {
 
 // ----- the steps before the key -------------------------------------------------------
 
+/// Said with the address of the page, here and where encryption is set up without recovery.
+pub const APPROVE: &str = "Approve your new encryption identity on your account's web page, then \
+                           choose “Try again” here.";
+/// The toast once that page was opened.
+pub const APPROVE_OPENED: &str = "Opened in your browser. Approve it there, then choose Try again.";
+
 /// Where setting up recovery (or making a new key) stands, before the key is shown.
 #[derive(Clone)]
 pub enum SetUpStep {

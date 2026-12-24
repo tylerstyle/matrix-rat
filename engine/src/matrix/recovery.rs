@@ -231,7 +231,6 @@ async fn publish_identity(
     user_id: &UserId,
     password: Option<Zeroizing<String>>,
 ) -> Result<(), RecoveryOutcome> {
-    let encryption = client.encryption();
     match on_server(client, user_id).await {
         Ok(OnServer::Nothing) => {}
         Ok(OnServer::Ours) => return Ok(()),
@@ -240,9 +239,52 @@ async fn publish_identity(
         }
         Err(err) => return Err(failed(SET_UP_FAILED, &err)),
     }
+    match publish(client, user_id, password, true).await {
+        Ok(()) => Ok(()),
+        Err(NotPublished::NeedsPassword { rejected }) => {
+            Err(RecoveryOutcome::NeedsPassword { rejected })
+        }
+        Err(NotPublished::Web { url }) => Err(RecoveryOutcome::Web { url }),
+        Err(NotPublished::Failed(err)) => Err(failed(SET_UP_FAILED, &err)),
+    }
+}
+
+/// Why the account's identity did not get to the server.
+pub(super) enum NotPublished {
+    /// The server wants the account password; `rejected` if the one given was not accepted.
+    NeedsPassword {
+        rejected: bool,
+    },
+    /// It is approved on the account's web page (`url`, where the server names one), and then
+    /// tried again.
+    Web {
+        url: Option<String>,
+    },
+    Failed(matrix_sdk::Error),
+}
+
+/// Creates the account's cross-signing identity on the server, or uploads the one made here
+/// before. The server was `asked` whether it has one and has none; if not, the SDK looks
+/// itself, and then nothing is done over one.
+///
+/// The account's password goes to the server only where it takes one for this, and never
+/// for an account that logged in at its account service: its password is for the page of that
+/// service, and the homeserver would not know it.
+pub(super) async fn publish(
+    client: &Client,
+    user_id: &UserId,
+    password: Option<Zeroizing<String>>,
+    asked: bool,
+) -> Result<(), NotPublished> {
+    let encryption = client.encryption();
     making_identity(client).await;
     // Servers that follow MSC3967 take the first identity without a password.
-    let err = match encryption.bootstrap_cross_signing(None).await {
+    let first = if asked {
+        encryption.bootstrap_cross_signing(None).await
+    } else {
+        encryption.bootstrap_cross_signing_if_needed(None).await
+    };
+    let err = match first {
         Ok(()) => {
             identity_is_out(client).await;
             return Ok(());
@@ -253,15 +295,16 @@ async fn publish_identity(
         }
     };
     let Some(info) = err.as_uiaa_response() else {
-        return Err(failed(SET_UP_FAILED, &err));
+        return Err(NotPublished::Failed(err));
     };
-    if !password_offered(info) {
-        return Err(RecoveryOutcome::Web {
+    let by_service = matches!(client.auth_api(), Some(AuthApi::OAuth(_)));
+    if by_service || !password_offered(info) {
+        return Err(NotPublished::Web {
             url: approval_page(client, info).await,
         });
     }
     let Some(password) = password else {
-        return Err(RecoveryOutcome::NeedsPassword { rejected: false });
+        return Err(NotPublished::NeedsPassword { rejected: false });
     };
     let mut auth = Password::new(
         UserIdentifier::Matrix(MatrixUserIdentifier::new(user_id.to_string())),
@@ -283,21 +326,26 @@ async fn publish_identity(
             if err.as_uiaa_response().is_some()
                 || matches!(err.client_api_error_kind(), Some(ErrorKind::Forbidden)) =>
         {
-            Err(RecoveryOutcome::NeedsPassword { rejected: true })
+            Err(NotPublished::NeedsPassword { rejected: true })
         }
-        Err(err) => Err(failed(SET_UP_FAILED, &err)),
+        Err(err) => Err(NotPublished::Failed(err)),
     }
 }
 
-/// Where the user approves the new identity, when the server takes no password: the
-/// page its answer names (an account managed by an authentication service, MSC4312),
-/// or else that service's page for it. Only web addresses.
+/// The longest address of a page that is shown.
+const PAGE_MAX: usize = 2048;
+
+/// Where the user approves the new identity, when it is not done with a password: the
+/// page the server's answer names (an account managed by an authentication service,
+/// MSC4312), or else that service's page for it. Only web addresses, and none that is too long
+/// to be shown.
 async fn approval_page(client: &Client, info: &UiaaInfo) -> Option<String> {
     let web = |url: &str| {
         url::Url::parse(url)
             .ok()
             .filter(|url| matches!(url.scheme(), "https" | "http"))
             .map(|url| url.to_string())
+            .filter(|url| url.len() <= PAGE_MAX)
     };
     if let Ok(Some(params)) = info.params::<OAuthParams>(&AuthType::OAuth) {
         return web(&params.url);

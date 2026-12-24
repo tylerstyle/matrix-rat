@@ -507,6 +507,9 @@ click on the name shows their details). Their details say it too, under **Securi
 **Accept new identity** or **Withdraw verification**. Nothing is held back meanwhile:
 messages still reach them. Ask them another way first; then accept the new identity or
 verify them again. The decision is about the person, so it counts in every room at once.
+It is also about the identity you were told of: if theirs changes once more before you
+decide, matrix-rat does nothing, says so, and warns of the new one. Just after the line or the
+list changed, its buttons wait a moment, so that a second press does not meet the next person.
 The palette (`Ctrl-P`) offers the same while a room warns.
 
 **When your own encryption identity was replaced** (most often because you reset it with
@@ -550,7 +553,9 @@ room, or in their details.)
   and recovery** on an account that has neither: your message keys are backed up on the
   server, encrypted, and you get a recovery key (an account without an encryption
   identity gets one on the way; the server may ask for your password, or, with an
-  account service, for your approval on its web page). `r` makes a **new recovery key**
+  account service, for your approval on its web page: an account that logged in there is
+  never asked for its password here). **Encryption** in the settings sets up the identity
+  alone, in the same way. `r` makes a **new recovery key**
   on a verified device that has all of your keys; the old key stops working. The key is
   shown once, in groups of four: **Copy** (`c`), **Save as .txt** (`s`: a file only you
   can read, in the download folder unless you name another place, never over an

@@ -2,8 +2,10 @@
 //! watches, the banner and the list and what they ask for, and the worker's answers.
 
 use super::App;
-use crate::identity::{Banner, ChangedPerson, Click, IdentitiesPopup, Pending, Warning, done_note};
-use crate::input::{KeyCode, KeyModifiers};
+use crate::identity::{
+    Banner, ChangedPerson, Click, Identities, IdentitiesPopup, Pending, Warning, done_note,
+};
+use crate::input::{KeyCode, KeyEventKind, KeyModifiers};
 use crate::matrix::{
     IdentityCmd, IdentityEvent, IdentityWatch, MatrixCmd, OWN_REPLACED, UserVerifyStatus,
 };
@@ -58,7 +60,7 @@ impl App {
                 people,
                 total,
             } => {
-                if self.identities.listed(watch, people, total) {
+                if self.relist(|identities| identities.listed(watch, people, total)) {
                     self.dirty = true;
                 }
             }
@@ -79,13 +81,33 @@ impl App {
         }
     }
 
+    /// Changes the list of people. Who is selected in it stays so, wherever they are then;
+    /// if they are gone, the row is.
+    fn relist<T>(&mut self, change: impl FnOnce(&mut Identities) -> T) -> T {
+        let people = &self.identities.people;
+        let selected = match &self.modal {
+            Some(Modal::Identities(popup)) => popup.current(people.len()),
+            _ => None,
+        };
+        let selected = selected.map(|index| people[index].user_id.clone());
+        let changed = change(&mut self.identities);
+        let people = &self.identities.people;
+        if let Some(Modal::Identities(popup)) = &mut self.modal
+            && let Some(selected) = selected
+            && let Some(index) = people.iter().position(|person| person.user_id == selected)
+        {
+            popup.select(index, people.len());
+        }
+        changed
+    }
+
     fn on_identity_resolved(&mut self, request: u64, result: Result<(), String>) {
         let Some(asked) = self.identities.answered(request) else {
             return;
         };
         self.dirty = true;
         if result.is_ok() {
-            self.identities.resolved(&asked.user_id);
+            self.relist(|identities| identities.resolved(&asked.user_id));
         }
         let note = match &result {
             Ok(()) => done_note(&asked.name, asked.warning),
@@ -146,6 +168,8 @@ impl App {
             user_id,
             name,
             warning,
+            key,
+            number: _,
         } = person;
         if !self.identities.ask(Pending {
             request,
@@ -159,18 +183,32 @@ impl App {
             request,
             user_id,
             warning,
+            key,
         }));
         Some(request)
     }
 
-    /// The banner's button (or the action from a key or the palette): acts on the one
-    /// person it names where that is what they need; otherwise lists them.
+    /// The one person the open room's banner names ([`ChangedPerson::number`]), 0 where it
+    /// names nobody.
+    pub(super) fn banner_person(&self) -> u64 {
+        let banner = self
+            .room()
+            .and_then(|room| self.identities.banner(&room.id));
+        match banner {
+            Some(Banner::One(person)) => person.number,
+            Some(Banner::Many(_) | Banner::Lapsed(_)) | None => 0,
+        }
+    }
+
+    /// The banner's action from a key or the palette: acts on the one person it names where
+    /// that is what they need; otherwise, or if the banner became another one just now, lists
+    /// them.
     pub(super) fn resolve_banner_identity(&mut self, wanted: Warning) {
         let Some(room_id) = self.room().map(|room| room.id.clone()) else {
             return;
         };
         match self.identities.banner(&room_id) {
-            Some(Banner::One(person)) if person.warning == wanted => {
+            Some(Banner::One(person)) if person.warning == wanted && self.identities.armed() => {
                 let person = person.clone();
                 self.resolve_identity(person);
             }
@@ -188,20 +226,23 @@ impl App {
             self.show_toast(NOBODY);
             return;
         }
+        self.identities.rearm();
         self.open_modal(Modal::Identities(IdentitiesPopup::new()));
     }
 
-    /// A control of the list, clicked or chosen by key.
+    /// A control of the list, clicked or chosen by key, or the banner's button.
     pub(super) fn identity_click(&mut self, click: Click) {
-        let count = self.identities.people.len();
-        let Some(Modal::Identities(popup)) = &mut self.modal else {
+        let (Click::Resolve(number) | Click::Details(number)) = click;
+        let Some(index) = self.identities.place(number) else {
             return;
         };
-        let (Click::Resolve(index) | Click::Details(index)) = click;
-        if index >= count {
+        if let Some(Modal::Identities(popup)) = &mut self.modal {
+            popup.select(index, self.identities.people.len());
+        }
+        // Details only show something, and about the very person they were asked for.
+        if matches!(click, Click::Resolve(_)) && !self.identities.armed() {
             return;
         }
-        popup.select(index, count);
         let person = self.identities.people[index].clone();
         match click {
             // (Verified again is what someone needs whose verification lapsed: that begins in
@@ -217,7 +258,12 @@ impl App {
         }
     }
 
-    pub(super) fn on_identities_key(&mut self, code: KeyCode, mods: KeyModifiers) {
+    pub(super) fn on_identities_key(
+        &mut self,
+        kind: KeyEventKind,
+        code: KeyCode,
+        mods: KeyModifiers,
+    ) {
         let count = self.identities.people.len();
         let Some(Modal::Identities(popup)) = &mut self.modal else {
             return;
@@ -227,6 +273,7 @@ impl App {
         }
         let page = popup.page.max(2) as isize - 1;
         let selected = popup.current(count);
+        let selected = selected.map(|index| self.identities.people[index].number);
         #[expect(
             clippy::wildcard_enum_match_arm,
             reason = "input events stand in for the terminal's (crate::input)"
@@ -238,14 +285,19 @@ impl App {
             KeyCode::PageDown => popup.step(page, count),
             KeyCode::Home => popup.select(0, count),
             KeyCode::End => popup.select(count.saturating_sub(1), count),
+            // Held down, it decides nothing. A press that comes too early for a decision
+            // counts for that, too: the key may be down until it no longer is.
             KeyCode::Enter => {
-                if let Some(index) = selected {
-                    self.identity_click(Click::Resolve(index));
+                if popup.enter()
+                    && kind != KeyEventKind::Repeat
+                    && let Some(number) = selected
+                {
+                    self.identity_click(Click::Resolve(number));
                 }
             }
             KeyCode::Char('i') => {
-                if let Some(index) = selected {
-                    self.identity_click(Click::Details(index));
+                if let Some(number) = selected {
+                    self.identity_click(Click::Details(number));
                 }
             }
             _ => {}
@@ -261,6 +313,7 @@ mod tests {
 
     use super::*;
     use crate::action::Action;
+    use crate::identity::IdentityKey;
     use crate::input::{InputEvent, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
     use crate::matrix::{MatrixEvent, MatrixHandle};
     use crate::people::{UserAction, UserInfoRow};
@@ -286,8 +339,14 @@ mod tests {
         ChangedPerson::new(user_id.into(), Some(name), false, warning)
     }
 
-    /// The worker's list for the watch there is now.
+    /// The worker's list for the watch there is now, and the guard time after it.
     fn listed(app: &mut App, people: Vec<ChangedPerson>) {
+        comes(app, people);
+        app.identities.settle();
+    }
+
+    /// The worker's list, just now.
+    fn comes(app: &mut App, people: Vec<ChangedPerson>) {
         let watch = app.identities.watch.as_ref().expect("a watch").id;
         let total = people.len();
         app.on_matrix(MatrixEvent::Identity(IdentityEvent::Changed {
@@ -328,6 +387,12 @@ mod tests {
 
     fn key(app: &mut App, code: KeyCode) {
         app.on_event(InputEvent::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+    }
+
+    /// The button for the listed person at `index`: in the list, or in the banner.
+    fn decides(app: &App, index: usize) -> HitId {
+        let number = app.identities.people[index].number;
+        HitId::Do(Action::Identity(Click::Resolve(number)))
     }
 
     #[test]
@@ -406,19 +471,21 @@ mod tests {
         identity_commands(&mut commands);
         let shown = screen(&mut app, 100, 30);
         assert!(shown.contains("⚠ Bob's identity changed"), "{shown}");
-        click(&mut app, HitId::Do(Action::AcceptIdentity));
+        let accept = decides(&app, 0);
+        click(&mut app, accept);
         let request = match identity_commands(&mut commands).as_slice() {
             [
                 IdentityCmd::Resolve {
                     request,
                     user_id,
                     warning: Warning::Changed,
+                    ..
                 },
             ] if user_id == BOB => *request,
             other => panic!("{other:?}"),
         };
         // Clicked again while it is on its way: not asked twice.
-        click(&mut app, HitId::Do(Action::AcceptIdentity));
+        click(&mut app, accept);
         assert!(identity_commands(&mut commands).is_empty());
         app.on_matrix(MatrixEvent::Identity(IdentityEvent::Resolved {
             request,
@@ -431,6 +498,287 @@ mod tests {
             app.toast.as_ref().map(|(text, _)| text.as_str()),
             Some("Accepted the new identity of Bob")
         );
+    }
+
+    /// The one request there is: for whom.
+    fn asked_for(commands: &mut UnboundedReceiver<MatrixCmd>) -> (u64, String) {
+        match identity_commands(commands).as_slice() {
+            [
+                IdentityCmd::Resolve {
+                    request, user_id, ..
+                },
+            ] => (*request, user_id.clone()),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn done(app: &mut App, request: u64) {
+        app.on_matrix(MatrixEvent::Identity(IdentityEvent::Resolved {
+            request,
+            result: Ok(()),
+        }));
+    }
+
+    /// Nothing changed and no key was pressed for a while.
+    fn some_time_later(app: &mut App) {
+        app.identities.settle();
+        if let Some(Modal::Identities(popup)) = &mut app.modal {
+            popup.let_go();
+        }
+    }
+
+    fn at(app: &mut App, rect: ratatui::layout::Rect) {
+        app.on_event(InputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rect.x,
+            row: rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+    }
+
+    /// The first press is answered at once, and the next person is where the first one was:
+    /// a second one does not decide about them.
+    #[test]
+    fn a_second_press_does_not_decide_about_the_next_person() {
+        for by_key in [true, false] {
+            let (mut app, mut commands) = connected();
+            app.on_tick();
+            let people = vec![
+                person(CAROL, "Carol", Warning::VerifiedChanged),
+                person(BOB, "Bob", Warning::Changed),
+            ];
+            listed(&mut app, people);
+            identity_commands(&mut commands);
+            app.perform(Action::IdentityChanges);
+            app.identities.settle();
+            screen(&mut app, 80, 24);
+            let first = app.hits.rect_of(decides(&app, 0)).expect("her button");
+            let press = |app: &mut App| {
+                if by_key {
+                    key(app, KeyCode::Enter);
+                } else {
+                    at(app, first);
+                }
+            };
+            press(&mut app);
+            let (request, user) = asked_for(&mut commands);
+            assert_eq!(user, CAROL);
+            done(&mut app, request);
+            // Not drawn anew yet, and then with Bob on her row.
+            press(&mut app);
+            assert!(identity_commands(&mut commands).is_empty());
+            screen(&mut app, 80, 24);
+            let place = app.hits.at(first.right() - 1, first.y);
+            assert_eq!(place, Some(decides(&app, 0)), "Bob's button");
+            if by_key {
+                press(&mut app);
+            } else {
+                let there = ratatui::layout::Rect::new(first.right() - 1, first.y, 1, 1);
+                at(&mut app, there);
+            }
+            assert!(identity_commands(&mut commands).is_empty(), "{by_key}");
+            some_time_later(&mut app);
+            key(&mut app, KeyCode::Enter);
+            assert_eq!(asked_for(&mut commands).1, BOB);
+        }
+    }
+
+    /// Somebody else comes into the list, above: who was selected stays so, and a button drawn
+    /// before is still about the person it was drawn for.
+    #[test]
+    fn the_selection_and_the_buttons_stay_with_the_person() {
+        const DAVE: &str = "@dave:example.org";
+        let bob = || person(BOB, "Bob", Warning::Changed);
+        let dave = || person(DAVE, "Dave", Warning::Changed);
+        let (mut app, mut commands) = connected();
+        app.on_tick();
+        listed(&mut app, vec![bob(), dave()]);
+        identity_commands(&mut commands);
+        app.perform(Action::IdentityChanges);
+        key(&mut app, KeyCode::Down);
+        screen(&mut app, 80, 24);
+        let bobs = decides(&app, 0);
+        let bobs_button = app.hits.rect_of(bobs).expect("Bob's button");
+        let carol = person(CAROL, "Carol", Warning::VerifiedChanged);
+        comes(&mut app, vec![carol, bob(), dave()]);
+        // The moment after that, nothing is decided.
+        key(&mut app, KeyCode::Enter);
+        assert!(identity_commands(&mut commands).is_empty(), "a key");
+        some_time_later(&mut app);
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(asked_for(&mut commands).1, DAVE);
+        app.identities.rearm();
+        at(&mut app, bobs_button);
+        assert!(identity_commands(&mut commands).is_empty(), "a click");
+        some_time_later(&mut app);
+        at(&mut app, bobs_button);
+        assert_eq!(asked_for(&mut commands).1, BOB);
+        assert_eq!(decides(&app, 1), bobs, "the same as before");
+        // It is another warning now: a button drawn for the one before does nothing.
+        listed(
+            &mut app,
+            vec![person(BOB, "Bob", Warning::VerifiedChanged), dave()],
+        );
+        app.identities.pending.clear();
+        at(&mut app, bobs_button);
+        assert!(identity_commands(&mut commands).is_empty());
+        screen(&mut app, 80, 24);
+        let withdraw = decides(&app, 0);
+        click(&mut app, withdraw);
+        assert_eq!(asked_for(&mut commands).1, BOB);
+    }
+
+    /// Enter that is still down from what opened the list, or from the last decision: as a
+    /// repeat, or as the presses many terminals send for it.
+    #[test]
+    fn a_key_held_down_decides_nothing() {
+        let (mut app, mut commands) = connected();
+        app.on_tick();
+        listed(&mut app, vec![person(BOB, "Bob", Warning::Changed)]);
+        identity_commands(&mut commands);
+        app.perform(Action::IdentityChanges);
+        key(&mut app, KeyCode::Enter);
+        app.identities.settle();
+        for _ in 0..3 {
+            key(&mut app, KeyCode::Enter);
+        }
+        assert!(identity_commands(&mut commands).is_empty(), "presses");
+        some_time_later(&mut app);
+        app.on_event(InputEvent::Key(KeyEvent {
+            kind: KeyEventKind::Repeat,
+            ..KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
+        }));
+        assert!(identity_commands(&mut commands).is_empty(), "a repeat");
+        some_time_later(&mut app);
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(asked_for(&mut commands).1, BOB);
+    }
+
+    /// Details decide nothing, and are of the person whose row or button it was: they open at
+    /// once, also right after the list changed.
+    #[test]
+    fn details_of_a_changed_person_open_at_once() {
+        for by_key in [true, false] {
+            let (mut app, mut commands) = connected();
+            app.on_tick();
+            listed(&mut app, vec![person(BOB, "Bob", Warning::Changed)]);
+            app.perform(Action::IdentityChanges);
+            app.identities.settle();
+            screen(&mut app, 80, 24);
+            let number = app.identities.people[0].number;
+            let details = HitId::Do(Action::Identity(Click::Details(number)));
+            let bobs = app.hits.rect_of(details).expect("Bob's details");
+            let carol = person(CAROL, "Carol", Warning::VerifiedChanged);
+            comes(&mut app, vec![carol, person(BOB, "Bob", Warning::Changed)]);
+            assert!(!app.identities.armed());
+            identity_commands(&mut commands);
+            if by_key {
+                key(&mut app, KeyCode::Char('i'));
+            } else {
+                at(&mut app, bobs);
+            }
+            let Some(Modal::UserInfo(popup)) = &app.modal else {
+                panic!("no details, by_key: {by_key}");
+            };
+            assert_eq!(popup.user_id, BOB, "by_key: {by_key}");
+            assert!(identity_commands(&mut commands).is_empty());
+        }
+    }
+
+    /// The banner names somebody else now, where its button was before.
+    #[test]
+    fn a_second_press_on_the_banner_does_not_decide_about_somebody_else() {
+        let carol = || person(CAROL, "Carol", Warning::Changed);
+        let (mut app, mut commands) = connected();
+        app.on_tick();
+        listed(&mut app, vec![person(BOB, "Bob", Warning::Changed)]);
+        identity_commands(&mut commands);
+        screen(&mut app, 80, 24);
+        let button = app.hits.rect_of(decides(&app, 0)).expect("the button");
+        at(&mut app, button);
+        let (request, user) = asked_for(&mut commands);
+        assert_eq!(user, BOB);
+        done(&mut app, request);
+        comes(&mut app, vec![carol()]);
+        at(&mut app, button);
+        screen(&mut app, 80, 24);
+        assert_eq!(app.hits.at(button.x, button.y), Some(decides(&app, 0)));
+        at(&mut app, button);
+        assert!(identity_commands(&mut commands).is_empty());
+        // A key for it lists them for now.
+        app.perform(Action::AcceptIdentity);
+        assert!(identity_commands(&mut commands).is_empty());
+        assert!(matches!(app.modal, Some(Modal::Identities(_))));
+        app.modal = None;
+        some_time_later(&mut app);
+        at(&mut app, button);
+        assert_eq!(asked_for(&mut commands).1, CAROL);
+    }
+
+    /// The palette's entry was named after Bob as it opened.
+    #[test]
+    fn the_palettes_entry_is_about_the_person_it_names() {
+        let accept = |app: &mut App| {
+            let Some(Modal::Palette(palette)) = &app.modal else {
+                panic!("no palette");
+            };
+            let wanted = crate::palette::Target::Action(Action::AcceptIdentity);
+            let at = (0..palette.filtered.len())
+                .find(|&at| palette.entry_at(at).is_some_and(|e| e.target == wanted));
+            app.run_palette_at(at.expect("the entry"));
+        };
+        let (mut app, mut commands) = connected();
+        app.on_tick();
+        listed(&mut app, vec![person(BOB, "Bob", Warning::Changed)]);
+        identity_commands(&mut commands);
+        app.open_palette();
+        listed(&mut app, vec![person(CAROL, "Carol", Warning::Changed)]);
+        accept(&mut app);
+        assert!(identity_commands(&mut commands).is_empty());
+        assert!(matches!(app.modal, Some(Modal::Identities(_))));
+        app.modal = None;
+        app.identities.settle();
+        app.open_palette();
+        accept(&mut app);
+        assert_eq!(asked_for(&mut commands).1, CAROL);
+    }
+
+    /// Which identity the warning was about goes with the decision. With another one, it is
+    /// another warning, though it reads the same.
+    #[test]
+    fn a_decision_names_the_identity_the_user_was_told_about() {
+        let key_of = |n: u8| Some(IdentityKey([n; 32]));
+        let sent = |commands: &mut UnboundedReceiver<MatrixCmd>| match identity_commands(commands)
+            .as_slice()
+        {
+            [IdentityCmd::Resolve { key, .. }] => *key,
+            other => panic!("{other:?}"),
+        };
+        let bob = |n| person(BOB, "Bob", Warning::Changed).with_key(key_of(n));
+        let (mut app, mut commands) = connected();
+        app.on_tick();
+        listed(&mut app, vec![bob(1)]);
+        identity_commands(&mut commands);
+        screen(&mut app, 80, 24);
+        let first = decides(&app, 0);
+        let button = app.hits.rect_of(first).expect("the button");
+        comes(&mut app, vec![bob(2)]);
+        at(&mut app, button);
+        some_time_later(&mut app);
+        at(&mut app, button);
+        assert!(identity_commands(&mut commands).is_empty(), "drawn before");
+        screen(&mut app, 80, 24);
+        at(&mut app, button);
+        assert_eq!(sent(&mut commands), key_of(2));
+        // The details as they were asked for.
+        app.identities.pending.clear();
+        details_of(&mut app, BOB, "Bob", UserVerifyStatus::Changed);
+        let Some(Modal::UserInfo(popup)) = &mut app.modal else {
+            panic!("no details");
+        };
+        popup.profile.as_mut().unwrap().identity = key_of(3);
+        app.activate_user_info_row(UserInfoRow::Action(UserAction::AcceptIdentity));
+        assert_eq!(sent(&mut commands), key_of(3));
     }
 
     /// The decision is about the person: the worker's lists for every room say so. Here
@@ -511,18 +859,16 @@ mod tests {
             shown.contains("Carol's verified identity changed"),
             "{shown}"
         );
-        assert!(
-            app.hits
-                .rect_of(HitId::Do(Action::AcceptIdentity))
-                .is_none()
-        );
+        assert!(!shown.contains(" Accept "), "{shown}");
         // Accept is not what she needs: it lists her instead.
         app.perform(Action::AcceptIdentity);
         assert!(identity_commands(&mut commands).is_empty());
         assert!(matches!(app.modal, Some(Modal::Identities(_))));
         app.modal = None;
+        app.identities.settle();
         screen(&mut app, 100, 30);
-        click(&mut app, HitId::Do(Action::WithdrawVerification));
+        let withdraw = decides(&app, 0);
+        click(&mut app, withdraw);
         assert!(matches!(
             identity_commands(&mut commands).as_slice(),
             [IdentityCmd::Resolve {
@@ -552,6 +898,7 @@ mod tests {
         let shown = screen(&mut app, 100, 30);
         assert!(shown.contains("Carol"), "{shown}");
         assert!(shown.contains("Bob"), "{shown}");
+        app.identities.settle();
         // Down to Bob, Enter: his new identity is accepted.
         key(&mut app, KeyCode::Down);
         key(&mut app, KeyCode::Enter);
@@ -561,14 +908,16 @@ mod tests {
         ));
         // Carol's row button withdraws her verification.
         screen(&mut app, 100, 30);
-        click(&mut app, HitId::Do(Action::Identity(Click::Resolve(0))));
+        let withdraw = decides(&app, 0);
+        click(&mut app, withdraw);
         assert!(matches!(
             identity_commands(&mut commands).as_slice(),
             [IdentityCmd::Resolve { user_id, warning: Warning::VerifiedChanged, .. }]
                 if user_id == CAROL
         ));
         // Her name opens her details.
-        click(&mut app, HitId::Do(Action::Identity(Click::Details(0))));
+        let details = Click::Details(app.identities.people[0].number);
+        click(&mut app, HitId::Do(Action::Identity(details)));
         match &app.modal {
             Some(Modal::UserInfo(popup)) => assert_eq!(popup.user_id, CAROL),
             other => panic!("{other:?}"),
@@ -686,6 +1035,7 @@ mod tests {
                     request,
                     user_id,
                     warning: Warning::Changed,
+                    ..
                 },
             ] if user_id == BOB => *request,
             other => panic!("{other:?}"),
@@ -753,6 +1103,7 @@ mod tests {
                     request,
                     user_id,
                     warning: Warning::VerifiedChanged,
+                    ..
                 },
             ] if user_id == CAROL => *request,
             other => panic!("{other:?}"),
@@ -862,6 +1213,7 @@ mod tests {
             "{shown}"
         );
         assert!(!shown.contains("new encryption identity"), "{shown}");
+        app.identities.settle();
         key(&mut app, KeyCode::Enter);
         assert!(matches!(&app.modal, Some(Modal::UserInfo(popup)) if popup.user_id == CAROL));
         assert!(identity_commands(&mut commands).is_empty());
@@ -1045,7 +1397,8 @@ mod tests {
             shown.contains("Carol's verified identity changed"),
             "{shown}"
         );
-        click(&mut app, HitId::Do(Action::WithdrawVerification));
+        let withdraw = decides(&app, 0);
+        click(&mut app, withdraw);
         assert!(identity_commands(&mut commands).is_empty());
         assert_eq!(
             app.toast.as_ref().map(|(text, _)| text.as_str()),
@@ -1162,14 +1515,9 @@ mod tests {
                 let mut app = warned_demo(vec![person(BOB, &"B".repeat(80), warning)]);
                 let mut terminal = Terminal::new(TestBackend::new(width, 20)).unwrap();
                 terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
-                let action = match warning {
-                    Warning::Changed => Action::AcceptIdentity,
-                    Warning::VerifiedChanged => Action::WithdrawVerification,
-                    Warning::Lapsed => Action::IdentityChanges,
-                };
                 let button = app
                     .hits
-                    .rect_of(HitId::Do(action))
+                    .rect_of(decides(&app, 0))
                     .unwrap_or_else(|| panic!("no button at {width} for {warning:?}"));
                 let buffer = terminal.backend().buffer();
                 let label: String = (button.x..button.right())

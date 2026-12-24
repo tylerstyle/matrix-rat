@@ -7147,7 +7147,7 @@ impl App {
             Some(Modal::Details(_)) => self.on_details_key(code, mods),
             Some(Modal::Threads(_)) => self.on_threads_key(code, mods),
             Some(Modal::Keywords(_)) => self.on_keywords_key(code, mods),
-            Some(Modal::Identities(_)) => self.on_identities_key(code, mods),
+            Some(Modal::Identities(_)) => self.on_identities_key(key.kind, code, mods),
             Some(Modal::Saved(_)) => self.on_saved_key(code, mods),
             Some(Modal::Doctor(_)) => self.on_doctor_key(code, mods),
             Some(Modal::CrashNote(_)) => self.on_crash_note_key(code, mods),
@@ -17284,17 +17284,22 @@ mod tests {
         app.modal = None;
         let room = app.room().map(|room| room.id.clone()).unwrap_or_default();
         let watch = app.identities.watch(room);
+        let key = Some(crate::identity::IdentityKey([213; 32]));
         app.identities.listed(
             watch,
-            vec![crate::identity::ChangedPerson::new(
-                "@bob:private.example".into(),
-                Some("Bob Hidden"),
-                false,
-                Warning::Changed,
-            )],
+            vec![
+                crate::identity::ChangedPerson::new(
+                    "@bob:private.example".into(),
+                    Some("Bob Hidden"),
+                    false,
+                    Warning::Changed,
+                )
+                .with_key(key),
+            ],
             1,
         );
         app.perform(Action::IdentityChanges);
+        app.identities.settle();
         assert!(matches!(app.modal, Some(Modal::Identities(_))));
         app.perform(Action::AcceptIdentity);
         assert_eq!(app.identities.pending.len(), 1);

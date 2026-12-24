@@ -681,6 +681,8 @@ impl App {
                                     crate::identity::NAME_MAX,
                                 ),
                                 warning,
+                                key: popup.profile.as_ref().and_then(|p| p.identity),
+                                number: 0,
                             };
                             (warning, person)
                         };

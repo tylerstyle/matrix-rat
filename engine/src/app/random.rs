@@ -784,7 +784,7 @@ impl<'a> Run<'a> {
                 can_edit: detail.is_multiple_of(2),
             }]),
             12 => MatrixEvent::RecoverResult(if detail.is_multiple_of(2) {
-                Ok(())
+                Ok(crate::matrix::Recovered::All)
             } else {
                 Err(text)
             }),
