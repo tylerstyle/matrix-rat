@@ -1394,6 +1394,7 @@ pub async fn clear_with<K: KeyringBackend>(
             let _ = std::fs::remove_dir_all(&aside.data_dir);
         }
         let _ = std::fs::remove_file(files.session_file());
+        remove_halves(disk, &files.session_file());
         let _ = std::fs::remove_dir_all(files.store_dir());
         // What a login by QR code that was cut short left.
         let _ = std::fs::remove_dir_all(files.login_store_dir());
@@ -1443,11 +1444,20 @@ fn write_saved(disk: &OnDisk, path: &Path, saved: &Saved) -> Result<()> {
 /// Writes a private file (0600) whole: a new file, on the disk before it takes the old
 /// one's place, and the folder after ([`crate::storage::write_whole`]), so a crash
 /// never leaves half of one, nor an old session file with a used refresh token.
-fn write_private(_: &OnDisk, path: &Path, bytes: &[u8]) -> Result<()> {
-    // What an older build's interrupted write left (it may hold tokens).
-    let _ = std::fs::remove_file(path.with_extension("json.tmp"));
+///
+/// What an earlier write that was cut short left of it goes first.
+fn write_private(disk: &OnDisk, path: &Path, bytes: &[u8]) -> Result<()> {
+    remove_halves(disk, path);
     crate::storage::write_whole(path, bytes, crate::storage::Readers::Owner)
         .with_context(|| format!("could not write {}", path.display()))
+}
+
+/// Removes what writes of the private file at `path` left when they were cut short: this
+/// build's and, under its own name, an older build's. The profile is this program's alone
+/// while it runs ([`crate::lock`]), so no other one is writing.
+fn remove_halves(_: &OnDisk, path: &Path) {
+    let _ = std::fs::remove_file(path.with_extension("json.tmp"));
+    crate::storage::remove_written_halves(path);
 }
 
 /// matrix-rat's own mark of the form the profile is kept in ([`format`]).
@@ -4903,6 +4913,46 @@ mod tests {
         let holds = |value: &[u8]| on_disk.windows(value.len()).any(|part| part == value);
         assert!(holds(in_state), "the state store encrypts them now");
         assert!(!holds(in_crypto));
+        let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_session_file_left_half_written_goes_with_the_next_write_and_at_a_logout() {
+        let paths = temp_paths("half-a-session");
+        paths.create_dirs().unwrap();
+        let keyring = TestKeyring::default();
+        let options = WorkerOptions::agent(SecretStoreMode::File);
+        let halves = ["session.json.4242-7.new", "session.json.tmp"];
+        // Not the app's own.
+        let mine = paths.data_dir.join("session.json.mine");
+        std::fs::write(&mine, b"mine").unwrap();
+        let leave = || {
+            for half in halves {
+                std::fs::write(paths.data_dir.join(half), b"half").unwrap();
+            }
+        };
+        let left = || {
+            let mut halves = halves.iter().map(|half| paths.data_dir.join(half));
+            halves.any(|half| half.exists())
+        };
+
+        leave();
+        let active = commit_fresh_session(&paths, logged_in("DEV1").await, &options, &keyring)
+            .await
+            .unwrap();
+        assert!(!left(), "a login leaves them");
+
+        leave();
+        save_tokens(&paths, &active.client, &active.passphrase, false, None, ())
+            .await
+            .unwrap();
+        assert!(!left(), "saving renewed tokens leaves them");
+
+        leave();
+        end(&paths, active).await;
+        clear_with(&paths, None, &keyring).await;
+        assert!(!left(), "a logout leaves them");
+        assert_eq!(std::fs::read(&mine).unwrap(), b"mine");
         let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
     }
 
