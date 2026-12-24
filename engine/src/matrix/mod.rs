@@ -78,7 +78,9 @@ use stores::measure_stores;
 
 pub use access::{AllowLock, RoomAllow, RoomGuestAccess};
 #[cfg(test)]
-pub use access::{AllowedSpace, KnownRules};
+pub use access::AllowedSpace;
+#[cfg(any(test, feature = "fuzzing"))]
+pub use access::KnownRules;
 #[cfg(not(target_family = "wasm"))]
 pub use agent::{
     AgentCmd, AgentEvent, FileToSend, Found, HeldFile, MAX_WATCHED as AGENT_MAX_WATCHED,
@@ -109,7 +111,7 @@ pub use devices::{
 #[cfg(test)]
 pub use directory::PreviewJoinRule;
 pub use directory::{DirectoryPage, PreviewMembership, PublicRoom, RoomPreview};
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzzing"))]
 pub use emotes::EmotePack;
 pub(crate) use emotes::clean_shortcode;
 pub use emotes::{CustomEmoji, EmoteCatalog, MAX_SHORTCODE_LEN, StickerItem, is_valid_mxc};
@@ -123,7 +125,7 @@ pub use recovery::{RecoveryKey, RecoveryOutcome};
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use keyring::KeyringError;
 pub use keywords::{KeywordsCmd, KeywordsEvent, MAX_KEYWORDS, shown_keywords};
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzzing"))]
 pub use manage::RoomSettingsPower;
 pub use manage::{
     Change, ManageCmd, ManageEvent, MemberRole, NotifyLevel, RoomDetails, RoomHistory,
@@ -2208,8 +2210,8 @@ pub struct MatrixHandle {
 }
 
 impl MatrixHandle {
-    /// A handle whose commands can be inspected, for tests.
-    #[cfg(test)]
+    /// A handle whose commands can be inspected, for tests and the fuzzers.
+    #[cfg(any(test, feature = "fuzzing"))]
     pub fn for_test() -> (Self, UnboundedReceiver<MatrixCmd>) {
         let (commands, receiver) = unbounded_channel();
         (

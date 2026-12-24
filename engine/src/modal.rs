@@ -793,7 +793,7 @@ impl EmojiPicker {
         Self::build(react_to, recent.to_vec(), custom, custom_targets, skin_tone)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fuzzing"))]
     pub fn for_reaction(index: usize, message_id: String) -> Self {
         Self::open(
             Some((index, message_id)),

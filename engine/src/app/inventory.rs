@@ -9,6 +9,20 @@
 //!    tap leaves that state too except on Login, Recovery, Verify and busy
 //!    UserInfo/OwnProfile (where a stray tap does nothing); and at 40 columns the
 //!    footer's `Esc` part is drawn and tappable, with nothing on the border cut.
+//!
+//! The windows of its table are also where the runs of `app::random` start, in the tests
+//! and in the fuzzer (the `fuzzing` feature), which has no use for the rest.
+
+#![cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        unused_imports,
+        clippy::unwrap_used,
+        clippy::expect_used,
+        reason = "the tables of the tests, of which the fuzzer takes the windows"
+    )
+)]
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -423,7 +437,7 @@ fn changed_people() -> Vec<crate::identity::ChangedPerson> {
 
 /// Exhaustive modal variant name so any new `Modal` variant fails to compile here until
 /// the fixture table below covers it.
-fn modal_variant(modal: &Modal) -> &'static str {
+pub(super) fn modal_variant(modal: &Modal) -> &'static str {
     match modal {
         Modal::Login(_) => "Login",
         Modal::Recovery(_) => "Recovery",
@@ -463,7 +477,7 @@ fn modal_variant(modal: &Modal) -> &'static str {
 }
 
 /// Captures the observable popup state, including sub-states that `Debug` omits or redacts.
-fn popup_state(app: &App) -> String {
+pub(super) fn popup_state(app: &App) -> String {
     let detail = match &app.modal {
         None => "None".to_owned(),
         Some(modal) => {
@@ -574,9 +588,9 @@ fn popup_state(app: &App) -> String {
     )
 }
 
-struct Fixture {
-    name: &'static str,
-    setup: fn(&mut App),
+pub(super) struct Fixture {
+    pub(super) name: &'static str,
+    pub(super) setup: fn(&mut App),
     /// True when the drawn popup has a `HitId::PopupEscape` footer target naming `Esc`.
     has_esc_footer: bool,
     /// True when a stray tap on the backdrop must leave the state unchanged.
@@ -629,7 +643,7 @@ fn by_code(app: &mut App, step: crate::qr_login::Step) {
     app.modal = Some(Modal::Login(form));
 }
 
-fn fixtures() -> Vec<Fixture> {
+pub(super) fn fixtures() -> Vec<Fixture> {
     vec![
         // Login: idle (no Esc footer; Esc and backdrop do nothing) and busy (Esc cancels,
         // footer Esc cancels, backdrop does nothing).
@@ -2345,7 +2359,7 @@ fn populated_room_info() -> InfoPopup {
 /// Extra populated / subview fixtures beyond `fixtures()` so narrow-phone and
 /// border/overlap checks exercise real member rows, aliases, settings subviews,
 /// populated sessions, emoji verification, and login/new sub-stages.
-fn extra_sweep_fixtures() -> Vec<Fixture> {
+pub(super) fn extra_sweep_fixtures() -> Vec<Fixture> {
     use crate::manage::SpaceChoice;
     use crate::matrix::{RoomJoinRule, SasEmoji, Session, SessionList, SessionTrust};
     vec![
@@ -2718,7 +2732,7 @@ fn extra_sweep_fixtures() -> Vec<Fixture> {
     ]
 }
 
-fn is_bordered_popup(term: &Terminal<TestBackend>, rect: ratatui::layout::Rect) -> bool {
+pub(super) fn is_bordered_popup(term: &Terminal<TestBackend>, rect: ratatui::layout::Rect) -> bool {
     if rect.width < 2 || rect.height < 2 {
         return false;
     }
@@ -2807,7 +2821,7 @@ fn is_allowed_parent_child_hit(
     }
 }
 
-fn popup_hits_slice(
+pub(super) fn popup_hits_slice(
     entries: &[(ratatui::layout::Rect, HitId)],
     w: u16,
     h: u16,
@@ -2832,6 +2846,7 @@ fn popup_hits_slice(
     &entries[..end]
 }
 
+#[cfg(test)]
 fn sweep_popup_geometry_issues(
     fixture: &Fixture,
     platform: Platform,

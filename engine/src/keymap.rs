@@ -2029,7 +2029,7 @@ impl Editor {
         Self::new_on(keymap, Platform::Terminal)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fuzzing"))]
     pub fn new_on(keymap: &Keymap, platform: Platform) -> Self {
         Self::new_with_voice(keymap, platform, false)
     }

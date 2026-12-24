@@ -56,6 +56,8 @@ pub const TARGETS: &[(&str, Check)] = &[
     ("animation", animation),
     #[cfg(not(target_family = "wasm"))]
     ("osc11", osc11),
+    #[cfg(not(target_family = "wasm"))]
+    ("app_events", app_events),
 ];
 
 /// The widths every message is wrapped to: the narrowest rows there are, and usual ones.
@@ -1524,6 +1526,15 @@ pub fn osc11(data: &[u8]) {
     use crate::shell::terminal::termquery;
     let _ = termquery::parse_osc11_payload(data);
     let _ = termquery::parse(data);
+}
+
+// ----- the app ----------------------------------------------------------------------------
+
+/// Keys, clicks, window sizes, waits and news from the worker for the demo app, and what
+/// its windows keep to after each of them (`crate::app::random` has the rules).
+#[cfg(not(target_family = "wasm"))]
+pub fn app_events(data: &[u8]) {
+    crate::app::random::check(data);
 }
 
 #[cfg(test)]

@@ -21,7 +21,7 @@ mod gallery;
 pub mod global_search;
 pub(crate) mod grant;
 mod identity;
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzzing"))]
 mod inventory;
 mod keybinds;
 mod keywords;
@@ -42,6 +42,8 @@ mod poll;
 mod previews;
 mod push;
 mod qr_login;
+#[cfg(all(any(test, feature = "fuzzing"), not(target_family = "wasm")))]
+pub(crate) mod random;
 mod recovery;
 mod replaced;
 mod rooms;
