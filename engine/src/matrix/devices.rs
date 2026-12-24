@@ -1317,8 +1317,8 @@ async fn sign_out(
             "This is the session you are using. Use Log out for it.".to_owned(),
         );
     }
-    // An account that logged in through its authentication service has no password
-    // the homeserver would know; sessions are ended on that service's pages.
+    // The password of an account that logged in through its authentication service is typed
+    // on that service's own pages and nowhere else; sessions are ended there, too.
     if matches!(client.auth_api(), Some(AuthApi::OAuth(_))) {
         return SignOutOutcome::Web {
             url: web_page(client, &device).await,
