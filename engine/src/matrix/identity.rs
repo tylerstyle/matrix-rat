@@ -1,10 +1,10 @@
 //! People whose encryption identity changed: the open room's list of them, and the
 //! answers to it (accept a new identity, withdraw a verification).
 //!
-//! matrix-sdk keeps, for everyone it has met, the identity it saw first ("pinned") or
-//! the one the user verified. When the server hands out another, the SDK tells each room
-//! that watches ([`Room::subscribe_to_identity_status_changes`]). Nothing is held back
-//! meanwhile: matrix-sdk 0.20 shares room keys with all of a person's sessions.
+//! matrix-sdk keeps, for everyone it has met, the identity it saw first or the user accepted
+//! ("pinned"), and whether they were ever verified. When the server hands out another, the
+//! SDK tells each room that watches ([`Room::subscribe_to_identity_status_changes`]). Nothing
+//! is held back meanwhile: matrix-sdk 0.20 shares room keys with all of a person's sessions.
 //!
 //! The worker owns every SDK object here. The UI sees plain data: for the room it asks
 //! about, the people with a changed identity (the graver changes first, at most
@@ -15,19 +15,22 @@
 //! A person counts as verified through the user's own identity. When that is replaced,
 //! nobody is verified any more, and the SDK calls it a violation for each of them as if
 //! theirs had changed. It is told apart here ([`Warning::Lapsed`]): their identity is still
-//! the one this device saw first.
+//! the pinned one. For that, an identity that is verified gets pinned ([`keep_verified`]),
+//! which the SDK leaves out.
 
 use std::collections::BTreeMap;
-use std::future::pending;
+use std::future::{pending, ready};
 use std::pin::pin;
 
 use futures::StreamExt;
 use matrix_sdk::encryption::identities::IdentityUpdates;
 use matrix_sdk::ruma::{OwnedUserId, RoomId, UserId};
-use matrix_sdk::{Client, Room, RoomState};
+use matrix_sdk::{Client, Room, RoomMemberships, RoomState};
+use matrix_sdk_base::crypto::types::MasterPubkey;
 use matrix_sdk_base::crypto::{
-    IdentityState, IdentityStatusChange, RoomIdentityProvider, UserIdentity,
+    IdentityState, IdentityStatusChange, OtherUserIdentity, RoomIdentityProvider, UserIdentity,
 };
+use serde::Deserialize;
 
 use super::MatrixEvent;
 use crate::identity::{ChangedPerson, LIST_MAX, Warning};
@@ -279,10 +282,10 @@ async fn watch(client: Client, events: crate::matrix::MatrixEventTx, id: u64, ro
     // it waits for anything (the SDK works it out when it is made). Taken before the
     // first list goes out, that list is the room as it is, not "nobody" for a moment.
     if let Some(Some(first)) = crate::wakers::next_now(stream.as_mut()).await {
-        apply(&mut warned, first);
-        let all = warned.keys().cloned().collect();
-        weigh(&room, &mut warned, all).await;
+        take_in(&room, &mut warned, first).await;
     }
+    // Who is verified already is in no item of the stream.
+    let mut members = members(&room).await;
     loop {
         let (people, total) = listed(&room, &warned).await;
         if !send(people, total) {
@@ -291,13 +294,14 @@ async fn watch(client: Client, events: crate::matrix::MatrixEventTx, id: u64, ro
         // Until something is new for the list.
         loop {
             tokio::select! {
+                // In this order: what is new comes before the look at the members, each of
+                // whom can make something new.
+                biased;
                 changes = stream.next() => {
                     let Some(changes) = changes else {
                         return;
                     };
-                    let changed = changes.iter().map(|change| change.user_id.clone()).collect();
-                    apply(&mut warned, changes);
-                    weigh(&room, &mut warned, changed).await;
+                    take_in(&room, &mut warned, changes).await;
                     break;
                 }
                 updates = async {
@@ -310,14 +314,52 @@ async fn watch(client: Client, events: crate::matrix::MatrixEventTx, id: u64, ro
                         identities = None;
                         continue;
                     };
+                    for user_id in verified(&updates, own.as_deref()) {
+                        keep_verified_in(&room, &user_id).await;
+                    }
+                    // With the user's own identity, who counts as verified changes for
+                    // everybody, and the stream does not say so of anybody: a new one
+                    // begins with the room as it is now.
+                    if own.as_deref().is_some_and(|own| holds(&updates, own))
+                        && let Ok(anew) = room.subscribe_to_identity_status_changes().await
+                    {
+                        stream.set(anew);
+                        warned.clear();
+                        if let Some(Some(first)) = crate::wakers::next_now(stream.as_mut()).await {
+                            take_in(&room, &mut warned, first).await;
+                        }
+                        members = self::members(&room).await;
+                        break;
+                    }
                     let touched = touched(&warned, &updates, own.as_deref());
                     if weigh(&room, &mut warned, touched).await {
                         break;
                     }
                 }
+                () = ready(()), if !members.is_empty() => {
+                    if let Some(user_id) = members.pop() {
+                        keep_verified_in(&room, &user_id).await;
+                    }
+                }
             }
         }
     }
+}
+
+/// The other members of the room, at most [`WARNED_MAX`].
+async fn members(room: &Room) -> Vec<OwnedUserId> {
+    let who = RoomMemberships::JOIN | RoomMemberships::INVITE;
+    let client = room.client();
+    let members = client.state_store().get_user_ids(room.room_id(), who).await;
+    let mut members = members.unwrap_or_default();
+    members.retain(|user_id| user_id != room.own_user_id());
+    members.truncate(WARNED_MAX);
+    members
+}
+
+/// Whether `updates` hold something new about `user_id`.
+fn holds(updates: &IdentityUpdates, user_id: &UserId) -> bool {
+    updates.new.contains_key(user_id) || updates.changed.contains_key(user_id)
 }
 
 /// Whose warning may have become another one with `updates`: everybody's, if the user's own
@@ -327,15 +369,39 @@ fn touched(
     updates: &IdentityUpdates,
     own: Option<&UserId>,
 ) -> Vec<OwnedUserId> {
-    let new = |user_id: &UserId| {
-        updates.new.contains_key(user_id) || updates.changed.contains_key(user_id)
-    };
-    let all = own.is_some_and(new);
+    let all = own.is_some_and(|own| holds(updates, own));
     warned
         .keys()
-        .filter(|user_id| all || new(user_id))
+        .filter(|user_id| all || holds(updates, user_id))
         .cloned()
         .collect()
+}
+
+/// The other people in `updates` who are verified.
+fn verified(updates: &IdentityUpdates, own: Option<&UserId>) -> Vec<OwnedUserId> {
+    let of_both = updates.new.iter().chain(&updates.changed);
+    of_both
+        .filter(|(user_id, identity)| Some(&***user_id) != own && identity.is_verified())
+        .map(|(user_id, _)| user_id.clone())
+        .collect()
+}
+
+/// Takes `changes` in as the SDK says them, and looks closer at the people they are about.
+async fn take_in(
+    room: &Room,
+    warned: &mut BTreeMap<OwnedUserId, Warning>,
+    changes: Vec<IdentityStatusChange>,
+) {
+    let mut about = Vec::new();
+    for change in &changes {
+        if change.changed_to == IdentityState::Verified {
+            keep_verified_in(room, &change.user_id).await;
+        } else {
+            about.push(change.user_id.clone());
+        }
+    }
+    apply(warned, changes);
+    weigh(room, warned, about).await;
 }
 
 /// Looks at the identities of those of `people` who have a warning, for which kind it is
@@ -369,10 +435,10 @@ async fn weigh(
 }
 
 /// What there is to say about a person: `violation`, they were verified and are not now;
-/// `unapproved`, their identity is not the one this device saw first (or accepted). Were
-/// they verified, and theirs is still that one, it is the user's own identity that changed.
-/// (Somebody whose identity changed and was verified after that has an unapproved one, too,
-/// once the verification does not count any more: then the graver of the two is said.)
+/// `unapproved`, their identity is not the pinned one. Were they verified, and theirs is still
+/// that one, it is most likely the user's own identity that changed. (Not for sure: somebody
+/// who was verified while matrix-rat did not look, and that with another identity than the
+/// first, has that first one pinned until they are seen once, see [`keep_verified`].)
 fn kind(violation: bool, unapproved: bool) -> Option<Warning> {
     match (violation, unapproved) {
         (true, true) => Some(Warning::VerifiedChanged),
@@ -380,6 +446,36 @@ fn kind(violation: bool, unapproved: bool) -> Option<Warning> {
         (false, true) => Some(Warning::Changed),
         (false, false) => None,
     }
+}
+
+/// Pins the identity of somebody who is verified, as if the user had accepted it: it is what
+/// a change is measured by from then on ([`kind`]). The SDK keeps the one it saw first or that
+/// was accepted last, also when another one is verified. Written only where it is not pinned
+/// yet: everybody who watches identities hears of each write.
+async fn keep_verified(identity: &OtherUserIdentity) {
+    if !identity.is_verified() || pinned(identity) != Some(false) {
+        return;
+    }
+    if let Err(err) = identity.pin_current_master_key().await {
+        tracing::warn!(why = %crate::logsafe::kind(&err), "could not keep a verified identity");
+    }
+}
+
+/// The same for `user_id`, as `room` knows them.
+async fn keep_verified_in(room: &Room, user_id: &UserId) {
+    if let Some(UserIdentity::Other(identity)) =
+        RoomIdentityProvider::user_identity(room, user_id).await
+    {
+        keep_verified(&identity).await;
+    }
+}
+
+/// Whether this identity is the pinned one. The SDK answers that only for somebody who is not
+/// verified, but it is in what it writes to its store of anybody. `None` if it is not there.
+fn pinned(identity: &OtherUserIdentity) -> Option<bool> {
+    let stored = serde_json::to_value(&**identity).ok()?;
+    let pinned = MasterPubkey::deserialize(stored.get("pinned_master_key")?).ok()?;
+    Some(pinned.get_first_key() == identity.master_key().get_first_key())
 }
 
 /// Takes in what the SDK says changed: a person with a warning is kept (with the
@@ -450,7 +546,13 @@ async fn resolve(client: &Client, user_id: &str, warning: Warning) -> Result<(),
             return Err(NOT_SAVED.to_owned());
         }
     };
-    let result = match step(warning, identity.has_verification_violation()) {
+    // Where no room tells what is pinned, the graver kind: as their details say it.
+    let unapproved = match seen(client, &user_id).await {
+        Some(seen) => seen.identity_needs_user_approval(),
+        None => true,
+    };
+    let now = kind(identity.has_verification_violation(), unapproved);
+    let result = match step(warning, now) {
         // Pinning the identity there is now: the one the user was told about.
         Step::Pin => identity.pin().await,
         Step::Withdraw if super::verify::own_identity_replaced(client).await => {
@@ -479,28 +581,47 @@ enum Step {
     Refuse,
 }
 
-/// What to do for `warning`, asked for, now that the identity has a verification
-/// violation or not. Accepting is refused where the person had been verified: the
-/// SDK's `pin` leaves the verification violation standing, and the user would see
-/// the warning go while it is still true.
-fn step(warning: Warning, verification_violation: bool) -> Step {
-    match (warning, verification_violation) {
-        (Warning::Changed, false) => Step::Pin,
-        (Warning::Changed, true) => Step::Refuse,
-        (Warning::VerifiedChanged | Warning::Lapsed, true) => Step::Withdraw,
-        (Warning::VerifiedChanged | Warning::Lapsed, false) => Step::Nothing,
+/// What to do for `warning`, which the user answered, where `now` is the one there is.
+/// Accepting is refused where the person had been verified: the SDK's `pin` leaves the
+/// verification violation standing, and the user would see the warning go while it is still
+/// true. So is the withdrawal of a verification that was said to have lapsed, where the
+/// person's identity changed by now: the user has not been told that.
+fn step(warning: Warning, now: Option<Warning>) -> Step {
+    use Warning as W;
+    match (warning, now) {
+        (W::Changed, None | Some(W::Changed)) => Step::Pin,
+        (W::Changed, Some(W::VerifiedChanged | W::Lapsed)) => Step::Refuse,
+        (W::Lapsed, Some(W::VerifiedChanged)) => Step::Refuse,
+        (W::Lapsed, Some(W::Lapsed)) => Step::Withdraw,
+        (W::VerifiedChanged, Some(W::VerifiedChanged | W::Lapsed)) => Step::Withdraw,
+        (W::VerifiedChanged | W::Lapsed, None | Some(W::Changed)) => Step::Nothing,
+    }
+}
+
+/// The person's identity as a room hands it out, for anyone, member or not: so any room will
+/// do. It says whether the identity changed since it was pinned, which the SDK's own
+/// `UserIdentity` does not. `None` without a room, or if it cannot be read.
+async fn seen(client: &Client, user_id: &UserId) -> Option<OtherUserIdentity> {
+    let room = client.rooms().into_iter().next()?;
+    match RoomIdentityProvider::user_identity(&room, user_id).await? {
+        UserIdentity::Other(identity) => Some(identity),
+        UserIdentity::Own(_) => None,
     }
 }
 
 /// Whether the person's identity changed since it was first seen, and was not
-/// accepted or verified since: the mark in their details. The SDK's own `UserIdentity`
-/// does not say; the identity a room hands out for anyone (member or not) does, so any
-/// room will do. `None` without a room, or if it cannot be read.
+/// accepted or verified since: the mark in their details. `None` if no room says.
+/// Somebody who is verified has theirs pinned on the way ([`keep_verified`]).
 pub(super) async fn changed_unaccepted(client: &Client, user_id: &UserId) -> Option<bool> {
-    let room = client.rooms().into_iter().next()?;
-    match RoomIdentityProvider::user_identity(&room, user_id).await? {
-        UserIdentity::Other(identity) => Some(identity.identity_needs_user_approval()),
-        UserIdentity::Own(_) => None,
+    let identity = seen(client, user_id).await?;
+    keep_verified(&identity).await;
+    Some(identity.identity_needs_user_approval())
+}
+
+/// The person was verified just now, here: that is the identity a change is measured by.
+pub(super) async fn verified_here(client: &Client, user_id: &UserId) {
+    if let Some(identity) = seen(client, user_id).await {
+        keep_verified(&identity).await;
     }
 }
 
@@ -547,15 +668,27 @@ mod tests {
 
     #[test]
     fn an_acceptance_is_refused_for_someone_whose_verified_identity_changed() {
-        assert_eq!(step(Warning::Changed, false), Step::Pin);
+        let changed = Some(Warning::Changed);
+        let verified_changed = Some(Warning::VerifiedChanged);
+        let lapsed = Some(Warning::Lapsed);
+        assert_eq!(step(Warning::Changed, changed), Step::Pin);
         // They were verified meanwhile and changed again: pinning would leave the
         // violation, and the warning would go while it still stands.
-        assert_eq!(step(Warning::Changed, true), Step::Refuse);
-        assert_eq!(step(Warning::Lapsed, true), Step::Withdraw);
-        assert_eq!(step(Warning::Lapsed, false), Step::Nothing);
-        assert_eq!(step(Warning::VerifiedChanged, true), Step::Withdraw);
+        assert_eq!(step(Warning::Changed, verified_changed), Step::Refuse);
+        assert_eq!(step(Warning::Changed, lapsed), Step::Refuse);
+        assert_eq!(step(Warning::Lapsed, lapsed), Step::Withdraw);
+        // Theirs changed after the user was told that only the verification lapsed.
+        assert_eq!(step(Warning::Lapsed, verified_changed), Step::Refuse);
+        assert_eq!(
+            step(Warning::VerifiedChanged, verified_changed),
+            Step::Withdraw
+        );
+        assert_eq!(step(Warning::VerifiedChanged, lapsed), Step::Withdraw);
         // Withdrawn, or verified again, elsewhere: nothing left to do.
-        assert_eq!(step(Warning::VerifiedChanged, false), Step::Nothing);
+        for now in [None, changed] {
+            assert_eq!(step(Warning::VerifiedChanged, now), Step::Nothing);
+            assert_eq!(step(Warning::Lapsed, now), Step::Nothing);
+        }
     }
 
     #[test]

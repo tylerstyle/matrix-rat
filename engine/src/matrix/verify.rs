@@ -2000,6 +2000,7 @@ impl Flow {
         }
         self.show(VerifyStage::Saving);
         let stage = if signature_arrived(client, user, &self.hurry).await {
+            super::identity::verified_here(client, user).await;
             VerifyStage::Done
         } else {
             tracing::warn!("the signature of a verification did not reach the server in time");

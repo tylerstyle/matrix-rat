@@ -480,10 +480,13 @@ verify them again. The decision is about the person, so it counts in every room 
 The palette (`Ctrl-P`) offers the same while a room warns.
 
 **When your own encryption identity was replaced** (most often because you reset it with
-another app), the people you had verified are not verified any more, though nothing about them
-changed. For them the room says `"⚠ Bob: your verification no longer counts"` with `" Details "`,
-and the status line says `"⚠ your identity was replaced — details"`. Verify this device again
-first, then the people. **Withdraw verification** waits until this device is verified again.
+another app), the people you had verified are not verified any more, though it is not them who
+changed anything. For them the room says `"⚠ Bob: your verification no longer counts"` with
+`" Details "`, and the status line says `"⚠ your identity was replaced — details"`. Verify this
+device again first, then the people. **Withdraw verification** waits until this device is
+verified again. If somebody's identity did change meanwhile, the room says that instead. (To
+tell the two apart, matrix-rat has to have seen them verified once, in an open room or in their
+details.)
 
 **Sessions and keys** live in the settings (`F2`) and the command palette (`Ctrl-P`):
 

@@ -35,7 +35,7 @@ use super::{
 };
 use crate::identity::Warning;
 use crate::matrix::crypto_handle::tests::{
-    FLOW, Side, Two, client_at, ours_at, room, them, up_to_the_emoji_with,
+    FLOW, Side, Two, client_at, ours_at, room, them, them_on, up_to_the_emoji_with,
 };
 use crate::matrix::identity::{
     Identities, IdentityCmd, IdentityEvent, OWN_REPLACED, Watch as IdentityWatch,
@@ -495,11 +495,12 @@ impl Pair {
         &self,
         people: &mut Identities,
         warnings: &mut MatrixEventRx,
+        warning: Warning,
     ) -> Result<(), String> {
         people.handle(IdentityCmd::Resolve {
             request: 1,
             user_id: room_with().1.to_string(),
-            warning: Warning::Lapsed,
+            warning,
         });
         let answer = async {
             loop {
@@ -773,6 +774,14 @@ async fn a_replaced_identity_is_said_until_this_device_is_verified_again() {
     pair.verifier.abandon().await;
 }
 
+/// The room with the other person is the open one.
+fn watch() -> IdentityCmd {
+    IdentityCmd::Watch(Some(IdentityWatch {
+        id: 1,
+        room_id: room().to_string(),
+    }))
+}
+
 /// Someone we had verified is not verified any more once our own identity is replaced. That
 /// is not said to be a change of theirs, until theirs changes, too.
 #[tokio::test(flavor = "multi_thread")]
@@ -787,23 +796,18 @@ async fn people_are_told_apart_from_our_own_replaced_identity() {
 
     let (tx, mut warnings) = crate::matrix::matrix_event_channel();
     let mut people = Identities::new(pair.client.clone(), tx);
-    let watch = |id| {
-        IdentityCmd::Watch(Some(IdentityWatch {
-            id,
-            room_id: room().to_string(),
-        }))
-    };
-    people.handle(watch(1));
+    people.handle(watch());
     pair.warned(&mut warnings, None).await;
 
     makes_the_identity(&pair.third, &pair.home).await;
     pair.until_own(false).await;
     assert_eq!(status().await, UserVerifyStatus::Lapsed);
-    // As when the room is opened again.
-    people.handle(watch(2));
+    // The room is open all the time.
     pair.warned(&mut warnings, Some(Warning::Lapsed)).await;
     // To withdraw it would be for good, and says nothing about them.
-    let refused = pair.withdraws(&mut people, &mut warnings).await;
+    let refused = pair
+        .withdraws(&mut people, &mut warnings, Warning::Lapsed)
+        .await;
     assert_eq!(refused, Err(OWN_REPLACED.to_owned()));
     assert_eq!(status().await, UserVerifyStatus::Lapsed);
 
@@ -828,7 +832,15 @@ async fn people_are_told_apart_from_our_own_replaced_identity() {
     assert_eq!(status().await, UserVerifyStatus::Violation);
     pair.warned(&mut warnings, Some(Warning::VerifiedChanged))
         .await;
-    let withdrawn = pair.withdraws(&mut people, &mut warnings).await;
+    // Whoever was told before that only the verification lapsed is told this first.
+    let refused = pair
+        .withdraws(&mut people, &mut warnings, Warning::Lapsed)
+        .await;
+    assert!(refused.is_err());
+    assert_eq!(status().await, UserVerifyStatus::Violation);
+    let withdrawn = pair
+        .withdraws(&mut people, &mut warnings, Warning::VerifiedChanged)
+        .await;
     assert_eq!(withdrawn, Ok(()));
     pair.warned(&mut warnings, None).await;
     people.stop();
@@ -945,6 +957,89 @@ async fn a_recovery_key_without_the_main_key_does_not_verify_this_device() {
     }
 }
 
+/// What was looked at once the other person was verified, before anything changed again.
+#[derive(Debug, Clone, Copy)]
+enum Looked {
+    TheirDetails,
+    /// The room was open as they were verified.
+    RoomMeanwhile,
+    /// It was opened after that.
+    RoomLater,
+}
+
+/// This device saw them with the identity `first`, and then with another one, which was
+/// verified, and looked at as `looked` says.
+async fn verified_with_another_identity(
+    looked: Looked,
+) -> (Pair, Identities, MatrixEventRx, Value) {
+    let mut pair = Pair::new(OURS).await;
+    let (tx, mut warnings) = crate::matrix::matrix_event_channel();
+    let mut people = Identities::new(pair.client.clone(), tx);
+    let first = them().await.published();
+    pair.knows_them(first.clone()).await;
+    pair.home.lock().unwrap().them = them().await.published();
+    let identity = pair.they_are_looked_up().await;
+    if matches!(looked, Looked::RoomMeanwhile) {
+        people.handle(watch());
+        pair.warned(&mut warnings, Some(Warning::Changed)).await;
+    }
+    identity.verify().await.unwrap();
+    assert!(pair.they_are_looked_up().await.is_verified());
+    match looked {
+        Looked::TheirDetails => {
+            let status = lookup_verify_status(&pair.client, room_with().1).await;
+            assert_eq!(status, UserVerifyStatus::Verified);
+        }
+        Looked::RoomMeanwhile => pair.warned(&mut warnings, None).await,
+        Looked::RoomLater => {
+            people.handle(watch());
+            pair.warned(&mut warnings, None).await;
+        }
+    }
+    (pair, people, warnings, first)
+}
+
+const LOOKS: [Looked; 3] = [
+    Looked::TheirDetails,
+    Looked::RoomMeanwhile,
+    Looked::RoomLater,
+];
+
+/// What was verified is what a change is measured by, not what this device saw first: they are
+/// back at that one, and it is a change.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_person_back_at_an_identity_from_before_the_verification_has_changed_it() {
+    for looked in LOOKS {
+        let (mut pair, mut people, mut warnings, first) =
+            verified_with_another_identity(looked).await;
+        pair.home.lock().unwrap().them = first;
+        assert!(!pair.they_are_looked_up().await.is_verified());
+        let status = lookup_verify_status(&pair.client, room_with().1).await;
+        assert_eq!(status, UserVerifyStatus::Violation, "{looked:?}");
+        people.handle(watch());
+        pair.warned(&mut warnings, Some(Warning::VerifiedChanged))
+            .await;
+        people.stop();
+        pair.verifier.abandon().await;
+    }
+}
+
+/// And nothing is said of a change of theirs when only our own identity is replaced.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_person_verified_after_a_change_of_theirs_has_not_changed_with_our_own_identity() {
+    for looked in LOOKS {
+        let (mut pair, mut people, mut warnings, _) = verified_with_another_identity(looked).await;
+        makes_the_identity(&pair.third, &pair.home).await;
+        pair.until_own(false).await;
+        let status = lookup_verify_status(&pair.client, room_with().1).await;
+        assert_eq!(status, UserVerifyStatus::Lapsed, "{looked:?}");
+        people.handle(watch());
+        pair.warned(&mut warnings, Some(Warning::Lapsed)).await;
+        people.stop();
+        pair.verifier.abandon().await;
+    }
+}
+
 /// `theirs` and our verified device, up to the emoji, with a server that has the keys of
 /// both, after this device saw them with the keys `before`.
 async fn meets_at_the_server(
@@ -1006,6 +1101,24 @@ async fn ends_with_them(two: &Two) -> VerifyStage {
     let end = tokio::time::timeout(Duration::from_secs(40), end).await;
     verifier.abandon().await;
     end.expect("no end")
+}
+
+/// The comparison itself settles what they are compared with from then on.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_identity_that_was_compared_is_the_one_a_change_is_measured_by() {
+    let before = them_on("EARLIER").await;
+    let first = before.published();
+    let (two, home, _server) = meets_at_the_server(them().await, Some(before)).await;
+    assert_eq!(ends_with_them(&two).await, VerifyStage::Done);
+    home.lock().unwrap().them = first;
+    let them = two.theirs.user;
+    let keys = two.client.encryption();
+    let back = keys.request_user_identity(them).await.unwrap().unwrap();
+    assert!(!back.is_verified());
+    assert_eq!(
+        lookup_verify_status(&two.client, them).await,
+        UserVerifyStatus::Violation
+    );
 }
 
 /// Their device does not know their identity for sure, so it says nothing about it: what is in

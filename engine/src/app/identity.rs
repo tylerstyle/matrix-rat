@@ -104,7 +104,12 @@ impl App {
                     popup.error = None;
                     popup.notice = Some(note);
                 }
-                Err(_) => popup.error = Some(note),
+                Err(_) => {
+                    popup.error = Some(note);
+                    // What they were asked about may not be what there is by now.
+                    let (user_id, room_id) = (popup.user_id.clone(), popup.room_id.clone());
+                    self.ask_user_info_again(user_id, room_id);
+                }
             }
             return;
         }
@@ -834,6 +839,9 @@ mod tests {
         click(&mut app, HitId::Do(Action::IdentityChanges));
         let shown = screen(&mut app, 100, 30);
         assert!(shown.contains("(verify again)"), "{shown}");
+        // What is likely, and nothing for sure about hers.
+        assert!(shown.contains("likely because your own"), "{shown}");
+        assert!(!shown.contains("Theirs"), "{shown}");
         assert!(
             !shown.contains("Withdraw") && !shown.contains("Accept"),
             "{shown}"
@@ -880,6 +888,117 @@ mod tests {
         assert_eq!(reason(&app), None);
         app.activate_user_info_row(withdraw);
         assert_eq!(identity_commands(&mut commands).len(), 1);
+    }
+
+    /// What was withdrawn is what the details spoke of. If the person's identity changed while
+    /// they were open, the worker refuses, and they say what it is now.
+    #[test]
+    fn a_lapsed_verification_is_withdrawn_as_that() {
+        let (mut app, mut commands) = connected();
+        details_of(&mut app, CAROL, "Carol", UserVerifyStatus::Lapsed);
+        app.activate_user_info_row(UserInfoRow::Action(UserAction::WithdrawVerification));
+        let request = match identity_commands(&mut commands).as_slice() {
+            [
+                IdentityCmd::Resolve {
+                    request, warning, ..
+                },
+            ] => {
+                assert_eq!(*warning, Warning::Lapsed);
+                *request
+            }
+            other => panic!("{other:?}"),
+        };
+        app.on_matrix(MatrixEvent::Identity(IdentityEvent::Resolved {
+            request,
+            result: Err("Their verified identity changed.".into()),
+        }));
+        let mut asked = None;
+        while let Ok(command) = commands.try_recv() {
+            if let MatrixCmd::FetchUserProfile { request, .. } = command {
+                asked = Some(request);
+            }
+        }
+        app.on_matrix(MatrixEvent::UserProfile {
+            request: asked.expect("the details are asked for again"),
+            result: Ok(Box::new(crate::matrix::UserProfile {
+                user_id: CAROL.into(),
+                verify: UserVerifyStatus::Violation,
+                ..Default::default()
+            })),
+        });
+        let shown = screen(&mut app, 100, 30);
+        assert!(
+            shown.contains("verified identity changed — verify"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("Their verified identity changed."),
+            "{shown}"
+        );
+        app.activate_user_info_row(UserInfoRow::Action(UserAction::WithdrawVerification));
+        assert!(matches!(
+            identity_commands(&mut commands).as_slice(),
+            [IdentityCmd::Resolve {
+                warning: Warning::VerifiedChanged,
+                ..
+            }]
+        ));
+    }
+
+    /// There is one line for it, and it begins with what to do.
+    #[test]
+    fn the_reason_for_a_greyed_action_fits_its_line() {
+        use crate::matrix::{DeviceTrust, Identity, Security};
+        let bad = Security {
+            identity: Identity::Present,
+            device: DeviceTrust::Unverified,
+            other_devices: true,
+            ..Default::default()
+        };
+        let cases = [
+            (bad, UserAction::Verify, "Verify this device first"),
+            (
+                Security {
+                    device: DeviceTrust::Verified,
+                    ..bad
+                },
+                UserAction::Verify,
+                "Get your signing keys first",
+            ),
+            (
+                Security {
+                    identity: Identity::Missing,
+                    ..bad
+                },
+                UserAction::Verify,
+                "Set up encryption first",
+            ),
+            (
+                Security {
+                    replaced: true,
+                    ..bad
+                },
+                UserAction::WithdrawVerification,
+                "Verify this device first",
+            ),
+        ];
+        for (security, action, what) in cases {
+            let (mut app, _commands) = connected();
+            app.on_matrix(MatrixEvent::Security(security));
+            details_of(&mut app, CAROL, "Carol", UserVerifyStatus::Lapsed);
+            let ctx = app.user_info_ctx(CAROL);
+            let Some(Modal::UserInfo(popup)) = &mut app.modal else {
+                panic!("no details");
+            };
+            let row = UserInfoRow::Action(action);
+            let index = popup.rows(&ctx).iter().position(|there| *there == row);
+            popup.select(index.expect("the row"), &ctx);
+            let shown = screen(&mut app, 80, 24);
+            let whole = format!("{what} (Settings → Encryption).");
+            assert!(shown.contains(&whole), "{whole}: {shown}");
+            let shown = screen(&mut app, 41, 24);
+            assert!(shown.contains(what), "{what}: {shown}");
+        }
     }
 
     /// Somebody's identity did change meanwhile: theirs is what the banner is about, but not

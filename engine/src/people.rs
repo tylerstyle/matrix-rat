@@ -259,7 +259,7 @@ impl UserInfoPopup {
             if self.verify_status() != UserVerifyStatus::Verified {
                 rows.push(UserInfoRow::Action(UserAction::Verify));
             }
-            // Nothing of theirs changed: verifying them again is what fits, and comes first.
+            // No change of theirs is known: verifying them again is what fits, and comes first.
             if self.verify_status() == UserVerifyStatus::Lapsed {
                 rows.push(UserInfoRow::Action(UserAction::WithdrawVerification));
             }

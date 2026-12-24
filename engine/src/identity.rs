@@ -36,8 +36,8 @@ pub enum Warning {
     /// The identity had not been verified: the new one is accepted, or the person is
     /// verified.
     Changed,
-    /// Nothing of theirs changed: the user's own identity did, and the verification does
-    /// not count any more. The person is verified again.
+    /// The verification does not count any more, and nothing is known of a change of theirs:
+    /// most likely the user's own identity was replaced. The person is verified again.
     Lapsed,
 }
 
@@ -94,7 +94,8 @@ impl ChangedPerson {
 pub enum Banner<'a> {
     One(&'a ChangedPerson),
     Many(usize),
-    /// Nobody's identity changed, but so many people are not verified any more.
+    /// Nobody's identity is known to have changed, but so many people are not verified any
+    /// more.
     Lapsed(usize),
 }
 

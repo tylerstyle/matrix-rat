@@ -81,8 +81,8 @@ pub enum UserVerifyStatus {
     Changed,
     /// Their identity changed after it had been verified.
     Violation,
-    /// They were verified and are not any more, but their identity is the one this device
-    /// saw first: it is the user's own that changed.
+    /// They were verified and are not any more, but nothing is known of a change of theirs:
+    /// most likely it is the user's own identity that was replaced.
     Lapsed,
     NoKeys,
     #[default]

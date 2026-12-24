@@ -25,10 +25,10 @@ const MOST_ROWS: usize = 12;
 const INTRO: &str = "These people have a new encryption identity. They may have reset it \
                      themselves, or someone may be listening in. Messages still reach them. \
                      Ask them another way; then accept the new identity, or verify them.";
-/// Said instead where nobody's identity changed.
+/// Said instead where nobody's identity is known to have changed.
 const INTRO_LAPSED: &str = "You had verified these people, and that no longer counts: most likely \
-                            because your own encryption identity was replaced. Theirs did not \
-                            change. Verify them again, once this device is verified itself.";
+                            because your own encryption identity was replaced. Verify them \
+                            again, once this device is verified itself.";
 /// Added where only some of them are of that kind.
 const SOME_LAPSED: &str = " Where it says “verify again”, only your verification does not count \
                            any more.";
@@ -503,7 +503,7 @@ mod tests {
         assert!(narrow.contains("3 identities changed"), "{narrow}");
     }
 
-    /// Nothing of theirs changed: the banner and the list say what lapsed, and lead to where
+    /// No change of theirs is known: the banner and the list say what lapsed, and lead to where
     /// they are verified again.
     #[test]
     fn a_lapsed_verification_is_not_worded_as_a_changed_identity() {
