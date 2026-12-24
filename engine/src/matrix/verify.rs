@@ -4215,6 +4215,8 @@ pub(super) mod tests {
         b_events: crate::matrix::MatrixEventRx,
         /// What B said last about how it stands.
         b_status: Security,
+        /// What B said last of a verification.
+        b_stage: Option<VerifyStage>,
     }
 
     impl Beside {
@@ -4249,6 +4251,7 @@ pub(super) mod tests {
                 b,
                 b_events,
                 b_status: Security::default(),
+                b_stage: None,
             };
             beside
                 .stands("unverified with A present", |s| {
@@ -4260,7 +4263,8 @@ pub(super) mod tests {
             beside
         }
 
-        /// Waits for an event of B's that the check accepts, and notes how B stands.
+        /// Waits for an event of B's that the check accepts, and notes how B stands, and how
+        /// its verification.
         async fn wait(
             &mut self,
             what: &str,
@@ -4270,10 +4274,12 @@ pub(super) mod tests {
             // answer comes only once the 30 seconds of the next one are over as well: B may
             // learn of a signature a whole minute later.
             let limit = Duration::from_secs(100);
-            let status = &mut self.b_status;
+            let (status, stage) = (&mut self.b_status, &mut self.b_stage);
             let came = came_within(&mut self.b_events, what, limit, |event| {
-                if let MatrixEvent::Security(now) = event {
-                    *status = *now;
+                match event {
+                    MatrixEvent::Security(now) => *status = *now,
+                    MatrixEvent::Verification(update) => *stage = Some(update.stage.clone()),
+                    _ => {}
                 }
                 check(event, status)
             })
@@ -4358,13 +4364,17 @@ pub(super) mod tests {
         /// match. Until B says so, nothing changes in how it stands. `other` confirms first,
         /// the safe order (`Order::OldFirst`): if B's confirmation reaches it while its own is
         /// on the way, its done can overtake that, and B then verifies nothing.
-        async fn compared_with(&mut self, other: &Client, ask: VerifyCmd) {
+        ///
+        /// Returns what B says then: that it is verified, or that `other` has not signed it.
+        async fn compared_with(&mut self, other: &Client, ask: VerifyCmd) -> VerifyStage {
             let confirmed = Arc::new(Notify::new());
             let answering = tokio::spawn(answer_one_request(other.clone(), confirmed.clone()));
             self.b.send(MatrixCmd::Verification(ask));
             let before = self.b_status.device;
             let run = async {
                 let mut answered = false;
+                // News of a verification before this one may still come.
+                let mut flow = None;
                 loop {
                     let update = match self.b_events.recv().await.expect("worker stopped") {
                         MatrixEvent::Security(now) => {
@@ -4377,8 +4387,15 @@ pub(super) mod tests {
                         _ => continue,
                     };
                     eprintln!("B: flow {} {:?}", update.flow, update.stage);
+                    if update.stage == VerifyStage::Waiting {
+                        flow = Some(update.flow);
+                    }
+                    if flow != Some(update.flow) {
+                        continue;
+                    }
                     // It is this device that is verified (again).
                     assert!(update.own && update.this_device, "{update:?}");
+                    self.b_stage = Some(update.stage.clone());
                     match update.stage {
                         VerifyStage::Compare { .. } => {
                             confirmed.notified().await;
@@ -4390,27 +4407,29 @@ pub(super) mod tests {
                                 answer: Answer::Match,
                             }));
                         }
-                        VerifyStage::Done => return,
+                        VerifyStage::Done | VerifyStage::Unsigned => return update.stage,
                         VerifyStage::Unconfirmed => panic!("it verified nothing"),
                         VerifyStage::Cancelled { reason } => panic!("cancelled: {reason}"),
                         _ => {}
                     }
                 }
             };
-            tokio::time::timeout(Duration::from_secs(90), run)
+            let said = tokio::time::timeout(Duration::from_secs(90), run)
                 .await
                 .expect("timed out during the verification");
             tokio::time::timeout(Duration::from_secs(10), answering)
                 .await
                 .expect("the other device did not finish")
                 .expect("the other device failed");
+            said
         }
 
         /// The way out with another device: B asks A for a verification, and gets the
         /// signing keys.
         async fn verified_by_a(&mut self) {
             let a = self.a.clone();
-            self.compared_with(&a, VerifyCmd::Request).await;
+            let said = self.compared_with(&a, VerifyCmd::Request).await;
+            assert_eq!(said, VerifyStage::Done);
             self.stands("the signing keys", with_keys).await;
         }
 
@@ -4474,8 +4493,9 @@ pub(super) mod tests {
 
     /// B, verified without the signing keys: the state the race leaves, but every time. B
     /// compares with a third device (C), which knows the account's identity for sure and has
-    /// none of the signing keys. A gets B's requests for them and refuses, for good, since it
-    /// does not trust B yet. Only then A signs B, by hand, and sends no keys with that.
+    /// none of the signing keys: so it cannot sign B, which says that it is not verified yet. A
+    /// gets B's requests for the keys and refuses, for good, since it does not trust B yet. Only
+    /// then A signs B, by hand, and sends no keys with that: B says by itself that it is verified.
     async fn unkeyed(prefix: &str, recovery: bool) -> Beside {
         let mut third = None;
         let mut beside = Beside::new(prefix, recovery, |name, password| {
@@ -4510,9 +4530,11 @@ pub(super) mod tests {
         // to all the verified devices would not reach it.)
         beside.known_to(&c).await;
         let device_id = c.device_id().unwrap().to_string();
-        beside
+        let said = beside
             .compared_with(&c, VerifyCmd::RequestDevice { device_id })
             .await;
+        assert_eq!(said, VerifyStage::Unsigned);
+        assert_eq!(beside.b_status.device, DeviceTrust::Unverified);
         c_sync.abort();
         tokio::time::timeout(Duration::from_secs(60), async {
             let mut open = vec![
@@ -4532,6 +4554,14 @@ pub(super) mod tests {
         beside
             .stands("that it is verified", |s| s.device == DeviceTrust::Verified)
             .await;
+        if beside.b_stage != Some(VerifyStage::Done) {
+            beside
+                .wait("the end of its verification", |event, _| {
+                    matches!(event, MatrixEvent::Verification(update)
+                        if update.stage == VerifyStage::Done)
+                })
+                .await;
+        }
         let status = &beside.b_status;
         assert!(crate::verify::keys_missing(status), "{status:?}");
         beside
