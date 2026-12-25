@@ -1089,6 +1089,9 @@ async function putAwayOffers(page, wait = 20000) {
     await page.key("Escape", "Escape", 27);
     free = await page.waitGone(offer, 5000);
   }
+  // The offer took the message box away by itself: for 0.7 s after that a tap on the key bar
+  // does nothing (`BAR_RESTS` in engine/src/app/typed.rs). Nobody is that quick, a check is.
+  await sleep(700);
   return { offer, free };
 }
 // What each test account's starts offered, as last seen: "" for nothing.
