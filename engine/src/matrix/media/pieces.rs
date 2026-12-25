@@ -115,6 +115,16 @@ impl Checked {
             first: bytes[..bytes.len().min(PIECE)].to_vec(),
         }
     }
+
+    /// One that begins with these bytes and calls itself `size` bytes large, for the
+    /// tests of the limits: nobody has to hold 250 MB for them.
+    #[cfg(test)]
+    pub(crate) fn of_size(bytes: &[u8], size: u64) -> Self {
+        Self {
+            size,
+            ..Self::of(bytes)
+        }
+    }
 }
 
 /// Takes the file that comes from `incoming` to `outside` piece by piece, never more than
@@ -256,7 +266,7 @@ mod browser {
                 Body::Empty => None,
                 Body::Stream(stream) => stream.next(deadline).await?,
                 Body::Whole => {
-                    let whole = whole_body(&self.answer.response).await?;
+                    let whole = whole_body(&self.answer.response, deadline).await?;
                     self.body = Body::Empty;
                     Some(whole)
                 }

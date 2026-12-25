@@ -643,26 +643,44 @@ mod tests {
                 data: Content::Held(held.clone()),
             }),
         };
-        for wanted in [false, true] {
-            let (mut app, _commands) = app_with(vec![file_message("report.pdf", 5000)]);
+        let phone = files::browser_download_limit(true);
+        let desktop = files::browser_download_limit(false);
+        for (case, logged_out, on_phone, size, wanted) in [
+            ("saved", false, false, desktop, true),
+            ("saved on a phone", false, true, phone, true),
+            ("logged out since", true, false, 5000, false),
+            ("too large", false, false, desktop + 1, false),
+            ("too large for a phone", false, true, phone + 1, false),
+        ] {
+            let mut message = file_message("report.pdf", 5000);
+            // Its sender says no size, so that it shows only once the file is there.
+            message.file.as_mut().unwrap().size = None;
+            let (mut app, _commands) = app_with(vec![message]);
             app.set_platform(crate::platform::Platform::Browser);
+            app.set_coarse_pointer(on_phone);
             app.timeline.selected = Some(0);
             app.perform(Action::Save);
-            if !wanted {
+            if logged_out {
                 app.reset_session();
             }
             app.take_os_requests();
-            let held = HeldDownload::new(crate::matrix::Checked::of(b"%PDF-1.7"));
+            let held = HeldDownload::new(crate::matrix::Checked::of_size(b"%PDF-1.7", size));
             let is_held = held.watch();
             app.on_matrix(saved(&held));
             drop(held);
-            assert_eq!(is_held(), wanted);
+            assert_eq!(is_held(), wanted, "{case}");
+            assert_eq!(
+                toast(&app).starts_with("report.pdf is too large"),
+                size > desktop || (on_phone && size > phone),
+                "{case}: {}",
+                toast(&app)
+            );
             // The page takes it with the request.
             let requests = app.take_os_requests();
-            assert_eq!(requests.len(), usize::from(wanted));
-            assert_eq!(is_held(), wanted);
+            assert_eq!(requests.len(), usize::from(wanted), "{case}");
+            assert_eq!(is_held(), wanted, "{case}");
             drop(requests);
-            assert!(!is_held());
+            assert!(!is_held(), "{case}");
         }
     }
 

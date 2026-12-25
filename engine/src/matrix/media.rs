@@ -2493,7 +2493,7 @@ async fn read_body(
             }
         }
         Body::Whole => {
-            let view = whole_body(&answer.response).await?;
+            let view = whole_body(&answer.response, Progress::new(idle).deadline()).await?;
             let len = view.byte_length() as usize;
             if len as u64 > limit {
                 return Err(Refused::TooLarge(None));
@@ -2511,11 +2511,14 @@ async fn read_body(
 }
 
 /// The body of a `Response` that exposes no `ReadableStream` reader. Its progress cannot
-/// be seen: the whole body within one idle bound.
+/// be seen: the whole body by `deadline`, one idle bound away.
 #[cfg(target_family = "wasm")]
-async fn whole_body(response: &web_sys::Response) -> Result<js_sys::Uint8Array, Refused> {
+async fn whole_body(
+    response: &web_sys::Response,
+    deadline: crate::time::Instant,
+) -> Result<js_sys::Uint8Array, Refused> {
     let promise = response.array_buffer().map_err(|_| Refused::Failed)?;
-    let buffer = rt::timeout(IDLE, wasm_bindgen_futures::JsFuture::from(promise))
+    let buffer = rt::timeout_at(deadline, wasm_bindgen_futures::JsFuture::from(promise))
         .await
         .map_err(|_| stalled())?
         .map_err(|_| Refused::Failed)?;

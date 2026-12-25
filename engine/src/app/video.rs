@@ -1136,26 +1136,64 @@ mod tests {
         let nothing: Meanwhile = |_| {};
         let only_mp4: Meanwhile =
             |app| app.set_video_formats(Formats::default().with(Format::Mp4, true));
-        let cases: [(&str, Meanwhile, &[u8], u64); 6] = [
-            ("closed", |app| app.close_video(), MP4, 1),
-            ("another is played", |app| app.click_image(1), MP4, 1),
-            ("logged out", |app| app.reset_session(), MP4, 1),
-            ("never asked for", nothing, MP4, 99),
-            ("a kind that is not played", only_mp4, AVI, 1),
-            ("no player", |app| app.video.browser = None, MP4, 1),
+        // The same answer once more: the video is with the player already.
+        let answered: Meanwhile = |app| {
+            app.on_matrix(MatrixEvent::VideoFetched {
+                id: 1,
+                result: Ok(MP4.to_vec().into()),
+            });
+            assert!(!matches!(
+                app.video.current.as_ref().unwrap().stage,
+                Stage::Fetching
+            ));
+        };
+        let small = MP4.len() as u64;
+        let phone = crate::video::max_file(true);
+        let desktop = crate::video::max_file(false);
+        let cases: [(&str, bool, Meanwhile, &[u8], u64, u64); 9] = [
+            ("closed", false, |app| app.close_video(), MP4, small, 1),
+            (
+                "another is played",
+                false,
+                |app| app.click_image(1),
+                MP4,
+                small,
+                1,
+            ),
+            (
+                "logged out",
+                false,
+                |app| app.reset_session(),
+                MP4,
+                small,
+                1,
+            ),
+            ("never asked for", false, nothing, MP4, small, 99),
+            ("came already", false, answered, MP4, small, 1),
+            ("too large", false, nothing, MP4, desktop + 1, 1),
+            ("too large for a phone", true, nothing, MP4, phone + 1, 1),
+            ("a kind that is not played", false, only_mp4, AVI, small, 1),
+            (
+                "no player",
+                false,
+                |app| app.video.browser = None,
+                MP4,
+                small,
+                1,
+            ),
         ];
-        for (case, meanwhile, bytes, id) in cases {
+        for (case, on_phone, meanwhile, bytes, size, id) in cases {
             let (mut app, _cmds) = browser_app(
                 vec![
                     video_msg("v1", "clip.mp4", Some(4096), Some("video/mp4")),
                     video_msg("v2", "other.mp4", Some(4096), Some("video/mp4")),
                 ],
-                false,
+                on_phone,
             );
             app.click_image(0);
             meanwhile(&mut app);
             app.take_os_requests();
-            let held = HeldDownload::new(Checked::of(bytes));
+            let held = HeldDownload::new(Checked::of_size(bytes, size));
             let is_held = held.watch();
             app.on_matrix(MatrixEvent::VideoFetched {
                 id,
@@ -1203,6 +1241,7 @@ mod tests {
         for (says, expected) in [
             (Some("text/html"), ""),
             (Some("image/svg+xml"), ""),
+            (Some("application/xhtml+xml"), ""),
             (Some("video/html"), ""),
             (None, ""),
             (Some("video/mp4; codecs=\"<script>\""), "video/mp4"),
@@ -1472,17 +1511,21 @@ mod tests {
 
     #[test]
     fn video_overlay_and_os_request_debug_redact_bytes_and_names() {
-        let req = OsRequest::PlayVideo {
-            id: 5,
-            content: b"secret-video-bytes".to_vec().into(),
-            mime: "video/webm",
-            gif_loop: false,
-        };
-        let dbg = format!("{req:?}");
-        assert_eq!(
-            dbg,
-            "PlayVideo { id: 5, bytes_len: 18, mime: \"video/webm\", gif_loop: false }"
-        );
+        for content in [
+            b"secret-video-bytes".to_vec().into(),
+            Content::Held(HeldDownload::new(Checked::of(b"secret-video-bytes"))),
+        ] {
+            let req = OsRequest::PlayVideo {
+                id: 5,
+                content,
+                mime: "video/webm",
+                gif_loop: false,
+            };
+            assert_eq!(
+                format!("{req:?}"),
+                "PlayVideo { id: 5, bytes_len: 18, mime: \"video/webm\", gif_loop: false }"
+            );
+        }
         assert_eq!(format!("{:?}", OsRequest::UnlockVideo), "UnlockVideo");
         assert_eq!(format!("{:?}", OsRequest::ReleaseVideo), "ReleaseVideo");
         assert_eq!(
