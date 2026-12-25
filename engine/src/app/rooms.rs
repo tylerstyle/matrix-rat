@@ -27,7 +27,7 @@ use crate::matrix::{
 };
 use crate::modal::{Modal, ToastPopup};
 use crate::model::{MsgKind, RoomKind};
-use crate::rowguard::RowGuard;
+use crate::rowguard::{ALL_THE_WAY, RowGuard};
 use crate::text::sanitize_line;
 use crate::time::Instant;
 
@@ -1517,15 +1517,15 @@ impl App {
             KeyCode::F(4) if mods.is_empty() => self.close_manage(),
             KeyCode::Up | KeyCode::BackTab => info.step(-1),
             KeyCode::Down | KeyCode::Tab => info.step(1),
-            KeyCode::PageUp => info.step(-page),
-            KeyCode::PageDown => info.step(page),
+            KeyCode::PageUp => info.step_page(-page),
+            KeyCode::PageDown => info.step_page(page),
             KeyCode::Home => {
                 // All the way: the first row, and what stands above it.
-                info.step(-(isize::MAX / 2));
+                info.step(-ALL_THE_WAY);
                 info.scroll = 0;
                 info.reveal = false;
             }
-            KeyCode::End => info.step(isize::MAX / 2),
+            KeyCode::End => info.step(ALL_THE_WAY),
             KeyCode::Left | KeyCode::Right
                 if matches!(row, Some(InfoRow::Notify | InfoRow::ImagePack(_)))
                     && plain
@@ -1713,7 +1713,7 @@ impl App {
                 }
             }
             Click::Row(index) | Click::Step(index, _) | Click::Select(index) => {
-                let Some(Modal::RoomInfo(info)) = &mut self.modal else {
+                let Some(Modal::RoomInfo(info)) = &self.modal else {
                     return;
                 };
                 let Some(row) = info.rows().get(index).copied() else {
@@ -1722,6 +1722,13 @@ impl App {
                 if info.editing.is_some() {
                     return;
                 }
+                // Also where it only highlights the row: the next key acts on that.
+                if !self.row_click_counts(Some(index)) {
+                    return;
+                }
+                let Some(Modal::RoomInfo(info)) = &mut self.modal else {
+                    return;
+                };
                 if info.guard.highlighted(info.selected) != Some(index) {
                     info.confirm = None;
                 }
@@ -1731,7 +1738,7 @@ impl App {
                 } else {
                     0
                 };
-                if !matches!(click, Click::Select(_)) && self.row_click_counts(Some(index)) {
+                if !matches!(click, Click::Select(_)) {
                     self.info_activate(row, step);
                 }
             }
@@ -1764,6 +1771,10 @@ impl App {
             Click::SettingChoice(idx) => self.on_setting_choice(idx),
             Click::SettingSlot(slot) => self.on_setting_slot(slot),
             Click::AddressRow(idx) => {
+                // The next key acts on the row.
+                if !self.row_click_counts(Some(idx)) {
+                    return;
+                }
                 if let Some(Modal::RoomInfo(info)) = &mut self.modal
                     && info.busy.is_none()
                     && let Some(SettingSubview::Addresses {
@@ -1775,7 +1786,7 @@ impl App {
                     }) = &mut info.setting_view
                 {
                     *selected = idx;
-                    info.address_guard.chosen();
+                    info.address_guard.chosen(idx);
                     *confirm_delete = None;
                     *error = None;
                     *notice = None;

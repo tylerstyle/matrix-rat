@@ -996,10 +996,16 @@ impl SavedPopup {
         self.reveal = true;
     }
 
+    /// A page of `delta` messages up or down.
+    pub fn step_page(&mut self, delta: isize, len: usize) {
+        self.guard.paging();
+        self.step(delta, len);
+    }
+
     pub fn select(&mut self, index: usize, len: usize) {
         if index < len {
             self.selected = index;
-            self.guard.chosen();
+            self.guard.chosen(index);
             self.reveal = true;
         }
     }

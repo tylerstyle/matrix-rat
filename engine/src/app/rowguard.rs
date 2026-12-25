@@ -11,10 +11,14 @@ impl App {
     /// What guards the rows of the open list, and which of them the highlight is on.
     fn guarded_list(&self) -> Option<(&RowGuard, usize)> {
         if let Some(Modal::RoomInfo(info)) = &self.modal {
-            if let Some(SettingSubview::Addresses { selected, .. }) = &info.setting_view {
-                return Some((&info.address_guard, *selected));
-            }
-            return Some((&info.guard, info.selected));
+            return match &info.setting_view {
+                Some(SettingSubview::Addresses { selected, .. }) => {
+                    Some((&info.address_guard, *selected))
+                }
+                // It stands over the list, and its own rows stay what they are.
+                Some(_) => None,
+                None => Some((&info.guard, info.selected)),
+            };
         }
         if let Some(Modal::IgnoredUsers(popup)) = &self.modal {
             return Some((&popup.guard, popup.selected));
@@ -717,6 +721,100 @@ mod tests {
         assert!(met > 1, "{met}");
     }
 
+    /// The first row of a space goes, to which the user was about to go.
+    #[test]
+    fn up_to_a_first_row_that_has_just_gone_means_no_other_row() {
+        let space = |can_invite: bool| RoomDetails {
+            can_invite,
+            space: Some(SpaceDetails::default()),
+            ..details()
+        };
+        let mut seat = Seat::take(SIZES[0]);
+        seat.open_info(space(true), InfoRow::Leave);
+        seat.info().space = true;
+        seat.details(space(true));
+        seat.info().select(InfoRow::Leave);
+        seat.look();
+        seat.clock.pass(GUARD);
+        assert_eq!(seat.info().rows()[..2], [InfoRow::Invite, InfoRow::Leave]);
+        seat.details(space(false));
+        assert_eq!(seat.info().rows()[0], InfoRow::Leave);
+        seat.press(KeyCode::Up);
+        seat.press(KeyCode::Enter);
+        assert!(seat.info().confirm.is_none(), "{}", seat.toast());
+        assert_eq!(seat.toast(), "The list just changed: please try again");
+        seat.look();
+        seat.clock.pass(GUARD);
+        seat.press(KeyCode::Enter);
+        assert!(seat.info().confirm.is_some());
+    }
+
+    #[test]
+    fn a_click_that_is_not_taken_moves_no_highlight() {
+        let mut seat = Seat::take(SIZES[0]);
+        seat.open_info(packs(&["ants", "bees", "cats"]), InfoRow::Leave);
+        let ants = seat.spot("ants");
+        seat.details(packs(&["bees", "cats"]));
+        seat.look();
+        seat.click(ants);
+        assert_eq!(seat.info().current(), Some(InfoRow::Leave));
+        // Nor does it end that nobody is highlighted.
+        seat.clock.pass(GUARD);
+        seat.click(ants);
+        seat.sent();
+        assert_eq!(seat.info().current(), Some(InfoRow::ImagePack(0)));
+        seat.details(packs(&["cats"]));
+        seat.look();
+        seat.click(ants);
+        assert_eq!(seat.info().current(), None);
+        for code in [KeyCode::Enter, KeyCode::Char(' ')] {
+            seat.press(code);
+        }
+        let sent = seat.sent();
+        assert!(sent.is_empty(), "{sent:?}");
+    }
+
+    /// One of the settings stands over the room info, and that changes below it.
+    #[test]
+    fn a_setting_that_covers_the_room_info_is_not_held_back_by_its_rows() {
+        let mut seat = Seat::take(SIZES[0]);
+        seat.open_info(asking(&[CAROL, DAVE]), InfoRow::KnockRequest(0));
+        seat.info().setting_view = Some(SettingSubview::ListConfirm {
+            focus: 2,
+            scroll: 0,
+        });
+        seat.look();
+        seat.details(asking(&[DAVE]));
+        seat.look();
+        seat.details(asking(&[CAROL, ERIN, DAVE]));
+        let button = HitId::Do(Action::Manage(crate::manage::Click::SettingChoice(0)));
+        assert!(!seat.app.clicked_unseen(Some(button)));
+        assert!(seat.app.row_key_counts());
+        assert_eq!(seat.toast(), "");
+    }
+
+    #[test]
+    fn requests_that_have_changed_under_a_setting_wait_until_they_are_seen() {
+        let mut seat = Seat::take(SIZES[0]);
+        seat.open_info(asking(&[CAROL, DAVE]), InfoRow::KnockRequest(0));
+        seat.info().setting_view = Some(SettingSubview::ListConfirm {
+            focus: 2,
+            scroll: 0,
+        });
+        seat.look();
+        seat.details(asking(&[CAROL, ERIN, DAVE]));
+        seat.look();
+        seat.clock.pass(GUARD * 2);
+        seat.info().setting_view = None;
+        seat.look();
+        seat.press(KeyCode::Down);
+        seat.press(KeyCode::Enter);
+        assert!(seat.let_in().is_empty());
+        seat.clock.pass(GUARD);
+        seat.press(KeyCode::Enter);
+        assert_eq!(seat.let_in(), [ERIN]);
+    }
+
     // ----- the addresses of a room -------------------------------------------------------
 
     /// A room with this main address and these other ones, which may all be changed.
@@ -847,6 +945,27 @@ mod tests {
         }
     }
 
+    /// The next key would act on the one that is highlighted.
+    #[test]
+    fn a_click_highlights_no_other_address_than_the_one_that_stood_there() {
+        for size in SIZES {
+            let mut seat = Seat::take(size);
+            seat.open_addresses(addresses("main", &["ants", "bees", "cats"], &[]), 3);
+            let ants = seat.spot("#ants");
+            seat.details(addresses("main", &["bees", "cats"], &[]));
+            assert_eq!(seat.spot("#bees"), ants, "{size:?}");
+            let on = |seat: &mut Seat| match seat.info().setting_view {
+                Some(SettingSubview::Addresses { selected, .. }) => selected,
+                _ => panic!("the addresses are not open"),
+            };
+            seat.click(ants);
+            assert_eq!(on(&mut seat), 2, "{size:?}");
+            seat.clock.pass(GUARD);
+            seat.click(ants);
+            assert_eq!(on(&mut seat), 1, "{size:?}");
+        }
+    }
+
     #[test]
     fn a_click_on_clear_main_takes_no_other_main_address_away() {
         for (size, button) in [(SIZES[0], "[Clear main]"), (SIZES[1], "[No main]")] {
@@ -955,18 +1074,56 @@ mod tests {
                 seat.open_ignored(&people[..count], 1);
                 let button = seat.spot(" unignore ");
                 seat.ignored(&people[..count - 1]);
-                moved |= seat.spot(" unignore ") != button;
+                let has_moved = seat.spot(" unignore ") != button;
+                moved |= has_moved;
                 seat.click(button);
                 seat.look();
                 seat.click(button);
-                let sent = seat.unignored();
-                assert!(
-                    sent.is_empty() || sent.iter().all(|user_id| user_id == people[1]),
-                    "{size:?}, {count}: {sent:?}"
-                );
+                // Only where the button stands as before it is the same one that is meant.
+                let taken = if has_moved {
+                    vec![]
+                } else {
+                    vec![people[1]; 2]
+                };
+                assert_eq!(seat.unignored(), taken, "{size:?}, {count}");
             }
         }
         assert!(moved);
+    }
+
+    /// Both come before the next drawing: the buttons on the screen are those of the list as it
+    /// was before the filter.
+    #[test]
+    fn a_click_right_after_typing_in_the_filter_unignores_nobody_else() {
+        for size in SIZES {
+            let mut seat = Seat::take(size);
+            seat.open_ignored(&["@ants:x.org", "@bees:x.org", "@cats:x.org"], 0);
+            let button = seat.spots(" unignore ")[0];
+            seat.press(KeyCode::Char('b'));
+            seat.click(button);
+            assert!(seat.unignored().is_empty(), "{size:?}");
+            let button = seat.spots(" unignore ")[0];
+            seat.click(button);
+            assert_eq!(seat.unignored(), ["@bees:x.org"], "{size:?}");
+        }
+    }
+
+    /// A page is as long as the list was high when it was drawn, and that has changed too.
+    #[test]
+    fn a_page_down_in_a_list_that_has_just_changed_unignores_nobody() {
+        let all: Vec<String> = (10..60).map(|n| format!("@u{n}:x.org")).collect();
+        let all: Vec<&str> = all.iter().map(String::as_str).collect();
+        let mut seat = Seat::take(SIZES[0]);
+        seat.open_ignored(&all, 0);
+        seat.ignored(&all[..49]);
+        seat.press(KeyCode::PageDown);
+        seat.press(KeyCode::Delete);
+        assert!(seat.unignored().is_empty());
+        seat.look();
+        seat.clock.pass(GUARD);
+        seat.press(KeyCode::PageDown);
+        seat.press(KeyCode::Delete);
+        assert_eq!(seat.unignored().len(), 1);
     }
 
     #[test]
@@ -1115,6 +1272,28 @@ mod tests {
             seat.clock.pass(GUARD);
             seat.click(button);
             assert_eq!(seat.unpinned(), ["$b"], "{size:?}");
+        }
+    }
+
+    /// End means the last one of the list the user saw, however long the list is now.
+    #[test]
+    fn end_and_home_mean_no_message_that_was_not_the_last_or_first() {
+        for (highlighted, code) in [(0, KeyCode::End), (4, KeyCode::Home)] {
+            let mut seat = Seat::take(SIZES[0]);
+            seat.open_pinned(&["$a", "$b", "$c", "$d", "$e"], highlighted);
+            // Two steps on from the first one is "$c", and so it is from the last one.
+            seat.pinned(if highlighted == 0 {
+                &["$a", "$c"]
+            } else {
+                &["$c", "$e"]
+            });
+            seat.press(code);
+            seat.press(KeyCode::Delete);
+            assert!(seat.unpinned().is_empty(), "{code:?}");
+            seat.look();
+            seat.clock.pass(GUARD);
+            seat.press(KeyCode::Delete);
+            assert_eq!(seat.unpinned(), ["$c"], "{code:?}");
         }
     }
 

@@ -6,7 +6,7 @@ use crate::emoji;
 use crate::lineedit::LineEdit;
 use crate::matrix::{CustomEmoji, EmoteCatalog, Hold, ReauthKind, ReauthTarget, StickerItem};
 use crate::qr_login::QrLogin;
-use crate::rowguard::RowGuard;
+use crate::rowguard::{ALL_THE_WAY, RowGuard};
 use crate::time::Instant;
 use crate::verify::GUARD;
 
@@ -2358,13 +2358,19 @@ impl IgnoredUsersPopup {
     pub fn point_at(&mut self, row: usize) {
         if row < self.filtered.len() {
             self.selected = row;
-            self.guard.chosen();
+            self.guard.chosen(row);
         }
     }
 
     pub fn step(&mut self, delta: isize) {
         self.selected = self.guard.step(self.selected, delta, self.filtered.len());
         self.reveal = true;
+    }
+
+    /// A page of `delta` users up or down.
+    pub fn step_page(&mut self, delta: isize) {
+        self.guard.paging();
+        self.step(delta);
     }
 
     pub fn scroll_by(&mut self, lines: isize) {
@@ -2500,9 +2506,11 @@ impl PinnedPopup {
         };
         let (before, now) = (ids(&self.items), ids(&items));
         self.items = items;
-        self.loading = false;
         self.error = error;
         self.selected = self.guard.changed(&before, &now, self.selected);
+        if std::mem::take(&mut self.loading) {
+            self.guard.loaded();
+        }
         self.reveal = true;
     }
 
@@ -2520,7 +2528,7 @@ impl PinnedPopup {
     pub fn point_at(&mut self, row: usize) {
         if row < self.items.len() {
             self.selected = row;
-            self.guard.chosen();
+            self.guard.chosen(row);
         }
     }
 
@@ -2535,11 +2543,11 @@ impl PinnedPopup {
     }
 
     pub fn select_first(&mut self) {
-        self.step(-(self.items.len() as isize));
+        self.step(-ALL_THE_WAY);
     }
 
     pub fn select_last(&mut self) {
-        self.step(self.items.len() as isize);
+        self.step(ALL_THE_WAY);
     }
 
     pub fn clamp_scroll(&mut self, visible: usize) {

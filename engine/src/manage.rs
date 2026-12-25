@@ -1331,7 +1331,7 @@ impl NewPopup {
 // ----- "Room info" -------------------------------------------------------------------
 
 /// Admin-editable or inspectable room settings inside the collapsible Room settings section.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RoomSetting {
     JoinRule,
     GuestAccess,
@@ -1515,7 +1515,7 @@ impl<T> Asked<T> {
 }
 
 /// A selectable row of the room info view.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum InfoRow {
     Favourite,
     LowPriority,
@@ -1578,7 +1578,7 @@ impl InfoRow {
 
 /// What a row of the room info stands for, whatever its number is: the same one as before
 /// where the list has changed.
-#[derive(PartialEq, Eq)]
+#[derive(PartialEq, Eq, Hash)]
 enum RowId<'a> {
     Request(&'a str),
     Child(&'a str),
@@ -2787,7 +2787,7 @@ impl InfoPopup {
     pub fn point_at(&mut self, at: usize) {
         self.selected = at;
         self.blind = false;
-        self.guard.chosen();
+        self.guard.chosen(at);
     }
 
     pub fn step(&mut self, delta: isize) {
@@ -2801,14 +2801,20 @@ impl InfoPopup {
         // Up from the first row: what stands above it (name, topic, facts) comes
         // back into view; in a low window the rows alone can fill it. (Not while the
         // row itself was out of view behind a filter: then it is shown first.)
-        if delta < 0 && self.selected == 0 && !was_blind && !self.guard.nobody() {
+        let on_the_first = delta < 0 && self.selected == 0 && !was_blind && !self.guard.nobody();
+        if on_the_first {
             self.scroll = self.scroll.saturating_sub(delta.unsigned_abs());
-            self.reveal = false;
-            return;
         }
+        // Then too: the row the user meant may just have gone.
         let len = self.rows().len();
         self.selected = self.guard.step(self.selected, delta, len);
-        self.reveal = true;
+        self.reveal = !on_the_first;
+    }
+
+    /// A page of `delta` rows up or down.
+    pub fn step_page(&mut self, delta: isize) {
+        self.guard.paging();
+        self.step(delta);
     }
 
     /// Mutates the member filter in place; when the text changes, the first match gets the selection.

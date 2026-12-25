@@ -16,6 +16,7 @@ use crate::lineedit::EditKeys;
 use crate::matrix::{MatrixCmd, Notice, SAVED_MAX_FETCH, SavedCmd, SavedEvent};
 use crate::modal::Modal;
 use crate::model::{Message, MsgKind, SendState};
+use crate::rowguard::ALL_THE_WAY;
 use crate::saved::{
     Preset, RemindForm, Reminder, RoomLabel, SavedDetails, SavedItem, SavedPopup, SavedStore,
     SavedText, Stage, WhenError, parse_when, when_label,
@@ -486,10 +487,10 @@ impl App {
         match (code, mods) {
             (KeyCode::Up, _) | (KeyCode::Char('k'), KeyModifiers::NONE) => popup.step(-1, len),
             (KeyCode::Down, _) | (KeyCode::Char('j'), KeyModifiers::NONE) => popup.step(1, len),
-            (KeyCode::PageUp, _) => popup.step(-page, len),
-            (KeyCode::PageDown, _) => popup.step(page, len),
-            (KeyCode::Home, _) => popup.step(-(len as isize), len),
-            (KeyCode::End, _) => popup.step(len as isize, len),
+            (KeyCode::PageUp, _) => popup.step_page(-page, len),
+            (KeyCode::PageDown, _) => popup.step_page(page, len),
+            (KeyCode::Home, _) => popup.step(-ALL_THE_WAY, len),
+            (KeyCode::End, _) => popup.step(ALL_THE_WAY, len),
             (KeyCode::Enter, _) => {
                 if self.row_key_counts() {
                     self.activate_saved(None);

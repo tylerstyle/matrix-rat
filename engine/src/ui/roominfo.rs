@@ -1927,7 +1927,11 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
         return;
     };
     let rows = info.rows();
-    info.guard.drawn();
+    // Under one of the settings nobody sees the rows.
+    let seen = info.setting_view.is_none();
+    if seen {
+        info.guard.drawn();
+    }
     info.selected = info.selected.min(rows.len().saturating_sub(1));
     let highlighted = info.guard.highlighted(info.selected);
     let current = highlighted.and_then(|at| rows.get(at)).copied();
@@ -2329,7 +2333,9 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
             continue;
         }
         let rect = Rect::new(inner.x, inner.y + y, inner.width, 1);
-        if let Entry::Row(index, _) | Entry::KnockButtons(index) = entry {
+        if let Entry::Row(index, _) | Entry::KnockButtons(index) = entry
+            && seen
+        {
             info.guard.row_at(rect, *index);
         }
         match entry {
