@@ -431,8 +431,8 @@ impl App {
         done
     }
 
-    /// Whether a tap on the key bar does nothing just now, see [`BAR_RESTS`]. One that comes
-    /// after the user closed a field counts at once.
+    /// Whether a tap on the key bar does nothing just now, see [`BAR_RESTS`]. A field that the
+    /// user closed starts no rest; nor does closing one end a rest that the app began.
     pub(super) fn key_bar_rests(&self) -> bool {
         self.field_taken
             .is_some_and(|taken| taken.elapsed() < BAR_RESTS)

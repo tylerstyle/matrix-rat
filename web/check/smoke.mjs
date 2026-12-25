@@ -10388,8 +10388,8 @@ if (sessionUrl && part("session")) {
         let gridHasKey = false;
         if (openedRecovery && recKb.keys?.paste) {
           await recPhone.eval(`navigator.clipboard.writeText(${JSON.stringify(sampleKey)})`);
-          // The window opened by itself: what is pressed within 0.4 s was for what was there before.
-          await sleep(500);
+          // The window opened by itself, over the message box: the key bar rests for 700 ms.
+          await sleep(1000);
           await recPhone.pressBar("paste", 42);
           await sleep(200);
           pastedVal = await recPhone.eval("document.getElementById('field-secret')?.value ?? ''");
@@ -23454,6 +23454,8 @@ if (sessionUrl && part("phone-live")) {
       step9.offered = await dPage.waitText("Unlock encrypted history", 25000);
       await dPage.key("Escape", "Escape", 27);
       await dPage.waitGone("Unlock encrypted history", 5000);
+      // The window opened by itself, over the message box: the key bar rests for 700 ms.
+      await sleep(1000);
       // (On a phone the entry is cut after its first word.)
       step9.asked = await openPaletteAndPick(dPage, "verify device", "Encryption");
       step9.incoming = await cPage.waitFor(
