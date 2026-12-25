@@ -256,6 +256,13 @@ fn a_jpeg_whose_values_overflow_is_decoded() {
     replay_case("images", "jpeg-dc-times-quantiser-overflows");
 }
 
+/// Found by the fuzzer: jpeg-decoder made up every block of a picture of 85 megapixels in
+/// 811 bytes, for seconds (images.rs).
+#[test]
+fn a_large_jpeg_with_hardly_any_data_is_decided_in_time() {
+    replay_case("images", "jpeg-85-megapixels-in-811-bytes");
+}
+
 /// C2-3: our width was not the one ratatui draws in (text.rs).
 #[test]
 fn arabic_lam_alef_takes_the_cells_ratatui_draws() {
