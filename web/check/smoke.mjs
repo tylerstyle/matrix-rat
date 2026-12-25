@@ -25954,6 +25954,8 @@ if (sessionUrl && part("new-chat")) {
         const text = await page.text();
         return text.includes("Start a direct chat") && text.includes("not for");
       };
+      // On the screen first: a page that is asked about draws nothing until the answer.
+      closed.written = await until(there, 5000);
       const asksAgain = () => page.waitFor((t) => /(Tap again to drop|Esc again drops) your message/.test(t),
         "the window asks before the message goes", 5000);
       const leaving = waitEvent(
@@ -25965,7 +25967,7 @@ if (sessionUrl && part("new-chat")) {
       // (Without the question the page is on its way out: there is nothing left to look at.)
       if (!(await leaving)) throw new Error("the page was loaded again and did not ask");
       await page.cmd("Page.handleJavaScriptDialog", { accept: false });
-      closed.keptByReload = await there();
+      closed.keptByReload = await until(there, 3000);
       await page.key("Escape", "Escape", 27);
       closed.escAsks = await asksAgain();
       closed.keptByEsc = await there();
