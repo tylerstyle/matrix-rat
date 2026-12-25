@@ -1,0 +1,34 @@
+---
+source: engine/src/app/rowguard.rs
+expression: text
+---
+" ☰ Rooms                                " Hidden by multi-width symbols: [(2, " ")]
+"╭╭ Room info ──────────────────────────╮╮"
+"││ Rats                                ││"
+"│╭ Room addresses ─────────────────────╮│"
+"││ Main address: #main:example.org     ││"
+"││ Address      _____________________  ││"
+"││ [Create]  [Publish]  [No main]      ││"
+"││                                     ││"
+"││ Published & local addresses         ││"
+"││   #main:example.org [main]          ││"
+"││   #bees:example.org [alt·local]     ││"
+"││                                     ││"
+"││                                     ││"
+"││                                     ││"
+"││                                     ││"
+"││                                     ││"
+"││                                     ││"
+"││                                     ││"
+"││                                     ││"
+"││                                     ││"
+"││                                     ││"
+"││                                     ││"
+"││                                     ││"
+"││                                     ││"
+"││                                     ││"
+"╰│ That address is gone.               │╯"
+"╭╰─────── ↑↓ choose another · Esc back ╯╮"
+"││ and local room addresses.    ↓ more ││"
+"╰╰────── ↑↓ select · Enter · Esc close ╯╯"
+" ◌ connecting…  ☰ rooms     F3 rat-dark " Hidden by multi-width symbols: [(17, " ")]

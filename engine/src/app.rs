@@ -52,6 +52,7 @@ mod recovery;
 mod replaced;
 mod rooms;
 mod rooms_bar;
+mod rowguard;
 mod safety;
 mod saved;
 pub mod search;
@@ -9043,6 +9044,10 @@ impl App {
         if self.menu_mouse(&mouse, hit) {
             return;
         }
+        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) && self.clicked_unseen(hit)
+        {
+            return;
+        }
         #[expect(
             clippy::wildcard_enum_match_arm,
             reason = "input events stand in for the terminal's (crate::input)"
@@ -9256,10 +9261,8 @@ impl App {
                     Some(HitId::KeybindRow(index)) => self.click_keybind_row(index),
                     Some(HitId::KeybindBtn(button)) => self.click_keybind_button(button),
                     Some(HitId::IgnoredRow(index)) => {
-                        if let Some(Modal::IgnoredUsers(popup)) = &mut self.modal
-                            && index < popup.filtered.len()
-                        {
-                            popup.selected = index;
+                        if let Some(Modal::IgnoredUsers(popup)) = &mut self.modal {
+                            popup.point_at(index);
                         }
                     }
                     Some(HitId::IgnoredUnignore(index)) => self.unignore_at(index),

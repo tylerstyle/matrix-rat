@@ -21,6 +21,7 @@ use crate::matrix::{
     PreviewMembership, RoomAllow, RoomGuestAccess, RoomHistory, RoomJoinRule, RoomKnockRequest,
     RoomMember, RoomRetention, SpaceChild,
 };
+use crate::rowguard::{CHOOSE_ANOTHER, RowGuard};
 use crate::scroll::{self, Drawn, Stay};
 use crate::text::{sanitize_line, truncate, width, wrap, wrap_at_spaces};
 use crate::theme::{Role, Theme};
@@ -1926,10 +1927,15 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
         return;
     };
     let rows = info.rows();
+    info.guard.drawn();
     info.selected = info.selected.min(rows.len().saturating_sub(1));
-    let current = rows.get(info.selected).copied();
+    let highlighted = info.guard.highlighted(info.selected);
+    let current = highlighted.and_then(|at| rows.get(at)).copied();
+    let choose = format!("{CHOOSE_ANOTHER} · Esc close");
     let footer = if info.editing.is_some() {
         "Enter save · Esc cancel"
+    } else if highlighted.is_none() {
+        &choose
     } else if matches!(current, Some(InfoRow::Member(_))) {
         "Enter info · type to filter · Esc close"
     } else if matches!(current, Some(InfoRow::KnockRequest(_))) {
@@ -2116,7 +2122,7 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
         entries.push(Entry::Row(index, *row));
         if let Some(req) = info.knock_request(*row) {
             let row_room = room.saturating_sub(2);
-            let buttons = if index == info.selected && info.busy.is_none() {
+            let buttons = if Some(index) == highlighted && info.busy.is_none() {
                 knock_buttons(req, false)
             } else {
                 Vec::new()
@@ -2129,7 +2135,7 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
                 let fits_inline =
                     knock_id_and_reason(&clean_id, Some(&reason), row_room, inline_buttons_w).2;
                 if !fits_inline {
-                    let lines = if index == info.selected {
+                    let lines = if Some(index) == highlighted {
                         wrap(&reason, row_room.max(1))
                     } else {
                         wrap_hint_with_more(&reason, row_room.max(1), "", 2)
@@ -2323,6 +2329,9 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
             continue;
         }
         let rect = Rect::new(inner.x, inner.y + y, inner.width, 1);
+        if let Entry::Row(index, _) | Entry::KnockButtons(index) = entry {
+            info.guard.row_at(rect, *index);
+        }
         match entry {
             Entry::Text(line) | Entry::KnockReason(line) => {
                 crate::ui::draw_line(frame.buffer_mut(), rect, line);
@@ -2407,7 +2416,7 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
                 }
             }
             Entry::Row(index, row) => {
-                let selected = *index == info.selected;
+                let selected = Some(*index) == highlighted;
                 let at = info_row(frame, app, &theme, info, rect, *index, *row, selected, busy);
                 cursor = at.or(cursor);
             }
@@ -2631,6 +2640,9 @@ fn status_text(
             "↑↓ choose · Enter apply · Esc cancel".to_owned(),
             Role::Muted,
         );
+    }
+    if info.guard.nobody() {
+        return ("That entry is gone.".to_owned(), Role::Muted);
     }
     let text = match current {
         Some(InfoRow::Favourite) => "Favourites are listed first in the room list.",
@@ -4043,12 +4055,15 @@ fn draw_setting_subview(frame: &mut Frame, app: &mut App, area: Rect, info: &mut
             error,
             notice,
         } => {
+            let mut guard = std::mem::take(&mut info.address_guard);
+            guard.drawn();
             draw_addresses_subview(
                 frame,
                 app,
                 &theme,
                 area,
                 info,
+                &mut guard,
                 input,
                 *focus,
                 selected,
@@ -4056,6 +4071,7 @@ fn draw_setting_subview(frame: &mut Frame, app: &mut App, area: Rect, info: &mut
                 error.as_deref(),
                 notice.as_deref(),
             );
+            info.address_guard = guard;
         }
         SettingSubview::Permissions {
             draft,
@@ -4941,6 +4957,7 @@ fn draw_addresses_subview(
     theme: &Theme,
     area: Rect,
     info: &InfoPopup,
+    guard: &mut RowGuard,
     input: &mut crate::lineedit::LineEdit,
     focus: usize,
     selected: &mut usize,
@@ -4953,7 +4970,13 @@ fn draw_addresses_subview(
         return;
     };
     let can_edit = info.setting_editable(RoomSetting::Addresses);
-    let footer = if can_edit {
+    let highlighted = guard.highlighted(*selected);
+    let gone = highlighted.is_none()
+        && (info.details.as_ref()).is_some_and(|details| !address_entries(details).is_empty());
+    let choose = format!("{CHOOSE_ANOTHER} · Esc back");
+    let footer = if gone {
+        &choose
+    } else if can_edit {
         if app.key_bar {
             "↑↓ list · Tab focus · Tap actions · Esc back"
         } else {
@@ -5132,14 +5155,19 @@ fn draw_addresses_subview(
         }
     }
 
+    if let Some(y) = buttons_y {
+        // One of them takes the main address away, which is the first of the list.
+        guard.row_at(row(inner, y), 0);
+    }
     let list_top = y;
     let avail = status_row.saturating_sub(list_top) as usize;
     let own_hs = details.own_homeserver.as_deref();
-    let sel_pills = if !entries.is_empty() && avail > 0 && can_edit && !busy {
-        address_pills(&entries[*selected], *selected, own_hs, false)
-    } else {
-        Vec::new()
-    };
+    let sel_pills =
+        if !entries.is_empty() && avail > 0 && can_edit && !busy && highlighted.is_some() {
+            address_pills(&entries[*selected], *selected, own_hs, false)
+        } else {
+            Vec::new()
+        };
     let sel_pills_w: usize = sel_pills.iter().map(|(l, _)| width(l) + 1).sum();
     let inline_ok = if !entries.is_empty() && avail > 0 {
         let sel_tag_text = address_tag_text(&entries[*selected]);
@@ -5299,7 +5327,7 @@ fn draw_addresses_subview(
     } else if avail > 0 {
         for (idx, entry) in entries.iter().enumerate().skip(skip).take(visible) {
             let r = row(inner, y);
-            let is_sel = idx == *selected;
+            let is_sel = Some(idx) == highlighted;
             if !is_sel
                 && wrapped_confirm
                     .as_ref()
@@ -5308,6 +5336,7 @@ fn draw_addresses_subview(
                 y += 1;
                 continue;
             }
+            guard.row_at(r, idx);
             let row_hit = hit(Click::AddressRow(idx));
             let tag_text = address_tag_text(entry);
             let inline_pills = if is_sel && inline_ok {
@@ -5345,6 +5374,7 @@ fn draw_addresses_subview(
             y += 1;
             if is_sel && extra_row {
                 let btn_r = row(inner, y);
+                guard.row_at(btn_r, idx);
                 let short_pills = address_pills(entry, idx, own_hs, true);
                 let (pills, pill_rect) = if 2 + tight_pills_width(&sel_pills) <= room {
                     (
@@ -5412,7 +5442,9 @@ fn draw_addresses_subview(
             info.busy,
             error.or(info.error.as_deref()),
             notice.or(info.notice.as_deref()),
-            if can_edit {
+            if gone {
+                "That address is gone."
+            } else if can_edit {
                 "Use #name (your homeserver) or #name:server."
             } else {
                 "Read-only: you do not have permission to edit room addresses."

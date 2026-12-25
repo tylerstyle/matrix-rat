@@ -1122,7 +1122,7 @@ impl App {
                 &popup.filter,
                 "Filter",
                 "Unignore",
-                !popup.filtered.is_empty(),
+                popup.selected_user().is_some(),
                 Go,
             ),
             // Its keys type only into the reason (a paste moves the focus there).

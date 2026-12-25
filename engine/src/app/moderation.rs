@@ -401,9 +401,15 @@ impl App {
                     popup.select_last();
                 }
             }
-            (KeyCode::Enter, KeyModifiers::NONE) => self.activate_pinned_selected(),
+            (KeyCode::Enter, KeyModifiers::NONE) => {
+                if self.row_key_counts() {
+                    self.activate_pinned_selected();
+                }
+            }
             (KeyCode::Delete, KeyModifiers::NONE) | (KeyCode::Char('u'), KeyModifiers::NONE) => {
-                self.unpin_pinned_selected()
+                if self.row_key_counts() {
+                    self.unpin_pinned(None);
+                }
             }
             _ => {}
         }
@@ -416,10 +422,8 @@ impl App {
     }
 
     pub(super) fn activate_pinned_at(&mut self, index: usize) {
-        if let Some(Modal::Pinned(popup)) = &mut self.modal
-            && index < popup.items.len()
-        {
-            popup.selected = index;
+        if let Some(Modal::Pinned(popup)) = &mut self.modal {
+            popup.point_at(index);
         }
         self.activate_pinned_selected();
     }
@@ -438,15 +442,14 @@ impl App {
     }
 
     pub(super) fn unpin_pinned_at(&mut self, index: usize) {
-        if let Some(Modal::Pinned(popup)) = &mut self.modal
-            && index < popup.items.len()
-        {
-            popup.selected = index;
+        if self.row_click_counts(Some(index)) {
+            self.unpin_pinned(Some(index));
         }
-        self.unpin_pinned_selected();
     }
 
-    fn unpin_pinned_selected(&mut self) {
+    /// Unpins the message at `index` of the list, or the highlighted one. The highlight stays
+    /// where it is.
+    fn unpin_pinned(&mut self, index: Option<usize>) {
         let is_demo = self.is_demo();
         let worker_live = self.worker_live();
         let Some(Modal::Pinned(popup)) = &mut self.modal else {
@@ -455,7 +458,11 @@ impl App {
         if !popup.can_pin {
             return;
         }
-        let Some(item) = popup.selected_item() else {
+        let item = match index {
+            Some(index) => popup.items.get(index),
+            None => popup.selected_item(),
+        };
+        let Some(item) = item else {
             return;
         };
         let room_id = popup.room_id.clone();

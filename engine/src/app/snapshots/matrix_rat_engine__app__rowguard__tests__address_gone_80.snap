@@ -1,0 +1,28 @@
+---
+source: engine/src/app/rowguard.rs
+expression: text
+---
+"╭ 1 Rooms ────────── + ╮╭ 2 #Rats ─────────────────────────────────────────────╮"
+"│ F╭ Room addresses ────────────────────────────────────────────────────────╮  │"
+"│ ○│ Main address: #main:example.org                                        │  │"
+"│ R│ Address      ________________________________________________________  │  │"
+"│▌ │ [Create local]  [Publish alt]  [Clear main]                            │  │"
+"│▌ │                                                                        │  │"
+"│  │ Published & local addresses                                            │  │"
+"│  │   #main:example.org [main]                                             │  │"
+"│  │   #bees:example.org [alt·local]                                        │  │"
+"│  │                                                                        │  │"
+"│  │                                                                        │  │"
+"│  │                                                                        │  │"
+"│  │                                                                        │  │"
+"│  │                                                                        │  │"
+"│  │                                                                        │  │"
+"│  │                                                                        │  │"
+"│  │                                                                        │  │"
+"│  │                                                                        │  │"
+"│  │                                                                        │  │"
+"│  │                                                                        │──╯"
+"│  │                                                                        │ ─╮"
+"│  │ That address is gone.                                                  │  │"
+"╰──╰────────────────────────────────────────── ↑↓ choose another · Esc back ╯──╯"
+" ◌ connecting…  Enter send    Ctrl-P palette  F1 help  F2 settings  F3 rat-dark "

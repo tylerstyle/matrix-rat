@@ -21,6 +21,7 @@ use crate::modal::{
     ToastPopup,
 };
 use crate::notify::NotificationPermission;
+use crate::rowguard::CHOOSE_ANOTHER;
 use crate::scroll::{self, Drawn};
 use crate::text::{sanitize, sanitize_line, split_at_width, truncate, width};
 use crate::theme::{Role, Theme};
@@ -2731,17 +2732,17 @@ fn ignored_users(
     popup_state: &mut IgnoredUsersPopup,
 ) {
     let list_rows = popup_state.filtered.len().clamp(3, 12) as u16;
+    popup_state.guard.drawn();
+    let highlighted = popup_state.guard.highlighted(popup_state.selected);
     let Some(rect) = centered(area, 64, list_rows + 6) else {
         return;
     };
-    let inner = popup(
-        frame,
-        app,
-        area,
-        rect,
-        "Ignored users",
-        "Enter / Del unignore · ↑↓ select · Esc close",
-    );
+    let footer = if highlighted.is_none() && !popup_state.filtered.is_empty() {
+        format!("{CHOOSE_ANOTHER} · Esc close")
+    } else {
+        "Enter / Del unignore · ↑↓ select · Esc close".to_owned()
+    };
+    let inner = popup(frame, app, area, rect, "Ignored users", &footer);
     let theme = app.theme.clone();
     let filter_row = row(inner, 0);
     let (cursor, filter_rect) = field(
@@ -2829,7 +2830,8 @@ fn ignored_users(
             if rect.width == 0 {
                 continue;
             }
-            let selected = index == popup_state.selected;
+            popup_state.guard.row_at(rect, index);
+            let selected = Some(index) == highlighted;
             let marker = if selected { "› " } else { "  " };
             let user = popup_state
                 .all
@@ -3020,6 +3022,7 @@ fn report(frame: &mut Frame, app: &mut App, area: Rect, form: &mut ReportForm) {
 }
 
 fn pinned(frame: &mut Frame, app: &mut App, area: Rect, popup_state: &mut PinnedPopup) {
+    popup_state.guard.drawn();
     let w = area.width.saturating_sub(4).clamp(24, 72);
     let h = area.height.saturating_sub(2).clamp(8, 22);
     let Some(rect) = centered(area, w, h) else {
@@ -3030,7 +3033,10 @@ fn pinned(frame: &mut Frame, app: &mut App, area: Rect, popup_state: &mut Pinned
         " Pinned — {} ",
         truncate(&room, w.saturating_sub(14) as usize)
     );
-    let footer = if popup_state.can_pin {
+    let choose = format!("{CHOOSE_ANOTHER} · Esc close");
+    let footer = if popup_state.guard.nobody() && !popup_state.items.is_empty() {
+        &choose
+    } else if popup_state.can_pin {
         "Enter jump · Del/u unpin · Esc close"
     } else {
         "Enter jump · Esc close"
@@ -3078,8 +3084,9 @@ fn pinned(frame: &mut Frame, app: &mut App, area: Rect, popup_state: &mut Pinned
     for (vis, index) in (start..end).enumerate() {
         let item = &popup_state.items[index];
         let y = inner.y + (vis * rows_per_item) as u16;
-        let selected = index == popup_state.selected;
+        let selected = popup_state.guard.highlighted(popup_state.selected) == Some(index);
         let row_area = Rect::new(inner.x, y, inner.width, rows_per_item as u16);
+        popup_state.guard.row_at(row_area, index);
 
         let bg_style = if selected {
             theme.style(Role::Pill)

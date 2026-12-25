@@ -13,6 +13,7 @@ use jiff::{SignedDuration, Timestamp, ZonedDateTime, civil};
 use serde::{Deserialize, Serialize};
 
 use crate::lineedit::LineEdit;
+use crate::rowguard::RowGuard;
 use crate::storage::{Aside, Key, Storage};
 use crate::time::Zone;
 
@@ -916,7 +917,9 @@ pub enum Stage {
 /// found about them is kept here while the popup is open, and goes with it.
 #[derive(Clone)]
 pub struct SavedPopup {
+    /// The highlighted message, unless none is: `guard` knows.
     pub selected: usize,
+    pub guard: RowGuard,
     pub scroll: usize,
     /// Entries shown as of the last draw; PageUp/PageDown move by it.
     pub page: usize,
@@ -949,6 +952,7 @@ impl SavedPopup {
     pub fn list() -> Self {
         Self {
             selected: 0,
+            guard: RowGuard::default(),
             scroll: 0,
             page: 0,
             reveal: true,
@@ -988,19 +992,23 @@ impl SavedPopup {
     }
 
     pub fn step(&mut self, delta: isize, len: usize) {
-        if len == 0 {
-            self.selected = 0;
-            return;
-        }
-        self.selected = (self.selected as isize + delta).clamp(0, len as isize - 1) as usize;
+        self.selected = self.guard.step(self.selected, delta, len);
         self.reveal = true;
     }
 
     pub fn select(&mut self, index: usize, len: usize) {
         if index < len {
             self.selected = index;
+            self.guard.chosen();
             self.reveal = true;
         }
+    }
+
+    /// The list was `before` and is `now`, by room and message: the highlight stays with its
+    /// message, or goes with it.
+    pub fn follow(&mut self, before: &[(String, String)], now: &[(String, String)]) {
+        self.selected = self.guard.changed(before, now, self.selected);
+        self.reveal = true;
     }
 
     pub fn scroll_by(&mut self, entries: isize) {

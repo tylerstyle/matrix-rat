@@ -1,0 +1,1086 @@
+//! The app's side of [`crate::rowguard`]: in the lists whose keys and buttons act at once, a
+//! key or a click never acts on another entry than the one the user saw highlighted, or
+//! clicked on.
+
+use super::*;
+use crate::manage::SettingSubview;
+use crate::rowguard::{JUST_CHANGED, RowGuard};
+use crate::saved::Stage;
+
+impl App {
+    /// What guards the rows of the open list, and which of them the highlight is on.
+    fn guarded_list(&self) -> Option<(&RowGuard, usize)> {
+        if let Some(Modal::RoomInfo(info)) = &self.modal {
+            if let Some(SettingSubview::Addresses { selected, .. }) = &info.setting_view {
+                return Some((&info.address_guard, *selected));
+            }
+            return Some((&info.guard, info.selected));
+        }
+        if let Some(Modal::IgnoredUsers(popup)) = &self.modal {
+            return Some((&popup.guard, popup.selected));
+        }
+        if let Some(Modal::Pinned(popup)) = &self.modal {
+            return Some((&popup.guard, popup.selected));
+        }
+        if let Some(Modal::Saved(popup)) = &self.modal
+            && matches!(popup.stage, Stage::List)
+        {
+            return Some((&popup.guard, popup.selected));
+        }
+        None
+    }
+
+    /// Whether a key may act at once on the highlighted entry of the open list. Where nobody
+    /// is highlighted it does nothing, and the popup says how to go on; where the list has
+    /// just changed under it, the user is told.
+    pub(super) fn row_key_counts(&mut self) -> bool {
+        let Some((guard, at)) = self.guarded_list() else {
+            return true;
+        };
+        let (counts, nobody) = (guard.key_counts(at), guard.nobody());
+        if !counts && !nobody {
+            self.show_toast(JUST_CHANGED);
+        }
+        counts
+    }
+
+    /// Whether a click may act at once on the entry at `row`, or on the highlighted one. The
+    /// user is told where not.
+    pub(super) fn row_click_counts(&mut self, row: Option<usize>) -> bool {
+        let Some((guard, at)) = self.guarded_list() else {
+            return true;
+        };
+        let counts = guard.click_counts(row.unwrap_or(at));
+        if !counts {
+            self.show_toast(JUST_CHANGED);
+        }
+        counts
+    }
+
+    /// Whether `hit` is something in a list that has changed since it was drawn, so that the
+    /// click is on what is not there any more. Closing the popup is not, nor is a key of the
+    /// key bar, which is held to what holds for the key.
+    pub(super) fn clicked_unseen(&mut self, hit: Option<HitId>) -> bool {
+        let in_list = !matches!(
+            hit,
+            None | Some(HitId::Backdrop | HitId::Overlay | HitId::PopupEscape | HitId::KeyBar(_))
+        );
+        let unseen = in_list && self.guarded_list().is_some_and(|(guard, _)| guard.unseen());
+        if unseen {
+            self.dirty = true;
+            self.show_toast(JUST_CHANGED);
+        }
+        unseen
+    }
+
+    /// For the tests, where no time passes: the user has seen what has changed in the open
+    /// list.
+    #[cfg(test)]
+    pub(super) fn settle_rows(&mut self) {
+        match &mut self.modal {
+            Some(Modal::RoomInfo(info)) => {
+                info.guard.settle();
+                info.address_guard.settle();
+            }
+            Some(Modal::IgnoredUsers(popup)) => popup.guard.settle(),
+            Some(Modal::Pinned(popup)) => popup.guard.settle(),
+            Some(Modal::Saved(popup)) => popup.guard.settle(),
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use tokio::sync::mpsc::UnboundedReceiver;
+
+    use super::super::*;
+    use crate::input::{
+        InputEvent, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
+    use crate::manage::{InfoPopup, InfoRow, RoomSetting, SettingSubview};
+    use crate::matrix::{
+        ManageCmd, ManageEvent, MatrixHandle, RoomCategory, RoomDetails, RoomImagePackInfo,
+        RoomKnockRequest, RoomSettingsPower, RoomSummary, SpaceChild, SpaceDetails,
+    };
+    use crate::model::PinnedMessage;
+    use crate::saved::SavedItem;
+    use crate::time::given::GivenClock;
+    use crate::ui;
+    use crate::verify::GUARD;
+
+    const ROOM: &str = "!rats:example.org";
+    const CAROL: &str = "@carol:example.org";
+    const DAVE: &str = "@dave:example.org";
+    const ERIN: &str = "@erin:example.org";
+    /// A screen of the usual size, and a phone's.
+    const SIZES: [(u16, u16); 2] = [(80, 24), (41, 30)];
+
+    struct Seat {
+        app: App,
+        terminal: Terminal<TestBackend>,
+        commands: UnboundedReceiver<MatrixCmd>,
+        clock: GivenClock,
+    }
+
+    impl Seat {
+        /// An app with an account and one room in which everything may be done, open.
+        fn take((width, height): (u16, u16)) -> Self {
+            let clock = GivenClock::start();
+            let (handle, commands) = MatrixHandle::for_test();
+            let config = crate::config::Config::default();
+            let mut app = App::new(&config, std::path::PathBuf::new(), Some(handle));
+            app.on_matrix(MatrixEvent::LoggedIn {
+                user_id: "@me:example.org".into(),
+            });
+            app.on_matrix(MatrixEvent::Rooms(vec![RoomSummary {
+                encrypted: false,
+                id: ROOM.into(),
+                name: "Rats".into(),
+                category: RoomCategory::Room,
+                notifications: 0,
+                server_notifications: 0,
+                mention: false,
+                mentions: 0,
+                unread: false,
+                marked_unread: false,
+                preview: None,
+                avatar: None,
+                alias: None,
+                direct: false,
+                muted: false,
+                call_participants: 0,
+                lineage: Default::default(),
+            }]));
+            app.rooms[0].power.can_pin = true;
+            let mut seat = Self {
+                app,
+                terminal: Terminal::new(TestBackend::new(width, height)).unwrap(),
+                commands,
+                clock,
+            };
+            seat.look();
+            seat
+        }
+
+        /// Draws, and gives back what is on the screen.
+        fn look(&mut self) -> String {
+            let app = &mut self.app;
+            self.terminal.draw(|f| ui::draw(f, app)).unwrap();
+            format!("{}", self.terminal.backend())
+        }
+
+        /// Draws only if `drawn`: the change comes between the last draw and the key.
+        fn glance(&mut self, drawn: bool) {
+            if drawn {
+                self.look();
+            }
+        }
+
+        fn press(&mut self, code: KeyCode) {
+            self.press_with(code, KeyModifiers::NONE);
+        }
+
+        fn press_with(&mut self, code: KeyCode, mods: KeyModifiers) {
+            self.app
+                .on_event(InputEvent::Key(KeyEvent::new(code, mods)));
+        }
+
+        fn click(&mut self, (column, row): (u16, u16)) {
+            self.app.on_event(InputEvent::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            }));
+        }
+
+        /// Where `needle` stands on the screen, one cell into it, as of a new draw.
+        fn spot(&mut self, needle: &str) -> (u16, u16) {
+            self.spots(needle)[0]
+        }
+
+        fn spots(&mut self, needle: &str) -> Vec<(u16, u16)> {
+            let text = self.look();
+            let mut out = Vec::new();
+            for (row, line) in text.lines().enumerate() {
+                for (byte, _) in line.match_indices(needle) {
+                    // The backend prints a quote before each row; one cell into the button.
+                    out.push((crate::text::width(&line[..byte]) as u16, row as u16));
+                }
+            }
+            assert!(!out.is_empty(), "{needle:?} not on screen:\n{text}");
+            out
+        }
+
+        /// What was sent since the last call.
+        fn sent(&mut self) -> Vec<MatrixCmd> {
+            std::iter::from_fn(|| self.commands.try_recv().ok()).collect()
+        }
+
+        /// Whom an acceptance was sent for since the last call.
+        fn let_in(&mut self) -> Vec<String> {
+            self.sent()
+                .into_iter()
+                .filter_map(|command| match command {
+                    MatrixCmd::Manage(ManageCmd::AcceptKnock { user_id, .. }) => Some(user_id),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn info(&mut self) -> &mut InfoPopup {
+            match &mut self.app.modal {
+                Some(Modal::RoomInfo(info)) => info,
+                other => panic!("room info is not open: {other:?}"),
+            }
+        }
+
+        /// The room info is open, with these details, and the user has looked at it.
+        fn open_info(&mut self, details: RoomDetails, row: InfoRow) {
+            self.press(KeyCode::F(4));
+            self.details(details);
+            self.info().select(row);
+            self.look();
+            self.clock.pass(GUARD);
+            self.sent();
+        }
+
+        /// Other details arrive.
+        fn details(&mut self, details: RoomDetails) {
+            self.app.on_matrix(MatrixEvent::Manage(ManageEvent::Info {
+                room_id: ROOM.into(),
+                result: Ok(Box::new(details)),
+            }));
+        }
+
+        fn toast(&self) -> &str {
+            self.app.toast.as_ref().map_or("", |toast| toast.0.as_str())
+        }
+    }
+
+    fn details() -> RoomDetails {
+        RoomDetails {
+            name: "Rats".into(),
+            ..RoomDetails::default()
+        }
+    }
+
+    /// Requests to join of these people, in this order.
+    fn asking(people: &[&str]) -> RoomDetails {
+        RoomDetails {
+            knock_requests: people
+                .iter()
+                .map(|user_id| RoomKnockRequest {
+                    user_id: (*user_id).into(),
+                    name: String::new(),
+                    reason: None,
+                    acceptable: true,
+                    declinable: true,
+                    bannable: true,
+                })
+                .collect(),
+            ..details()
+        }
+    }
+
+    /// Whether some entry of the open list is highlighted (all but the pinned and the saved
+    /// messages mark it).
+    fn marked(text: &str) -> bool {
+        text.contains('›')
+    }
+
+    // ----- requests to join --------------------------------------------------------------
+
+    #[test]
+    fn enter_lets_nobody_in_when_the_highlighted_request_is_gone() {
+        for size in SIZES {
+            for drawn in [false, true] {
+                for (people, at) in [
+                    (vec![DAVE, ERIN], 0),
+                    (vec![CAROL, ERIN], 1),
+                    (vec![CAROL, DAVE], 2),
+                    (vec![DAVE], 0),
+                    (vec![], 0),
+                ] {
+                    let mut seat = Seat::take(size);
+                    seat.open_info(asking(&[CAROL, DAVE, ERIN]), InfoRow::KnockRequest(at));
+                    seat.details(asking(&people));
+                    seat.glance(drawn);
+                    seat.press(KeyCode::Enter);
+                    seat.press(KeyCode::Char(' '));
+                    seat.press(KeyCode::Delete);
+                    seat.press(KeyCode::Delete);
+                    seat.press_with(KeyCode::Char('b'), KeyModifiers::ALT);
+                    seat.press(KeyCode::Enter);
+                    let told = format!("{size:?}, drawn: {drawn}, {people:?}");
+                    let sent = seat.sent();
+                    assert!(sent.is_empty(), "{told}: {sent:?}");
+                    let info = seat.info();
+                    assert!(info.busy.is_none(), "{told}");
+                    assert!(info.confirm.is_none(), "{told}");
+                    assert!(info.ban_prompt.is_none(), "{told}");
+                    assert_eq!(info.filter.as_str(), "", "{told}");
+                    // Also later: nobody is highlighted until the user chooses.
+                    seat.look();
+                    seat.clock.pass(GUARD * 2);
+                    seat.press(KeyCode::Enter);
+                    assert!(seat.sent().is_empty(), "{told}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_room_info_says_that_the_highlighted_request_is_gone_and_how_to_go_on() {
+        for size in SIZES {
+            let mut seat = Seat::take(size);
+            seat.open_info(asking(&[CAROL, DAVE]), InfoRow::KnockRequest(0));
+            assert!(marked(&seat.look()));
+            seat.details(asking(&[DAVE]));
+            let text = seat.look();
+            assert!(!marked(&text), "{text}");
+            assert!(!text.contains(" accept "), "{text}");
+            assert!(text.contains("That entry is gone."), "{text}");
+            assert!(text.contains("↑↓ choose another"), "{text}");
+            insta::assert_snapshot!(format!("request_gone_{}", size.0), text);
+            seat.press(KeyCode::Down);
+            let text = seat.look();
+            assert!(marked(&text), "{text}");
+            assert!(!text.contains("That entry is gone."), "{text}");
+        }
+    }
+
+    /// Down goes to who has come to the place, up to the one above it, so that one request
+    /// after the other can be answered.
+    #[test]
+    fn a_step_goes_on_from_the_place_of_the_request_that_is_gone() {
+        for (gone, left, down, up) in [
+            (0, [DAVE, ERIN], Some(DAVE), None),
+            (1, [CAROL, ERIN], Some(ERIN), Some(CAROL)),
+            // Below the requests the list goes on with other things.
+            (2, [CAROL, DAVE], None, Some(DAVE)),
+        ] {
+            for (step, whom) in [(KeyCode::Down, down), (KeyCode::Up, up)] {
+                for drawn in [false, true] {
+                    let mut seat = Seat::take(SIZES[0]);
+                    seat.open_info(asking(&[CAROL, DAVE, ERIN]), InfoRow::KnockRequest(gone));
+                    seat.details(asking(&left));
+                    seat.glance(drawn);
+                    seat.press(step);
+                    let there = seat.info().selected_knock_request();
+                    assert_eq!(
+                        there.map(|req| req.user_id.as_str()),
+                        whom,
+                        "{gone}, {step:?}"
+                    );
+                    if let Some(whom) = whom {
+                        // Only the highlighted one went: the step went where it was meant to.
+                        seat.press(KeyCode::Enter);
+                        assert_eq!(seat.let_in(), [whom], "{gone}, {step:?}, {drawn}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn enter_lets_in_who_was_highlighted_wherever_their_request_has_moved() {
+        for drawn in [false, true] {
+            for people in [vec![DAVE, ERIN], vec![ERIN, CAROL, DAVE], vec![DAVE]] {
+                let mut seat = Seat::take(SIZES[0]);
+                seat.open_info(asking(&[CAROL, DAVE, ERIN]), InfoRow::KnockRequest(1));
+                seat.details(asking(&people));
+                seat.glance(drawn);
+                seat.press(KeyCode::Enter);
+                assert_eq!(seat.let_in(), [DAVE], "{people:?}, drawn: {drawn}");
+            }
+        }
+    }
+
+    /// The step was meant for the list as it was: it can have gone to a request that has just
+    /// come, and that nobody has read.
+    #[test]
+    fn enter_after_a_step_into_requests_that_have_just_changed_waits() {
+        for drawn in [false, true] {
+            let mut seat = Seat::take(SIZES[0]);
+            seat.open_info(asking(&[CAROL, ERIN]), InfoRow::KnockRequest(0));
+            seat.details(asking(&[CAROL, DAVE, ERIN]));
+            seat.glance(drawn);
+            seat.press(KeyCode::Down);
+            seat.press(KeyCode::Enter);
+            assert!(seat.let_in().is_empty(), "drawn: {drawn}");
+            assert_eq!(seat.toast(), "The list just changed: please try again");
+            seat.look();
+            seat.clock.pass(GUARD);
+            seat.press(KeyCode::Enter);
+            assert_eq!(seat.let_in(), [DAVE]);
+        }
+    }
+
+    #[test]
+    fn a_click_on_accept_lets_nobody_else_in_when_the_requests_have_just_changed() {
+        for size in SIZES {
+            // The one whose button it was is gone, and the screen does not show it yet.
+            let mut seat = Seat::take(size);
+            seat.open_info(asking(&[CAROL, DAVE]), InfoRow::KnockRequest(0));
+            let accept = seat.spot(" accept ");
+            seat.details(asking(&[DAVE]));
+            seat.click(accept);
+            assert!(seat.let_in().is_empty(), "{size:?}");
+            // It shows it now, and the click was still meant for the list as it was.
+            seat.look();
+            seat.click(accept);
+            seat.click(accept);
+            assert!(seat.let_in().is_empty(), "{size:?}");
+
+            // The button has moved to where another row was.
+            let mut seat = Seat::take(size);
+            seat.open_info(asking(&[DAVE, ERIN]), InfoRow::KnockRequest(0));
+            seat.details(asking(&[CAROL, DAVE, ERIN]));
+            let accept = seat.spot(" accept ");
+            seat.click(accept);
+            assert!(seat.let_in().is_empty(), "{size:?}");
+            assert_eq!(seat.toast(), "The list just changed: please try again");
+            seat.clock.pass(GUARD);
+            let accept = seat.spot(" accept ");
+            seat.click(accept);
+            assert_eq!(seat.let_in(), [DAVE], "{size:?}");
+        }
+    }
+
+    /// The topic has a line more now, and what stands below it has moved without any request
+    /// having come or gone.
+    #[test]
+    fn a_double_click_on_accept_lets_nobody_else_in_when_the_window_has_just_moved() {
+        for size in SIZES {
+            let mut seat = Seat::take(size);
+            seat.open_info(asking(&[CAROL, DAVE]), InfoRow::KnockRequest(1));
+            let accept = seat.spot(" accept ");
+            seat.details(RoomDetails {
+                topic: "All about rats".into(),
+                ..asking(&[CAROL, DAVE])
+            });
+            seat.look();
+            assert_ne!(seat.spot(" accept "), accept, "{size:?}");
+            seat.click(accept);
+            seat.look();
+            seat.click(accept);
+            assert!(seat.let_in().is_empty(), "{size:?}");
+            // What has not moved can be used at once.
+            seat.look();
+            seat.clock.pass(GUARD);
+            seat.details(RoomDetails {
+                topic: "All about cats".into(),
+                ..asking(&[CAROL, DAVE])
+            });
+            let accept = seat.spot(" accept ");
+            let whose = seat
+                .info()
+                .selected_knock_request()
+                .unwrap()
+                .user_id
+                .clone();
+            seat.click(accept);
+            assert_eq!(seat.let_in(), [whose], "{size:?}");
+        }
+    }
+
+    // ----- the room info's other rows that act at once -----------------------------------
+
+    fn rooms_inside(rooms: &[&str]) -> RoomDetails {
+        RoomDetails {
+            space: Some(SpaceDetails {
+                children: rooms
+                    .iter()
+                    .map(|name| SpaceChild {
+                        room_id: format!("!{name}:example.org"),
+                        name: (*name).into(),
+                        ..SpaceChild::default()
+                    })
+                    .collect(),
+                more: false,
+                can_edit: true,
+            }),
+            ..details()
+        }
+    }
+
+    fn packs(names: &[&str]) -> RoomDetails {
+        RoomDetails {
+            image_packs: names
+                .iter()
+                .map(|name| RoomImagePackInfo {
+                    state_key: (*name).into(),
+                    name: (*name).into(),
+                    ..RoomImagePackInfo::default()
+                })
+                .collect(),
+            ..details()
+        }
+    }
+
+    #[test]
+    fn no_other_room_of_a_space_is_suggested_when_the_highlighted_one_is_gone() {
+        for drawn in [false, true] {
+            let mut seat = Seat::take(SIZES[0]);
+            seat.open_info(rooms_inside(&["ants", "bees", "cats"]), InfoRow::Child(1));
+            seat.details(rooms_inside(&["ants", "cats"]));
+            seat.glance(drawn);
+            for code in [KeyCode::Char(' '), KeyCode::Delete, KeyCode::Enter] {
+                seat.press(code);
+            }
+            let sent = seat.sent();
+            assert!(sent.is_empty(), "drawn: {drawn}: {sent:?}");
+            assert_eq!(seat.info().filter.as_str(), "");
+            assert!(seat.info().confirm.is_none());
+            seat.press(KeyCode::Down);
+            seat.press(KeyCode::Char(' '));
+            assert!(matches!(
+                seat.sent().as_slice(),
+                [MatrixCmd::Manage(ManageCmd::EditSpace { child_id, .. })]
+                    if child_id == "!cats:example.org"
+            ));
+        }
+    }
+
+    #[test]
+    fn no_other_image_pack_is_switched_when_the_highlighted_one_is_gone() {
+        for drawn in [false, true] {
+            let mut seat = Seat::take(SIZES[0]);
+            seat.open_info(packs(&["ants", "bees"]), InfoRow::ImagePack(0));
+            seat.details(packs(&["bees"]));
+            seat.glance(drawn);
+            for code in [
+                KeyCode::Enter,
+                KeyCode::Char(' '),
+                KeyCode::Left,
+                KeyCode::Right,
+            ] {
+                seat.press(code);
+            }
+            let sent = seat.sent();
+            assert!(sent.is_empty(), "drawn: {drawn}: {sent:?}");
+            assert_eq!(seat.info().filter.as_str(), "");
+        }
+        // A click on a pack switches it, so it is held to the same.
+        let mut seat = Seat::take(SIZES[0]);
+        seat.open_info(packs(&["ants", "bees"]), InfoRow::Leave);
+        let ants = seat.spot("ants");
+        seat.details(packs(&["bees"]));
+        seat.click(ants);
+        seat.look();
+        seat.click(ants);
+        let sent = seat.sent();
+        assert!(sent.is_empty(), "{sent:?}");
+        seat.clock.pass(GUARD);
+        seat.click(ants);
+        assert!(matches!(
+            seat.sent().as_slice(),
+            [MatrixCmd::SetImagePackEnabledGlobally { state_key, enabled: true, .. }]
+                if state_key == "bees"
+        ));
+    }
+
+    // ----- the addresses of a room -------------------------------------------------------
+
+    /// A room with this main address and these other ones, which may all be changed.
+    fn addresses(main: &str, alts: &[&str], local: &[&str]) -> RoomDetails {
+        let full = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| format!("#{name}:example.org"))
+                .collect()
+        };
+        RoomDetails {
+            canonical_alias: Some(format!("#{main}:example.org")),
+            alt_aliases: full(alts),
+            local_aliases: full(local),
+            own_homeserver: Some("example.org".into()),
+            settings_power: RoomSettingsPower {
+                can_aliases: true,
+                ..RoomSettingsPower::default()
+            },
+            ..details()
+        }
+    }
+
+    impl Seat {
+        /// The addresses are open, the one at `row` is highlighted, and the keys are at the
+        /// buttons.
+        fn open_addresses(&mut self, details: RoomDetails, row: usize) {
+            self.press(KeyCode::F(4));
+            self.details(details);
+            self.info().settings_open = true;
+            self.info().select(InfoRow::Setting(RoomSetting::Addresses));
+            self.press(KeyCode::Enter);
+            assert!(matches!(
+                self.info().setting_view,
+                Some(SettingSubview::Addresses { .. })
+            ));
+            self.press(KeyCode::Tab);
+            for _ in 0..row {
+                self.press(KeyCode::Down);
+            }
+            self.look();
+            self.clock.pass(GUARD);
+            self.sent();
+        }
+
+        /// The main and the other addresses that were sent since the last call.
+        fn published(&mut self) -> Vec<(Option<String>, Vec<String>)> {
+            self.sent()
+                .into_iter()
+                .filter_map(|command| match command {
+                    MatrixCmd::Manage(ManageCmd::SetAddresses {
+                        canonical,
+                        alt_aliases,
+                        ..
+                    }) => Some((canonical, alt_aliases)),
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    #[test]
+    fn no_other_address_is_changed_when_the_highlighted_one_is_gone() {
+        for size in SIZES {
+            for drawn in [false, true] {
+                let mut seat = Seat::take(size);
+                seat.open_addresses(addresses("main", &["ants", "bees"], &["bees"]), 1);
+                seat.details(addresses("main", &["bees"], &["bees"]));
+                seat.glance(drawn);
+                for code in [
+                    KeyCode::Char('m'),
+                    KeyCode::Char('u'),
+                    KeyCode::Delete,
+                    KeyCode::Delete,
+                ] {
+                    seat.press(code);
+                }
+                let sent = seat.sent();
+                assert!(sent.is_empty(), "{size:?}, drawn: {drawn}: {sent:?}");
+                let text = seat.look();
+                assert!(text.contains("↑↓ choose another"), "{text}");
+                assert!(!text.contains("[Unpublish]"), "{text}");
+                assert!(text.contains("That address is gone."), "{text}");
+                insta::assert_snapshot!(format!("address_gone_{}", size.0), text);
+                seat.press(KeyCode::Down);
+                seat.press(KeyCode::Char('u'));
+                let main = Some("#main:example.org".to_owned());
+                assert_eq!(seat.published(), [(main, vec![])]);
+            }
+        }
+    }
+
+    #[test]
+    fn the_highlight_stays_with_its_address_as_the_addresses_move() {
+        for drawn in [false, true] {
+            let mut seat = Seat::take(SIZES[0]);
+            seat.open_addresses(addresses("main", &["ants", "bees"], &[]), 2);
+            // Somebody else has made another one the main address.
+            seat.details(addresses("ants", &["bees", "main"], &[]));
+            seat.glance(drawn);
+            seat.press(KeyCode::Char('u'));
+            assert_eq!(
+                seat.published(),
+                [(
+                    Some("#ants:example.org".to_owned()),
+                    vec!["#main:example.org".to_owned()]
+                )],
+                "drawn: {drawn}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_click_on_an_address_button_changes_no_other_address() {
+        for size in SIZES {
+            for button in ["[Make main]", "[Unpublish]"] {
+                let mut seat = Seat::take(size);
+                seat.open_addresses(addresses("main", &["ants", "bees"], &[]), 1);
+                let at = seat.spot(button);
+                seat.details(addresses("main", &["bees"], &[]));
+                seat.click(at);
+                seat.look();
+                seat.click(at);
+                seat.click(at);
+                let sent = seat.sent();
+                assert!(sent.is_empty(), "{size:?}, {button}: {sent:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_click_on_clear_main_takes_no_other_main_address_away() {
+        for (size, button) in [(SIZES[0], "[Clear main]"), (SIZES[1], "[No main]")] {
+            let mut seat = Seat::take(size);
+            seat.open_addresses(addresses("ants", &["bees"], &[]), 0);
+            let at = seat.spot(button);
+            seat.details(addresses("bees", &["ants"], &[]));
+            seat.click(at);
+            seat.look();
+            seat.click(at);
+            assert!(seat.published().is_empty(), "{size:?}");
+            assert_eq!(seat.toast(), "The list just changed: please try again");
+            seat.clock.pass(GUARD);
+            seat.click(at);
+            let alts = vec!["#ants:example.org".to_owned()];
+            assert_eq!(seat.published(), [(None, alts)], "{size:?}");
+        }
+    }
+
+    // ----- ignored users -----------------------------------------------------------------
+
+    impl Seat {
+        fn ignored(&mut self, people: &[&str]) {
+            let people = people.iter().map(|user_id| (*user_id).into()).collect();
+            self.app.on_matrix(MatrixEvent::IgnoredUsers(people));
+        }
+
+        /// The ignored users are open, and the one at `row` is highlighted.
+        fn open_ignored(&mut self, people: &[&str], row: usize) {
+            self.ignored(people);
+            self.app.modal = Some(Modal::IgnoredUsers(crate::modal::IgnoredUsersPopup::new(
+                &self.app.ignored_users,
+            )));
+            for _ in 0..row {
+                self.press(KeyCode::Down);
+            }
+            self.look();
+            self.clock.pass(GUARD);
+            self.sent();
+        }
+
+        /// Who was not to be ignored any more since the last call.
+        fn unignored(&mut self) -> Vec<String> {
+            self.sent()
+                .into_iter()
+                .filter_map(|command| match command {
+                    MatrixCmd::UnignoreUser { user_id } => Some(user_id),
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    #[test]
+    fn nobody_else_is_unignored_when_the_highlighted_user_is_gone() {
+        for size in SIZES {
+            for drawn in [false, true] {
+                for code in [KeyCode::Enter, KeyCode::Delete] {
+                    let mut seat = Seat::take(size);
+                    seat.open_ignored(&[CAROL, DAVE, ERIN], 1);
+                    seat.press(code);
+                    assert_eq!(seat.unignored(), [DAVE]);
+                    seat.ignored(&[CAROL, ERIN]);
+                    seat.glance(drawn);
+                    seat.press(code);
+                    assert!(seat.unignored().is_empty(), "{size:?}, {drawn}, {code:?}");
+                    let text = seat.look();
+                    assert!(!marked(&text), "{text}");
+                    assert!(text.contains("↑↓ choose another"), "{text}");
+                    seat.press(KeyCode::Down);
+                    seat.press(code);
+                    assert_eq!(seat.unignored(), [ERIN], "{size:?}, {drawn}, {code:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_click_on_unignore_means_nobody_else_when_the_list_has_just_changed() {
+        let mut seat = Seat::take(SIZES[0]);
+        seat.open_ignored(&[CAROL, DAVE, ERIN], 0);
+        let button = seat.spot(" unignore ");
+        seat.ignored(&[DAVE, ERIN]);
+        seat.click(button);
+        seat.look();
+        // The first click highlights who is there now, and the second meets their button.
+        seat.click(button);
+        seat.look();
+        seat.click(button);
+        assert!(seat.unignored().is_empty());
+        seat.look();
+        seat.clock.pass(GUARD);
+        seat.click(button);
+        assert_eq!(seat.unignored(), [DAVE]);
+    }
+
+    /// The window is as high as its list is long, so that somebody going from the end of it
+    /// moves everybody.
+    #[test]
+    fn a_double_click_on_unignore_means_nobody_else_when_the_window_has_just_moved() {
+        let people = ["@a:x.org", "@b:x.org", "@c:x.org", "@d:x.org", "@e:x.org"];
+        let mut moved = false;
+        for size in SIZES {
+            for count in [4, 5] {
+                let mut seat = Seat::take(size);
+                seat.open_ignored(&people[..count], 1);
+                let button = seat.spot(" unignore ");
+                seat.ignored(&people[..count - 1]);
+                moved |= seat.spot(" unignore ") != button;
+                seat.click(button);
+                seat.look();
+                seat.click(button);
+                let sent = seat.unignored();
+                assert!(
+                    sent.is_empty() || sent.iter().all(|user_id| user_id == people[1]),
+                    "{size:?}, {count}: {sent:?}"
+                );
+            }
+        }
+        assert!(moved);
+    }
+
+    #[test]
+    fn typing_in_the_filter_highlights_somebody_again() {
+        let mut seat = Seat::take(SIZES[0]);
+        seat.open_ignored(&[CAROL, DAVE, ERIN], 0);
+        seat.ignored(&[DAVE, ERIN]);
+        seat.look();
+        seat.clock.pass(GUARD);
+        seat.press(KeyCode::Char('n'));
+        assert!(marked(&seat.look()));
+        seat.press(KeyCode::Enter);
+        assert_eq!(seat.unignored(), [ERIN]);
+    }
+
+    // ----- pinned messages ---------------------------------------------------------------
+
+    fn pins(ids: &[&str]) -> Vec<PinnedMessage> {
+        ids.iter()
+            .map(|id| PinnedMessage {
+                event_id: (*id).into(),
+                sender: "bob".into(),
+                sender_id: Some("@bob:example.org".into()),
+                day: "Today".into(),
+                date: None,
+                time: "12:00".into(),
+                snippet: format!("note {id}"),
+                redacted: false,
+                undecryptable: false,
+                ignored: false,
+            })
+            .collect()
+    }
+
+    impl Seat {
+        fn pinned(&mut self, ids: &[&str]) {
+            self.app.on_matrix(MatrixEvent::PinnedList {
+                room_id: ROOM.into(),
+                items: pins(ids),
+                error: None,
+            });
+        }
+
+        /// The pinned messages are open, and the one at `row` is highlighted.
+        fn open_pinned(&mut self, ids: &[&str], row: usize) {
+            self.app.perform(Action::OpenPinned);
+            self.pinned(ids);
+            for _ in 0..row {
+                self.press(KeyCode::Down);
+            }
+            self.look();
+            self.clock.pass(GUARD);
+            self.sent();
+        }
+
+        /// What was unpinned since the last call.
+        fn unpinned(&mut self) -> Vec<String> {
+            self.sent()
+                .into_iter()
+                .filter_map(|command| match command {
+                    MatrixCmd::Pin {
+                        event_id,
+                        pinned: false,
+                        ..
+                    } => Some(event_id),
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    #[test]
+    fn no_other_message_is_unpinned_or_opened_when_the_highlighted_one_is_gone() {
+        for size in SIZES {
+            for drawn in [false, true] {
+                for code in [KeyCode::Delete, KeyCode::Char('u')] {
+                    let mut seat = Seat::take(size);
+                    seat.open_pinned(&["$a", "$b", "$c"], 1);
+                    seat.press(code);
+                    assert_eq!(seat.unpinned(), ["$b"]);
+                    seat.pinned(&["$a", "$c"]);
+                    seat.glance(drawn);
+                    seat.press(code);
+                    seat.press(KeyCode::Enter);
+                    let sent = seat.sent();
+                    assert!(sent.is_empty(), "{size:?}, {drawn}, {code:?}: {sent:?}");
+                    let text = seat.look();
+                    assert!(text.contains("↑↓ choose another"), "{text}");
+                    seat.press(KeyCode::Down);
+                    seat.press(code);
+                    assert_eq!(seat.unpinned(), ["$c"], "{size:?}, {drawn}, {code:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_click_on_unpin_means_no_other_message_when_the_list_has_just_changed() {
+        for size in SIZES {
+            let mut seat = Seat::take(size);
+            seat.open_pinned(&["$a", "$b", "$c"], 2);
+            let button = seat.spots(" unpin ")[0];
+            seat.click(button);
+            assert_eq!(seat.unpinned(), ["$a"], "{size:?}");
+            seat.pinned(&["$b", "$c"]);
+            seat.click(button);
+            seat.look();
+            seat.click(button);
+            assert!(seat.unpinned().is_empty(), "{size:?}");
+            // The highlight has stayed with its message.
+            seat.press(KeyCode::Delete);
+            assert_eq!(seat.unpinned(), ["$c"], "{size:?}");
+            seat.clock.pass(GUARD);
+            seat.click(button);
+            assert_eq!(seat.unpinned(), ["$b"], "{size:?}");
+        }
+    }
+
+    // ----- saved messages ----------------------------------------------------------------
+
+    impl Seat {
+        /// The saved messages are open, `ids` from the top, and the one at `row` is
+        /// highlighted.
+        fn open_saved(&mut self, ids: &[&str], row: usize) {
+            for id in ids.iter().rev() {
+                self.app
+                    .bookmarks
+                    .store
+                    .add(SavedItem {
+                        room_id: ROOM.into(),
+                        event_id: (*id).into(),
+                        thread: None,
+                        saved_at: 5,
+                        remind_at: None,
+                        done: false,
+                    })
+                    .unwrap();
+            }
+            assert_eq!(self.saved(), ids);
+            self.app.perform(Action::OpenSaved);
+            for _ in 0..row {
+                self.press(KeyCode::Down);
+            }
+            self.look();
+            self.clock.pass(GUARD);
+        }
+
+        fn saved(&self) -> Vec<String> {
+            let items = self.app.bookmarks.store.items();
+            items.iter().map(|item| item.event_id.clone()).collect()
+        }
+    }
+
+    /// Also with the key held down.
+    #[test]
+    fn del_takes_one_saved_message_off_the_list_and_not_the_next_one_too() {
+        for size in SIZES {
+            for drawn in [false, true] {
+                let mut seat = Seat::take(size);
+                seat.open_saved(&["$a", "$b", "$c"], 1);
+                for _ in 0..3 {
+                    seat.press(KeyCode::Delete);
+                    seat.glance(drawn);
+                }
+                assert_eq!(seat.saved(), ["$a", "$c"], "{size:?}, {drawn}");
+                seat.press(KeyCode::Enter);
+                assert!(matches!(seat.app.modal, Some(Modal::Saved(_))));
+                let text = seat.look();
+                assert!(text.contains("↑↓ choose another"), "{text}");
+                insta::assert_snapshot!(format!("saved_gone_{}", size.0), text);
+                seat.press(KeyCode::Down);
+                seat.press(KeyCode::Delete);
+                assert_eq!(seat.saved(), ["$a"], "{size:?}, {drawn}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_popup_closes_and_the_key_bar_works_while_a_change_is_not_drawn_yet() {
+        let mut seat = Seat::take(SIZES[1]);
+        seat.open_info(asking(&[CAROL, DAVE]), InfoRow::KnockRequest(0));
+        seat.details(asking(&[DAVE]));
+        for hit in [
+            None,
+            Some(HitId::Backdrop),
+            Some(HitId::PopupEscape),
+            Some(HitId::KeyBar(crate::keybar::BarKey::Esc)),
+        ] {
+            assert!(!seat.app.clicked_unseen(hit), "{hit:?}");
+        }
+        let accept = Some(HitId::Do(Action::Manage(crate::manage::Click::KnockAccept)));
+        assert!(seat.app.clicked_unseen(accept));
+        seat.look();
+        assert!(!seat.app.clicked_unseen(accept));
+    }
+
+    #[test]
+    fn the_highlight_stays_with_its_saved_message_as_another_one_goes() {
+        let mut seat = Seat::take(SIZES[0]);
+        seat.open_saved(&["$a", "$b", "$c", "$d"], 2);
+        let first = seat.spots(" remove ")[0];
+        seat.click(first);
+        assert_eq!(seat.saved(), ["$b", "$c", "$d"]);
+        seat.press(KeyCode::Delete);
+        assert_eq!(seat.saved(), ["$b", "$d"]);
+    }
+
+    /// At its end the list moves down as it gets shorter, and the one above comes under the
+    /// mouse.
+    #[test]
+    fn a_second_click_on_remove_does_not_take_the_saved_message_above_either() {
+        for size in SIZES {
+            for drawn in [false, true] {
+                let mut seat = Seat::take(size);
+                let ids: Vec<String> = (0..30).map(|n| format!("${n}")).collect();
+                let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+                seat.open_saved(&ids, 29);
+                // Of the marks, one below the other: the footer says it too.
+                let marks = seat.spots(" remove ");
+                let last = marks.iter().rfind(|spot| spot.0 == marks[0].0);
+                let last = *last.unwrap();
+                seat.click(last);
+                seat.glance(drawn);
+                seat.click(last);
+                assert_eq!(seat.saved(), ids[..29], "{size:?}, drawn: {drawn}");
+                seat.look();
+                seat.clock.pass(GUARD);
+                seat.click(last);
+                assert_eq!(seat.saved(), ids[..28], "{size:?}, drawn: {drawn}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_second_click_on_remove_does_not_take_the_next_saved_message() {
+        for drawn in [false, true] {
+            let mut seat = Seat::take(SIZES[0]);
+            seat.open_saved(&["$a", "$b", "$c"], 2);
+            let first = seat.spots(" remove ")[0];
+            seat.click(first);
+            seat.glance(drawn);
+            seat.click(first);
+            assert_eq!(seat.saved(), ["$b", "$c"], "drawn: {drawn}");
+            seat.look();
+            seat.clock.pass(GUARD);
+            seat.click(first);
+            assert_eq!(seat.saved(), ["$c"], "drawn: {drawn}");
+        }
+    }
+}
