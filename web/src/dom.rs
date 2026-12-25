@@ -187,6 +187,26 @@ pub(crate) fn mark_clean_stopped() {
     let _ = call_crash_overlay("markCleanStopped", None);
 }
 
+/// The page loads again after `ms` at the latest, by the loader's own timer, or sooner
+/// ([`load_again_now`]); from here on it does not ask whether to leave. `false` where it does
+/// not load by itself: it did so twice within half a minute, or nothing can be kept for this
+/// tab, so that nobody could tell.
+#[must_use]
+pub(crate) fn load_again_within(ms: u32) -> bool {
+    call_crash_overlay("loadAgainWithin", Some(&JsValue::from(ms)))
+        .is_some_and(|will| will.as_bool() == Some(true))
+}
+
+/// Loads the page again now, after [`load_again_within`].
+pub(crate) fn load_again_now() {
+    let _ = call_crash_overlay("loadAgainNow", None);
+}
+
+/// The page does not load again by itself after all.
+pub(crate) fn call_off_load_again() {
+    let _ = call_crash_overlay("callOffLoadAgain", None);
+}
+
 /// Tells the loader that a login runs on this page now, or that it has ended here: once the
 /// page has stopped, it loads itself again when that login ends in another tab.
 pub(crate) fn note_own_login(runs: bool) {

@@ -286,6 +286,11 @@ LOGGED_OUT_ELSEWHERE_MSG = (
 LOGGED_OUT_ELSEWHERE_STORAGE_KEY = "mr.logged_out_elsewhere"
 # The open room's ID, this tab's own too (`OPEN_ROOM_KEY` in `web/src/shell.rs`).
 OPEN_ROOM_STORAGE_KEY = "mr.open_room"
+# In `sessionStorage` too: when this tab loaded itself again after a write refused by the gate
+# (seconds, as `mr.crash_loop`), so that it does not do so again and again.
+LOAD_AGAIN_STORAGE_KEY = "mr.load_again"
+LOAD_AGAIN_WINDOW_SECS = 30
+LOAD_AGAIN_MAX = 2
 CRASH_NOTE_STORAGE_KEY = "mr.crash_note"
 CRASH_LOOP_STORAGE_KEY = "mr.crash_loop"
 RESET_EVENT_CACHE_STORAGE_KEY = "mr.reset_event_cache"
@@ -479,6 +484,9 @@ const LOADER_GENERIC_ERROR_MSG = {json.dumps(LOADER_GENERIC_ERROR_MSG)};
 const LOGGED_OUT_ELSEWHERE_MSG = {json.dumps(LOGGED_OUT_ELSEWHERE_MSG)};
 const LOGGED_OUT_ELSEWHERE_KEY = {json.dumps(LOGGED_OUT_ELSEWHERE_STORAGE_KEY)};
 const OPEN_ROOM_KEY = {json.dumps(OPEN_ROOM_STORAGE_KEY)};
+const LOAD_AGAIN_KEY = {json.dumps(LOAD_AGAIN_STORAGE_KEY)};
+const LOAD_AGAIN_WINDOW_SECS = {LOAD_AGAIN_WINDOW_SECS};
+const LOAD_AGAIN_MAX = {LOAD_AGAIN_MAX};
 const DRAFT_COPY_LABEL = {json.dumps(DRAFT_COPY_LABEL)};
 const DRAFT_COPY_DONE = {json.dumps(DRAFT_COPY_DONE)};
 const DRAFT_COPY_FAILED = {json.dumps(DRAFT_COPY_FAILED)};
@@ -674,6 +682,43 @@ const crashOverlay = (() => {{
     cleanStopped = true;
     emptyScreen();
     reloadIfLoginEnded();
+  }};
+
+  let loadAgainTimer = null;
+  const callOffLoadAgain = () => {{
+    if (loadAgainTimer !== null) clearTimeout(loadAgainTimer);
+    loadAgainTimer = null;
+  }};
+
+  const loadAgainNow = () => {{
+    callOffLoadAgain();
+    try {{
+      location.reload();
+    }} catch (_) {{}}
+  }};
+
+  // A page that was refused a write while it was frozen loads again by itself: after `ms` at
+  // the latest, whatever the module does until then, and without asking whether to leave.
+  // Not more than LOAD_AGAIN_MAX times within the window, and not where that cannot be
+  // counted: `false` then, and the page says "Reload to continue".
+  const loadAgainWithin = (ms) => {{
+    try {{
+      const now = Math.floor(Date.now() / 1000);
+      const raw = sessionStorage.getItem(LOAD_AGAIN_KEY) || "";
+      const times = raw.length <= 64 && /^[0-9]+(,[0-9]+)*$/.test(raw) ? raw.split(",").map(Number) : [];
+      const recent = times.filter((at) => at <= now && now - at < LOAD_AGAIN_WINDOW_SECS);
+      if (recent.length >= LOAD_AGAIN_MAX) return false;
+      const next = [...recent, now].join(",");
+      sessionStorage.setItem(LOAD_AGAIN_KEY, next);
+      if (sessionStorage.getItem(LOAD_AGAIN_KEY) !== next) return false;
+    }} catch (_) {{
+      return false;
+    }}
+    stopped = true;
+    cleanStopped = true;
+    callOffLoadAgain();
+    loadAgainTimer = setTimeout(loadAgainNow, ms);
+    return true;
   }};
 
   const isBenignResizeObserverError = (ev) => {{
@@ -1344,6 +1389,9 @@ const crashOverlay = (() => {{
     recordTrap,
     recordCrashLoop,
     markCleanStopped,
+    loadAgainWithin,
+    loadAgainNow,
+    callOffLoadAgain,
     noteOwnLogin,
     showLoggedOutElsewhere,
     teardown,

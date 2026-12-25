@@ -2234,6 +2234,51 @@ const validNote = [
   assert.strictEqual(gate.reopen(), false);
 }
 
+// 2b-again. Loads again by itself twice within half a minute, without asking whether to leave
+// and without a crash note for what comes after; then no more, nor where it cannot be counted.
+{
+  const now = Math.floor(Date.now() / 1000);
+  const { api, windowObj, storage, sessionStore, getReloadCount, flushTimers } = runScaffold();
+  windowObj.addEventListener("beforeunload", (ev) => ev.preventDefault());
+  assert.strictEqual(windowObj.dispatchEvent("beforeunload").defaultPrevented, true);
+  assert.strictEqual(api.loadAgainWithin(3000), true);
+  assert.strictEqual(windowObj.dispatchEvent("beforeunload").defaultPrevented, false);
+  api.recordTrap("wasm-oom-or-trap");
+  assert.strictEqual(storage.has("mr.crash_note"), false);
+  assert.strictEqual(sessionStore.has("mr.crash_loop"), false);
+  assert.strictEqual(getReloadCount(), 0);
+  // The timer's reload, for a module that says nothing more; done before, it comes once.
+  flushTimers();
+  assert.strictEqual(getReloadCount(), 1);
+  assert.strictEqual(api.loadAgainWithin(3000), true);
+  api.loadAgainNow();
+  flushTimers();
+  assert.strictEqual(getReloadCount(), 2);
+  assert.strictEqual(api.loadAgainWithin(3000), false);
+  flushTimers();
+  assert.strictEqual(getReloadCount(), 2);
+  assert.ok(sessionStore.get("mr.load_again").split(",").length === 2);
+
+  // Half a minute later it may again; what is not a list of times counts for nothing.
+  for (const [before, may] of [
+    [`${now - 31},${now - 40}`, true], [`${now - 31},${now - 5}`, true], [`${now - 6},${now - 5}`, false],
+    ["x,y", true], ["1".repeat(80), true],
+  ]) {
+    const it = runScaffold();
+    it.sessionStore.set("mr.load_again", before);
+    assert.strictEqual(it.api.loadAgainWithin(0), may, before);
+  }
+  const called = runScaffold();
+  assert.strictEqual(called.api.loadAgainWithin(3000), true);
+  called.api.callOffLoadAgain();
+  called.flushTimers();
+  assert.strictEqual(called.getReloadCount(), 0);
+  const nowhere = runScaffold({ failSessionStorage: true });
+  assert.strictEqual(nowhere.api.loadAgainWithin(0), false);
+  nowhere.flushTimers();
+  assert.strictEqual(nowhere.getReloadCount(), 0);
+}
+
 // 2c. Nit 2 (repeated teardown skips redundant DOM/SW queries) & Nit 3 (throwing err.name getter)
 {
   const { api, windowObj, storage, getQsaCount, getSwRegCount } = runScaffold({ waitingSw: true });

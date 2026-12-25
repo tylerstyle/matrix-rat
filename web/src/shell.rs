@@ -546,6 +546,8 @@ pub(crate) struct Shell {
     demo: bool,
     /// The app quit: the page shows so, and nothing more is done.
     closed: Cell<bool>,
+    /// The store refused a draft after the page had stopped, when the app hears of nothing.
+    draft_refused: Rc<Cell<bool>>,
     /// The browser was asked to keep the page's storage (once, at the first login).
     storage_kept: Cell<bool>,
     /// The worker, to wait for its end when another page takes over (`lock`).
@@ -829,6 +831,7 @@ impl Shell {
             hardware_keyboard: Cell::new(initial_hw),
             demo,
             closed: Cell::new(false),
+            draft_refused: Rc::default(),
             storage_kept: Cell::new(false),
             worker,
             files,
@@ -917,6 +920,7 @@ impl Shell {
             // per-turn event/time budget, yielding between slices without holding `busy`
             // across `.await` so rAF and user taps never starve.
             let weak = Rc::downgrade(&shell);
+            let draft_refused = shell.draft_refused.clone();
             wasm_bindgen_futures::spawn_local(async move {
                 let mut held = HeldEvents::default();
                 loop {
@@ -944,8 +948,22 @@ impl Shell {
                     let Some(shell) = weak.upgrade() else {
                         return;
                     };
-                    if !shell.run_matrix_batch(&mut held) {
-                        return;
+                    let runs = shell.run_matrix_batch(&mut held);
+                    drop(shell);
+                    if !runs {
+                        // The app hears no more. Whether the store took the last draft still
+                        // counts, until the worker has ended (`lock::load_again`).
+                        loop {
+                            let event = match held.pop() {
+                                Some(event) => Some(event),
+                                None => events.recv().await,
+                            };
+                            match event {
+                                Some(MatrixEvent::DraftNotSaved { .. }) => draft_refused.set(true),
+                                Some(_) => {}
+                                None => return,
+                            }
+                        }
                     }
                     if !held.is_empty() {
                         yield_turn().await;
@@ -3307,6 +3325,12 @@ impl Shell {
     /// (`lock`): flushes draft & tokens cleanly, stops worker, and shows `text`.
     pub(crate) fn lose(&self, text: &str) {
         self.end_well(text, false);
+    }
+
+    /// Whether a new start of the page finds all that is written and not sent: the store
+    /// holds it, as far as known. Not while the app is busy, when nobody can tell.
+    pub(crate) fn drafts_stored(&self) -> bool {
+        !self.draft_refused.get() && self.app.try_borrow().is_ok_and(|app| app.drafts_stored())
     }
 
     /// Session ownership was already lost (e.g. taken over while frozen, `H1`): arms the

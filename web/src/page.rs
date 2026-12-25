@@ -35,8 +35,13 @@ pub const TAKEN_OVER: &str = "matrix-rat was opened in another tab or window; th
 /// Said by a frozen tab when it resumes after another tab took over the session (`H1`).
 pub const MOVED_TO_ANOTHER_TAB: &str =
     "This session moved to another tab; this page stopped. Reload to use it here.";
-/// Said by a page that was frozen in the middle of its work and still has the session: what
-/// it was about to store was refused, so it does not run on.
+/// Said by a page that was frozen in the middle of its work and still has the session, for
+/// the moment until it loads again: what it was about to store was refused, so it does not
+/// run on.
+pub const LOADING_AGAIN: &str = "The browser put this page to sleep in the middle of its \
+     work. Loading it again…";
+/// And where it does not load again by itself: it just did, more than once, or something
+/// written is not stored yet.
 pub const RELOAD_TO_CONTINUE: &str = "The browser put this page to sleep in the middle of its \
      work. Reload to continue.";
 pub const NOT_TAKEN_OVER: &str = "The session could not be taken over from the other tab \
@@ -700,6 +705,7 @@ mod tests {
             TAKEOVER_CANCELLED,
             TAKEN_OVER,
             MOVED_TO_ANOTHER_TAB,
+            LOADING_AGAIN,
             RELOAD_TO_CONTINUE,
             NOT_TAKEN_OVER,
             NO_LOCK,

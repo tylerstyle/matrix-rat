@@ -299,7 +299,7 @@ const workerLog = [];
 // leftovers-live, avatars, decode, playback, video-poster, send-memory, big-upload,
 // picture-metadata, video, emoji-web, voice, links, files, push, worker, olm-unwedge,
 // crash-note, browser-crash-safety, session-end, phone-live; opt-in oauth, store-race,
-// store-race-ungated, wake-count and crash-note-panic).
+// store-race-ungated, wake-count, wake-again and crash-note-panic).
 const onlyList = process.env.SMOKE_ONLY
   ? process.env.SMOKE_ONLY.split(",").map((s) => s.trim()).filter(Boolean)
   : [];
@@ -21916,6 +21916,137 @@ async function useUpSpareKeys(by, record) {
   for (let n = json?.one_time_key_counts?.signed_curve25519 ?? 0; n > 50; n--) await claimKey(by, record);
 }
 
+// A new account on the test server for one part, with a login of the check's own.
+async function newAccount(user, password) {
+  secret(password);
+  const body = { username: user, password, inhibit_login: true };
+  let made = await askServer("", "POST", "register", body);
+  if (made.status === 401 && made.json?.session) {
+    body.auth = { type: "m.login.registration_token",
+      token: process.env.MATRIX_RAT_TEST_REG_TOKEN || "devtoken", session: made.json.session };
+    made = await askServer("", "POST", "register", body);
+  }
+  const { json } = await askServer("", "POST", "login", { type: "m.login.password",
+    identifier: { type: "m.id.user", user }, password, initial_device_display_name: "smoke wake" });
+  secret(json?.access_token);
+  secrets.push(json?.user_id, json?.device_id);
+  return { token: json?.access_token ?? "", id: json?.user_id ?? "" };
+}
+// Logs in on a page's login screen: whether it synced and its screen is free, and what the
+// page keeps of the login.
+async function logInOn(page, user, password) {
+  await page.waitText("Log in to Matrix", 60000);
+  await page.clearField();
+  await page.type(new URL(sessionUrl).origin);
+  await page.key("Tab", "Tab", 9);
+  await page.type(user);
+  await page.key("Tab", "Tab", 9);
+  await page.type(password);
+  await page.key("Enter", "Enter", 13);
+  const loggedIn = (await page.waitFor((t) => isSyncedScreen(t), `the login on ${page.name}`, 60000)) &&
+    (await afterLogin(page, user));
+  const record = await page.eval("JSON.parse(localStorage.getItem('mr.session'))");
+  secret(record.store, record.tokens.access, record.tokens.refresh);
+  secrets.push(record.user, record.device);
+  return { loggedIn, record };
+}
+
+// Put into a page before its own scripts, with a binding `__raceNow`: tells when the page is
+// at one of the moments of the store race (below), and stays there until it is frozen.
+const RACE = `(() => {
+  const st = window.__race = { mode: null, marks: [], puts: [], uploads: 0 };
+  const signal = (what) => {
+    if (st.mode !== what) return;
+    st.mode = null;
+    st.marks.push(["signal", Date.now()]);
+    window.__raceNow(what);
+    // The order to freeze is here before anything else gets its turn.
+    const until = performance.now() + 150;
+    while (performance.now() < until) { /* stays */ }
+  };
+  for (const kind of ["freeze", "resume"]) {
+    document.addEventListener(kind, () => st.marks.push([kind, Date.now()]), true);
+  }
+  for (const name of ["arrayBuffer", "text"]) {
+    const orig = Response.prototype[name];
+    Response.prototype[name] = function () {
+      const read = orig.apply(this, arguments);
+      const url = this.url;
+      if (url.includes("/sync")) read.then(() => signal("answer"), () => {});
+      if (url.includes("/keys/upload")) read.then(() => { st.uploads += 1; signal("upload"); }, () => {});
+      return read;
+    };
+  }
+  const put = IDBObjectStore.prototype.put;
+  IDBObjectStore.prototype.put = function (value, key) {
+    const request = put.apply(this, arguments);
+    if (this.name === "core" && key === "account") {
+      st.puts.push(Date.now());
+      signal("put");
+    }
+    return request;
+  };
+})()`;
+// The bytes of the account in the crypto store of `record`'s login, as a hash, read from a
+// page of the origin that runs nothing of the app's.
+const accountOf = (reader, record) => reader.eval(`(async () => {
+  const db = await new Promise((done, fail) => {
+    const req = indexedDB.open(${JSON.stringify(`${record.store}::matrix-sdk-crypto`)});
+    req.onsuccess = () => done(req.result);
+    req.onerror = () => fail(req.error);
+  });
+  try {
+    const value = await new Promise((done, fail) => {
+      const req = db.transaction("core", "readonly").objectStore("core").get("account");
+      req.onsuccess = () => done(req.result);
+      req.onerror = () => fail(req.error);
+    });
+    const plain = JSON.stringify(value, (_, v) => v instanceof ArrayBuffer ? [...new Uint8Array(v)] : ArrayBuffer.isView(v) ? [...new Uint8Array(v.buffer)] : v);
+    const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(plain));
+    return [...new Uint8Array(hash)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  } finally { db.close(); }
+})()`);
+// One try of the store race (below) on `tabA`, which `reader` lies over: why it does not
+// count, or whether tab A's older account came over tab B's, how long after waking tab A
+// wrote it, and whether it stopped.
+async function raceOnce({ tabA, reader, record, mode, news, user, settle }) {
+  const signalled = waitEvent("Runtime.bindingCalled", (e) => e.sessionId === tabA.sessionId, 45000).catch(() => null);
+  await tabA.eval(`window.__race.mode = ${JSON.stringify(mode)}; window.__race.marks = []; window.__race.puts = []; true`);
+  await news();
+  const seen = await signalled;
+  await tabA.cmd("Page.setWebLifecycleState", { state: "frozen" });
+  await sleep(400);
+  const tabB = await Page.open("race-b", null, 1280, 800, "dark", tabA.browserContextId);
+  await tabB.cmd("Page.addScriptToEvaluateOnNewDocument", { source: RACE.replace("window.__raceNow(what);", "") });
+  await tabB.navigate(sessionUrl);
+  const choice = await tabB.waitOverlay((o) => o.shown && o.button === "Use here", "Use here");
+  if (choice?.button === "Use here") await tabB.clickOverlayButton();
+  const running = (await tabB.waitFor((t) => isSyncedScreen(t), "the session in tab B", 60000)) && (await afterStart(tabB, user));
+  const uploadsBefore = await tabB.eval("window.__race.uploads");
+  await news();
+  let uploaded = false;
+  for (let n = 0; n < 100 && !uploaded; n++) {
+    await sleep(100);
+    uploaded = (await tabB.eval("window.__race.uploads")) > uploadsBefore;
+  }
+  await sleep(1000);
+  await tabB.close();
+  await sleep(500);
+  const ofB = await accountOf(reader, record);
+  await tabA.cmd("Page.setWebLifecycleState", { state: "active" });
+  const stop = await tabA.waitOverlay((o) => o.shown && o.text.includes("this page stopped"), "tab A's stop", 10000);
+  await sleep(settle);
+  const after = await accountOf(reader, record);
+  const { marks, puts } = await tabA.eval("({ marks: window.__race.marks, puts: window.__race.puts })");
+  const froze = marks.find(([kind]) => kind === "freeze")?.[1] ?? 0;
+  const woke = marks.find(([kind]) => kind === "resume")?.[1] ?? Infinity;
+  return {
+    missed: seen && froze && running && uploaded ? "" : `seen=${!!seen},froze=${!!froze},running=${running},uploaded=${uploaded}`,
+    over: after !== ofB,
+    late: puts.filter((at) => at >= woke).map((at) => at - woke),
+    stopped: !!stop?.shown,
+  };
+}
 // Put before a page's own scripts: its gate before the stores (`DB_GATE_JS` in
 // tools/post_build.py) is never armed, so that nothing is refused.
 const UNGATED = `(() => {
@@ -21925,6 +22056,24 @@ const UNGATED = `(() => {
     set: (real) => { gate = Object.freeze({ ...real, arm() {} }); },
   });
 })();`;
+
+// What the parts about a frozen tab share.
+const linesOf = (said) => consoleLines.filter((line) => line.includes(`matrix-rat: ${said}`)).length;
+const LOADS_AGAIN = "a write was refused while the page was frozen: this page loads again";
+const RUNS_ON = "page resumed: re-acquired worker lock and resumed sync";
+async function openRoomBy(page, name) {
+  await page.key("k", "KeyK", 75, 2);
+  await page.type(name.toLowerCase());
+  if (await page.waitFor((t) => t.split("\n").slice(2).some((l) => l.slice(0, 28).includes(name)), `${name} in the list`, 30000)) {
+    await page.key("Enter", "Enter", 13);
+  }
+  return page.waitFor((t) => t.split("\n")[0].includes(name), `the room ${name}`, 15000);
+}
+// Whether `said` is in the composer, and not among the messages above it.
+const isWritten = (screen, said) => {
+  const [above, below] = screen.split("3 Message");
+  return below !== undefined && below.includes(said) && !above.includes(said);
+};
 
 // --- 10. Opt-in (SMOKE_ONLY=store-race, or store-race-<moment> for one): a tab that wakes, and the account in the store ---
 // Tab A is frozen while it handles a sync's answer; tab B takes the session over, moves
@@ -21947,7 +22096,6 @@ const raceRuns = ["store-race", "store-race-ungated"].flatMap((part) => {
 });
 if (sessionUrl && raceRuns.length > 0) {
   const TRIES = 10;
-  const homeserver = new URL(sessionUrl).origin;
   const call = async (...asked) => (await askServer(...asked)).json;
   const loginOf = async (user) => {
     const answer = await call("", "POST", "login", { type: "m.login.password",
@@ -21956,40 +22104,6 @@ if (sessionUrl && raceRuns.length > 0) {
     return answer?.access_token ?? "";
   };
   secret("bobpass", "alicepass");
-  const RACE = `(() => {
-    const st = window.__race = { mode: null, marks: [], puts: [], uploads: 0 };
-    const signal = (what) => {
-      if (st.mode !== what) return;
-      st.mode = null;
-      st.marks.push(["signal", Date.now()]);
-      window.__raceNow(what);
-      // The order to freeze is here before anything else gets its turn.
-      const until = performance.now() + 150;
-      while (performance.now() < until) { /* stays */ }
-    };
-    for (const kind of ["freeze", "resume"]) {
-      document.addEventListener(kind, () => st.marks.push([kind, Date.now()]), true);
-    }
-    for (const name of ["arrayBuffer", "text"]) {
-      const orig = Response.prototype[name];
-      Response.prototype[name] = function () {
-        const read = orig.apply(this, arguments);
-        const url = this.url;
-        if (url.includes("/sync")) read.then(() => signal("answer"), () => {});
-        if (url.includes("/keys/upload")) read.then(() => { st.uploads += 1; signal("upload"); }, () => {});
-        return read;
-      };
-    }
-    const put = IDBObjectStore.prototype.put;
-    IDBObjectStore.prototype.put = function (value, key) {
-      const request = put.apply(this, arguments);
-      if (this.name === "core" && key === "account") {
-        st.puts.push(Date.now());
-        signal("put");
-      }
-      return request;
-    };
-  })()`;
   const alice = await loginOf("alice");
   const tabA = await Page.open("race-a", null, 1280, 800);
   const context = tabA.browserContextId;
@@ -22006,40 +22120,11 @@ if (sessionUrl && raceRuns.length > 0) {
     await tabA.navigate(sessionUrl);
   };
   await loadA(raceRuns[0].gated);
-  await tabA.waitText("Log in to Matrix", 60000);
-  await tabA.clearField();
-  await tabA.type(homeserver);
-  await tabA.key("Tab", "Tab", 9);
-  await tabA.type("bob");
-  await tabA.key("Tab", "Tab", 9);
-  await tabA.type("bobpass");
-  await tabA.key("Enter", "Enter", 13);
-  const loggedIn = (await tabA.waitFor((t) => isSyncedScreen(t), "the store-race login", 60000)) &&
-    (await afterLogin(tabA, "bob"));
-  const record = await tabA.eval("JSON.parse(localStorage.getItem('mr.session'))");
-  secret(record.store, record.tokens.access);
-  secrets.push(record.user, record.device);
+  const { loggedIn, record } = await logInOn(tabA, "bob", "bobpass");
   const bob = record.tokens.access;
   const room = (await call(bob, "POST", "createRoom", { name: "Race", preset: "private_chat" }))?.room_id ?? "";
   // A page of the origin that runs nothing of the app's.
   const reader = await Page.open("race-reader", new URL("manifest.webmanifest", sessionUrl).href, 1280, 800, "dark", context, false);
-  const account = () => reader.eval(`(async () => {
-    const db = await new Promise((done, fail) => {
-      const req = indexedDB.open(${JSON.stringify(`${record.store}::matrix-sdk-crypto`)});
-      req.onsuccess = () => done(req.result);
-      req.onerror = () => fail(req.error);
-    });
-    try {
-      const value = await new Promise((done, fail) => {
-        const req = db.transaction("core", "readonly").objectStore("core").get("account");
-        req.onsuccess = () => done(req.result);
-        req.onerror = () => fail(req.error);
-      });
-      const plain = JSON.stringify(value, (_, v) => v instanceof ArrayBuffer ? [...new Uint8Array(v)] : ArrayBuffer.isView(v) ? [...new Uint8Array(v.buffer)] : v);
-      const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(plain));
-      return [...new Uint8Array(hash)].map((b) => b.toString(16).padStart(2, "0")).join("");
-    } finally { db.close(); }
-  })()`);
   await useUpSpareKeys(alice, record);
   // Something for the sync to bring, and a one-time key less on the server.
   let sent = 0;
@@ -22071,46 +22156,16 @@ if (sessionUrl && raceRuns.length > 0) {
     const missed = [];
     for (let i = 0; i < TRIES && over < 3; i++) {
       watch(`${label}, ${i + 1}`);
-      const signalled = waitEvent("Runtime.bindingCalled", (e) => e.sessionId === tabA.sessionId, 45000).catch(() => null);
-      await tabA.eval(`window.__race.mode = ${JSON.stringify(mode)}; window.__race.marks = []; window.__race.puts = []; true`);
-      await news();
-      const seen = await signalled;
-      await tabA.cmd("Page.setWebLifecycleState", { state: "frozen" });
-      await sleep(400);
-      const tabB = await Page.open("race-b", null, 1280, 800, "dark", context);
-      await tabB.cmd("Page.addScriptToEvaluateOnNewDocument", { source: RACE.replace("window.__raceNow(what);", "") });
-      await tabB.navigate(sessionUrl);
-      const choice = await tabB.waitOverlay((o) => o.shown && o.button === "Use here", "Use here");
-      if (choice?.button === "Use here") await tabB.clickOverlayButton();
-      const running = (await tabB.waitFor((t) => isSyncedScreen(t), "the session in tab B", 60000)) && (await afterStart(tabB, "bob"));
-      const uploadsBefore = await tabB.eval("window.__race.uploads");
-      await news();
-      let uploaded = false;
-      for (let n = 0; n < 100 && !uploaded; n++) {
-        await sleep(100);
-        uploaded = (await tabB.eval("window.__race.uploads")) > uploadsBefore;
-      }
-      await sleep(1000);
-      await tabB.close();
-      await sleep(500);
-      const ofB = await account();
-      await tabA.cmd("Page.setWebLifecycleState", { state: "active" });
-      const stop = await tabA.waitOverlay((o) => o.shown && o.text.includes("this page stopped"), "tab A's stop", 10000);
-      await sleep(2500);
-      const after = await account();
-      const { marks, puts } = await tabA.eval("({ marks: window.__race.marks, puts: window.__race.puts })");
-      const froze = marks.find(([kind]) => kind === "freeze")?.[1] ?? 0;
-      const woke = marks.find(([kind]) => kind === "resume")?.[1] ?? Infinity;
-      const putsLate = puts.filter((at) => at >= woke);
-      if (!seen || !froze || !running || !uploaded) {
-        missed.push(`seen=${!!seen},froze=${!!froze},running=${running},uploaded=${uploaded}`);
+      const one = await raceOnce({ tabA, reader, record, mode, news, user: "bob", settle: 2500 });
+      if (one.missed) {
+        missed.push(one.missed);
       } else {
         tried += 1;
-        info(`${label} ${tried}: ${after === ofB ? "as tab B left it" : "written over"}, ${putsLate.length} write(s) after waking`);
-        if (after !== ofB) over += 1;
-        if (putsLate.length > 0) late += 1;
-        for (const at of putsLate) lateMost = Math.max(lateMost, at - woke);
-        if (stop?.shown) noticed += 1;
+        info(`${label} ${tried}: ${one.over ? "written over" : "as tab B left it"}, ${one.late.length} write(s) after waking`);
+        if (one.over) over += 1;
+        if (one.late.length > 0) late += 1;
+        lateMost = Math.max(lateMost, ...one.late);
+        if (one.stopped) noticed += 1;
       }
       await startA(gated);
     }
@@ -22167,24 +22222,9 @@ const wakeRuns = [false, true].map((ended) => Object.keys(WAKE_CASES).filter((na
 }));
 if (sessionUrl && wakeRuns.some((names) => names.length > 0)) {
   const TRIES = 20;
-  const homeserver = new URL(sessionUrl).origin;
   const run = Math.random().toString(36).slice(2, 8);
   const password = `wake-${run}-pass`;
   secret(password);
-  const newAccount = async (user) => {
-    const body = { username: user, password, inhibit_login: true };
-    let made = await askServer("", "POST", "register", body);
-    if (made.status === 401 && made.json?.session) {
-      body.auth = { type: "m.login.registration_token",
-        token: process.env.MATRIX_RAT_TEST_REG_TOKEN || "devtoken", session: made.json.session };
-      made = await askServer("", "POST", "register", body);
-    }
-    const { json } = await askServer("", "POST", "login", { type: "m.login.password",
-      identifier: { type: "m.id.user", user }, password, initial_device_display_name: "smoke wake-count" });
-    secret(json?.access_token);
-    secrets.push(json?.user_id, json?.device_id);
-    return { token: json?.access_token ?? "", id: json?.user_id ?? "" };
-  };
   const GATE = (endSyncs) => `(() => {
     const st = window.__gate = { shut: false, froze: 0, woke: 0, settled: 0, begun: [], open: [],
       syncsOpen: 0, syncsEnded: 0, endedLate: 0, ranFrozen: 0, answersLate: 0, spans: [], armed: null, last: 0 };
@@ -22338,12 +22378,12 @@ if (sessionUrl && wakeRuns.some((names) => names.length > 0)) {
     for (const name of names) counts.set(name, (counts.get(name) ?? 0) + 1);
     return [...counts].sort((a, b) => b[1] - a[1]).map(([name, n]) => `${n}x ${name}`).join(", ") || "nothing";
   };
-  const sender = await newAccount(`wake_sender_${run}`);
+  const sender = await newAccount(`wake_sender_${run}`, password);
   const countWakes = async (name, ended) => {
     const { asleep, news, mid, phone } = WAKE_CASES[name];
     const label = ended ? `${name}-ended` : name;
     const user = `wake_${label.replaceAll("-", "_")}_${run}`;
-    const own = await newAccount(user);
+    const own = await newAccount(user, password);
     const room = (await askServer(sender.token, "POST", "createRoom", { name: "Wake", preset: "private_chat", invite: [own.id] })).json?.room_id ?? "";
     await askServer(own.token, "POST", `join/${encodeURIComponent(room)}`, {});
     const page = await Page.open(`wake-${label}`, null, 1280, 800);
@@ -22352,19 +22392,7 @@ if (sessionUrl && wakeRuns.some((names) => names.length > 0)) {
       await page.cmd("Runtime.addBinding", { name: "__gateNow" });
       await page.cmd("Page.addScriptToEvaluateOnNewDocument", { source: UNGATED + GATE(ended) });
       await page.navigate(sessionUrl);
-      await page.waitText("Log in to Matrix", 60000);
-      await page.clearField();
-      await page.type(homeserver);
-      await page.key("Tab", "Tab", 9);
-      await page.type(user);
-      await page.key("Tab", "Tab", 9);
-      await page.type(password);
-      await page.key("Enter", "Enter", 13);
-      const loggedIn = (await page.waitFor((t) => isSyncedScreen(t), `the login of wake-${label}`, 60000)) &&
-        (await afterLogin(page, user));
-      const record = await page.eval("JSON.parse(localStorage.getItem('mr.session'))");
-      secret(record.store, record.tokens.access, record.tokens.refresh);
-      secrets.push(record.user, record.device);
+      const { loggedIn, record } = await logInOn(page, user, password);
       if (phone) {
         await page.size(390, 844, true);
         await page.cmd("Emulation.setCPUThrottlingRate", { rate: 4 });
@@ -22451,6 +22479,250 @@ if (sessionUrl && wakeRuns.some((names) => names.length > 0)) {
       ok(`wake-count ${name}${ended ? "-ended" : ""}: ran to its end`, false, String(e?.message ?? e).slice(0, 80)))));
   }
   await askServer(sender.token, "POST", "logout", {});
+}
+
+// --- 12. Opt-in (SMOKE_ONLY=wake-again, wake-again-sync or wake-again-send): what a reload after a refused write keeps ---
+// A page in an encrypted room is frozen in the middle of its work, by a script that stays at
+// the chosen place until the order to freeze is there. After waking, its worker lock comes
+// back 0.4 s late, as on a slow device: the work goes on before the page is known to be the
+// session's, its own gate refuses the next write, and it loads again. (The write at the
+// chosen place itself is mostly committed already, and stored.) Every message has a room key
+// of its own (`rotation_period_msgs`), so a key that was lost shows at once.
+//   sync  while a sync's answer is handled, which brings a message, its room key and the use
+//         of a one-time key: as the first write begins, in the next try the second, up to the
+//         fifth. After it the message is there, the draft is sent, and another one is read.
+//   send  after a message was sent: as the first write after Enter begins, up to the sixth, or
+//         as its request goes out. After it the message is in the room once, or it is back
+//         in the composer, from where it is sent.
+const againRuns = ["sync", "send"].filter((kind) => {
+  for (const name of ["wake-again", `wake-again-${kind}`]) knownParts.add(name);
+  return only?.has("wake-again") || only?.has(`wake-again-${kind}`);
+});
+if (sessionUrl && againRuns.length > 0) {
+  // So many reloads of each kind are asked for, in at most twice as many tries: where the
+  // chosen write is the last of its answer, nothing is left to refuse, and the page runs on.
+  const WANTED = { sync: 20, send: 14 };
+  const CUT = `(() => {
+    const st = window.__cut = { at: null, read: false, writes: 0, last: 0, slow: false };
+    const ask = LockManager.prototype.request;
+    LockManager.prototype.request = function (name, ...rest) {
+      if (name !== "mr.worker" || !st.slow) return ask.call(this, name, ...rest);
+      st.slow = false;
+      return new Promise((done) => setTimeout(done, 400)).then(() => ask.call(this, name, ...rest));
+    };
+    const now = () => {
+      st.at = null;
+      st.slow = true;
+      window.__cutNow("");
+      // The order to freeze is here before most else gets its turn.
+      const until = performance.now() + 150;
+      while (performance.now() < until) { /* stays */ }
+    };
+    const begin = IDBDatabase.prototype.transaction;
+    IDBDatabase.prototype.transaction = function (stores, mode) {
+      const tx = begin.apply(this, arguments);
+      if (mode !== undefined && mode !== "readonly") {
+        const ended = () => { st.last = performance.now(); };
+        ended();
+        tx.addEventListener("complete", ended);
+        if (st.at?.write && (st.at.kind === "send" || st.read) && ++st.writes >= st.at.write) now();
+      }
+      return tx;
+    };
+    for (const name of ["arrayBuffer", "text"]) {
+      const real = Response.prototype[name];
+      Response.prototype[name] = function () {
+        const read = real.apply(this, arguments);
+        if (this.url.includes("/sync")) read.then(() => { st.read = !!st.at; }, () => {});
+        return read;
+      };
+    }
+    const realFetch = window.fetch;
+    window.fetch = function (input) {
+      const url = typeof input === "string" ? input : (input && input.url) || String(input);
+      const answer = realFetch.apply(this, arguments);
+      if (st.at?.request && url.includes("/send/m.room.encrypted/")) now();
+      return answer;
+    };
+    window.__cutCalm = () => performance.now() - st.last > 1000;
+  })()`;
+  const run = Math.random().toString(36).slice(2, 8);
+  const password = `again-${run}-pass`;
+  const user = `again_${run}`;
+  const friendName = `again_friend_${run}`;
+  const own = await newAccount(user, password);
+  const friendOwn = await newAccount(friendName, password);
+  const room = (await askServer(friendOwn.token, "POST", "createRoom", { name: "Again", preset: "private_chat", invite: [own.id],
+    initial_state: [{ type: "m.room.encryption", state_key: "", content: { algorithm: "m.megolm.v1.aes-sha2", rotation_period_msgs: 1 } }] })).json?.room_id ?? "";
+  secrets.push(room);
+  await askServer(own.token, "POST", `join/${encodeURIComponent(room)}`, {});
+  const page = await Page.open("again", null);
+  const friend = await Page.open("again-friend", null);
+  let over = null;
+  try {
+    await page.cmd("Runtime.addBinding", { name: "__cutNow" });
+    await page.cmd("Page.addScriptToEvaluateOnNewDocument", { source: CUT });
+    await page.navigate(sessionUrl);
+    const { loggedIn, record } = await logInOn(page, user, password);
+    await friend.navigate(sessionUrl);
+    const friendIn = await logInOn(friend, friendName, password);
+    // The logins of the check's own would get every key too.
+    for (const { token } of [own, friendOwn]) await askServer(token, "POST", "logout", {});
+    const ready = loggedIn && friendIn.loggedIn && (await openRoomBy(page, "Again")) && (await openRoomBy(friend, "Again"));
+    const by = friendIn.record.tokens.access;
+    await useUpSpareKeys(by, record);
+    const composer = async (of) => {
+      const cell = await of.find("3 Message");
+      if (cell) await of.click(cell[0], cell[1] + (await of.geometry()).cellH);
+    };
+    const say = async (of, text) => {
+      await composer(of);
+      await of.type(text);
+      await of.key("Enter", "Enter", 13);
+    };
+    const reads = (of, text, wait = 30000) => of.waitFor((t) => (t.split("3 Message")[0] ?? "").includes(text), "the other side's message", wait);
+    await say(friend, "hello-there");
+    await say(page, "hello-back");
+    const bothRead = (await reads(page, "hello-there")) && (await reads(friend, "hello-back"));
+    over = await Page.open("again-over", new URL("manifest.webmanifest", sessionUrl).href, 1280, 800, "dark", page.browserContextId, false);
+    await page.cmd("Emulation.setFocusEmulationEnabled", { enabled: false });
+    let asked = 0;
+    const askedToStay = (data) => { if (data.sessionId === page.sessionId) asked += 1; };
+    const calm = async () => {
+      for (let n = 0; n < 200 && !(await page.eval("window.__cutCalm()").catch(() => false)); n++) await sleep(100);
+    };
+    const hide = async () => {
+      await over.cmd("Page.bringToFront");
+      await sleep(300);
+    };
+    // Frozen at `at`, which `cause` brings about, and awake again: "again", "on" or "".
+    const cutAt = async (at, cause) => {
+      await page.eval(`Object.assign(window.__cut, { read: false, writes: 0, at: ${JSON.stringify(at)} }); true`);
+      const signalled = waitEvent("Runtime.bindingCalled", (e) => e.sessionId === page.sessionId, 30000).catch(() => null);
+      const caused = cause();
+      const seen = await signalled;
+      if (seen) await page.cmd("Page.setWebLifecycleState", { state: "frozen" });
+      await caused;
+      if (!seen) return "";
+      await sleep(1500);
+      const [again, on] = [linesOf(LOADS_AGAIN), linesOf(RUNS_ON)];
+      const dialog = waitEvent("Page.javascriptDialogOpening", (e) => e.sessionId === page.sessionId, 8000).then(askedToStay, () => {});
+      await page.cmd("Page.bringToFront");
+      await page.cmd("Page.setWebLifecycleState", { state: "active" });
+      for (let n = 0; n < 100 && linesOf(LOADS_AGAIN) === again && linesOf(RUNS_ON) === on; n++) await sleep(100);
+      void dialog;
+      return linesOf(LOADS_AGAIN) > again ? "again" : linesOf(RUNS_ON) > on ? "on" : "";
+    };
+    const isBack = (t) => isSyncedScreen(t) && t.split("\n")[0].includes("Again");
+    // Two reloads within half a minute are the most a page does by itself: each try is a day of its own.
+    const newDay = () => page.eval("sessionStorage.removeItem('mr.load_again'); true");
+    // How many events of this account came to the room since the last time this was asked.
+    const inRoom = new Set();
+    const newInRoom = async () => {
+      const { json } = await askServer(by, "GET", `rooms/${encodeURIComponent(room)}/messages?dir=b&limit=100`);
+      const known = inRoom.size;
+      for (const { type, sender, event_id: id } of json?.chunk ?? []) {
+        if (type === "m.room.encrypted" && sender === own.id) inRoom.add(id);
+      }
+      return inRoom.size - known;
+    };
+    const deviceIs = async () => (await page.eval("JSON.parse(localStorage.getItem('mr.session')).device")) === record.device;
+    for (const kind of againRuns) {
+      const wanted = WANTED[kind];
+      await newInRoom();
+      let [tries, again, whole, ranOn, starts] = [0, 0, 0, 0, 0];
+      const outcomes = new Map();
+      const wrong = [];
+      while (again < wanted && tries < wanted * 2) {
+        tries += 1;
+        watch(`wake-again ${kind}, ${tries}`);
+        await calm();
+        const mark = `${kind}-${tries}-${run}`;
+        await composer(page);
+        await page.type(mark);
+        // Written already, so that only its sending is left for the moment to freeze at.
+        if (kind === "sync") {
+          await composer(friend);
+          await friend.type(`mid-${tries}-${run}`);
+        }
+        await sleep(2500);
+        await calm();
+        await hide();
+        const startsBefore = linesOf("session restored");
+        let how = "";
+        if (kind === "sync") {
+          how = await cutAt({ kind, write: 1 + ((tries - 1) % 5) }, () =>
+            Promise.all([claimKey(by, record), friend.key("Enter", "Enter", 13)]));
+        } else {
+          const n = (tries - 1) % 7;
+          how = await cutAt(n < 6 ? { kind, write: n + 1 } : { kind, request: true }, () =>
+            // The page is in the background, where no key of DevTools' gets to.
+            page.eval(`(document.activeElement ?? document.body).dispatchEvent(new KeyboardEvent("keydown",
+              { key: "Enter", code: "Enter", bubbles: true, cancelable: true })); true`));
+        }
+        const back = await page.waitFor(isBack, `the page after try ${tries}`, 45000);
+        let fine = back && (await deviceIs());
+        let what = "";
+        if (kind === "sync") {
+          // The message that was being handled, the draft, and one more each way.
+          const mid = await reads(page, `mid-${tries}-${run}`);
+          const draft = await page.waitFor((t) => isWritten(t, mark), "the draft", 15000);
+          await composer(page);
+          await page.key("Enter", "Enter", 13);
+          const arrived = await reads(friend, mark);
+          await say(friend, `back-${tries}-${run}`);
+          const read = await reads(page, `back-${tries}-${run}`);
+          fine = fine && mid && draft && arrived && read;
+          what = fine ? "all there" : `message=${mid},draft=${draft},sent=${arrived},read=${read}`;
+        } else {
+          // In the room by itself, or in the composer again; sent from there then.
+          let arrived = await reads(friend, mark, 12000);
+          const written = isWritten(await page.text(), mark) || (await page.text()).split("3 Message")[1]?.includes(mark);
+          what = arrived ? (written ? "sent, and also in the composer" : "sent by itself") : written ? "back in the composer" : "gone";
+          if (written && !arrived) {
+            await composer(page);
+            await page.key("Enter", "Enter", 13);
+            arrived = await reads(friend, mark);
+          } else if (written) {
+            await composer(page);
+            await page.key("End", "End", 35);
+            for (let n = 0; n < mark.length; n++) await page.key("Backspace", "Backspace", 8);
+          }
+          const added = await newInRoom();
+          fine = fine && arrived && added === 1;
+          what += `, ${added} in the room`;
+        }
+        const started = linesOf("session restored") - startsBefore;
+        if (how === "again") {
+          again += 1;
+          starts += started;
+          if (fine && started === 1) whole += 1;
+          else wrong.push(`${tries}: ${what}, starts=${started}`);
+        } else {
+          ranOn += how === "on" ? 1 : 0;
+          if (!fine) wrong.push(`${tries} (${how || "not frozen"}): ${what}`);
+        }
+        info(`wake-again ${kind} ${tries}: ${how === "again" ? "loaded again" : how === "on" ? "ran on" : "not frozen"}, ${what}`);
+        outcomes.set(what, (outcomes.get(what) ?? 0) + 1);
+        await newDay();
+      }
+      info(`wake-again ${kind}: ${tries} tries, loaded again in ${again}, ran on in ${ranOn}; ` +
+        [...outcomes].map(([what, n]) => `${n}x ${what}`).join("; "));
+      ok(`wake-again ${kind}: a page that loads again after a refused write has lost nothing`,
+        ready && bothRead && again >= wanted && whole === again && starts === again && asked === 0 && wrong.length === 0,
+        `${whole} of ${again}, starts=${starts}, asked whether to leave=${asked}${wrong.length ? `; ${wrong.join(" | ")}` : ""}`);
+    }
+  } finally {
+    if (over) await over.close().catch(() => {});
+    await page.close().catch(() => {});
+    await friend.close().catch(() => {});
+    for (const name of [user, friendName]) {
+      const { json } = await askServer("", "POST", "login", { type: "m.login.password", identifier: { type: "m.id.user", user: name }, password });
+      secret(json?.access_token);
+      await askServer(json?.access_token, "POST", `rooms/${encodeURIComponent(room)}/leave`, {}).catch(() => {});
+      await askServer(json?.access_token, "POST", "logout/all", {}).catch(() => {});
+    }
+  }
 }
 
 // --- Phone live suite (A2.3: F1, F2, F3, F4, F5, F6, F7, F9, F11, F12, F14, F16, R2, R3, R4, R7, R8) ---

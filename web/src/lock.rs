@@ -34,7 +34,9 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use js_sys::{Array, Function, Object, Promise, Reflect};
-use matrix_rat_engine::engine::{Instant, MatrixHandle, set_browser_write_fenced, sleep_until};
+use matrix_rat_engine::engine::{
+    Instant, MatrixHandle, set_browser_write_fenced, sleep_until, yield_turn,
+};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
@@ -532,10 +534,17 @@ impl Here {
     }
 }
 
-/// Stops a page that is still the session's, but was refused a write while it was frozen
+/// How long the worker of a page that loads again may take to end: its last act saves the
+/// login's tokens. The gate before the stores is shut meanwhile.
+const LOAD_AGAIN_WAIT_MS: u32 = 3_000;
+
+/// Ends a page that is still the session's, but was refused a write while it was frozen
 /// (the gate, [`dom::shut_db_gate`]): what the SDK has in memory is ahead of its stores, and
-/// going on with that would lose keys. A new start reads what is stored.
-async fn stop_after_refusal(shell: Rc<Shell>, active: Option<ActiveLock>) {
+/// going on with that would lose keys. The page loads again, and its new start reads what is
+/// stored: the room that was open, its draft, and what waits to be sent. Where that would
+/// lose something written, or just happened again and again, the page says so and leaves it
+/// to the user.
+async fn load_again(shell: Rc<Shell>, active: Option<ActiveLock>) {
     let stopped_before = match &active {
         Some(ActiveLock::WebLocks(here)) => {
             here.shell.borrow_mut().take();
@@ -552,12 +561,32 @@ async fn stop_after_refusal(shell: Rc<Shell>, active: Option<ActiveLock>) {
     }
     clear_trap_stop_handler();
     dom::shut_db_gate_for_good();
-    dom::log_kind("a write was refused while the page was frozen: this page stopped");
+    let by_itself = shell.drafts_stored() && dom::load_again_within(LOAD_AGAIN_WAIT_MS);
+    dom::log_kind(if by_itself {
+        "a write was refused while the page was frozen: this page loads again"
+    } else {
+        "a write was refused while the page was frozen: this page stopped"
+    });
     // The login's record is apart from the stores, and this page's: tokens refreshed
     // meanwhile are saved as the worker ends.
     shell.disarm_write_fence();
-    shell.lose(page::RELOAD_TO_CONTINUE);
+    shell.lose(if by_itself {
+        page::LOADING_AGAIN
+    } else {
+        page::RELOAD_TO_CONTINUE
+    });
     shell.worker_stopped().await;
+    if by_itself {
+        // What the worker said last is heard first.
+        yield_turn().await;
+        if shell.drafts_stored() {
+            // The locks go with the page.
+            dom::load_again_now();
+            return;
+        }
+        dom::call_off_load_again();
+        dom::show_stopped(page::RELOAD_TO_CONTINUE);
+    }
     match active {
         Some(ActiveLock::WebLocks(here)) => {
             let worker = here.worker.borrow_mut().take();
@@ -690,7 +719,7 @@ pub(crate) fn on_resume(shell: &Rc<Shell>) {
                                         *here.worker.borrow_mut() = Some(worker);
                                         if !dom::reopen_db_gate() {
                                             let active = Some(ActiveLock::WebLocks(here));
-                                            stop_after_refusal(shell, active).await;
+                                            load_again(shell, active).await;
                                             return;
                                         }
                                         shell.disarm_write_fence();
@@ -733,11 +762,11 @@ pub(crate) fn on_resume(shell: &Rc<Shell>) {
                 shell.nudge_sync();
             } else {
                 let active = Some(ActiveLock::Peer(peer));
-                wasm_bindgen_futures::spawn_local(stop_after_refusal(shell.clone(), active));
+                wasm_bindgen_futures::spawn_local(load_again(shell.clone(), active));
             }
         }
         None if !dom::reopen_db_gate() => {
-            wasm_bindgen_futures::spawn_local(stop_after_refusal(shell.clone(), None));
+            wasm_bindgen_futures::spawn_local(load_again(shell.clone(), None));
         }
         None => {
             // `?demo` or unsupported single-tab mode: safe to resume/nudge sync directly.
