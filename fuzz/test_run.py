@@ -348,11 +348,22 @@ class RunScript(unittest.TestCase):
             night.kill()
             night.wait()
         for _ in range(100):
-            if not Path(f"/proc/{hanging}").exists():
+            if not self.runs(hanging):
                 break
             time.sleep(0.05)
-        self.assertFalse(Path(f"/proc/{hanging}").exists(), "it still runs")
+        self.assertFalse(self.runs(hanging), "it still runs")
         return status
+
+    @staticmethod
+    def runs(pid: int) -> bool:
+        """Whether the process still runs. One that has ended keeps its entry in /proc until
+        its parent asks for it, and the first process of a container may never do so."""
+        try:
+            status = Path(f"/proc/{pid}/stat").read_text()
+        except (FileNotFoundError, ProcessLookupError):
+            return False
+        # "123 (name, which may hold anything) S ..."
+        return status.rpartition(")")[2].split()[0] not in ("Z", "X")
 
     def test_a_night_that_is_stopped_stops_its_fuzzers(self) -> None:
         self.scenario("alpha", 0)
