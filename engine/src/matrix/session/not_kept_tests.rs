@@ -474,13 +474,9 @@ async fn a_first_browser_login_is_kept_unless_the_server_names_another_device() 
         )
     }
     let kind = ReauthKind::Browser;
-    let quiet: [(bool, Option<fn() -> Reply>); 4] = [
-        (false, None),
-        (true, None),
-        (false, Some(refused)),
-        (false, Some(|| Reply::Never)),
-    ];
-    for (unnamed, then) in quiet {
+    let ways: [fn() -> Reply; 2] = [refused, || Reply::Never];
+    let refuses = ways.map(|way| (false, Some(way)));
+    for (unnamed, then) in [(false, None), (true, None)].into_iter().chain(refuses) {
         let (server, does) = server().await;
         let paths = temp_paths("first-device");
         does.unnamed.store(unnamed, Ordering::SeqCst);

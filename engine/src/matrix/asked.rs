@@ -151,10 +151,7 @@ impl Told {
         let Some(sender) = sender.filter(|sender| request.is_of(sender)) else {
             return;
         };
-        #[expect(
-            clippy::wildcard_enum_match_arm,
-            reason = "foreign ruma AnySyncMessageLikeEvent and CancelCode"
-        )]
+        #[expect(clippy::wildcard_enum_match_arm, reason = "foreign ruma CancelCode")]
         match end(step) {
             Some(AnySyncMessageLikeEvent::KeyVerificationDone(SyncMessageLikeEvent::Original(
                 _,
@@ -394,10 +391,6 @@ async fn look(
 fn ended_by(diffs: &TimelineVectorDiffs, requests: &[Request]) -> Vec<OwnedEventId> {
     let mut over = Vec::new();
     let mut see = |event: &TimelineEvent| {
-        #[expect(
-            clippy::wildcard_enum_match_arm,
-            reason = "foreign ruma AnySyncMessageLikeEvent"
-        )]
         let ends = match end(event.raw()) {
             Some(AnySyncMessageLikeEvent::KeyVerificationDone(SyncMessageLikeEvent::Original(
                 done,
