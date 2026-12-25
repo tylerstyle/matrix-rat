@@ -25537,7 +25537,8 @@ if (sessionUrl && part("new-chat")) {
       // (Without the question the page is on its way out: there is nothing left to look at.)
       if (!(await leaving)) throw new Error("the page was loaded again and did not ask");
       await page.cmd("Page.handleJavaScriptDialog", { accept: false });
-      closed.keptByReload = await there();
+      // (The page may still owe the frame with what was typed last.)
+      closed.keptByReload = await until(there, 3000);
       await page.key("Escape", "Escape", 27);
       closed.escAsks = await asksAgain();
       closed.keptByEsc = await there();
