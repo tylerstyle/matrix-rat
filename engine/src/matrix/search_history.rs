@@ -715,7 +715,8 @@ fn plan(went_through_before: bool, index_due: bool) -> Option<Sweep> {
 /// Has the SDK index the stored events, and stops its sweep there. Since 0.21 the sweep takes
 /// up to 10 batches a room and week from the server on top of what is stored, so each one went
 /// on past [`MAX_BATCHES`] in a very busy room. The SDK says that the index is done with its
-/// mark; where there is none (a client without a folder for it) the sweep goes through.
+/// mark; if it cannot write that, the sweep goes through. (Without a folder for marks every run
+/// counts as the first, and [`plan`] has all of the sweep.)
 /// Paced, so that of all rooms only the first one is asked for before the mark is seen.
 async fn index_stored(cache: &EventCache, marks: &Marks) {
     let indexed = async {
