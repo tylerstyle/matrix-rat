@@ -1224,9 +1224,18 @@ mod tests {
     fn a_thread_and_its_room_are_two_places() {
         let (mut app, _receiver) = connected(Platform::Browser);
         let room = app.file_place();
-        assert!(room.place == Place::Composer(Some(("!a".to_owned(), None))));
+        assert!(
+            room.place
+                == Place::Composer {
+                    scope: Some(("!a".to_owned(), None)),
+                    from_sidebar: false,
+                }
+        );
         let thread = FilePlace {
-            place: Place::Composer(Some(("!a".to_owned(), Some("$root".to_owned())))),
+            place: Place::Composer {
+                scope: Some(("!a".to_owned(), Some("$root".to_owned()))),
+                from_sidebar: false,
+            },
             ..room.clone()
         };
         app.on_files_for(&thread, vec![bytes("a.txt", b"a")]);
