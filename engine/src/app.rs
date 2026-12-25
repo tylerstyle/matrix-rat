@@ -4898,9 +4898,19 @@ impl App {
             return;
         }
         // Nor a stored draft that came into the composer in this very moment.
-        if self.holds_unseen_draft() {
-            return;
+        match self.hold_unseen_draft() {
+            drafts::Hold::Nothing => self.send_composer(),
+            drafts::Hold::Enter => {}
+            drafts::Hold::Draft(before) => {
+                self.send_composer();
+                self.undo_hold(*before);
+            }
         }
+    }
+
+    /// Sends what is in the composer, or does what a command there says. If it cannot go it
+    /// stays, and the user is told why.
+    fn send_composer(&mut self) {
         // A room command does what it says (and waits while a message is edited).
         if self.room_command() {
             return;
@@ -8703,11 +8713,13 @@ impl App {
         if !self.composer.is_empty() || composing {
             // A stored draft that came above it in this very moment was not meant.
             let unseen = self.unseen_draft_in_composer().map(str::to_owned);
+            let marks = self.take_marks_of_unseen(unseen.as_ref().map_or(0, String::len));
             self.composer.take();
             self.clear_completion_marks();
             self.cancel_compose();
             if let Some(draft) = unseen {
                 self.composer.set_text(&draft);
+                self.complete.marks = marks;
             }
             return true;
         }

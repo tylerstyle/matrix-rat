@@ -662,6 +662,11 @@ impl App {
         self.composer.set_text(&draft);
         // Put back, not typed: no typing notice for it.
         self.typing_from = None;
+        // As after any other command: a draft may be aside for it too. (Not where it was
+        // put aside for the command that is back in the composer.)
+        if !super::drafts::starts_with_slash(&draft) {
+            self.restore_aside_draft();
+        }
     }
 
     /// Puts back the draft that `/upload` set aside for `scope` (or clears `/upload `),

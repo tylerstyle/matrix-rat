@@ -5,7 +5,7 @@
 //! That may take a moment, and the user need not wait for it: a stored draft they have not
 //! seen is never written over ([`Drafts::told`]), but put above what they wrote meanwhile
 //! ([`App::on_stored_draft`]), and Enter does not send it along
-//! ([`App::holds_unseen_draft`]).
+//! ([`App::hold_unseen_draft`]).
 //!
 //! Only the text of a new message is kept. An edit is not a draft (the draft put aside
 //! for it is), and a reply is stored as plain text: what it answered is not restored.
@@ -345,7 +345,7 @@ const RECENT_SAVE_DRAFT_WINDOW: Duration = Duration::from_secs(10);
 
 /// A saved draft and its mention marks kept aside while a `/command` stays in the
 /// composer.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct AsideDraft {
     text: String,
     marks: Vec<crate::complete::MentionMark>,
@@ -358,6 +358,25 @@ struct Unseen {
     /// Since when it is in the composer, for the user to see. `None` while it is behind a
     /// command or an edit.
     shown: Option<Instant>,
+}
+
+/// What Enter does with a stored draft that has just come ([`App::hold_unseen_draft`]).
+pub(super) enum Hold {
+    /// There is none: what is in the composer goes.
+    Nothing,
+    /// It was put aside: what the user wrote goes alone.
+    Draft(Box<BeforeEnter>),
+    /// Nothing goes: there is only the draft, or files whose caption it would be.
+    Enter,
+}
+
+/// The composer as it was before a stored draft was put aside for Enter.
+pub(super) struct BeforeEnter {
+    scope: Scope,
+    text: String,
+    cursor: usize,
+    marks: Vec<crate::complete::MentionMark>,
+    aside: Option<AsideDraft>,
 }
 
 /// A send handed to the worker whose text was the draft of its conversation: a new
@@ -704,14 +723,14 @@ impl App {
     /// Puts the saved `draft` of `scope`, the open conversation, where its draft is: into
     /// the composer, above what was typed meanwhile, or behind the edit or the command that
     /// is under way there, which it comes back after. The user has not seen it yet
-    /// ([`Self::holds_unseen_draft`]).
+    /// ([`Self::hold_unseen_draft`]).
     pub(super) fn merge_saved_draft(
         &mut self,
         scope: &Scope,
         draft: &str,
         restore_room_marks: bool,
     ) {
-        if draft.is_empty() {
+        if draft.trim().is_empty() {
             return;
         }
         let draft_marks = if restore_room_marks {
@@ -798,33 +817,76 @@ impl App {
     /// Enter: a stored draft that came into the composer while the user typed goes out only
     /// once they had a look at it ([`Self::look_at_unseen_draft`]). Until then what they
     /// wrote below it goes alone, and the draft is back in the composer after that, as
-    /// after a command. True if that leaves nothing to send, or files whose caption is to
-    /// be looked at first.
-    pub(super) fn holds_unseen_draft(&mut self) -> bool {
+    /// after a command.
+    pub(super) fn hold_unseen_draft(&mut self) -> Hold {
         let Some(scope) = self.draft_scope() else {
-            return false;
+            return Hold::Nothing;
         };
         let Some(draft) = self.unseen_draft_in_composer().map(str::to_owned) else {
-            return false;
+            return Hold::Nothing;
         };
-        let written = self.composer.text()[draft.len()..].to_owned();
-        let written = written.strip_prefix("\n\n").unwrap_or(&written);
+        let text = self.composer.text().to_owned();
+        let written = &text[draft.len()..];
+        let written = written.strip_prefix("\n\n").unwrap_or(written);
         if !self.attachments().is_empty() {
             self.show_toast("Press Enter again to send the files");
-            return true;
+            return Hold::Enter;
         }
         if written.trim().is_empty() {
-            return true;
+            return Hold::Enter;
         }
-        let above = self.composer.text().len() - written.len();
-        let cursor = self.composer.cursor().saturating_sub(above);
-        self.composer.set_text_with_cursor(written, cursor);
-        // (A stored draft has none.)
+        let cursor = self.composer.cursor();
+        let before = Box::new(BeforeEnter {
+            scope: scope.clone(),
+            text: text.clone(),
+            cursor,
+            marks: self.complete.marks.clone(),
+            aside: self.drafts.aside.get(&scope).cloned(),
+        });
+        let above = text.len() - written.len();
+        self.composer
+            .set_text_with_cursor(written, cursor.saturating_sub(above));
+        let marks = self.take_marks_of_unseen(draft.len());
         for mark in &mut self.complete.marks {
             mark.at = mark.at.and_then(|at| at.checked_sub(above));
         }
-        self.put_aside_above(&scope, &draft, Vec::new());
-        false
+        self.put_aside_above(&scope, &draft, marks);
+        Hold::Draft(before)
+    }
+
+    /// Takes the marks of the mentions that stand in the stored draft at the top of the
+    /// composer, `len` bytes long: they stay with it, wherever it goes. Those of what the
+    /// user wrote below it are left.
+    pub(super) fn take_marks_of_unseen(&mut self, len: usize) -> Vec<crate::complete::MentionMark> {
+        let marks = std::mem::take(&mut self.complete.marks);
+        let (of_draft, written) = marks
+            .into_iter()
+            .partition(|mark| mark.at.is_some_and(|at| at < len));
+        self.complete.marks = written;
+        of_draft
+    }
+
+    /// After Enter ([`Self::hold_unseen_draft`]): the message could not go, and the user was
+    /// told why. All is as it was before, and nothing more is said. (A command that
+    /// could not be run stays alone in the composer, to be put right.)
+    pub(super) fn undo_hold(&mut self, before: BeforeEnter) {
+        let text = self.composer.text();
+        // Whatever was sent or run has brought back what was kept aside for it.
+        if self.draft_scope().as_ref() != Some(&before.scope)
+            || !self.drafts.aside.contains_key(&before.scope)
+            || text.is_empty()
+            || is_slash_command(text)
+        {
+            return;
+        }
+        match before.aside {
+            Some(aside) => self.drafts.aside.insert(before.scope, aside),
+            None => self.drafts.aside.remove(&before.scope),
+        };
+        self.composer
+            .set_text_with_cursor(&before.text, before.cursor);
+        self.complete.marks = before.marks;
+        self.sync_completion();
     }
 
     /// Puts `text` that came back to the open conversation while an edit is under way
@@ -1810,7 +1872,7 @@ impl App {
         let open = self.draft_scope().as_ref() == Some(&scope);
         if open {
             self.merge_saved_draft(&scope, unseen, false);
-        } else if !unseen.is_empty()
+        } else if !unseen.trim().is_empty()
             && self
                 .waiting_draft(&scope)
                 .is_none_or(|waiting| waiting.trim() != unseen.trim())

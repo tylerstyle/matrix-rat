@@ -9,6 +9,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::{App, ComposeMode, PendingDraft, Scope};
 use crate::action::{Action, Pane};
+use crate::complete::MentionMark;
 use crate::format::Outgoing;
 use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
 use crate::matrix::{MatrixCmd, MatrixEvent, MatrixHandle, ReauthKind, ReauthTarget, below_stored};
@@ -54,6 +55,8 @@ struct Run {
     store: Store,
     /// The messages sent so far.
     sent: Vec<String>,
+    /// The captions of the files sent so far.
+    captions: Vec<String>,
     /// The conversation it is about.
     scope: Scope,
 }
@@ -108,6 +111,7 @@ impl Run {
             commands,
             store,
             sent: Vec::new(),
+            captions: Vec::new(),
             scope,
         };
         run.app.screen = ratatui::layout::Rect::new(0, 0, 100, 30);
@@ -137,8 +141,10 @@ impl Run {
         self.app.after_a_pause();
     }
 
-    /// The worker does what it was asked for: drafts are stored, messages sent.
-    fn work(&mut self) {
+    /// The worker does what it was asked for: drafts are stored, messages sent. Returns who
+    /// was mentioned.
+    fn work(&mut self) -> Vec<String> {
+        let mut mentioned = Vec::new();
         while let Ok(command) = self.commands.try_recv() {
             let (thread, command) = match command {
                 MatrixCmd::InThread { root, command } => (Some(root), *command),
@@ -151,10 +157,15 @@ impl Run {
                     below_stored,
                 } => self.store.save((room_id, thread), text, below_stored),
                 MatrixCmd::Send { send, message, .. } => {
-                    let Outgoing::Text { plain, .. } = message else {
+                    let Outgoing::Text {
+                        plain, mentions, ..
+                    } = message
+                    else {
                         panic!("a text was sent");
                     };
                     self.sent.push(plain);
+                    let users = mentions.into_iter().flat_map(|mentions| mentions.user_ids);
+                    mentioned.extend(users.map(|user| user.to_string()));
                     self.app.on_matrix(MatrixEvent::TextQueued(send));
                 }
                 MatrixCmd::Edit { message, .. } => {
@@ -163,9 +174,17 @@ impl Run {
                     };
                     self.sent.push(plain);
                 }
+                MatrixCmd::SendFiles { send, caption, .. } => {
+                    self.captions.push(match caption {
+                        Some(Outgoing::Text { plain, .. }) => plain,
+                        _ => String::new(),
+                    });
+                    self.app.on_matrix(MatrixEvent::FilesSent(send));
+                }
                 _ => {}
             }
         }
+        mentioned
     }
 
     /// The worker's answer, with what it does after it.
@@ -207,6 +226,10 @@ impl Run {
 
     fn composer(&self) -> &str {
         self.app.composer.text()
+    }
+
+    fn toast(&self) -> Option<&str> {
+        self.app.toast.as_ref().map(|(text, _)| text.as_str())
     }
 
     fn held(&self) -> &str {
@@ -493,24 +516,176 @@ fn a_stored_draft_that_comes_back_after_a_command_is_not_sent_by_the_same_enter(
 }
 
 /// With files attached Enter asks to look at the caption first, as where it changes while
-/// they are read.
+/// they are read: also where nothing was written. After a look the files go with it.
 #[test]
 fn a_stored_draft_does_not_become_the_caption_of_files_unseen() {
+    for written in ["", "mine"] {
+        let mut run = Run::new(false);
+        run.app.attach_files(vec![crate::upload::Chosen {
+            name: "notes.txt".to_owned(),
+            size: 5,
+            source: crate::upload::Source::Bytes {
+                name: "notes.txt".to_owned(),
+                mime: String::new(),
+                data: b"notes"[..].into(),
+                video: None,
+                small: None,
+            },
+        }]);
+        run.type_text(written);
+        run.answer();
+        run.key(KeyCode::Enter);
+        run.work();
+        assert_eq!(run.app.attachments().len(), 1);
+        assert_eq!(run.captions, Vec::<String>::new());
+        assert_eq!(run.toast(), Some("Press Enter again to send the files"));
+        let caption = below_stored(OLD, written);
+        assert_eq!(run.composer(), caption);
+        run.pause();
+        run.key(KeyCode::Enter);
+        run.work();
+        assert_eq!(run.captions, [caption]);
+        assert!(run.app.attachments().is_empty());
+        assert_eq!(run.composer(), "");
+    }
+}
+
+/// A draft with a mention in it that came into the composer by itself, with `written` below
+/// it: `@bob` is Bob in the draft, and only a word in what was written.
+fn a_mention_came_above(written: &str) -> Run {
     let mut run = Run::new(false);
-    run.app.attach_files(vec![crate::upload::Chosen {
-        name: "notes.txt".to_owned(),
-        size: 5,
-        source: crate::upload::Source::Path("notes.txt".into()),
-    }]);
-    run.type_text("mine");
+    run.answer();
+    run.pause();
+    run.key(KeyCode::Left);
+    run.clear();
+    run.type_text(written);
+    run.app.complete.marks = vec![MentionMark::user("@bob", "@bob:x")];
+    run.app.save_room_marks("!a:x");
+    run.app
+        .merge_saved_draft(&run.scope.clone(), "ask @bob", true);
+    assert_eq!(run.composer(), below_stored("ask @bob", written));
+    run
+}
+
+fn mentions(run: &Run) -> Vec<String> {
+    match run.app.format_outgoing(run.composer()) {
+        Outgoing::Text { mentions, .. } => mentions
+            .map(|mentions| mentions.user_ids.iter().map(ToString::to_string).collect())
+            .unwrap_or_default(),
+        _ => panic!("a text"),
+    }
+}
+
+/// Who is mentioned in the draft is not mentioned in what goes without it, though it has
+/// the same word, and still is in the draft once that is back.
+#[test]
+fn a_mention_in_a_draft_that_came_by_itself_stays_with_it() {
+    let mut run = a_mention_came_above("not @bob");
+    run.key(KeyCode::Enter);
+    let mentioned = run.work();
+    assert_eq!(run.sent, ["not @bob"]);
+    assert_eq!(mentioned, Vec::<String>::new());
+    assert_eq!(run.composer(), "ask @bob");
+    assert_eq!(mentions(&run), ["@bob:x"]);
+
+    // One in what was written goes with that.
+    let mut run = a_mention_came_above("and @ann");
+    let at = run.composer().find("@ann");
+    let ann = MentionMark::user("@ann", "@ann:x").with_at(at);
+    run.app.complete.marks.push(ann);
+    run.key(KeyCode::Enter);
+    assert_eq!(run.work(), ["@ann:x"]);
+    assert_eq!(run.composer(), "ask @bob");
+    assert_eq!(mentions(&run), ["@bob:x"]);
+
+    // Ctrl-C takes what was written, and leaves the draft as it is.
+    let mut run = a_mention_came_above("not @bob");
+    run.clear();
+    assert_eq!(run.composer(), "ask @bob");
+    assert_eq!(mentions(&run), ["@bob:x"]);
+}
+
+/// `/upload` right behind a draft that has just come: that is in the composer once the
+/// command is done, or given up.
+#[test]
+fn a_stored_draft_is_back_after_an_upload_command_typed_as_it_came() {
+    // The browser, where the command opens the page's own window.
+    let mut run = Run::new(false);
+    run.app.set_platform(Platform::Browser);
+    run.answer();
+    run.type_text("/upload ");
+    run.key(KeyCode::Enter);
+    assert_eq!(run.composer(), OLD);
+    run.work();
+    assert_eq!(run.after_a_restart(), OLD);
+
+    // The terminal, where the file is looked for meanwhile, and here is not found.
+    let mut run = Run::new(false);
+    run.answer();
+    run.type_text("/upload notes.txt");
+    run.key(KeyCode::Enter);
+    assert_eq!(run.composer(), "/upload notes.txt");
+    run.key(KeyCode::Esc);
+    assert_eq!(run.composer(), OLD);
+}
+
+/// Where a message cannot go, the user is told why, and nothing else; what they wrote is
+/// where it was, below the draft that has just come.
+#[test]
+fn why_a_message_cannot_go_is_said_also_as_a_stored_draft_comes() {
+    // No connection.
+    let mut run = Run::new(false);
+    run.type_text("hello");
+    run.answer();
+    run.app.on_worker_crashed(true);
+    run.key(KeyCode::Enter);
+    assert_eq!(run.toast(), Some("Not connected; your message is kept"));
+    assert_eq!(run.composer(), format!("{OLD}\n\nhello"));
+
+    // The message it answers was not sent yet.
+    let mut run = Run::new(false);
+    run.app.rooms[0].messages[1].item = None;
+    run.type_text("hello");
+    run.app.compose_mode = ComposeMode::Reply(1);
     run.answer();
     run.key(KeyCode::Enter);
-    assert_eq!(run.app.attachments().len(), 1);
-    assert_eq!(
-        run.app.toast.as_ref().map(|(text, _)| text.as_str()),
-        Some("Press Enter again to send the files")
-    );
-    assert_eq!(run.composer(), format!("{OLD}\n\nmine"));
+    assert_eq!(run.toast(), Some("That message has not been sent yet"));
+    assert_eq!(run.composer(), format!("{OLD}\n\nhello"));
+
+    // A command nobody knows: it stays to be put right, the draft comes back after it.
+    let mut run = Run::new(false);
+    run.answer();
+    run.type_text("/nonsense");
+    run.key(KeyCode::Enter);
+    assert_eq!(run.composer(), "/nonsense");
+    let said = run.toast().expect("it is said").to_owned();
+    assert!(said.contains("/nonsense"), "{said}");
+    run.key(KeyCode::Esc);
+    assert_eq!(run.composer(), OLD);
+
+    // Nothing of it was sent, and once it can go it goes alone.
+    let mut run = Run::new(false);
+    run.type_text("hello");
+    run.answer();
+    run.crash();
+    run.key(KeyCode::Enter);
+    run.worker_is_back();
+    assert_eq!(run.sent, Vec::<String>::new());
+    run.key(KeyCode::Enter);
+    run.work();
+    assert_eq!(run.sent, ["hello"]);
+    assert_eq!(run.composer(), OLD);
+}
+
+/// A stored draft of nothing but empty lines (another program's) is none: nothing is said.
+#[test]
+fn an_empty_stored_draft_is_not_put_above_what_is_written() {
+    let mut run = Run::new(false);
+    run.store.held.insert(run.scope.clone(), " \n".to_owned());
+    run.type_text("mine");
+    run.answer();
+    assert_eq!(run.composer(), "mine");
+    assert_eq!(run.toast(), None);
 }
 
 /// The key that empties the composer means what the user saw there.
@@ -596,6 +771,13 @@ fn a_stored_draft_seen_and_deleted_stays_gone_over_a_restart_of_the_worker() {
     run.crash();
     run.app.save_idle_draft(Duration::ZERO);
     run.worker_is_back();
+    assert_eq!(run.held(), "");
+    run.answer();
+    assert_eq!(run.composer(), "");
+
+    // The session ends before the store was told.
+    let mut run = seen_and_deleted();
+    run.soft_logout();
     assert_eq!(run.held(), "");
     run.answer();
     assert_eq!(run.composer(), "");
