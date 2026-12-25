@@ -1099,8 +1099,12 @@ impl App {
         let same = match self.drafts.stored.get(&scope) {
             Some(stored) => *stored == text,
             // Nothing is to go below the stored draft, which the user has not seen: it
-            // stays, whatever they typed and deleted.
-            None if !self.drafts.told.contains(&scope) => text.is_empty(),
+            // stays, whatever they typed and deleted. What was kept of that while the
+            // worker is down goes.
+            None if !self.drafts.told.contains(&scope) => {
+                let owner = self.user_id.as_deref();
+                text.is_empty() && !self.offline_drafts.dirty_contains(owner, &scope)
+            }
             None => text.is_empty() && !unknown_differs && !self.drafts.touched,
         };
         // One the store refused is written again, whatever it is thought to hold.

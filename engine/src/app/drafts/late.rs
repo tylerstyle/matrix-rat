@@ -677,6 +677,32 @@ fn why_a_message_cannot_go_is_said_also_as_a_stored_draft_comes() {
     assert_eq!(run.composer(), OLD);
 }
 
+/// Typed without a connection before the stored draft came, and deleted again: only the
+/// stored one is left, also where it was kept for the worker meanwhile.
+#[test]
+fn a_text_typed_and_deleted_while_the_worker_is_down_does_not_come_back() {
+    let mut run = Run::new(false);
+    run.crash();
+    run.type_text("mine");
+    run.app.save_idle_draft(Duration::ZERO);
+    run.clear();
+    run.app.save_idle_draft(Duration::ZERO);
+    run.worker_is_back();
+    assert_eq!(run.held(), OLD);
+    run.answer();
+    assert_eq!(run.composer(), OLD);
+
+    // Nor from the file of a quit.
+    let mut run = Run::new(false);
+    run.crash();
+    run.type_text("mine");
+    run.app.save_idle_draft(Duration::ZERO);
+    run.clear();
+    let file = run.app.take_unsaved_drafts_for_quit();
+    let kept = file.map(|file| file.drafts).unwrap_or_default();
+    assert!(kept.iter().all(|draft| draft.text.is_empty()), "{kept:?}");
+}
+
 /// A stored draft of nothing but empty lines (another program's) is none: nothing is said.
 #[test]
 fn an_empty_stored_draft_is_not_put_above_what_is_written() {
