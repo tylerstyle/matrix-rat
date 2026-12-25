@@ -294,7 +294,7 @@ async function evalInWorker(browserContextId, urlPrefix, expression) {
 // a check of the worker fails.
 const versionStates = new Map();
 const workerLog = [];
-// SMOKE_ONLY=<part[,part...]>: one or more comma-separated parts (plain, leftovers, demo,
+// SMOKE_ONLY=<part[,part...]>: one or more comma-separated parts (plain, leftovers, old-logins, demo,
 // gif-browser, touch, keybar, viewport, field, kb, doctor, framed, scheme, session,
 // leftovers-live, avatars, decode, playback, video-poster, send-memory, big-upload,
 // picture-metadata, video, emoji-web, voice, links, files, push, worker, olm-unwedge,
@@ -10783,6 +10783,255 @@ if (sessionUrl && part("leftovers-live")) {
     loggedOutOnServer,
     `before=${beforeWhoami?.status ?? "-"}, after=${afterWhoami?.status ?? "-"} ${afterWhoamiJson?.errcode ?? ""}`);
   await leftoverPage.close();
+}
+
+// --- 5a-1. Old logins: the newest of the account stays, the others go after 30 days --
+// Three logins of one account (its own, not alice's), each over the one before. Their dates
+// are set back, as after 30 days; the stores are real ones.
+
+if (sessionUrl && part("old-logins")) {
+  const homeserver = new URL(sessionUrl).origin;
+  const runTag = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+  const user = `ol_${runTag}`;
+  const password = `ol_${runTag}_pw9`;
+  const roomName = `Old logins ${Date.now() % 100000}`;
+  secret(password);
+  secrets.push(user);
+  const api = async (method, path, token, body) => {
+    const res = await fetch(`${homeserver}/_matrix/client/v3/${path}`, {
+      method,
+      headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(15000),
+    });
+    return { ok: res.ok, status: res.status, json: await res.json().catch(() => null) };
+  };
+  const DAY = 24 * 60 * 60;
+  const nowSecs = () => Math.floor(Date.now() / 1000);
+  const REMOVED = "old logins removed, their stores go at the next start";
+  const removedLines = () => consoleLines.filter((line) => line.includes(REMOVED));
+
+  // What the page keeps, by the stores of the logins (`logins`, in their order): never printed.
+  const page = await Page.open("old-logins", null);
+  const logins = [];
+  const keeps = async () => {
+    const kept = await page.eval(`(async () => {
+      const json = (key) => { try { return JSON.parse(localStorage.getItem(key)); } catch (e) { return null; } };
+      const places = [];
+      for (let n = 1; n <= 20; n++) {
+        const record = json("mr.previous." + n + ".session");
+        const key = localStorage.getItem("mr.previous." + n + ".passphrase") !== null;
+        if (record || key) places.push({ n, store: record?.store ?? null, at: record?.set_aside_at ?? null, key });
+      }
+      return { running: json("mr.session")?.store ?? null, places, noted: json("mr.logged_out") ?? [],
+        dbs: (await indexedDB.databases()).map((d) => d.name).filter((name) => name.startsWith("mr-")) };
+    })()`);
+    const which = (store) => "ABC"[logins.findIndex((login) => login.store === store)] ?? "?";
+    return {
+      running: which(kept.running),
+      aside: kept.places.map((place) => `${which(place.store)}${place.key ? "" : " without its key"}`).join(),
+      dates: Object.fromEntries(kept.places.map((place) => [which(place.store), place.at])),
+      noted: kept.noted.map(which).join(),
+      stores: logins.filter((login) => kept.dbs.includes(`${login.store}::matrix-sdk-crypto`))
+        .map((login) => which(login.store)).join(),
+      others: kept.dbs.filter((name) => !logins.some((login) => name.startsWith(`${login.store}`))).length,
+    };
+  };
+  const waitKeeps = async (done, timeout = 20000) => {
+    const end = Date.now() + timeout;
+    let now = await keeps();
+    while (!done(now) && Date.now() < end) {
+      await sleep(200);
+      now = await keeps();
+    }
+    return now;
+  };
+  // `change` is given the record of each session set aside, and its login's letter.
+  const changeRecords = (change) => page.eval(`(() => {
+    const stores = ${JSON.stringify(logins.map((login) => login.store))};
+    for (let n = 1; n <= 20; n++) {
+      const key = "mr.previous." + n + ".session";
+      const record = JSON.parse(localStorage.getItem(key));
+      if (!record) continue;
+      (${change})(record, "ABC"[stores.indexOf(record.store)]);
+      localStorage.setItem(key, JSON.stringify(record));
+    }
+    return true;
+  })()`);
+  const logIn = async () => {
+    await page.waitText("Log in to Matrix", 60000);
+    await page.clearField();
+    await page.type(homeserver);
+    await page.key("Tab", "Tab", 9);
+    await page.type(user);
+    await page.key("Tab", "Tab", 9);
+    await page.type(password);
+    await page.key("Enter", "Enter", 13);
+    const synced = (await page.waitFor((t) => isSyncedScreen(t), "a login's first sync", 60000)) &&
+      (await afterLogin(page, user));
+    const record = await page.eval("JSON.parse(localStorage.getItem('mr.session'))");
+    if (record) {
+      secret(record.store, record.tokens?.access, record.tokens?.refresh,
+        await page.eval("localStorage.getItem('mr.passphrase')"));
+      secrets.push(record.user, record.device);
+      logins.push({ store: record.store, token: record.tokens?.access ?? "" });
+    }
+    return synced && !!record;
+  };
+  // The running session as the server's end of it leaves it, and the login screen.
+  const endLogin = async () => {
+    await page.eval(`(() => {
+      const record = JSON.parse(localStorage.getItem("mr.session"));
+      record.ended = true;
+      delete record.tokens;
+      localStorage.setItem("mr.session", JSON.stringify(record));
+    })()`);
+    await page.navigate(sessionUrl);
+    const there = await page.waitText("Log in to Matrix", 60000);
+    await api("POST", "logout", logins.at(-1)?.token, {}).catch(() => {});
+    return there;
+  };
+  const startAgain = async () => {
+    await page.navigate(sessionUrl);
+    return (await page.waitFor((t) => isSyncedScreen(t), "the session after a reload", 60000)) &&
+      (await afterStart(page, user));
+  };
+  const openRoom = async (text) => {
+    await page.key("k", "KeyK", 75, 2);
+    await page.type(roomName.toLowerCase());
+    if (await page.waitText(roomName, 30000)) await page.key("Enter", "Enter", 13);
+    const opened = await page.waitFor((t) => t.split("\n")[0].includes(roomName), "the room of the old logins", 30000);
+    return opened && (!text || (await page.waitText(text, 30000)));
+  };
+  let setup = null;
+  let roomId = "";
+  // How many encrypted events the room has on the server, and whether it has others that
+  // are messages.
+  const onServer = async () => {
+    const got = await api("GET", `rooms/${encodeURIComponent(roomId)}/messages?dir=b&limit=50`, setup);
+    const types = (got.json?.chunk ?? []).map((event) => event.type);
+    return { encrypted: types.filter((type) => type === "m.room.encrypted").length, plain: types.includes("m.room.message") };
+  };
+  const say = async (text, count) => {
+    await page.key("3", "Digit3", 51, 1); // Alt-3 focus composer
+    await sleep(100);
+    await page.type(text);
+    await page.key("Enter", "Enter", 13);
+    let there = await onServer();
+    for (let i = 0; i < 100 && there.encrypted < count; i++) {
+      await sleep(200);
+      there = await onServer();
+    }
+    return there.encrypted === count && !there.plain && (await page.waitText(text, 10000));
+  };
+  try {
+    const registration = { username: user, password, inhibit_login: true };
+    let registered = await api("POST", "register", null, registration);
+    if (registered.status === 401 && registered.json?.session) {
+      registration.auth = { type: "m.login.registration_token",
+        token: process.env.MATRIX_RAT_TEST_REG_TOKEN || "devtoken", session: registered.json.session };
+      registered = await api("POST", "register", null, registration);
+    }
+    const auth = (await api("POST", "login", null, { type: "m.login.password",
+      identifier: { type: "m.id.user", user }, password, initial_device_display_name: "smoke old-logins setup" })).json;
+    setup = auth?.access_token ?? null;
+    if (setup) secret(setup);
+    secrets.push(auth?.device_id, auth?.user_id);
+    roomId = (await api("POST", "createRoom", setup, { name: roomName, preset: "private_chat",
+      initial_state: [{ type: "m.room.encryption", state_key: "", content: { algorithm: "m.megolm.v1.aes-sha2" } }] })).json?.room_id ?? "";
+    secrets.push(roomId);
+
+    // Three logins. The dates come with the setting aside, and nothing goes yet.
+    const began = nowSecs();
+    await page.navigate(sessionUrl);
+    const allIn = registered.ok && !!roomId &&
+      (await logIn()) && (await endLogin()) && (await logIn()) && (await endLogin()) && (await logIn());
+    await sleep(2000);
+    const three = await keeps();
+    ok("old-logins: each login sets the one before it aside, with a date, its key and its stores",
+      allIn && three.running === "C" && three.aside === "A,B" && three.stores === "A,B,C" && three.noted === "" &&
+        three.dates.A >= began && three.dates.B > three.dates.A && three.dates.B <= nowSecs() && removedLines().length === 0,
+      JSON.stringify({ allIn, ...three, dates: Object.values(three.dates).map((at) => at - began) }));
+
+    // As matrix-rat 1.9.1 leaves them: without dates. They get them now.
+    await changeRecords("(record) => { delete record.set_aside_at; }");
+    const before = nowSecs();
+    const dated = (await startAgain()) &&
+      (await waitKeeps((now) => now.dates.A !== null && now.dates.B !== null));
+    ok("old-logins: those of an older build get their dates at the first sync, and stay",
+      !!dated && dated.aside === "A,B" && dated.stores === "A,B,C" && dated.noted === "" &&
+        dated.dates.A >= before - 1 && dated.dates.B > dated.dates.A && dated.dates.B <= nowSecs() && removedLines().length === 0,
+      JSON.stringify({ ...dated, dates: Object.values(dated?.dates ?? {}).map((at) => at && at - before) }));
+
+    const first = `the first secret of the third login ${Date.now()}`;
+    const second = `and its second ${Date.now()}`;
+    secret(first, second);
+    const wrote = (await openRoom()) && (await say(first, 1));
+
+    // More than 30 days later: the older one's entries go once the session has synced, its
+    // databases at the start after that.
+    await changeRecords(`(record, login) => { record.set_aside_at -= (login === "A" ? 40 : 35) * ${DAY}; }`);
+    const later = (await startAgain()) && (await waitKeeps((now) => now.aside !== "A,B"));
+    const said = removedLines();
+    ok("old-logins: after 30 days the older one's entries go once the session runs, and its stores are noted",
+      wrote && !!later && later.running === "C" && later.aside === "B" && later.noted === "A" && later.stores === "A,B,C" &&
+        said.length === 1 && said[0].endsWith(`${REMOVED}: 1`),
+      JSON.stringify({ wrote, ...later, dates: undefined, said: said.length }));
+
+    // Another tab has one of its databases open: the browser cannot delete it now, so it
+    // stays noted for the start after.
+    const holder = await Page.open("old-logins-holder", new URL("?demo", sessionUrl).href,
+      1280, 800, "dark", page.context);
+    const held = await holder.eval(`new Promise((resolve) => {
+      const request = indexedDB.open(${JSON.stringify(`${logins[0]?.store}::matrix-sdk-crypto`)});
+      request.onsuccess = () => { window.__held = request.result; resolve(true); };
+      request.onerror = () => resolve(false);
+    })`);
+    const blocked = (await startAgain()) && (await keeps());
+    await holder.eval("window.__held?.close()");
+    await holder.close();
+    ok("old-logins: a store that another tab still uses stays noted, for the start after",
+      held && !!blocked && blocked.running === "C" && blocked.aside === "B" && blocked.noted === "A" &&
+        blocked.stores.endsWith("B,C"),
+      JSON.stringify({ held, ...blocked, dates: undefined }));
+
+    const again = (await startAgain()) && (await keeps());
+    const reads = (await openRoom(first)) && (await say(second, 2)) && (await page.waitText(first, 5000));
+    ok("old-logins: the next start deletes its databases, and no others: the session runs on and reads its encrypted messages",
+      !!again && again.running === "C" && again.aside === "B" && again.noted === "" && again.stores === "B,C" &&
+        again.others === 0 && reads,
+      JSON.stringify({ ...again, dates: undefined, reads }));
+    // Of the older one nothing at all is left, not only its keys.
+    const leftOfA = await page.eval(`indexedDB.databases().then((l) => l.filter((d) => d.name.includes(${JSON.stringify(logins[0]?.store ?? "?")})).length)`);
+    ok("old-logins: no database of the older login is left", leftOfA === 0, `${leftOfA} left`);
+    await page.screenshot("old-logins.png");
+
+    // The logout still takes the newest one with it, and says so.
+    await page.key("p", "KeyP", 80, 2);
+    await page.waitText("Command palette");
+    await page.type("log out");
+    await sleep(300);
+    await page.key("Enter", "Enter", 13);
+    const asks = await page.waitText("Logging out also deletes", 10000);
+    const asked = (await page.text()).replace(/[^A-Za-z0-9.,]+/g, " ");
+    await page.key("Enter", "Enter", 13);
+    const out = await page.waitText("Log in to Matrix", 60000);
+    const none = await waitKeeps((now) => now.stores === "" && now.noted === "");
+    ok("old-logins: a logout deletes the newest one too, and its confirmation counts that one alone",
+      asks && !/deletes the \d+ stores/.test(asked) && out && none.running === "?" && none.aside === "" && none.stores === "" && none.noted === "",
+      JSON.stringify({ asks, out, ...none, dates: undefined }));
+  } finally {
+    await page.close().catch(() => {});
+    if (setup && roomId) {
+      await api("POST", `rooms/${encodeURIComponent(roomId)}/leave`, setup, {}).catch(() => {});
+      await api("POST", `rooms/${encodeURIComponent(roomId)}/forget`, setup, {}).catch(() => {});
+    }
+    for (const token of [...logins.map((login) => login.token), setup]) {
+      if (token) await api("POST", "logout", token, {}).catch(() => {});
+    }
+  }
+} else if (part("old-logins")) {
+  info("old-logins needs a session page URL: skipped");
 }
 
 // --- 5a-2. Browser picture avatars (Task 130): live dev homeserver ------------------
