@@ -34,10 +34,10 @@ impl App {
     /// is highlighted it does nothing, and the popup says how to go on; where the list has
     /// just changed under it, the user is told.
     pub(super) fn row_key_counts(&mut self) -> bool {
-        let Some((guard, at)) = self.guarded_list() else {
+        let Some((guard, _)) = self.guarded_list() else {
             return true;
         };
-        let (counts, nobody) = (guard.key_counts(at), guard.nobody());
+        let (counts, nobody) = (guard.key_counts(), guard.nobody());
         if !counts && !nobody {
             self.show_toast(JUST_CHANGED);
         }
@@ -488,6 +488,41 @@ mod tests {
         }
     }
 
+    /// People join all the time while a request is to be answered.
+    #[test]
+    fn a_wave_of_joins_does_not_hold_back_the_requests() {
+        let with_members = |people: &[&str], count: usize| RoomDetails {
+            members: (0..count)
+                .map(|n| crate::matrix::RoomMember {
+                    user_id: format!("@m{n:02}:example.org"),
+                    name: format!("m{n:02}"),
+                    ..Default::default()
+                })
+                .collect(),
+            ..asking(people)
+        };
+        for (at, by_key) in [(0, true), (1, false)] {
+            let mut seat = Seat::take(SIZES[0]);
+            let all = with_members(&[CAROL, DAVE, ERIN], 1);
+            seat.open_info(all, InfoRow::KnockRequest(at));
+            for count in 2..6 {
+                seat.details(with_members(&[DAVE, ERIN], count));
+                seat.look();
+                seat.clock.pass(GUARD / 2);
+            }
+            seat.details(with_members(&[DAVE, ERIN], 6));
+            if by_key {
+                seat.look();
+                seat.press(KeyCode::Down);
+                seat.press(KeyCode::Enter);
+            } else {
+                let accept = seat.spot(" accept ");
+                seat.click(accept);
+            }
+            assert_eq!(seat.let_in(), [DAVE], "by a key: {by_key}");
+        }
+    }
+
     // ----- the room info's other rows that act at once -----------------------------------
 
     fn rooms_inside(rooms: &[&str]) -> RoomDetails {
@@ -582,6 +617,39 @@ mod tests {
             [MatrixCmd::SetImagePackEnabledGlobally { state_key, enabled: true, .. }]
                 if state_key == "bees"
         ));
+    }
+
+    /// An update of the room that has changed nothing is no reason to hold a click back once
+    /// the user has scrolled.
+    #[test]
+    fn a_click_after_scrolling_counts_where_the_rows_are_the_same_ones() {
+        let names: Vec<String> = (10..40).map(|n| format!("pack{n}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut seat = Seat::take(SIZES[0]);
+        seat.open_info(packs(&names), InfoRow::ImagePack(0));
+        let first = seat.spot("pack10");
+        seat.details(packs(&names));
+        seat.look();
+        seat.app.on_event(InputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: first.0,
+            row: first.1,
+            modifiers: KeyModifiers::NONE,
+        }));
+        let text = seat.look();
+        let line = text.lines().nth(first.1 as usize).unwrap();
+        let there = names.iter().find(|name| line.contains(**name)).unwrap();
+        assert_ne!(*there, "pack10");
+        seat.click(first);
+        let sent = seat.sent();
+        assert!(
+            matches!(
+                sent.as_slice(),
+                [MatrixCmd::SetImagePackEnabledGlobally { state_key, .. }] if state_key == there
+            ),
+            "{there}: {sent:?}, {}",
+            seat.toast()
+        );
     }
 
     // ----- the addresses of a room -------------------------------------------------------

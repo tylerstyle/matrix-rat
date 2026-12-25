@@ -19,16 +19,39 @@ pub const JUST_CHANGED: &str = "The list just changed: please try again";
 /// The way on where nobody is highlighted.
 pub const CHOOSE_ANOTHER: &str = "↑↓ choose another";
 
-/// The row from which on nothing has changed: there is none.
-const NONE_MOVED: usize = usize::MAX;
-
 /// An entry that is not in the list any more, or not to be told from others.
 const GONE: usize = usize::MAX;
 
-/// Who stands on which line of the screen, by the number of the row.
-type Places = Vec<(u16, usize)>;
+/// How far up from an entry that is gone the next one that is still there is looked for. Each
+/// look goes through the whole list, and that may be all the members of a large room. Where
+/// this many next to each other are gone, it is another list, and the place says nothing.
+const NEAR: usize = 200;
 
-#[derive(Debug, Clone)]
+/// A change of the list in the last moment.
+#[derive(Debug, Clone, Copy)]
+struct Change {
+    /// The first row that a step can have gone to by mistake since.
+    from: usize,
+    /// When it was drawn.
+    seen_at: Option<Instant>,
+}
+
+/// Who stood on a line of the screen, by the number the row has now, until something else
+/// was drawn there.
+#[derive(Debug, Clone, Copy)]
+struct Stood {
+    line: u16,
+    row: usize,
+    until: Instant,
+}
+
+/// Whether what was drawn then has not been on the screen for a moment yet. Each change has
+/// a moment of its own: however many come after it, what it moved can be used again.
+fn fresh(seen_at: Option<Instant>) -> bool {
+    seen_at.is_none_or(|at| at.elapsed() < GUARD)
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct RowGuard {
     /// Nobody is highlighted: what was is gone, and this is where it was. Before the row of
     /// this number, that is, so that a step down goes to it and a step up to the one above.
@@ -37,35 +60,15 @@ pub struct RowGuard {
     unseen: bool,
     /// The next drawing may show the rows on other lines, without the user having asked.
     moving: bool,
-    /// When the last change was drawn.
-    seen_at: Option<Instant>,
-    /// Other rows have come or gone in the last moment.
-    changed: bool,
     /// Where the rows stand on the screen.
-    places: Places,
-    /// Where they stood before the changes of the last moment, under the numbers they have
-    /// now.
-    were: Places,
-    /// The first row that a step can have gone to by mistake since.
-    missed_from: usize,
-    /// The user has gone to another row since.
-    stepped: bool,
-}
-
-impl Default for RowGuard {
-    fn default() -> Self {
-        Self {
-            gap: None,
-            unseen: false,
-            moving: false,
-            seen_at: None,
-            changed: false,
-            places: Places::new(),
-            were: Places::new(),
-            missed_from: NONE_MOVED,
-            stepped: false,
-        }
-    }
+    places: Vec<(u16, usize)>,
+    /// Where other ones stood a moment ago.
+    were: Vec<Stood>,
+    /// The latest one last. None is there that says less than a later one.
+    changes: Vec<Change>,
+    /// The change that the step or the typing did not know of yet that brought the highlight
+    /// to where it is.
+    doubt: Option<Change>,
 }
 
 impl RowGuard {
@@ -73,12 +76,6 @@ impl RowGuard {
     /// `after` name the entries of each. Gives back where the highlight is, which was at
     /// `at`: on the same entry, or on nobody.
     pub fn changed<T: PartialEq>(&mut self, before: &[T], after: &[T], at: usize) -> usize {
-        if self.settled() {
-            self.changed = false;
-            self.were.clear();
-            self.missed_from = NONE_MOVED;
-            self.stepped = false;
-        }
         // Also where the rows are the same ones: what stands above them can have grown.
         self.moving = true;
         if before == after {
@@ -98,8 +95,8 @@ impl RowGuard {
         let row_of = |entry: &T| after.iter().position(|other| other == entry);
         let now = entry.and_then(row_of);
         self.unseen = true;
-        self.changed = true;
-        for (_, row) in self.places.iter_mut().chain(&mut self.were) {
+        let places = self.places.iter_mut().map(|(_, row)| row);
+        for row in places.chain(self.were.iter_mut().map(|stood| &mut stood.row)) {
             *row = before.get(*row).and_then(row_of).unwrap_or(GONE);
         }
         // Where nothing but the highlighted entry has gone, a step goes where it is meant to.
@@ -107,16 +104,30 @@ impl RowGuard {
             && now.is_none()
             && same == place
             && before.get(place + 1..) == after.get(place..);
-        if !only_it_went {
-            // The rows that are as they were can still be counted on, if the user was there.
-            let missed = if place < same { same } else { 0 };
-            self.missed_from = self.missed_from.min(missed);
+        // The rows that are as they were can still be counted on, if the user was there.
+        let from = match (only_it_went, place < same) {
+            (true, _) => GONE,
+            (false, true) => same,
+            (false, false) => 0,
+        };
+        if only_it_went {
+            for change in &mut self.changes {
+                if change.from > place && change.from != GONE {
+                    change.from -= 1;
+                }
+            }
         }
+        self.changes
+            .retain(|change| change.from < from && fresh(change.seen_at));
+        self.changes.push(Change {
+            from,
+            seen_at: None,
+        });
         if let Some(row) = now {
             return row;
         }
         // Behind the nearest one above that is still there.
-        let above = before[..place].iter().rev().find_map(row_of);
+        let above = before[..place].iter().rev().take(NEAR).find_map(row_of);
         let gap = above.map_or(0, |row| row + 1);
         self.gap = Some(gap);
         gap.min(last)
@@ -125,10 +136,10 @@ impl RowGuard {
     /// The change of before was the list being loaded, into one that was open already: what
     /// is there may be used at once.
     pub fn loaded(&mut self) {
-        self.changed = false;
         self.places.clear();
         self.were.clear();
-        self.missed_from = NONE_MOVED;
+        self.changes.clear();
+        self.doubt = None;
     }
 
     /// The user goes `delta` rows on from the highlight, which was at `at`. Gives back where
@@ -137,54 +148,72 @@ impl RowGuard {
         let Some(last) = len.checked_sub(1) else {
             return 0;
         };
-        self.stepped = true;
         let to = match self.gap.take() {
             Some(gap) if delta > 0 => gap.saturating_add_signed(delta - 1),
             Some(gap) => gap.saturating_add_signed(delta),
             None => at.saturating_add_signed(delta),
         };
-        to.min(last)
+        let to = to.min(last);
+        let missed = self.changes.iter().rev().find(|change| change.from <= to);
+        self.doubt = missed.copied();
+        to
     }
 
     /// The user has pointed at a row, or a row was highlighted for them.
     pub fn chosen(&mut self) {
         self.gap = None;
-        self.stepped = false;
+        self.doubt = None;
     }
 
-    /// The user has narrowed the list by typing: the rows have other numbers.
+    /// The user has narrowed the list by typing, and somebody else may be highlighted.
     pub fn narrowed(&mut self) {
         self.gap = None;
-        for (_, row) in self.places.iter_mut().chain(&mut self.were) {
+        self.doubt = self.changes.last().copied();
+        self.renumbered();
+    }
+
+    /// The rows have other numbers by something the user did.
+    pub fn renumbered(&mut self) {
+        let places = self.places.iter_mut().map(|(_, row)| row);
+        for row in places.chain(self.were.iter_mut().map(|stood| &mut stood.row)) {
             *row = GONE;
-        }
-        if self.changed && !self.settled() {
-            self.stepped = true;
-            self.missed_from = 0;
         }
     }
 
     /// The list is drawn as it is. Where, [`Self::row_at`] is told for each of its rows.
     pub fn drawn(&mut self) {
+        self.unseen = false;
         let before = std::mem::take(&mut self.places);
-        let unseen = std::mem::take(&mut self.unseen);
-        if !std::mem::take(&mut self.moving) && !unseen {
+        if !std::mem::take(&mut self.moving) {
             return;
         }
-        self.seen_at = Some(Instant::now());
-        for place in before {
-            // Two on a line are enough to tell that nobody has been there all the time.
-            let there = self.were.iter().filter(|were| were.0 == place.0);
-            if there.count() < 2 && !self.were.contains(&place) {
-                self.were.push(place);
+        let now = Instant::now();
+        for change in self.changes.iter_mut().chain(&mut self.doubt) {
+            change.seen_at.get_or_insert(now);
+        }
+        self.were.retain(|stood| fresh(Some(stood.until)));
+        for (line, row) in before {
+            // The last two on a line are enough: one of them is not who is there now.
+            let mut there = (0..self.were.len()).filter(|at| self.were[*at].line == line);
+            if let (Some(first), Some(_)) = (there.next(), there.next()) {
+                self.were.remove(first);
             }
+            self.were.push(Stood {
+                line,
+                row,
+                until: now,
+            });
         }
     }
 
     /// The row of this number is drawn here, or a button that acts on it.
     pub fn row_at(&mut self, at: Rect, row: usize) {
-        self.places
-            .extend((at.top()..at.bottom()).map(|y| (y, row)));
+        for line in at.top()..at.bottom() {
+            self.places.push((line, row));
+            // It has not gone from here, or is back.
+            self.were
+                .retain(|stood| stood.line != line || stood.row != row);
+        }
     }
 
     /// Nobody is highlighted: what was is gone, and the user has not chosen since.
@@ -202,21 +231,19 @@ impl RowGuard {
         self.unseen
     }
 
-    /// Whether a key may act at once on the highlighted row, `at`.
-    pub fn key_counts(&self, at: usize) -> bool {
-        !self.nobody() && (!self.stepped || at < self.missed_from || self.settled())
+    /// Whether a key may act at once on the highlighted row.
+    pub fn key_counts(&self) -> bool {
+        !self.nobody() && self.doubt.is_none_or(|change| !fresh(change.seen_at))
     }
 
     /// Whether a click may act at once on `row`: not where another one stood a moment ago.
     pub fn click_counts(&self, row: usize) -> bool {
-        let other_on = |line: u16| (self.were.iter()).any(|were| were.0 == line && were.1 != row);
+        let other_on = |line: u16| {
+            let mut there = self.were.iter().filter(|stood| stood.line == line);
+            there.any(|stood| stood.row != row && fresh(Some(stood.until)))
+        };
         let mut lines = self.places.iter().filter(|place| place.1 == row);
-        self.settled() || (!self.unseen && !lines.any(|place| other_on(place.0)))
-    }
-
-    /// The last change has been on the screen for a moment.
-    fn settled(&self) -> bool {
-        !self.unseen && self.seen_at.is_none_or(|at| at.elapsed() >= GUARD)
+        !self.unseen && !lines.any(|place| other_on(place.0))
     }
 
     /// Any time has passed since the last change was drawn.
@@ -224,7 +251,9 @@ impl RowGuard {
     pub fn settle(&mut self) {
         self.unseen = false;
         self.moving = false;
-        self.seen_at = None;
+        self.were.clear();
+        self.changes.clear();
+        self.doubt = None;
     }
 }
 
@@ -265,7 +294,7 @@ mod tests {
             assert_eq!(change(&mut guard, before, after, at), now, "{after}");
             assert!(!guard.nobody(), "{after}");
             assert_eq!(guard.highlighted(now), Some(now), "{after}");
-            assert!(guard.key_counts(now), "{after}");
+            assert!(guard.key_counts(), "{after}");
         }
     }
 
@@ -284,7 +313,7 @@ mod tests {
                 let mut guard = RowGuard::default();
                 let place = change(&mut guard, before, after, at);
                 assert!(place < after.len(), "{after}");
-                assert!(guard.nobody() && !guard.key_counts(place), "{after}");
+                assert!(guard.nobody() && !guard.key_counts(), "{after}");
                 assert_eq!(guard.highlighted(place), None);
                 let to = guard.step(place, delta, after.len());
                 assert_eq!(to, there, "{before} to {after}, by {delta}");
@@ -304,7 +333,7 @@ mod tests {
         assert_eq!(change(&mut guard, "ab", "cab", 0), 0);
         assert!(guard.nobody());
         guard.chosen();
-        assert!(!guard.nobody() && guard.key_counts(2));
+        assert!(!guard.nobody() && guard.key_counts());
     }
 
     #[test]
@@ -314,17 +343,17 @@ mod tests {
         assert!(!guard.nobody() && !guard.unseen());
         assert!(guard.click_counts(2));
         assert_eq!(guard.step(0, 2, 3), 2);
-        assert!(guard.key_counts(2));
+        assert!(guard.key_counts());
         // One that was open with a few rows can be too, once it is drawn.
         assert_eq!(change(&mut guard, "ab", "axyb", 1), 3);
         guard.loaded();
         draw(&mut guard, 0, 4);
         assert!(guard.click_counts(3));
         assert_eq!(guard.step(3, -1, 4), 2);
-        assert!(guard.key_counts(2));
+        assert!(guard.key_counts());
         // Also what the user finds by typing.
         guard.narrowed();
-        assert!(guard.key_counts(0) && guard.click_counts(0));
+        assert!(guard.key_counts() && guard.click_counts(0));
     }
 
     #[test]
@@ -344,19 +373,22 @@ mod tests {
         clock.pass(GUARD / 2);
         draw(&mut guard, 5, 3);
         assert_eq!(taking(&guard, 3), [0, 1]);
-        // Another change meanwhile, further down: the first one still counts. Where nobody
-        // stood, a click cannot have been meant for somebody else.
+        // Another one meanwhile comes where nobody stands any more, but somebody did a moment
+        // ago; and one where nobody was: that click cannot have been meant for somebody else.
         change(&mut guard, "abd", "abdxy", 0);
         draw(&mut guard, 5, 5);
         assert_eq!(taking(&guard, 5), [0, 1, 4]);
-        clock.pass(GUARD / 2);
-        assert_eq!(taking(&guard, 5), [0, 1, 4]);
+        // The moment is that of the first change.
         clock.pass(GUARD / 2);
         assert_eq!(taking(&guard, 5), [0, 1, 2, 3, 4]);
-        // And is forgotten later.
+        // The next one has its own.
         change(&mut guard, "abdxy", "abdyx", 0);
         draw(&mut guard, 5, 5);
         assert_eq!(taking(&guard, 5), [0, 1, 2]);
+        clock.pass(GUARD / 2);
+        assert_eq!(taking(&guard, 5), [0, 1, 2]);
+        clock.pass(GUARD / 2);
+        assert_eq!(taking(&guard, 5), [0, 1, 2, 3, 4]);
     }
 
     #[test]
@@ -383,15 +415,74 @@ mod tests {
             change(&mut guard, before, after, 0);
             draw(&mut guard, 5, 2);
             assert!(taking(&guard, 2).is_empty());
-            assert!(guard.were.len() <= 4);
+            assert!(guard.were.len() <= 4 && guard.changes.len() == 1);
         }
         // An update that changes nothing makes no key wait that has waited already.
         clock.pass(GUARD);
         assert_eq!(guard.step(0, 1, 2), 1);
         change(&mut guard, "ab", "ab", 1);
         draw(&mut guard, 5, 2);
-        assert!(guard.key_counts(1));
+        assert!(guard.key_counts());
         assert_eq!(taking(&guard, 2), [0, 1]);
+    }
+
+    /// People join one after the other, say: each change has a moment of its own.
+    #[test]
+    fn a_line_and_a_step_wait_a_moment_however_many_changes_come_elsewhere() {
+        let clock = GivenClock::start();
+        let mut guard = RowGuard::default();
+        draw(&mut guard, 5, 5);
+        // The highlighted one goes and somebody comes.
+        change(&mut guard, "abcxy", "bdcxy", 0);
+        assert_eq!(guard.step(0, 1, 5), 0);
+        draw(&mut guard, 5, 5);
+        assert!(!guard.key_counts());
+        assert_eq!(taking(&guard, 5), [2, 3, 4]);
+        for (before, after) in [("bdcxy", "bdcxyz"), ("bdcxyz", "bdcxyzw")] {
+            clock.pass(GUARD / 4);
+            change(&mut guard, before, before, 0);
+            draw(&mut guard, 5, before.len());
+            clock.pass(GUARD / 4);
+            change(&mut guard, before, after, 0);
+            draw(&mut guard, 5, after.len());
+        }
+        assert!(guard.key_counts());
+        assert_eq!(taking(&guard, 7), [0, 1, 2, 3, 4, 5, 6]);
+        // Into the rows that were there all the time a step goes at once, and into the last
+        // ones not yet.
+        assert_eq!(guard.step(0, 4, 7), 4);
+        assert!(guard.key_counts());
+        assert_eq!(guard.step(4, 2, 7), 6);
+        assert!(!guard.key_counts());
+        // The highlight that follows its entry is the user's own, whatever comes now.
+        clock.pass(GUARD);
+        assert!(guard.key_counts());
+        let at = change(&mut guard, "bdcxyzw", "abdcxyzw", 6);
+        assert_eq!(at, 7);
+        assert!(guard.key_counts());
+    }
+
+    #[test]
+    fn a_click_after_scrolling_counts_where_an_update_has_moved_nothing() {
+        let _clock = GivenClock::start();
+        let mut guard = RowGuard::default();
+        draw(&mut guard, 5, 6);
+        change(&mut guard, "abcdef", "abcdef", 0);
+        draw(&mut guard, 5, 6);
+        draw(&mut guard, 3, 6);
+        assert_eq!(taking(&guard, 6), [0, 1, 2, 3, 4, 5]);
+    }
+
+    /// Nobody above is left, in a list as long as the largest rooms have members.
+    #[test]
+    fn a_long_list_that_is_another_one_now_is_gone_through_in_no_time() {
+        let rows = |from: usize| (from..from + 100_000).collect::<Vec<_>>();
+        let (before, after) = (rows(0), rows(1_000_000));
+        let begun = std::time::Instant::now();
+        let mut guard = RowGuard::default();
+        assert_eq!(guard.changed(&before, &after, 99_999), 0);
+        assert!(guard.nobody());
+        assert!(begun.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]
@@ -406,24 +497,24 @@ mod tests {
         ] {
             let mut guard = RowGuard::default();
             let now = change(&mut guard, "abc", after, at);
-            assert!(guard.key_counts(now), "{after}");
+            assert!(guard.key_counts(), "{after}");
             let to = guard.step(now, delta, after.len());
-            assert!(!guard.key_counts(to), "{after}: {to}");
+            assert!(!guard.key_counts(), "{after}: {to}");
             guard.drawn();
-            assert!(!guard.key_counts(to), "{after}: {to}");
+            assert!(!guard.key_counts(), "{after}: {to}");
             clock.pass(GUARD);
-            assert!(guard.key_counts(to), "{after}: {to}");
+            assert!(guard.key_counts(), "{after}: {to}");
         }
         // Not where nothing has changed between the two rows.
         let mut guard = RowGuard::default();
         change(&mut guard, "abcd", "abdx", 0);
         assert_eq!(guard.step(0, 1, 4), 1);
-        assert!(guard.key_counts(1));
+        assert!(guard.key_counts());
         // And not where the user has pointed at the row since.
         guard.step(1, 2, 4);
-        assert!(!guard.key_counts(3));
+        assert!(!guard.key_counts());
         guard.chosen();
-        assert!(guard.key_counts(3));
+        assert!(guard.key_counts());
     }
 
     #[test]
@@ -431,14 +522,22 @@ mod tests {
         for (after, at) in [("bc", 0), ("ac", 1), ("ab", 2)] {
             let mut guard = RowGuard::default();
             let place = change(&mut guard, "abc", after, at);
-            let to = guard.step(place, 1, 2);
-            assert!(guard.key_counts(to), "{after}");
+            guard.step(place, 1, 2);
+            assert!(guard.key_counts(), "{after}");
         }
         // Not where another one went with it.
         let mut guard = RowGuard::default();
         let place = change(&mut guard, "abcd", "ad", 1);
-        let to = guard.step(place, 1, 2);
-        assert!(!guard.key_counts(to));
+        guard.step(place, 1, 2);
+        assert!(!guard.key_counts());
+        // Nor into a row that came just before it went, further down.
+        let mut guard = RowGuard::default();
+        assert_eq!(change(&mut guard, "abcd", "abxcd", 0), 0);
+        let place = change(&mut guard, "abxcd", "bxcd", 0);
+        assert_eq!(guard.step(place, 1, 4), 0);
+        assert!(guard.key_counts());
+        assert_eq!(guard.step(0, 1, 4), 1);
+        assert!(!guard.key_counts());
     }
 
     #[test]
@@ -450,10 +549,10 @@ mod tests {
         guard.narrowed();
         assert!(!guard.nobody());
         draw(&mut guard, 5, 2);
-        assert!(!guard.key_counts(0) && !guard.click_counts(0));
+        assert!(!guard.key_counts() && !guard.click_counts(0));
         clock.pass(GUARD);
-        assert!(guard.key_counts(0) && guard.click_counts(0));
+        assert!(guard.key_counts() && guard.click_counts(0));
         guard.narrowed();
-        assert!(guard.key_counts(0) && guard.click_counts(0));
+        assert!(guard.key_counts() && guard.click_counts(0));
     }
 }

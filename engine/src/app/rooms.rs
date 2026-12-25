@@ -1540,6 +1540,7 @@ impl App {
             KeyCode::Left if row == Some(InfoRow::SettingsToggle) && plain && !blind => {
                 if info.settings_open {
                     info.settings_open = false;
+                    info.guard.renumbered();
                     info.error = None;
                     info.notice = None;
                     info.reveal = true;
@@ -1548,6 +1549,7 @@ impl App {
             KeyCode::Right if row == Some(InfoRow::SettingsToggle) && plain && !blind => {
                 if !info.settings_open {
                     info.settings_open = true;
+                    info.guard.renumbered();
                     info.error = None;
                     info.notice = None;
                     info.reveal = true;
@@ -2053,6 +2055,7 @@ impl App {
             }
             InfoRow::SettingsToggle => {
                 info.settings_open = !info.settings_open;
+                info.guard.renumbered();
                 info.reveal = true;
                 if info.settings_open {
                     self.ask_access();
