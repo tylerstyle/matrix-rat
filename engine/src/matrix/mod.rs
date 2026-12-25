@@ -4002,7 +4002,8 @@ impl Worker {
         // What a command started and left running here (a recovery, a report): it
         // holds the client, so it ends with the session.
         let mut session_tasks = rt::JoinSet::new();
-        // Once a session: whether this device is signed ([`recovery::sign_after_start`]).
+        // Once a session: whether this device is signed ([`recovery::sign_after_start`]), and
+        // in the browser the old logins (`auth::old_logins`).
         let mut looked_at_signature = false;
         // The doctor's measuring of the stores, which a newer request replaces.
         let mut measuring: Option<rt::AbortHandle> = None;
@@ -4207,6 +4208,13 @@ impl Worker {
                         if !looked_at_signature && !sync_paused && !self.is_fenced() {
                             looked_at_signature = true;
                             session_tasks.spawn(recovery::sign_after_start(client.clone()));
+                            // The session works, and the clock is right enough for a server's
+                            // certificate: old logins kept beside it may go.
+                            #[cfg(target_family = "wasm")]
+                            session_tasks.spawn(auth::old_logins::drop_old_of_page(
+                                active.target.clone(),
+                                self.events.clone(),
+                            ));
                         }
                     }
                     // Running, and no answer for long: the request hangs (a black-holed
