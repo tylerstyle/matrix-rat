@@ -4235,7 +4235,7 @@ mod tests {
     #[tokio::test]
     async fn a_quit_leaves_the_drafts_file_until_the_store_holds_its_drafts() {
         use super::{App, Config};
-        use crate::app::PendingDraftsLoad::Ready;
+        use crate::app::PendingDraftsLoad::{Missing, Ready};
         use crate::matrix::{MatrixEvent, MatrixHandle, matrix_event_channel};
 
         let dir = std::env::temp_dir().join(format!(
@@ -4292,10 +4292,46 @@ mod tests {
                     assert_eq!(drafts.len(), 1);
                     assert_eq!(drafts[0].text, "kept");
                 }
-                _ => assert!(stored),
+                Missing => assert!(stored),
+                _ => panic!("the file is gone, or readable"),
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The drafts file is being changed as the app is quit, on a slow disk: that ends before
+    /// the quit writes the file, or it could go over that. If nothing is under way the quit
+    /// does not wait.
+    #[tokio::test(start_paused = true)]
+    async fn a_quit_waits_for_a_slow_change_of_the_drafts_file() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        use std::time::Duration;
+
+        use super::{App, Config};
+
+        for slow in [Some(Duration::from_millis(1500)), None] {
+            let mut app = App::new_in_scheme(
+                &Config::default(),
+                Box::new(crate::storage::MemStorage::default()),
+                Box::new(crate::probes::TestProbes::default()),
+                None,
+                crate::theme::ColorScheme::Dark,
+            );
+            let mut io = super::PendingDraftsIo::new("nowhere/pending-drafts.json".into());
+            let changed = Arc::new(AtomicBool::new(false));
+            if let Some(slow) = slow {
+                let changed = changed.clone();
+                io.change.spawn(async move {
+                    tokio::time::sleep(slow).await;
+                    changed.store(true, Relaxed);
+                });
+            }
+            let begun = tokio::time::Instant::now();
+            io.finish_at_quit(&mut app).await;
+            assert_eq!(changed.load(Relaxed), slow.is_some());
+            assert_eq!(begun.elapsed(), slow.unwrap_or_default());
+        }
     }
 
     #[tokio::test]

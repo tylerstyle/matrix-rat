@@ -8147,6 +8147,15 @@ mod tests {
             event.describe(),
             "DraftNotSaved(!room:example.org, $root:example.org)"
         );
+        let saved = MatrixEvent::DraftSaved {
+            room_id: "!room:example.org".into(),
+            thread: Some("$root:example.org".into()),
+        };
+        assert_eq!(format!("{saved:?}"), "DraftSaved(in a thread)");
+        assert_eq!(
+            saved.describe(),
+            "DraftSaved(!room:example.org, $root:example.org)"
+        );
         // A timeline's messages: how many. A picture: nothing of what it is of, nor its
         // blurred preview.
         let picture = crate::model::ImageInfo {
