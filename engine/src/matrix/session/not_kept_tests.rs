@@ -53,6 +53,10 @@ struct Does {
     silent: AtomicBool,
     /// It does not say as which device.
     unnamed: AtomicBool,
+    /// What it answers instead once it has said who logged in by the browser.
+    then: Mutex<Option<fn() -> Reply>>,
+    /// It has said so.
+    said: AtomicBool,
     /// Its answer to a login takes a moment.
     slow: AtomicBool,
     /// So does its next one about the account's own data.
@@ -60,6 +64,10 @@ struct Does {
 }
 
 impl Does {
+    fn then(&self) -> Option<fn() -> Reply> {
+        *self.then.lock().unwrap()
+    }
+
     fn answer(&self, request: &Request) -> Option<Reply> {
         let user = self.user.lock().unwrap().unwrap_or(fake::ME);
         let on = |what: &AtomicBool| what.load(Ordering::SeqCst);
@@ -91,6 +99,7 @@ impl Does {
                 let device =
                     code.and_then(|code| code.strip_prefix("approved-").map(str::to_owned));
                 *self.asked.lock().unwrap() = device;
+                self.said.store(false, Ordering::SeqCst);
                 let tokens = json!({
                     "access_token": "token",
                     "refresh_token": "refresh-secret",
@@ -100,6 +109,9 @@ impl Does {
                 Some(in_time(tokens.to_string()))
             }
             WHOAMI if on(&self.silent) => Some(refused()),
+            WHOAMI if self.said.swap(true, Ordering::SeqCst) && self.then().is_some() => {
+                self.then().map(|then| then())
+            }
             WHOAMI if on(&self.unnamed) => {
                 Some(Reply::Json(json!({ "user_id": user }).to_string()))
             }
@@ -185,8 +197,8 @@ async fn failure(events: &mut MatrixEventRx) -> String {
     }
 }
 
-/// A profile whose session, of the device `OLD` for one by password, waits for a login
-/// again.
+/// A profile whose session, of the device `OLD` for one by password and of the one asked
+/// for else, waits for a login again.
 async fn profile(
     tag: &str,
     kind: ReauthKind,
@@ -194,7 +206,7 @@ async fn profile(
     does: &Does,
 ) -> (Paths, Waits) {
     let paths = temp_paths(tag);
-    *does.device.lock().unwrap() = Some("OLD");
+    *does.device.lock().unwrap() = (kind == ReauthKind::Password).then_some("OLD");
     let (active, _) = ends(&paths, None, login(kind, server)).await.unwrap();
     *does.device.lock().unwrap() = None;
     let waits = (
@@ -427,6 +439,62 @@ async fn a_browser_login_again_whose_device_the_server_does_not_name_is_not_used
     not_logged_out(&server);
     assert!(files(&paths.data_dir) == before, "the profile changed");
     remove(&paths);
+}
+
+/// The keys here would be of the device asked for, and the tokens of another.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_browser_login_that_got_another_device_is_logged_out_and_nothing_is_kept() {
+    let kind = ReauthKind::Browser;
+    for keeps in [false, true] {
+        let (server, does) = server().await;
+        let paths = temp_paths("first-other-device");
+        *does.device.lock().unwrap() = Some("ANOTHER");
+        does.keeps.store(keeps, Ordering::SeqCst);
+        let Err(said) = ends(&paths, None, login(kind, &server)).await else {
+            panic!("another device was kept");
+        };
+        let why = "the homeserver logged you in as another device than the one asked for, and \
+             encrypted messages would not work with that.";
+        assert_eq!(said, format!("{why}{}", then(keeps, fake::ME)));
+        logged_out_once(kind, &server);
+        assert!(!paths.session_file().exists());
+        assert!(!paths.store_dir().exists());
+        remove(&paths);
+    }
+}
+
+/// Only the server's word that it is another device counts against a first login: not that
+/// it names none, refuses to say or does not answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_browser_login_is_kept_unless_the_server_names_another_device() {
+    fn refused() -> Reply {
+        Reply::Status(
+            403,
+            json!({ "errcode": "M_FORBIDDEN", "error": "x" }).to_string(),
+        )
+    }
+    let kind = ReauthKind::Browser;
+    let quiet: [(bool, Option<fn() -> Reply>); 4] = [
+        (false, None),
+        (true, None),
+        (false, Some(refused)),
+        (false, Some(|| Reply::Never)),
+    ];
+    for (unnamed, then) in quiet {
+        let (server, does) = server().await;
+        let paths = temp_paths("first-device");
+        does.unnamed.store(unnamed, Ordering::SeqCst);
+        *does.then.lock().unwrap() = then;
+        let (active, notice) = ends(&paths, None, login(kind, &server)).await.unwrap();
+        assert_eq!(notice, None);
+        assert_eq!(asked(&server, WHOAMI).len(), 2);
+        let wanted = does.asked.lock().unwrap().clone();
+        assert_eq!(Some(&active.target.device_id), wanted.as_ref());
+        assert!(paths.session_file().exists());
+        end(&paths, active).await;
+        not_logged_out(&server);
+        remove(&paths);
+    }
 }
 
 /// The server gave the tokens, and then would not say whose they are.

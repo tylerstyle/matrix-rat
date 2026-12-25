@@ -2563,15 +2563,29 @@ const OTHER_DEVICE: &str = "Server issued a new device ID: the local store here 
      that device, so it was left as it is";
 /// The same where the server does not say which device they are of.
 const NOT_CONFIRMED: &str = "the homeserver did not confirm the new login; try again here";
+/// Said of a first login whose tokens are of another device than the one it asked for, which
+/// is the one the keys here are made for.
+const NOT_THE_DEVICE: &str = "the homeserver logged you in as another device than the one \
+     asked for, and encrypted messages would not work with that";
 
-/// The device `whoami` names for the tokens of a login again, once it is asked. The SDK
-/// does not compare it: it takes the device it asked for as the one it got.
+/// The device `whoami` names for the tokens of a login, once it is asked. The SDK does not
+/// compare it: it takes the device it asked for as the one it got.
 type Named = Arc<OnceLock<String>>;
+
+/// How long a first login waits for that, and it goes on without: the server has just said
+/// who logged in, so what it leaves unanswered now is far more likely a hitch of its own or
+/// of the network than another device, and no reason to have the user approve it all again.
+const NAMED_MOST: Duration = if cfg!(test) {
+    Duration::from_millis(500)
+} else {
+    Duration::from_secs(10)
+};
 
 /// The login of `client` at `at`, up to its tokens. The page to approve it on is told to
 /// the app, which opens it, only if it is one to open ([`super::grant::approval_address`]).
 /// A login again, for `reauth`, ends well only with tokens of that very device (or of
-/// another account, which [`finish_reauth_tracked`] refuses).
+/// another account, which [`finish_reauth_tracked`] refuses); a first one with any but those
+/// of a device that the server says is another than the one asked for.
 async fn run_oauth_login(
     client: &Client,
     at: LoginAt<'_>,
@@ -2620,7 +2634,12 @@ async fn run_oauth_login(
         let (client, named, again) = (client.clone(), named.clone(), reauth.is_some());
         async move {
             oauth.finish_login(query.into()).await?;
-            if again && let Some(device) = client.whoami().await?.device_id {
+            let device = if again {
+                client.whoami().await?.device_id
+            } else {
+                device_of_a_first_login(&client).await
+            };
+            if let Some(device) = device {
                 let _ = named.set(device.to_string());
             }
             Ok(())
@@ -2633,6 +2652,13 @@ async fn run_oauth_login(
         .await
         .map_err(|err| at.failed(&err, format!("login was refused: {err}")))?;
     let Some(target) = reauth else {
+        let asked = client.device_id();
+        if let (Some(device), Some(asked)) = (named.get(), asked)
+            && device != asked.as_str()
+        {
+            tracing::warn!("a first login got another device than it asked for: not kept");
+            bail!(NOT_THE_DEVICE)
+        }
         return Ok(());
     };
     let of_the_account = client
@@ -2650,6 +2676,18 @@ async fn run_oauth_login(
             bail!(NOT_CONFIRMED)
         }
     }
+}
+
+/// The device the server names for the tokens of a first login; `None` where it names none
+/// or does not answer in time ([`NAMED_MOST`]).
+async fn device_of_a_first_login(client: &Client) -> Option<OwnedDeviceId> {
+    let why = match crate::rt::timeout(NAMED_MOST, client.whoami()).await {
+        Ok(Ok(who)) => return who.device_id,
+        Ok(Err(err)) => crate::logsafe::kind(&err),
+        Err(_) => crate::logsafe::TIMED_OUT,
+    };
+    tracing::warn!(%why, "the server does not say which device a first login is of: kept");
+    None
 }
 
 /// How long the logout of a login by the browser waits for what the SDK asks the server on
