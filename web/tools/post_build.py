@@ -667,8 +667,9 @@ const crashOverlay = (() => {{
   // The login of this page ended in another tab: its record is gone, ended or another
   // login's. A page that stopped still has the chat, and an unsent draft, in its memory: it
   // loads again, which lets go of all of it, and says why (showLoggedOutElsewhere). The room
-  // it had open is forgotten, as in the tab that logs out. Looked at when another tab touches
-  // the record and when this page stops: either may come first.
+  // it had open is forgotten, as in the tab that logs out, and so are the times it loaded
+  // itself again (loadAgainWithin). Looked at when another tab touches the record and when
+  // this page stops: either may come first.
   const reloadIfLoginEnded = () => {{
     if (!stopped || !recordTouched || ownLogin === null) return;
     const saved = savedLogin();
@@ -676,6 +677,7 @@ const crashOverlay = (() => {{
     ownLogin = null;
     try {{
       sessionStorage.removeItem(OPEN_ROOM_KEY);
+      sessionStorage.removeItem(LOAD_AGAIN_KEY);
     }} catch (_) {{}}
     try {{
       sessionStorage.setItem(LOGGED_OUT_ELSEWHERE_KEY, "1");

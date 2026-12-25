@@ -444,6 +444,9 @@ pub(crate) enum Work {
 
 /// The open room's ID in `sessionStorage`: this tab's alone, gone with it.
 const OPEN_ROOM_KEY: &str = "mr.open_room";
+/// When this tab loaded itself again after a refused write, there too (`loadAgainWithin` in
+/// `tools/post_build.py`).
+const LOAD_AGAIN_KEY: &str = "mr.load_again";
 
 /// What the app asked for during a piece of work, carried out once it is no longer
 /// borrowed.
@@ -2087,6 +2090,7 @@ impl Shell {
         if matches!(event, MatrixEvent::LoggedOut) {
             // Also where no room was open since the page was loaded.
             dom::session_remove(OPEN_ROOM_KEY);
+            dom::session_remove(LOAD_AGAIN_KEY);
         }
         // What was being written, unless the worker stopped the page.
         crate::written::on_session_end(event);

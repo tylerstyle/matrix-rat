@@ -2656,6 +2656,7 @@ async function checkBarReload() {
       run.byId("term").textContent = "what a room said";
       run.byId("avatars").textContent = "its pictures";
       run.sessionStore.set("mr.open_room", "a room's ID");
+      run.sessionStore.set("mr.load_again", "1");
       stop(run);
       assert.strictEqual(run.byId("term").textContent, "", about);
       assert.strictEqual(run.byId("avatars").textContent, "", about);
@@ -2670,6 +2671,7 @@ async function checkBarReload() {
       assert.strictEqual(run.getReloadCount(), 1, about);
       assert.strictEqual(run.sessionStore.get("mr.logged_out_elsewhere"), "1", about);
       assert.ok(!run.sessionStore.has("mr.open_room"), about);
+      assert.ok(!run.sessionStore.has("mr.load_again"), about);
       run.touch(null);
       assert.strictEqual(run.getReloadCount(), 1, about + ": once");
 
@@ -3043,6 +3045,7 @@ for (const ask of [
         self.assertIsNotNone(node, "node must be on PATH")
         shell = (Path(post_build.__file__).resolve().parents[1] / "src/shell.rs").read_text(encoding="utf-8")
         self.assertIn(f'const OPEN_ROOM_KEY: &str = "{post_build.OPEN_ROOM_STORAGE_KEY}";', shell)
+        self.assertIn(f'const LOAD_AGAIN_KEY: &str = "{post_build.LOAD_AGAIN_STORAGE_KEY}";', shell)
         wrapped = post_build.wrap_loader("globalThis.__started += 1;\n")
         harness = r"""
 const assert = require("assert");
