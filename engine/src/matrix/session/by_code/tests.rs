@@ -1,6 +1,6 @@
 //! The login by a code, against a server and a second device the tests play.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use matrix_sdk::authentication::oauth::qrcode::{
@@ -206,6 +206,32 @@ fn everything_in(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
     found
 }
 
+/// Asserts that everything below `dir` is as it was `before`. Of what is not, it says the
+/// name and the size, never what is in it.
+#[track_caller]
+fn assert_as_it_was(dir: &Path, before: &BTreeMap<PathBuf, Option<Vec<u8>>>, when: &str) {
+    let now = everything_in(dir);
+    let what = |found: Option<&Option<Vec<u8>>>| match found {
+        None => "nothing".to_owned(),
+        Some(None) => "a folder".to_owned(),
+        Some(Some(content)) => format!("{} bytes", content.len()),
+    };
+    let paths: BTreeSet<&PathBuf> = before.keys().chain(now.keys()).collect();
+    let changed: Vec<String> = paths
+        .into_iter()
+        .filter(|path| before.get(*path) != now.get(*path))
+        .map(|path| {
+            let name = path.strip_prefix(dir).unwrap().display();
+            let (was, is) = (what(before.get(path)), what(now.get(path)));
+            format!("{name}: {was} before, {is} now")
+        })
+        .collect();
+    assert!(
+        changed.is_empty(),
+        "the profile is not as it was ({when}): {changed:#?}"
+    );
+}
+
 /// A profile with a session of before in it, closed; its device is `OLD`.
 async fn profile_with_a_session(
     tag: &str,
@@ -401,10 +427,7 @@ async fn stopped_at_any_step_it_leaves_no_device_and_no_folder_and_the_session_a
             "{at:?}"
         );
         assert_eq!(asked(&server, REVOKED), usize::from(has_tokens), "{at:?}");
-        assert!(
-            everything_in(&paths.data_dir) == before,
-            "the profile is not as it was: {at:?}"
-        );
+        assert_as_it_was(&paths.data_dir, &before, &format!("{at:?}, {stop:?}"));
         remove(&paths);
     }
 }
@@ -905,7 +928,7 @@ async fn a_login_the_keyring_does_not_take_is_logged_out_and_changes_nothing() {
     let ended = complete(&paths, &server, &state, &locked).await;
     assert_eq!(ended.err(), Some(QrLoginEnd::NotSaved.into()));
     assert_eq!(asked(&server, REVOKED), 1);
-    assert!(everything_in(&paths.data_dir) == before);
+    assert_as_it_was(&paths.data_dir, &before, "the keyring is locked");
     assert_eq!(
         *locked.entries.lock().unwrap(),
         *open.entries.lock().unwrap()
@@ -984,7 +1007,7 @@ async fn a_login_stopped_while_the_keyring_does_not_answer_leaves_nothing_in_it(
     assert_eq!(run.failed().await, QrLoginEnd::Cancelled.into());
     assert_eq!(asked(&server, REVOKED), 1);
     assert!(*keyring.keyring.entries.lock().unwrap() == entries);
-    assert!(everything_in(&paths.data_dir) == before);
+    assert_as_it_was(&paths.data_dir, &before, "the keyring does not answer");
     remove(&paths);
 }
 
@@ -1045,7 +1068,11 @@ async fn a_login_whose_store_cannot_take_its_place_is_logged_out_and_the_old_one
     // Its stores are closed by then: it is logged out all the same.
     assert_eq!(asked(&server, REVOKED), 1);
     std::fs::remove_dir(&taken).unwrap();
-    assert!(everything_in(&paths.data_dir) == before);
+    assert_as_it_was(
+        &paths.data_dir,
+        &before,
+        "the old store cannot be set aside",
+    );
     assert_eq!(*keyring.keyring.entries.lock().unwrap(), entries);
     assert_eq!(identity_in(&paths, &keyring.keyring, "OLD").await, old_key);
     remove(&paths);
