@@ -846,6 +846,11 @@ pub(super) async fn store_open_below(dir: PathBuf) -> Option<bool> {
 
 /// Waits until no file in `dir` is open in this process ([`open_in`]), at most
 /// [`CLOSE_MOST`]: whether none is (or that cannot be told).
+///
+/// A connection that one of the SDK's own tasks is just opening is not seen: it has no
+/// file yet, and opens a moment later all the same. (Nor does `Client::pause` wait for it:
+/// the SDK's pool counts a connection once it is open, matrix-sdk 0.21.) It reads and
+/// closes again, so a store that stays where it is takes no harm.
 pub(super) async fn until_closed(dir: &Path) -> bool {
     let deadline = crate::time::Instant::now() + CLOSE_MOST;
     loop {
@@ -3209,6 +3214,28 @@ mod tests {
             close_stores(active.client, &paths.store_dir()).await,
             "the stores stayed open"
         );
+    }
+
+    /// Does `work` as an earlier start of the app would have: on a runtime of its own,
+    /// which is gone when this returns, and with it all the SDK had begun there. For a
+    /// profile that is compared file by file afterwards: [`end`] cannot tell that one of
+    /// the SDK's own tasks was just opening one more connection to a store, as no file is
+    /// open yet (`open_in`). It opens all the same, a moment later, and as long as it is
+    /// there, so is a journal beside the database.
+    pub(super) fn at_an_earlier_start<T: Send>(work: impl AsyncFnOnce() -> T + Send) -> T {
+        let start = || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            // Then the runtime is dropped, which waits for what runs on its blocking
+            // threads and lets nothing begin there any more.
+            runtime.block_on(work())
+        };
+        let ended = tokio::task::block_in_place(|| {
+            std::thread::scope(|threads| threads.spawn(start).join())
+        });
+        ended.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     }
 
     /// Sets the store aside as a login does.
