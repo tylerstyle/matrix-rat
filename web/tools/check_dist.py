@@ -10,7 +10,8 @@ Verifies:
   handlers, zero external origins, matching SHA-384 SRI on every script/link with integrity.
 - manifest.webmanifest: valid JSON with matching id/start_url/scope and existing PNG icons.
 - sw.js: filled BUILD name and FILES list covering every runtime asset (excluding sw.js,
-  .nojekyll, SHA256SUMS) with verified SHA-384 SRIs and no leftover placeholders.
+  .nojekyll, SHA256SUMS) with verified SHA-384 SRIs and no leftover placeholders, and the
+  preload of the wasm it leaves out of the page it keeps, exactly as index.html has it.
 - Release hygiene: no debug/test feature exports (`smoke_download`, `bench_*`) in JS, sw.js
   or wasm, and no build-machine/home paths leaked into any published file.
 - SHA256SUMS (optionally generated with `--write-sums`): covers every served file except
@@ -132,6 +133,7 @@ SHA256_LINE_RE = re.compile(r"^([0-9a-f]{64})  ([^\x00\r\n]+)$")
 SW_BUILD_RE = re.compile(r"^const BUILD = (\".*?\");$", re.M)
 SW_FILES_RE = re.compile(r"^const FILES = (\[[\s\S]*?\]);$", re.M)
 SW_ON_DEMAND_RE = re.compile(r"^const ON_DEMAND = (\[[\s\S]*?\]);$", re.M)
+SW_WASM_PRELOAD_RE = re.compile(r"^const WASM_PRELOAD = (\".*\");$", re.M)
 SW_BUILD_VALUE_RE = re.compile(r"^[0-9A-Za-z.+-]+-[0-9a-f]{16}$")
 
 
@@ -440,6 +442,49 @@ def resolve_local_ref(ref: str, public_url: str, dist_dir: Path | None = None) -
     return cleaned
 
 
+def check_wasm_preload(dist_dir: Path, sw_text: str) -> list[str]:
+    """Verifies that the tag `sw.js` takes out of the page it keeps is the page's one
+    preload of the wasm, that tag alone and the only one of its kind. The worker looks for
+    exactly this text, once: with any other, no browser could install it."""
+    match = SW_WASM_PRELOAD_RE.search(sw_text)
+    if not match:
+        return ["sw.js is missing const WASM_PRELOAD"]
+    try:
+        tag = json.loads(match.group(1))
+    except json.JSONDecodeError:
+        return ["sw.js WASM_PRELOAD is not a valid JSON string"]
+    inspector = IndexInspector()
+    inspector.feed(tag)
+    inspector.close()
+    links = inspector.links
+    if (
+        not re.fullmatch(r"<link\b[^>]*>", tag)
+        or len(links) != 1
+        or (links[0].get("rel") or "").lower() != "preload"
+        or links[0].get("as") != "fetch"
+        or not (links[0].get("href") or "").endswith("_bg.wasm")
+    ):
+        return ["sw.js WASM_PRELOAD is not one preload of the wasm"]
+    index_path = dist_dir / "index.html"
+    if not index_path.is_file():
+        return []  # Reported with the missing files.
+    html = index_path.read_text(encoding="utf-8")
+    found = html.count(tag)
+    if found != 1:
+        return [f"sw.js WASM_PRELOAD is in index.html {found} times, expected once"]
+    page = IndexInspector()
+    page.feed(html)
+    page.close()
+    fetched = [
+        link
+        for link in page.links
+        if (link.get("rel") or "").lower() == "preload" and link.get("as") == "fetch"
+    ]
+    if len(fetched) != 1:
+        return [f"index.html has {len(fetched)} preloads for fetch, expected only the wasm's"]
+    return []
+
+
 def check_service_worker(
     dist_dir: Path,
     files: list[str],
@@ -452,9 +497,15 @@ def check_service_worker(
         return ["sw.js missing"]
 
     text = sw_path.read_text(encoding="utf-8")
-    if '/* build */ ""' in text or "/* files */ []" in text or "/* on_demand */ []" in text:
+    if (
+        '/* build */ ""' in text
+        or "/* files */ []" in text
+        or "/* on_demand */ []" in text
+        or '/* wasm_preload */ ""' in text
+    ):
         errors.append("sw.js still contains unfilled post_build placeholders")
         return errors
+    errors.extend(check_wasm_preload(dist_dir, text))
 
     build_match = SW_BUILD_RE.search(text)
     if not build_match:
