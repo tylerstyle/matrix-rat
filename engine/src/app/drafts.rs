@@ -2431,8 +2431,11 @@ impl App {
                 match dirty.entry(scope.clone()) {
                     Entry::Occupied(mut written) => {
                         let written = written.get_mut();
-                        if !below_stored && untouched(&written.text) {
-                            written.text = text;
+                        if untouched(&written.text) {
+                            written.text = match below_stored {
+                                true => above(&written.text, &text),
+                                false => text,
+                            };
                         } else if !holds(&written.text, &text) {
                             written.text = above(&text, &written.text);
                         }
