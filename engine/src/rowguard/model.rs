@@ -7,6 +7,10 @@
 //! replaced they may still go by it, so what they did is played through again in the list of
 //! that drawing, from the row that was highlighted there. After a click that was not taken they
 //! mean whom they have clicked on, and no key may act on whoever is highlighted instead.
+//!
+//! In half of the games something else comes over the list at times. They go by the list of
+//! before it then, until they see another one; the same one they look at anew, wherever its
+//! rows stand now.
 
 use std::time::Duration;
 
@@ -18,7 +22,7 @@ use crate::time::given::GivenClock;
 const TOGGLE: char = 'T';
 const OPENED: [char; 2] = ['1', '2'];
 const LETTERS: &str = "abcdefgh";
-/// How many games are played each time. After a change of the guard, once with 100,000.
+/// How many games of each kind are played each time. After a change of the guard, once with 100,000.
 const GAMES: u64 = 3_000;
 /// What happens in a game.
 const MOVES: usize = 40;
@@ -208,6 +212,8 @@ struct Game {
     clock: GivenClock,
     now: Duration,
     dice: Dice,
+    /// Whether something comes over the list at times.
+    covers: bool,
     guard: RowGuard,
     at: usize,
     all: String,
@@ -220,18 +226,25 @@ struct Game {
     screens: Vec<Screen>,
     /// Something has come from outside since the last drawing.
     changed: bool,
+    /// The list is another one than on the screen, by that or by what the user did.
+    others: bool,
+    /// Since when something else is on the screen in its place.
+    hidden: Option<Duration>,
+    /// Who stood on which line when the list was covered, and when it was back.
+    back: Option<(Vec<Option<char>>, Duration)>,
     /// When the last click was, if it was not taken.
     in_vain: Option<Duration>,
     story: Vec<String>,
     /// What went wrong first.
     wrong: Option<&'static str>,
     /// How often a key was taken, and how often it was refused where that had to be; and the
-    /// same for a click; and how often a key was refused only because a click had been.
-    taken: [usize; 5],
+    /// same for a click; and how often a key was refused only because a click had been. Then
+    /// how often a click was taken where another one had stood until the list was covered.
+    taken: [usize; 6],
 }
 
 impl Game {
-    fn new(seed: u64) -> Self {
+    fn new(seed: u64, covers: bool) -> Self {
         let mut dice = Dice(seed);
         let mut all: String = LETTERS.chars().take(1 + dice.below(5)).collect();
         if dice.below(2) == 0 {
@@ -246,6 +259,7 @@ impl Game {
             clock: GivenClock::start(),
             now: Duration::ZERO,
             dice,
+            covers,
             guard: RowGuard::default(),
             at,
             all,
@@ -255,10 +269,13 @@ impl Game {
             scroll: 0,
             screens: Vec::new(),
             changed: false,
+            others: false,
+            hidden: None,
+            back: None,
             in_vain: None,
             story: Vec::new(),
             wrong: None,
-            taken: [0; 5],
+            taken: [0; 6],
         };
         game.draw();
         game
@@ -298,11 +315,16 @@ impl Game {
         if let Some(last) = self.screens.last_mut()
             && self.changed
         {
-            last.replaced = Some(self.now);
+            let went = self.hidden.filter(|_| !self.others);
+            last.replaced = went.or(Some(self.now));
             last.moved = last.lines.iter().map(|on| on.map(|(_, who)| who)).collect();
+            if went.is_some() {
+                self.back = Some((last.moved.clone(), self.now));
+            }
         } else {
             self.screens.pop();
         }
+        self.hidden = None;
         let now = self.now;
         self.screens
             .retain(|screen| screen.replaced.is_some_and(|at| now - at < GUARD));
@@ -314,6 +336,7 @@ impl Game {
             on.take_if(|who| line.is_some_and(|(_, is)| is == *who));
         }
         self.changed = false;
+        self.others = false;
         self.screens.push(Screen {
             all: self.all.clone(),
             known: self.all.clone(),
@@ -331,8 +354,13 @@ impl Game {
 
     /// Something comes from outside.
     fn change(&mut self) {
+        let times = self.dice.of(&[0, 1, 1, 1, 2, 3]);
+        self.change_times(times);
+    }
+
+    fn change_times(&mut self, times: usize) {
         let before = self.list();
-        for _ in 0..self.dice.of(&[0, 1, 1, 1, 2, 3]) {
+        for _ in 0..times {
             let mut all: Vec<char> = self.all.chars().collect();
             let letters: Vec<usize> = (0..all.len()).filter(|at| all[*at] != TOGGLE).collect();
             let away: Vec<char> = LETTERS.chars().filter(|e| !all.contains(e)).collect();
@@ -371,7 +399,38 @@ impl Game {
         };
         self.at = self.guard.changed(&before, &now, self.at);
         self.changed = true;
+        self.others |= before != now;
         self.tell("changed".into());
+    }
+
+    fn pass(&mut self, ms: &[u64]) {
+        let time = Duration::from_millis(self.dice.of(ms));
+        self.clock.pass(time);
+        self.now += time;
+    }
+
+    /// Something comes over the list, and goes again. Until then the keys and clicks are not
+    /// the list's.
+    fn cover(&mut self) {
+        self.tell("something comes over it".into());
+        for _ in 0..self.dice.below(8) {
+            match self.dice.below(6) {
+                0..2 => {
+                    self.guard.hidden();
+                    self.hidden.get_or_insert(self.now);
+                    self.tell("not drawn".into());
+                }
+                2 => self.change(),
+                3 => self.change_times(0),
+                // The phone is turned, say.
+                4 => self.scroll = self.dice.below(3),
+                _ => self.pass(&[50, 350, 699, 700]),
+            }
+        }
+        self.tell("and goes".into());
+        if self.dice.below(4) > 0 {
+            self.draw();
+        }
     }
 
     fn go(&mut self, delta: isize) {
@@ -408,6 +467,7 @@ impl Game {
         let filter = self.shown.filter.clone();
         self.mark = after_typing(on, self.mark, &filter, &self.list());
         self.guard.narrowed();
+        self.others = true;
         let Mark::At(row) = self.mark else {
             unreachable!("somebody is highlighted, or the first row of none");
         };
@@ -426,6 +486,7 @@ impl Game {
         }
         self.shown.open = !self.shown.open;
         self.guard.renumbered(self.at + 1);
+        self.others = true;
         self.did(Did::Toggled);
         self.tell("opened or closed".into());
     }
@@ -444,7 +505,7 @@ impl Game {
     fn click(&mut self) {
         let line = self.dice.below(WINDOW);
         let before_them = self.screens.last().and_then(|screen| screen.lines[line]);
-        let Some((row, there)) = before_them else {
+        let Some((row, there)) = before_them.filter(|_| self.hidden.is_none()) else {
             return;
         };
         let list = self.list();
@@ -469,6 +530,9 @@ impl Game {
             return;
         }
         self.taken[2] += 1;
+        let before = self.back.as_ref().filter(|(_, at)| self.now - *at < GUARD);
+        let before = before.and_then(|(lines, _)| lines[line]);
+        self.taken[5] += usize::from(before.is_some_and(|who| who != there));
         let right = list.get(row) == Some(&there);
         self.check(right, "a click acts on a row that is not on the screen");
         self.check(!another, "a click acts where another one stood");
@@ -524,17 +588,15 @@ impl Game {
     }
 
     /// What went wrong, and how it came to that; or else [`Self::taken`].
-    fn play(mut self) -> Result<[usize; 5], String> {
+    fn play(mut self) -> Result<[usize; 6], String> {
         for _ in 0..MOVES {
+            if self.covers && self.dice.below(6) == 0 {
+                self.cover();
+            }
             match self.dice.below(16) {
                 0..4 => self.change(),
                 4..7 => self.draw(),
-                7 => {
-                    let ms = self.dice.of(&[50, 350, 699, 700]);
-                    let time = Duration::from_millis(ms);
-                    self.clock.pass(time);
-                    self.now += time;
-                }
+                7 => self.pass(&[50, 350, 699, 700]),
                 8..12 => {
                     let delta = self.dice.of(&[1, 1, 1, -1, -1, -1, 2, -2]);
                     self.go(delta);
@@ -562,14 +624,15 @@ impl Game {
     }
 }
 
-/// Plays a game for each of the seeds. Of those that go wrong the first one is told.
-fn play_all(seeds: impl Iterator<Item = u64>) {
-    let mut taken = [0; 5];
+/// Plays a game for each of the seeds, with something that covers the list or without. Of those
+/// that go wrong the first one is told.
+fn play_all(seeds: impl Iterator<Item = u64>, covers: bool) {
+    let mut taken = [0; 6];
     let mut wrong = Vec::new();
     let mut games = 0;
     for seed in seeds {
         games += 1;
-        match Game::new(seed).play() {
+        match Game::new(seed, covers).play() {
             Ok(more) => taken.iter_mut().zip(more).for_each(|(sum, n)| *sum += n),
             Err(story) => wrong.push((seed, story)),
         }
@@ -584,14 +647,21 @@ fn play_all(seeds: impl Iterator<Item = u64>) {
     // It says something only where each came often enough.
     println!(
         "{games} games; keys taken and refused, clicks taken and refused, keys refused after a \
-         click: {taken:?}"
+         click, clicks taken after a cover: {taken:?}"
     );
-    assert!(taken.iter().all(|count| *count > games / 5), "{taken:?}");
+    let least = |at: usize| if at < 5 { games / 5 } else { games / 100 };
+    let often = |(at, count): (usize, &usize)| *count > least(at) || (at == 5 && !covers);
+    assert!(taken.iter().enumerate().all(often), "{taken:?}");
 }
 
 #[test]
 fn a_key_or_a_click_acts_on_whom_the_user_means_whatever_changes_and_when() {
-    play_all(0..GAMES);
+    play_all(0..GAMES, false);
+}
+
+#[test]
+fn nor_does_it_matter_what_stands_over_the_list_meanwhile() {
+    play_all(0..GAMES, true);
 }
 
 /// Games in which something went wrong once.
@@ -602,5 +672,12 @@ fn a_game_that_has_gone_wrong_does_not_again() {
         20018, 20241, 22218, 23420, 25648, 28080, 29810, 35102, 37763, 40847, 41035, 43776, 46724,
         51847, 53341, 54974, 61938, 65156, 68391, 71639, 74765, 78585, 79211, 80363, 99466, 565704,
     ];
-    play_all(seeds.into_iter());
+    play_all(seeds.into_iter(), false);
+    let seeds = [
+        6, 12, 17, 45, 46, 53, 54, 62, 70, 76, 78, 80, 95, 99, 108, 109, 112, 119, 123, 145, 197,
+        205, 238, 255, 261, 268, 292, 295, 301, 305, 326, 332, 336, 370, 371, 466, 539, 540, 554,
+        569, 579, 596, 621, 639, 652, 657, 668, 721, 728, 769, 781, 952, 980, 1023, 1047, 1073,
+        1170, 1388, 1393, 1409, 14333, 17289, 39650, 47166, 72087, 75086, 93895,
+    ];
+    play_all(seeds.into_iter(), true);
 }

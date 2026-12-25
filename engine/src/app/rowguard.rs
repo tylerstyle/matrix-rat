@@ -98,6 +98,8 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use tokio::sync::mpsc::UnboundedReceiver;
@@ -112,6 +114,7 @@ mod tests {
         RoomKnockRequest, RoomSettingsPower, RoomSummary, SpaceChild, SpaceDetails,
     };
     use crate::model::PinnedMessage;
+    use crate::rowguard::JUST_CHANGED;
     use crate::saved::SavedItem;
     use crate::time::given::GivenClock;
     use crate::ui;
@@ -121,7 +124,7 @@ mod tests {
     const CAROL: &str = "@carol:example.org";
     const DAVE: &str = "@dave:example.org";
     const ERIN: &str = "@erin:example.org";
-    const MS: std::time::Duration = std::time::Duration::from_millis(1);
+    const MS: Duration = Duration::from_millis(1);
     /// A screen of the usual size, and a phone's.
     const SIZES: [(u16, u16); 2] = [(80, 24), (41, 30)];
 
@@ -896,6 +899,113 @@ mod tests {
         assert_eq!(seat.toast(), "");
     }
 
+    impl Seat {
+        /// Something stands over the open list, until `after` has happened under it.
+        fn cover(&mut self, after: impl FnOnce(&mut Self)) {
+            self.info().setting_view = Some(SettingSubview::ListConfirm {
+                focus: 2,
+                scroll: 0,
+            });
+            self.look();
+            after(self);
+            self.look();
+            self.info().setting_view = None;
+        }
+
+        /// The phone is on its side for a moment, and the list scrolls to what is highlighted.
+        fn turn_and_back(&mut self) {
+            let size = self.terminal.size().unwrap();
+            for height in [10, size.height] {
+                self.terminal.backend_mut().resize(size.width, height);
+                self.look();
+            }
+        }
+
+        fn chooses_who_can_join(&mut self) -> bool {
+            matches!(
+                self.info().setting_view,
+                Some(SettingSubview::JoinRule { .. })
+            )
+        }
+    }
+
+    /// The room info with its settings open, in a window that is too low for all of them, and
+    /// one of them highlighted that is further down.
+    fn settings_in_a_low_window(high: u16) -> (Seat, RoomDetails) {
+        let mut seat = Seat::take((60, high));
+        let mut room = addresses("main", &["ants"], &[]);
+        room.settings_power.can_join_rule = true;
+        seat.open_info(room.clone(), InfoRow::SettingsToggle);
+        seat.press(KeyCode::Right);
+        for _ in 0..3 {
+            seat.press(KeyCode::Down);
+        }
+        (seat, room)
+    }
+
+    /// The phone is turned while one of the settings stands over the list, and an update that
+    /// changes nothing comes meanwhile. The rows are on other lines after that.
+    #[test]
+    fn rows_that_the_user_has_moved_under_a_setting_can_be_clicked_at_once() {
+        for high in [22, 24, 26, 28, 30] {
+            let (mut seat, room) = settings_in_a_low_window(high);
+            let before = seat.spot("  Who can join");
+            seat.cover(|seat| {
+                seat.details(room);
+                seat.turn_and_back();
+                seat.clock.pass(GUARD);
+            });
+            let after = seat.spot("  Who can join");
+            assert_ne!(before, after, "{high}");
+            seat.click(after);
+            assert!(seat.chooses_who_can_join(), "{high}: {}", seat.toast());
+        }
+    }
+
+    /// The user may still go by where the row stood before.
+    #[test]
+    fn rows_that_were_covered_for_less_than_a_moment_wait_for_the_rest_of_it() {
+        let (mut seat, room) = settings_in_a_low_window(24);
+        seat.look();
+        seat.cover(|seat| {
+            seat.details(room);
+            seat.turn_and_back();
+            seat.clock.pass(GUARD - MS);
+        });
+        let row = seat.spot("  Who can join");
+        seat.click(row);
+        assert!(!seat.chooses_who_can_join());
+        assert_eq!(seat.toast(), JUST_CHANGED);
+        seat.clock.pass(MS);
+        seat.click(row);
+        assert!(seat.chooses_who_can_join(), "{}", seat.toast());
+    }
+
+    #[test]
+    fn a_click_where_another_one_stood_before_a_setting_covered_them_lets_nobody_in() {
+        for size in SIZES {
+            let mut seat = Seat::take(size);
+            seat.open_info(asking(&[CAROL, DAVE]), InfoRow::KnockRequest(0));
+            let carol = seat.spot(CAROL);
+            seat.cover(|seat| {
+                seat.details(asking(&[ERIN, CAROL, DAVE]));
+                seat.look();
+                seat.clock.pass(GUARD * 2);
+            });
+            seat.look();
+            for wait in [Duration::ZERO, GUARD - MS] {
+                seat.clock.pass(wait);
+                seat.click(carol);
+                seat.press(KeyCode::Enter);
+                assert!(seat.let_in().is_empty(), "{size:?}, {wait:?}");
+            }
+            seat.clock.pass(GUARD);
+            seat.click(carol);
+            seat.press(KeyCode::Enter);
+            assert_eq!(seat.let_in(), [ERIN], "{size:?}: {}", seat.look());
+        }
+    }
+
     #[test]
     fn requests_that_have_changed_under_a_setting_wait_until_they_are_seen() {
         let mut seat = Seat::take(SIZES[0]);
@@ -1370,7 +1480,7 @@ mod tests {
                     seat.pinned(&listed);
                 }
                 seat.look();
-                seat.clock.pass(std::time::Duration::from_millis(100));
+                seat.clock.pass(Duration::from_millis(100));
             }
             let all: Vec<&str> = going.iter().map(|(_, id)| id.as_str()).collect();
             assert_eq!(all, ["$a", "$b", "$c"], "{late}: {}", seat.toast());
@@ -1397,6 +1507,28 @@ mod tests {
             assert_eq!(seat.unpinned(), ["$c"], "{size:?}");
             seat.click(button);
             assert_eq!(seat.unpinned(), ["$b"], "{size:?}");
+        }
+    }
+
+    /// The phone's keyboard can leave no line for the list.
+    #[test]
+    fn a_message_that_comes_while_the_window_is_too_low_for_the_list_is_not_unpinned() {
+        for size in SIZES {
+            let mut seat = Seat::take(size);
+            seat.open_pinned(&["$a", "$b"], 1);
+            let button = seat.spots(" unpin ")[0];
+            seat.terminal.backend_mut().resize(size.0, 5);
+            assert!(!seat.look().contains(" unpin "), "{size:?}");
+            seat.pinned(&["$new", "$a", "$b"]);
+            seat.look();
+            seat.clock.pass(GUARD * 2);
+            seat.terminal.backend_mut().resize(size.0, size.1);
+            seat.look();
+            seat.click(button);
+            assert!(seat.unpinned().is_empty(), "{size:?}");
+            seat.clock.pass(GUARD);
+            seat.click(button);
+            assert_eq!(seat.unpinned(), ["$new"], "{size:?}");
         }
     }
 

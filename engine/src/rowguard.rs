@@ -142,6 +142,10 @@ pub struct RowGuard {
     unseen: bool,
     /// The next drawing may show the rows on other lines, without the user having asked.
     moving: bool,
+    /// Until when the list was on the screen as it was before the last change.
+    moved_at: Option<Instant>,
+    /// Since when something else is on the screen in the list's place.
+    hidden_at: Option<Instant>,
     /// Where the rows stand on the screen, each once for a line.
     places: Vec<(u16, usize)>,
     /// Where other ones stood a moment ago.
@@ -229,6 +233,7 @@ impl RowGuard {
         self.were.clear();
         self.views.clear();
         self.held = None;
+        self.moved_at = None;
     }
 
     fn cursor(&self, at: usize) -> Cursor {
@@ -266,11 +271,10 @@ impl RowGuard {
 
     /// The next step is by a page. That is as long as the list was high on the screen when it
     /// was drawn last: how far it goes in one that was there before is not known. Nor where the
-    /// same rows have only been moved, by a topic that is a line longer now, say.
+    /// rows are the same ones, and what stands above or below them takes a line more now.
     pub fn paging(&mut self) {
         self.forget_rows();
-        let moved = self.were.iter().map(|stood| stood.until).max();
-        self.held = self.held.max(moved);
+        self.held = self.held.max(self.moved_at);
     }
 
     /// A click was not taken. The user has pointed at somebody, and somebody else is still
@@ -327,10 +331,17 @@ impl RowGuard {
         }
     }
 
+    /// Something else is drawn in the list's place: what stands over it, or nothing where the
+    /// window is too low for it.
+    pub fn hidden(&mut self) {
+        self.hidden_at.get_or_insert_with(Instant::now);
+    }
+
     /// The list is drawn as it is. Where, [`Self::row_at`] is told for each of its rows.
     pub fn drawn(&mut self) {
         self.shown = true;
-        self.unseen = false;
+        let others = std::mem::take(&mut self.unseen);
+        let hidden_at = self.hidden_at.take();
         let before = std::mem::take(&mut self.places);
         if !std::mem::take(&mut self.moving) {
             return;
@@ -340,6 +351,13 @@ impl RowGuard {
             seen.until.get_or_insert(now);
         }
         self.were.retain(|stood| fresh(Some(stood.until)));
+        // The same rows have to be looked for again after something else was there: where they
+        // stood counts as of when they went. Of other ones the user learns only now.
+        let until = hidden_at.filter(|_| !others).unwrap_or(now);
+        self.moved_at = self.moved_at.max(Some(until));
+        if !fresh(Some(until)) {
+            return;
+        }
         for (line, row) in before {
             // Each once for a line, as of when it was last there.
             self.were
@@ -350,11 +368,7 @@ impl RowGuard {
             {
                 self.were.remove(first);
             }
-            self.were.push(Stood {
-                line,
-                row,
-                until: now,
-            });
+            self.were.push(Stood { line, row, until });
         }
     }
 
@@ -409,6 +423,8 @@ impl RowGuard {
     pub fn settle(&mut self) {
         self.unseen = false;
         self.moving = false;
+        self.moved_at = None;
+        self.hidden_at = None;
         self.were.clear();
         self.views.clear();
         self.held = None;
@@ -1023,11 +1039,23 @@ mod tests {
         assert!(!guard.key_counts());
         clock.pass(GUARD);
         assert!(guard.key_counts());
-        // An update that has moved nothing holds back no page.
-        change(&mut guard, "abcde", "abcde", 4);
-        draw(&mut guard, 6, 4);
+    }
+
+    /// The list has a line more after the update, and was scrolled by a row with it.
+    #[test]
+    fn a_page_waits_where_it_has_just_become_longer_with_no_row_on_another_line() {
+        let clock = GivenClock::start();
+        let mut guard = on_screen();
+        for row in 1..4 {
+            guard.row_at(Rect::new(3, row, 20, 1), row.into());
+        }
+        change(&mut guard, "abcdef", "abcdef", 0);
+        draw(&mut guard, 0, 4);
+        assert_eq!(taking(&guard, 4), [0, 1, 2, 3]);
         guard.paging();
-        guard.step(4, -3, 5);
+        assert_eq!(guard.step(0, 4, 6), 4);
+        assert!(!guard.key_counts());
+        clock.pass(GUARD);
         assert!(guard.key_counts());
     }
 

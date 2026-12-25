@@ -25,6 +25,7 @@ const FORM_WIDTH: u16 = 60;
 
 pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, state: &mut SavedPopup) {
     if matches!(state.stage, Stage::Remind(_)) {
+        state.guard.hidden();
         draw_form(frame, app, area, state);
     } else {
         draw_list(frame, app, area, state);
@@ -32,12 +33,13 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, state: &mut Sav
 }
 
 fn draw_list(frame: &mut Frame, app: &mut App, area: Rect, state: &mut SavedPopup) {
-    state.guard.drawn();
     let w = area.width.saturating_sub(4).clamp(24, 72);
     let h = area.height.saturating_sub(2).clamp(8, 22);
     let Some(rect) = centered(area, w, h) else {
+        state.guard.hidden();
         return;
     };
+    state.guard.drawn();
     let len = app.bookmarks.store.len();
     let footer = if state.guard.nobody() && len > 0 {
         format!("{CHOOSE_ANOTHER} · Esc close")

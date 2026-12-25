@@ -1924,6 +1924,8 @@ fn bounded_knock_reason(raw: Option<&str>) -> Option<String> {
 
 pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPopup) {
     let Some(rect) = info_rect(app, frame, area, 74, 5, 40) else {
+        info.guard.hidden();
+        info.address_guard.hidden();
         return;
     };
     let rows = info.rows();
@@ -1931,6 +1933,8 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
     let seen = info.setting_view.is_none();
     if seen {
         info.guard.drawn();
+    } else {
+        info.guard.hidden();
     }
     info.selected = info.selected.min(rows.len().saturating_sub(1));
     let highlighted = info.guard.highlighted(info.selected);
@@ -4062,7 +4066,6 @@ fn draw_setting_subview(frame: &mut Frame, app: &mut App, area: Rect, info: &mut
             notice,
         } => {
             let mut guard = std::mem::take(&mut info.address_guard);
-            guard.drawn();
             draw_addresses_subview(
                 frame,
                 app,
@@ -4972,9 +4975,11 @@ fn draw_addresses_subview(
     notice: Option<&str>,
 ) {
     let Some(rect) = info_rect(app, frame, area, 74, 12, 24) else {
+        guard.hidden();
         *confirm_delete = None;
         return;
     };
+    guard.drawn();
     let can_edit = info.setting_editable(RoomSetting::Addresses);
     let highlighted = guard.highlighted(*selected);
     let gone = highlighted.is_none()

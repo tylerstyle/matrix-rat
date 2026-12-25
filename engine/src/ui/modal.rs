@@ -2734,11 +2734,12 @@ fn ignored_users(
     popup_state: &mut IgnoredUsersPopup,
 ) {
     let list_rows = popup_state.filtered.len().clamp(3, 12) as u16;
-    popup_state.guard.drawn();
-    let highlighted = popup_state.guard.highlighted(popup_state.selected);
     let Some(rect) = centered(area, 64, list_rows + 6) else {
+        popup_state.guard.hidden();
         return;
     };
+    popup_state.guard.drawn();
+    let highlighted = popup_state.guard.highlighted(popup_state.selected);
     let footer = if highlighted.is_none() && !popup_state.filtered.is_empty() {
         format!("{CHOOSE_ANOTHER} · Esc close")
     } else {
@@ -3024,12 +3025,13 @@ fn report(frame: &mut Frame, app: &mut App, area: Rect, form: &mut ReportForm) {
 }
 
 fn pinned(frame: &mut Frame, app: &mut App, area: Rect, popup_state: &mut PinnedPopup) {
-    popup_state.guard.drawn();
     let w = area.width.saturating_sub(4).clamp(24, 72);
     let h = area.height.saturating_sub(2).clamp(8, 22);
     let Some(rect) = centered(area, w, h) else {
+        popup_state.guard.hidden();
         return;
     };
+    popup_state.guard.drawn();
     let room = sanitize_line(&popup_state.room_name);
     let title = format!(
         " Pinned — {} ",
