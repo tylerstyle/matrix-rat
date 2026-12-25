@@ -488,6 +488,18 @@ body.mr-kbd-open {
 #field.mr-field-overlay.mr-field-focused:not(.mr-field-line) {
   pointer-events: auto;
 }
+/* A secret on a computer: where the browser knows it, no input method shows or learns what is
+   typed (elsewhere the control is a password field), and no button of the browser's stands in
+   the field, which is always empty. */
+#field.mr-field-desktop #field-secret {
+  ime-mode: disabled;
+}
+#field.mr-field-desktop #field-secret::-webkit-credentials-auto-fill-button {
+  display: none !important;
+}
+#field.mr-field-desktop #field-secret::-ms-reveal {
+  display: none;
+}
 #field.mr-field-overlay #field-text::placeholder,
 #field.mr-field-overlay #field-line::placeholder,
 #field.mr-field-overlay #field-secret::placeholder {

@@ -566,6 +566,15 @@ impl FieldElement {
             Self::ShownSecretInput
         }
     }
+
+    /// The control of a secret on a computer, where the app shows it. A password field keeps
+    /// input methods from showing and learning what is typed, but has the browser's password
+    /// manager over the page: Firefox's opens a list there that takes Enter and the arrows from
+    /// the app. Where a text field can keep the input methods away as well (`text_is_private`),
+    /// it is that.
+    pub const fn for_secret_on_a_computer(text_is_private: bool) -> Self {
+        Self::for_secret(!text_is_private)
+    }
 }
 
 /// Transition actions enforcing the single-mounted-control rule inside `#field`.
@@ -1715,6 +1724,13 @@ mod tests {
         assert_eq!(recovery.autocorrect, "off");
         assert_eq!(recovery.spellcheck, "false");
         assert!(recovery.suppress_password_managers);
+    }
+
+    #[test]
+    fn a_secret_on_a_computer_is_a_password_field_unless_a_text_field_is_as_private() {
+        let control = FieldElement::for_secret_on_a_computer;
+        assert_eq!(control(false), FieldElement::SecretInput);
+        assert_eq!(control(true), FieldElement::ShownSecretInput);
     }
 
     #[test]

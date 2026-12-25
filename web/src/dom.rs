@@ -223,6 +223,15 @@ pub(crate) fn note_own_login(runs: bool) {
 /// ([`FieldPresentation::Desktop`](crate::field::FieldPresentation::Desktop)).
 pub(crate) const DESKTOP_FIELD: &str = "mr-field-desktop";
 
+/// Whether a text field can keep input methods away as a password field does (`ime-mode` in the
+/// style sheet; of today's browsers only Firefox knows it).
+pub(crate) fn text_can_be_private() -> bool {
+    thread_local! {
+        static KNOWN: bool = web_sys::css::supports_with_value("ime-mode", "disabled").unwrap_or(false);
+    }
+    KNOWN.with(|known| *known)
+}
+
 /// What on the page has the focus: `None` when nothing has it but the page itself.
 pub(crate) fn focused_element() -> Option<Element> {
     let active = document().and_then(|doc| doc.active_element())?;

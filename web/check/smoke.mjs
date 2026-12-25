@@ -6835,6 +6835,53 @@ if (part("desktop-typing")) {
     `pasted=${pasteTaken}, held=${partly.value.length} of ${long.length}, at=${JSON.stringify(partly.value.slice(partly.at - 1, partly.at + 8))}, sent=${longSent}`);
   await desk.close();
 
+  // A password: accents too, and nothing of it is ever in the page.
+  {
+    const login = await Page.open("desk-login", null, 1280, 800);
+    await login.navigate(pageUrl);
+    await login.waitText("Log in to Matrix", 20000);
+    const label = await login.find("Password");
+    const cell = (await login.geometry()).cellW;
+    await login.click(label[0] + 14 * cell, label[1]);
+    await frames(login);
+    // How many characters the app shows as dots.
+    const dots = async () => ((await login.text()).split("\n").find((row) => row.includes("Password")) ?? "").split("•").length - 1;
+    const empty = [await held(login)];
+    await login.type("se");
+    await deadKey(login);
+    await shown(login, "´");
+    const accentWaits = await dots();
+    await composed(login, "é");
+    await login.type("2");
+    await frames(login);
+    empty.push(await held(login));
+    const typed = await dots();
+    // What a password manager does: the browser fills the field, and says so.
+    await login.eval(`(() => {
+      const field = document.activeElement;
+      field.value = "savedpassword";
+      field.dispatchEvent(new InputEvent("input", { inputType: "insertReplacementText", data: "savedpassword", bubbles: true }));
+      field.value = "savedpassword";
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+      return true; })()`);
+    await frames(login);
+    empty.push(await held(login));
+    const filled = await dots();
+    await shown(login, "に");
+    await composed(login, "日本");
+    await login.key("Backspace", "Backspace", 8);
+    await frames(login);
+    empty.push(await held(login));
+    const composedDots = await dots();
+    const kind = await login.eval(`(() => { const e = document.activeElement;
+      return [e.type, e.getAttribute("autocomplete"), document.getElementById("field").children.length].join(); })()`);
+    ok("typing on a computer: a password takes accents, the field for it is always empty, and what the browser fills in is dropped",
+      empty.every((field) => field.id === "field-secret" && field.value === "") && accentWaits === 2 && typed === 4 &&
+      filled === 4 && composedDots === 5 && kind.startsWith("password,off"),
+      `field=${empty.map((field) => `${field.id}/${field.value?.length}`)}, dots=${[accentWaits, typed, filled, composedDots]}, kind=${kind}`);
+    await login.close();
+  }
+
   // Who types no accent notices nothing: the same keys, clicks and pastes with the field and
   // without it (mr.text_field=never) give the same screen, the same text and the same caret.
   {

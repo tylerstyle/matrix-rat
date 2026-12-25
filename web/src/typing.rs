@@ -10,7 +10,9 @@
 //!
 //! Pure rules, tested natively; the DOM side is in `field_dom.rs` and `listen.rs`.
 
-use matrix_rat_engine::engine::{App, KeyEvent, ModifierLatch, TextFocus, TextPlace};
+use matrix_rat_engine::engine::{
+    App, KeyCode, KeyEvent, KeyModifiers, ModifierLatch, TextFocus, TextPlace,
+};
 
 use crate::field::FieldFocusPlan;
 use crate::keybar;
@@ -79,6 +81,22 @@ pub const ATTRIBUTES_HERE_ONLY: [(&str, &str); 4] = [
     ("data-lt-active", "false"),
     ("data-ms-editor", "false"),
 ];
+/// And those of the field for a secret besides, for the password managers: it is always empty,
+/// and nothing they put there is used.
+pub const SECRET_ATTRIBUTES: [(&str, &str); 4] = [
+    ("data-1p-ignore", ""),
+    ("data-lpignore", "true"),
+    ("data-bwignore", "true"),
+    ("data-form-type", "other"),
+];
+
+/// What a dead key or an input method has made for a secret, as the keys that would type it.
+pub fn secret_keys(typed: &str) -> impl Iterator<Item = KeyEvent> {
+    typed
+        .chars()
+        .filter(|c| !c.is_control())
+        .map(|c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE))
+}
 
 /// What on the page has the browser's focus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -337,8 +355,8 @@ impl FieldPart {
 #[cfg(test)]
 mod tests {
     use matrix_rat_engine::engine::{
-        ColorScheme, Config, InputEvent, KeyCode, KeyModifiers, MouseButton, MouseEvent,
-        MouseEventKind, NothingHere, Platform, ShellCommand, TextKind, draw,
+        ColorScheme, Config, InputEvent, MatrixEvent, MouseButton, MouseEvent, MouseEventKind,
+        NothingHere, Platform, ShellCommand, TextKind, draw,
     };
     use ratzilla::ratatui::{Terminal, backend::TestBackend, buffer::Buffer};
 
@@ -495,6 +513,12 @@ mod tests {
         composing: Option<std::ops::Range<usize>>,
     }
 
+    impl Field {
+        fn is_for_secret(&self) -> bool {
+            matches!(self.target, Some((TextKind::Secret { .. }, _)))
+        }
+    }
+
     impl Page {
         fn new(field: bool, config: &str) -> Self {
             let storage = Box::new(BrowserStorage::new(MemoryStore::default()));
@@ -541,8 +565,7 @@ mod tests {
             let focus = self.app.text_focus();
             let dead_key = field.typing.after_dead() || field.composing.is_some();
             let wanted = Wanted::new(focus.as_ref(), false, self.mac, dead_key).takes_focus();
-            let secret = |focus: &TextFocus| matches!(focus.kind(), TextKind::Secret { .. });
-            let Some(focus) = focus.filter(|focus| wanted && !secret(focus)) else {
+            let Some(focus) = focus.filter(|_| wanted) else {
                 *field = Field::default();
                 return;
             };
@@ -554,7 +577,10 @@ mod tests {
                 };
             }
             field.focused = true;
-            if field.composing.is_none() {
+            if field.is_for_secret() {
+                field.part = FieldPart::default();
+                (field.value, field.caret) = (String::new(), 0);
+            } else if field.composing.is_none() {
                 field.part = FieldPart::around(focus.text(), focus.cursor());
                 field.value = field.part.of(focus.text()).unwrap().to_owned();
                 field.caret = field.part.caret(focus.cursor());
@@ -620,8 +646,14 @@ mod tests {
                 // The caret moves, and is put back.
                 _ => return,
             };
-            if self.field.as_ref().unwrap().typing.allows(kind, false) {
+            let field = self.field.as_ref().unwrap();
+            if !field.typing.allows(kind, false) {
+                return;
+            }
+            if !field.is_for_secret() {
                 self.typed(text, caret);
+            } else if kind == "insertText" {
+                self.typed_for_secret(makes);
             }
         }
 
@@ -634,6 +666,12 @@ mod tests {
             let edit = part.put_back(&text, &field.value, field.caret);
             let (text, cursor) = edit.expect("a part of the app's text");
             self.input(InputEvent::Edit { text, cursor });
+        }
+
+        fn typed_for_secret(&mut self, text: &str) {
+            for key in secret_keys(text) {
+                self.input(InputEvent::Key(key));
+            }
         }
 
         /// A composition that shows each of `shown` and then keeps the last; `key`: what each
@@ -655,12 +693,19 @@ mod tests {
                 }
                 let field = self.field.as_mut().unwrap();
                 let range = field.composing.clone().expect("it goes on");
+                if field.is_for_secret() {
+                    continue;
+                }
                 let mut value = field.value.clone();
                 value.replace_range(range, text);
                 field.composing = Some(start..start + text.len());
                 self.typed(value, start + text.len());
             }
-            self.field.as_mut().unwrap().composing = None;
+            let field = self.field.as_mut().unwrap();
+            field.composing = None;
+            if field.is_for_secret() {
+                self.typed_for_secret(shown.last().unwrap());
+            }
             self.sync();
         }
 
@@ -712,7 +757,8 @@ mod tests {
         };
         let app = of(page);
         assert!(app == of(with_field), "{what}: other text or caret");
-        if with_field.focused() {
+        let for_secret = with_field.field.as_ref().is_some_and(Field::is_for_secret);
+        if with_field.focused() && !for_secret {
             let (_, text, cursor) = app.expect("a text target");
             let field = with_field.field.as_ref().unwrap();
             assert_eq!(field.part.of(&text), Some(field.value.as_str()), "{what}");
@@ -720,7 +766,8 @@ mod tests {
         }
         // Drawn again if a clock on the screen went on between the two.
         let same = (0..3).any(|_| page.draw() == with_field.draw());
-        assert!(same, "{what}: another screen");
+        let (page, with_field) = (page.draw(), with_field.draw());
+        assert!(same, "{what}: another screen: {:?}", page.diff(&with_field));
     }
 
     /// Numbers that come out the same with every run.
@@ -953,6 +1000,53 @@ mod tests {
     }
 
     #[test]
+    fn a_secret_with_accents_is_the_same_as_without_the_field_and_is_never_in_it() {
+        let mut composed = 0;
+        for seed in 1..=20 {
+            let mut dice = Dice(seed * 0x2_545f);
+            let (mut page, mut with_field) = (Page::new(false, ""), Page::new(true, ""));
+            let (mut done, mut last_click) = (Vec::new(), (0, 0));
+            for nth in 0..80 {
+                for page in [&mut page, &mut with_field] {
+                    if !page.app.login_open() {
+                        page.app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+                        page.draw();
+                        page.sync();
+                    }
+                }
+                let secret = with_field.field.as_ref().unwrap().is_for_secret();
+                match dice.below(4) {
+                    0 | 1 if secret => {
+                        let shown: &[&str] = dice.of(&[&["´", "é"], &["", "é"], &["に", "日本"]]);
+                        for letter in shown[1].chars() {
+                            page.key(&down(letter.encode_utf8(&mut [0; 4])), "");
+                        }
+                        with_field.compose(&DEAD, shown);
+                        composed += 1;
+                        done.push("accent".to_owned());
+                    }
+                    0..=2 if !secret => {
+                        page.key(&down("Tab"), "");
+                        with_field.key(&down("Tab"), "");
+                        done.push("Tab".to_owned());
+                    }
+                    _ => done.push(anything(
+                        &mut dice,
+                        [&mut page, &mut with_field],
+                        &mut last_click,
+                    )),
+                }
+                let from = done.len().saturating_sub(12);
+                let what = format!("seed {seed}, step {nth}, after {:?}", &done[from..]);
+                assert_same(&mut page, &mut with_field, &what);
+                let field = with_field.field.as_ref().unwrap();
+                assert!(!field.is_for_secret() || field.value.is_empty(), "{what}");
+            }
+        }
+        assert!(composed > 200, "{composed}");
+    }
+
+    #[test]
     fn whatever_windows_sends_after_a_dead_key_the_letter_is_there_once() {
         // The keys as they say what they are, what the browser types for each into a field, and
         // the text after them.
@@ -1173,5 +1267,13 @@ mod tests {
         assert_eq!(text.len(), long.len() + 2 * "é".len());
         assert_eq!(text.replace('é', ""), long);
         assert!(text.ends_with('é'));
+    }
+
+    #[test]
+    fn what_is_composed_for_a_secret_goes_to_the_app_as_the_keys_that_would_type_it() {
+        let keys = |text| secret_keys(text).map(|key| key.code).collect::<Vec<_>>();
+        assert!(keys("").is_empty());
+        assert_eq!(keys("é"), [KeyCode::Char('é')]);
+        assert_eq!(keys("´z\n"), [KeyCode::Char('´'), KeyCode::Char('z')]);
     }
 }

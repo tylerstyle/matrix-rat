@@ -894,30 +894,58 @@ impl TextField {
             .remove_2("mr-field-line", "mr-field-row");
     }
 
-    /// The control on a computer for a text target of this kind; `None` for a secret, which is
-    /// typed without the field.
-    fn desktop_control(&self, kind: TextKind) -> Option<(FieldElement, Control<'_>)> {
+    /// The control on a computer for a text target of this kind.
+    fn desktop_control(&self, kind: TextKind) -> (FieldElement, Control<'_>) {
         match kind {
-            TextKind::Composer => Some((FieldElement::TextArea, Control::Area(&self.textarea))),
-            TextKind::Line(_) => Some((FieldElement::LineInput, Control::Input(&self.line))),
-            TextKind::Secret { .. } => None,
+            TextKind::Composer => (FieldElement::TextArea, Control::Area(&self.textarea)),
+            TextKind::Line(_) => (FieldElement::LineInput, Control::Input(&self.line)),
+            TextKind::Secret { .. } => {
+                let element = FieldElement::for_secret_on_a_computer(dom::text_can_be_private());
+                (element, Control::Input(self.secret_el(element)))
+            }
         }
+    }
+
+    /// Makes the control of `element` what a secret is typed into on a computer.
+    fn dress_secret(&self, element: FieldElement) {
+        let secret = self.secret_el(element);
+        self.secret_dirty.set(true);
+        let password = element == FieldElement::SecretInput;
+        let input_type = if password { "password" } else { "text" };
+        if secret.type_() != input_type {
+            secret.set_type(input_type);
+        }
+        let attributes = typing::ATTRIBUTES.into_iter();
+        for (name, value) in attributes
+            .chain(typing::ATTRIBUTES_HERE_ONLY)
+            .chain(typing::SECRET_ATTRIBUTES)
+        {
+            set_attr_if_changed(secret, name, value);
+        }
+    }
+
+    /// Whether the field on a computer is for a secret now: nothing of that is ever in it.
+    pub(crate) fn is_for_secret(&self) -> bool {
+        matches!(self.active_kind.get(), Some(TextKind::Secret { .. }))
     }
 
     /// [`Self::sync`] on a computer: the control of the app's text target has the focus while
     /// it is `wanted`, whatever the user did last, and holds the app's text around the caret.
     /// Out of a composition, or with `force_sync` and another text, that is written anew.
     pub(crate) fn sync_desktop(&self, focus: Option<&TextFocus>, wanted: bool, force_sync: bool) {
-        let target = focus.filter(|_| wanted).and_then(|focus| {
-            let (element, control) = self.desktop_control(focus.kind())?;
-            Some((focus, element, control))
-        });
-        self.wanted.set(target.is_some());
-        let Some((focus, element, control)) = target else {
+        self.wanted.set(wanted && focus.is_some());
+        let Some(focus) = focus.filter(|_| wanted) else {
             if self.mounted.get().is_some() || self.is_dom_focused() {
                 self.leave_controls();
             }
             return;
+        };
+        let (element, control) = self.desktop_control(focus.kind());
+        // The app shows and keeps a secret itself.
+        let (text, cursor) = if element.is_secret() {
+            ("", 0)
+        } else {
+            (focus.text(), focus.cursor())
         };
         let after = FieldTarget {
             kind: focus.kind(),
@@ -934,6 +962,9 @@ impl TextField {
             let classes = self.container.class_list();
             let _ = classes.toggle_with_force("mr-field-line", element == FieldElement::LineInput);
             let _ = classes.toggle_with_force("mr-field-row", focus.one_row());
+            if element.is_secret() {
+                self.dress_secret(element);
+            }
             set_attr_if_changed(control.html(), "aria-label", focus.label());
         }
         let holder = match self.focused_control() {
@@ -944,11 +975,12 @@ impl TextField {
         };
         self.attach_control(element);
         control.enable();
-        let held = || self.part.get().of(focus.text()) == Some(control.value().as_str());
+        let held =
+            || element.is_secret() || self.part.get().of(text) == Some(control.value().as_str());
         if !self.composing.get() || target_changed || (force_sync && !held()) {
             self.composing.set(false);
             self.cancel_composition_state();
-            self.write_part(control, focus.text(), focus.cursor());
+            self.write_part(control, text, cursor);
         }
         if typing::focus_plan(wanted, holder) == FieldFocusPlan::Focus {
             dom::focus_no_scroll(control.html());
@@ -986,9 +1018,9 @@ impl TextField {
         let control = self
             .active_kind
             .get()
-            .and_then(|kind| self.desktop_control(kind));
+            .map(|kind| self.desktop_control(kind).1);
         let placed = self.placed.get();
-        if let Some((_, control)) = control
+        if let Some(control) = control
             && control.selection() != Some((placed, placed))
         {
             control.set_caret(placed);
@@ -1067,10 +1099,12 @@ fn neutralize_secret_el(el: &HtmlInputElement) {
         "aria-label",
         "inputmode",
         "enterkeyhint",
-        "data-1p-ignore",
-        "data-lpignore",
-        "data-bwignore",
-    ] {
+        "tabindex",
+    ]
+    .into_iter()
+    .chain(typing::ATTRIBUTES_HERE_ONLY.map(|(name, _)| name))
+    .chain(typing::SECRET_ATTRIBUTES.map(|(name, _)| name))
+    {
         if el.has_attribute(attr) {
             let _ = el.remove_attribute(attr);
         }

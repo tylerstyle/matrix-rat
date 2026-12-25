@@ -10,14 +10,14 @@ use std::time::Duration;
 
 use matrix_rat_engine::engine::{
     BarKey, InputEvent, Instant, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
-    ShellCommand, TextKind, sleep_until, yield_turn,
+    ShellCommand, TextKind, Zeroizing, sleep_until, yield_turn,
 };
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{
-    AddEventListenerOptions, BeforeUnloadEvent, ClipboardEvent, DragEvent, Element, Event,
-    EventTarget, HtmlElement, InputEvent as DomInputEvent, KeyboardEvent, MediaQueryList,
-    PageTransitionEvent, PointerEvent, TouchEvent, VisualViewport, WheelEvent,
+    AddEventListenerOptions, BeforeUnloadEvent, ClipboardEvent, CompositionEvent, DragEvent,
+    Element, Event, EventTarget, HtmlElement, InputEvent as DomInputEvent, KeyboardEvent,
+    MediaQueryList, PageTransitionEvent, PointerEvent, TouchEvent, VisualViewport, WheelEvent,
 };
 
 use crate::dom;
@@ -29,7 +29,7 @@ use crate::notify_dom;
 use crate::pictures::DprWatchState;
 use crate::pointer::{self, PinchStart, PinchZoom, TouchEffect, TouchGesture, WheelScroll};
 use crate::shell::{Shell, Work};
-use crate::typing::Step;
+use crate::typing::{self, Step};
 use crate::viewport;
 
 /// A mouse press on the grid, while it is held: the pointer, its button, the cell it
@@ -819,10 +819,7 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
             let shell = shell.clone();
             move |event| {
                 if shell.field().is_desktop() {
-                    let kind = event
-                        .dyn_ref::<DomInputEvent>()
-                        .map(DomInputEvent::input_type);
-                    desktop_input(&shell, kind.as_deref());
+                    desktop_input(&shell, event.dyn_ref::<DomInputEvent>());
                 } else {
                     field_input(&shell);
                 }
@@ -842,11 +839,11 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
         })?;
         on(&target, "compositionend", {
             let shell = shell.clone();
-            move |_| {
+            move |event| {
                 if !shell.stopped() {
                     let generation = shell.on_composition_end(dom::now_ms());
                     if shell.field().is_desktop() {
-                        desktop_composed(&shell);
+                        desktop_composed(&shell, event.dyn_ref::<CompositionEvent>());
                         return;
                     }
                     field_input(&shell);
@@ -1257,26 +1254,50 @@ fn field_input(shell: &Rc<Shell>) {
 }
 
 /// Something was typed into the field on a computer: its text goes to the app, or, where it is
-/// not from an input method or a dead key (`kind`, the event's `inputType`), the app's into the
-/// field.
-fn desktop_input(shell: &Rc<Shell>, kind: Option<&str>) {
+/// not from an input method or a dead key, the app's into the field.
+fn desktop_input(shell: &Rc<Shell>, event: Option<&DomInputEvent>) {
     if shell.stopped() {
         return;
     }
-    let field = shell.field();
-    let typed = kind.is_none_or(|kind| field.typing().allows(kind, field.is_composing()));
-    if typed && !field.drops_input(false) {
+    let (field, kind) = (shell.field(), event.map(DomInputEvent::input_type));
+    let typed = !field.drops_input(false)
+        && kind
+            .as_deref()
+            .is_none_or(|kind| field.typing().allows(kind, field.is_composing()));
+    if field.is_for_secret() {
+        // What a composition makes is known at its end.
+        if !field.is_composing() {
+            let inserted = typed && kind.as_deref() == Some("insertText");
+            desktop_secret(
+                shell,
+                event.filter(|_| inserted).and_then(DomInputEvent::data),
+            );
+        }
+    } else if typed {
         desktop_edit(shell);
     } else {
         shell.rewrite_field();
     }
 }
 
+/// Empties the field for a secret on a computer and hands the app what was typed there. That is
+/// what the browser says was typed, never what the field holds: a password manager may have
+/// put something there.
+fn desktop_secret(shell: &Rc<Shell>, typed: Option<String>) {
+    let typed = Zeroizing::new(typed.unwrap_or_default());
+    shell.rewrite_field();
+    for key in typing::secret_keys(&typed) {
+        shell.run(Work::Input(InputEvent::Key(key)));
+    }
+}
+
 /// A composition in the field on a computer is over. Its text is the app's already, unless the
 /// browser says the last of it only now, or right after this.
-fn desktop_composed(shell: &Rc<Shell>) {
+fn desktop_composed(shell: &Rc<Shell>, event: Option<&CompositionEvent>) {
     if shell.field().drops_input(true) {
         shell.rewrite_field();
+    } else if shell.field().is_for_secret() {
+        desktop_secret(shell, event.and_then(CompositionEvent::data));
     } else {
         desktop_edit(shell);
     }
