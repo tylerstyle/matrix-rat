@@ -408,9 +408,9 @@ caption. Any other goes back into the composer by itself, with a word on which o
 and the rest is sent (of several, one line counts them and names the first). What you have
 begun there meanwhile stays as it is: new files stay in front, with their caption, and Enter
 sends what you wrote without the file until you could see that it is back.
-Files on your disk are read for four sends at a time. What you send beyond that (large
-videos from a slow network share, say) says `◌ waiting` until one of them is through, and
-then goes in the order you sent it, `◌ sending` while it is read. `Del` takes a waiting file
+The terminal app reads files from the disk for four sends at a time. What you send beyond
+that (large videos from a slow network share, say) says `◌ waiting` until one of them is
+through, and then goes in the order you sent it, `◌ sending` while it is read. `Del` takes a waiting file
 off, and with the last one its caption comes back. Sixteen sends can wait; one more stays in
 the composer. If the app ends before their turn came, the next start tells you of them.
 Messages still waiting in the
