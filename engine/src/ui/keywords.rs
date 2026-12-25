@@ -42,6 +42,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, state: &mut Key
     );
     let theme = app.theme.clone();
     if inner.width < 10 || inner.height < 3 {
+        state.confirm = None;
         return;
     }
     // Where the screen is low, the explanation makes way for the list. It stays when

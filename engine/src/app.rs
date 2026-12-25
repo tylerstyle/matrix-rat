@@ -7131,9 +7131,18 @@ impl App {
                     KeyCode::F(2) => self.close_modal(),
                     KeyCode::Up | KeyCode::BackTab => menu.step(-1),
                     KeyCode::Down | KeyCode::Tab => menu.step(1),
-                    KeyCode::Left => self.change_setting(setting, -1),
-                    KeyCode::Right => self.change_setting(setting, 1),
-                    KeyCode::Enter | KeyCode::Char(' ') => self.change_setting(setting, 0),
+                    KeyCode::Left => {
+                        menu.reveal = true;
+                        self.change_setting(setting, -1);
+                    }
+                    KeyCode::Right => {
+                        menu.reveal = true;
+                        self.change_setting(setting, 1);
+                    }
+                    KeyCode::Enter | KeyCode::Char(' ') => {
+                        menu.reveal = true;
+                        self.change_setting(setting, 0);
+                    }
                     _ => {}
                 }
             }
