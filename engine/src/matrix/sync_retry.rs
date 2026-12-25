@@ -54,6 +54,12 @@ pub(super) const STEADY: Duration = Duration::from_secs(10);
 /// comes back within 30 s however quiet the account, so before that nobody can tell a quiet
 /// account from a server that does not answer.
 pub(super) const PATIENCE: Duration = Duration::from_secs(40);
+/// How much longer than that it may take on a line whose answers come late. The watchdog
+/// takes the answer for lost after [`super::SYNC_STALL`], and it is said well before that.
+const LATE_MOST: Duration = Duration::from_secs(30);
+const _: () = assert!(
+    PATIENCE.as_secs() + LATE_MOST.as_secs() + 5 * GRACE.as_secs() < super::SYNC_STALL.as_secs()
+);
 /// Failures in a row that were the app's own ([`local`]) after which the session loop
 /// repairs what it can, as a reload of the page would: the event cache starts anew when it
 /// was the event cache that failed, else both sync sessions do (the server then sends a
@@ -109,8 +115,9 @@ pub(super) struct Due {
 pub(super) struct Silence {
     /// How long without an answer before it is said ([`PATIENCE`]).
     patience: Duration,
-    /// How much longer than that: on a line whose answers come late, as long as the last
-    /// late one took, so that the bar does not say it and take it back each time.
+    /// How much longer than that: on a line whose answers come late, by how much the last
+    /// late one did and a little more ([`LATE_MOST`] at most), so that the bar does not say
+    /// it and take it back each time.
     late: Duration,
     /// Since when the next answer is waited for.
     since: Option<Instant>,
@@ -120,8 +127,14 @@ pub(super) struct Silence {
     said: bool,
 }
 
+impl Default for Silence {
+    fn default() -> Self {
+        Self::new(PATIENCE)
+    }
+}
+
 impl Silence {
-    pub(super) fn new(patience: Duration) -> Self {
+    fn new(patience: Duration) -> Self {
         Self {
             patience,
             late: Duration::ZERO,
@@ -144,16 +157,17 @@ impl Silence {
         self.due = None;
     }
 
-    /// An answer came at `now`: whether the bar said that none comes, and no longer does.
+    /// An answer came at `now`, of a sync that runs: whether the bar said that none comes,
+    /// and no longer does.
     pub(super) fn answered(&mut self, now: Instant) -> bool {
-        let Some(since) = self.since else {
-            return false;
-        };
-        let took = now.saturating_duration_since(since);
-        if self.said {
-            self.late = took;
-        } else if took <= self.patience {
-            self.late = self.late.saturating_sub(self.patience / 4);
+        if let Some(since) = self.since {
+            let took = now.saturating_duration_since(since);
+            if self.said {
+                let beyond = took.saturating_sub(self.patience);
+                self.late = (beyond + GRACE).min(LATE_MOST);
+            } else if took <= self.patience {
+                self.late = self.late.saturating_sub(self.patience / 4);
+            }
         }
         self.wait_from(now);
         std::mem::take(&mut self.said)
@@ -207,13 +221,26 @@ pub(super) struct Retry {
     /// A reload was offered ([`RELOAD_AFTER`]); it stays offered until the sync holds,
     /// whatever fails meanwhile (a phone that also loses its network still needs it).
     offered: bool,
-    /// The browser said that it has no network, and has not asked for the sync since.
-    gone: bool,
+    /// When the browser said that it has no network; until the app asks for the sync
+    /// ([`Self::network_back`]), or an answer shows that there is one.
+    gone: Option<Instant>,
+    /// Whether the bar says that no answer comes. Nobody waits for one once the sync has
+    /// failed or the network is gone; the next answer or start begins it anew.
+    pub silence: Silence,
 }
 
 impl Retry {
+    /// `patience`: [`PATIENCE`], or less in a test.
+    pub(super) fn new(patience: Duration) -> Self {
+        Self {
+            silence: Silence::new(patience),
+            ..Self::default()
+        }
+    }
+
     /// The sync failed at `now` for `why`.
     pub(super) fn failed(&mut self, why: Why, now: Instant) -> Failed {
+        self.silence.over();
         // Only `due` brings the sync back (and tells the loop); a failure that comes with
         // that timer still finds it down.
         self.steady(now);
@@ -259,6 +286,13 @@ impl Retry {
 
     /// The SDK took in an answer of the server at `now`.
     pub(super) fn answered(&mut self, now: Instant) {
+        match self.gone {
+            // It can have been on its way already when the network went.
+            Some(gone) if now < gone + GRACE => return,
+            // There is a network after all.
+            Some(_) => self.gone = None,
+            None => {}
+        }
         self.answered_at.get_or_insert(now);
     }
 
@@ -271,7 +305,8 @@ impl Retry {
     /// now on. At once, as there is nothing to wait for; it is through again as after any
     /// failure, once an answer has come and it has held.
     pub(super) fn network_gone(&mut self, now: Instant) -> bool {
-        self.gone = true;
+        self.gone = Some(now);
+        self.silence.over();
         self.answered_at = None;
         self.down_since.get_or_insert(now);
         !std::mem::replace(&mut self.offline, true)
@@ -280,7 +315,7 @@ impl Retry {
     /// The app asks for the sync ([`Self::nudged`]): whether the network was gone before.
     /// What was on its way then may hang, so the sync is started again.
     pub(super) fn network_back(&mut self) -> bool {
-        std::mem::take(&mut self.gone)
+        self.gone.take().is_some()
     }
 
     /// The loop started the sync (again) at `now`, by itself or for [`Self::nudged`].
@@ -515,12 +550,69 @@ mod tests {
         assert!(!silence.answered(t0 + ms(200_000)));
     }
 
+    /// What a late answer took is not added to the patience once more: after one it is said
+    /// as much later as that one came after it was said, and always well before the watchdog
+    /// takes the answer for lost.
+    #[test]
+    fn after_a_late_answer_it_is_said_a_little_later_but_before_the_watchdog() {
+        let t0 = Instant::now();
+        let after = |took: u64| {
+            let mut silence = Silence::default();
+            silence.waits(t0);
+            assert!(silence.noticed(t0 + PATIENCE));
+            let answered = t0 + ms(took);
+            assert!(silence.answered(answered));
+            silence.next_due().unwrap() - answered
+        };
+        assert_eq!(after(45_000), ms(48_000));
+        assert_eq!(after(60_000), ms(63_000));
+        for took in [70_000, 85_000, 3_600_000] {
+            assert_eq!(after(took), ms(70_000), "{took}");
+        }
+        assert!(ms(70_000) + 5 * GRACE < crate::matrix::SYNC_STALL);
+    }
+
+    /// Nobody waits for an answer while the network is gone or once the sync has stalled:
+    /// how long that lasts says nothing of how late the answers come. Whichever comes first,
+    /// an answer or a start, it is waited for again, as long as ever.
+    #[test]
+    fn a_network_that_is_gone_is_no_late_answer() {
+        nobody_waits_after(|retry, now| {
+            assert!(retry.network_gone(now));
+        });
+    }
+
+    #[test]
+    fn a_stall_is_no_late_answer() {
+        nobody_waits_after(|retry, now| {
+            retry.stalled(now);
+        });
+    }
+
+    fn nobody_waits_after(ended: fn(&mut Retry, Instant)) {
+        let t0 = Instant::now();
+        for starts in [false, true] {
+            let mut retry = Retry::default();
+            retry.silence.waits(t0);
+            assert!(retry.silence.noticed(t0 + PATIENCE));
+            ended(&mut retry, t0 + ms(50_000));
+            assert_eq!(retry.silence.next_due(), None);
+            let later = t0 + ms(600_000);
+            if starts {
+                retry.silence.waits(later);
+            } else {
+                assert!(!retry.silence.answered(later), "it is not said any more");
+            }
+            assert_eq!(retry.silence.next_due(), Some(later + PATIENCE));
+        }
+    }
+
     /// On a line whose every answer comes late it is said once, not again and again; once
     /// the answers come in time, it is said as soon as before.
     #[test]
     fn a_slow_line_does_not_make_the_bar_blink() {
         let t0 = Instant::now();
-        for gap in [45_000, 60_000, 85_000] {
+        for gap in [45_000, 60_000, 69_000] {
             let mut silence = Silence::new(PATIENCE);
             silence.waits(t0);
             assert_eq!(said_with(&mut silence, t0, ms(gap), 100), 1, "{gap}");
@@ -569,6 +661,30 @@ mod tests {
         assert!(!retry.due(answered + SETTLE - ms(1)).came_back);
         assert!(retry.due(answered + SETTLE).came_back);
         assert!(!retry.down() && !retry.offline());
+    }
+
+    /// The browser can be wrong (a server on this very machine): the answers go on, and the
+    /// next time the app asks for the sync, it is left as it is. What came right after the
+    /// network went had been on its way before, and shows nothing.
+    #[test]
+    fn a_network_that_was_never_gone_starts_nothing_again() {
+        let t0 = Instant::now();
+        let mut retry = Retry::default();
+        retry.answered(t0);
+        assert!(retry.network_gone(t0 + ms(5_000)));
+        retry.answered(t0 + ms(5_100));
+        assert!(!retry.has_answered());
+        assert_eq!(retry.next_due(), None);
+
+        let answered = t0 + ms(30_000);
+        retry.answered(answered);
+        assert!(retry.due(answered + SETTLE).came_back);
+        assert!(!retry.network_back());
+
+        // One that was gone is started again, whatever was still on its way.
+        assert!(retry.network_gone(t0 + ms(50_000)));
+        retry.answered(t0 + ms(50_100));
+        assert!(retry.network_back());
     }
 
     /// One failure that the next start gets over: started again at once, the bar never

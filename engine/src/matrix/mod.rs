@@ -3662,10 +3662,9 @@ impl Worker {
         // instead of becoming zombies over the SingleProcess SQLite stores.
         let mut sync_guard = SyncStopGuard::new(sync.clone(), sync_started.clone());
         let mut sync_ops = SyncOpRunner::default();
-        // When the sync is started again after it failed, and what the bar says meanwhile.
-        let mut retry = sync_retry::Retry::default();
-        // Whether the bar says that no answer comes, while it runs.
-        let mut silence = sync_retry::Silence::new(self.options.sync_patience);
+        // When the sync is started again after it failed, what the bar says meanwhile, and
+        // whether it says that no answer comes, while it runs.
+        let mut retry = sync_retry::Retry::new(self.options.sync_patience);
         // Its last failure, as the app was told.
         let mut trouble: Option<SyncTrouble> = None;
         // A room's send queue that a passing failure stopped starts again by itself;
@@ -4056,7 +4055,7 @@ impl Worker {
                 // A room's timeline left unused for long goes (see `rooms::IDLE_TIMELINE`).
                 let timelines_idle = timelines.idle_due();
                 let retry_due = until(retry.next_due());
-                let silence_due = until(silence.next_due());
+                let silence_due = until(retry.silence.next_due());
                 let rooms_now = until(rooms_due.at);
                 let stall_due = until(Some(last_sync_response + self.options.sync_stall));
                 tokio::select! {
@@ -4214,7 +4213,8 @@ impl Worker {
                         let first = !retry.has_answered();
                         retry.answered(now);
                         let running = matches!(sync.state().get(), State::Running);
-                        if (silence.answered(now) || first) && running && !retry.down() {
+                        let came = running && retry.silence.answered(now);
+                        if (came || first) && running && !retry.down() {
                             self.emit(MatrixEvent::Sync(SyncStatus::Synced));
                         }
                         // The server has this device's own keys by now, or is just getting
@@ -4230,7 +4230,7 @@ impl Worker {
                     () = silence_due,
                         if !sync_paused && !self.is_fenced() && !retry.down() =>
                     {
-                        if silence.noticed(crate::time::Instant::now()) {
+                        if retry.silence.noticed(crate::time::Instant::now()) {
                             tracing::info!("the sync gets no answer");
                             self.emit(MatrixEvent::Sync(SyncStatus::NoAnswer));
                         }
@@ -4344,7 +4344,6 @@ impl Worker {
                             }
                             break SessionEnd::Expired;
                         } else if let State::Error(err) = &state {
-                            silence.over();
                             let why = sync_why(err);
                             let failed = retry.failed(why, crate::time::Instant::now());
                             tracing::warn!(
@@ -4421,14 +4420,14 @@ impl Worker {
                             match state {
                                 State::Running => {
                                     retry.observed_running();
-                                    silence.waits(crate::time::Instant::now());
+                                    retry.silence.waits(crate::time::Instant::now());
                                 }
                                 // Unexpected Idle / Terminated (e.g. a timed-out nudge or
                                 // pause stop finished late, after a `start()` that was a
                                 // no-op): schedule a restart through `retry` so sync never
                                 // stays parked (`L1`).
                                 State::Idle | State::Terminated => {
-                                    silence.over();
+                                    retry.silence.over();
                                     retry.schedule_start(
                                         crate::time::Instant::now(),
                                         Duration::from_secs(1),
