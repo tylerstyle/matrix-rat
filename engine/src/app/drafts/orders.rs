@@ -2,9 +2,9 @@
 //! drafts file and the end of a session take turns by the dice. Every word that is written is
 //! one of its own, so that it can be told what became of it.
 //!
-//! What is not in it: a second account, a logout, a store that is replaced (`NeedLogin`), a
-//! room that is left (its drafts go with it), files that are attached, a drafts file that
-//! cannot be read, and a process that is killed.
+//! What is not in it: a second account, a logout, a room that is left (its drafts go with it),
+//! files that are attached, a drafts file that cannot be read, and a process that is killed
+//! (but for what an earlier one has left).
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
@@ -13,8 +13,8 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::late::{ME, listed};
 use super::{
-    App, ComposeMode, OfflineDraft, PendingDraftsFile, PendingDraftsLoad, Scope, is_slash_command,
-    starts_with_slash,
+    App, ComposeMode, OfflineDraft, PendingDraft, PendingDraftsFile, PendingDraftsLoad, Scope,
+    is_slash_command, starts_with_slash,
 };
 use crate::action::{Action, Pane};
 use crate::format::Outgoing;
@@ -61,7 +61,7 @@ enum Fate {
     /// The app cannot know whether it was sent (the worker went before it said so), or it was
     /// given to a command: it may be there or not.
     Open,
-    /// It was in the store, and an earlier run left another text for it in the drafts file.
+    /// It is in the store, and an earlier run left another text for it in the drafts file.
     /// Should the user see it before the file is read, it is theirs again.
     Replaced,
 }
@@ -111,10 +111,16 @@ struct World {
     /// The words the user has seen since the app was started: typed, opened, or in the
     /// composer for a while.
     in_view: HashSet<String>,
-    /// Words that may be there twice, or once too often: they are in the store below a draft
-    /// the app was not told before the worker went, so that it cannot know they are; or the
-    /// user wrote on in a stored draft for which the drafts file has a newer text.
-    loose: HashSet<String>,
+    /// The conversations whose draft the user has changed since the app was started.
+    changed: HashSet<Scope>,
+    /// Words that may be there twice: the user has changed a draft for which the drafts file
+    /// has a text with them as well, or they are in the store below a draft that the app was
+    /// not told before the worker went, so that it cannot know they are.
+    may_double: HashSet<String>,
+    /// Words that may be back though they were sent or deleted: a text of the drafts file,
+    /// which the app reads only later, has them; or only a part of a stored draft was deleted,
+    /// and nobody but the file knows.
+    may_return: HashSet<String>,
     out: HashMap<u64, Vec<String>>,
 }
 
@@ -173,7 +179,9 @@ impl World {
             read: None,
             words: BTreeMap::new(),
             in_view: HashSet::new(),
-            loose: HashSet::new(),
+            changed: HashSet::new(),
+            may_double: HashSet::new(),
+            may_return: HashSet::new(),
             out: HashMap::new(),
         };
         world.earlier_runs();
@@ -190,14 +198,23 @@ impl World {
                 self.store.insert(scope.clone(), word);
             }
             if self.dice.one_in(2) {
-                let mut text = self.word(&scope);
                 let below_stored = self.dice.one_in(2);
-                if !below_stored && let Some(stored) = self.store.get(&scope) {
-                    // The stored one was in view: it was written on, or something else instead.
-                    if self.dice.one_in(2) {
-                        text = format!("{stored} {text}");
-                    } else {
-                        self.words.get_mut(stored).expect("a word").1 = Fate::Replaced;
+                let stored = self.store.get(&scope).cloned().unwrap_or_default();
+                let text = match self.dice.below(6) {
+                    // It was deleted, or typed and deleted.
+                    0 => String::new(),
+                    // It was stored, and the run was killed before the file was removed.
+                    1 => stored.clone(),
+                    // The stored one was in view, and was written on.
+                    2 | 3 if !below_stored && !stored.is_empty() => {
+                        format!("{stored} {}", self.word(&scope))
+                    }
+                    // Or there is something else instead.
+                    _ => self.word(&scope),
+                };
+                if !below_stored && !words_of(&text).any(|word| word == stored) {
+                    for word in words_of(&stored) {
+                        self.words.get_mut(word).expect("a word").1 = Fate::Replaced;
                     }
                 }
                 file.insert(scope, OfflineDraft { text, below_stored });
@@ -256,11 +273,18 @@ impl World {
     /// Takes what the app told the worker. What is sent has been in view.
     fn drain(&mut self) {
         while let Ok(command) = self.commands.try_recv() {
-            let inner = match &command {
-                MatrixCmd::InThread { command, .. } => command,
-                command => command,
+            let (thread, inner) = match &command {
+                MatrixCmd::InThread { root, command } => (Some(root), &**command),
+                command => (None, command),
             };
-            if let MatrixCmd::Send { message, send, .. } = inner {
+            if let MatrixCmd::Send {
+                message,
+                send,
+                room_id,
+                ..
+            } = inner
+            {
+                self.changed.insert((room_id.clone(), thread.cloned()));
                 let (Outgoing::Text { plain, .. }
                 | Outgoing::Emote { plain, .. }
                 | Outgoing::Notice { plain, .. }) = message
@@ -271,7 +295,7 @@ impl World {
                 if let Some(word) = words.iter().find(|word| !self.in_view.contains(*word)) {
                     self.fail(&format!("{word} was sent and never in view"));
                 }
-                self.more_in_the_file(&words);
+                self.one_of_two(&words);
                 self.out.insert(*send, words);
             }
             self.queue.push_back(command);
@@ -373,19 +397,19 @@ impl World {
 
     /// The app hears `event`.
     fn hear(&mut self, event: MatrixEvent) {
+        let mut sent = Vec::new();
         match &event {
             MatrixEvent::LoggedIn { .. } => self.session = true,
             MatrixEvent::TextQueued(send) => {
-                let words = self.out.remove(send).unwrap_or_default();
-                for word in &words {
+                sent = self.out.remove(send).unwrap_or_default();
+                for word in &sent {
                     self.words.get_mut(word).expect("a word").1 = Fate::Sent;
                 }
-                self.more_in_the_file(&words);
             }
-            MatrixEvent::TextNotSent { .. } => self.wrote_before_the_file(),
             _ => {}
         }
         self.app.on_matrix(event);
+        self.one_of_two(&sent);
         self.drain();
     }
 
@@ -446,7 +470,7 @@ impl World {
     fn file_is_read(&mut self) {
         match self.read.take() {
             Some((user, PendingDraftsLoad::Ready(drafts))) => {
-                self.behind_something();
+                self.file_comes(&drafts);
                 self.app.clear_pending_drafts_file_locked();
                 self.app.restore_and_flush_pending_drafts(&user, drafts);
                 self.drain();
@@ -478,43 +502,104 @@ impl World {
         self.out.clear();
     }
 
-    /// The session ends: what went below a stored draft that the app does not know.
+    /// The session ends as a stored draft is on its way to the app: it cannot tell then what it
+    /// wrote below that from the draft itself, neither when the next one has both, nor when
+    /// what it wrote was sent or deleted since.
     fn below_the_unknown(&mut self) {
         for (scope, first) in &self.firsts {
-            if first.text.is_some() && !self.app.drafts.told.contains(scope) {
+            if let Some(first) = &first.text
+                && !self.app.drafts.told.contains(scope)
+            {
+                let above: HashSet<&str> = words_of(first).collect();
                 let held = self.store.get(scope).map(String::as_str);
-                self.loose
-                    .extend(words_of(held.unwrap_or_default()).map(str::to_owned));
+                let ours = words_of(held.unwrap_or_default()).filter(|word| !above.contains(word));
+                let ours: Vec<String> = ours.map(str::to_owned).collect();
+                self.may_return.extend(ours.iter().cloned());
+                self.may_double.extend(ours);
             }
         }
     }
 
-    /// The text of the drafts file comes: a stored draft that it was to replace, and that is
-    /// behind an edit or a command by now, stays.
-    fn behind_something(&mut self) {
+    /// Everything the app has of the conversation `scope`, each text by itself.
+    fn texts_of(&self, scope: &Scope) -> Vec<String> {
         let app = &self.app;
-        let aside = app.drafts.aside.values().map(|aside| aside.text.as_str());
-        let stashed = Self::scopes();
-        let stashed = stashed.iter().map(|scope| app.attach.stashed(scope));
-        let behind = aside.chain(stashed).chain(app.edit_stash.as_deref());
-        // Or that was left with something written below it.
-        let left = Self::scopes().map(|scope| {
-            let waiting = app.waiting_draft(&scope).unwrap_or_default();
-            let as_it_came = app.drafts.stored.get(&scope) == Some(&waiting)
-                && !app.drafts.sent_by_us.contains_key(&scope);
-            let left = app.attach_scope().as_ref() != Some(&scope) && !as_it_came;
-            if left { waiting } else { String::new() }
-        });
-        for word in behind
-            .chain(left.iter().map(String::as_str))
-            .flat_map(words_of)
-        {
-            let fate = &mut self.words.get_mut(word).expect("a word").1;
-            if *fate == Fate::Replaced {
-                *fate = Fate::Open;
+        let mut texts = vec![app.attach.stashed(scope).to_owned()];
+        if app.attach_scope().as_ref() == Some(scope) {
+            texts.push(app.composer.text().to_owned());
+            texts.extend(app.edit_stash.clone());
+        }
+        texts.extend(app.waiting_draft(scope));
+        texts.extend(app.drafts.aside.get(scope).map(|aside| aside.text.clone()));
+        let handed = app.drafts.handed.values();
+        texts.extend(
+            handed
+                .filter(|it| it.scope == *scope)
+                .map(|it| it.text.clone()),
+        );
+        for bucket in app.offline_drafts.by_owner.values() {
+            let kept = [bucket.dirty.get(scope), bucket.resend_only.get(scope)];
+            texts.extend(kept.into_iter().flatten().map(|draft| draft.text.clone()));
+            texts.extend(bucket.pending_restore.get(scope).cloned());
+        }
+        texts
+    }
+
+    /// The text of the drafts file comes to what this run has. Where the user has changed
+    /// nothing it takes the place of the stored one, and every word is there once. Else both
+    /// stay: what is in both may be there twice, and what the user has sent or deleted of the
+    /// file's since is back. So does a stored draft that was to be replaced.
+    fn file_comes(&mut self, drafts: &[PendingDraft]) {
+        for draft in drafts {
+            let scope = (draft.room_id.clone(), draft.thread.clone());
+            // (Then it is what became of it that stays.)
+            let kept = &self.app.offline_drafts;
+            if kept.was_stored_before(&scope, &draft.text) {
+                continue;
             }
-            // (Also what the text of the file has as well.)
-            self.loose.insert(word.to_owned());
+            let stored = self.store.get(&scope).cloned();
+            if draft.below_stored && !self.app.drafts.told.contains(&scope) {
+                // (Nor does the app know then that the store has it already.)
+                let twice = words_of(stored.as_deref().unwrap_or_default());
+                let twice = twice.filter(|word| words_of(&draft.text).any(|it| it == *word));
+                let twice: Vec<String> = twice.map(str::to_owned).collect();
+                self.may_return.extend(twice.iter().cloned());
+                self.may_double.extend(twice);
+            }
+            let aside = self.app.drafts.aside.contains_key(&scope);
+            let stashed = !self.app.attach.stashed(&scope).is_empty();
+            let editing = self.editing() && self.app.attach_scope().as_ref() == Some(&scope);
+            if !(self.changed.contains(&scope) || aside || stashed || editing) {
+                continue;
+            }
+            let mut there = self.texts_of(&scope);
+            there.extend(stored);
+            let there: HashSet<&str> = there.iter().flat_map(|text| words_of(text)).collect();
+            for word in words_of(&draft.text) {
+                if there.contains(word) {
+                    self.may_double.insert(word.to_owned());
+                }
+                if self.words[word].1 != Fate::Written {
+                    self.may_return.insert(word.to_owned());
+                }
+            }
+            for word in there {
+                let fate = &mut self.words.get_mut(word).expect("a word").1;
+                if *fate == Fate::Replaced && !draft.below_stored {
+                    *fate = Fate::Open;
+                }
+            }
+        }
+    }
+
+    /// `words` were sent or deleted: of one that was there twice, the other may be left.
+    fn one_of_two(&mut self, words: &[String]) {
+        for word in words {
+            if self.may_double.contains(word) {
+                let texts = self.texts_of(&self.words[word].0);
+                if texts.iter().any(|text| words_of(text).any(|it| it == word)) {
+                    self.may_return.insert(word.clone());
+                }
+            }
         }
     }
 
@@ -526,18 +611,40 @@ impl World {
         self.log_in(false);
     }
 
-    fn must_log_in_again(&mut self) {
+    /// The session ends by itself. If it did for good (`NeedLogin`), its store goes with it.
+    fn must_log_in_again(&mut self, for_good: bool) {
         self.worker_ends();
-        self.app.on_matrix(MatrixEvent::NeedReauth {
-            target: ReauthTarget {
-                homeserver: "https://example.org".into(),
-                user_id: ME.into(),
-                device_id: "DEV1".into(),
-                kind: ReauthKind::Password,
-                client_id: None,
-            },
-            reason: "session expired".into(),
-        });
+        if for_good {
+            let app = Self::scopes().map(|scope| self.texts_of(&scope));
+            let has: HashSet<&str> = app
+                .iter()
+                .flatten()
+                .flat_map(|text| words_of(text))
+                .collect();
+            for text in self.store.values() {
+                for word in words_of(text).filter(|word| !has.contains(word)) {
+                    // The app was never told of it.
+                    let fate = &mut self.words.get_mut(word).expect("a word").1;
+                    if *fate == Fate::Written {
+                        *fate = Fate::Open;
+                    }
+                }
+            }
+            self.store.clear();
+            let reason = Some("session expired".to_owned());
+            self.app.on_matrix(MatrixEvent::NeedLogin { reason });
+        } else {
+            self.app.on_matrix(MatrixEvent::NeedReauth {
+                target: ReauthTarget {
+                    homeserver: "https://example.org".into(),
+                    user_id: ME.into(),
+                    device_id: "DEV1".into(),
+                    kind: ReauthKind::Password,
+                    client_id: None,
+                },
+                reason: "session expired".into(),
+            });
+        }
         self.drain();
         self.queue.clear();
         self.app.modal = None;
@@ -555,14 +662,14 @@ impl World {
             self.file_is_read();
         }
         self.change_file();
-        if self.app.offline_drafts.unmerged_file.is_some() {
-            // (Read while there was no worker: it is put where the drafts are now.)
-            self.behind_something();
+        // (Read while there was no worker: it is put where the drafts are now.)
+        if let Some((_, drafts)) = self.app.offline_drafts.unmerged_file.clone() {
+            self.file_comes(&drafts);
         }
         if let Some(owner) = self.app.pending_drafts_to_read_before_quit()
             && let PendingDraftsLoad::Ready(drafts) = self.load(&owner)
         {
-            self.behind_something();
+            self.file_comes(&drafts);
             self.app.keep_unmerged_pending_drafts(&owner, drafts);
             self.drain();
             self.tell_all();
@@ -593,6 +700,7 @@ impl World {
             self.write_file(left);
         }
         self.only_a_part_is_in_the_file();
+        self.newer_in_the_file();
         self.tell_all();
         (self.app, self.commands) = new_app();
         self.up = true;
@@ -604,6 +712,7 @@ impl World {
         self.reading = None;
         self.read = None;
         self.in_view.clear();
+        self.changed.clear();
         self.listed.clear();
         self.full &= !calm;
         self.log_in(calm);
@@ -613,12 +722,29 @@ impl World {
     /// start cannot tell that from a file whose text was stored, and written on, before it
     /// could be removed: it keeps the longer one.
     fn only_a_part_is_in_the_file(&mut self) {
-        for draft in self.file.iter().flat_map(|file| &file.drafts) {
+        let drafts = self.file.iter().flat_map(|file| &file.drafts);
+        for draft in drafts.filter(|draft| !draft.below_stored) {
             let scope = (draft.room_id.clone(), draft.thread.clone());
             let stored = self.store.get(&scope).map_or("", String::as_str);
             if super::holds(stored, &draft.text) {
-                let gone = words_of(stored).filter(|word| !draft.text.contains(word));
-                self.loose.extend(gone.map(str::to_owned));
+                let left: HashSet<&str> = words_of(&draft.text).collect();
+                let gone = words_of(stored).filter(|word| !left.contains(word));
+                self.may_return.extend(gone.map(str::to_owned));
+            }
+        }
+    }
+
+    /// What was sent or deleted and is in the store all the same goes once the file is read.
+    fn newer_in_the_file(&mut self) {
+        let drafts = self.file.iter().flat_map(|file| &file.drafts);
+        for draft in drafts.filter(|draft| !draft.below_stored) {
+            let scope = (draft.room_id.clone(), draft.thread.clone());
+            let stored = self.store.get(&scope).map_or("", String::as_str);
+            for word in words_of(stored) {
+                let fate = &mut self.words.get_mut(word).expect("a word").1;
+                if matches!(fate, Fate::Sent | Fate::Deleted) {
+                    *fate = Fate::Replaced;
+                }
             }
         }
     }
@@ -672,43 +798,12 @@ impl World {
         }
     }
 
-    /// Something was written, or came back, before the drafts file was read: what the store
-    /// has, or the user has made of it, stays beside what the file has of it.
-    fn wrote_before_the_file(&mut self) {
-        let app = &self.app;
-        if app.offline_drafts.is_file_applied_for(ME) {
-            return;
-        }
-        let file = self.file.iter().flat_map(|file| &file.drafts);
-        let in_file: HashSet<&str> = file.clone().flat_map(|it| words_of(&it.text)).collect();
-        for scope in Self::scopes() {
-            let mut newer = file.clone();
-            let newer = newer.any(|it| (&it.room_id, &it.thread) == (&scope.0, &scope.1));
-            let open = app.attach_scope().as_ref() == Some(&scope);
-            let there = match open {
-                true => Some(app.draft_text(&scope)),
-                false => app.waiting_draft(&scope),
-            };
-            let there = there.unwrap_or_default();
-            // (It may be on its way.)
-            let stored = self.store.get(&scope).map_or("", String::as_str);
-            let written = words_of(&there).any(|word| !stored.contains(word));
-            if open || written {
-                let twice = words_of(&there).chain(words_of(stored));
-                let twice = twice.filter(|word| {
-                    let gone = self.words[*word].1 != Fate::Written;
-                    in_file.contains(word) || newer && gone
-                });
-                self.loose.extend(twice.map(str::to_owned));
-            }
-        }
-    }
-
     fn editing(&self) -> bool {
         matches!(self.app.compose_mode, ComposeMode::Edit(_))
     }
 
-    /// A word into the composer: one that is no draft if an edit or a command is there.
+    /// A word into the composer: one that is no draft if an edit or a command is there, unless
+    /// it goes below the command.
     fn type_word(&mut self) {
         let Some(scope) = self.app.attach_scope() else {
             return;
@@ -716,42 +811,135 @@ impl World {
         self.perform(Action::Focus(Pane::Composer));
         let before = self.app.composer.text().to_owned();
         let text = before.as_str();
-        let elsewhere = self.editing() || is_slash_command(text);
+        let below = !text.is_empty() && self.dice.one_in(4) && !self.editing();
+        let elsewhere = self.editing() || is_slash_command(text) && !below;
         let n = self.words.len();
         let word = format!("{}{n}", if elsewhere { 'c' } else { 'w' });
-        if !text.is_empty() && !text.ends_with(char::is_whitespace) {
-            if !elsewhere && self.dice.one_in(4) {
-                self.perform(Action::Newline);
-                self.perform(Action::Newline);
-            } else {
-                self.type_text(" ");
-            }
+        if below {
+            self.perform(Action::Newline);
+            self.perform(Action::Newline);
+        } else if !text.is_empty() && !text.ends_with(char::is_whitespace) {
+            self.type_text(" ");
         }
         self.type_text(&word);
-        // (Where the app has just moved the keys, nothing is typed.)
-        let mut there = self.app.composer.text().split_whitespace();
-        let there = there.any(|there| there == word);
         if self.dice.one_in(3) {
             self.type_text(" ");
         }
-        self.steps.push(format!("  {word} there: {there}"));
-        if there && !elsewhere {
-            self.in_view.insert(word.clone());
-            self.words.insert(word, (scope, Fate::Written));
+        self.written(&scope, &before, &[word]);
+    }
+
+    /// Two paragraphs from the clipboard, or one.
+    fn paste(&mut self) {
+        let Some(scope) = self.app.attach_scope() else {
+            return;
+        };
+        self.perform(Action::Focus(Pane::Composer));
+        let before = self.app.composer.text().to_owned();
+        let n = self.words.len();
+        let below = self.dice.one_in(2);
+        let between = if below { "\n\n" } else { " " };
+        let elsewhere = self.editing() || is_slash_command(&before) && !below;
+        let kind = if elsewhere { 'c' } else { 'w' };
+        let words = [format!("{kind}{n}"), format!("{kind}{}", n + 1)];
+        if !before.is_empty() && !before.ends_with(char::is_whitespace) {
+            self.type_text(" ");
         }
-        // (A new line alone is something written, too.)
+        self.app.on_event(InputEvent::Paste(words.join(between)));
+        self.drain();
+        self.written(&scope, &before, &words);
+    }
+
+    /// `words` were written into the composer, where `before` was.
+    fn written(&mut self, scope: &Scope, before: &str, words: &[String]) {
+        for word in words {
+            // (Where the app has just moved the keys, nothing is typed.)
+            let mut there = self.app.composer.text().split_whitespace();
+            let there = there.any(|there| there == word);
+            self.steps.push(format!("  {word} there: {there}"));
+            if there && word.starts_with('w') {
+                self.in_view.insert(word.clone());
+                self.words
+                    .insert(word.clone(), (scope.clone(), Fate::Written));
+            }
+        }
         if self.app.composer.text() != before {
             self.see();
-            self.wrote_before_the_file();
+        }
+        self.part_of_a_command();
+    }
+
+    /// What is in the composer is no draft if it is a command now.
+    fn part_of_a_command(&mut self) {
+        if !self.editing() && is_slash_command(self.app.composer.text()) {
+            for word in words_of(self.app.composer.text()) {
+                self.words.get_mut(word).expect("a word").1 = Fate::Open;
+            }
         }
     }
 
-    /// The words in the composer, or waiting there for an `/upload`, that `what` takes away.
+    /// The last word is taken away again, or a command from its beginning: so much of it, or
+    /// it all, that it is none any more.
+    fn take_back(&mut self) {
+        if self.app.attach_scope().is_none() {
+            return;
+        }
+        self.perform(Action::Focus(Pane::Composer));
+        let text = self.app.composer.text().to_owned();
+        // (What came by itself in this moment is not meant.)
+        if !words_of(&text).all(|word| self.in_view.contains(word)) {
+            return;
+        }
+        let command = !self.editing() && starts_with_slash(&text);
+        let gone = if command && self.dice.one_in(2) {
+            for _ in text.chars() {
+                self.key(KeyCode::Left, KeyModifiers::NONE);
+            }
+            let front = text.split("\n\n").next().unwrap_or_default();
+            let front = match self.dice.below(3) {
+                0 => 1,
+                1 => front.len(),
+                _ => (front.len() + 2).min(text.len()),
+            };
+            for _ in 0..front {
+                self.key(KeyCode::Delete, KeyModifiers::NONE);
+            }
+            for _ in text.chars() {
+                self.key(KeyCode::Right, KeyModifiers::NONE);
+            }
+            text[..front].to_owned()
+        } else {
+            let left = text.trim_end();
+            let left = left.rfind(char::is_whitespace).map_or(0, |at| at + 1);
+            // Maybe with the line breaks before it.
+            let left = match self.dice.one_in(2) {
+                true => text[..left].trim_end().len(),
+                false => left,
+            };
+            for _ in text.chars() {
+                self.key(KeyCode::Right, KeyModifiers::NONE);
+            }
+            for _ in left..text.len() {
+                self.key(KeyCode::Backspace, KeyModifiers::NONE);
+            }
+            text[left..].to_owned()
+        };
+        self.steps.push(format!("  {gone:?} is taken away"));
+        let there: HashSet<&str> = words_of(self.app.composer.text()).collect();
+        let gone = words_of(&gone).filter(|word| !there.contains(word));
+        let gone: Vec<String> = gone.map(str::to_owned).collect();
+        self.given_up(&gone, Fate::Deleted);
+        self.part_of_a_command();
+    }
+
+    /// The words in the composer, or waiting there for a command, that `what` takes away.
     fn taken_by(&mut self, what: impl FnOnce(&mut Self)) -> Vec<String> {
         let there = |app: &App| {
-            let caption = app.attach_scope();
-            let caption = caption.map(|scope| app.attach.stashed(&scope).to_owned());
-            super::above(&caption.unwrap_or_default(), app.composer.text())
+            let waits = app.attach_scope().map_or_else(String::new, |scope| {
+                let aside = app.drafts.aside.get(&scope);
+                let aside = aside.map_or("", |aside| aside.text.as_str());
+                super::above(aside, app.attach.stashed(&scope))
+            });
+            super::above(&waits, app.composer.text())
         };
         let before = there(&self.app);
         what(self);
@@ -773,6 +961,7 @@ impl World {
         self.app.modal = None;
         if command {
             self.given_up(&taken, Fate::Open);
+            self.part_of_a_command();
         }
     }
 
@@ -783,17 +972,7 @@ impl World {
             }
             self.words.get_mut(word).expect("a word").1 = fate;
         }
-        self.more_in_the_file(words);
-    }
-
-    /// `words` are gone, but the drafts file, which was not read yet, has a text with them.
-    fn more_in_the_file(&mut self, words: &[String]) {
-        if !self.app.offline_drafts.is_file_applied_for(ME) {
-            let file = self.file.iter().flat_map(|file| &file.drafts);
-            let in_file: HashSet<&str> = file.flat_map(|draft| words_of(&draft.text)).collect();
-            let more = words.iter().filter(|word| in_file.contains(word.as_str()));
-            self.loose.extend(more.cloned());
-        }
+        self.one_of_two(words);
     }
 
     /// The open conversation has messages, one of them the user's.
@@ -858,7 +1037,6 @@ impl World {
         self.app.modal = None;
         self.steps.push(format!("  {word} in {}", ROOMS[at]));
         self.in_view.insert(word);
-        self.wrote_before_the_file();
         // An Enter within a second is still for the window.
         self.app.time_passes(Duration::from_secs(1));
     }
@@ -887,7 +1065,7 @@ impl World {
     }
 
     fn user(&mut self) {
-        let step = self.dice.below(22);
+        let step = self.dice.below(28);
         let said = match step {
             0..6 => "type a word",
             6..9 => "look",
@@ -899,10 +1077,14 @@ impl World {
             18 => "Esc",
             19 => "reply",
             20 => "a message begun in the New chat window",
+            21 | 22 => "Alt-A",
+            23 | 24 => "paste",
+            25 | 26 => "take the last word back, or the command",
             _ => "stored after a second",
         };
         self.steps.push(said.to_owned());
         let place = self.app.attach_scope();
+        let before = self.drafts();
         match step {
             0..6 => self.type_word(),
             6..9 => self.time_passes(),
@@ -923,12 +1105,8 @@ impl World {
                 let text = self.app.composer.text();
                 if self.app.attach_scope().is_some() && !self.editing() && !is_slash_command(text) {
                     // (The last one may also be what became of another command.)
-                    match self.dice.below(4) {
-                        0 => self.perform(Action::Attach),
-                        n => self
-                            .app
-                            .stash_draft_for_command(["/poll ", "/me ", "/upload "][n - 1]),
-                    }
+                    let command = ["/poll ", "/me ", "/upload "][self.dice.below(3)];
+                    self.app.stash_draft_for_command(command);
                     self.type_word();
                 }
             }
@@ -954,15 +1132,40 @@ impl World {
                 }
             }
             20 => self.begin_a_chat(),
+            21 | 22 => {
+                let edit = self.editing();
+                self.perform(Action::Attach);
+                if !edit && self.app.attach_scope().is_some() && self.dice.one_in(2) {
+                    self.type_word();
+                }
+            }
+            23 | 24 => self.paste(),
+            25 | 26 => self.take_back(),
             _ => {
                 self.app.save_idle_draft(Duration::ZERO);
                 self.drain();
             }
         }
+        // (Looking and going elsewhere change nothing, but let in what comes by itself.)
+        if !(6..9).contains(&step) && !(11..14).contains(&step) {
+            let after = self.drafts();
+            let changed = before.into_iter().zip(after).zip(Self::scopes());
+            let changed = changed.filter(|((before, after), _)| before != after);
+            self.changed.extend(changed.map(|(_, scope)| scope));
+        }
         if step != 20 && self.app.attach_scope() != place {
             // The user went there. (The chat opens by itself: what is in it is new to them.)
             self.see();
         }
+    }
+
+    /// The drafts of all conversations, as they would be stored.
+    fn drafts(&self) -> [Option<String>; 3] {
+        let open = self.app.attach_scope();
+        Self::scopes().map(|scope| match open.as_ref() == Some(&scope) {
+            true => Some(self.app.draft_text(&scope)),
+            false => self.app.waiting_draft(&scope),
+        })
     }
 
     // ----- the rest ----------------------------------------------------------------
@@ -972,7 +1175,7 @@ impl World {
         if self.session && self.dice.one_in(2) {
             self.user();
         } else {
-            let step = self.dice.below(40);
+            let step = self.dice.below(41);
             let said = match step {
                 0..12 => "the worker works",
                 12..24 => "the app hears",
@@ -985,6 +1188,7 @@ impl World {
                 35 => "the worker crashes",
                 36 | 37 => "the worker is back, or the user logged in again",
                 38 => "log in again",
+                39 => "log in again, on a new device",
                 _ => "quit and start",
             };
             self.steps.push(said.to_owned());
@@ -1033,9 +1237,9 @@ impl World {
                         self.log_in(false);
                     }
                 }
-                38 => {
+                38 | 39 => {
                     if self.up && self.session && self.app.worker_live() {
-                        self.must_log_in_again();
+                        self.must_log_in_again(step == 39);
                     }
                 }
                 _ => self.quit(false),
@@ -1170,12 +1374,16 @@ impl World {
         for (word, (home, fate)) in self.words.clone() {
             for (scope, text) in &found {
                 let times = words_of(text).filter(|there| **there == word).count();
-                let loose = self.loose.contains(&word);
-                let right = match fate {
-                    _ if *scope != home => times == 0,
-                    Fate::Written => times == 1 || loose && times > 1,
-                    Fate::Open => times <= 1 || loose,
-                    Fate::Sent | Fate::Deleted | Fate::Replaced => times == 0 || loose,
+                let least = usize::from(fate == Fate::Written);
+                let gone = matches!(fate, Fate::Sent | Fate::Deleted | Fate::Replaced);
+                let right = match times {
+                    0 => least == 0 || *scope != home,
+                    _ if *scope != home => false,
+                    1 => !gone || self.may_return.contains(&word),
+                    _ => {
+                        self.may_double.contains(&word)
+                            && (!gone || self.may_return.contains(&word))
+                    }
                 };
                 if !right {
                     let what = match times {
@@ -1197,7 +1405,8 @@ impl World {
         // (A command that is written beside a draft is not kept.)
         let again = self.found_at_a_calm_start();
         let words = |found: &[(Scope, String)]| -> Vec<Vec<String>> {
-            let each = found.iter().map(|(_, text)| words_of(text));
+            let written = |word: &&str| self.words[*word].1 == Fate::Written;
+            let each = found.iter().map(|(_, text)| words_of(text).filter(written));
             each.map(|words| words.map(str::to_owned).collect())
                 .collect()
         };
@@ -1280,12 +1489,14 @@ fn a_draft_survives_whatever_order_things_happen_in() {
 
 /// Orders that lost a word, doubled one or sent it unseen, at one time or another. (A change of
 /// what is done here makes other orders of the same numbers.)
-const FAILED_ONCE: [u64; 52] = [
-    296, 1_357, 1_439, 1_762, 2_367, 2_636, 3_168, 3_926, 5_078, 5_654, 6_240, 6_531, 6_913, 7_124,
-    8_316, 9_358, 10_098, 10_142, 11_242, 11_919, 12_117, 12_416, 12_648, 13_582, 13_786, 15_131,
-    15_753, 18_494, 19_163, 19_423, 19_574, 20_699, 21_279, 21_428, 21_711, 21_983, 22_045, 22_237,
-    24_234, 25_820, 29_379, 29_738, 1_003_206, 1_022_586, 1_030_079, 1_039_038, 1_048_515,
-    1_053_849, 5_030_057, 5_046_477, 7_021_170, 9_034_364,
+const FAILED_ONCE: [u64; 80] = [
+    4, 12, 35, 39, 51, 323, 702, 795, 821, 911, 1_506, 2_682, 2_888, 3_287, 3_475, 3_815, 4_071,
+    4_132, 4_182, 4_773, 5_225, 5_357, 5_424, 5_486, 5_645, 6_411, 6_574, 7_707, 8_159, 8_365,
+    8_431, 9_102, 9_225, 9_840, 10_137, 10_416, 10_484, 10_621, 10_844, 12_601, 12_605, 12_770,
+    13_334, 15_496, 16_660, 17_524, 17_587, 18_585, 19_586, 20_090, 20_106, 20_673, 20_818, 21_493,
+    24_003, 24_371, 25_078, 25_120, 25_781, 25_900, 26_536, 26_623, 26_866, 27_000, 27_028, 28_564,
+    29_339, 29_875, 32_550, 109_211, 111_685, 115_009, 128_410, 129_314, 201_779, 223_908, 427_306,
+    11_056_270, 11_057_084, 40_022_562,
 ];
 
 #[test]
