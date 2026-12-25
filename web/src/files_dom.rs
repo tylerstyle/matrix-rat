@@ -89,6 +89,9 @@ impl Files {
             dom::log_kind("files came while the app was busy");
             return;
         };
+        if !place.takes_files() {
+            return;
+        }
         self.pending.borrow_mut().push_back((place, batch));
         if self.reading.replace(true) {
             return;

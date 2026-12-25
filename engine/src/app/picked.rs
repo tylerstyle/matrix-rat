@@ -27,10 +27,10 @@ pub struct FilePlace {
 
 #[derive(Clone, PartialEq, Eq)]
 enum Place {
-    /// The picture for your avatar, in your profile.
-    OwnAvatar,
-    /// The picture for this room, in its picture view.
-    RoomAvatar(String),
+    /// The picture for your avatar, in your profile, as it was opened then (`modal_gen`).
+    OwnAvatar(u64),
+    /// The picture for this room, in its picture view, as it was opened then.
+    RoomAvatar(String, u64),
     /// The files waiting in the composer of this conversation, if one is open.
     Composer(Option<Scope>),
     /// Something without a field for files is open.
@@ -41,7 +41,12 @@ impl FilePlace {
     /// A field for one picture (your avatar, or a room's), which takes its bytes
     /// ([`Source::Bytes`]) rather than a file that stays with the browser.
     pub fn is_avatar(&self) -> bool {
-        matches!(self.place, Place::OwnAvatar | Place::RoomAvatar(_))
+        matches!(self.place, Place::OwnAvatar(_) | Place::RoomAvatar(..))
+    }
+
+    /// Whether files are taken there at all: if not, the shell need not read them.
+    pub fn takes_files(&self) -> bool {
+        self.place != Place::Nowhere
     }
 }
 
@@ -49,8 +54,8 @@ impl FilePlace {
 impl std::fmt::Debug for FilePlace {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self.place {
-            Place::OwnAvatar => "FilePlace(own avatar)",
-            Place::RoomAvatar(_) => "FilePlace(room avatar)",
+            Place::OwnAvatar(_) => "FilePlace(own avatar)",
+            Place::RoomAvatar(..) => "FilePlace(room avatar)",
             Place::Composer(_) => "FilePlace(composer)",
             Place::Nowhere => "FilePlace(nowhere)",
         })
@@ -75,12 +80,14 @@ impl App {
     /// cannot be seen.
     pub fn file_place(&self) -> FilePlace {
         let place = match &self.modal {
-            Some(Modal::OwnProfile(form)) if form.busy.is_none() => Place::OwnAvatar,
+            Some(Modal::OwnProfile(form)) if form.busy.is_none() => {
+                Place::OwnAvatar(self.modal_gen)
+            }
             Some(Modal::RoomInfo(info))
                 if info.busy.is_none()
                     && matches!(info.setting_view, Some(SettingSubview::Picture { .. })) =>
             {
-                Place::RoomAvatar(info.room_id.clone())
+                Place::RoomAvatar(info.room_id.clone(), self.modal_gen)
             }
             _ if self.composer_covered() => Place::Nowhere,
             _ => Place::Composer(self.attach_scope()),
@@ -113,8 +120,7 @@ impl App {
         self.dirty = true;
         // Files that go nowhere (or were for a login that is over) are not read, nor asked
         // about on disk.
-        if files.is_empty() || place.place == Place::Nowhere || place.session != self.attach.session
-        {
+        if files.is_empty() || !place.takes_files() || place.session != self.attach.session {
             return;
         }
         if place.is_avatar() && self.file_place() != *place {
@@ -129,8 +135,8 @@ impl App {
             self.read_picked(files)
         };
         match &place.place {
-            Place::OwnAvatar => self.own_avatar_picked(given, taken, refusal),
-            Place::RoomAvatar(_) => self.room_avatar_picked(given, taken, refusal),
+            Place::OwnAvatar(_) => self.own_avatar_picked(given, taken, refusal),
+            Place::RoomAvatar(..) => self.room_avatar_picked(given, taken, refusal),
             Place::Composer(scope) => self.attach_picked(scope.as_ref(), taken, refusal),
             Place::Nowhere => {}
         }
@@ -234,7 +240,7 @@ impl App {
         taken: Vec<Chosen>,
         refusal: Option<String>,
     ) {
-        let open = scope.is_none() || self.attach_scope().as_ref() == scope;
+        let open = scope.is_some() && self.attach_scope().as_ref() == scope;
         if open && !self.composer_covered() {
             self.cancel_pending_jump();
         }
@@ -249,11 +255,11 @@ impl App {
             self.show_toast("Open a room to attach files");
             return;
         };
-        if !open || self.composer_covered() {
-            self.attach_behind(scope, open, taken, refused);
+        if open && !self.can_attach() {
             return;
         }
-        if !self.can_attach() {
+        if !open || self.composer_covered() {
+            self.attach_behind(scope, open, taken, refused);
             return;
         }
         // Files answer an `/upload` command that was being typed (natively; the
@@ -375,6 +381,7 @@ mod tests {
 
     use super::*;
     use crate::action::Action;
+    use crate::app::ComposeMode;
     use crate::files::{BROWSER_SEND_LIMIT, LARGE_FILE};
     use crate::input::{
         InputEvent, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -1178,6 +1185,17 @@ mod tests {
         assert!(matches!(app.modal, Some(Modal::Palette(_))));
         app.modal = None;
         assert_eq!(names(&app).last(), Some(&"e.txt"));
+        // A message being edited takes no files, with the list open or not.
+        app.compose_mode = ComposeMode::Edit(0);
+        for covered in [false, true] {
+            app.help_open = covered;
+            app.toast = None;
+            app.on_files_for(&place, vec![bytes("f.txt", b"f")]);
+            assert_eq!(toast(&app), "Finish editing before attaching a file");
+        }
+        app.help_open = false;
+        app.compose_mode = ComposeMode::Normal;
+        assert_eq!(names(&app).last(), Some(&"e.txt"));
     }
 
     /// Chosen for a room, then a thread of it is opened, or the other way round.
@@ -1251,6 +1269,18 @@ mod tests {
         picture_view(&mut app).room_id = "!a".to_owned();
         app.on_files_for(&room, vec![bytes("room.png", &img)]);
         assert!(picked(&mut app).1);
+
+        // Closed and opened again, for the name this time: the picture was given up.
+        let profile = || Modal::OwnProfile(OwnProfilePopup::new(None, None));
+        app.open_modal(profile());
+        let first = app.file_place();
+        app.modal = None;
+        app.open_modal(profile());
+        let focus = own_profile(&mut app).focus;
+        app.on_files_for(&first, vec![bytes("me.png", &img)]);
+        let form = own_profile(&mut app);
+        assert!(form.avatar_file.is_none() && form.focus == focus);
+        assert_eq!(toast(&app), "Picture not used: choose it again");
 
         // Nothing of the room in the logs.
         for place in [&chat, &own, &room] {
