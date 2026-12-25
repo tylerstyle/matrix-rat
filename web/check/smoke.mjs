@@ -22520,6 +22520,12 @@ if (sessionUrl && part("phone-live")) {
           status: 401,
           after: "phone-live setup: three throwaway accounts and isolated rooms created",
         });
+        // The SDK then asks for new tokens, which Tuwunel refuses with a 403.
+        expectedFailures.push({
+          path: "/_matrix/client/v3/refresh",
+          status: 403,
+          after: "phone-live setup: three throwaway accounts and isolated rooms created",
+        });
         await r3Page.cmd("Fetch.continueRequest", { requestId: r3PausedId }).catch(() => {});
       }
       await r3Page.cmd("Fetch.disable").catch(() => {});
@@ -23538,7 +23544,9 @@ if (sessionUrl && part("phone-live")) {
         JSON.stringify(step9));
 
       // A message is being written, the last word still open in the keyboard, when another
-      // device logs this one out: the login form opens, and the field is another one.
+      // device logs this one out: the login form opens, and the field is another one. Where
+      // the server refuses new tokens with a 403, as Tuwunel does, the app cannot tell that
+      // from a login that only has to be confirmed: the form asks for the password.
       const ended = { room: await openRoomOn(dPage, R_CLOBBY) };
       ended.focused = await focusComposer(dPage, true);
       await insert(dPage, "meet me ");
@@ -23567,9 +23575,12 @@ if (sessionUrl && part("phone-live")) {
         word += "xw";
         await compose(word);
         await sleep(120);
-        ended.moved = (await dPage.text()).includes("Log in to Matrix");
+        const now = await dPage.text();
+        ended.asksAgain = now.includes("Re-authenticate session");
+        ended.moved = ended.asksAgain || now.includes("Log in to Matrix");
         await look(ended.moved ? "moved" : "typed");
       }
+      if (ended.asksAgain) expectedFailures.push({ path: "/_matrix/client/v3/refresh", status: 403, after: KEYS_CHECK });
       ended.removed = await removing;
       await look("removed");
       await compose(`${word}xw`);
@@ -23584,6 +23595,8 @@ if (sessionUrl && part("phone-live")) {
       await look("went on");
       ended.goesOn = (await fieldValues(dPage)).includes("z");
       ended.nothingLeft = !/meet me|xwxw/.test(`${await fieldValues(dPage)}|${await dPage.text()}`);
+      // The password's field shows dots, not what is in it: the one key, and no more.
+      if (ended.asksAgain) ended.dots = ((await dPage.text()).match(/Password +(•*)/)?.[1] ?? "").length;
       ended.sent = sentCount() - sentHere;
       if (!ended.nothingLeft) {
         const lines = (await dPage.text()).split("\n").filter((l) => /meet me|xwxw/.test(l)).map((l) => l.trim());
@@ -23591,7 +23604,7 @@ if (sessionUrl && part("phone-live")) {
       }
       ok("phone-live: a message does not go on in the login form that opens as the session ends, and the page's field holds nothing of it",
         ended.room && ended.focused && ended.written && phones.length === 1 && ended.removed && ended.moved &&
-        ended.goesOn && ended.nothingLeft && ended.sent === 0,
+        ended.goesOn && ended.nothingLeft && (!ended.asksAgain || ended.dots === 1) && ended.sent === 0,
         JSON.stringify(ended));
     } finally {
       await releaseKeys();
