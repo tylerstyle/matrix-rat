@@ -609,6 +609,14 @@ impl App {
 
     /// `r` or a click on "remind": the reminder form for that entry.
     pub(super) fn open_saved_form(&mut self, index: Option<usize>) {
+        // The form does not say which message it is for.
+        let counts = match index {
+            Some(_) => self.row_click_counts(index),
+            None => self.row_key_counts(),
+        };
+        if !counts {
+            return;
+        }
         let Some(item) = self.saved_at(index) else {
             return;
         };

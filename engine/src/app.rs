@@ -9285,11 +9285,7 @@ impl App {
                     Some(HitId::Menu(_)) => {}
                     Some(HitId::KeybindRow(index)) => self.click_keybind_row(index),
                     Some(HitId::KeybindBtn(button)) => self.click_keybind_button(button),
-                    Some(HitId::IgnoredRow(index)) => {
-                        if let Some(Modal::IgnoredUsers(popup)) = &mut self.modal {
-                            popup.point_at(index);
-                        }
-                    }
+                    Some(HitId::IgnoredRow(index)) => self.click_ignored_user(index),
                     Some(HitId::IgnoredUnignore(index)) => self.unignore_at(index),
                     Some(HitId::ReportIgnoreToggle) => {
                         if let Some(Modal::Report(form)) = &mut self.modal {

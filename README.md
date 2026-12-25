@@ -498,8 +498,9 @@ its entry, wherever that moves. When the entry itself goes, because someone took
 join, say, or because you just removed it, nothing is highlighted until you choose: `↓` goes to the
 entry that has come to its place, `↑` to the one above. So `Enter` or `Del`, pressed twice or a
 moment late, never acts on another one. For a moment after a change nothing else does either: a
-click is not taken where something else stood just before, nor a key where the same steps would have
-led to another entry in the list you saw. The status line then says that the list just changed.
+click is not taken where something else stood just before, nor a key right after such a click, nor
+one where the same steps would have led to another entry in the list you saw. The status line then
+says that the list just changed.
 
 **Inviting someone** (`/invite`, "Invite someone…" in Room info, or the command palette) says
 what they will be able to read of the past. In an encrypted room whose history is open to new

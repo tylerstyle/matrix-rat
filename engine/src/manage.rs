@@ -2398,9 +2398,6 @@ impl InfoPopup {
         let ids = RowId::all(before, details);
         let now = RowId::all(&self.rows(), details);
         self.selected = self.guard.changed(&ids, &now, self.selected);
-        if self.drawn.is_none() {
-            self.guard.loaded();
-        }
     }
 
     /// Locks the view until the answer `pending` is there.
@@ -3029,7 +3026,7 @@ impl InfoPopup {
         let before = RowId::all(&rows_before, details_before.as_ref());
         let now = RowId::all(&self.rows(), self.details.as_ref());
         self.selected = self.guard.changed(&before, &now, self.selected);
-        if details_before.is_none() || self.drawn.is_none() {
+        if details_before.is_none() {
             // They were loaded: what stood there before was no list of the room's yet.
             self.guard.loaded();
         }

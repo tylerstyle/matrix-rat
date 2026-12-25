@@ -9,29 +9,23 @@ use crate::saved::Stage;
 
 impl App {
     /// What guards the rows of the open list, and which of them the highlight is on.
-    fn guarded_list(&self) -> Option<(&RowGuard, usize)> {
-        if let Some(Modal::RoomInfo(info)) = &self.modal {
-            return match &info.setting_view {
+    fn guarded_list(&mut self) -> Option<(&mut RowGuard, usize)> {
+        match &mut self.modal {
+            Some(Modal::RoomInfo(info)) => match &info.setting_view {
                 Some(SettingSubview::Addresses { selected, .. }) => {
-                    Some((&info.address_guard, *selected))
+                    Some((&mut info.address_guard, *selected))
                 }
                 // It stands over the list, and its own rows stay what they are.
                 Some(_) => None,
-                None => Some((&info.guard, info.selected)),
-            };
+                None => Some((&mut info.guard, info.selected)),
+            },
+            Some(Modal::IgnoredUsers(popup)) => Some((&mut popup.guard, popup.selected)),
+            Some(Modal::Pinned(popup)) => Some((&mut popup.guard, popup.selected)),
+            Some(Modal::Saved(popup)) if matches!(popup.stage, Stage::List) => {
+                Some((&mut popup.guard, popup.selected))
+            }
+            _ => None,
         }
-        if let Some(Modal::IgnoredUsers(popup)) = &self.modal {
-            return Some((&popup.guard, popup.selected));
-        }
-        if let Some(Modal::Pinned(popup)) = &self.modal {
-            return Some((&popup.guard, popup.selected));
-        }
-        if let Some(Modal::Saved(popup)) = &self.modal
-            && matches!(popup.stage, Stage::List)
-        {
-            return Some((&popup.guard, popup.selected));
-        }
-        None
     }
 
     /// Whether a key may act at once on the highlighted entry of the open list. Where nobody
@@ -48,14 +42,15 @@ impl App {
         counts
     }
 
-    /// Whether a click may act at once on the entry at `row`, or on the highlighted one. The
-    /// user is told where not.
+    /// Whether a click may act at once on the entry at `row`, or on the highlighted one. Where
+    /// not, the user is told, and no key acts for a moment either.
     pub(super) fn row_click_counts(&mut self, row: Option<usize>) -> bool {
         let Some((guard, at)) = self.guarded_list() else {
             return true;
         };
         let counts = guard.click_counts(row.unwrap_or(at));
         if !counts {
+            guard.refused();
             self.show_toast(JUST_CHANGED);
         }
         counts
@@ -69,8 +64,15 @@ impl App {
             hit,
             None | Some(HitId::Backdrop | HitId::Overlay | HitId::PopupEscape | HitId::KeyBar(_))
         );
-        let unseen = in_list && self.guarded_list().is_some_and(|(guard, _)| guard.unseen());
+        if !in_list {
+            return false;
+        }
+        let Some((guard, _)) = self.guarded_list() else {
+            return false;
+        };
+        let unseen = guard.unseen();
         if unseen {
+            guard.refused();
             self.dirty = true;
             self.show_toast(JUST_CHANGED);
         }
@@ -119,6 +121,7 @@ mod tests {
     const CAROL: &str = "@carol:example.org";
     const DAVE: &str = "@dave:example.org";
     const ERIN: &str = "@erin:example.org";
+    const MS: std::time::Duration = std::time::Duration::from_millis(1);
     /// A screen of the usual size, and a phone's.
     const SIZES: [(u16, u16); 2] = [(80, 24), (41, 30)];
 
@@ -774,6 +777,106 @@ mod tests {
         assert!(sent.is_empty(), "{sent:?}");
     }
 
+    /// Carol is highlighted, and the user has clicked on Dave, who has gone.
+    #[test]
+    fn a_key_right_after_a_click_where_another_one_stood_lets_nobody_in() {
+        for size in SIZES {
+            for steps in [0, 1] {
+                let mut seat = Seat::take(size);
+                seat.open_info(asking(&[CAROL, DAVE, ERIN]), InfoRow::KnockRequest(0));
+                let dave = seat.spot(DAVE);
+                seat.details(asking(&[CAROL, ERIN]));
+                seat.look();
+                seat.clock.pass(GUARD / 2);
+                seat.click(dave);
+                assert_eq!(seat.info().current(), Some(InfoRow::KnockRequest(0)));
+                for _ in 0..steps {
+                    seat.press(KeyCode::Down);
+                }
+                seat.press(KeyCode::Enter);
+                // A moment after the click, not after the change.
+                seat.clock.pass(GUARD - MS);
+                seat.press(KeyCode::Enter);
+                assert!(seat.let_in().is_empty(), "{size:?}, {steps}");
+                seat.clock.pass(MS);
+                seat.press(KeyCode::Enter);
+                assert_eq!(seat.let_in(), [[CAROL, ERIN][steps]], "{size:?}, {steps}");
+            }
+        }
+    }
+
+    /// The same before the screen shows that he has.
+    #[test]
+    fn a_key_right_after_a_click_on_a_list_that_is_not_drawn_yet_lets_nobody_in() {
+        for size in SIZES {
+            for drawn in [false, true] {
+                let mut seat = Seat::take(size);
+                seat.open_info(asking(&[CAROL, DAVE, ERIN]), InfoRow::KnockRequest(0));
+                let dave = seat.spot(DAVE);
+                seat.details(asking(&[CAROL, ERIN]));
+                seat.click(dave);
+                seat.glance(drawn);
+                seat.press(KeyCode::Enter);
+                seat.look();
+                seat.clock.pass(GUARD - MS);
+                seat.press(KeyCode::Enter);
+                assert!(seat.let_in().is_empty(), "{size:?}, {drawn}");
+                seat.clock.pass(MS);
+                seat.press(KeyCode::Enter);
+                assert_eq!(seat.let_in(), [CAROL], "{size:?}, {drawn}");
+            }
+        }
+    }
+
+    /// The wheel says nothing about who is in the list.
+    #[test]
+    fn a_turn_of_the_wheel_does_not_let_in_who_has_just_come() {
+        for size in SIZES {
+            for drawn in [false, true] {
+                let mut seat = Seat::take(size);
+                seat.open_info(asking(&[CAROL, DAVE]), InfoRow::KnockRequest(0));
+                let dave = seat.spot(DAVE);
+                let turn = |seat: &mut Seat, kind| {
+                    seat.app.on_event(InputEvent::Mouse(MouseEvent {
+                        kind,
+                        column: dave.0,
+                        row: dave.1,
+                        modifiers: KeyModifiers::NONE,
+                    }));
+                };
+                turn(&mut seat, MouseEventKind::ScrollDown);
+                turn(&mut seat, MouseEventKind::ScrollUp);
+                seat.details(asking(&[CAROL, ERIN, DAVE]));
+                seat.glance(drawn);
+                seat.press(KeyCode::Down);
+                seat.press(KeyCode::Enter);
+                assert!(seat.let_in().is_empty(), "{size:?}, {drawn}");
+                // Nor is a click taken on the line where Dave was.
+                seat.press(KeyCode::Up);
+                assert_eq!(seat.spot(ERIN).1, dave.1, "{size:?}, {drawn}");
+                seat.click(dave);
+                let carol = Some(InfoRow::KnockRequest(0));
+                assert_eq!(seat.info().current(), carol, "{size:?}, {drawn}");
+            }
+        }
+    }
+
+    /// Whom the user points at then is the one they mean.
+    #[test]
+    fn a_click_that_is_taken_ends_the_wait_after_one_that_was_not() {
+        let mut seat = Seat::take(SIZES[0]);
+        seat.open_ignored(&[CAROL, DAVE, ERIN], 1);
+        let erin = seat.spot(ERIN);
+        seat.ignored(&[CAROL, DAVE]);
+        seat.click(erin);
+        let carol = seat.spot(CAROL);
+        seat.press(KeyCode::Delete);
+        assert!(seat.unignored().is_empty());
+        seat.click(carol);
+        seat.press(KeyCode::Delete);
+        assert_eq!(seat.unignored(), [CAROL]);
+    }
+
     /// One of the settings stands over the room info, and that changes below it.
     #[test]
     fn a_setting_that_covers_the_room_info_is_not_held_back_by_its_rows() {
@@ -1051,15 +1154,36 @@ mod tests {
         seat.ignored(&[DAVE, ERIN]);
         seat.click(button);
         seat.look();
-        // The first click highlights who is there now, and the second meets their button.
         seat.click(button);
         seat.look();
         seat.click(button);
         assert!(seat.unignored().is_empty());
-        seat.look();
         seat.clock.pass(GUARD);
+        // Now one highlights who is there, and the next meets their button.
+        seat.click(button);
+        seat.look();
+        assert!(seat.unignored().is_empty());
         seat.click(button);
         assert_eq!(seat.unignored(), [DAVE]);
+    }
+
+    /// The next key would act on the one that is highlighted.
+    #[test]
+    fn a_click_highlights_no_other_ignored_user_than_the_one_that_stood_there() {
+        for size in SIZES {
+            let mut seat = Seat::take(size);
+            seat.open_ignored(&[CAROL, DAVE, ERIN], 2);
+            let carol = seat.spot(CAROL);
+            seat.ignored(&[DAVE, ERIN]);
+            assert_eq!(seat.spot(DAVE), carol, "{size:?}");
+            seat.click(carol);
+            seat.press(KeyCode::Delete);
+            assert!(seat.unignored().is_empty(), "{size:?}");
+            seat.clock.pass(GUARD);
+            seat.click(carol);
+            seat.press(KeyCode::Delete);
+            assert_eq!(seat.unignored(), [DAVE], "{size:?}");
+        }
     }
 
     /// The window is as high as its list is long, so that somebody going from the end of it
@@ -1265,11 +1389,12 @@ mod tests {
             seat.click(button);
             seat.look();
             seat.click(button);
+            // The highlight has stayed with its message, which is not the one clicked on.
+            seat.press(KeyCode::Delete);
             assert!(seat.unpinned().is_empty(), "{size:?}");
-            // The highlight has stayed with its message.
+            seat.clock.pass(GUARD);
             seat.press(KeyCode::Delete);
             assert_eq!(seat.unpinned(), ["$c"], "{size:?}");
-            seat.clock.pass(GUARD);
             seat.click(button);
             assert_eq!(seat.unpinned(), ["$b"], "{size:?}");
         }
@@ -1409,6 +1534,39 @@ mod tests {
                 seat.click(last);
                 assert_eq!(seat.saved(), ids[..28], "{size:?}, drawn: {drawn}");
             }
+        }
+    }
+
+    /// The form does not say which message it is for.
+    #[test]
+    fn a_reminder_is_set_for_no_other_message_than_the_one_that_was_meant() {
+        for size in SIZES {
+            let mut seat = Seat::take(size);
+            seat.open_saved(&["$a", "$b", "$c"], 2);
+            let remind = seat.spots(" remind ")[0];
+            let remove = seat.spots(" remove ")[0];
+            let form = |seat: &Seat| match &seat.app.modal {
+                Some(Modal::Saved(popup)) => match &popup.stage {
+                    crate::saved::Stage::Remind(form) => Some(form.event_id.clone()),
+                    crate::saved::Stage::List => None,
+                },
+                _ => panic!("the saved messages are not open"),
+            };
+            seat.click(remove);
+            seat.look();
+            assert_eq!(seat.saved(), ["$b", "$c"], "{size:?}");
+            seat.click(remind);
+            assert_eq!(form(&seat), None, "{size:?}");
+            // Nor for the one that is highlighted instead.
+            seat.press(KeyCode::Char('r'));
+            assert_eq!(form(&seat), None, "{size:?}");
+            seat.clock.pass(GUARD);
+            seat.press(KeyCode::Char('r'));
+            assert_eq!(form(&seat).as_deref(), Some("$c"), "{size:?}");
+            seat.press(KeyCode::Esc);
+            seat.look();
+            seat.click(remind);
+            assert_eq!(form(&seat).as_deref(), Some("$b"), "{size:?}");
         }
     }
 

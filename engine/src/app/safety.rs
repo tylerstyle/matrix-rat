@@ -122,6 +122,15 @@ impl super::App {
         }
     }
 
+    /// A click on a user in the list highlights them, and the next key acts on them.
+    pub(super) fn click_ignored_user(&mut self, row: usize) {
+        if self.row_click_counts(Some(row))
+            && let Some(Modal::IgnoredUsers(popup)) = &mut self.modal
+        {
+            popup.point_at(row);
+        }
+    }
+
     pub(super) fn unignore_at(&mut self, row: usize) {
         if !self.row_click_counts(Some(row)) {
             return;

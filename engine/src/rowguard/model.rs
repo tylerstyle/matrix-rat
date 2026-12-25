@@ -5,7 +5,8 @@
 //! What they mean is worked out from what was on the screen, not from what the guard knows.
 //! Each drawing is kept with all that the user has done since. For [`GUARD`] after it was
 //! replaced they may still go by it, so what they did is played through again in the list of
-//! that drawing, from the row that was highlighted there.
+//! that drawing, from the row that was highlighted there. After a click that was not taken they
+//! mean whom they have clicked on, and no key may act on whoever is highlighted instead.
 
 use std::time::Duration;
 
@@ -219,12 +220,14 @@ struct Game {
     screens: Vec<Screen>,
     /// Something has come from outside since the last drawing.
     changed: bool,
+    /// When the last click was, if it was not taken.
+    in_vain: Option<Duration>,
     story: Vec<String>,
     /// What went wrong first.
     wrong: Option<&'static str>,
     /// How often a key was taken, and how often it was refused where that had to be; and the
-    /// same for a click.
-    taken: [usize; 4],
+    /// same for a click; and how often a key was refused only because a click had been.
+    taken: [usize; 5],
 }
 
 impl Game {
@@ -252,9 +255,10 @@ impl Game {
             scroll: 0,
             screens: Vec::new(),
             changed: false,
+            in_vain: None,
             story: Vec::new(),
             wrong: None,
-            taken: [0; 4],
+            taken: [0; 5],
         };
         game.draw();
         game
@@ -459,6 +463,9 @@ impl Game {
             let known = !self.changed && !screens.iter().any(own) && !screens.iter().any(away);
             self.taken[3] += usize::from(known);
             self.check(!known || another, "a click was refused for nothing");
+            self.guard.refused();
+            self.in_vain = Some(self.now);
+            self.tell(format!("clicked on {there} in vain"));
             return;
         }
         self.taken[2] += 1;
@@ -469,6 +476,7 @@ impl Game {
             self.mark = Mark::At(row);
             self.at = row;
             self.guard.chosen(row);
+            self.in_vain = None;
             self.did(Did::Clicked(there, line));
             self.tell(format!("clicked on {there}"));
         }
@@ -493,13 +501,20 @@ impl Game {
         let vague = screens.len() != meant.len() || meant.iter().any(|meant| meant.vague);
         let agreed = meant.iter().all(|meant| meant.entry == Some(entry));
         let known = !vague && screens.len() < MOST;
+        let elsewhere = self.in_vain.is_some_and(|at| self.now - at < GUARD);
         if counts {
             self.taken[0] += 1;
         } else {
             self.taken[1] += usize::from(known);
+            self.taken[4] += usize::from(known && agreed && elsewhere);
         }
         self.check(!counts || agreed, "a key acts on somebody else");
-        self.check(counts || !agreed || !known, "a key was refused for nothing");
+        self.check(
+            !counts || !elsewhere,
+            "a key acts after a click on another one",
+        );
+        let right = counts || !agreed || !known || elsewhere;
+        self.check(right, "a key was refused for nothing");
     }
 
     fn check(&mut self, right: bool, what: &'static str) {
@@ -509,7 +524,7 @@ impl Game {
     }
 
     /// What went wrong, and how it came to that; or else [`Self::taken`].
-    fn play(mut self) -> Result<[usize; 4], String> {
+    fn play(mut self) -> Result<[usize; 5], String> {
         for _ in 0..MOVES {
             match self.dice.below(16) {
                 0..4 => self.change(),
@@ -549,7 +564,7 @@ impl Game {
 
 /// Plays a game for each of the seeds. Of those that go wrong the first one is told.
 fn play_all(seeds: impl Iterator<Item = u64>) {
-    let mut taken = [0; 4];
+    let mut taken = [0; 5];
     let mut wrong = Vec::new();
     let mut games = 0;
     for seed in seeds {
@@ -567,7 +582,10 @@ fn play_all(seeds: impl Iterator<Item = u64>) {
         "{how_many} of {games} went wrong, seeds {seeds:?}: {first}"
     );
     // It says something only where each came often enough.
-    println!("{games} games; keys taken and refused, clicks taken and refused: {taken:?}");
+    println!(
+        "{games} games; keys taken and refused, clicks taken and refused, keys refused after a \
+         click: {taken:?}"
+    );
     assert!(taken.iter().all(|count| *count > games / 5), "{taken:?}");
 }
 
