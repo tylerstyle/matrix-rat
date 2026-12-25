@@ -400,13 +400,31 @@ impl OfflineDrafts {
     }
 
     /// The store of `owner` is gone with its session: what was thought to be in it is to be
-    /// kept like what never got there.
+    /// kept like what never got there, and there is nothing left in it to delete.
     fn store_is_gone(&mut self, owner: &str) {
         if let Some(bucket) = self.by_owner.get_mut(owner) {
             for (scope, draft) in std::mem::take(&mut bucket.resend_only) {
                 bucket.dirty.entry(scope).or_insert(draft);
             }
+            bucket.dirty.retain(|_, draft| !draft.text.is_empty());
         }
+        self.prune_owner(owner);
+        if self.is_file_applied_for(owner) {
+            let waits = self.file_waits.iter();
+            let deleted = waits.filter(|(_, draft)| draft.text.is_empty());
+            let deleted: Vec<Scope> = deleted.map(|(scope, _)| scope.clone()).collect();
+            for scope in &deleted {
+                self.no_wait_for(scope);
+            }
+        }
+    }
+
+    /// The draft of `scope` that is kept for the next worker of `owner`.
+    fn kept(&self, owner: Option<&str>, scope: &Scope) -> Option<&String> {
+        let bucket = self.by_owner.get(owner?)?;
+        let draft = bucket.dirty.get(scope);
+        let draft = draft.or_else(|| bucket.resend_only.get(scope));
+        draft.map(|draft| &draft.text)
     }
 
     fn remove_scope_for(&mut self, owner: Option<&str>, scope: &Scope) {
@@ -1562,21 +1580,7 @@ impl App {
         // (`draft_queued`), so that a failure, a crash or a kill meanwhile never loses
         // it, nor what is written meanwhile.
         let text = self.drafts.to_store(&scope, text);
-        let same = match self.drafts.stored.get(&scope) {
-            Some(stored) => *stored == text,
-            // Nothing is to go below the stored draft, which the user has not seen: it
-            // stays, whatever they typed and deleted. What was kept of that while the
-            // worker is down goes.
-            None if !self.drafts.told.contains(&scope) => text.is_empty(),
-            None => text.is_empty() && !unknown_differs && !self.drafts.touched,
-        };
-        // One the store refused is written again, whatever it is thought to hold. And what
-        // is kept for a worker is not left as it was before.
-        let owner = self.user_id.as_deref();
-        if same
-            && !self.drafts.unsaved.contains_key(&scope)
-            && !self.offline_drafts.dirty_contains(owner, &scope)
-        {
+        if !self.is_kept_otherwise(&scope, &text, unknown_differs) {
             return;
         }
         if !self.is_demo() && !self.worker_live() {
@@ -1589,6 +1593,24 @@ impl App {
         }
         self.drafts.unsaved.remove(&scope);
         self.hand_to_store(scope, text);
+    }
+
+    /// Whether the draft of `scope`, as it was last kept, is something else than `text`: for
+    /// the next worker, or else by the store, as far as that was told of it. `unknown_differs`
+    /// as in [`Self::write_draft`].
+    fn is_kept_otherwise(&self, scope: &Scope, text: &str, unknown_differs: bool) -> bool {
+        // One the store refused is written again, whatever that is thought to hold.
+        if self.drafts.unsaved.contains_key(scope) {
+            return true;
+        }
+        let kept = self.offline_drafts.kept(self.user_id.as_deref(), scope);
+        match kept.or_else(|| self.drafts.stored.get(scope)) {
+            Some(kept) => kept != text,
+            // Nothing is to go below the stored draft, which the user has not seen: it
+            // stays, whatever they typed and deleted.
+            None if !self.drafts.told.contains(scope) => !text.is_empty(),
+            None => !text.is_empty() || unknown_differs || self.drafts.touched,
+        }
     }
 
     /// Keeps `text`, the draft of `scope`, until there is a worker to take it.
@@ -1904,12 +1926,6 @@ impl App {
     /// still be in flight enter `dirty` (eligible for `pending-drafts.json` on quit);
     /// older session drafts stay in memory only for reconnect re-sync.
     pub(super) fn stash_sent_drafts_for_restart(&mut self) {
-        self.stash_sent_drafts(true);
-    }
-
-    /// `store_stays`: the next session has the store of this one. Otherwise an empty draft
-    /// has nothing to delete there.
-    fn stash_sent_drafts(&mut self, store_stays: bool) {
         if self.is_demo() || self.explicit_logout {
             return;
         }
@@ -1921,9 +1937,6 @@ impl App {
             .written_before_the_file(self.drafts.sent_by_us.keys());
         for (scope, sent_at) in std::mem::take(&mut self.drafts.sent_by_us) {
             if let Some(text) = self.drafts.stored.remove(&scope) {
-                if !store_stays && text.is_empty() {
-                    continue;
-                }
                 let draft = OfflineDraft {
                     text,
                     below_stored: !self.drafts.told.contains(&scope),
@@ -1957,34 +1970,22 @@ impl App {
         // the store has refused elsewhere.
         let mut kept_as_written = HashSet::new();
         for (scope, text) in self.refused_drafts() {
-            if self.draft_scope().as_ref() != Some(&scope) && (store_stays || !text.is_empty()) {
+            if self.draft_scope().as_ref() != Some(&scope) {
                 kept_as_written.insert(scope.clone());
                 self.record_offline(scope, text);
             }
         }
         if let Some(scope) = self.draft_scope() {
             let text = self.draft_text(&scope);
-            let same_as_stored = match self.drafts.stored.get(&scope) {
-                Some(stored) => *stored == text,
-                // Refused: it holds something else.
-                None if self.drafts.unsaved.contains_key(&scope) => false,
-                None if !self.drafts.told.contains(&scope) => text.is_empty(),
-                None => text.is_empty() && !self.drafts.touched,
-            };
-            if !same_as_stored && (store_stays || !text.is_empty()) {
+            if self.is_kept_otherwise(&scope, &text, false) {
                 kept_as_written.insert(scope.clone());
                 self.record_offline(scope, text);
-            } else if !same_as_stored {
-                // Emptied, and the store that had it is gone. So is what the file waits for.
-                self.drafts.stored.remove(&scope);
-                if self.offline_drafts.is_file_applied_for(&owner) {
-                    self.offline_drafts.no_wait_for(&scope);
-                }
             }
         }
-        self.stash_sent_drafts(store_stays);
+        self.stash_sent_drafts_for_restart();
         if !store_stays {
-            // The drafts it had are gone with it, but for those the app was told.
+            // The drafts it had are gone with it, but for those the app was told. (One that was
+            // deleted since is kept as that until all the others are.)
             for (scope, text) in std::mem::take(&mut self.drafts.stored) {
                 if !text.is_empty() {
                     let draft = OfflineDraft {
@@ -2002,11 +2003,7 @@ impl App {
         // it already, first and whole (`Drafts::to_store`), and is not given it twice; a
         // draft kept as written never holds it, even where it begins with the same words.
         for (scope, held) in self.drafts.take_sends_out() {
-            let bucket = self.offline_drafts.by_owner.get(&owner);
-            let existing = bucket
-                .and_then(|bucket| bucket.dirty.get(&scope))
-                .or_else(|| bucket.and_then(|bucket| bucket.resend_only.get(&scope)))
-                .map(|draft| &draft.text);
+            let existing = self.offline_drafts.kept(Some(&owner), &scope);
             let as_written = kept_as_written.contains(&scope);
             let merged = match existing {
                 Some(existing)
@@ -2604,10 +2601,7 @@ impl App {
             false => self.waiting_draft(&scope).unwrap_or_default(),
         };
         let kept = self.drafts.to_store(&scope, now.clone());
-        // (What was kept for a worker before this one was known is not the draft any more.)
-        let owner = self.user_id.as_deref();
-        let differs = self.drafts.stored.get(&scope) != Some(&kept)
-            || self.offline_drafts.dirty_contains(owner, &scope);
+        let differs = self.is_kept_otherwise(&scope, &kept, false);
         if open {
             self.drafts.seen = Some((scope, now));
             // Stored at the next pause.
