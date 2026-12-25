@@ -2686,7 +2686,8 @@ mod tests {
         app.save_idle_draft(Duration::ZERO);
         assert!(app.drafts_stored());
         // The draft waits while the edit is open, and stays the stored one.
-        app.perform(Action::EditLast);
+        app.timeline.selected = Some(1);
+        app.perform(Action::Edit);
         assert!(matches!(app.compose_mode, ComposeMode::Edit(_)));
         for text in ["hello", ""] {
             app.composer.set_text(text);

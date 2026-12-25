@@ -1021,10 +1021,11 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
     // A listener of its own, after the one above: between the two the worker has its turn,
     // and mostly begins the save of the draft that was asked for there, which may then finish.
     // Mostly, not always: while it waits for something else, the save comes after this and is
-    // refused in a page that goes into the back-forward cache. What was typed was stored
-    // before, as typing paused, at `beforeunload` or as the page was hidden, so that at most
-    // the last words are lost, where the browser said neither before it left the page. The
-    // page loads anew when it is shown again, in any case (`dom::reload_when_shown_again`).
+    // refused in a page that goes into the back-forward cache, or that has no Web Locks. What
+    // was typed was stored before, as typing paused, at `beforeunload` or as the page was
+    // hidden, so that at most the last words are lost, where the browser said neither before
+    // it left the page. The page loads anew when it is shown again, in any case
+    // (`dom::reload_when_shown_again`).
     on(&window, "pagehide", |event| {
         lock::on_pagehide(
             event
