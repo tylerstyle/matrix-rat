@@ -534,6 +534,32 @@ struct Unseen {
     reply: bool,
 }
 
+impl Unseen {
+    /// What is unseen in `scope` after `text` came above what was (`below`). `stored`: so many
+    /// bytes of it are the store's; `None` for a text of the user's own, which is unseen only
+    /// above something that is. A text that was there already was not `put_in` once more: what
+    /// was unseen still is, and no more than that.
+    fn with_above(
+        below: Option<Self>,
+        scope: &Scope,
+        text: &str,
+        put_in: bool,
+        stored: Option<usize>,
+    ) -> Option<Self> {
+        if !put_in || (stored.is_none() && below.is_none()) {
+            return below;
+        }
+        let (below, reply) = below.map(|it| (it.text, it.reply)).unwrap_or_default();
+        Some(Self {
+            scope: scope.clone(),
+            text: above(text, &below),
+            stored: stored.unwrap_or_default(),
+            shown: None,
+            reply,
+        })
+    }
+}
+
 /// What Enter does with a stored draft that has just come ([`App::hold_unseen_draft`]).
 pub(super) enum Hold {
     /// There is none: what is in the composer goes.
@@ -1149,18 +1175,11 @@ impl App {
             true => self.waits_behind(scope, &unseen.text),
             false => self.draft_text(scope).starts_with(&unseen.text),
         });
+        let before = self.draft_text(scope);
         self.put_back_open(scope, text, marks);
-        if new || below.is_some() {
-            let (below, reply) = below.map(|it| (it.text, it.reply)).unwrap_or_default();
-            self.drafts.unseen = Some(Unseen {
-                scope: scope.clone(),
-                text: above(text, &below),
-                stored: 0,
-                shown: None,
-                reply,
-            });
-            self.note_unseen_draft();
-        }
+        let put_in = self.draft_text(scope) != before;
+        self.drafts.unseen = Unseen::with_above(below, scope, text, put_in, new.then_some(0));
+        self.note_unseen_draft();
     }
 
     /// Before an input is dealt with: whether the user has seen by now the stored draft that
@@ -1218,17 +1237,13 @@ impl App {
     fn put_unseen_elsewhere(&mut self, scope: &Scope, text: &str, stored: Option<usize>) -> String {
         // (The conversation may have been left just now.)
         self.note_unseen_draft();
+        let before = self.waiting_draft(scope).unwrap_or_default();
         let now = self.put_back_waiting(scope.0.clone(), scope.1.clone(), text);
         let below = self.drafts.unseen_elsewhere.remove(scope);
-        if (stored.is_some() || below.is_some()) && self.waits_behind(scope, text) {
-            let (below, reply) = below.map(|it| (it.text, it.reply)).unwrap_or_default();
-            let unseen = Unseen {
-                scope: scope.clone(),
-                text: above(text, &below),
-                stored: stored.unwrap_or_default(),
-                shown: None,
-                reply,
-            };
+        let unseen = Unseen::with_above(below, scope, text, now != before, stored);
+        if let Some(unseen) = unseen
+            && self.waits_behind(scope, &unseen.text)
+        {
             self.drafts.unseen_elsewhere.insert(scope.clone(), unseen);
         }
         now
