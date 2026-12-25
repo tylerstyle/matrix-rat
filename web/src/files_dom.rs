@@ -38,6 +38,7 @@ pub(crate) struct Files {
     picking: RefCell<Option<FilePlace>>,
     pending: RefCell<VecDeque<(FilePlace, Vec<File>)>>,
     reading: Cell<bool>,
+    remaining: Cell<usize>,
 }
 
 impl Files {
@@ -51,7 +52,33 @@ impl Files {
             picking: RefCell::new(None),
             pending: RefCell::new(VecDeque::new()),
             reading: Cell::new(false),
+            remaining: Cell::new(0),
         })
+    }
+
+    fn add_remaining(&self, shell: &Rc<Shell>, count: usize) {
+        let next = self.remaining.get().saturating_add(count);
+        self.remaining.set(next);
+        if !shell.stopped() {
+            shell.run(Work::ReadingFiles(next));
+        }
+    }
+
+    fn sub_remaining(&self, shell: &Rc<Shell>, count: usize) {
+        let next = self.remaining.get().saturating_sub(count);
+        self.remaining.set(next);
+        if !shell.stopped() {
+            shell.run(Work::ReadingFiles(next));
+        }
+    }
+
+    fn clear_remaining(&self, shell: &Rc<Shell>) {
+        self.pending.borrow_mut().clear();
+        self.reading.set(false);
+        let prev = self.remaining.replace(0);
+        if prev != 0 && !shell.stopped() {
+            shell.run(Work::ReadingFiles(0));
+        }
     }
 
     pub(crate) fn picker(&self) -> &HtmlInputElement {
@@ -92,7 +119,9 @@ impl Files {
         if !place.takes_files() {
             return;
         }
+        let count = batch.len();
         self.pending.borrow_mut().push_back((place, batch));
+        self.add_remaining(shell, count);
         if self.reading.replace(true) {
             return;
         }
@@ -112,13 +141,16 @@ async fn drain_batches(weak: &Weak<Shell>) {
                 return;
             };
             if shell.stopped() {
-                shell.files().pending.borrow_mut().clear();
-                shell.files().reading.set(false);
+                shell.files().clear_remaining(&shell);
                 return;
             }
             let next = shell.files().pending.borrow_mut().pop_front();
             if next.is_none() {
                 shell.files().reading.set(false);
+                let prev = shell.files().remaining.replace(0);
+                if prev != 0 {
+                    shell.run(Work::ReadingFiles(0));
+                }
             }
             next
         };
@@ -133,8 +165,7 @@ async fn drain_batches(weak: &Weak<Shell>) {
             return;
         };
         if shell.stopped() {
-            shell.files().pending.borrow_mut().clear();
-            shell.files().reading.set(false);
+            shell.files().clear_remaining(&shell);
             return;
         }
         shell.run(Work::Files(place, picked));
@@ -182,7 +213,41 @@ async fn extract_image_small(file: &File, size: u64) -> (Option<BrowserThumbnail
 /// would push cumulative in-memory attachments past [`files::MAX_WHOLE_BATCH_BYTES`], is
 /// kept as `Source::Picked` and read in 2 MiB slices as it is sent. A single picture for an
 /// avatar field (`for_avatar`) is read whole.
+struct BatchRemainingGuard<'a> {
+    weak: &'a Weak<Shell>,
+    left: usize,
+}
+
+impl BatchRemainingGuard<'_> {
+    fn done_one(&mut self) {
+        if self.left == 0 {
+            return;
+        }
+        self.left -= 1;
+        if let Some(shell) = self.weak.upgrade() {
+            shell.files().sub_remaining(&shell, 1);
+        }
+    }
+}
+
+impl Drop for BatchRemainingGuard<'_> {
+    fn drop(&mut self) {
+        if self.left == 0 {
+            return;
+        }
+        let left = self.left;
+        self.left = 0;
+        if let Some(shell) = self.weak.upgrade() {
+            shell.files().sub_remaining(&shell, left);
+        }
+    }
+}
+
 async fn read_batch(weak: &Weak<Shell>, batch: Vec<File>, for_avatar: bool) -> Vec<Picked> {
+    let mut remaining = BatchRemainingGuard {
+        weak,
+        left: batch.len(),
+    };
     let Some(existing_bytes) = weak
         .upgrade()
         .filter(|shell| !shell.stopped())
@@ -221,6 +286,7 @@ async fn read_batch(weak: &Weak<Shell>, batch: Vec<File>, for_avatar: bool) -> V
                 if for_avatar && batch_len > 1 {
                     let held = PickedFile::new(file, name, mime, size, None, None);
                     picked.push(Picked::Read(Source::Picked(held)));
+                    remaining.done_one();
                     continue;
                 }
                 // Extract video poster or pre-read image thumbnail *before* calling
@@ -253,6 +319,7 @@ async fn read_batch(weak: &Weak<Shell>, batch: Vec<File>, for_avatar: bool) -> V
                 if !files::resync_and_take_whole(&mut budget, live_existing, size, for_avatar) {
                     let held = PickedFile::new(file, name, mime, size, video, small);
                     picked.push(Picked::Read(Source::Picked(held)));
+                    remaining.done_one();
                     continue;
                 }
                 match JsFuture::from(file.array_buffer()).await {
@@ -321,6 +388,7 @@ async fn read_batch(weak: &Weak<Shell>, batch: Vec<File>, for_avatar: bool) -> V
                 }
             }
         }
+        remaining.done_one();
     }
     picked
 }

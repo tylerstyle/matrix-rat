@@ -320,6 +320,8 @@ pub(crate) enum Work {
     Matrix(MatrixEvent),
     /// Files from the picker, a paste or a drop: `App::on_files_for`.
     Files(FilePlace, Vec<Picked>),
+    /// Count of queued and in-flight picked/pasted/dropped files being read.
+    ReadingFiles(usize),
     /// A link could not be opened: the app says so.
     OpenRefused,
     /// `OsRequest::ClearCrashNote` finished (`true` = removed from `localStorage`).
@@ -2338,6 +2340,7 @@ impl Shell {
                 }
                 Work::Matrix(event) => app.on_matrix(event),
                 Work::Files(place, files) => app.on_files_for(&place, files),
+                Work::ReadingFiles(count) => app.set_reading_files(count),
                 Work::OpenRefused => app.on_open_refused(),
                 Work::CrashNoteCleared(cleared) => app.finish_clear_crash_note(cleared),
                 Work::CopyFailed => app.on_copy_failed(),

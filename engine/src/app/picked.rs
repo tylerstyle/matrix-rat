@@ -5,6 +5,7 @@
 
 use super::attach::Scope;
 use super::{App, OsRequest};
+use crate::action::Pane;
 use crate::files::{Picked, Source};
 use crate::manage::SettingSubview;
 use crate::modal::Modal;
@@ -241,7 +242,8 @@ impl App {
         refusal: Option<String>,
     ) {
         let open = scope.is_some() && self.attach_scope().as_ref() == scope;
-        if open && !self.composer_covered() {
+        let in_sidebar = self.focus == Pane::Sidebar;
+        if open && !self.composer_covered() && !in_sidebar {
             self.cancel_pending_jump();
         }
         let refused = refusal.is_some();
@@ -258,7 +260,7 @@ impl App {
         if open && !self.can_attach() {
             return;
         }
-        if !open || self.composer_covered() {
+        if !open || self.composer_covered() || in_sidebar {
             self.attach_behind(scope, open, taken, refused);
             return;
         }
@@ -287,9 +289,15 @@ impl App {
         if taken == 0 {
             return;
         }
+        let sidebar_hides_composer = open
+            && self.focus == Pane::Sidebar
+            && !self.composer_covered()
+            && self.screen.width > 0
+            && self.screen.width < crate::ui::NARROW_WIDTH;
         if open {
             self.fs_queries.pending_send = None;
-        } else if taken == given && !refused {
+        }
+        if (!open || sidebar_hides_composer) && taken == given && !refused {
             self.show_toast(if taken == 1 {
                 "The file waits in the chat you left"
             } else {
@@ -1492,5 +1500,77 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn reading_files_indicator_shows_counts_narrows_and_clears() {
+        let (mut app, _receiver) = connected(Platform::Browser);
+        assert_eq!(app.reading_files(), 0);
+
+        app.set_reading_files(1);
+        assert_eq!(app.reading_files(), 1);
+        assert!(format!("{:?}", app.attach).contains("reading_files: 1"));
+        let wide_one = screen(&mut app, 100, 30);
+        assert!(wide_one.contains("Reading file…"), "{wide_one}");
+
+        app.set_reading_files(2);
+        let wide_two = screen(&mut app, 100, 30);
+        assert!(wide_two.contains("Reading 2 files…"), "{wide_two}");
+
+        app.key_bar = true;
+        let narrow = screen(&mut app, 41, 23);
+        assert!(narrow.contains("Reading…"), "{narrow}");
+        assert!(!narrow.contains("Reading 2 files…"), "{narrow}");
+
+        app.attach.clear();
+        assert_eq!(app.reading_files(), 0);
+        assert!(format!("{:?}", app.attach).contains("reading_files: 0"));
+        let cleared = screen(&mut app, 100, 30);
+        assert!(!cleared.contains("Reading"), "{cleared}");
+    }
+
+    #[test]
+    fn late_files_keep_sidebar_focus_and_toast_only_when_composer_is_hidden() {
+        // 1. Phone width (41x23): focus stays in Sidebar and toast tells the user it waits.
+        let (mut app, _receiver) = connected(Platform::Browser);
+        app.key_bar = true;
+        let _ = screen(&mut app, 41, 23);
+        let place = app.file_place();
+        app.set_focus(Pane::Sidebar);
+        app.on_files_for(&place, vec![bytes("photo.png", &png(8, 8))]);
+        assert_eq!(app.focus, Pane::Sidebar);
+        assert_eq!(names(&app), ["photo.png"]);
+        assert_eq!(toast(&app), "The file waits in the chat you left");
+
+        app.toast = None;
+        app.on_files_for(&place, vec![bytes("one.txt", b"1"), bytes("two.txt", b"2")]);
+        assert_eq!(app.focus, Pane::Sidebar);
+        assert_eq!(names(&app), ["photo.png", "one.txt", "two.txt"]);
+        assert_eq!(toast(&app), "The files wait in the chat you left");
+
+        // 2. Desktop width (100x30): focus stays in Sidebar quietly (composer is visible).
+        let (mut app, _receiver) = connected(Platform::Browser);
+        let _ = screen(&mut app, 100, 30);
+        let place = app.file_place();
+        app.set_focus(Pane::Sidebar);
+        app.on_files_for(&place, vec![bytes("note.txt", b"hello")]);
+        assert_eq!(app.focus, Pane::Sidebar);
+        assert_eq!(names(&app), ["note.txt"]);
+        assert_eq!(toast(&app), "");
+
+        // 3. Edit mode is still rejected even when focus is in Sidebar.
+        app.compose_mode = ComposeMode::Edit(0);
+        app.on_files_for(&place, vec![bytes("blocked.txt", b"nope")]);
+        assert_eq!(toast(&app), "Finish editing before attaching a file");
+        assert_eq!(names(&app), ["note.txt"]);
+
+        // 4. Staying in Timeline still attaches and focuses Composer as before.
+        let (mut app, _receiver) = connected(Platform::Browser);
+        let _ = screen(&mut app, 100, 30);
+        let place = app.file_place();
+        app.set_focus(Pane::Timeline);
+        app.on_files_for(&place, vec![bytes("pic.png", &png(8, 8))]);
+        assert_eq!(app.focus, Pane::Composer);
+        assert_eq!(names(&app), ["pic.png"]);
     }
 }
