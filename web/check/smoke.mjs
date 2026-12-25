@@ -25452,8 +25452,15 @@ if (sessionUrl && part("phone-live")) {
     // Encryption (R8 #2): warning stays whole at upright 390x844 and short 390x240.
     let encOk = false;
     let encDiag = {};
+    const joinBefore = await findCenter(aPage, "  Who can join");
     if (await tapText(aPage, "  Encryption")) {
       const encOpen = await aPage.waitText("Turn encryption ON", 6000);
+      // An update comes under it that moves no row, and the phone is turned: a tap on a row
+      // counts at once after that, though the rows are on other lines than before.
+      const guests = await cs("PUT",
+        `/_matrix/client/v3/rooms/${encodeURIComponent(alphaId)}/state/m.room.guest_access/`,
+        aTmp.access_token, { guest_access: "forbidden" });
+      await sleep(1500);
       const flatOf = (t) => t.replace(/[│╭╮╰╯─]/g, " ").replace(/\s+/g, " ");
       const encUpFlat = flatOf(await aPage.text());
       const upWhole = encUpFlat.includes("Turning on encryption cannot be undone.");
@@ -25462,16 +25469,28 @@ if (sessionUrl && part("phone-live")) {
       const shortWhole = encShortFlat.includes("This cannot be undone.") ||
         encShortFlat.includes("Turning on encryption cannot be undone.");
       await setPhoneMetrics(aPage, 390, 844);
-      encOk = encOpen && upWhole && shortWhole;
-      encDiag = { encOpen, upWhole, shortWhole };
+      encOk = encOpen && upWhole && shortWhole && guests.ok;
+      encDiag = { encOpen, upWhole, shortWhole, guests: guests.status };
       await aPage.key("Escape", "Escape", 27);
       await aPage.waitText("Room settings", 6000);
     }
 
     // Who can join (short sideways 844x260): open from Room settings, rotate, verify selected choice stays visible.
     let joinRuleOk = false;
-    if (await tapText(aPage, "  Who can join")) {
-      const openedJoin = await aPage.waitText("▸ ", 6000);
+    // How far the row has moved, and whether the tap was refused if it opens nothing.
+    let joinDiag = {};
+    const joinAt = await tapText(aPage, "  Who can join");
+    if (joinAt) {
+      let refused = false;
+      let below = "";
+      const openedJoin = await aPage.waitFor((t) => {
+        refused ||= t.includes("The list just changed");
+        below ||= t.split("\n").slice(-8).join("\n");
+        return t.includes("▸ ");
+      }, "the choices of who can join", 6000);
+      if (!openedJoin) info(`[phone-a] the end of the screen after the tap:\n${below}`);
+      const movedPx = joinBefore && Math.round(joinAt[1] - joinBefore[1]);
+      joinDiag = { openedJoin, movedPx, refused };
       await setPhoneMetrics(aPage, 844, 260);
       await sleep(200);
       joinRuleOk = openedJoin && await aPage.waitText("▸ ", 6000);
@@ -25483,7 +25502,7 @@ if (sessionUrl && part("phone-live")) {
     await setPhoneMetrics(aPage, 390, 844);
     ok("phone-live R8: Addresses Delete stays fixed with whole confirm & top buttons, Encryption warning stays whole, Who can join keeps selected choice at 844x260",
       infoOpened && hasSettingsToggle && addrOk && encOk && joinRuleOk,
-      JSON.stringify({ infoOpened, hasSettingsToggle, addrDiag, encDiag, joinRuleOk }));
+      JSON.stringify({ infoOpened, hasSettingsToggle, addrDiag, encDiag, joinRuleOk, joinDiag }));
 
     // --- 8. R7 + F14 + R2 (verify): First-contact verification with phone as receiver ---
     info("phone-live: step 8 (R7/F14/R2 verify)");
