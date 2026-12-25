@@ -570,8 +570,9 @@ pub(crate) fn hide_overlay() {
     show_bar(false);
 }
 
-/// A page shown again from the back-forward cache (`pageshow`, persisted) loads anew, and
-/// writes nothing until then.
+/// A page shown again from the back-forward cache (`pageshow`, persisted) loads anew without
+/// asking whether to leave, and writes nothing until then: it could not go on if the user
+/// said no.
 pub(crate) fn reload_when_shown_again() {
     let Some(window) = window() else {
         return;
@@ -581,6 +582,7 @@ pub(crate) fn reload_when_shown_again() {
             .dyn_ref::<PageTransitionEvent>()
             .is_some_and(PageTransitionEvent::persisted)
         {
+            mark_clean_stopped();
             shut_db_gate_for_good();
             reload();
         }
