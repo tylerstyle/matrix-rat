@@ -500,7 +500,7 @@ fn one_field(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) 
     let note_rows = u16::try_from(note_lines.len()).unwrap_or(u16::MAX);
     // What was written while the chat was being made, and it was not: it goes along with the
     // next try. (Never in an invitation: the row is that of its switch.)
-    let kept = form.stage == Stage::Direct && !form.message.is_empty();
+    let kept = form.stage == Stage::Direct && form.message_written();
     let switch_row = switch_row + u16::from(kept);
     // Two rows from the start: the popup does not jump when the switch comes.
     let past_rows = if kept {

@@ -181,6 +181,14 @@ mod tests {
         app.on_event(InputEvent::Key(KeyEvent::new(code, KeyModifiers::NONE)));
     }
 
+    /// The key is held down, and comes once more.
+    fn held(app: &mut App, code: KeyCode) {
+        app.on_event(InputEvent::Key(KeyEvent {
+            kind: KeyEventKind::Repeat,
+            ..KeyEvent::new(code, KeyModifiers::NONE)
+        }));
+    }
+
     fn type_in(app: &mut App, text: &str) {
         for c in text.chars() {
             press(app, KeyCode::Char(c));
@@ -333,9 +341,11 @@ mod tests {
     #[test]
     fn whatever_else_is_done_takes_the_question_back() {
         type Does = fn(&mut App);
-        let does: [(&str, Does); 5] = [
+        let does: [(&str, Does); 7] = [
             ("a letter", |app| type_in(app, "!")),
+            ("a letter held down", |app| held(app, KeyCode::Char('!'))),
             ("a key", |app| press(app, KeyCode::Left)),
+            ("a key held down", |app| held(app, KeyCode::Left)),
             ("a paste", |app| app.on_event(InputEvent::Paste("!".into()))),
             ("the page's field", |app| {
                 app.on_event(InputEvent::Edit {
@@ -375,15 +385,51 @@ mod tests {
         let (mut app, _commands) = begun("see you");
         press(&mut app, KeyCode::Esc);
         for _ in 0..5 {
-            app.on_event(InputEvent::Key(KeyEvent {
-                kind: KeyEventKind::Repeat,
-                ..KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)
-            }));
+            held(&mut app, KeyCode::Esc);
             assert_eq!(message(&app), "see you");
             assert!(app.asks_to_drop());
         }
         press(&mut app, KeyCode::Esc);
         assert!(app.modal.is_none());
+    }
+
+    /// The first Esc was for the window as it was while it waited. Once nothing is waited for
+    /// any more, whatever ended that, the next one asks anew.
+    #[test]
+    fn an_esc_from_before_the_wait_ended_drops_nothing_after_it() {
+        type Ends = fn(&mut App);
+        let ends: [(&str, Ends); 3] = [
+            ("the server refused", |app| {
+                app.on_matrix(MatrixEvent::Manage(ManageEvent::Opened {
+                    request: app.manage.requests_for_test(),
+                    result: Err("Could not start the chat: not now".into()),
+                }));
+            }),
+            ("the chat was not listed in time", |app| {
+                let Some(Modal::New(popup)) = &mut app.modal else {
+                    panic!("the window is gone");
+                };
+                let ago = crate::app::rooms::OPEN_WITHIN + std::time::Duration::from_secs(1);
+                let since = Instant::now().checked_sub(ago).unwrap();
+                popup.made = Some(("!bob:example.org".into(), since));
+                app.on_tick();
+            }),
+            ("the connection failed", |app| {
+                app.on_matrix(MatrixEvent::WorkerCrashed);
+            }),
+        ];
+        for (what, end) in ends {
+            let (mut app, _commands) = begun("see you");
+            press(&mut app, KeyCode::Esc);
+            assert!(app.asks_to_drop(), "{what}");
+            end(&mut app);
+            assert!(!window(&app).takes_message(), "{what}");
+            assert!(!app.asks_to_drop(), "{what}");
+            app.after_a_pause();
+            press(&mut app, KeyCode::Esc);
+            assert_eq!(message(&app), "see you", "{what}");
+            assert!(app.asks_to_drop(), "{what}");
+        }
     }
 
     /// Nobody misses blanks: the window closes at once, and nothing holds the page or the app.
@@ -398,6 +444,11 @@ mod tests {
             let (mut app, _commands) = begun(text);
             app.perform(Action::Quit);
             assert!(app.should_quit(), "{text:?}");
+            // Nor do they wait for the next try: no line of the window shows them.
+            let (mut app, _commands) = refused(text);
+            assert_eq!(message(&app), "", "{text:?}");
+            let (mut other, _commands) = refused("");
+            assert_eq!(drawn(&mut app), drawn(&mut other), "{text:?}");
         }
     }
 

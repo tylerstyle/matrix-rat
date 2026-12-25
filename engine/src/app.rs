@@ -8288,8 +8288,11 @@ impl App {
         }
         let before = self.keys_place();
         // (Esc held down asks nothing and answers nothing: `on_modal_key`.)
-        let held = matches!(&event, InputEvent::Key(key) if key.kind == KeyEventKind::Repeat);
-        let asked = !held && self.asks_to_drop();
+        let esc_held = matches!(
+            &event,
+            InputEvent::Key(key) if key.kind == KeyEventKind::Repeat && key.code == KeyCode::Esc
+        );
+        let asked = !esc_held && self.asks_to_drop();
         self.show_open_field(&event);
         self.typing_from = Some(self.composer_mark());
         self.first_room_used(&event);

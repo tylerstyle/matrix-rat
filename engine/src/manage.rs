@@ -845,11 +845,16 @@ impl NewPopup {
     }
 
     /// Nothing is waited for any more, and nothing came of it: the form is as it was before,
-    /// and what was typed meanwhile stays for the next try.
+    /// and what was typed meanwhile stays for the next try (blanks are nothing to keep). An
+    /// Esc from before says nothing about the form that is there now.
     pub fn stop_waiting(&mut self) {
         self.busy = None;
         self.request = None;
         self.made = None;
+        self.drop_asked = false;
+        if !self.message_written() {
+            self.message.clear();
+        }
     }
 
     /// The text being typed into, if the cursor is in a text field.
