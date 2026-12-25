@@ -33,6 +33,7 @@ mod invite;
 #[cfg(not(target_family = "wasm"))]
 mod keyring;
 mod keywords;
+mod latest;
 mod left;
 mod manage;
 mod media;
@@ -4061,6 +4062,9 @@ impl Worker {
         // What a command started and left running here (a recovery, a report): it
         // holds the client, so it ends with the session.
         let mut session_tasks = rt::JoinSet::new();
+        if caught_up_at_start {
+            session_tasks.spawn(latest::make_up(client.clone()));
+        }
         // Once a session: whether this device is signed ([`recovery::sign_after_start`]), and
         // in the browser the old logins (`auth::old_logins`).
         let mut looked_at_signature = false;
@@ -4506,6 +4510,7 @@ impl Worker {
                             verifier.caught_up();
                             history.caught_up();
                             calls.set_caught_up();
+                            session_tasks.spawn(latest::make_up(client.clone()));
                             send_what_waited(client).await;
                             self.emit(MatrixEvent::CaughtUp);
                         }
@@ -14603,5 +14608,152 @@ mod tests {
             "the room list kept {} wakers after {BATCHES} batches, {settled} after its first",
             entries.kept()
         );
+    }
+
+    /// The order of the room list in a second session with a kept store, after a message
+    /// came for the room at the bottom, its latest message shown or not (`previews`; in
+    /// the first session they are on): the ids, top first.
+    async fn order_after_a_message(previews: bool) -> Vec<String> {
+        use super::spaces::fake;
+        use serde_json::{Value, json};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let said = |id: &str, at: u64, body: &str| {
+            json!({
+                "type": "m.room.message",
+                "event_id": id,
+                "sender": "@bob:localhost",
+                "origin_server_ts": at,
+                "content": { "msgtype": "m.text", "body": body },
+            })
+        };
+        // `stamp` is the room's place in the server's order.
+        let room = |name: &str, stamp: u64, message: Value| {
+            json!({
+                "name": name,
+                "initial": true,
+                "bump_stamp": stamp,
+                "required_state": [
+                    fake::state("m.room.create", "", json!({ "creator": fake::ME })),
+                    fake::state("m.room.member", fake::ME, json!({ "membership": "join" })),
+                ],
+                "timeline": [message],
+            })
+        };
+        let news = Arc::new(AtomicBool::new(false));
+        let sync = fake::syncing({
+            let news = news.clone();
+            move |answer| match answer {
+                0 => Some(json!({
+                    "!top:localhost": room("Top", 200, said("$top", 2_000, "later")),
+                    "!low:localhost": room("Low", 100, said("$low", 1_000, "long ago")),
+                })),
+                1 if news.load(Ordering::SeqCst) => Some(json!({ "!low:localhost": {
+                    "bump_stamp": 300,
+                    "timeline": [said("$news", 3_000, "news")],
+                } })),
+                _ => None,
+            }
+        });
+        let server = fake::Server::answering(json!({}), Box::new(sync)).await;
+        let root = std::env::temp_dir().join(format!(
+            "matrix-rat-order-{previews}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = Paths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            log_dir: root.join("log"),
+            runtime_dir: root.join("run"),
+            profile: "order".into(),
+        };
+        paths.create_dirs().unwrap();
+        // Reads on until the list is as `wanted`, for some seconds; answers with the last.
+        async fn list_until(
+            events: &mut MatrixEventRx,
+            wanted: impl Fn(&[RoomSummary]) -> bool,
+        ) -> Vec<RoomSummary> {
+            let mut last = Vec::new();
+            let _ = tokio::time::timeout(Duration::from_secs(8), async {
+                while !wanted(&last) {
+                    match events.recv().await.expect("worker stopped") {
+                        MatrixEvent::LoginFailed(e) | MatrixEvent::Error(e) => panic!("{e}"),
+                        MatrixEvent::Rooms(rooms) => last = rooms,
+                        _ => {}
+                    }
+                }
+            })
+            .await;
+            last
+        }
+        async fn logged_in(events: &mut MatrixEventRx) {
+            let there = async {
+                while !matches!(
+                    events.recv().await.expect("worker stopped"),
+                    MatrixEvent::LoggedIn { .. }
+                ) {}
+            };
+            let there = tokio::time::timeout(Duration::from_secs(15), there).await;
+            there.expect("logged in");
+        }
+        let ids = |rooms: &[RoomSummary]| -> Vec<String> {
+            rooms.iter().map(|room| room.id.clone()).collect()
+        };
+
+        // The first session, with previews: each room gets its latest message.
+        let (handle, mut events) =
+            spawn_with(paths.clone(), WorkerOptions::agent(SecretStoreMode::File));
+        handle.send(MatrixCmd::LoginPassword {
+            homeserver: server.url.clone(),
+            username: "alice".into(),
+            password: String::from("pw").into(),
+        });
+        logged_in(&mut events).await;
+        handle.send(MatrixCmd::Previews(true));
+        let first = list_until(&mut events, |rooms| {
+            rooms.len() == 2 && rooms.iter().all(|room| room.preview.is_some())
+        })
+        .await;
+        assert!(first.iter().all(|room| room.preview.is_some()));
+        assert_eq!(ids(&first), ["!top:localhost", "!low:localhost"]);
+        handle.send(MatrixCmd::Shutdown);
+        while events.recv().await.is_some() {}
+
+        // The second one: the message has come meanwhile.
+        news.store(true, Ordering::SeqCst);
+        let (handle, mut events) =
+            spawn_with(paths.clone(), WorkerOptions::agent(SecretStoreMode::File));
+        logged_in(&mut events).await;
+        handle.send(MatrixCmd::Previews(previews));
+        let last = list_until(&mut events, |rooms| {
+            rooms
+                .first()
+                .is_some_and(|room| room.id == "!low:localhost")
+        })
+        .await;
+        handle.send(MatrixCmd::Shutdown);
+        while events.recv().await.is_some() {}
+        let _ = std::fs::remove_dir_all(&root);
+        let shown = last.iter().any(|room| room.preview.is_some());
+        assert!(previews || !shown, "no line is made while they are off");
+        ids(&last)
+    }
+
+    /// The SDK sorts the room list by the time of each room's latest message. It keeps that
+    /// time with the room, and goes on with it only for rooms that are followed. Without
+    /// previews nobody here asks for that: the SDK's sync does, for each room it brings news
+    /// of. Should it stop to, the room would keep its old place, with a time from when the
+    /// previews were on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_room_with_a_new_message_moves_up_with_previews_and_without_them() {
+        for previews in [true, false] {
+            assert_eq!(
+                order_after_a_message(previews).await,
+                ["!low:localhost", "!top:localhost"],
+                "previews: {previews}"
+            );
+        }
     }
 }
