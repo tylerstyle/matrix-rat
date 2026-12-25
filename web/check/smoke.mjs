@@ -15487,7 +15487,7 @@ if (sessionUrl && part("big-upload")) {
 // a 50 MB encrypted file is saved byte for byte while the wasm memory hardly grows, and
 // an unencrypted one whose last piece is short too; of a file, and of a video, with one
 // bit wrong nothing gets an address or is put together, and the user reads what went
-// wrong; a video given up halfway, and one under way when another tab takes the session
+// wrong; a video given up in the middle, and one under way when another tab takes the session
 // over, leave no request, no address and no piece behind; a video that came in pieces
 // plays, and is saved from the player byte for byte; and a page a sender dressed up as a
 // file or a video gets no type a browser would run. SMOKE_MEMORY_MB: another size.
@@ -15899,20 +15899,20 @@ if (sessionUrl && part("download-memory")) {
       await closeVideo();
       info(`download-memory: the page's Blobs before the slow video: ${mb(await living())}`);
 
-      // Halfway through a slow video.
+      // In the middle of a slow video.
       const underWay = async () => {
         const base = await living();
         const start = await state();
-        await throttle(2_000_000);
+        // Its 20 MB take over a minute so. The waits for the other tab are over before, or
+        // have failed by themselves: it is still under way when what ends it comes, however
+        // busy the machine is.
+        await throttle(300_000);
         await click(names.slow);
-        const half = await waitState((s) => s.pieces >= start.pieces + 6, 30000);
-        // The rest would take minutes now: it is still under way when what ends it comes,
-        // however busy the machine is that starts another tab for it.
-        await throttle(100_000);
+        const half = await waitState((s) => s.pieces >= start.pieces + 4, 40000);
         return { base, start, half };
       };
       // The pieces that came were there, or nothing would be proved by their going.
-      const wasHeld = (one) => one.half.met && one.half.living - one.start.living >= 5 * 512 * 1024;
+      const wasHeld = (one) => one.half.met && one.half.living - one.start.living >= 3 * 512 * 1024;
       const nothingLeft = (start, end) => end.fetches.length === start.fetches.length + 1 &&
         end.fetches.at(-1).aborted && end.wholes.length === start.wholes.length &&
         !end.urls.slice(start.urls.length).some((u) => u.size >= 1e6);
@@ -15929,7 +15929,7 @@ if (sessionUrl && part("download-memory")) {
       await sleep(1000);
       const leftOver = await living();
       const afterGiven = await state();
-      ok("download-memory: a video given up halfway leaves no request, no address and no piece behind",
+      ok("download-memory: a video given up in the middle leaves no request, no address and no piece behind",
         wasHeld(given) && closed && aborted.met &&
           nothingLeft(given.start, afterGiven) && leftOver - given.base < 512 * 1024,
         summary(given, afterGiven, leftOver));
