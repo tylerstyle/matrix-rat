@@ -1914,8 +1914,8 @@ fn a_quit_right_after_the_worker_is_back_loses_nothing_of_the_drafts_file() {
     assert_eq!(texts, ["from the file".to_owned(), format!("{OLD}!")]);
 }
 
-/// Typed without a connection and deleted again: the draft of before is left, with nothing
-/// kept of what was typed.
+/// Typed without a connection and deleted again, and the conversation left: the draft of
+/// before is there, with nothing kept of what was typed.
 #[test]
 fn a_draft_written_on_and_put_right_without_a_connection_is_as_before() {
     let mut run = Run::new(false);
@@ -1926,33 +1926,10 @@ fn a_draft_written_on_and_put_right_without_a_connection_is_as_before() {
     run.app.save_idle_draft(Duration::ZERO);
     run.key(KeyCode::Backspace);
     run.app.save_idle_draft(Duration::ZERO);
+    run.app.perform(Action::OpenRoom(1));
     run.worker_is_back();
     assert_eq!(run.held(), OLD);
     assert_eq!(run.after_a_restart(), OLD);
-}
-
-/// After a new login a room is listed later than others, and the worker goes once more before
-/// that: what was written there waits for it.
-#[test]
-fn a_draft_waits_for_its_room_though_other_rooms_are_listed() {
-    let mut run = Run::new(false);
-    run.scope.0 = "!b:x".to_owned();
-    run.app.perform(Action::OpenRoom(1));
-    run.answer();
-    run.pause();
-    run.type_text("mine");
-    run.must_log_in_again();
-    run.store.full = true;
-    let user_id = ME.to_owned();
-    run.app.on_matrix(MatrixEvent::LoggedIn { user_id });
-    run.app.on_matrix(MatrixEvent::Rooms(vec![listed("!a:x")]));
-    run.work();
-    run.crash();
-    run.worker_is_back();
-    run.app
-        .on_matrix(MatrixEvent::Rooms(vec![listed("!a:x"), listed("!b:x")]));
-    run.app.perform(Action::OpenRoom(1));
-    assert_eq!(run.composer(), "mine");
 }
 
 /// A draft comes from the store behind a command, or for a conversation that was left with

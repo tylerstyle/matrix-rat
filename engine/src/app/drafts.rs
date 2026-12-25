@@ -1976,12 +1976,10 @@ impl App {
         if drafts.is_empty() {
             return;
         }
-        // Those of rooms that are not listed yet are shown once they are.
-        let listed: HashSet<&str> = self.rooms.iter().map(|room| room.id.as_str()).collect();
-        let bucket = self.offline_drafts.by_owner.entry(user_id.clone());
-        let pending = &mut bucket.or_default().pending_restore;
-        for (scope, draft) in &drafts {
-            if !listed.contains(scope.0.as_str()) {
+        if self.rooms.is_empty() {
+            let bucket = self.offline_drafts.by_owner.entry(user_id.clone());
+            let pending = &mut bucket.or_default().pending_restore;
+            for (scope, draft) in &drafts {
                 pending
                     .entry(scope.clone())
                     .or_insert_with(|| draft.text.clone());
