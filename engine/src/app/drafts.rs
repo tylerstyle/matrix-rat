@@ -1192,22 +1192,28 @@ impl App {
         }
     }
 
-    /// `text` came by itself into `scope`, which is not the open conversation, `stored` bytes
-    /// of it from the store: if it waits for a command there, opening that does not show it.
-    fn note_unseen_elsewhere(&mut self, scope: &Scope, text: &str, stored: usize) {
-        if !self.waits_behind(scope, text) {
-            return;
-        }
+    /// Puts `text` into `scope`, which is not the open conversation
+    /// ([`Self::put_back_waiting`]), and returns the draft there. It came by itself: if it
+    /// waits for a command there, opening that does not show it. `stored`: so many bytes of it
+    /// are the store's; `None` for a text of the user's own that comes back, which is unseen
+    /// only above something that is.
+    fn put_unseen_elsewhere(&mut self, scope: &Scope, text: &str, stored: Option<usize>) -> String {
+        // (The conversation may have been left just now.)
+        self.note_unseen_draft();
+        let now = self.put_back_waiting(scope.0.clone(), scope.1.clone(), text);
         let below = self.drafts.unseen_elsewhere.remove(scope);
-        let (below, reply) = below.map(|it| (it.text, it.reply)).unwrap_or_default();
-        let unseen = Unseen {
-            scope: scope.clone(),
-            text: above(text, &below),
-            stored,
-            shown: None,
-            reply,
-        };
-        self.drafts.unseen_elsewhere.insert(scope.clone(), unseen);
+        if (stored.is_some() || below.is_some()) && self.waits_behind(scope, text) {
+            let (below, reply) = below.map(|it| (it.text, it.reply)).unwrap_or_default();
+            let unseen = Unseen {
+                scope: scope.clone(),
+                text: above(text, &below),
+                stored: stored.unwrap_or_default(),
+                shown: None,
+                reply,
+            };
+            self.drafts.unseen_elsewhere.insert(scope.clone(), unseen);
+        }
+        now
     }
 
     /// Whether `text` is what waits first for a command in `scope`.
@@ -1837,8 +1843,7 @@ impl App {
             self.save_draft();
             Back::Composer
         } else {
-            let (room_id, thread) = scope.clone();
-            let merged = self.put_back_waiting(room_id, thread, text);
+            let merged = self.put_unseen_elsewhere(&scope, text, None);
             self.write_draft_of(scope, merged);
             Back::Waiting
         }
@@ -2142,11 +2147,7 @@ impl App {
         } else if let Some(waiting) = self.waiting_draft(&scope) {
             match text.trim().is_empty() || holds(&waiting, &text) {
                 true => waiting,
-                false => {
-                    let now = self.put_back_waiting(scope.0.clone(), scope.1.clone(), &text);
-                    self.note_unseen_elsewhere(&scope, &text, 0);
-                    now
-                }
+                false => self.put_unseen_elsewhere(&scope, &text, Some(0)),
             }
         } else {
             // Its room is not listed yet: it is put there once it is.
@@ -2596,9 +2597,7 @@ impl App {
                 .waiting_draft(&scope)
                 .is_none_or(|waiting| waiting.trim() != unseen.trim())
         {
-            let (room_id, thread) = scope.clone();
-            self.put_back_waiting(room_id, thread, unseen);
-            self.note_unseen_elsewhere(&scope, unseen, unseen.len());
+            self.put_unseen_elsewhere(&scope, unseen, Some(unseen.len()));
         }
         let now = match open {
             true => self.draft_text(&scope),
