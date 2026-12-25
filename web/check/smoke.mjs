@@ -9967,9 +9967,9 @@ if (sessionUrl && part("session")) {
         `${name} open again after the reload`, 10000));
     }
     ok("a reload opens the room that was open before", reopened.every(Boolean), JSON.stringify(reopened));
-    // Clear the draft so it does not linger (after a look at it, see the session part's
-    // draft of the stopped page).
-    await sleep(1000);
+    // Clear the draft so it does not linger: once it has come back, and after a look at it
+    // (see the session part's draft of the stopped page).
+    if (await page.waitText(phDraft, 5000)) await sleep(1000);
     await page.key("3", "Digit3", 51, 1);
     await sleep(50);
     await page.key("c", "KeyC", 67, 2);
