@@ -1088,6 +1088,40 @@ async function afterStart(page, account, wait = 20000) {
   const everyStart = offersSeen.get(account) === OFFERS[1];
   return (await putAwayOffers(page, everyStart ? wait : 0)).free;
 }
+// What "I've saved it" of a new recovery key leads to: the state of the key backup, or
+// first an offer, where the server has a place for a device that catches messages while
+// the account is logged out everywhere (MSC3814: Tuwunel has it, Continuwuity 26.11 has
+// not). The offer takes every key until it is answered; "Not now" (Esc) turns nothing on.
+const CATCH_OFFER = "Catch messages while logged out";
+let catchPlace = null;
+async function serverHasCatchPlace(server) {
+  if (catchPlace === null) {
+    const answer = await fetch(`${server}/_matrix/client/unstable/org.matrix.msc3814.v1/dehydrated_device`,
+      { signal: AbortSignal.timeout(10000) });
+    const errcode = await answer.json().then((body) => body?.errcode, () => null);
+    // Without a token: 401 where the address is known. Any other answer is no place: should
+    // the offer come all the same, `putAwayKeyPages` says so.
+    catchPlace = answer.status === 401 && errcode !== "M_UNRECOGNIZED";
+  }
+  return catchPlace;
+}
+// Puts away what follows a saved recovery key. "ok" when the offer came where the server
+// has the place, and only there, also when it came late, and none of the pages is open.
+async function putAwayKeyPages(page, server) {
+  const has = await serverHasCatchPlace(server);
+  let offered = has && (await page.waitText(CATCH_OFFER, 5000));
+  let open = null;
+  for (let i = 0; i < 5; i++) {
+    const text = await page.text();
+    open = [CATCH_OFFER, "Key backup", "Set up recovery"].find((title) => text.includes(title)) ?? null;
+    if (open === CATCH_OFFER) offered = true;
+    if (open === null || i === 4) break;
+    await page.key("Escape", "Escape", 27);
+    await sleep(300);
+  }
+  if (offered !== has) return `"${CATCH_OFFER}" offered: ${offered}, the server has the place: ${has}`;
+  return open === null ? "ok" : `"${open}" stayed open`;
+}
 
 // How often the screen `text` says `said`, over the breaks of its lines and the frame.
 function timesSaid(text, said) {
@@ -11514,7 +11548,9 @@ if (sessionUrl && part("avatars")) {
     // People search popup ("Start a direct chat") + User info popup (clicking " info " on alice).
     await runPalette("Start a direct chat");
     const searchOpen = await avPage.waitText("Start a direct chat", 8000);
-    await avPage.type("alice");
+    // With the server's name: a search gives ten people at most, and accounts of other tests
+    // whose names begin with "alice" (`@alice-1:…`) come before her.
+    await avPage.type(aliceId.slice(1));
     const foundAlice = await avPage.waitText("@alice:", 10000);
     let peopleModalSnap = null;
     for (let i = 0; i < 80; i++) {
@@ -19377,13 +19413,8 @@ if (sessionUrl && part("olm-unwedge")) {
       await page.key("Enter", "Enter", 13);
     }
     const closedKey = await page.waitGone("Your recovery key", 10000);
-    for (let i = 0; i < 3; i++) {
-      const cur = await page.text();
-      if (!cur.includes("Key backup") && !cur.includes("Set up recovery")) break;
-      await page.key("Escape", "Escape", 27);
-      await sleep(300);
-    }
-    return { ok: !!key && closedKey, key, why: key ? (closedKey ? "ok" : "key dialog stayed open") : "key not parsed" };
+    const after = await putAwayKeyPages(page, homeserver);
+    return { ok: !!key && closedKey && after === "ok", key, why: key ? (closedKey ? after : "key dialog stayed open") : "key not parsed" };
   };
   const unlockHistoryOn = async (page, recoveryKey) => {
     const offered = await page.waitText("Unlock encrypted history", 25000);
@@ -19641,7 +19672,7 @@ if (sessionUrl && part("olm-unwedge")) {
     ok("olm-unwedge setup: S, R1 (backup) and R2 established a working Olm link",
       !!warmId && !!lostId && !!awayId && s.synced && sRec.ok && r1.synced && r1Rec.ok &&
       r2Init.synced && r2Unlock.ok && warmSt.visible && !warmSt.unconfirmed,
-      `warmUnconf=${warmSt.unconfirmed}`);
+      `warmUnconf=${warmSt.unconfirmed}, recovery S: ${sRec.why}, R1: ${r1Rec.why}, R2: ${r2Unlock.why}`);
 
     // 2. Close R2 and clear its IndexedDB `session` store (simulating lost Olm session).
     await openRoomOn(r2Page, R_AWAY);
@@ -23770,13 +23801,8 @@ if (sessionUrl && part("phone-live")) {
       await page.key("Enter", "Enter", 13);
     }
     const closedKey = await page.waitGone("Your recovery key", 10000);
-    for (let i = 0; i < 3; i++) {
-      const cur = await page.text();
-      if (!cur.includes("Key backup") && !cur.includes("Set up recovery")) break;
-      await page.key("Escape", "Escape", 27);
-      await sleep(300);
-    }
-    return { ok: !!key && closedKey, key, why: key ? (closedKey ? "ok" : "key dialog stayed open") : "key not parsed" };
+    const after = await putAwayKeyPages(page, homeserver);
+    return { ok: !!key && closedKey && after === "ok", key, why: key ? (closedKey ? after : "key dialog stayed open") : "key not parsed" };
   };
 
   const hasRoomHeader = (t, roomName) =>
@@ -24010,6 +24036,12 @@ if (sessionUrl && part("phone-live")) {
         expectedFailures.push({
           path: "/_matrix/client/v3/user/…/account_data/m.secret_storage.default_key",
           status: 401,
+          after: "phone-live setup: three throwaway accounts and isolated rooms created",
+        });
+        // The SDK then asks for new tokens, which Tuwunel refuses with a 403.
+        expectedFailures.push({
+          path: "/_matrix/client/v3/refresh",
+          status: 403,
           after: "phone-live setup: three throwaway accounts and isolated rooms created",
         });
         await r3Page.cmd("Fetch.continueRequest", { requestId: r3PausedId }).catch(() => {});
@@ -25030,7 +25062,9 @@ if (sessionUrl && part("phone-live")) {
         JSON.stringify(step9));
 
       // A message is being written, the last word still open in the keyboard, when another
-      // device logs this one out: the login form opens, and the field is another one.
+      // device logs this one out: the login form opens, and the field is another one. Where
+      // the server refuses new tokens with a 403, as Tuwunel does, the app cannot tell that
+      // from a login that only has to be confirmed: the form asks for the password.
       const ended = { room: await openRoomOn(dPage, R_CLOBBY) };
       ended.focused = await focusComposer(dPage, true);
       await insert(dPage, "meet me ");
@@ -25059,9 +25093,12 @@ if (sessionUrl && part("phone-live")) {
         word += "xw";
         await compose(word);
         await sleep(120);
-        ended.moved = (await dPage.text()).includes("Log in to Matrix");
+        const now = await dPage.text();
+        ended.asksAgain = now.includes("Re-authenticate session");
+        ended.moved = ended.asksAgain || now.includes("Log in to Matrix");
         await look(ended.moved ? "moved" : "typed");
       }
+      if (ended.asksAgain) expectedFailures.push({ path: "/_matrix/client/v3/refresh", status: 403, after: KEYS_CHECK });
       ended.removed = await removing;
       await look("removed");
       await compose(`${word}xw`);
@@ -25076,6 +25113,8 @@ if (sessionUrl && part("phone-live")) {
       await look("went on");
       ended.goesOn = (await fieldValues(dPage)).includes("z");
       ended.nothingLeft = !/meet me|xwxw/.test(`${await fieldValues(dPage)}|${await dPage.text()}`);
+      // The password's field shows dots, not what is in it: the one key, and no more.
+      if (ended.asksAgain) ended.dots = ((await dPage.text()).match(/Password +(•*)/)?.[1] ?? "").length;
       ended.sent = sentCount() - sentHere;
       if (!ended.nothingLeft) {
         const lines = (await dPage.text()).split("\n").filter((l) => /meet me|xwxw/.test(l)).map((l) => l.trim());
@@ -25083,7 +25122,7 @@ if (sessionUrl && part("phone-live")) {
       }
       ok("phone-live: a message does not go on in the login form that opens as the session ends, and the page's field holds nothing of it",
         ended.room && ended.focused && ended.written && phones.length === 1 && ended.removed && ended.moved &&
-        ended.goesOn && ended.nothingLeft && ended.sent === 0,
+        ended.goesOn && ended.nothingLeft && (!ended.asksAgain || ended.dots === 1) && ended.sent === 0,
         JSON.stringify(ended));
     } finally {
       await releaseKeys();
