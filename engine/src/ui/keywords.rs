@@ -283,16 +283,20 @@ mod tests {
     fn render_keywords(app: &mut App, w: u16, h: u16) -> String {
         let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
         terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
+        let overlay = app.hits.rect_of(HitId::Overlay).expect("keywords overlay");
         let buf = terminal.backend().buffer();
+        let x0 = overlay.x.saturating_add(1);
+        let x1 = overlay.right().saturating_sub(1);
+        let y0 = overlay.y.saturating_add(1);
+        let y1 = overlay.bottom().saturating_sub(1);
         let mut words = Vec::new();
-        for y in 0..h {
-            let line: String = (0..w).map(|x| buf[(x, y)].symbol()).collect();
+        for y in y0..y1 {
+            let line: String = (x0..x1).map(|x| buf[(x, y)].symbol()).collect();
             words.push(line);
         }
         words
             .join(" ")
-            .split([' ', '│'])
-            .filter(|part| !part.is_empty())
+            .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ")
     }

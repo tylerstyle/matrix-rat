@@ -7068,7 +7068,8 @@ mod tests {
         for (w, h, check_btn) in [
             (35u16, 20u16, true),
             (34, 20, true),
-            (32, 16, true),
+            (32, 20, true),
+            (32, 16, false),
             (24, 14, false),
         ] {
             let mut app = App::demo();

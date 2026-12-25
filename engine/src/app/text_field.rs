@@ -4732,7 +4732,14 @@ mod tests {
             "Bad homeserver".to_owned(),
         ))));
         let target = LineTarget::Input(InputTarget::Login(0));
+        // Editing to the existing value ("matrix.org") does not change the field.
         let _ = app.edit_line(target, "matrix.org", 10);
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::Login(form)) if form.error.as_deref() == Some("Bad homeserver")
+        ));
+        // Changing the text clears the stale error.
+        let _ = app.edit_line(target, "example.org", 11);
         match &app.modal {
             Some(Modal::Login(form)) => assert_eq!(form.error, None),
             other => panic!("expected login modal: {other:?}"),

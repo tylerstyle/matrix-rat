@@ -278,8 +278,8 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, state: &mut Ide
     let rows = listed.clamp(1, MOST_ROWS);
     let intro_rows = if intro.is_empty() { 0 } else { intro.len() + 1 };
     // The explanation and a blank line (when non-empty), the list, what is not listed,
-    // the status line.
-    let height = 2 + intro_rows + rows + usize::from(more > 0) + 1;
+    // the status line. Keep at least 5 rows so `centered` draws the empty popup too.
+    let height = (2 + intro_rows + rows + usize::from(more > 0) + 1).max(5);
     let Some(rect) = centered(area, WIDTH, height as u16) else {
         return;
     };

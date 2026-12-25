@@ -13,9 +13,9 @@ use crate::input::{InputEvent, KeyCode, KeyEventKind, KeyModifiers, MouseEventKi
 use crate::lineedit::{EditKeys, LineEdit};
 use crate::manage::{
     BanPrompt, BrowseTarget, Click, Confirm, DIR_FALLBACK, FIELD_MAX, InfoPopup, InfoRow, NAME_MAX,
-    NO_SPACE_CHOSEN, NOT_SHARED, NewPopup, PAST_NOT_YET, Pending, PermAction, PreviewButton,
-    RoleChooser, RoomSetting, SettingSubview, Stage, WITHOUT_PAST, address_entries, clean_input,
-    invited_text, normalize_alias_input, parse_alias_local, parse_user, space_choices,
+    NO_SPACE_CHOSEN, NewPopup, PAST_NOT_YET, Pending, PermAction, PreviewButton, RoleChooser,
+    RoomSetting, SettingSubview, Stage, address_entries, clean_input, invited_text,
+    invited_without_text, normalize_alias_input, parse_alias_local, parse_user, space_choices,
     validate_permissions_draft,
 };
 use crate::matrix::{
@@ -2738,18 +2738,23 @@ impl App {
             match result {
                 Ok(past) => {
                     let without = if past != PastShared::No {
-                        ""
+                        None
                     } else if popup.share_offered() && popup.share_past {
-                        NOT_SHARED
+                        Some(invited_without_text(accepted, true))
                     } else if popup.holds_past_back() {
-                        WITHOUT_PAST
+                        Some(invited_without_text(accepted, false))
                     } else {
-                        ""
+                        None
+                    };
+                    let shown = match without {
+                        Some(text) if accepted => format!("{user_id}: {text}"),
+                        Some(text) => text.to_owned(),
+                        None => done,
                     };
                     self.modal = None;
                     match to_be_read {
                         Some(text) => self.open_note(&text),
-                        None => self.show_toast(format!("{done}{without}")),
+                        None => self.show_toast(shown),
                     }
                 }
                 // It stays open, to correct a mistake or to invite without past messages.
@@ -5752,7 +5757,7 @@ mod tests {
             [ManageCmd::Invite { user_id, share: false, despite: None, .. }] if user_id == ERIN
         ));
         invited(&mut app, ERIN, Ok(PastShared::No));
-        assert_eq!(toast(&app), "Invitation sent · no past messages");
+        assert_eq!(toast(&app), "Invited · no past messages");
 
         doubting_erin(&mut app, &mut commands, Some(another_identity()));
         read(&mut app, &mut terminal);
@@ -5841,7 +5846,7 @@ mod tests {
             }]
         ));
         invited(&mut app, ERIN, Ok(PastShared::No));
-        assert_eq!(toast(&app), "Invitation sent · no past messages");
+        assert_eq!(toast(&app), "Invited · no past messages");
     }
 
     #[test]
@@ -6187,10 +6192,7 @@ mod tests {
         let request = new_popup(&app).request.unwrap();
         accepted_as(&mut app, request, Ok(PastShared::No));
         assert!(app.modal.is_none());
-        assert_eq!(
-            toast(&app),
-            format!("{CAROL}: Join request accepted · no past messages")
-        );
+        assert_eq!(toast(&app), format!("{CAROL}: Accepted · no past messages"));
         // Somebody else in the field did not ask for anything: that is an invitation.
         accepting_carol(&mut app, &mut commands);
         accepted(&mut app, Err(doubtful(another_identity())));
@@ -6520,7 +6522,7 @@ mod tests {
         type_text(&mut app, ERIN);
         app.on_event(key(KeyCode::Enter));
         invited(&mut app, ERIN, Ok(PastShared::No));
-        assert_eq!(toast(&app), "Invitation sent · past not shared");
+        assert_eq!(toast(&app), "Invited · past not shared");
     }
 
     /// The room info with Carol's request to join, accepted.
