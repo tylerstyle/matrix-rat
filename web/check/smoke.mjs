@@ -298,7 +298,7 @@ const workerLog = [];
 // gif-browser, touch, keybar, viewport, field, kb, doctor, framed, scheme, session,
 // leftovers-live, avatars, decode, playback, video-poster, send-memory, big-upload,
 // picture-metadata, video, emoji-web, voice, links, files, push, worker, olm-unwedge,
-// crash-note, browser-crash-safety, session-end, phone-live; opt-in oauth and
+// crash-note, browser-crash-safety, session-end, phone-live; opt-in oauth, store-race and
 // crash-note-panic).
 const onlyList = process.env.SMOKE_ONLY
   ? process.env.SMOKE_ONLY.split(",").map((s) => s.trim()).filter(Boolean)
@@ -21793,6 +21793,204 @@ if (sessionUrl && part("session-end")) {
   }
 } else if (part("session-end")) {
   info("session-end needs a session page URL: skipped");
+}
+
+// The test server asked without a page, for the two opt-in parts below.
+async function askServer(token, method, path, body) {
+  const res = await fetch(`${new URL(sessionUrl).origin}/_matrix/client/v3/${path}`, {
+    method,
+    headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}), "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+    signal: AbortSignal.timeout(15000),
+  });
+  return { status: res.status, json: await res.json().catch(() => null) };
+}
+// `by` uses up a one-time key of the page whose saved login is `record`.
+const claimKey = (by, record) =>
+  askServer(by, "POST", "keys/claim", { one_time_keys: { [record.user]: { [record.device]: "signed_curve25519" } } });
+// The app fills up to 50 one-time keys at the server. Tuwunel can hold 100 after a login (its
+// first answer still counts none, and the app uploads again): the ones over are used up here,
+// so that the use of one more changes the account in the page's store, and uploads.
+async function useUpSpareKeys(by, record) {
+  const { json } = await askServer(record.tokens.access, "POST", "keys/upload", {});
+  for (let n = json?.one_time_key_counts?.signed_curve25519 ?? 0; n > 50; n--) await claimKey(by, record);
+}
+
+// --- 10. Opt-in (SMOKE_ONLY=store-race, or store-race-<moment> for one): a tab that wakes, and the account in the store ---
+// Tab A is frozen while it handles a sync's answer; tab B takes the session over, moves
+// the account on (a one-time key is claimed, so it uploads a new one) and is closed; A
+// wakes. Whether A then writes its older account over B's shows in the bytes of the
+// crypto store's account, read from a third page of the origin before and after. A is
+// frozen at three moments, each TRIES times (less where it wrote over it three times):
+//   put     its write of the account has begun;
+//   answer  the answer is read, and nothing of it is handled yet but what needs no store;
+//   upload  the answer to its upload of keys is read, which the account has yet to take in.
+const RACE_MOMENTS = ["put", "answer", "upload"];
+const raceMoments = RACE_MOMENTS.filter((m) => only?.has("store-race") || only?.has(`store-race-${m}`));
+for (const name of ["store-race", ...RACE_MOMENTS.map((m) => `store-race-${m}`)]) knownParts.add(name);
+if (sessionUrl && raceMoments.length > 0) {
+  const TRIES = 20;
+  const homeserver = new URL(sessionUrl).origin;
+  const call = async (...asked) => (await askServer(...asked)).json;
+  const loginOf = async (user) => {
+    const answer = await call("", "POST", "login", { type: "m.login.password",
+      identifier: { type: "m.id.user", user }, password: `${user}pass`, initial_device_display_name: "smoke store-race" });
+    secret(answer?.access_token);
+    return answer?.access_token ?? "";
+  };
+  secret("bobpass", "alicepass");
+  const RACE = `(() => {
+    const st = window.__race = { mode: null, marks: [], puts: [], uploads: 0 };
+    const signal = (what) => {
+      if (st.mode !== what) return;
+      st.mode = null;
+      st.marks.push(["signal", Date.now()]);
+      window.__raceNow(what);
+      // The order to freeze is here before anything else gets its turn.
+      const until = performance.now() + 150;
+      while (performance.now() < until) { /* stays */ }
+    };
+    for (const kind of ["freeze", "resume"]) {
+      document.addEventListener(kind, () => st.marks.push([kind, Date.now()]), true);
+    }
+    for (const name of ["arrayBuffer", "text"]) {
+      const orig = Response.prototype[name];
+      Response.prototype[name] = function () {
+        const read = orig.apply(this, arguments);
+        const url = this.url;
+        if (url.includes("/sync")) read.then(() => signal("answer"), () => {});
+        if (url.includes("/keys/upload")) read.then(() => { st.uploads += 1; signal("upload"); }, () => {});
+        return read;
+      };
+    }
+    const put = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function (value, key) {
+      const request = put.apply(this, arguments);
+      if (this.name === "core" && key === "account") {
+        st.puts.push(Date.now());
+        signal("put");
+      }
+      return request;
+    };
+  })()`;
+  const alice = await loginOf("alice");
+  const tabA = await Page.open("race-a", null, 1280, 800);
+  const context = tabA.browserContextId;
+  await tabA.cmd("Runtime.addBinding", { name: "__raceNow" });
+  await tabA.cmd("Page.addScriptToEvaluateOnNewDocument", { source: RACE });
+  await tabA.navigate(sessionUrl);
+  await tabA.waitText("Log in to Matrix", 60000);
+  await tabA.clearField();
+  await tabA.type(homeserver);
+  await tabA.key("Tab", "Tab", 9);
+  await tabA.type("bob");
+  await tabA.key("Tab", "Tab", 9);
+  await tabA.type("bobpass");
+  await tabA.key("Enter", "Enter", 13);
+  const loggedIn = (await tabA.waitFor((t) => isSyncedScreen(t), "the store-race login", 60000)) &&
+    (await afterLogin(tabA, "bob"));
+  const record = await tabA.eval("JSON.parse(localStorage.getItem('mr.session'))");
+  secret(record.store, record.tokens.access);
+  secrets.push(record.user, record.device);
+  const bob = record.tokens.access;
+  const room = (await call(bob, "POST", "createRoom", { name: "Race", preset: "private_chat" }))?.room_id ?? "";
+  // A page of the origin that runs nothing of the app's.
+  const reader = await Page.open("race-reader", new URL("manifest.webmanifest", sessionUrl).href, 1280, 800, "dark", context, false);
+  const account = () => reader.eval(`(async () => {
+    const db = await new Promise((done, fail) => {
+      const req = indexedDB.open(${JSON.stringify(`${record.store}::matrix-sdk-crypto`)});
+      req.onsuccess = () => done(req.result);
+      req.onerror = () => fail(req.error);
+    });
+    try {
+      const value = await new Promise((done, fail) => {
+        const req = db.transaction("core", "readonly").objectStore("core").get("account");
+        req.onsuccess = () => done(req.result);
+        req.onerror = () => fail(req.error);
+      });
+      const plain = JSON.stringify(value, (_, v) => v instanceof ArrayBuffer ? [...new Uint8Array(v)] : ArrayBuffer.isView(v) ? [...new Uint8Array(v.buffer)] : v);
+      const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(plain));
+      return [...new Uint8Array(hash)].map((b) => b.toString(16).padStart(2, "0")).join("");
+    } finally { db.close(); }
+  })()`);
+  await useUpSpareKeys(alice, record);
+  // Something for the sync to bring, and a one-time key less on the server.
+  let sent = 0;
+  const news = async () => {
+    await claimKey(alice, record);
+    sent += 1;
+    await call(bob, "PUT", `rooms/${encodeURIComponent(room)}/send/m.room.message/race_${Date.now()}_${sent}`, { msgtype: "m.text", body: "news" });
+  };
+  await tabA.cmd("Emulation.setFocusEmulationEnabled", { enabled: false });
+  await reader.cmd("Page.bringToFront");
+  const restored = () => consoleLines.filter((line) => line.includes("matrix-rat: session restored")).length;
+  for (const mode of raceMoments) {
+    let tried = 0;
+    let over = 0;
+    let late = 0;
+    let noticed = 0;
+    let lateMost = 0;
+    const missed = [];
+    for (let i = 0; i < TRIES && over < 3; i++) {
+      watch(`store-race, "${mode}", ${i + 1}`);
+      const signalled = waitEvent("Runtime.bindingCalled", (e) => e.sessionId === tabA.sessionId, 45000).catch(() => null);
+      await tabA.eval(`window.__race.mode = ${JSON.stringify(mode)}; window.__race.marks = []; window.__race.puts = []; true`);
+      await news();
+      const seen = await signalled;
+      await tabA.cmd("Page.setWebLifecycleState", { state: "frozen" });
+      await sleep(400);
+      const tabB = await Page.open("race-b", null, 1280, 800, "dark", context);
+      await tabB.cmd("Page.addScriptToEvaluateOnNewDocument", { source: RACE.replace("window.__raceNow(what);", "") });
+      await tabB.navigate(sessionUrl);
+      const choice = await tabB.waitOverlay((o) => o.shown && o.button === "Use here", "Use here");
+      if (choice?.button === "Use here") await tabB.clickOverlayButton();
+      const running = (await tabB.waitFor((t) => isSyncedScreen(t), "the session in tab B", 60000)) && (await afterStart(tabB, "bob"));
+      const uploadsBefore = await tabB.eval("window.__race.uploads");
+      await news();
+      let uploaded = false;
+      for (let n = 0; n < 100 && !uploaded; n++) {
+        await sleep(100);
+        uploaded = (await tabB.eval("window.__race.uploads")) > uploadsBefore;
+      }
+      await sleep(1000);
+      await tabB.close();
+      await sleep(500);
+      const ofB = await account();
+      await tabA.cmd("Page.setWebLifecycleState", { state: "active" });
+      const stop = await tabA.waitOverlay((o) => o.shown && o.text.includes("this page stopped"), "tab A's stop", 10000);
+      await sleep(2500);
+      const after = await account();
+      const { marks, puts } = await tabA.eval("({ marks: window.__race.marks, puts: window.__race.puts })");
+      const froze = marks.find(([kind]) => kind === "freeze")?.[1] ?? 0;
+      const woke = marks.find(([kind]) => kind === "resume")?.[1] ?? Infinity;
+      const putsLate = puts.filter((at) => at >= woke);
+      if (!seen || !froze || !running || !uploaded) {
+        missed.push(`seen=${!!seen},froze=${!!froze},running=${running},uploaded=${uploaded}`);
+      } else {
+        tried += 1;
+        info(`store-race "${mode}" ${tried}: ${after === ofB ? "as tab B left it" : "written over"}, ${putsLate.length} write(s) after waking`);
+        if (after !== ofB) over += 1;
+        if (putsLate.length > 0) late += 1;
+        for (const at of putsLate) lateMost = Math.max(lateMost, at - woke);
+        if (stop?.shown) noticed += 1;
+      }
+      // Tab A stays in the background, where a page draws nothing: its own line says so.
+      const before = restored();
+      await tabA.navigate(sessionUrl);
+      for (let n = 0; n < 300 && restored() === before; n++) await sleep(100);
+      await sleep(3000);
+    }
+    info(`store-race "${mode}": ${tried} tries, the account written over in ${over}, tab A wrote it after waking in ${late}` +
+      ` (at most ${lateMost} ms after), tab A stopped in ${noticed}${missed.length ? `; not counted: ${missed.join(" | ")}` : ""}`);
+    ok(`store-race "${mode}": a tab that wakes leaves the other tab's account as it is`, loggedIn && tried > 0 && over === 0,
+      `${over} of ${tried}`);
+  }
+  watch("store-race, the end");
+  await tabA.close().catch(() => {});
+  await reader.close().catch(() => {});
+  await call(bob, "POST", `rooms/${encodeURIComponent(room)}/leave`, {});
+  await call(bob, "POST", `rooms/${encodeURIComponent(room)}/forget`, {});
+  for (const token of [bob, alice]) await call(token, "POST", "logout", {});
 }
 
 // --- Phone live suite (A2.3: F1, F2, F3, F4, F5, F6, F7, F9, F11, F12, F14, F16, R2, R3, R4, R7, R8) ---
