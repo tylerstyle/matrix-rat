@@ -594,8 +594,27 @@ pub fn draw_own_profile(frame: &mut Frame, app: &mut App, area: Rect, form: &mut
 
     // Row 6: Set avatar & optional Remove avatar buttons.
     if r6.width > 14 {
-        let mut x = r6.x + 13;
-        let set_label = " [Set avatar] ";
+        let has_remove = form.current_avatar.is_some();
+        let set_full = " [Set avatar] ";
+        let rm_full = " [Remove avatar] ";
+        let rm_short = " [Remove] ";
+        let (indent, set_label, rm_label) = if !has_remove {
+            let indent = if r6.width >= 13 + width(set_full) as u16 {
+                13
+            } else {
+                0
+            };
+            (indent, set_full, "")
+        } else if r6.width >= 13 + width(set_full) as u16 + 1 + width(rm_full) as u16 {
+            (13, set_full, rm_full)
+        } else if r6.width >= width(set_full) as u16 + 1 + width(rm_full) as u16 {
+            (0, set_full, rm_full)
+        } else if r6.width >= width(set_full) as u16 + 1 + width(rm_short) as u16 {
+            (0, set_full, rm_short)
+        } else {
+            (0, "[Set avatar]", "[Remove]")
+        };
+        let mut x = r6.x + indent;
         let set_w = (width(set_label) as u16).min(r6.right().saturating_sub(x));
         if set_w > 0 {
             let set_rect = Rect::new(x, r6.y, set_w, 1);
@@ -612,8 +631,7 @@ pub fn draw_own_profile(frame: &mut Frame, app: &mut App, area: Rect, form: &mut
             }
             x += set_w + 1;
         }
-        if form.current_avatar.is_some() && x < r6.right() {
-            let rm_label = " [Remove avatar] ";
+        if has_remove && x < r6.right() {
             let rm_w = (width(rm_label) as u16).min(r6.right().saturating_sub(x));
             if rm_w > 4 {
                 let rm_rect = Rect::new(x, r6.y, rm_w, 1);

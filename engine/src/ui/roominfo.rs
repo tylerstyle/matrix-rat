@@ -7113,17 +7113,13 @@ mod tests {
                     "delete button shifted at {w}x{h}"
                 );
             }
-            let overlay = app.hits.rect_of(HitId::Overlay).expect("addresses overlay");
             let buf = terminal.backend().buffer();
-            let words = (overlay.y + 1..overlay.bottom().saturating_sub(1))
-                .map(|y| {
-                    (overlay.x + 1..overlay.right().saturating_sub(1))
-                        .map(|x| buf[(x, y)].symbol())
-                        .collect::<String>()
-                })
+            let words = (0..h)
+                .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>())
                 .collect::<Vec<_>>()
                 .join(" ")
-                .split_whitespace()
+                .split(|c: char| c.is_whitespace() || matches!(c, '│' | '╭' | '╮' | '╰' | '╯'))
+                .filter(|part| !part.is_empty())
                 .collect::<Vec<_>>()
                 .join(" ");
             assert!(

@@ -1501,14 +1501,16 @@ mod tests {
     #[test]
     fn own_avatar_ready_notice_fits_narrow_phone_widths() {
         let (mut app, _receiver) = connected(Platform::Browser);
-        own_profile(&mut app);
+        own_profile(&mut app).current_avatar = Some("mxc://example.org/pic".to_owned());
         app.on_files(vec![bytes("face.png", &png(16, 10))]);
-        for (w, h) in [(41u16, 23u16), (36, 23)] {
+        for (w, h, rm) in [(41u16, 23u16, "[Remove avatar]"), (36, 23, "[Remove]")] {
             let shown = screen(&mut app, w, h);
             assert!(
                 shown.contains("Picture ready — Set avatar."),
                 "{w}x{h}:\n{shown}"
             );
+            assert!(shown.contains("[Set avatar]"), "{w}x{h}:\n{shown}");
+            assert!(shown.contains(rm), "{w}x{h}:\n{shown}");
         }
     }
 }
