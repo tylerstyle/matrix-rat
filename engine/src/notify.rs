@@ -9,11 +9,15 @@
 #[cfg(not(target_family = "wasm"))]
 mod send;
 
-#[cfg(any(not(target_family = "wasm"), test))]
+#[cfg(test)]
 use std::io::Cursor;
 
+#[cfg(test)]
+use image::ImageFormat;
 #[cfg(any(not(target_family = "wasm"), test))]
-use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
+use image::codecs::png::PngEncoder;
+#[cfg(any(not(target_family = "wasm"), test))]
+use image::{DynamicImage, Rgb, RgbImage};
 use ratatui::style::Color;
 use serde::Deserialize;
 
@@ -329,11 +333,10 @@ pub(crate) fn encode_icon_png(icon: &NotifyIcon) -> Result<Vec<u8>, image::Image
     match icon {
         NotifyIcon::Generic => {}
         NotifyIcon::Tile { ch, bg, fg } => {
-            render_tile_image(*ch, *bg, *fg)
-                .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)?;
+            render_tile_image(*ch, *bg, *fg).write_with_encoder(PngEncoder::new(&mut bytes))?;
         }
         NotifyIcon::Picture { pixels, .. } => {
-            pixels.write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)?;
+            pixels.write_with_encoder(PngEncoder::new(&mut bytes))?;
         }
     }
     Ok(bytes)
