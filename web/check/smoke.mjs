@@ -18747,12 +18747,13 @@ if (part("worker")) {
   // One start of the app: what the page loaded, and the answer it came with.
   const start = async (tab) => {
     const answer = waitEvent("Network.responseReceived",
-      (d) => d.sessionId === tab.sessionId && d.params.type === "Document", 20000);
+      (d) => d.sessionId === tab.sessionId && d.params.type === "Document", 20000)
+      .then(({ response }) => response, () => null);
     await tab.navigate(demoUrl);
     const drawn = await tab.waitText("Rooms");
-    const { response } = await answer;
-    const headers = Object.fromEntries(Object.entries(response.headers).map(([name, value]) => [name.toLowerCase(), value]));
-    return { drawn, fromWorker: response.fromServiceWorker === true, headers, ...(await tab.eval(LOADED)) };
+    const response = await answer;
+    const headers = Object.fromEntries(Object.entries(response?.headers ?? {}).map(([name, value]) => [name.toLowerCase(), value]));
+    return { drawn, fromWorker: response?.fromServiceWorker === true, headers, ...(await tab.eval(LOADED)) };
   };
   for (const encoding of ["br", "gzip", null]) {
     const host = encoding ? `sent as the live host does, with ${encoding}` : "sent as it is, with an ETag";
@@ -18770,7 +18771,7 @@ if (part("worker")) {
         ready = await tab.eval(REGISTRATION);
       }
       ok(`${host}: a first visit gets the page from the network, with its preload of the wasm`,
-        first.drawn && !first.fromWorker && (first.headers["content-encoding"] ?? null) === encoding &&
+        first.drawn && !first.fromWorker && !!first.headers["content-type"] && (first.headers["content-encoding"] ?? null) === encoding &&
           !!first.headers.etag === (encoding === null) &&
           first.wasmPreloads === 1 && same(first.wasm, ["link"]),
         JSON.stringify({ ...first, headers: undefined, encoding: first.headers["content-encoding"] ?? null }));
