@@ -598,6 +598,16 @@ fn a_mention_in_a_draft_that_came_by_itself_stays_with_it() {
     assert_eq!(run.composer(), "ask @bob");
     assert_eq!(mentions(&run), ["@bob:x"]);
 
+    // Written on right behind a draft that came into an empty composer.
+    let mut run = a_mention_came_above("");
+    assert_eq!(run.composer(), "ask @bob");
+    run.type_text(" not @bob");
+    run.key(KeyCode::Enter);
+    assert_eq!(run.work(), Vec::<String>::new());
+    assert_eq!(run.sent.len(), 1);
+    assert_eq!(run.composer(), "ask @bob");
+    assert_eq!(mentions(&run), ["@bob:x"]);
+
     // Ctrl-C takes what was written, and leaves the draft as it is.
     let mut run = a_mention_came_above("not @bob");
     run.clear();
