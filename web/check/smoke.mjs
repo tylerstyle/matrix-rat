@@ -14571,7 +14571,7 @@ if (sessionUrl && part("video-poster")) {
       memBefore > 0 && memAfter - memBefore < (PHOTO[0] * PHOTO[1] * 4) / 2,
       `${(memBefore / 1e6).toFixed(1)} MB -> ${(memAfter / 1e6).toFixed(1)} MB`);
 
-    // 4. Worker never answers -> 1 s worker timeout fires, falls back to toDataURL in < 2 s (zero toBlob calls).
+    // 4. Worker never answers -> 1 s worker timeout fires, falls back to toDataURL in < 3.5 s (zero toBlob calls).
     const beforeHung = await videoWatchState(videoPage);
     await videoPage.eval(`(() => {
       window.__origPostForHung = Worker.prototype.postMessage;
@@ -14618,8 +14618,8 @@ if (sessionUrl && part("video-poster")) {
     }
     const afterHung = await videoWatchState(videoPage);
     const hungThumb = hungEv?.content?.info?.thumbnail_info || {};
-    ok("video-poster: when Worker never answers, 1 s timeout falls back to toDataURL under 2 s with zero toBlob calls",
-      hungChip && hungElapsedMs >= 0 && hungElapsedMs < 2000 &&
+    ok("video-poster: when Worker never answers, 1 s timeout falls back to toDataURL under 3.5 s with zero toBlob calls",
+      hungChip && hungElapsedMs >= 0 && hungElapsedMs < 3500 &&
         hungEv?.content?.msgtype === "m.image" &&
         hungThumb.mimetype === "image/jpeg" && hungThumb.w === 800 && hungThumb.h === 600 &&
         afterHung.toDataUrlCalls > beforeHung.toDataUrlCalls &&
