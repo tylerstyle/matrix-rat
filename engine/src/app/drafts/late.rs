@@ -603,6 +603,26 @@ fn a_session_confirmed_again_before_the_stored_draft_came_keeps_both() {
     assert_eq!(run.after_a_restart(), format!("{OLD}\n\nmine"));
 }
 
+/// A draft stored a while before the session had to be confirmed again is shown after that.
+/// Before, the composer was empty, and the store was emptied with it when the room was left.
+#[test]
+fn a_draft_stored_long_before_the_session_is_confirmed_again_is_shown() {
+    let mut run = Run::new(false);
+    run.answer();
+    run.type_text("!");
+    run.pause();
+    let text = format!("{OLD}!");
+    assert_eq!(run.held(), text);
+    run.app
+        .age_sent_draft_for_test("!a:x", Duration::from_secs(60));
+    run.soft_logout();
+    run.answer();
+    assert_eq!(run.composer(), text);
+    run.app.perform(Action::OpenRoom(1));
+    run.work();
+    assert_eq!(run.held(), text);
+}
+
 /// Quit while the worker is down, before the stored draft came: the file written then says
 /// that the text goes below what is stored, and the next start does that.
 #[test]

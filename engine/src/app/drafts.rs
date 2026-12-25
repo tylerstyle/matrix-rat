@@ -1428,17 +1428,17 @@ impl App {
             return;
         }
         let rooms_empty = self.rooms.is_empty();
+        // One that is in both was changed since it was sent.
+        let mut drafts = std::mem::take(&mut bucket.resend_only);
+        drafts.extend(bucket.dirty.drain());
         if rooms_empty {
-            for (scope, draft) in &bucket.dirty {
+            for (scope, draft) in &drafts {
                 bucket
                     .pending_restore
                     .entry(scope.clone())
                     .or_insert_with(|| draft.text.clone());
             }
         }
-        // One that is in both was changed since it was sent.
-        let mut drafts = std::mem::take(&mut bucket.resend_only);
-        drafts.extend(bucket.dirty.drain());
         for (scope, draft) in drafts {
             if !draft.below_stored {
                 // Newer than what the store holds, which the worker may tell yet.
