@@ -761,6 +761,7 @@ impl Hub {
             | MatrixEvent::CrossSigningSetUp(_)
             | MatrixEvent::Spaces(_)
             | MatrixEvent::Notice(_)
+            | MatrixEvent::LateNotice(_)
             | MatrixEvent::SuppressedNotice { .. }
             | MatrixEvent::NoticeClicked { .. }
             | MatrixEvent::FileSaved { .. }

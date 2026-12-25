@@ -1374,6 +1374,8 @@ pub(super) mod fake {
         Cut,
         /// Worked out at once, but a moment on its way.
         Late(String),
+        /// Worked out at once, and on its way until there is a permit.
+        Held(Arc<tokio::sync::Semaphore>, String),
     }
 
     pub type Answer = Box<dyn Fn(&Request) -> Option<Reply> + Send + Sync>;
@@ -1428,6 +1430,12 @@ pub(super) mod fake {
                                 tokio::time::sleep(std::time::Duration::from_millis(300)).await;
                                 (200, body)
                             }
+                            Some(Reply::Held(permits, body)) => {
+                                let Ok(_permit) = permits.acquire().await else {
+                                    return;
+                                };
+                                (200, body)
+                            }
                             None => (200, usual(&request, &sync)),
                         };
                         let response = format!(
@@ -1464,6 +1472,60 @@ pub(super) mod fake {
                     Some((kind.to_owned(), unescape(key), content))
                 })
                 .collect()
+        }
+    }
+
+    /// What a server with the sliding sync answers the real worker (`spawn_with`), which can
+    /// log in at it by password as [`ME`]. `rooms(n)` is what its answer `n` tells of the
+    /// rooms (all of them in the first, 0); `None` while there is nothing to tell. As a
+    /// server does, it goes by the position asked from: what was not taken in comes again.
+    pub fn syncing(
+        rooms: impl Fn(usize) -> Option<Value> + Send + Sync + 'static,
+    ) -> impl Fn(&Request) -> Option<Reply> + Send + Sync + 'static {
+        let count = AtomicU64::new(0);
+        move |request| {
+            let answer = |value: Value| Some(Reply::Json(value.to_string()));
+            if request.path == "/_matrix/client/versions" {
+                return answer(json!({
+                    "versions": ["v1.11"],
+                    "unstable_features": { "org.matrix.simplified_msc3575": true },
+                }));
+            }
+            if request.path.ends_with("/login") {
+                return answer(match request.method.as_str() {
+                    "GET" => json!({ "flows": [{ "type": "m.login.password" }] }),
+                    _ => json!({
+                        "user_id": ME,
+                        "device_id": "SYNCING",
+                        "access_token": "token",
+                    }),
+                });
+            }
+            if !request.path.ends_with("simplified_msc3575/sync") {
+                return None;
+            }
+            let at: usize = request
+                .query
+                .split('&')
+                .find_map(|pair| pair.strip_prefix("pos="))
+                .and_then(|pos| pos.parse().ok())
+                .unwrap_or(0);
+            // The sync of the encryption asks for no list.
+            let body: Value = serde_json::from_str(&request.body).unwrap_or_default();
+            let news = body["lists"].is_object().then(|| rooms(at)).flatten();
+            let Some(news) = news else {
+                let quiet = json!({ "pos": at.max(1).to_string(), "lists": {}, "rooms": {} });
+                return Some(Reply::Late(quiet.to_string()));
+            };
+            if at == 0 {
+                let all = news.as_object().map_or(0, |all| all.len() as u64);
+                count.store(all, Ordering::SeqCst);
+            }
+            answer(json!({
+                "pos": (at + 1).to_string(),
+                "lists": { "all_rooms": { "count": count.load(Ordering::SeqCst) } },
+                "rooms": news,
+            }))
         }
     }
 

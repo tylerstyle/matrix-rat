@@ -139,7 +139,7 @@ pub use manage::{
     Change, ManageCmd, ManageEvent, MemberRole, NotifyLevel, RoomDetails, RoomHistory,
     RoomImagePackInfo, RoomJoinRule, RoomKnockRequest, RoomMember, RoomPermissions, RoomRetention,
 };
-pub use notify::Notice;
+pub use notify::{FRESH as NOTICE_FRESH, Notice};
 pub use push::{PushCmd, PushEvent};
 pub use qr_login::{Left, QrLoginEnd, QrLoginStep};
 // For `crate::logsafe` too.
@@ -1411,6 +1411,9 @@ pub enum MatrixEvent {
     Spaces(Vec<SpaceSummary>),
     /// A message the account's notification rules consider worth a notification.
     Notice(Notice),
+    /// One that came before it was known what the rules make of it, so that this is told
+    /// some time after the message. The room's count may have told of it meanwhile.
+    LateNotice(Notice),
     /// A notifying message or invite arrived for this room, but was suppressed because
     /// its sender or inviter is on the ignored list. Keeps count-based notification
     /// fallbacks from firing a generic "New message" toast for it.
@@ -1941,6 +1944,7 @@ impl MatrixEvent {
             }
             Self::Spaces(spaces) => ("Spaces", vec![Some(spaces.len().to_string())]),
             Self::Notice(notice) => return format!("{notice:?}"),
+            Self::LateNotice(notice) => return format!("Late{notice:?}"),
             Self::SuppressedNotice { room_id } => ("SuppressedNotice", vec![id(room_id)]),
             Self::NoticeClicked { room_id, .. } => ("NoticeClicked", vec![id(room_id)]),
             Self::FileSaved { result, .. } => ("FileSaved", vec![ok(result.is_ok())]),
@@ -3839,7 +3843,12 @@ impl Worker {
             own_room_names.clone(),
             left.clone(),
         );
-        let mut own_members = notify::OwnMembers::default();
+        let mut own_members = notify::OwnMembers::new(
+            client.clone(),
+            self.events.clone(),
+            ignored.clone(),
+            left.clone(),
+        );
         let mut previews = Previews::default();
         let mut verifier = verify::Verifier::start(client, &active.crypto, self.events.clone());
         if caught_up_at_start {
@@ -8615,6 +8624,16 @@ mod tests {
             )),
         };
         assert_eq!(format!("{click:?}"), "NoticeClicked");
+        let late = MatrixEvent::LateNotice(Notice {
+            room_id: "!room:example.org".into(),
+            room: "Plans of example.org".into(),
+            sender: "Alice of example.org".into(),
+            body: "the secret plan for example.org".into(),
+            highlight: true,
+            thread: Some("$root:example.org".into()),
+        });
+        assert_eq!(format!("{late:?}"), "LateNotice(highlight: true)");
+        assert_eq!(late.describe(), "LateNotice(highlight: true)");
         // What `serve` asks for and is told: no room, no text, no event, no reason.
         let command = MatrixCmd::Agent(AgentCmd::Send {
             request: 4,

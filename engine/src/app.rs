@@ -133,6 +133,9 @@ const TOAST_SHORT: usize = 60;
 /// and for how long a detailed one stands for its room.
 const COUNT_NOTICE_WAIT: Duration = Duration::from_millis(1500);
 const DETAILED_COVERS: Duration = Duration::from_secs(10);
+/// For how long a count-based one stands for a detailed one that comes late: that one is
+/// for a message no older than this.
+const COUNTED_COVERS: Duration = crate::matrix::NOTICE_FRESH;
 /// Notification limits: per room, and in all within a window.
 const NOTICE_PER_ROOM: Duration = Duration::from_secs(5);
 const NOTICE_WINDOW: Duration = Duration::from_secs(30);
@@ -920,9 +923,11 @@ pub struct App {
     pub(crate) notification_permission: crate::notify::NotificationPermission,
     notification_preview: bool,
     /// Notifications made from a risen unread count, waiting to see whether a
-    /// detailed one arrives for the same room; and when each room last got one.
+    /// detailed one arrives for the same room; and when each room last got one, a
+    /// detailed one and one of the count.
     count_notices: Vec<(Instant, crate::matrix::Notice)>,
     detailed_notices: std::collections::HashMap<String, Instant>,
+    counted_notices: std::collections::HashMap<String, Instant>,
     /// Two lines per room in the room list, the second with the latest message.
     pub(crate) room_previews: bool,
     /// For which rooms the homeserver is asked to preview links (off by default).
@@ -1555,6 +1560,7 @@ impl App {
             notification_preview: true,
             count_notices: Vec::new(),
             detailed_notices: Default::default(),
+            counted_notices: Default::default(),
             room_previews: false,
             link_previews: crate::config::LinkPreviews::Off,
             date_style: crate::dates::DateStyle::DayMonth,
@@ -3736,6 +3742,33 @@ impl App {
         self.pending_notices.push(notice);
     }
 
+    /// A notification with sender and text: it is shown in place of one of the count that
+    /// waits for the same room.
+    fn on_detailed_notice(&mut self, notice: crate::matrix::Notice) {
+        self.detailed_notices
+            .insert(notice.room_id.clone(), Instant::now());
+        self.count_notices
+            .retain(|(_, waiting)| waiting.room_id != notice.room_id);
+        self.on_notice(notice);
+    }
+
+    /// One that comes some time after its message. If the count of its room was told
+    /// meanwhile, the message was: not again. If one of the count still waits, that is this
+    /// message or a newer one.
+    fn on_late_notice(&mut self, notice: crate::matrix::Notice) {
+        let waits = self
+            .count_notices
+            .iter()
+            .any(|(_, waiting)| waiting.room_id == notice.room_id);
+        let told = self
+            .counted_notices
+            .get(&notice.room_id)
+            .is_some_and(|at| at.elapsed() < COUNTED_COVERS);
+        if waits || !told {
+            self.on_detailed_notice(notice);
+        }
+    }
+
     /// The user clicked the desktop notification of a room: that room is opened, as
     /// if picked in the room list. Not while a question is open that has to be
     /// answered first (logging in, the recovery key, a device verification), and not
@@ -3839,12 +3872,16 @@ impl App {
         self.count_notices = waiting;
         self.detailed_notices
             .retain(|_, at| at.elapsed() < DETAILED_COVERS);
+        self.counted_notices
+            .retain(|_, at| at.elapsed() < COUNTED_COVERS);
         for (_, notice) in due {
             let covered = self
                 .detailed_notices
                 .get(&notice.room_id)
                 .is_some_and(|at| at.elapsed() < DETAILED_COVERS);
             if !covered {
+                self.counted_notices
+                    .insert(notice.room_id.clone(), Instant::now());
                 self.on_notice(notice);
             }
         }
@@ -4410,6 +4447,7 @@ impl App {
         self.os_requests.push(OsRequest::ClearNoticeIcons);
         self.count_notices.clear();
         self.detailed_notices.clear();
+        self.counted_notices.clear();
         self.shown_notices.clear();
         self.row_cache = None;
         self.session_restarting = false;
@@ -7768,13 +7806,8 @@ impl App {
             MatrixEvent::LinkPreview { url, result } => self.on_link_preview(&url, result),
             MatrixEvent::Spaces(_) if self.logged_out => {}
             MatrixEvent::Spaces(spaces) => self.apply_spaces(spaces),
-            MatrixEvent::Notice(notice) => {
-                self.detailed_notices
-                    .insert(notice.room_id.clone(), Instant::now());
-                self.count_notices
-                    .retain(|(_, waiting)| waiting.room_id != notice.room_id);
-                self.on_notice(notice);
-            }
+            MatrixEvent::Notice(notice) => self.on_detailed_notice(notice),
+            MatrixEvent::LateNotice(notice) => self.on_late_notice(notice),
             MatrixEvent::SuppressedNotice { room_id } => {
                 self.detailed_notices
                     .insert(room_id.clone(), Instant::now());
@@ -14849,6 +14882,61 @@ mod tests {
         assert_eq!(app.pending_notices.len(), 1);
         app.toast = None;
         assert!(!screen(&mut app).contains("do not disturb"));
+    }
+
+    /// A notification that comes some time after its message (its room's members were not
+    /// known) is shown as any other. If the room's count was told meanwhile the user knows
+    /// already: not a second time for the same message.
+    #[test]
+    fn a_late_notification_is_not_shown_again_for_what_the_count_has_told() {
+        use crate::matrix::Notice;
+        use crate::notify::NotifyMode;
+        let (mut app, _terminal, _commands) = connected();
+        app.notify_mode = NotifyMode::Terminal;
+        app.session_started = Instant::now().checked_sub(SESSION_SETTLE);
+        let late = |body: &str| {
+            MatrixEvent::LateNotice(Notice {
+                room_id: "!b".into(),
+                room: "Beta".into(),
+                sender: "ann".into(),
+                body: body.into(),
+                highlight: false,
+                thread: None,
+            })
+        };
+        let counted = |count: u64| {
+            let mut beta = summary("!b", "Beta", RoomCategory::Room, 0);
+            beta.server_notifications = count;
+            MatrixEvent::Rooms(vec![summary("!a", "Alpha", RoomCategory::Room, 0), beta])
+        };
+        let shown = |app: &mut App| -> Vec<String> {
+            // (The pause of the room is over.)
+            app.shown_notices.clear();
+            let (notices, ..) = app.take_notices();
+            notices.into_iter().map(|notice| notice.body).collect()
+        };
+        // The members came at once: the count that waits goes, the message is shown.
+        app.on_matrix(counted(1));
+        app.on_matrix(late("one"));
+        app.release_count_notices(Duration::ZERO);
+        assert_eq!(shown(&mut app), ["one"]);
+        app.detailed_notices.clear();
+        // They took their time, and the count was told.
+        app.on_matrix(counted(2));
+        app.release_count_notices(Duration::ZERO);
+        assert_eq!(shown(&mut app), ["2 new messages"]);
+        app.on_matrix(late("two"));
+        assert_eq!(shown(&mut app), [""; 0]);
+        // One more message came, and its count waits still.
+        app.on_matrix(counted(3));
+        app.on_matrix(late("three"));
+        app.release_count_notices(Duration::ZERO);
+        assert_eq!(shown(&mut app), ["three"]);
+        // Do not disturb holds a late one back as well.
+        app.counted_notices.clear();
+        app.do_not_disturb = true;
+        app.on_matrix(late("four"));
+        assert_eq!(shown(&mut app), [""; 0]);
     }
 
     #[test]
