@@ -22289,13 +22289,8 @@ if (sessionUrl && part("phone-live")) {
         5000,
       );
       if (r3PausedId) {
-        // After cancelling in-flight login, matrix-sdk's background secret-storage probe
-        // can race with saving.rs's automatic logout and receive 401; scoped to R3 only.
-        expectedFailures.push({
-          path: "/_matrix/client/v3/user/…/account_data/m.secret_storage.default_key",
-          status: 401,
-          after: "phone-live setup: three throwaway accounts and isolated rooms created",
-        });
+        // Nothing is asked for an account whose login is not kept: a request that the server
+        // refuses after the logout would be a failure of this suite.
         await r3Page.cmd("Fetch.continueRequest", { requestId: r3PausedId }).catch(() => {});
       }
       await r3Page.cmd("Fetch.disable").catch(() => {});

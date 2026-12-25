@@ -15,6 +15,7 @@ use matrix_sdk::authentication::oauth::{
     ClientId, ClientRegistrationData, OAuthSession, UserSession,
 };
 use matrix_sdk::encryption::{BackupDownloadStrategy, EncryptionSettings};
+use matrix_sdk::ruma::api::client::session::login;
 use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{OwnedDeviceId, UserId};
 use matrix_sdk::utils::local_server::LocalServerBuilder;
@@ -33,7 +34,7 @@ use super::keyring::{
     KeyringBackend, KeyringKey, PassphraseFileStore, ResolvePassphraseError, SecretServiceKeyring,
     SecretStoreMode, prepare_passphrase_for_save, resolve_passphrase, write_and_verify_keyring,
 };
-use super::saving::{LOGOUT_MOST, NotKept, Saving, session_of};
+use super::saving::{LOGOUT_MOST, NotKept, Saving, password_login, session_of};
 use super::{MatrixEvent, WorkerOptions};
 use crate::paths::Paths;
 
@@ -229,7 +230,7 @@ fn https_only(homeserver: &str) -> bool {
 /// wherever the server or one of its answers leads. Otherwise the settings are those the
 /// SDK gives its own (matrix-sdk 0.21, `HttpSettings::make_client`; the time for one
 /// request is that of [`super::requests`]' policies, which leave it at the SDK's).
-fn http_client(https_only: bool) -> reqwest::ClientBuilder {
+pub(super) fn http_client(https_only: bool) -> reqwest::ClientBuilder {
     let client = reqwest::Client::builder()
         .user_agent("matrix-rust-sdk")
         .min_tls_version(reqwest::tls::Version::TLS_1_2)
@@ -1864,22 +1865,22 @@ async fn commit_fresh_session<K: KeyringBackend>(
     options: &WorkerOptions,
     keyring: &K,
 ) -> Result<ActiveSession> {
+    let login = Login::of(&mem_client)?;
+    drop(mem_client);
     let saving = Saving::default();
-    commit_fresh_session_tracked(paths, mem_client, options, keyring, None, &saving).await
+    commit_fresh_session_tracked(paths, login, options, keyring, None, &saving).await
 }
 
 /// Keeps a login that was made in memory: it takes the profile over ([`Place`]) with
 /// stores that start empty. Not to be dropped once `saving` has begun.
 async fn commit_fresh_session_tracked<K: KeyringBackend>(
     paths: &Paths,
-    mem_client: Client,
+    login: Login,
     options: &WorkerOptions,
     keyring: &K,
     slot: Option<&super::ActiveClientSlot>,
     saving: &Saving,
 ) -> Result<ActiveSession> {
-    let login = Login::of(&mem_client)?;
-    drop(mem_client);
     let place = Place::take(paths, &login.target, None, options, keyring, saving).await?;
     place.move_in(None).await?;
     place.open(login, options, slot).await
@@ -1902,6 +1903,21 @@ impl Login {
             session,
             target,
         })
+    }
+
+    /// Of a login by password that the server of `client` has answered with `made`.
+    fn by_password(client: &Client, made: &login::v3::Response) -> Self {
+        let homeserver = client.homeserver().to_string();
+        let session = MatrixSession::from(made);
+        let auth = SavedAuth::Password {
+            session: session.clone(),
+        };
+        Self {
+            target: auth.target(&homeserver),
+            homeserver,
+            auth,
+            session: AuthSession::Matrix(session),
+        }
     }
 }
 
@@ -2220,7 +2236,7 @@ impl<'a, K: KeyringBackend> Place<'a, K> {
 )]
 async fn commit_preserved_reauth<K: KeyringBackend>(
     paths: &Paths,
-    mem_client: Client,
+    login: Login,
     existing_passphrase: &str,
     was_in_keyring: bool,
     kept_profile: Option<&str>,
@@ -2229,10 +2245,12 @@ async fn commit_preserved_reauth<K: KeyringBackend>(
     slot: Option<&super::ActiveClientSlot>,
     saving: &Saving,
 ) -> Result<ActiveSession> {
-    let homeserver = mem_client.homeserver().to_string();
-    let (auth, auth_session, target) = client_auth(&mem_client)?;
-    drop(mem_client);
-
+    let Login {
+        homeserver,
+        auth,
+        session: auth_session,
+        target,
+    } = login;
     let kept_profile = kept_profile.map(str::to_owned);
     let key = target.keyring_key(kept_profile.as_deref().unwrap_or(&paths.profile));
     // A passphrase moved into or out of the keyring writes over or deletes the entry:
@@ -2326,7 +2344,7 @@ async fn finish_reauth<K: KeyringBackend>(
 ) -> Result<ReauthOutcome> {
     finish_reauth_tracked(
         paths,
-        mem_client,
+        Login::of(&mem_client)?,
         expected,
         existing_passphrase,
         was_in_keyring,
@@ -2345,7 +2363,7 @@ async fn finish_reauth<K: KeyringBackend>(
 )]
 async fn finish_reauth_tracked<K: KeyringBackend>(
     paths: &Paths,
-    mem_client: Client,
+    login: Login,
     expected: &ReauthTarget,
     existing_passphrase: &str,
     was_in_keyring: bool,
@@ -2355,7 +2373,7 @@ async fn finish_reauth_tracked<K: KeyringBackend>(
     slot: Option<&super::ActiveClientSlot>,
     saving: &Saving,
 ) -> Result<ReauthOutcome> {
-    let (.., actual) = client_auth(&mem_client)?;
+    let actual = &login.target;
     // A store without its keys is not kept: it is set aside as it is. One that cannot
     // be looked into just now decides nothing. For another account nobody looks.
     let has_keys = if same_account(&expected.user_id, &actual.user_id) {
@@ -2380,7 +2398,7 @@ async fn finish_reauth_tracked<K: KeyringBackend>(
         ReauthDecision::KeepStore => {
             let session = commit_preserved_reauth(
                 paths,
-                mem_client,
+                login,
                 existing_passphrase,
                 was_in_keyring,
                 keyring_profile,
@@ -2398,8 +2416,7 @@ async fn finish_reauth_tracked<K: KeyringBackend>(
         ReauthDecision::ReplaceStore { reason } => {
             tracing::warn!(%reason, "re-authentication cannot reuse the existing store; starting fresh");
             let session =
-                commit_fresh_session_tracked(paths, mem_client, options, keyring, slot, saving)
-                    .await?;
+                commit_fresh_session_tracked(paths, login, options, keyring, slot, saving).await?;
             Ok(ReauthOutcome {
                 session,
                 kept_device: false,
@@ -2437,18 +2454,14 @@ pub(super) async fn login_password_tracked(
     }
     let at = LoginAt::Typed(homeserver.trim());
     let client = discover_memory_client(at).await?;
-    let login = client
-        .matrix_auth()
-        .login_username(username.trim(), password)
-        .initial_device_display_name(DEVICE_NAME)
-        .request_refresh_token();
-    saving
-        .ask(&client, None, login.send())
+    let request = password_login(username.trim(), password, None, DEVICE_NAME);
+    let made = saving
+        .ask(&client, None, request)
         .await
         .map_err(|err| at.failed(&err, format!("login was refused: {err}")))?;
     commit_fresh_session_tracked(
         paths,
-        client,
+        Login::by_password(&client, &made),
         options,
         &SecretServiceKeyring::new(),
         slot,
@@ -2501,20 +2514,15 @@ pub(super) async fn reauth_password_tracked(
     }
     let at = LoginAt::Again(&target.homeserver);
     let client = discover_memory_client(at).await?;
-    let login = client
-        .matrix_auth()
-        .login_username(&target.user_id, password)
-        .device_id(&target.device_id)
-        .initial_device_display_name(DEVICE_NAME)
-        .request_refresh_token();
     let renewed = (target.user_id.as_str(), target.device_id.as_str());
-    saving
-        .ask(&client, Some(renewed), login.send())
+    let request = password_login(renewed.0, password, Some(renewed.1), DEVICE_NAME);
+    let made = saving
+        .ask(&client, Some(renewed), request)
         .await
         .map_err(|err| at.failed(&err, format!("login was refused: {err}")))?;
     finish_reauth_tracked(
         paths,
-        client,
+        Login::by_password(&client, &made),
         target,
         existing_passphrase,
         was_in_keyring,
@@ -2644,6 +2652,11 @@ async fn run_oauth_login(
     }
 }
 
+/// How long the logout of a login by the browser waits for what the SDK asks the server on
+/// its own right after it: well within what an app that closes has for the logout
+/// ([`super::saving::LOGOUT_CLOSING`]).
+const LOOKS_MOST: Duration = Duration::from_millis(500);
+
 /// Logs the login by the browser of `client` out again: what became of it, `None`
 /// where there is none to log out. `renewed` is the user and the device of a login again:
 /// that device stays, as with a password ([`Saving::ask`]); so does one whose user the
@@ -2665,6 +2678,10 @@ async fn undo_browser_login(
     if stays {
         return None;
     }
+    // Logged in, the SDK looks after the account's encryption, in a task that nothing ends:
+    // it is let finish, or what it asks for comes after the login's end.
+    let looks = client.encryption();
+    let _ = crate::rt::timeout(LOOKS_MOST, looks.wait_for_e2ee_initialization_tasks()).await;
     let left = by_code::end_browser_login(&client, LOGOUT_MOST).await?;
     Some(NotKept {
         left,
@@ -2691,7 +2708,7 @@ pub(super) async fn login_browser_tracked(
     run_oauth_login(&client, at, events, None, saving).await?;
     commit_fresh_session_tracked(
         paths,
-        client,
+        Login::of(&client)?,
         options,
         &SecretServiceKeyring::new(),
         slot,
@@ -2720,7 +2737,7 @@ pub(super) async fn reauth_browser_tracked(
     run_oauth_login(&client, at, events, Some(target), saving).await?;
     finish_reauth_tracked(
         paths,
-        client,
+        Login::of(&client)?,
         target,
         existing_passphrase,
         was_in_keyring,
@@ -3486,7 +3503,7 @@ mod tests {
             if at_login_again {
                 let active = commit_preserved_reauth(
                     &paths,
-                    logged_in("DEV1").await,
+                    Login::of(&logged_in("DEV1").await).unwrap(),
                     &passphrase,
                     false,
                     None,
@@ -4607,7 +4624,7 @@ mod tests {
         mode(0o500).unwrap();
         let again = commit_preserved_reauth(
             &paths,
-            logged_in("DEV1").await,
+            Login::of(&logged_in("DEV1").await).unwrap(),
             &passphrase,
             false,
             None,

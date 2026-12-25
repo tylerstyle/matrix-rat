@@ -199,8 +199,12 @@ async fn logged_out_when_not_saved(renewed: Option<(&str, &str)>) -> bool {
         .await
         .unwrap();
     let saving = Saving::default();
-    let login = client.matrix_auth().login_username("alice", "alicepass");
-    saving.ask(&client, renewed, login.send()).await.unwrap();
+    let request = crate::matrix::saving::password_login("alice", "alicepass", None, "test");
+    let made = saving.ask(&client, renewed, request).await.unwrap();
+    assert_eq!(
+        (made.user_id.as_str(), made.device_id.as_str()),
+        (fake::ME, "NEW")
+    );
     assert!(!was_asked(&server, "logout"), "logged out while under way");
     drop(saving);
     if renewed.is_some_and(|(user, device)| device == "NEW" && user != "@bob:localhost") {
@@ -401,7 +405,7 @@ async fn a_stop_at_a_keyring_that_hangs_while_a_login_is_saved_comes_too_late() 
     let (options, saving) = (WorkerOptions::agent(KEYRING), Saving::default());
     let login = commit_fresh_session_tracked(
         &paths,
-        logged_in("NEW").await,
+        Login::of(&logged_in("NEW").await).unwrap(),
         &options,
         &keyring,
         None,
@@ -448,7 +452,7 @@ async fn a_stop_while_the_key_of_a_store_set_aside_is_kept_comes_too_late() {
     let (options, saving) = (WorkerOptions::agent(KEYRING), Saving::default());
     let login = commit_fresh_session_tracked(
         &paths,
-        logged_in("OLD").await,
+        Login::of(&logged_in("OLD").await).unwrap(),
         &options,
         &keyring,
         None,
@@ -489,7 +493,7 @@ async fn a_stop_while_a_login_again_is_saved_comes_too_late() {
     let (options, saving) = (WorkerOptions::agent(KEYRING), Saving::default());
     let login = finish_reauth_tracked(
         &paths,
-        again,
+        Login::of(&again).unwrap(),
         &target,
         &passphrase,
         false,
@@ -525,7 +529,7 @@ async fn an_app_that_closes_waits_for_a_login_at_a_keyring_that_answers_late() {
     let (options, saving) = (WorkerOptions::agent(KEYRING), Saving::default());
     let login = commit_fresh_session_tracked(
         &paths,
-        logged_in("NEW").await,
+        Login::of(&logged_in("NEW").await).unwrap(),
         &options,
         &keyring,
         None,
@@ -555,7 +559,7 @@ async fn an_app_that_closes_does_not_wait_for_ever_for_a_login_to_be_saved() {
     let (options, saving) = (WorkerOptions::agent(KEYRING), Saving::default());
     let login = commit_fresh_session_tracked(
         &paths,
-        logged_in("NEW").await,
+        Login::of(&logged_in("NEW").await).unwrap(),
         &options,
         &keyring,
         None,
@@ -608,7 +612,7 @@ async fn a_stop_before_a_login_is_saved_leaves_everything_as_it_was() {
         let (options, saving) = (WorkerOptions::agent(KEYRING), Saving::default());
         let login = commit_fresh_session_tracked(
             &paths,
-            logged_in("OLD").await,
+            Login::of(&logged_in("OLD").await).unwrap(),
             &options,
             &keyring,
             None,

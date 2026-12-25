@@ -18,6 +18,7 @@ use crate::matrix::{Left, LoginNext, MatrixCmd, MatrixEventRx, Secret};
 
 const LOGOUT: &str = "/_matrix/client/v3/logout";
 const REVOKE: &str = "/oauth/revoke";
+const OWN_DATA: &str = "/account_data/";
 const BOB: &str = "@bob:localhost";
 const LOGGED_OUT: &str = " The login was not kept: its new session was logged out again.";
 
@@ -54,6 +55,8 @@ struct Does {
     unnamed: AtomicBool,
     /// Its answer to a login takes a moment.
     slow: AtomicBool,
+    /// So does its next one about the account's own data.
+    ponders: AtomicBool,
 }
 
 impl Does {
@@ -107,6 +110,9 @@ impl Does {
                 Some(Reply::Json(who.to_string()))
             }
             LOGOUT | REVOKE if on(&self.keeps) => Some(refused()),
+            path if path.contains(OWN_DATA) && self.ponders.swap(false, Ordering::SeqCst) => {
+                Some(Reply::Late("{}".to_owned()))
+            }
             _ => None,
         }
     }
@@ -223,6 +229,20 @@ fn logged_out_once(kind: ReauthKind, server: &fake::Server) {
     }
 }
 
+/// Nothing goes to the server any more once it was asked to end the login; and a login by
+/// password that is not used asks nothing else at all.
+async fn asks_nothing_more(kind: ReauthKind, server: &fake::Server) {
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let (began, ended) = match kind {
+        ReauthKind::Password => (LOGIN, LOGOUT),
+        ReauthKind::Browser => (REVOKE, REVOKE),
+    };
+    let paths: Vec<_> = server.requests().into_iter().map(|r| r.path).collect();
+    let began = paths.iter().rposition(|path| path == began).unwrap();
+    let after: Vec<_> = paths[began + 1..].iter().filter(|p| *p != ended).collect();
+    assert!(after.is_empty(), "{after:?}");
+}
+
 fn not_logged_out(server: &fake::Server) {
     assert!(asked(server, LOGOUT).is_empty() && asked(server, REVOKE).is_empty());
 }
@@ -287,9 +307,11 @@ async fn a_login_again_as_another_account_is_refused_and_changes_nothing() {
             let before = files(&paths.data_dir);
             *does.user.lock().unwrap() = Some(BOB);
             does.keeps.store(keeps, Ordering::SeqCst);
+            does.ponders.store(true, Ordering::SeqCst);
             let Err(said) = ends(&paths, Some(waits.clone()), again(kind)).await else {
                 panic!("another account took the profile");
             };
+            does.ponders.store(false, Ordering::SeqCst);
             // The list of devices is the other account's: in the profile's own one, the
             // device of that name is the one whose keys are here.
             let then = then(keeps, BOB);
@@ -297,6 +319,7 @@ async fn a_login_again_as_another_account_is_refused_and_changes_nothing() {
                  @alice:localhost's. Log in as that account (if your browser picks the \
                  other, sign out there first), or choose \"Log out\" to use another one.";
             assert_eq!(said, format!("{why}{then}"));
+            asks_nothing_more(kind, &server).await;
             logged_out_once(kind, &server);
             assert!(files(&paths.data_dir) == before, "the profile changed");
 

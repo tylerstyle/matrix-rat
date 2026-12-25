@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
+use matrix_sdk::authentication::matrix::MatrixSession;
 use matrix_sdk::authentication::oauth::registration::{
     ApplicationType, ClientMetadata, Localized, OAuthGrantType,
 };
@@ -21,6 +22,7 @@ use matrix_sdk::authentication::oauth::{ClientId, OAuthSession, UserSession};
 use matrix_sdk::config::StoreConfig;
 use matrix_sdk::encryption::{BackupDownloadStrategy, EncryptionSettings};
 use matrix_sdk::ruma::api::client::discovery::get_authorization_server_metadata;
+use matrix_sdk::ruma::api::client::session::login;
 use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{DeviceId, OwnedDeviceId};
 use matrix_sdk::{AuthSession, Client, SessionMeta, SessionTokens};
@@ -44,7 +46,7 @@ pub use super::{
 use crate::logsafe::Why;
 use crate::matrix::crypto_handle::CryptoHandle;
 use crate::matrix::media_store::LeanMediaStore;
-use crate::matrix::saving::{NotKept, Saving};
+use crate::matrix::saving::{NotKept, Saving, password_login};
 use crate::matrix::{Left, MatrixCmd, MatrixEvent, WorkerOptions};
 use crate::paths::Paths;
 
@@ -520,14 +522,19 @@ struct NewSession {
 }
 
 impl NewSession {
-    /// The session of a memory client that has just logged in with a password.
-    fn of_password_login(client: &Client, typed_homeserver: Option<&str>) -> Result<Self> {
-        let session = client
-            .matrix_auth()
-            .session()
-            .ok_or_else(|| anyhow!("The login gave no session."))?;
-        let homeserver = client.homeserver().to_string();
-        Ok(Self {
+    /// The session of a login by password that the server of `client`, a memory client, has
+    /// answered with `made`.
+    fn of_password_login(
+        client: &Client,
+        made: &login::v3::Response,
+        typed_homeserver: Option<&str>,
+    ) -> Self {
+        let session = MatrixSession::from(made);
+        // Where the answer says the server is, as the SDK's own login has it.
+        let named = made.well_known.as_ref();
+        let named = named.and_then(|named| Url::parse(&named.homeserver.base_url).ok());
+        let homeserver = named.unwrap_or_else(|| client.homeserver()).to_string();
+        Self {
             give_back: GiveBack::Logout {
                 homeserver: homeserver.clone(),
             },
@@ -538,7 +545,7 @@ impl NewSession {
             tokens: session.tokens.clone().into(),
             login: Login::Password,
             session: AuthSession::Matrix(session),
-        })
+        }
     }
 
     /// Its tokens, to give back if the login is not kept (a login again's only by
@@ -1602,16 +1609,12 @@ pub async fn login_password(
     }
     let local = local()?;
     let client = memory_client(homeserver.trim()).await?;
-    let login = client
-        .matrix_auth()
-        .login_username(username.trim(), password)
-        .initial_device_display_name(DEVICE_NAME)
-        .request_refresh_token();
-    saving
-        .ask(&client, None, login.send())
+    let request = password_login(username.trim(), password, None, DEVICE_NAME);
+    let made = saving
+        .ask(&client, None, request)
         .await
         .map_err(|err| refused(&err))?;
-    let new = NewSession::of_password_login(&client, Some(homeserver))?;
+    let new = NewSession::of_password_login(&client, &made, Some(homeserver));
     drop(client);
     commit_fresh(&local, new, options, saving).await
 }
@@ -1635,18 +1638,13 @@ pub async fn reauth_password(
     }
     let local = local()?;
     let client = memory_client(&target.homeserver).await?;
-    let login = client
-        .matrix_auth()
-        .login_username(&target.user_id, password)
-        .device_id(&target.device_id)
-        .initial_device_display_name(DEVICE_NAME)
-        .request_refresh_token();
     let renewed = (target.user_id.as_str(), target.device_id.as_str());
-    saving
-        .ask(&client, Some(renewed), login.send())
+    let request = password_login(renewed.0, password, Some(renewed.1), DEVICE_NAME);
+    let made = saving
+        .ask(&client, Some(renewed), request)
         .await
         .map_err(|err| refused(&err))?;
-    let new = NewSession::of_password_login(&client, None)?;
+    let new = NewSession::of_password_login(&client, &made, None);
     drop(client);
     finish_reauth(
         &local,
