@@ -1182,7 +1182,10 @@ impl App {
             }
             DevicesEvent::Grant { request, step } => self.on_grant(request, step),
             DevicesEvent::RecoveryHint => self.devices.recovery_hint = true,
-            DevicesEvent::KeyUnconfirmed => self.devices.key_unconfirmed = true,
+            DevicesEvent::KeyUnconfirmed => {
+                self.devices.key_unconfirmed = true;
+                self.devices.key_unsaved = true;
+            }
             DevicesEvent::Exported { request, result } => {
                 let shown = match &mut self.modal {
                     Some(Modal::Keys(popup)) => match &mut popup.stage {
@@ -3038,9 +3041,17 @@ pub(super) mod tests {
         assert!(!key_confirmed(&drain(&mut commands)));
         app.on_tick();
         assert!(app.modal.is_none());
+        // Until then the status page does not say that the key unlocks anything.
+        let unsaved = "! Recovery is set up, but you have not said";
+        let ready = "✓ Recovery is set up: your recovery key";
+        app.perform(Action::Setting(Setting::KeyBackup));
+        let text = screen(&mut app, &mut terminal);
+        find(&text, unsaved);
+        find(&text, "Reset recovery key…");
+        assert!(!text.contains(ready), "{text}");
 
         // I have it: no start asks again.
-        let (mut app, _terminal, mut commands) = with_recovery();
+        let (mut app, mut terminal, mut commands) = with_recovery();
         app.on_matrix(devices(DevicesEvent::KeyUnconfirmed));
         app.verify.last_key = None;
         app.on_tick();
@@ -3049,9 +3060,11 @@ pub(super) mod tests {
         app.on_event(key(KeyCode::Enter));
         assert!(app.modal.is_none());
         assert!(key_confirmed(&drain(&mut commands)));
+        app.perform(Action::Setting(Setting::KeyBackup));
+        find(&screen(&mut app, &mut terminal), ready);
 
         // A new key: made, shown, and once said to be saved, no start asks again.
-        let (mut app, _terminal, mut commands) = with_recovery();
+        let (mut app, mut terminal, mut commands) = with_recovery();
         app.on_matrix(devices(DevicesEvent::KeyUnconfirmed));
         app.verify.last_key = None;
         app.on_tick();
@@ -3080,6 +3093,9 @@ pub(super) mod tests {
         app.devices_click(Click::KeySaved);
         assert!(shown_key(&mut app).is_none());
         assert!(key_confirmed(&drain(&mut commands)));
+        app.modal = None;
+        app.perform(Action::Setting(Setting::KeyBackup));
+        find(&screen(&mut app, &mut terminal), ready);
 
         // Where no new key can be made here (an unverified device), it is not offered.
         let (mut app, _terminal, _commands) = without_recovery();

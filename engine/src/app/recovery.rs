@@ -166,6 +166,7 @@ impl App {
                         return;
                     }
                     self.modal = None;
+                    self.devices.key_unsaved = false;
                     self.send_matrix(MatrixCmd::Devices(DevicesCmd::KeyConfirmed));
                     self.show_toast("Keep your recovery key safe.");
                 }
@@ -445,6 +446,7 @@ impl App {
         }
         self.show_toast(text);
         // No start offers a new key any more.
+        self.devices.key_unsaved = false;
         self.send_matrix(MatrixCmd::Devices(DevicesCmd::KeyConfirmed));
     }
 

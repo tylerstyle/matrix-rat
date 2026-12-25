@@ -569,7 +569,7 @@ room, or in their details.)
   leaves anyway, without the key. If matrix-rat ends some other way before
   **I've saved it** (killed, or a phone that drops the page), its next start says so
   and offers **Make a new key**, **I have it**, or **Later** (asked again at the next
-  start). Both are in the
+  start; until then this page says that the key may not be saved). Both are in the
   command palette too ("Set up key backup and recovery…", "Reset recovery key…"), greyed
   with the reason where they cannot be done. `e` exports all message keys of this device to a file protected
   by a passphrase, `i` imports such a file (from matrix-rat or Element); drop the file
