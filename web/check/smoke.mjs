@@ -7163,13 +7163,15 @@ if (sessionUrl && part("session")) {
   cut = true;
   const offline = (value) => page.cmd("Network.emulateNetworkConditions",
     { offline: value, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
-  // The status line says so as soon as the browser knows, not when a request fails.
-  await offline(true);
+  // The status line says so as soon as the browser knows, not when a request fails; and it
+  // did not say so before.
   const bottomSays = (t, word) => t.split("\n").slice(-2).join("\n").includes(word);
+  const wasSynced = await page.waitFor((t) => synced(t) && !bottomSays(t, "offline"), "synced before", 60000);
+  await offline(true);
   const saidOffline = await page.waitFor((t) => bottomSays(t, "offline"), "offline without a network", 2000);
   await offline(false);
   ok("without a network the status line says offline at once, and synced again once it is back",
-    saidOffline && await page.waitFor(synced, "the sync with the network back", 20000));
+    wasSynced && saidOffline && await page.waitFor(synced, "the sync with the network back", 20000));
   await offline(true);
   await page.navigate(sessionUrl);
   const offlineRooms = await page.waitFor((t) => t.includes("Rooms") && !t.includes("no rooms yet") &&
