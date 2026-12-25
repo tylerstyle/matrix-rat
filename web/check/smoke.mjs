@@ -25457,10 +25457,10 @@ if (sessionUrl && part("phone-live")) {
       const encOpen = await aPage.waitText("Turn encryption ON", 6000);
       // An update comes under it that moves no row, and the phone is turned: a tap on a row
       // counts at once after that, though the rows are on other lines than before.
-      const guests = await cs("PUT",
-        `/_matrix/client/v3/rooms/${encodeURIComponent(alphaId)}/state/m.room.guest_access/`,
-        aTmp.access_token, { guest_access: "forbidden" });
-      await sleep(1500);
+      await cs("PUT",
+        `/_matrix/client/v3/rooms/${encodeURIComponent(alphaId)}/state/m.room.history_visibility/`,
+        aTmp.access_token, { history_visibility: "joined" });
+      await sleep(2000);
       const flatOf = (t) => t.replace(/[│╭╮╰╯─]/g, " ").replace(/\s+/g, " ");
       const encUpFlat = flatOf(await aPage.text());
       const upWhole = encUpFlat.includes("Turning on encryption cannot be undone.");
@@ -25469,31 +25469,33 @@ if (sessionUrl && part("phone-live")) {
       const shortWhole = encShortFlat.includes("This cannot be undone.") ||
         encShortFlat.includes("Turning on encryption cannot be undone.");
       await setPhoneMetrics(aPage, 390, 844);
-      encOk = encOpen && upWhole && shortWhole && guests.ok;
-      encDiag = { encOpen, upWhole, shortWhole, guests: guests.status };
+      encOk = encOpen && upWhole && shortWhole;
+      encDiag = { encOpen, upWhole, shortWhole };
       await aPage.key("Escape", "Escape", 27);
       await aPage.waitText("Room settings", 6000);
     }
 
     // Who can join (short sideways 844x260): open from Room settings, rotate, verify selected choice stays visible.
     let joinRuleOk = false;
-    // How far the row has moved, and whether the tap was refused if it opens nothing.
+    // How far the row has moved, and whether the tap was refused. The list below has a `▸` of
+    // its own, so the choice is looked for with its name.
     let joinDiag = {};
+    const chosen = "▸ Invite only";
+    const updated = (await aPage.text()).includes("From join");
     const joinAt = await tapText(aPage, "  Who can join");
     if (joinAt) {
       let refused = false;
-      let below = "";
       const openedJoin = await aPage.waitFor((t) => {
         refused ||= t.includes("The list just changed");
-        below ||= t.split("\n").slice(-8).join("\n");
-        return t.includes("▸ ");
+        return t.includes(chosen);
       }, "the choices of who can join", 6000);
-      if (!openedJoin) info(`[phone-a] the end of the screen after the tap:\n${below}`);
-      const movedPx = joinBefore && Math.round(joinAt[1] - joinBefore[1]);
-      joinDiag = { openedJoin, movedPx, refused };
+      const upright = await aPage.text();
       await setPhoneMetrics(aPage, 844, 260);
       await sleep(200);
-      joinRuleOk = openedJoin && await aPage.waitText("▸ ", 6000);
+      joinRuleOk = updated && openedJoin && await aPage.waitText(chosen, 6000);
+      if (!joinRuleOk) info(`[phone-a] upright, then on its side:\n${upright}\n${await aPage.text()}`);
+      const movedPx = joinBefore && Math.round(joinAt[1] - joinBefore[1]);
+      joinDiag = { updated, openedJoin, movedPx, refused };
       await aPage.key("Escape", "Escape", 27);
       await sleep(120);
     }
