@@ -14,8 +14,9 @@
 4. Writes manifest.webmanifest for the public URL (/ locally, /matrix-rat/ on Pages).
 5. Writes the service worker (sw.js, docs/WEB-PHASE-2.md §5) into the staging directory:
    the one in web/ with this build's name (the version and a digest of every file and of
-   the worker itself) and its files (each path with its integrity) filled in. Last, so
-   it sees the finished page, icons and manifest as shipped.
+   the worker itself), its files (each path with its integrity) and the page's preload of
+   the wasm, which the worker leaves out of the page it keeps, filled in. Last, so it sees
+   the finished page, icons and manifest as shipped.
 
 Prints nothing but its kind of failure; never host paths or file contents.
 """
@@ -252,18 +253,34 @@ def build_name(
     return f"{version}-{digest}"
 
 
+def wasm_preload_tag(html: str) -> str:
+    """The page's one preload of the wasm (`rel="preload"`, `as="fetch"`), exactly as trunk
+    wrote it. The preloads of the fonts and the `modulepreload` are other tags."""
+    tags = [
+        tag
+        for tag in re.findall(r"<link\b[^>]*>", html)
+        if re.search(r'\srel="preload"', tag) and re.search(r'\sas="fetch"', tag)
+    ]
+    if len(tags) != 1 or not re.search(r'\shref="[^"]*_bg\.wasm"', tags[0]):
+        raise PostBuildError("expected exactly one preload of the wasm in the page")
+    return tags[0]
+
+
 def fill_worker(
     template: str,
     build: str,
     files: list[tuple[str, str]],
     on_demand: list[tuple[str, str]],
+    wasm_preload: str,
 ) -> str:
-    """The worker with this build's name, install files, and on-demand assets filled in."""
+    """The worker with this build's name, install files, on-demand assets, and the page's
+    preload of the wasm filled in."""
     filled = template
     for marker, value in (
         ('/* build */ ""', json.dumps(build)),
         ("/* files */ []", json.dumps([list(entry) for entry in files], indent=2)),
         ("/* on_demand */ []", json.dumps([list(entry) for entry in on_demand], indent=2)),
+        ('/* wasm_preload */ ""', json.dumps(wasm_preload)),
     ):
         if filled.count(marker) != 1:
             raise PostBuildError("the worker's placeholders not found")
@@ -1400,7 +1417,13 @@ def run_post_build(stage: Path, repo_root: Path, env: dict[str, str]) -> None:
         raise PostBuildError("service worker template could not be read") from exc
     files = worker_files(stage)
     on_demand = on_demand_files(stage)
-    worker = fill_worker(template, build_name(version, files, on_demand, template), files, on_demand)
+    worker = fill_worker(
+        template,
+        build_name(version, files, on_demand, template),
+        files,
+        on_demand,
+        wasm_preload_tag(html),
+    )
     (stage / WORKER).write_text(worker, encoding="utf-8")
 
 
