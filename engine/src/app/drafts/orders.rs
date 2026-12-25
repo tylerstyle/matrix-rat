@@ -1261,12 +1261,12 @@ fn a_draft_survives_whatever_order_things_happen_in() {
 
 /// Orders that lost a word, doubled one or sent it unseen, at one time or another. (A change of
 /// what is done here makes other orders of the same numbers.)
-const FAILED_ONCE: [u64; 48] = [
+const FAILED_ONCE: [u64; 50] = [
     296, 1_357, 1_439, 1_762, 2_367, 2_636, 3_168, 3_926, 5_078, 5_654, 6_240, 6_531, 6_913, 7_124,
     8_316, 9_358, 10_098, 10_142, 11_242, 11_919, 12_117, 12_416, 12_648, 13_582, 13_786, 15_131,
     15_753, 18_494, 19_163, 19_423, 19_574, 20_699, 21_279, 21_428, 21_711, 21_983, 22_045, 22_237,
     24_234, 25_820, 29_379, 29_738, 1_003_206, 1_022_586, 1_030_079, 1_039_038, 1_048_515,
-    1_053_849,
+    1_053_849, 5_030_057, 5_046_477,
 ];
 
 #[test]

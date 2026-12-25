@@ -1083,8 +1083,17 @@ impl App {
         marks: Vec<crate::complete::MentionMark>,
         new: bool,
     ) {
-        let below = self.drafts.unseen.take().filter(|unseen| {
-            unseen.scope == *scope && self.draft_text(scope).starts_with(&unseen.text)
+        let front = match (&self.compose_mode, &self.edit_stash) {
+            (ComposeMode::Edit(_), Some(stash)) => stash,
+            _ => self.composer.text(),
+        };
+        // (Behind a command it goes above what waits there, not above the command.)
+        let behind = self.takes_caption(scope, front) || self.waits_for(scope, front);
+        let below = self.drafts.unseen.take();
+        let below = below.filter(|unseen| unseen.scope == *scope);
+        let below = below.filter(|unseen| match behind {
+            true => self.waits_behind(scope, &unseen.text),
+            false => self.draft_text(scope).starts_with(&unseen.text),
         });
         self.put_back_open(scope, text, marks);
         if new || below.is_some() {
@@ -2539,7 +2548,10 @@ impl App {
             false => self.waiting_draft(&scope).unwrap_or_default(),
         };
         let kept = self.drafts.to_store(&scope, now.clone());
-        let differs = self.drafts.stored.get(&scope) != Some(&kept);
+        // (What was kept for a worker before this one was known is not the draft any more.)
+        let owner = self.user_id.as_deref();
+        let differs = self.drafts.stored.get(&scope) != Some(&kept)
+            || self.offline_drafts.dirty_contains(owner, &scope);
         if open {
             self.drafts.seen = Some((scope, now));
             // Stored at the next pause.

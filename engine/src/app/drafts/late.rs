@@ -2164,3 +2164,47 @@ fn a_text_with_a_command_in_it_stays_whole_as_the_drafts_file_comes() {
     run.work();
     assert_eq!(run.after_a_restart(), all);
 }
+
+/// Something was typed and deleted without a connection, and the conversation left. The new
+/// worker tells the stored draft before the session is there: it stays in the store.
+#[test]
+fn a_stored_draft_told_before_the_session_is_back_is_not_deleted() {
+    let mut run = Run::new(false);
+    run.crash();
+    run.type_text("mine");
+    run.app.save_idle_draft(Duration::ZERO);
+    run.clear();
+    run.app.save_idle_draft(Duration::ZERO);
+    let (handle, commands) = MatrixHandle::for_test();
+    run.app.attach_worker(handle);
+    run.commands = commands;
+    run.app.perform(Action::OpenRoom(1));
+    run.answer();
+    let user_id = ME.to_owned();
+    run.app.on_matrix(MatrixEvent::LoggedIn { user_id });
+    run.work();
+    assert_eq!(run.held(), OLD);
+    assert_eq!(run.after_a_restart(), OLD);
+}
+
+/// A message went without the command that waits in its chat, and the stored draft comes in
+/// that moment. It waits for the command, and is not taken for seen as that is run.
+#[test]
+fn a_stored_draft_that_waits_for_a_command_nobody_looked_at_is_not_seen_either() {
+    let mut run = Run::new(false);
+    run.type_text("/poll Lunch?");
+    begun_for_the_chat(&mut run, "hello ann");
+    run.key(KeyCode::Enter);
+    assert_eq!(run.composer(), "/poll Lunch?");
+    run.answer();
+    run.app.after_a_pause();
+    run.type_text("!");
+    run.key(KeyCode::Enter);
+    run.app.modal = None;
+    assert_eq!(run.composer(), OLD);
+    run.clear();
+    assert_eq!(run.composer(), OLD);
+    run.key(KeyCode::Enter);
+    run.work();
+    assert_eq!(run.sent, ["hello ann"]);
+}
