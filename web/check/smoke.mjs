@@ -22355,6 +22355,15 @@ const UNGATED = `(() => {
 const linesOf = (said) => consoleLines.filter((line) => line.includes(`matrix-rat: ${said}`)).length;
 const LOADS_AGAIN = "a write was refused while the page was frozen: this page loads again";
 const RUNS_ON = "page resumed: re-acquired worker lock and resumed sync";
+const STOPS = "a write was refused while the page was frozen: this page stopped";
+const SLEPT = "The browser put this page to sleep in the middle of its work.";
+// Whether the browser would ask before leaving the page: the app's answer to `beforeunload`.
+const wouldAsk = (page) => page.eval(`(() => {
+  const leaving = document.createEvent("BeforeUnloadEvent");
+  leaving.initEvent("beforeunload", false, true);
+  window.dispatchEvent(leaving);
+  return leaving.defaultPrevented;
+})()`);
 async function openRoomBy(page, name) {
   await page.key("k", "KeyK", 75, 2);
   await page.type(name.toLowerCase());
@@ -22380,9 +22389,12 @@ if (sessionUrl && part("wake")) {
   secrets.push(room);
   await askServer(own.token, "POST", `join/${encodeURIComponent(room)}`, {});
   const tab = await Page.open("wake", null);
+  const dir = mkdtempSync(join(tmpdir(), "mr-wake-"));
+  writeFileSync(join(dir, "wake-notes.txt"), "notes");
   let over = null;
   try {
     await tab.cmd("Runtime.addBinding", { name: "__raceNow" });
+    await tab.cmd("Page.setInterceptFileChooserDialog", { enabled: true });
     await tab.cmd("Page.addScriptToEvaluateOnNewDocument", { source: RACE });
     await tab.navigate(sessionUrl);
     const { loggedIn, record } = await logInOn(tab, user, password);
@@ -22436,6 +22448,103 @@ if (sessionUrl && part("wake")) {
       refused === "AbortError" && again === 1 && back && starts === 1 && anew,
       `refused=${refused}, said=${again}, back=${back}, starts=${starts}, new document=${anew}`);
 
+    // Where the browser would ask before the page is left, it does not load again by itself:
+    // it stops, and says what is to be done again. Its Reload link does the rest.
+    const refusedAndStops = async () => {
+      // It has not loaded again by itself just now, which would be reason enough to stop.
+      await tab.eval("sessionStorage.removeItem('mr.load_again'); window.__sameDocument = true");
+      const starts = linesOf("session restored");
+      await freeze();
+      const why = await tab.eval(`(() => { try { indexedDB.open("mr-check"); return ""; } catch (err) { return err.name; } })()`);
+      const stopped = await wake(STOPS);
+      await sleep(1500);
+      const same = await tab.eval("window.__sameDocument === true").catch(() => false);
+      return { why, stopped, stays: same && linesOf("session restored") === starts, ...(await tab.overlay()) };
+    };
+    const reloadByHand = async (what) => {
+      await tab.eval("document.getElementById('overlay-link')?.click(); true").catch(() => {});
+      return tab.waitFor((t) => isSyncedScreen(t) && t.split("\n")[0].includes("Wake"), what, 30000);
+    };
+    const chosen = waitEvent("Page.fileChooserOpened", (d) => d.sessionId === tab.sessionId, 15000).catch(() => null);
+    const askedBefore = await wouldAsk(tab);
+    await tab.key("a", "KeyA", 65, 1);
+    const chooser = await chosen;
+    if (chooser) await tab.cmd("DOM.setFileInputFiles", { backendNodeId: chooser.backendNodeId, files: [join(dir, "wake-notes.txt")] });
+    const waits = !!chooser && (await tab.waitFor((t) => t.includes("wake-notes.txt") && t.includes("✕"), "the picked file", 10000));
+    const askedWithFile = await wouldAsk(tab);
+    const withFile = await refusedAndStops();
+    const fileBack = await reloadByHand("the room after the reload by hand");
+    ok("wake: with a file picked and not sent, for which the browser would ask, the tab does not load again by itself: it says that the file has to be added again",
+      waits && !askedBefore && askedWithFile && withFile.why === "AbortError" && withFile.stopped === 1 && withFile.stays &&
+        withFile.linkText === "Reload" && withFile.text === `${SLEPT} Reload to continue. Files or a recording that were not sent have to be added again.` && fileBack,
+      `waits=${waits}, would ask=${askedBefore}/${askedWithFile}, refused=${withFile.why}, said=${withFile.stopped}, stays=${withFile.stays}, text=${withFile.text}, back=${fileBack}`);
+
+    // A recovery key on the screen is not shown again: after the reload the app offers a new
+    // one, once nothing is written in the composer.
+    const composer = await tab.find("3 Message");
+    if (composer) await tab.click(composer[0], composer[1] + (await tab.geometry()).cellH);
+    await tab.key("End", "End", 35);
+    for (let n = 0; n < "half a sentence".length; n++) await tab.key("Backspace", "Backspace", 8);
+    const keyShown = async (title) => {
+      const shown = await tab.waitFor((t) => t.includes(title) || t.includes("account password"), title, 30000);
+      if (shown && (await tab.text()).includes("account password")) {
+        await sleep(1200);
+        await tab.type(password);
+        await tab.key("Enter", "Enter", 13);
+        await tab.waitText(title, 30000);
+      }
+      const flat = (await tab.text()).replace(/[│╭╮╰╯─]/g, " ").replace(/\s+/g, " ");
+      const key = /\b(Es[1-9A-HJ-NP-Za-km-z]{2}(?:\s+[1-9A-HJ-NP-Za-km-z]{4}){11})\b/.exec(flat)?.[1] ?? "";
+      if (key) {
+        secret(key);
+        secrets.push(...key.split(/\s+/));
+      }
+      return flat.includes(title) && !!key;
+    };
+    // The page of the key backup, once it shows `button` and may do it; then that button.
+    const onKeyBackup = async (button, also = () => true) => {
+      await tab.key("p", "KeyP", 80, 2);
+      await tab.waitText("Command palette", 10000);
+      await tab.type("Key backup");
+      await tab.key("Enter", "Enter", 13);
+      const there = await tab.waitFor((t) => t.includes(button) && !t.includes("not known yet") && also(t), `${button} on the page of the key backup`, 20000);
+      const at = await tab.find(button);
+      if (at) await tab.click(at[0], at[1]);
+      return there && !!at;
+    };
+    await onKeyBackup("Set up recovery…");
+    await tab.waitText("Setting up recovery backs up", 10000);
+    await sleep(1200);
+    await tab.key("Enter", "Enter", 13);
+    const shownFirst = await keyShown("Your recovery key");
+    const askedWithKey = await wouldAsk(tab);
+    const withKey = await refusedAndStops();
+    ok("wake: with a recovery key on the screen the tab does not load again by itself: it says how to make a new one",
+      shownFirst && askedWithKey && withKey.why === "AbortError" && withKey.stopped === 1 && withKey.stays && withKey.linkText === "Reload" &&
+        withKey.text === `${SLEPT} Reload to continue. If you did not save your new recovery key, make a new one: open Settings, then Key backup.`,
+      `shown=${shownFirst}, would ask=${askedWithKey}, refused=${withKey.why}, said=${withKey.stopped}, stays=${withKey.stays}, text=${withKey.text}`);
+    const keyBack = await reloadByHand("the room after the reload with a key");
+    // By itself, at that start; put away, and then at the place the stopped page named.
+    const offered = await tab.waitText("Make a new key", 25000);
+    await sleep(1200);
+    await tab.key("Escape", "Escape", 27);
+    await tab.waitGone("Make a new key", 5000);
+    const notGood = await onKeyBackup("Reset recovery key…", (t) => t.includes("you have not said") && !t.includes("your recovery key unlocks"));
+    await tab.waitText("Make a new key", 10000);
+    await sleep(1200);
+    await tab.key("Enter", "Enter", 13);
+    const shownAnew = await keyShown("Your new recovery key");
+    ok("wake: the start after it offers a new recovery key, the key backup does not call the lost one good, and a new one can be made there",
+      keyBack && offered && notGood && shownAnew, `back=${keyBack}, offered=${offered}, not called good=${notGood}, made=${shownAnew}`);
+    const savedAt = await tab.find("I've saved it");
+    await sleep(1200);
+    if (savedAt) await tab.click(savedAt[0], savedAt[1]);
+    await tab.waitGone("Your new recovery key", 10000);
+    for (let n = 0; n < 4 && (await tab.text()).includes("Key backup"); n++) {
+      await tab.key("Escape", "Escape", 27);
+      await sleep(300);
+    }
+
     await afterStart(tab, user);
     await over.cmd("Page.bringToFront");
     await sleep(1000);
@@ -22446,6 +22555,7 @@ if (sessionUrl && part("wake")) {
   } finally {
     if (over) await over.close().catch(() => {});
     await tab.close().catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
     for (const { token } of [own, sender]) {
       await askServer(token, "POST", `rooms/${encodeURIComponent(room)}/leave`, {}).catch(() => {});
       await askServer(token, "POST", "logout/all", {}).catch(() => {});
@@ -22871,7 +22981,9 @@ if (sessionUrl && wakeRuns.some((names) => names.length > 0)) {
 //         fifth. After it the message is there, the draft is sent, and another one is read.
 //   send  after a message was sent: as the first write after Enter begins, up to the sixth, or
 //         as its request goes out. After it the message is in the room once, or it is back
-//         in the composer, from where it is sent.
+//         in the composer, from where it is sent. A page frozen before its send queue said
+//         that it has the message does not load again by itself: it stops, says to look
+//         whether the message was sent, and its Reload link is clicked here.
 const againRuns = ["sync", "send"].filter((kind) => {
   for (const name of ["wake-again", `wake-again-${kind}`]) knownParts.add(name);
   return only?.has("wake-again") || only?.has(`wake-again-${kind}`);
@@ -22973,7 +23085,9 @@ if (sessionUrl && againRuns.length > 0) {
       await over.cmd("Page.bringToFront");
       await sleep(300);
     };
-    // Frozen at `at`, which `cause` brings about, and awake again: "again", "on" or "".
+    // Frozen at `at`, which `cause` brings about, and awake again: "again", "stopped", "on"
+    // or "". `stops` are the words of the pages that stopped.
+    const stops = [];
     const cutAt = async (at, cause) => {
       await page.eval(`Object.assign(window.__cut, { read: false, writes: 0, at: ${JSON.stringify(at)} }); true`);
       const signalled = waitEvent("Runtime.bindingCalled", (e) => e.sessionId === page.sessionId, 30000).catch(() => null);
@@ -22983,13 +23097,20 @@ if (sessionUrl && againRuns.length > 0) {
       await caused;
       if (!seen) return "";
       await sleep(1500);
-      const [again, on] = [linesOf(LOADS_AGAIN), linesOf(RUNS_ON)];
+      const ways = { again: LOADS_AGAIN, stopped: STOPS, on: RUNS_ON };
+      const before = Object.values(ways).map(linesOf);
+      const came = () => Object.keys(ways).find((_, i) => linesOf(Object.values(ways)[i]) > before[i]) ?? "";
       const dialog = waitEvent("Page.javascriptDialogOpening", (e) => e.sessionId === page.sessionId, 8000).then(askedToStay, () => {});
       await page.cmd("Page.bringToFront");
       await page.cmd("Page.setWebLifecycleState", { state: "active" });
-      for (let n = 0; n < 100 && linesOf(LOADS_AGAIN) === again && linesOf(RUNS_ON) === on; n++) await sleep(100);
+      for (let n = 0; n < 100 && !came(); n++) await sleep(100);
       void dialog;
-      return linesOf(LOADS_AGAIN) > again ? "again" : linesOf(RUNS_ON) > on ? "on" : "";
+      if (came() === "stopped") {
+        await sleep(1000);
+        stops.push((await page.overlay()).text);
+        await page.eval("document.getElementById('overlay-link')?.click(); true").catch(() => {});
+      }
+      return came();
     };
     const isBack = (t) => isSyncedScreen(t) && t.split("\n")[0].includes("Again");
     // Two reloads within half a minute are the most a page does by itself: each try is a day of its own.
@@ -23009,6 +23130,7 @@ if (sessionUrl && againRuns.length > 0) {
       const wanted = WANTED[kind];
       await newInRoom();
       let [tries, again, whole, ranOn, starts] = [0, 0, 0, 0, 0];
+      stops.length = 0;
       const outcomes = new Map();
       const wrong = [];
       while (again < wanted && tries < wanted * 2) {
@@ -23071,7 +23193,7 @@ if (sessionUrl && againRuns.length > 0) {
           what += `, ${added} in the room`;
         }
         const started = linesOf("session restored") - startsBefore;
-        if (how === "again") {
+        if (how === "again" || how === "stopped") {
           again += 1;
           starts += started;
           if (fine && started === 1) whole += 1;
@@ -23080,15 +23202,18 @@ if (sessionUrl && againRuns.length > 0) {
           ranOn += how === "on" ? 1 : 0;
           if (!fine) wrong.push(`${tries} (${how || "not frozen"}): ${what}`);
         }
-        info(`wake-again ${kind} ${tries}: ${how === "again" ? "loaded again" : how === "on" ? "ran on" : "not frozen"}, ${what}`);
+        info(`wake-again ${kind} ${tries}: ${how === "again" ? "loaded again" : how === "stopped" ? "stopped, loaded again by hand" : how === "on" ? "ran on" : "not frozen"}, ${what}`);
         outcomes.set(what, (outcomes.get(what) ?? 0) + 1);
         await newDay();
       }
-      info(`wake-again ${kind}: ${tries} tries, loaded again in ${again}, ran on in ${ranOn}; ` +
+      const lastSent = `${SLEPT} Reload to continue. Then look in the chat whether your last message was sent.`;
+      info(`wake-again ${kind}: ${tries} tries, loaded again in ${again} (by hand in ${stops.length}), ran on in ${ranOn}; ` +
         [...outcomes].map(([what, n]) => `${n}x ${what}`).join("; "));
       ok(`wake-again ${kind}: a page that loads again after a refused write has lost nothing`,
-        ready && bothRead && again >= wanted && whole === again && starts === again && asked === 0 && wrong.length === 0,
-        `${whole} of ${again}, starts=${starts}, asked whether to leave=${asked}${wrong.length ? `; ${wrong.join(" | ")}` : ""}`);
+        ready && bothRead && again >= wanted && whole === again && starts === again && asked === 0 && wrong.length === 0 &&
+          stops.every((text) => kind === "send" && text === lastSent),
+        `${whole} of ${again}, by hand=${stops.length}, starts=${starts}, asked whether to leave=${asked}` +
+          `${wrong.length ? `; ${wrong.join(" | ")}` : ""}${stops.some((text) => text !== lastSent) ? `; ${stops.join(" | ")}` : ""}`);
     }
   } finally {
     if (over) await over.close().catch(() => {});
