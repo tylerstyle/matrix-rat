@@ -298,8 +298,8 @@ const workerLog = [];
 // gif-browser, touch, keybar, viewport, field, kb, doctor, framed, scheme, session,
 // leftovers-live, avatars, decode, playback, video-poster, send-memory, big-upload,
 // picture-metadata, video, emoji-web, voice, links, files, push, worker, olm-unwedge,
-// crash-note, browser-crash-safety, session-end, phone-live; opt-in oauth, store-race and
-// crash-note-panic).
+// crash-note, browser-crash-safety, session-end, phone-live; opt-in oauth, store-race,
+// wake-count and crash-note-panic).
 const onlyList = process.env.SMOKE_ONLY
   ? process.env.SMOKE_ONLY.split(",").map((s) => s.trim()).filter(Boolean)
   : [];
@@ -22091,6 +22091,316 @@ if (sessionUrl && raceMoments.length > 0) {
   await call(bob, "POST", `rooms/${encodeURIComponent(room)}/leave`, {});
   await call(bob, "POST", `rooms/${encodeURIComponent(room)}/forget`, {});
   for (const token of [bob, alice]) await call(token, "POST", "logout", {});
+}
+
+// --- 11. Opt-in (SMOKE_ONLY=wake-count, or wake-count-<case> for one): what a gate at the database would refuse ---
+// Planned: a script of the loader's shuts the databases to writing while the page is frozen
+// and until it knows, awake again, that the session is still its own (`on_resume`). A write
+// refused then costs a reload. This counts, on a page nobody takes the session from, how
+// often that would be: the script below stands where that gate will, refuses nothing, and
+// notes from `freeze` until `on_resume` has settled each write transaction begun, each
+// database opened or deleted, and the write transactions still open at the freeze. Of those
+// the gate would abort the ones with a request still waiting; Chromium refuses to abort one
+// whose requests are all answered, as it is being written already. Each case freezes and
+// wakes its page TRIES times:
+//   idle       nothing happens meanwhile;
+//   idle-long  nothing, but for longer than the server holds a sync request open;
+//   news       a message and the use of a one-time key wait for the page as it wakes;
+//   mid-sync   frozen while a sync's answer is handled: as its first write begins, in the
+//              next try its second, up to the fifth (or once all of it is handled);
+//   phone      as news, on a phone's screen with a CPU four times slower.
+// With "-ended" at the end of the name, the script also ends the open sync requests as the
+// page freezes.
+const WAKE_CASES = {
+  idle: { asleep: 1500 },
+  "idle-long": { asleep: 35000 },
+  news: { asleep: 1500, news: true },
+  "mid-sync": { asleep: 1500, news: true, mid: true },
+  phone: { asleep: 1500, news: true, phone: true },
+};
+const wakeRuns = [false, true].map((ended) => Object.keys(WAKE_CASES).filter((name) => {
+  const parts = ended ? ["wake-count", `wake-count-${name}-ended`] : ["wake-count", `wake-count-${name}`];
+  for (const known of parts) knownParts.add(known);
+  return parts.some((asked) => only?.has(asked));
+}));
+if (sessionUrl && wakeRuns.some((names) => names.length > 0)) {
+  const TRIES = 20;
+  const homeserver = new URL(sessionUrl).origin;
+  const run = Math.random().toString(36).slice(2, 8);
+  const password = `wake-${run}-pass`;
+  secret(password);
+  const newAccount = async (user) => {
+    const body = { username: user, password, inhibit_login: true };
+    let made = await askServer("", "POST", "register", body);
+    if (made.status === 401 && made.json?.session) {
+      body.auth = { type: "m.login.registration_token",
+        token: process.env.MATRIX_RAT_TEST_REG_TOKEN || "devtoken", session: made.json.session };
+      made = await askServer("", "POST", "register", body);
+    }
+    const { json } = await askServer("", "POST", "login", { type: "m.login.password",
+      identifier: { type: "m.id.user", user }, password, initial_device_display_name: "smoke wake-count" });
+    secret(json?.access_token);
+    secrets.push(json?.user_id, json?.device_id);
+    return { token: json?.access_token ?? "", id: json?.user_id ?? "" };
+  };
+  const GATE = (endSyncs) => `(() => {
+    const st = window.__gate = { shut: false, froze: 0, woke: 0, settled: 0, begun: [], open: [],
+      syncsOpen: 0, syncsEnded: 0, endedLate: 0, ranFrozen: 0, answersLate: 0, spans: [], armed: null, last: 0 };
+    const now = () => performance.now();
+    // "crypto", "event_cache", ...: the name's first half is this login's own, and all there
+    // is of the state store's name.
+    const kind = (name) => (/::(.+)$/.exec(String(name))?.[1] ?? "state").replace(/^matrix-sdk-/, "");
+    const writes = new Map();
+    const syncs = new Set();
+    const note = (what) => {
+      st.last = now();
+      if (st.shut) st.begun.push([what, st.woke ? Math.round(now() - st.woke) : -1]);
+    };
+    // The answer being handled: when it was read, its last write so far, how many it had.
+    const answer = () => st.spans[st.spans.length - 1];
+    const midSync = () => {
+      st.armed = null;
+      window.__gateNow("mid-sync");
+      // The order to freeze is here before most else gets its turn.
+      const until = now() + 150;
+      while (now() < until) { /* stays */ }
+    };
+    // A sync's request that is over while the page freezes or sleeps.
+    const syncEnded = () => {
+      st.syncsEnded += 1;
+      if (st.ranFrozen) st.endedLate += 1;
+    };
+    const begin =IDBDatabase.prototype.transaction;
+    IDBDatabase.prototype.transaction = function (stores, mode) {
+      const tx = begin.apply(this, arguments);
+      if (mode !== undefined && mode !== "readonly") {
+        const names = typeof stores === "string" ? [stores] : [...stores];
+        const what = "write " + kind(this.name) + "(" + names.join("+") + ")";
+        note(what);
+        writes.set(tx, { what, requests: [] });
+        const ended = () => {
+          writes.delete(tx);
+          st.last = now();
+          if (!st.shut && answer()) answer()[1] = now();
+        };
+        tx.addEventListener("complete", ended);
+        tx.addEventListener("abort", ended);
+        if (!st.shut && answer()) answer()[2] += 1;
+        if (st.armed && answer()?.[0] > st.armed.at && answer()[2] >= st.armed.write) midSync();
+      }
+      return tx;
+    };
+    for (const [proto, methods] of [
+      [IDBObjectStore.prototype, ["add", "put", "delete", "clear", "get", "getKey", "getAll", "getAllKeys", "count", "openCursor", "openKeyCursor"]],
+      [IDBIndex.prototype, ["get", "getKey", "getAll", "getAllKeys", "count", "openCursor", "openKeyCursor"]],
+      [IDBCursor.prototype, ["update", "delete"]],
+    ]) {
+      for (const method of methods) {
+        const real = proto[method];
+        proto[method] = function () {
+          const request = real.apply(this, arguments);
+          writes.get(request.transaction)?.requests.push(request);
+          return request;
+        };
+      }
+    }
+    for (const method of ["open", "deleteDatabase"]) {
+      const real = IDBFactory.prototype[method];
+      IDBFactory.prototype[method] = function (name) {
+        note((method === "open" ? "open " : "delete ") + kind(name));
+        return real.apply(this, arguments);
+      };
+    }
+    const realFetch = window.fetch;
+    window.fetch = function (input, init) {
+      const url = typeof input === "string" ? input : (input && input.url) || String(input);
+      if (!/\\/sync(\\?|$)/.test(url)) return realFetch.apply(this, arguments);
+      let request = new Request(input, init);
+      const sync = { end: null };
+      request.signal.addEventListener("abort", () => {
+        if (syncs.delete(sync) && st.shut && !st.woke) syncEnded();
+      }, { once: true });
+      if (${endSyncs}) {
+        const own = new AbortController();
+        const theirs = request.signal;
+        if (theirs.aborted) own.abort(theirs.reason);
+        else theirs.addEventListener("abort", () => own.abort(theirs.reason), { once: true });
+        request = new Request(request, { signal: own.signal });
+        sync.end = () => {
+          syncs.delete(sync);
+          syncEnded();
+          own.abort();
+        };
+      }
+      syncs.add(sync);
+      const asked = realFetch.call(this, request);
+      asked.then((res) => { res.__sync = sync; }, () => { syncs.delete(sync); });
+      if (st.armed && answer()?.[0] > st.armed.at && answer()[2] > 0) midSync();
+      return asked;
+    };
+    for (const name of ["arrayBuffer", "text"]) {
+      const real = Response.prototype[name];
+      Response.prototype[name] = function () {
+        const read = real.apply(this, arguments);
+        const sync = this.__sync;
+        if (sync) read.then(() => {
+          syncs.delete(sync);
+          st.last = now();
+          if (st.shut) st.answersLate += 1;
+          else st.spans.push([now(), 0, 0]);
+        }, () => { syncs.delete(sync); });
+        return read;
+      };
+    }
+    document.addEventListener("freeze", () => {
+      st.shut = true;
+      st.froze = now();
+      st.woke = st.settled = st.syncsEnded = st.endedLate = st.ranFrozen = st.answersLate = 0;
+      st.begun = [];
+      st.open = [...writes.values()].map(({ what, requests }) =>
+        [what, requests.filter((r) => r.readyState === "pending").length]);
+      st.syncsOpen = syncs.size;
+      for (const sync of [...syncs]) if (sync.end) sync.end();
+      // A task of its own: it runs only after the wake, unless the page is not quite asleep.
+      const { port1, port2 } = new MessageChannel();
+      port1.onmessage = () => { if (!st.woke) st.ranFrozen = now(); };
+      port2.postMessage(0);
+    }, true);
+    document.addEventListener("resume", () => { st.woke = now(); }, true);
+    // The word of on_resume, said in the same turn that opens the app's own write fence.
+    const log = console.log;
+    console.log = function (line) {
+      if (st.woke && !st.settled && String(line).includes("page resumed: re-acquired worker lock")) {
+        st.settled = now();
+        st.shut = false;
+      }
+      return log.apply(this, arguments);
+    };
+    // A sync waits at the server, and nothing has been written for a second.
+    window.__gateCalm = () => !st.shut && syncs.size > 0 && writes.size === 0 && now() - st.last > 1000;
+  })()`;
+  const median = (values) => {
+    const sorted = [...values].sort((a, b) => a - b);
+    return sorted.length ? sorted[Math.floor(sorted.length / 2)] : 0;
+  };
+  const tally = (names) => {
+    const counts = new Map();
+    for (const name of names) counts.set(name, (counts.get(name) ?? 0) + 1);
+    return [...counts].sort((a, b) => b[1] - a[1]).map(([name, n]) => `${n}x ${name}`).join(", ") || "nothing";
+  };
+  const sender = await newAccount(`wake_sender_${run}`);
+  const countWakes = async (name, ended) => {
+    const { asleep, news, mid, phone } = WAKE_CASES[name];
+    const label = ended ? `${name}-ended` : name;
+    const user = `wake_${label.replaceAll("-", "_")}_${run}`;
+    const own = await newAccount(user);
+    const room = (await askServer(sender.token, "POST", "createRoom", { name: "Wake", preset: "private_chat", invite: [own.id] })).json?.room_id ?? "";
+    await askServer(own.token, "POST", `join/${encodeURIComponent(room)}`, {});
+    const page = await Page.open(`wake-${label}`, null, 1280, 800);
+    let spacer = null;
+    try {
+      await page.cmd("Runtime.addBinding", { name: "__gateNow" });
+      await page.cmd("Page.addScriptToEvaluateOnNewDocument", { source: GATE(ended) });
+      await page.navigate(sessionUrl);
+      await page.waitText("Log in to Matrix", 60000);
+      await page.clearField();
+      await page.type(homeserver);
+      await page.key("Tab", "Tab", 9);
+      await page.type(user);
+      await page.key("Tab", "Tab", 9);
+      await page.type(password);
+      await page.key("Enter", "Enter", 13);
+      const loggedIn = (await page.waitFor((t) => isSyncedScreen(t), `the login of wake-${label}`, 60000)) &&
+        (await afterLogin(page, user));
+      const record = await page.eval("JSON.parse(localStorage.getItem('mr.session'))");
+      secret(record.store, record.tokens.access, record.tokens.refresh);
+      secrets.push(record.user, record.device);
+      if (phone) {
+        await page.size(390, 844, true);
+        await page.cmd("Emulation.setCPUThrottlingRate", { rate: 4 });
+      }
+      await useUpSpareKeys(sender.token, record);
+      let sent = 0;
+      const tell = async () => {
+        await claimKey(sender.token, record);
+        sent += 1;
+        await askServer(sender.token, "PUT", `rooms/${encodeURIComponent(room)}/send/m.room.message/wake_${run}_${sent}`, { msgtype: "m.text", body: `news ${sent}` });
+      };
+      const calm = async () => {
+        for (let n = 0; n < 300; n++) {
+          if (await page.eval("window.__gateCalm()").catch(() => false)) return true;
+          await sleep(100);
+        }
+        return false;
+      };
+      // In the background as a real tab: another one of its window lies over it.
+      spacer = await Page.open(`wake-${label}-over`, null, 1280, 800, "dark", page.browserContextId, false);
+      await page.cmd("Emulation.setFocusEmulationEnabled", { enabled: false });
+      const tries = [];
+      const missed = [];
+      for (let i = 0; i < TRIES; i++) {
+        watch(`wake-count ${label}, ${i + 1}`);
+        const quiet = await calm();
+        await spacer.cmd("Page.bringToFront");
+        await sleep(300);
+        const hidden = await page.eval("document.visibilityState === 'hidden'");
+        let seen = true;
+        if (mid) {
+          const signalled = waitEvent("Runtime.bindingCalled", (e) => e.sessionId === page.sessionId, 30000).catch(() => null);
+          await page.eval(`window.__gate.armed = { at: performance.now(), write: ${1 + (i % 5)} }; true`);
+          await tell();
+          seen = !!(await signalled);
+        }
+        await page.cmd("Page.setWebLifecycleState", { state: "frozen" });
+        await sleep(300);
+        if (news && !mid) await tell();
+        await sleep(asleep);
+        // As when its user comes back: shown, which wakes it.
+        await page.cmd("Page.bringToFront");
+        await page.cmd("Page.setWebLifecycleState", { state: "active" });
+        let one = null;
+        for (let n = 0; n < 100 && !one?.settled; n++) {
+          await sleep(100);
+          one = await page.eval("(({ spans, ...rest }) => rest)(window.__gate)");
+        }
+        if (quiet && hidden && seen && one?.froze && one.woke && one.settled) tries.push(one);
+        else missed.push(`quiet=${quiet},hidden=${hidden},seen=${seen},froze=${!!one?.froze},woke=${!!one?.woke},settled=${!!one?.settled}`);
+      }
+      const answers = (await page.eval("window.__gate.spans")).filter(([, until]) => until > 0);
+      const spans = answers.map(([at, until]) => until - at);
+      const again = await calm();
+      const late = (one) => one.begun.filter(([, at]) => at >= 0);
+      const early = (one) => one.begun.filter(([, at]) => at < 0);
+      const cut = (one) => one.open.some(([, waiting]) => waiting > 0);
+      const hit = tries.flatMap((one, i) => (one.begun.length > 0 || cut(one) ? [i + 1] : []));
+      const settled = tries.map((one) => one.settled - one.woke);
+      info(`wake-count ${label}: refused in ${hit.length} of ${tries.length}${hit.length ? `, try ${hit.join(", ")}` : ""}` +
+        ` (begun awake in ${tries.filter((one) => late(one).length > 0).length}, begun while freezing in ${tries.filter((one) => early(one).length > 0).length},` +
+        ` cut off by the freeze in ${tries.filter(cut).length})`);
+      info(`wake-count ${label}: begun awake: ${tally(tries.flatMap((one) => late(one).map(([what]) => what)))}`);
+      info(`wake-count ${label}: begun while freezing: ${tally(tries.flatMap((one) => early(one).map(([what]) => what)))}`);
+      info(`wake-count ${label}: open at the freeze: ${tally(tries.flatMap((one) => one.open.map(([what, waiting]) => `${what}${waiting ? "" : " being written already"}`)))}`);
+      info(`wake-count ${label}: on_resume settled after ${median(settled).toFixed(0)} ms (at most ${Math.max(0, ...settled).toFixed(0)});` +
+        ` sync requests open at the freeze ${tally(tries.map((one) => `${one.syncsOpen}`))}, ended before the sleep ${tally(tries.map((one) => `${one.syncsEnded - one.endedLate}`))}, in it ${tally(tries.map((one) => `${one.endedLate}`))};` +
+        ` a task ran in the sleep in ${tries.filter((one) => one.ranFrozen > 0).length};` +
+        ` answers read before it settled ${tally(tries.map((one) => `${one.answersLate}`))};` +
+        ` an answer has ${median(answers.map(([, , writes]) => writes))} write(s), the last over ${median(spans).toFixed(0)} ms after it` +
+        ` (at most ${Math.max(0, ...spans).toFixed(0)}, ${spans.length} answers)` +
+        `${missed.length ? `; not counted: ${missed.join(" | ")}` : ""}`);
+      ok(`wake-count ${label}: every wake was counted, and the page syncs on`, loggedIn && tries.length === TRIES && again,
+        `${tries.length} of ${TRIES}, synced again=${again}`);
+    } finally {
+      if (spacer) await spacer.close().catch(() => {});
+      await page.close().catch(() => {});
+      for (const { token } of [own, sender]) await askServer(token, "POST", `rooms/${encodeURIComponent(room)}/leave`, {}).catch(() => {});
+      await askServer(own.token, "POST", "logout/all", {}).catch(() => {});
+    }
+  };
+  for (const [ended, names] of [[false, wakeRuns[0]], [true, wakeRuns[1]]]) {
+    await Promise.all(names.map((name) => countWakes(name, ended).catch((e) =>
+      ok(`wake-count ${name}${ended ? "-ended" : ""}: ran to its end`, false, String(e?.message ?? e).slice(0, 80)))));
+  }
+  await askServer(sender.token, "POST", "logout", {});
 }
 
 // --- Phone live suite (A2.3: F1, F2, F3, F4, F5, F6, F7, F9, F11, F12, F14, F16, R2, R3, R4, R7, R8) ---
