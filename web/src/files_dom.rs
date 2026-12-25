@@ -65,18 +65,24 @@ impl Files {
     }
 
     fn sub_remaining(&self, shell: &Rc<Shell>, count: usize) {
-        let next = self.remaining.get().saturating_sub(count);
+        let prev = self.remaining.get();
+        let next = prev.saturating_sub(count);
         self.remaining.set(next);
-        if !shell.stopped() {
+        if next != prev && !shell.stopped() {
             shell.run(Work::ReadingFiles(next));
         }
     }
 
-    fn clear_remaining(&self, shell: &Rc<Shell>) {
+    pub(crate) fn clear_pending(&self) {
+        self.picking.take();
         self.pending.borrow_mut().clear();
+        self.remaining.set(0);
+    }
+
+    fn clear_remaining(&self, shell: &Rc<Shell>) {
+        self.clear_pending();
         self.reading.set(false);
-        let prev = self.remaining.replace(0);
-        if prev != 0 && !shell.stopped() {
+        if !shell.stopped() {
             shell.run(Work::ReadingFiles(0));
         }
     }

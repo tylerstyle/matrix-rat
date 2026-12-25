@@ -264,11 +264,11 @@ fn spawn_worker(generation: u64) -> Option<LiveWorker> {
     })
 }
 
-fn ensure_worker() -> Option<(Worker, u64)> {
+fn ensure_worker() -> Result<(Worker, u64), WorkerReply> {
     let existing = POOL.with(|slot| {
         let mut pool = slot.borrow_mut();
         if !pool.health.can_use_worker() {
-            return Err(());
+            return Err(WorkerReply::Unsupported);
         }
         bump_idle_gen(&mut pool);
         if let Some(live) = &pool.worker {
@@ -278,11 +278,18 @@ fn ensure_worker() -> Option<(Worker, u64)> {
         Ok(None)
     });
     let generation = match existing {
-        Ok(Some(pair)) => return Some(pair),
+        Ok(Some(pair)) => return Ok(pair),
         Ok(None) => POOL.with(|slot| slot.borrow().next_worker_gen),
-        Err(()) => return None,
+        Err(reply) => return Err(reply),
     };
-    let live = spawn_worker(generation)?;
+    let Some(live) = spawn_worker(generation) else {
+        let became_unsupported = POOL.with(|slot| slot.borrow_mut().health.on_worker_error());
+        return Err(if became_unsupported {
+            WorkerReply::Unsupported
+        } else {
+            WorkerReply::Error
+        });
+    };
     let handle = live.worker.clone();
     let displaced = POOL.with(|slot| {
         let mut pool = slot.borrow_mut();
@@ -301,11 +308,11 @@ fn ensure_worker() -> Option<(Worker, u64)> {
             if let Some(extra) = extra {
                 extra.shutdown();
             }
-            Some((worker, cur_gen))
+            Ok((worker, cur_gen))
         }
         Err(extra) => {
             extra.shutdown();
-            None
+            Err(WorkerReply::Unsupported)
         }
     }
 }
@@ -365,8 +372,9 @@ async fn encode_via_worker(
     quality: f64,
     deadline: Instant,
 ) -> WorkerAttempt {
-    let Some((worker, worker_gen)) = ensure_worker() else {
-        return WorkerAttempt::Reply(WorkerReply::Error);
+    let (worker, worker_gen) = match ensure_worker() {
+        Ok(pair) => pair,
+        Err(reply) => return WorkerAttempt::Reply(reply),
     };
     let Some(bitmap) = create_canvas_bitmap(canvas, deadline).await else {
         if Instant::now() >= deadline {
@@ -437,7 +445,11 @@ async fn encode_via_worker(
     match timeout(remaining, JsFuture::from(promise)).await {
         Ok(Ok(val)) => {
             guard.id = None;
-            decode_worker_message(&val)
+            let attempt = decode_worker_message(&val);
+            if matches!(attempt, WorkerAttempt::Reply(WorkerReply::Unsupported)) {
+                terminate_worker_if_gen(worker_gen, "unsupported");
+            }
+            attempt
         }
         Ok(Err(_)) => {
             guard.id = None;

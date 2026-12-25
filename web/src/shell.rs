@@ -2079,6 +2079,7 @@ impl Shell {
         self.cancel_composition_state();
         self.clear_badge();
         files_dom::revoke_pending_downloads();
+        self.files.clear_pending();
         crate::encode_dom::terminate();
         notify_dom::clear_notice_key_cache();
         if page::nobody_logged_in(event) {
@@ -3570,6 +3571,7 @@ impl Shell {
         self.cancel_glide();
         self.clear_badge();
         files_dom::revoke_pending_downloads();
+        self.files.clear_pending();
         crate::encode_dom::terminate();
         service_worker::set_listener(None);
         dom::show_bar(true);
