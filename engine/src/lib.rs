@@ -224,7 +224,7 @@ pub mod engine {
     #[cfg(target_family = "wasm")]
     pub use crate::matrix::{
         abandon_browser_on_panic, browser_login_offered, hand_over_oauth_answer, has_active_worker,
-        is_oauth_answer, set_browser_write_fenced,
+        is_browser_write_fenced, is_oauth_answer, set_browser_write_fenced,
     };
     pub use crate::notify::{
         DueReminder, NotificationFailure, NotificationPermission, NotifyIcon, NotifyMode,
