@@ -730,16 +730,18 @@ const TIMED_OUT_REASON: &str = "took too long to load";
 
 /// Walks JPEG marker segments and skips entropy-coded scan bytes (stuffed `0xFF 0x00`
 /// and restart markers `RST0..=RST7`), stopping as soon as more than `max_scans` SOS
-/// markers are seen. Returns `Ok(true)` above the limit, `Ok(false)` within it, or
-/// `Err(())` for a missing SOI or truncated/invalid segment length.
+/// markers are seen. Returns `Ok(None)` above the limit, how many bytes the scans have
+/// within it, or `Err(())` for a missing SOI or truncated/invalid segment length.
 #[cfg(any(not(target_family = "wasm"), test, feature = "bench-pictures"))]
-fn jpeg_exceeds_scan_limit(bytes: &[u8], max_scans: usize) -> Result<bool, ()> {
+fn jpeg_scan_bytes(bytes: &[u8], max_scans: usize) -> Result<Option<usize>, ()> {
     if bytes.get(..2) != Some(&[0xFF, 0xD8][..]) {
         return Err(());
     }
     let mut pos = 2usize;
     let mut scans = 0usize;
-    let mut in_scan = false;
+    let mut coded = 0usize;
+    // Where the scan begins that `pos` is in.
+    let mut scan: Option<usize> = None;
     while pos < bytes.len() {
         let Some(rest) = bytes.get(pos..) else {
             break;
@@ -748,6 +750,7 @@ fn jpeg_exceeds_scan_limit(bytes: &[u8], max_scans: usize) -> Result<bool, ()> {
             break;
         };
         pos = pos.saturating_add(offset);
+        let before = pos;
         while bytes.get(pos) == Some(&0xFF) {
             pos = pos.saturating_add(1);
         }
@@ -755,11 +758,12 @@ fn jpeg_exceeds_scan_limit(bytes: &[u8], max_scans: usize) -> Result<bool, ()> {
             break;
         };
         pos = pos.saturating_add(1);
-        if in_scan {
+        if let Some(start) = scan {
             if marker == 0x00 || (0xD0..=0xD7).contains(&marker) {
                 continue;
             }
-            in_scan = false;
+            coded = coded.saturating_add(before.saturating_sub(start));
+            scan = None;
             if marker == 0x01 {
                 continue;
             }
@@ -789,12 +793,24 @@ fn jpeg_exceeds_scan_limit(bytes: &[u8], max_scans: usize) -> Result<bool, ()> {
         if marker == 0xDA {
             scans = scans.saturating_add(1);
             if scans > max_scans {
-                return Ok(true);
+                return Ok(None);
             }
-            in_scan = true;
+            scan = Some(pos);
         }
     }
-    Ok(false)
+    // A file that was cut off ends within one.
+    let cut = scan.map_or(0, |start| bytes.len().saturating_sub(start));
+    Ok(Some(coded.saturating_add(cut)))
+}
+
+/// Whether scans of so many bytes can hold a whole picture of this size: each block of
+/// 8 by 8 pixels takes a bit at least. `jpeg-decoder` makes up the blocks that are not
+/// there, at more than ten times the cost of a photo's, and most often fails at the end;
+/// the other decoder leaves them out.
+#[cfg(any(not(target_family = "wasm"), test, feature = "bench-pictures"))]
+fn jpeg_may_be_whole(scan_bytes: usize, width: u32, height: u32) -> bool {
+    let blocks = u64::from(width.div_ceil(8)) * u64::from(height.div_ceil(8));
+    scan_bytes as u64 >= blocks.div_ceil(8)
 }
 
 #[cfg(any(not(target_family = "wasm"), test, feature = "bench-pictures"))]
@@ -916,7 +932,7 @@ enum JpegScaledError {
 /// [`jpeg_decoder::Decoder::scale`]) so a 12 MP phone camera photo decodes at ~0.19 MP
 /// (~570 KiB) instead of allocating a 48 MiB full-resolution buffer, while preserving
 /// EXIF orientation and true original dimensions. Callers enforce
-/// [`jpeg_exceeds_scan_limit`] before invoking this helper.
+/// [`jpeg_scan_bytes`]' limit before invoking this helper.
 #[cfg(any(not(target_family = "wasm"), test, feature = "bench-pictures"))]
 fn decode_jpeg_scaled(
     bytes: &[u8],
@@ -1077,14 +1093,14 @@ fn decode_with_limits_within(
         })?;
     let too_large = decode_limits.too_large_reason;
     if reader.format() == Some(ImageFormat::Jpeg) {
-        let allow_scaled = match jpeg_exceeds_scan_limit(bytes, MAX_JPEG_SCANS) {
-            Ok(false) => true,
-            Ok(true) => return Err("the file is damaged".to_owned()),
+        let scan_bytes = match jpeg_scan_bytes(bytes, MAX_JPEG_SCANS) {
+            Ok(Some(scan_bytes)) => Some(scan_bytes),
+            Ok(None) => return Err("the file is damaged".to_owned()),
             // A malformed or truncated marker segment skips `jpeg-decoder` and lets
             // `ImageReader` (whose decoder enforces its own 100-scan limit) decide.
-            Err(()) => false,
+            Err(()) => None,
         };
-        if allow_scaled {
+        if let Some(scan_bytes) = scan_bytes {
             let mut probe = jpeg_decoder::Decoder::new(DeadlineCursor::new(bytes, deadline));
             if let Err(err) = probe.read_info() {
                 if matches!(err, jpeg_decoder::Error::Io(io) if io.kind() == std::io::ErrorKind::TimedOut)
@@ -1094,10 +1110,10 @@ fn decode_with_limits_within(
                 }
             } else if let Some(info) = probe.info() {
                 let (w, h) = (u32::from(info.width), u32::from(info.height));
-                if w > max.0.saturating_mul(2)
+                let large = w > max.0.saturating_mul(2)
                     || h > max.1.saturating_mul(2)
-                    || decode_limits.exceeds_dimensions(w, h)
-                {
+                    || decode_limits.exceeds_dimensions(w, h);
+                if large && jpeg_may_be_whole(scan_bytes, w, h) {
                     match decode_jpeg_scaled(bytes, max, decode_limits, deadline) {
                         Ok(decoded) => return Ok(decoded),
                         Err(JpegScaledError::TooLarge) => return Err(too_large.to_owned()),
@@ -2628,16 +2644,48 @@ mod tests {
     fn progressive_jpeg_above_scan_limit_is_rejected_without_fallback() {
         // 272 > EMOTE_PIXELS.0 * 2 (256), so decoding routes through `decode_jpeg_scaled`.
         let within = synthetic_progressive_gray_jpeg(272, 16, MAX_JPEG_SCANS);
-        assert_eq!(jpeg_exceeds_scan_limit(&within, MAX_JPEG_SCANS), Ok(false));
+        // 34 by 2 blocks of a bit each.
+        assert_eq!(
+            jpeg_scan_bytes(&within, MAX_JPEG_SCANS),
+            Ok(Some(MAX_JPEG_SCANS * 9))
+        );
         let decoded = decode(&within, EMOTE_PIXELS).expect("100 scans should decode cleanly");
         assert_eq!(decoded.original, (272, 16));
 
         let too_many = synthetic_progressive_gray_jpeg(272, 16, MAX_JPEG_SCANS + 5);
-        assert_eq!(jpeg_exceeds_scan_limit(&too_many, MAX_JPEG_SCANS), Ok(true));
+        assert_eq!(jpeg_scan_bytes(&too_many, MAX_JPEG_SCANS), Ok(None));
         assert_eq!(
             decode(&too_many, EMOTE_PIXELS).err().as_deref(),
             Some("the file is damaged")
         );
+    }
+
+    #[test]
+    fn a_large_jpeg_without_its_pixels_is_not_made_up_block_by_block() {
+        // The smallest whole one: a bit for each of the 34 by 2 blocks.
+        let whole = synthetic_progressive_gray_jpeg(272, 16, 1);
+        assert_eq!(jpeg_scan_bytes(&whole, MAX_JPEG_SCANS), Ok(Some(9)));
+        assert!(jpeg_may_be_whole(9, 272, 16) && !jpeg_may_be_whole(8, 272, 16));
+        // Cut off in the scan it has what is there, also with a stuffed byte in it.
+        let cut = &whole[..whole.len() - 5];
+        assert_eq!(jpeg_scan_bytes(cut, MAX_JPEG_SCANS), Ok(Some(6)));
+        let mut stuffed = whole[..whole.len() - 4].to_vec();
+        stuffed.extend_from_slice(&[0xFF, 0x00, 0xFF, 0xD9]);
+        assert_eq!(jpeg_scan_bytes(&stuffed, MAX_JPEG_SCANS), Ok(Some(9)));
+
+        // A photo that lost its end is shown as far as it goes, as before.
+        let mut photo = Vec::new();
+        DynamicImage::ImageRgb8(RgbImage::from_fn(1400, 1000, |x, y| {
+            image::Rgb([(x / 6) as u8, (y / 4) as u8, 90])
+        }))
+        .write_to(&mut Cursor::new(&mut photo), ImageFormat::Jpeg)
+        .unwrap();
+        let scan_bytes = jpeg_scan_bytes(&photo, MAX_JPEG_SCANS).unwrap().unwrap();
+        assert!(jpeg_may_be_whole(scan_bytes, 1400, 1000));
+        photo.truncate(photo.len() - scan_bytes + 1000);
+        assert!(!jpeg_may_be_whole(1000, 1400, 1000));
+        let decoded = decode(&photo, EMOTE_PIXELS).expect("the part that is there");
+        assert_eq!(decoded.original, (1400, 1000));
     }
 
     #[test]
@@ -2656,10 +2704,9 @@ mod tests {
         with_app1.extend_from_slice(&payload);
         with_app1.extend_from_slice(&base[2..]);
 
-        assert_eq!(
-            jpeg_exceeds_scan_limit(&with_app1, MAX_JPEG_SCANS),
-            Ok(false)
-        );
+        let scan_bytes = jpeg_scan_bytes(&with_app1, MAX_JPEG_SCANS);
+        assert!(matches!(scan_bytes, Ok(Some(_))));
+        assert_eq!(scan_bytes, jpeg_scan_bytes(&base, MAX_JPEG_SCANS));
         let decoded = decode(&with_app1, EMOTE_PIXELS).expect("APP1 payload bytes are not SOS");
         assert_eq!(decoded.original, (272, 16));
     }
@@ -2736,14 +2783,14 @@ mod tests {
             .write_to(&mut Cursor::new(&mut jpg), ImageFormat::Jpeg)
             .unwrap();
         // Pad 16 bytes past the last MCU's bit buffer, then place an unstuffed marker
-        // with an out-of-bounds length before EOI: `jpeg_exceeds_scan_limit` returns
+        // with an out-of-bounds length before EOI: `jpeg_scan_bytes` returns
         // `Err(())`, so decoding skips `jpeg-decoder` and lets `ImageReader` decode it.
         let eoi = jpg.len() - 2;
         assert_eq!(jpg.get(eoi..), Some(&[0xFF, 0xD9][..]));
         let mut trailer = vec![0u8; 16];
         trailer.extend_from_slice(&[0xFF, 0xE1, 0xFF, 0xFF]);
         jpg.splice(eoi..eoi, trailer);
-        assert_eq!(jpeg_exceeds_scan_limit(&jpg, MAX_JPEG_SCANS), Err(()));
+        assert_eq!(jpeg_scan_bytes(&jpg, MAX_JPEG_SCANS), Err(()));
         let decoded = decode(&jpg, THUMBNAIL_PIXELS)
             .expect("truncated trailing marker should skip jpeg-decoder and reach ImageReader");
         assert_eq!(decoded.original, (32, 32));
