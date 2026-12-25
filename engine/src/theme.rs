@@ -7,31 +7,45 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::str::FromStr;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
 use ratatui::style::{Color, Modifier, Style};
 
+use crate::config::{edit_item_type, edit_value_type};
 use crate::storage::{Key, Listing, Storage};
 
-struct BuiltinStyleOverride {
-    role: Role,
-    fg: Option<Color>,
-    bg: Option<Color>,
-    bold: bool,
-    italic: bool,
-    dim: bool,
-    underline: bool,
-    reversed: bool,
-}
-
-struct BuiltinTheme {
-    slug: &'static str,
-    name: &'static str,
-    palette: Palette,
-    ui_overrides: &'static [BuiltinStyleOverride],
-    users: &'static [Color],
-}
-
-include!(concat!(env!("OUT_DIR"), "/builtin_themes.rs"));
+const BUILTIN: &[(&str, &str)] = &[
+    ("rat-dark", include_str!("../../themes/rat-dark.toml")),
+    ("rat-light", include_str!("../../themes/rat-light.toml")),
+    (
+        "catppuccin-mocha",
+        include_str!("../../themes/catppuccin-mocha.toml"),
+    ),
+    (
+        "catppuccin-latte",
+        include_str!("../../themes/catppuccin-latte.toml"),
+    ),
+    (
+        "gruvbox-dark",
+        include_str!("../../themes/gruvbox-dark.toml"),
+    ),
+    (
+        "gruvbox-light",
+        include_str!("../../themes/gruvbox-light.toml"),
+    ),
+    ("tokyo-night", include_str!("../../themes/tokyo-night.toml")),
+    ("nord", include_str!("../../themes/nord.toml")),
+    ("dracula", include_str!("../../themes/dracula.toml")),
+    ("rose-pine", include_str!("../../themes/rose-pine.toml")),
+    (
+        "solarized-light",
+        include_str!("../../themes/solarized-light.toml"),
+    ),
+    (
+        "high-contrast",
+        include_str!("../../themes/high-contrast.toml"),
+    ),
+    ("terminal", include_str!("../../themes/terminal.toml")),
+];
 
 pub const DEFAULT_THEME: &str = "rat-dark";
 /// The default theme's light partner: while the theme is `rat-dark` and `theme_light` names
@@ -203,13 +217,39 @@ struct ThemeFile {
     user_colors: Vec<String>,
 }
 
+/// Type mismatch in a theme TOML file. `Display` names the place for the user's own
+/// screen; hand-written `Debug` and [`crate::logsafe::kind`] keep all file contents out
+/// of logs.
+pub(crate) struct ThemeFormatError(String);
+
+impl std::fmt::Debug for ThemeFormatError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ThemeFormatError")
+    }
+}
+
+impl std::fmt::Display for ThemeFormatError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ThemeFormatError {}
+
+fn theme_err(msg: String) -> anyhow::Error {
+    ThemeFormatError(msg).into()
+}
+
 fn parse_theme_file(source: &str) -> Result<ThemeFile> {
     let doc: toml_edit::DocumentMut = source.parse().context("invalid theme file")?;
     let name = match doc.get("name") {
         None => None,
         Some(item) => {
             let Some(s) = item.as_str() else {
-                bail!("invalid theme file");
+                return Err(theme_err(format!(
+                    "name: expected text, got {}",
+                    edit_item_type(item)
+                )));
             };
             Some(s.to_owned())
         }
@@ -217,11 +257,17 @@ fn parse_theme_file(source: &str) -> Result<ThemeFile> {
     let mut palette = BTreeMap::new();
     if let Some(item) = doc.get("palette") {
         let Some(table) = item.as_table_like() else {
-            bail!("invalid theme file");
+            return Err(theme_err(format!(
+                "palette: expected table, got {}",
+                edit_item_type(item)
+            )));
         };
         for (k, v) in table.iter() {
             let Some(s) = v.as_str() else {
-                bail!("invalid theme file");
+                return Err(theme_err(format!(
+                    "palette.{k}: expected text, got {}",
+                    edit_item_type(v)
+                )));
             };
             palette.insert(k.to_owned(), s.to_owned());
         }
@@ -229,7 +275,10 @@ fn parse_theme_file(source: &str) -> Result<ThemeFile> {
     let mut ui = BTreeMap::new();
     if let Some(item) = doc.get("ui") {
         let Some(table) = item.as_table_like() else {
-            bail!("invalid theme file");
+            return Err(theme_err(format!(
+                "ui: expected table, got {}",
+                edit_item_type(item)
+            )));
         };
         for (k, v) in table.iter() {
             let def = if let Some(s) = v.as_str() {
@@ -238,16 +287,23 @@ fn parse_theme_file(source: &str) -> Result<ThemeFile> {
                 let opt_str = |field: &str| -> Result<Option<String>> {
                     match sub.get(field) {
                         None => Ok(None),
-                        Some(fv) => fv
-                            .as_str()
-                            .map(|s| Some(s.to_owned()))
-                            .ok_or_else(|| anyhow!("invalid theme file")),
+                        Some(fv) => fv.as_str().map(|s| Some(s.to_owned())).ok_or_else(|| {
+                            theme_err(format!(
+                                "ui.{k}.{field}: expected text, got {}",
+                                edit_item_type(fv)
+                            ))
+                        }),
                     }
                 };
                 let opt_bool = |field: &str| -> Result<bool> {
                     match sub.get(field) {
                         None => Ok(false),
-                        Some(fv) => fv.as_bool().ok_or_else(|| anyhow!("invalid theme file")),
+                        Some(fv) => fv.as_bool().ok_or_else(|| {
+                            theme_err(format!(
+                                "ui.{k}.{field}: expected boolean, got {}",
+                                edit_item_type(fv)
+                            ))
+                        }),
                     }
                 };
                 StyleDef::Full {
@@ -260,7 +316,10 @@ fn parse_theme_file(source: &str) -> Result<ThemeFile> {
                     reversed: opt_bool("reversed")?,
                 }
             } else {
-                bail!("invalid theme file");
+                return Err(theme_err(format!(
+                    "ui.{k}: expected text or table, got {}",
+                    edit_item_type(v)
+                )));
             };
             ui.insert(k.to_owned(), def);
         }
@@ -268,15 +327,24 @@ fn parse_theme_file(source: &str) -> Result<ThemeFile> {
     let mut user_colors = Vec::new();
     if let Some(item) = doc.get("users") {
         let Some(table) = item.as_table_like() else {
-            bail!("invalid theme file");
+            return Err(theme_err(format!(
+                "users: expected table, got {}",
+                edit_item_type(item)
+            )));
         };
         if let Some(colors_item) = table.get("colors") {
             let Some(arr) = colors_item.as_array() else {
-                bail!("invalid theme file");
+                return Err(theme_err(format!(
+                    "users.colors: expected array, got {}",
+                    edit_item_type(colors_item)
+                )));
             };
-            for elem in arr.iter() {
+            for (idx, elem) in arr.iter().enumerate() {
                 let Some(s) = elem.as_str() else {
-                    bail!("invalid theme file");
+                    return Err(theme_err(format!(
+                        "users.colors[{idx}]: expected text, got {}",
+                        edit_value_type(elem)
+                    )));
                 };
                 user_colors.push(s.to_owned());
             }
@@ -333,48 +401,16 @@ impl Theme {
     }
 
     pub fn builtin_names() -> Vec<String> {
-        BUILTIN_THEMES
-            .iter()
-            .map(|theme| theme.slug.to_owned())
-            .collect()
+        BUILTIN.iter().map(|(name, _)| (*name).to_owned()).collect()
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "the built-in themes are compiled in, and tests parse every one"
+    )]
     pub fn builtin(name: &str) -> Option<Theme> {
-        let spec = BUILTIN_THEMES.iter().find(|theme| theme.slug == name)?;
-        let mut styles: Vec<Style> = Role::ALL
-            .iter()
-            .map(|role| default_style(*role, &spec.palette))
-            .collect();
-        for ov in spec.ui_overrides {
-            let mut style = Style::new();
-            if let Some(fg) = ov.fg {
-                style = style.fg(fg);
-            }
-            if let Some(bg) = ov.bg {
-                style = style.bg(bg);
-            }
-            for (on, modifier) in [
-                (ov.bold, Modifier::BOLD),
-                (ov.italic, Modifier::ITALIC),
-                (ov.dim, Modifier::DIM),
-                (ov.underline, Modifier::UNDERLINED),
-                (ov.reversed, Modifier::REVERSED),
-            ] {
-                if on {
-                    style = style.add_modifier(modifier);
-                }
-            }
-            styles[ov.role as usize] = style;
-        }
-        Some(Theme {
-            name: spec.name.to_owned(),
-            palette: spec.palette,
-            styles,
-            users: spec.users.to_vec(),
-            low_color: false,
-            no_color: false,
-            warnings: Vec::new(),
-        })
+        let (_, source) = BUILTIN.iter().find(|(n, _)| *n == name)?;
+        Some(Self::parse(source, name).expect("built-in themes are valid"))
     }
 
     /// The user's theme `name`, as `storage` keeps it.
@@ -1386,60 +1422,6 @@ hover = "primary"
     }
 
     #[test]
-    fn prebuilt_builtin_themes_match_parsed_toml_sources() {
-        const SOURCES: &[(&str, &str)] = &[
-            ("rat-dark", include_str!("../../themes/rat-dark.toml")),
-            ("rat-light", include_str!("../../themes/rat-light.toml")),
-            (
-                "catppuccin-mocha",
-                include_str!("../../themes/catppuccin-mocha.toml"),
-            ),
-            (
-                "catppuccin-latte",
-                include_str!("../../themes/catppuccin-latte.toml"),
-            ),
-            (
-                "gruvbox-dark",
-                include_str!("../../themes/gruvbox-dark.toml"),
-            ),
-            (
-                "gruvbox-light",
-                include_str!("../../themes/gruvbox-light.toml"),
-            ),
-            ("tokyo-night", include_str!("../../themes/tokyo-night.toml")),
-            ("nord", include_str!("../../themes/nord.toml")),
-            ("dracula", include_str!("../../themes/dracula.toml")),
-            ("rose-pine", include_str!("../../themes/rose-pine.toml")),
-            (
-                "solarized-light",
-                include_str!("../../themes/solarized-light.toml"),
-            ),
-            (
-                "high-contrast",
-                include_str!("../../themes/high-contrast.toml"),
-            ),
-            ("terminal", include_str!("../../themes/terminal.toml")),
-        ];
-        let names: Vec<String> = SOURCES.iter().map(|(n, _)| (*n).to_owned()).collect();
-        assert_eq!(Theme::builtin_names(), names);
-        for &(slug, source) in SOURCES {
-            let prebuilt = Theme::builtin(slug).unwrap();
-            let parsed = Theme::parse(source, slug).unwrap();
-            assert!(parsed.warnings.is_empty(), "{slug}: {:?}", parsed.warnings);
-            assert!(
-                prebuilt.warnings.is_empty(),
-                "{slug}: {:?}",
-                prebuilt.warnings
-            );
-            assert_eq!(prebuilt.name, parsed.name, "{slug}");
-            assert_eq!(prebuilt.palette, parsed.palette, "{slug}");
-            assert_eq!(prebuilt.styles, parsed.styles, "{slug}");
-            assert_eq!(prebuilt.users, parsed.users, "{slug}");
-            assert_eq!(prebuilt.page_colors(), parsed.page_colors(), "{slug}");
-        }
-    }
-
-    #[test]
     fn parse_supports_subtables_inline_tables_and_rejects_bad_field_types() {
         let src = r##"
 name = "custom-subtable"
@@ -1488,22 +1470,58 @@ colors = ["primary", "#112233"]
             vec![Color::Rgb(0x00, 0xaa, 0xff), Color::Rgb(0x11, 0x22, 0x33)]
         );
 
-        // Wrong field types fail without echoing secret user key names.
-        for bad in [
-            "name = 123\n",
-            "palette = \"not-a-table\"\n",
-            "[palette]\nsecret_key = 42\n",
-            "ui = 7\n",
-            "[ui]\nsecret_role = 7\n",
-            "[ui.secret_role]\nbold = \"yes\"\n",
-            "[ui.secret_role]\nfg = 99\n",
-            "users = 3\n",
-            "[users]\ncolors = \"red\"\n",
-            "[users]\ncolors = [123]\n",
+        // Wrong field types name the place for the user's screen, while the log word
+        // (`logsafe::kind_any`) and `Debug` keep everything from the file out of logs.
+        for (bad, expected_place, expected_got) in [
+            ("name = 123\n", "name", "got integer"),
+            ("palette = \"secret-val\"\n", "palette", "got string"),
+            (
+                "[palette]\nsecret_key = 42\n",
+                "palette.secret_key",
+                "got integer",
+            ),
+            ("ui = 7\n", "ui", "got integer"),
+            ("[ui]\nsecret_role = 7\n", "ui.secret_role", "got integer"),
+            (
+                "[ui.secret_role]\nbold = \"secret-yes\"\n",
+                "ui.secret_role.bold",
+                "got string",
+            ),
+            (
+                "[ui.secret_role]\nfg = 99\n",
+                "ui.secret_role.fg",
+                "got integer",
+            ),
+            ("users = 3\n", "users", "got integer"),
+            (
+                "[users]\ncolors = \"secret-red\"\n",
+                "users.colors",
+                "got string",
+            ),
+            (
+                "[users]\ncolors = [123]\n",
+                "users.colors[0]",
+                "got integer",
+            ),
         ] {
             let err = Theme::parse(bad, "x").unwrap_err();
-            let msg = format!("{err:#}");
-            assert!(!msg.contains("secret"), "{bad:?} leaked key: {msg}");
+            let shown = format!("{err:#}");
+            assert!(
+                shown.contains(expected_place) && shown.contains(expected_got),
+                "{bad:?} -> {shown}"
+            );
+            let why = crate::logsafe::kind_any(&err);
+            assert_eq!(why, crate::logsafe::Why::Word("invalid TOML"), "{bad:?}");
+            let why_text = why.to_string();
+            assert!(!why_text.contains("secret"), "{bad:?} leaked: {why_text}");
+            let dbg = format!("{:?}", err.downcast_ref::<ThemeFormatError>().unwrap());
+            assert!(!dbg.contains("secret"), "{bad:?} Debug leaked: {dbg}");
         }
+
+        let syntax_err = Theme::parse("[palette\nsecret_key = \"val\"\n", "x").unwrap_err();
+        assert_eq!(
+            crate::logsafe::kind_any(&syntax_err),
+            crate::logsafe::Why::Word("invalid TOML")
+        );
     }
 }
