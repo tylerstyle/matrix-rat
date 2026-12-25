@@ -12092,7 +12092,7 @@ if (sessionUrl && part("avatars")) {
     // (H1/M3/L5/N1/R3-2). Three distinct 600x600 rooms match the same "Big Av" sidebar filter
     // simultaneously while `window.createImageBitmap` is instrumented with a 60 ms hold
     // (timing-based concurrency check: concurrent downscales on f3a0c4d overlap and report
-    // maxConcurrent > 1) and the first 96x96 canvas `toBlob` returns `null` once to exercise
+    // maxConcurrent > 1) and the first 96x96 encode worker job replies `oversized` once to exercise
     // `AvatarScaleError::RetryLater` backoff recovery (`R3-2`, `R3-9`).
     const bigAvDefs = [
       { name: "Big Av1", px: [48, 200, 96, 255] },
@@ -12125,16 +12125,31 @@ if (sessionUrl && part("avatars")) {
         };
         window.__avOrigCreateBitmap = window.createImageBitmap.bind(window);
         window.__avOrigToBlob = HTMLCanvasElement.prototype.toBlob;
-        window.__avBitmapStats = { active: 0, maxConcurrent: 0, calls: 0, transientFails: 0 };
-        HTMLCanvasElement.prototype.toBlob = function (cb, ...rest) {
-          if (this.width <= 96 && this.height <= 96 && window.__avBitmapStats.transientFails === 0) {
+        window.__avOrigPostMessage = Worker.prototype.postMessage;
+        window.__avBitmapStats = { active: 0, maxConcurrent: 0, calls: 0, transientFails: 0, toBlobCalls: 0 };
+        HTMLCanvasElement.prototype.toBlob = function (...rest) {
+          window.__avBitmapStats.toBlobCalls++;
+          return window.__avOrigToBlob.call(this, ...rest);
+        };
+        Worker.prototype.postMessage = function (msg, transfer) {
+          if (
+            msg && msg.bitmap && msg.bitmap.width <= 96 && msg.bitmap.height <= 96 &&
+            window.__avBitmapStats.transientFails === 0
+          ) {
             window.__avBitmapStats.transientFails++;
-            setTimeout(() => cb(null), 0);
+            const id = msg.id;
+            try { msg.bitmap.close(); } catch (_) {}
+            setTimeout(() => {
+              this.dispatchEvent(new MessageEvent("message", { data: { id, status: "oversized" } }));
+            }, 0);
             return;
           }
-          return window.__avOrigToBlob.call(this, cb, ...rest);
+          return window.__avOrigPostMessage.call(this, msg, transfer);
         };
         window.createImageBitmap = function (...args) {
+          if (args[0] instanceof HTMLCanvasElement) {
+            return window.__avOrigCreateBitmap(...args);
+          }
           const st = window.__avBitmapStats;
           st.calls++;
           st.active++;
@@ -12194,7 +12209,8 @@ if (sessionUrl && part("avatars")) {
             scaledAvInfo = JSON.stringify({ matches96: matches96.length, stats, probe });
             if (matches96.length >= 3) {
               scaledAvOk = true;
-              scaledAvConcOk = !!stats && stats.calls >= 4 && stats.maxConcurrent === 1 && stats.transientFails === 1;
+              scaledAvConcOk = !!stats && stats.calls >= 4 && stats.maxConcurrent === 1 &&
+                stats.transientFails === 1 && stats.toBlobCalls === 0;
             }
           }
           await avPage.key("Enter", "Enter", 13);
@@ -12208,6 +12224,10 @@ if (sessionUrl && part("avatars")) {
         if (window.__avOrigToBlob) {
           HTMLCanvasElement.prototype.toBlob = window.__avOrigToBlob;
           delete window.__avOrigToBlob;
+        }
+        if (window.__avOrigPostMessage) {
+          Worker.prototype.postMessage = window.__avOrigPostMessage;
+          delete window.__avOrigPostMessage;
         }
         return true;
       })()`).catch(() => {});
@@ -14078,7 +14098,50 @@ if (sessionUrl && part("video-poster")) {
     return { ok: res.ok, status: res.status, json };
   };
   const VIDEO_WATCH = `(() => {
-    const log = window.__mrVideo = { created: [], revoked: [], videos: [], fileBitmaps: 0 };
+    const log = window.__mrVideo = {
+      created: [],
+      revoked: [],
+      videos: [],
+      fileBitmaps: 0,
+      toBlobCalls: 0,
+      toDataUrlCalls: 0,
+      workerTimesMs: [],
+      dataUrlTimesMs: [],
+    };
+    const origToBlob = HTMLCanvasElement.prototype.toBlob;
+    HTMLCanvasElement.prototype.toBlob = function () {
+      log.toBlobCalls++;
+      return origToBlob.apply(this, arguments);
+    };
+    const origToDataUrl = HTMLCanvasElement.prototype.toDataURL;
+    HTMLCanvasElement.prototype.toDataURL = function () {
+      log.toDataUrlCalls++;
+      const t0 = performance.now();
+      const out = origToDataUrl.apply(this, arguments);
+      log.dataUrlTimesMs.push(Number((performance.now() - t0).toFixed(2)));
+      return out;
+    };
+    const origPost = Worker.prototype.postMessage;
+    const inflight = new WeakMap();
+    Worker.prototype.postMessage = function (msg, transfer) {
+      if (msg && typeof msg.id === "number" && msg.bitmap) {
+        let map = inflight.get(this);
+        if (!map) {
+          map = new Map();
+          inflight.set(this, map);
+          this.addEventListener("message", (ev) => {
+            const id = ev && ev.data && ev.data.id;
+            const started = map.get(id);
+            if (started !== undefined) {
+              map.delete(id);
+              log.workerTimesMs.push(Number((performance.now() - started).toFixed(2)));
+            }
+          });
+        }
+        map.set(msg.id, performance.now());
+      }
+      return origPost.call(this, msg, transfer);
+    };
     // The wasm memories the page makes (as the send-memory part), to see what a send
     // grows them by.
     window.__wasmMemories = [];
@@ -14137,6 +14200,10 @@ if (sessionUrl && part("video-poster")) {
       videosCreated: log ? log.videos.length : 0,
       anyConnected: log ? log.videos.some((v) => v.isConnected) : false,
       anyHasSrc: log ? log.videos.some((v) => v.hasAttribute("src")) : false,
+      toBlobCalls: log ? log.toBlobCalls : -1,
+      toDataUrlCalls: log ? log.toDataUrlCalls : -1,
+      workerTimesMs: log ? log.workerTimesMs.slice() : [],
+      dataUrlTimesMs: log ? log.dataUrlTimesMs.slice() : [],
     };
   })()`);
 
@@ -14189,7 +14256,7 @@ if (sessionUrl && part("video-poster")) {
     writeFileSync(corruptPath, corruptBytes);
     // A 12 MP picture (4000x3000, RGB, no alpha): 48 MB of pixels, a small file.
     const PHOTO = [4000, 3000];
-    const photoBytes = (() => {
+    const makeGradientPng = (w, h, detailed = false) => {
       const table = Array.from({ length: 256 }, (_, n) => {
         let c = n;
         for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
@@ -14208,13 +14275,20 @@ if (sessionUrl && part("video-poster")) {
         crc.writeUInt32BE(crc32(body), 0);
         return Buffer.concat([len, body, crc]);
       };
-      const [w, h] = PHOTO;
       const raw = Buffer.alloc((w * 3 + 1) * h);
       for (let y = 0; y < h; y++) {
         const row = y * (w * 3 + 1);
         for (let x = 0; x < w; x++) {
           const p = row + 1 + x * 3;
-          raw[p] = (x >> 4) & 255; raw[p + 1] = (y >> 4) & 255; raw[p + 2] = 160;
+          if (detailed) {
+            raw[p] = (x * 7 + y * 3) & 255;
+            raw[p + 1] = (y * 11 + x * 5) & 255;
+            raw[p + 2] = (x * 13 + y * 17) & 255;
+          } else {
+            raw[p] = (x >> 4) & 255;
+            raw[p + 1] = (y >> 4) & 255;
+            raw[p + 2] = 160;
+          }
         }
       }
       const ihdr = Buffer.alloc(13);
@@ -14223,9 +14297,13 @@ if (sessionUrl && part("video-poster")) {
       ihdr[8] = 8; ihdr[9] = 2;
       return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk("IHDR", ihdr),
         chunk("IDAT", deflateSync(raw)), chunk("IEND", Buffer.alloc(0))]);
-    })();
+    };
+    const photoBytes = makeGradientPng(PHOTO[0], PHOTO[1], false);
     const photoPath = join(posterDir, "photo.png");
     writeFileSync(photoPath, photoBytes);
+    const fallbackBytes = makeGradientPng(1600, 1200, true);
+    const fallbackPath = join(posterDir, "fallback.png");
+    writeFileSync(fallbackPath, fallbackBytes);
     ok("video-poster: synthetic 960x540 WebM fixture created in Chromium",
       webmBytes.length > 256 && webmBytes[0] === 0x1a && webmBytes[1] === 0x45,
       `${webmBytes.length} B`);
@@ -14327,7 +14405,8 @@ if (sessionUrl && part("video-poster")) {
     const watchAfterWebm = await videoWatchState(videoPage);
     ok("video-poster: picking WebM extracts poster, revokes blob URL and drops detached <video>",
       webmChip && watchAfterWebm.videoUrlsCreated === 1 && watchAfterWebm.videoUrlsRevoked === 1 &&
-        watchAfterWebm.videosCreated === 1 && !watchAfterWebm.anyConnected && !watchAfterWebm.anyHasSrc,
+        watchAfterWebm.videosCreated === 1 && !watchAfterWebm.anyConnected && !watchAfterWebm.anyHasSrc &&
+        watchAfterWebm.toBlobCalls === 0,
       JSON.stringify(watchAfterWebm));
 
     await videoPage.key("Enter", "Enter", 13);
@@ -14467,14 +14546,17 @@ if (sessionUrl && part("video-poster")) {
         }
       }
     }
+    const watchAfterPhoto = await videoWatchState(videoPage);
     ok("video-poster: a 12 MP picture goes with its header's size and an 800x600 JPEG the browser made from the file",
       photoChip && photoEv?.content?.msgtype === "m.image" &&
         phInfo.w === PHOTO[0] && phInfo.h === PHOTO[1] && phInfo.size === photoBytes.length &&
         phThumb.mimetype === "image/jpeg" && phThumb.w === 800 && phThumb.h === 600 && phThumbIsJpeg &&
-        bitmapsAfter - bitmapsBefore === 1,
+        bitmapsAfter - bitmapsBefore === 1 && watchAfterPhoto.toBlobCalls === 0 &&
+        watchAfterPhoto.workerTimesMs.length >= 2,
       `chip=${photoChip} msgtype=${photoEv?.content?.msgtype} dims=${phInfo.w}x${phInfo.h} ` +
         `thumb=${phThumb.w}x${phThumb.h} ${phThumb.mimetype} (${phThumb.size} B, jpeg=${phThumbIsJpeg}) ` +
-        `file bitmaps=${bitmapsAfter - bitmapsBefore}`);
+        `file bitmaps=${bitmapsAfter - bitmapsBefore} toBlob=${watchAfterPhoto.toBlobCalls} ` +
+        `workerMs=${JSON.stringify(watchAfterPhoto.workerTimesMs)}`);
     // The blurred preview others see until they have it (a BlurHash of 4 by 3 waves, 28 of
     // its characters), made of the same canvas as the small version.
     const isPreview = (hash) => typeof hash === "string" && /^L[0-9A-Za-z#$%*+,\-.:;=?@[\]^_{|}~]{27}$/.test(hash);
@@ -14486,6 +14568,63 @@ if (sessionUrl && part("video-poster")) {
     ok("video-poster: sending a 12 MP picture grows the wasm memory by less than half of its 48 MB of pixels",
       memBefore > 0 && memAfter - memBefore < (PHOTO[0] * PHOTO[1] * 4) / 2,
       `${(memBefore / 1e6).toFixed(1)} MB -> ${(memAfter / 1e6).toFixed(1)} MB`);
+
+    // 4. Worker replies `unsupported` -> falls back cleanly to bounded toDataURL (still zero toBlob calls).
+    const beforeFallback = await videoWatchState(videoPage);
+    await videoPage.eval(`(() => {
+      window.__origPostForFallback = Worker.prototype.postMessage;
+      Worker.prototype.postMessage = function (msg) {
+        if (msg && typeof msg.id === "number" && msg.bitmap) {
+          const id = msg.id;
+          try { msg.bitmap.close(); } catch (_) {}
+          setTimeout(() => {
+            this.dispatchEvent(new MessageEvent("message", { data: { id, status: "unsupported" } }));
+          }, 0);
+          return;
+        }
+        return window.__origPostForFallback.apply(this, arguments);
+      };
+      return true;
+    })()`);
+    let fbChip = false;
+    let fbEv = null;
+    try {
+      const chooser4P = waitEvent("Page.fileChooserOpened", (d) => d.sessionId === videoPage.sessionId);
+      await videoPage.key("a", "KeyA", 65, 1); // Alt-A
+      const chooser4 = await chooser4P.catch(() => null);
+      if (chooser4) {
+        await videoPage.cmd("DOM.setFileInputFiles", {
+          backendNodeId: chooser4.backendNodeId,
+          files: [fallbackPath],
+        });
+      }
+      fbChip = opened && !!chooser4 && (await videoPage.waitFor(
+        (t) => t.includes("fallback.png") && t.includes("✕"),
+        "fallback.png attached",
+        20000,
+      ));
+      await videoPage.key("Enter", "Enter", 13);
+      await videoPage.waitGone("✕", 20000);
+      fbEv = roomId ? await waitEventInRoom("fallback.png", 30000) : null;
+    } finally {
+      await videoPage.eval(`(() => {
+        if (window.__origPostForFallback) {
+          Worker.prototype.postMessage = window.__origPostForFallback;
+          delete window.__origPostForFallback;
+        }
+        return true;
+      })()`).catch(() => {});
+    }
+    const afterFallback = await videoWatchState(videoPage);
+    const fbThumb = fbEv?.content?.info?.thumbnail_info || {};
+    ok("video-poster: when Worker replies unsupported, thumbnail encodes via toDataURL with zero toBlob calls",
+      fbChip && fbEv?.content?.msgtype === "m.image" &&
+        fbThumb.mimetype === "image/jpeg" && fbThumb.w === 800 && fbThumb.h === 600 &&
+        afterFallback.toDataUrlCalls > beforeFallback.toDataUrlCalls &&
+        afterFallback.toBlobCalls === 0,
+      `chip=${fbChip} thumb=${fbThumb.w}x${fbThumb.h} ${fbThumb.mimetype} ` +
+        `toDataUrl=${beforeFallback.toDataUrlCalls}->${afterFallback.toDataUrlCalls} ` +
+        `toBlob=${afterFallback.toBlobCalls} dataUrlMs=${JSON.stringify(afterFallback.dataUrlTimesMs)}`);
   } finally {
     await genPage.close().catch(() => {});
     await videoPage.close().catch(() => {});
@@ -18011,7 +18150,11 @@ if (fixturesDir && part("files")) {
       files: [secondPath],
     });
   }
-  await sleep(200);
+  const readingShown = !!lateChooser && (await page.waitFor(
+    (t) => t.includes("Reading"),
+    "reading indicator while read is gated",
+    5000,
+  ));
   const goTo = async (name) => {
     const at = await page.find(name, 0, 25);
     if (at) await page.click(at[0], at[1]);
@@ -18022,14 +18165,15 @@ if (fixturesDir && part("files")) {
   const wentOn = await goTo(elsewhere);
   await page.eval("window.__openReads(), window.__restoreReads(), true");
   const waitsThere = await page.waitText("The file waits in the chat you left", 5000);
+  const readingGone = !(await page.text()).includes("Reading");
   const notHere = !(await page.text()).includes("second.txt");
   const wentBack = home ? await goTo(home) : false;
   const lateChip = wentBack && (await page.waitFor(
     (t) => t.includes("second.txt") && t.includes("✕"), "the chip where it was chosen", 5000,
   ));
   ok("file picker: a file that is read late waits in the room it was chosen for",
-    !!lateChooser && wentOn && waitsThere && notHere && lateChip,
-    JSON.stringify({ chosenIn: chosenIn.trim().slice(0, 40), wentOn, waitsThere, notHere, wentBack, lateChip }));
+    !!lateChooser && readingShown && wentOn && waitsThere && readingGone && notHere && lateChip,
+    JSON.stringify({ chosenIn: chosenIn.trim().slice(0, 40), readingShown, wentOn, waitsThere, readingGone, notHere, wentBack, lateChip }));
   await page.screenshot("12b-file-read-late.png");
   const composerPt = await page.find("Message", 26);
   if (composerPt) await page.click(composerPt[0], composerPt[1]);
