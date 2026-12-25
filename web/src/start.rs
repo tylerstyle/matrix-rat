@@ -90,7 +90,8 @@ pub(crate) fn note_ended_well() {
 /// even the `catch_unwind` around matrix-sdk #5416, `matrix::paging`). The hook says
 /// where it happened, never what (its message can quote the text it failed on), and the
 /// page says that the app stopped and how to start it again. Drafts are in the storage
-/// already. A page that had ended well keeps its overlay's words and records nothing.
+/// already. A page that had ended well keeps its overlay's words and records nothing, and one
+/// that was refused a write while it was frozen loads again.
 fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
         // Always arm the permanent panic fence so any still-running worker task wakes,
@@ -98,6 +99,8 @@ fn install_panic_hook() {
         // released, and run safe DOM/media/secret teardown before any first-note-wins
         // early return.
         STOPPED.store(true, Ordering::SeqCst);
+        // Asked before anything shuts the gate for good.
+        let refused = dom::db_gate_refused();
         matrix_rat_engine::engine::abandon_browser_on_panic();
         dom::unregister_crash_stop();
         if matrix_rat_engine::engine::has_active_worker() {
@@ -119,12 +122,19 @@ fn install_panic_hook() {
         let ended_well = ENDED_WELL.load(Ordering::SeqCst);
         let file = info.location().map(std::panic::Location::file);
         let line = info.location().map(std::panic::Location::line);
-        let report = page::panic_report(&PANICKED, already_recorded, ended_well);
+        let report = page::panic_report(&PANICKED, already_recorded, ended_well, refused);
         if let Some(said) = page::panic_line(report, file, line) {
             dom::log_kind(&said);
         }
         match report {
             page::PanicReport::Record => {}
+            page::PanicReport::LoadAgain => {
+                if !(lock::drafts_stored() && dom::load_again_within(0)) {
+                    dom::show_stopped(page::RELOAD_TO_CONTINUE);
+                    service_worker::on_panicked();
+                }
+                return;
+            }
             page::PanicReport::LeftOver | page::PanicReport::Ignore => return,
         }
         let now = crash::now_utc_secs();

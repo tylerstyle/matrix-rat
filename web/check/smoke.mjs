@@ -20416,6 +20416,55 @@ if (only?.has("crash-note-panic")) {
     await leftTab.close().catch(() => {});
   }
 
+  // 4c. A panic over a write that was refused while the page was frozen is no crash: the page
+  //     loads again by itself, twice within half a minute, and then says "Reload to continue".
+  //     Neither mr.crash_note nor mr.crash_loop is written, and no lock is left behind.
+  const refusedPage = await Page.open("crash-note-panic-refused", pageUrl, 1280, 800);
+  try {
+    await refusedPage.waitText("Log in to Matrix", 30000);
+    await refusedPage.eval("localStorage.removeItem('mr.crash_note'); sessionStorage.removeItem('mr.crash_loop'); sessionStorage.removeItem('mr.load_again')");
+    const logsBefore = consoleLines.length;
+    const runs = [];
+    for (let run = 1; run <= 3; run++) {
+      const refused = await refusedPage.eval(`(() => {
+        window.__beforePanic = true;
+        document.dispatchEvent(new Event("freeze"));
+        let refused = "";
+        try { indexedDB.open("crash-note-panic-refused"); } catch (err) { refused = String(err?.name || "Error"); }
+        try { window.wasmBindings.test_crash_hook_panic(); } catch (_) { /* the panic's end */ }
+        return refused;
+      })()`);
+      let again = false;
+      for (let n = 0; n < 50 && !again; n++) {
+        await sleep(100);
+        again = await refusedPage.eval("window.__beforePanic !== true").catch(() => false);
+      }
+      const back = again && (await refusedPage.waitText("Log in to Matrix", 30000));
+      runs.push({ refused, again, back: !!back });
+      if (!again) break;
+    }
+    const after = await refusedPage.eval(`(async () => ({
+      note: localStorage.getItem('mr.crash_note'),
+      loop: sessionStorage.getItem('mr.crash_loop'),
+      noteShown: !document.getElementById('overlay-note').hidden,
+      locks: (await navigator.locks.query()).held.filter((lock) => lock.name.startsWith("mr.")).length,
+    }))()`);
+    const words = await refusedPage.overlay();
+    const lines = consoleLines.slice(logsBefore);
+    const said = lines.filter((l) => /and a task panicked over it at web\/src\/start\.rs:\d+$/.test(l)).length;
+    const crashes = lines.filter((l) => l.includes("stopped by a")).length;
+    ok("crash-note-panic: a panic over a write that was refused while frozen loads the page again, at most twice, and leaves no crash note",
+      runs.length === 3 && runs.every(({ refused }) => refused === "AbortError") &&
+      runs[0].back && runs[1].back && !runs[2].again &&
+      words.shown && words.text.endsWith("Reload to continue.") && words.linkText === "Reload" &&
+      after.note === null && after.loop === null && !after.noteShown && after.locks === 0 &&
+      said === 3 && crashes === 0,
+      JSON.stringify({ runs, text: words.text, note: after.note !== null, loop: after.loop !== null,
+        noteShown: after.noteShown, locks: after.locks, said, crashes }));
+  } finally {
+    await refusedPage.close().catch(() => {});
+  }
+
   // 5. L4: Real non-panic Wasm `unreachable` trap from a requestAnimationFrame callback
   //    (bypasses Rust's panic hook completely): pure-JS window "error" guard must catch it,
   //    write `where: wasm-oom-or-trap`, and release Web Locks so a second tab starts cleanly!
@@ -24629,6 +24678,7 @@ const expected = (line) =>
   (only?.has("crash-note-panic") &&
     (/^\[log\] matrix-rat: stopped by a panic at web\/src\/start\.rs:\d+$/.test(line) ||
      /^\[log\] matrix-rat: this page had stopped before; a task left over panicked at web\/src\/start\.rs:\d+$/.test(line) ||
+     /^\[log\] matrix-rat: a write was refused while the page was frozen, and a task panicked over it at web\/src\/start\.rs:\d+$/.test(line) ||
      /^\[exception\] Uncaught RuntimeError: unreachable\b/.test(line)));
 if (only) {
   const unknown = [...only].filter((name) => !knownParts.has(name));

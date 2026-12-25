@@ -2281,6 +2281,49 @@ const validNote = [
   assert.strictEqual(nowhere.getReloadCount(), 0);
 }
 
+// 2b-refused. A trap over a write that was refused while the page was frozen is no crash: no
+// note, no count towards the reset, the locks go and the page loads again; the third time
+// within half a minute it says so instead.
+{
+  const { api, gate, mayWrite, byId, storage, sessionStore, getReloadCount, flushTimers } = runScaffold();
+  let released = 0;
+  api.registerLock(() => { released += 1; });
+  gate.arm();
+  gate.shut();
+  assert.strictEqual(mayWrite(), false);
+  assert.strictEqual(api.recordTrap("wasm-oom-or-trap"), false);
+  flushTimers();
+  assert.deepStrictEqual([released, getReloadCount()], [1, 1]);
+  assert.strictEqual(api.isCrashRecorded(), false);
+  assert.deepStrictEqual([storage.has("mr.crash_note"), sessionStore.has("mr.crash_loop")], [false, false]);
+  assert.strictEqual(byId("overlay-note").hidden, true);
+}
+{
+  const { api, gate, mayWrite, byId, storage, sessionStore, getReloadCount, flushTimers } = runScaffold();
+  const now = Math.floor(Date.now() / 1000);
+  sessionStore.set("mr.load_again", `${now - 9},${now - 4}`);
+  gate.arm();
+  gate.shut();
+  assert.strictEqual(mayWrite(), false);
+  api.recordTrap("unhandled-rejection");
+  api.recordTrap("wasm-oom-or-trap");
+  flushTimers();
+  assert.strictEqual(getReloadCount(), 0);
+  assert.strictEqual(byId("overlay").hidden, false);
+  assert.ok(byId("overlay-text").textContent.endsWith("Reload to continue."));
+  assert.strictEqual(byId("overlay-link").textContent, "Reload");
+  assert.deepStrictEqual([storage.has("mr.crash_note"), sessionStore.has("mr.crash_loop")], [false, false]);
+}
+// A shut gate that refused nothing makes no difference: that is a crash.
+{
+  const { api, gate, storage, getReloadCount, flushTimers } = runScaffold();
+  gate.arm();
+  gate.shut();
+  api.recordTrap("wasm-oom-or-trap");
+  flushTimers();
+  assert.deepStrictEqual([storage.has("mr.crash_note"), getReloadCount()], [true, 0]);
+}
+
 // 2c. Nit 2 (repeated teardown skips redundant DOM/SW queries) & Nit 3 (throwing err.name getter)
 {
   const { api, windowObj, storage, getQsaCount, getSwRegCount } = runScaffold({ waitingSw: true });
@@ -2792,6 +2835,13 @@ Promise.all([checkBarReload(), checkRegisterStop()]).catch((err) => { console.er
             check=False,
         )
         self.assertEqual(res.returncode, 0, msg=f"stdout={res.stdout}\nstderr={res.stderr}")
+
+    def test_the_loader_and_the_module_say_the_same_of_a_refused_write(self) -> None:
+        page = (Path(post_build.__file__).resolve().parents[1] / "src/page.rs").read_text(encoding="utf-8")
+        said = re.search(r'const RELOAD_TO_CONTINUE: &str = "(.*?)";', page, re.S)
+        self.assertIsNotNone(said)
+        self.assertEqual(re.sub(r"\\\n\s*", "", said.group(1)), post_build.RELOAD_TO_CONTINUE_MSG)
+        self.assertIn(post_build.RELOAD_TO_CONTINUE_MSG, post_build.CRASH_STOPPED_MESSAGES)
 
     def test_the_gate_before_the_stores_refuses_writes_only_while_it_is_shut(self) -> None:
         """DB_GATE_JS in Node, on stand-ins for the browser's databases: nothing is wrapped

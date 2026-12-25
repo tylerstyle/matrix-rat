@@ -281,6 +281,11 @@ pub(crate) fn reopen_db_gate() -> bool {
     call_db_gate("reopen").is_none_or(|open| open.as_bool() != Some(false))
 }
 
+/// Whether the page was refused something while it was frozen, and still is.
+pub(crate) fn db_gate_refused() -> bool {
+    call_db_gate("refused").is_some_and(|refused| refused.as_bool() == Some(true))
+}
+
 /// Whether a crash note was already recorded for this page run (either by a prior JS trap
 /// or by Rust's panic hook), checked symmetrically before recording a new note (Browser N4).
 pub(crate) fn is_crash_recorded() -> bool {

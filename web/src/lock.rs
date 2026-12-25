@@ -194,6 +194,24 @@ fn untrack_granted(release: &Function) {
     });
 }
 
+/// The panic hook's: whether a new start of this page finds all that is written and not sent
+/// ([`Shell::drafts_stored`]). Not where the panic left something in use: nobody can tell.
+pub(crate) fn drafts_stored() -> bool {
+    ACTIVE_SESSION.with(|slot| {
+        let Ok(slot) = slot.try_borrow() else {
+            return false;
+        };
+        let shell = match slot.as_ref() {
+            Some(ActiveLock::WebLocks(here)) => &here.shell,
+            Some(ActiveLock::Peer(peer)) => &peer.shell,
+            None => return false,
+        };
+        shell
+            .try_borrow()
+            .is_ok_and(|shell| shell.as_ref().is_some_and(|shell| shell.drafts_stored()))
+    })
+}
+
 /// The panic hook's: lets go of every lock this page holds, so that another page (or this
 /// one, reloaded) can run the session. The module runs nothing more after a panic.
 pub(crate) fn let_go_of_all() {

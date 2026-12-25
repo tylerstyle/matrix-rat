@@ -283,6 +283,11 @@ LOGGED_OUT_ELSEWHERE_MSG = (
     "matrix-rat was logged out in another tab or window; this page stopped. "
     "Reload to use it here."
 )
+# `RELOAD_TO_CONTINUE` in `web/src/page.rs`: said by a page that was refused a write while it was
+# frozen, and that does not load again by itself any more.
+RELOAD_TO_CONTINUE_MSG = (
+    "The browser put this page to sleep in the middle of its work. Reload to continue."
+)
 # In `sessionStorage` (this tab's own) from that reload to the start it leads to.
 LOGGED_OUT_ELSEWHERE_STORAGE_KEY = "mr.logged_out_elsewhere"
 # The open room's ID, this tab's own too (`OPEN_ROOM_KEY` in `web/src/shell.rs`).
@@ -335,6 +340,7 @@ CRASH_STOPPED_MESSAGES = (
     LOADER_OLD_BROWSER_MSG,
     LOADER_GENERIC_ERROR_MSG,
     LOGGED_OUT_ELSEWHERE_MSG,
+    RELOAD_TO_CONTINUE_MSG,
 )
 
 # The gate before this page's writes to its databases, in the loader ahead of the overlay
@@ -483,6 +489,7 @@ const LOADER_STOPPED_MSG = {json.dumps(LOADER_STOPPED_MSG)};
 const LOADER_OLD_BROWSER_MSG = {json.dumps(LOADER_OLD_BROWSER_MSG)};
 const LOADER_GENERIC_ERROR_MSG = {json.dumps(LOADER_GENERIC_ERROR_MSG)};
 const LOGGED_OUT_ELSEWHERE_MSG = {json.dumps(LOGGED_OUT_ELSEWHERE_MSG)};
+const RELOAD_TO_CONTINUE_MSG = {json.dumps(RELOAD_TO_CONTINUE_MSG)};
 const LOGGED_OUT_ELSEWHERE_KEY = {json.dumps(LOGGED_OUT_ELSEWHERE_STORAGE_KEY)};
 const OPEN_ROOM_KEY = {json.dumps(OPEN_ROOM_STORAGE_KEY)};
 const LOAD_AGAIN_KEY = {json.dumps(LOAD_AGAIN_STORAGE_KEY)};
@@ -1184,7 +1191,17 @@ const crashOverlay = (() => {{
       if (CRASH_LOOP_KINDS.has(safeKind)) deferLockRelease(3000);
       return false;
     }}
+    // What the module trips over after a write was refused while the page was frozen is no
+    // crash: the page loads again. Asked before the teardown, which shuts the gate for good.
+    const refused = dbGate.refused() && !isCrashRecorded();
     teardown();
+    if (refused) {{
+      if (!loadAgainWithin(0)) {{
+        showStopped(RELOAD_TO_CONTINUE_MSG);
+        cleanStopped = true;
+      }}
+      return false;
+    }}
     if (isCrashRecorded()) return false;
     // L5: count only real runtime Wasm/stack crashes toward mr.crash_loop (never load failures
     // or ?demo).

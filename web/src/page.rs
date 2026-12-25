@@ -194,23 +194,31 @@ pub enum PanicReport {
     /// A task left over in a page that had stopped as it should (the session went to another
     /// tab, or the app was closed): one line, and nothing is recorded.
     LeftOver,
+    /// The page was refused a write while it was frozen, and the SDK did not get over it:
+    /// no crash of the app's. The page loads again, as it does without a panic: one line,
+    /// and nothing is recorded.
+    LoadAgain,
     /// Not the first one: nothing more is said.
     Ignore,
 }
 
 /// Decides what is done with a panic (symmetric first-note-wins across Rust and JS, Browser
 /// N4): only the first of a page is told of, whichever way, and none after a JS trap that
-/// already marked `#overlay[data-crash-recorded="1"]`. `flag` is the latch of the first one.
+/// already marked `#overlay[data-crash-recorded="1"]`. `flag` is the latch of the first one,
+/// `refused` whether the gate before the stores refused the frozen page something.
 pub fn panic_report(
     flag: &std::sync::atomic::AtomicBool,
     already_recorded_in_dom: bool,
     ended_well: bool,
+    refused: bool,
 ) -> PanicReport {
     let first = claim_first_panic(flag);
     if !first || already_recorded_in_dom {
         PanicReport::Ignore
     } else if ended_well {
         PanicReport::LeftOver
+    } else if refused {
+        PanicReport::LoadAgain
     } else {
         PanicReport::Record
     }
@@ -221,6 +229,9 @@ pub fn panic_line(report: PanicReport, file: Option<&str>, line: Option<u32>) ->
     let what = match report {
         PanicReport::Record => "stopped by a panic",
         PanicReport::LeftOver => "this page had stopped before; a task left over panicked",
+        PanicReport::LoadAgain => {
+            "a write was refused while the page was frozen, and a task panicked over it"
+        }
         PanicReport::Ignore => return None,
     };
     Some(match (file, line) {
@@ -1080,37 +1091,82 @@ mod tests {
         // JS trap recorded first -> Rust panic must NOT overwrite note or claim recording.
         let panicked_after_js = AtomicBool::new(false);
         assert_eq!(
-            panic_report(&panicked_after_js, true, false),
+            panic_report(&panicked_after_js, true, false, false),
             PanicReport::Ignore
         );
         // Even if the DOM attribute is later cleared, the latch stays closed for this run.
         assert_eq!(
-            panic_report(&panicked_after_js, false, false),
+            panic_report(&panicked_after_js, false, false, false),
             PanicReport::Ignore
         );
 
         // Fresh run with no prior JS trap -> first Rust panic records, second does not.
         let fresh = AtomicBool::new(false);
-        assert_eq!(panic_report(&fresh, false, false), PanicReport::Record);
-        assert_eq!(panic_report(&fresh, false, false), PanicReport::Ignore);
+        assert_eq!(
+            panic_report(&fresh, false, false, false),
+            PanicReport::Record
+        );
+        assert_eq!(
+            panic_report(&fresh, false, false, false),
+            PanicReport::Ignore
+        );
     }
 
     #[test]
     fn a_task_left_over_in_a_page_that_ended_well_is_told_of_once_and_not_recorded() {
         use std::sync::atomic::AtomicBool;
         let left_over = AtomicBool::new(false);
-        assert_eq!(panic_report(&left_over, false, true), PanicReport::LeftOver);
-        // What panics after it in the same page says nothing more.
-        assert_eq!(panic_report(&left_over, false, true), PanicReport::Ignore);
-        assert_eq!(panic_report(&left_over, false, false), PanicReport::Ignore);
-        // Nor does it after a crash that was recorded, by the page's script or by the hook.
         assert_eq!(
-            panic_report(&AtomicBool::new(false), true, true),
+            panic_report(&left_over, false, true, false),
+            PanicReport::LeftOver
+        );
+        // What panics after it in the same page says nothing more.
+        assert_eq!(
+            panic_report(&left_over, false, true, false),
             PanicReport::Ignore
         );
         assert_eq!(
-            panic_report(&AtomicBool::new(true), false, true),
+            panic_report(&left_over, false, false, false),
             PanicReport::Ignore
+        );
+        // Nor does it after a crash that was recorded, by the page's script or by the hook.
+        assert_eq!(
+            panic_report(&AtomicBool::new(false), true, true, false),
+            PanicReport::Ignore
+        );
+        assert_eq!(
+            panic_report(&AtomicBool::new(true), false, true, false),
+            PanicReport::Ignore
+        );
+    }
+
+    #[test]
+    fn a_panic_over_a_refused_write_is_no_crash_unless_one_came_before() {
+        use std::sync::atomic::AtomicBool;
+        let panicked = AtomicBool::new(false);
+        assert_eq!(
+            panic_report(&panicked, false, false, true),
+            PanicReport::LoadAgain
+        );
+        assert_eq!(
+            panic_report(&panicked, false, false, true),
+            PanicReport::Ignore
+        );
+        // A crash that was recorded stays one, and a page that had ended loads nothing.
+        assert_eq!(
+            panic_report(&AtomicBool::new(false), true, false, true),
+            PanicReport::Ignore
+        );
+        assert_eq!(
+            panic_report(&AtomicBool::new(false), false, true, true),
+            PanicReport::LeftOver
+        );
+        assert_eq!(
+            panic_line(PanicReport::LoadAgain, Some("web/src/start.rs"), Some(7)).as_deref(),
+            Some(
+                "a write was refused while the page was frozen, and a task panicked over it at \
+                 web/src/start.rs:7"
+            )
         );
     }
 
