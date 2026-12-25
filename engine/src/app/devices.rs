@@ -1362,7 +1362,13 @@ impl App {
                 "That message is no longer shown here: it was decrypted into an edit or a \
                  reaction, or it scrolled out of what is loaded.",
             ),
-            (Ok(Retried::StillLocked), Some(why)) => self.show_toast(why.advice()),
+            (Ok(Retried::StillLocked), Some(why)) => {
+                let why = match &self.verify.security {
+                    Some(security) => why.here(security),
+                    None => why,
+                };
+                self.show_toast(why.advice());
+            }
             (Ok(Retried::StillLocked), None) => self.show_toast("Still no key for that message"),
             (Err(err), _) => self.show_toast(format!("Could not try again: {err}")),
         }
@@ -1512,8 +1518,8 @@ pub(super) mod tests {
                     sender: "bob".into(),
                     sender_id: Some("@bob:example.org".into()),
                     kind: MsgKind::Undecryptable,
+                    // (Without the reason it keeps its words, whatever this device is.)
                     body: UtdWhy::HistoryNeedsVerification.text().into(),
-                    utd: Some(UtdWhy::HistoryNeedsVerification),
                     day: "Today".into(),
                     time: "12:01".into(),
                     ..Message::default()
@@ -1525,6 +1531,20 @@ pub(super) mod tests {
         let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
         terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
         (app, terminal, commands)
+    }
+
+    /// The messages of [`connected`] once more, the second one not decrypted because of `why`.
+    fn locked(app: &App, why: UtdWhy) -> MatrixEvent {
+        let mut messages = app.messages().to_vec();
+        messages[1].utd = Some(why);
+        messages[1].body = why.text().to_owned();
+        MatrixEvent::Timeline {
+            room_id: ROOM.into(),
+            generation: app.generation,
+            messages,
+            reached_start: false,
+            detached: None,
+        }
     }
 
     pub(in crate::app) fn drain(commands: &mut UnboundedReceiver<MatrixCmd>) -> Vec<MatrixCmd> {
@@ -4002,6 +4022,12 @@ pub(super) mod tests {
     #[test]
     fn an_undecryptable_message_says_why_and_can_be_tried_again() {
         let (mut app, mut terminal, mut commands) = connected();
+        app.on_matrix(MatrixEvent::Security(security(
+            DeviceTrust::Unverified,
+            BackupStatus::Inactive,
+            RecoveryStatus::NeedsKey,
+        )));
+        app.on_matrix(locked(&app, UtdWhy::HistoryNeedsVerification));
         drain(&mut commands);
         let text = screen(&mut app, &mut terminal);
         find(
@@ -4072,6 +4098,69 @@ pub(super) mod tests {
         app.on_event(key(KeyCode::Char('d')));
         assert!(drain(&mut commands).is_empty());
         assert_eq!(toast(&app), "This message is not waiting for a key");
+    }
+
+    /// A device that made the account's encryption identity itself is verified by that, and no
+    /// other device can open the key backup for it: only the recovery key does.
+    #[test]
+    fn an_old_message_asks_a_verified_device_for_the_recovery_key_and_leads_there() {
+        let (mut app, mut terminal, mut commands) = connected();
+        drain(&mut commands);
+        let status = |device, recovery| {
+            MatrixEvent::Security(security(device, BackupStatus::Inactive, recovery))
+        };
+        let old = "Unable to decrypt: sent before this device was logged in.";
+        let shown = |app: &App| app.messages()[1].body.clone();
+        app.on_matrix(status(DeviceTrust::Unverified, RecoveryStatus::NeedsKey));
+        app.on_matrix(locked(&app, UtdWhy::HistoryNeedsVerification));
+        assert_eq!(shown(&app), format!("{old} Verify this device to read it"));
+        app.on_matrix(status(DeviceTrust::Verified, RecoveryStatus::NeedsKey));
+        let recovery_key = format!("{old} Enter your recovery key to read it");
+        assert_eq!(shown(&app), recovery_key);
+        find(&screen(&mut app, &mut terminal), "recovery key");
+        // The worker sends the messages again, with the reason the SDK found once.
+        app.on_matrix(locked(&app, UtdWhy::HistoryNeedsVerification));
+        assert_eq!(shown(&app), recovery_key);
+        app.perform(Action::SelectOlder);
+        app.perform(Action::MessageDetails);
+        let details = screen(&mut app, &mut terminal);
+        assert!(!details.contains("Verify this"), "{details}");
+        app.on_event(key(KeyCode::Esc));
+        // Trying again says the same.
+        app.on_event(key(KeyCode::Char('d')));
+        drain(&mut commands);
+        app.on_matrix(retried(EVENT, Ok(Retried::StillLocked)));
+        assert!(
+            toast(&app).contains("Enter your recovery key"),
+            "{}",
+            toast(&app)
+        );
+        // And its menu leads there.
+        app.perform(Action::ContextMenu);
+        let (col, row) = find(&screen(&mut app, &mut terminal), "Enter recovery key…");
+        app.on_event(click(col, row));
+        assert!(matches!(app.modal, Some(Modal::Recovery(_))));
+        app.on_event(key(KeyCode::Esc));
+        // After a restart the SDK knows no reason any more.
+        app.on_matrix(locked(&app, UtdWhy::NoKey));
+        assert!(
+            shown(&app).ends_with("Your recovery key may bring it"),
+            "{}",
+            shown(&app)
+        );
+        // With the backup open there is nothing left to enter.
+        app.on_matrix(status(DeviceTrust::Verified, RecoveryStatus::Ready));
+        assert_eq!(shown(&app), UtdWhy::NoKey.text());
+        app.on_matrix(locked(&app, UtdWhy::HistoryNeedsVerification));
+        assert_eq!(shown(&app), UtdWhy::NoKey.text());
+        app.perform(Action::ContextMenu);
+        let menu = screen(&mut app, &mut terminal);
+        find(&menu, "Try decrypting again");
+        assert!(!menu.contains("Enter recovery key"), "{menu}");
+        app.on_event(key(KeyCode::Esc));
+        // Another identity took the place of the one made here: verifying helps again.
+        app.on_matrix(status(DeviceTrust::Unverified, RecoveryStatus::NeedsKey));
+        assert_eq!(shown(&app), format!("{old} Verify this device to read it"));
     }
 
     #[test]

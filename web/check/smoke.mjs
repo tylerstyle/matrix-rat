@@ -1158,7 +1158,7 @@ function isSyncedScreen(t, requireRooms = true) {
     && (!requireRooms || !t.includes("no rooms yet"))
     && !t.includes("Log in to Matrix")
     && !t.includes("Re-authenticate")
-    && !/connecting…|offline|stopped|sync error/.test(bottom);
+    && !/connecting…|no answer|offline|stopped|sync error/.test(bottom);
 }
 
 // --- 1. Without ?demo: the login screen; answers of a login by the browser --------
@@ -7202,6 +7202,15 @@ if (sessionUrl && part("session")) {
   cut = true;
   const offline = (value) => page.cmd("Network.emulateNetworkConditions",
     { offline: value, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+  // The status line says so as soon as the browser knows, not when a request fails; and it
+  // did not say so before.
+  const bottomSays = (t, word) => t.split("\n").slice(-2).join("\n").includes(word);
+  const wasSynced = await page.waitFor((t) => synced(t) && !bottomSays(t, "offline"), "synced before", 60000);
+  await offline(true);
+  const saidOffline = await page.waitFor((t) => bottomSays(t, "offline"), "offline without a network", 2000);
+  await offline(false);
+  ok("without a network the status line says offline at once, and synced again once it is back",
+    wasSynced && saidOffline && await page.waitFor(synced, "the sync with the network back", 20000));
   await offline(true);
   await page.navigate(sessionUrl);
   const offlineRooms = await page.waitFor((t) => t.includes("Rooms") && !t.includes("no rooms yet") &&
@@ -7735,7 +7744,7 @@ if (sessionUrl && part("session")) {
             if (!t) return "empty";
             if (t.includes("Log in to Matrix") || t.includes("Re-authenticate")) return "login";
             const bottom = t.split("\n").slice(-2).join("\n");
-            for (const marker of ["sync error", "connecting…", "offline", "stopped"]) {
+            for (const marker of ["sync error", "connecting…", "no answer", "offline", "stopped"]) {
               if (bottom.includes(marker)) return marker;
             }
             return isSyncedScreen(t) ? "synced" : "unsynced";
@@ -24890,19 +24899,8 @@ if (sessionUrl && part("phone-live")) {
         5000,
       );
       if (r3PausedId) {
-        // After cancelling in-flight login, matrix-sdk's background secret-storage probe
-        // can race with saving.rs's automatic logout and receive 401; scoped to R3 only.
-        expectedFailures.push({
-          path: "/_matrix/client/v3/user/…/account_data/m.secret_storage.default_key",
-          status: 401,
-          after: "phone-live setup: three throwaway accounts and isolated rooms created",
-        });
-        // The SDK then asks for new tokens, which Tuwunel refuses with a 403.
-        expectedFailures.push({
-          path: "/_matrix/client/v3/refresh",
-          status: 403,
-          after: "phone-live setup: three throwaway accounts and isolated rooms created",
-        });
+        // Nothing is asked for an account whose login is not kept: a request that the server
+        // refuses after the logout would be a failure of this suite.
         await r3Page.cmd("Fetch.continueRequest", { requestId: r3PausedId }).catch(() => {});
       }
       await r3Page.cmd("Fetch.disable").catch(() => {});

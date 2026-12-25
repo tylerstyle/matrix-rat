@@ -585,10 +585,8 @@ pub fn exact(at: &ZonedDateTime) -> String {
 /// (the wording of the timeline's warnings), and whether that is a warning.
 fn encryption(message: &Message, room_encrypted: bool) -> (String, bool) {
     if message.kind == MsgKind::Undecryptable {
-        let why = message
-            .utd
-            .map_or("Unable to decrypt", crate::model::UtdWhy::text);
-        return (format!("Encrypted · {why}"), true);
+        // What the message says in place of its text.
+        return (format!("Encrypted · {}", message.body), true);
     }
     match message.shield {
         Some(Shield::NotEncrypted) => ("Not encrypted, in an encrypted room".to_owned(), true),
@@ -713,6 +711,7 @@ mod tests {
         let mut locked = message();
         locked.kind = MsgKind::Undecryptable;
         locked.utd = Some(UtdWhy::SentBeforeJoin);
+        locked.body = UtdWhy::SentBeforeJoin.text().to_owned();
         let popup = DetailsPopup::new(&locked, true, true, 1);
         assert_eq!(
             value(&popup, "Security"),

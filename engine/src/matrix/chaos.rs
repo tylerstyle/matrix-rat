@@ -1035,6 +1035,8 @@ mod tests {
         paths: Paths,
         handle: MatrixHandle,
         events: MatrixEventRx,
+        /// The rooms the worker had listed when its sync was through.
+        listed: Vec<String>,
     }
 
     impl Session {
@@ -1091,8 +1093,15 @@ mod tests {
             paths,
             handle,
             events,
+            listed: Vec::new(),
         };
+        // "Synced" stands for an answer of the server, and what that brought may be listed
+        // before it.
+        let listed = &mut session.listed;
         until(&mut session.events, 90, "the first sync", |event| {
+            if let MatrixEvent::Rooms(rooms) = event {
+                *listed = rooms.iter().map(|room| room.id.clone()).collect();
+            }
             matches!(event, MatrixEvent::Sync(SyncStatus::Synced))
         })
         .await;
@@ -1195,8 +1204,12 @@ mod tests {
         room
     }
 
-    /// Waits until the worker lists a room (its list loads after the first sync, in parts).
+    /// Waits until the worker lists a room (its list loads with and after the first sync, in
+    /// parts).
     async fn listed(session: &mut Session, room_id: &str) {
+        if session.listed.iter().any(|room| room == room_id) {
+            return;
+        }
         until(&mut session.events, 60, "the room in the list", |event| {
             matches!(event, MatrixEvent::Rooms(rooms) if rooms.iter().any(|room| room.id == room_id))
         })
@@ -1432,7 +1445,6 @@ mod tests {
         let room_id = room_with(&helper, 60).await.room_id().to_string();
         let proxy = Proxy::start(&homeserver()).await;
         let mut session = log_in(&proxy, "paging", options(crate::matrix::SYNC_STALL)).await;
-        // "Synced" may come before the room list has loaded.
         listed(&mut session, &room_id).await;
         // The first page of a timeline that shows nothing yet is asked for twice (see
         // `rooms::page_back`): wait for the latest messages the sync brings.

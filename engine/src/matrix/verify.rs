@@ -158,6 +158,9 @@ impl std::fmt::Debug for SasEmoji {
     }
 }
 
+/// The other side of a verification that all of the user's other devices are asked for.
+const OTHER_DEVICES: &str = "your other devices";
+
 /// Where a verification stands.
 #[derive(Clone, PartialEq, Eq)]
 pub enum VerifyStage {
@@ -236,6 +239,8 @@ pub struct VerifyUpdate {
     pub peer: String,
     /// The other side is another device of this account.
     pub own: bool,
+    /// We asked `peer`, that device alone, and not all the others of the account.
+    pub one_device: bool,
     /// This device is the one that gets verified: it was not verified yet when the
     /// verification began, or it lacked the signing keys. Otherwise it vouches for the
     /// other side.
@@ -251,6 +256,7 @@ impl std::fmt::Debug for VerifyUpdate {
         f.debug_struct("VerifyUpdate")
             .field("flow", &self.flow)
             .field("own", &self.own)
+            .field("one_device", &self.one_device)
             .field("this_device", &self.this_device)
             .field("peer_verified", &self.peer_verified)
             .field("stage", &self.stage)
@@ -1162,7 +1168,7 @@ impl Verifier {
             Target::User(user_id) => (sanitize_line(user_id.as_str()), false, false),
             // Until the request is made and the device's name is known.
             Target::Device(device) => (sanitize_line(device.as_str()), true, true),
-            Target::Own => ("your other devices".to_owned(), true, true),
+            Target::Own => (OTHER_DEVICES.to_owned(), true, true),
         };
         let flow_id = self.next_flow;
         let peer_fail = peer.clone();
@@ -1324,6 +1330,7 @@ fn spawn_guarded_flow(
                 flow: flow_id,
                 peer,
                 own,
+                one_device: false,
                 this_device,
                 peer_verified: false,
                 stage: VerifyStage::Cancelled {
@@ -1525,6 +1532,13 @@ async fn own_signature(client: &Client) -> Signature {
     }
 }
 
+/// Whether a verification with another device of the account verifies this one. A device that
+/// is verified but lacks the signing keys gets them with a new verification: it is the one
+/// being verified then, too. So is one that is signed, but by an identity it has not confirmed.
+async fn needs_verifying(client: &Client) -> bool {
+    !(own_signature(client).await == Signature::There && has_signing_keys(client).await)
+}
+
 /// How long the other device has to sign this one while the window says that it is waited
 /// for. It does that as soon as it hears that the comparison is over, which takes a second or
 /// two.
@@ -1690,6 +1704,7 @@ impl Flow {
             flow: self.id,
             peer: self.peer.clone(),
             own: self.own,
+            one_device: matches!(self.target, Target::Device(_)),
             this_device: self.this_device,
             peer_verified: self.peer_verified,
             stage: stage.clone(),
@@ -1869,6 +1884,15 @@ impl Flow {
         let mut request = match request {
             Some(request) => request,
             None => {
+                // Who verifies whom, and whose name to say: before the first word is said.
+                if !matches!(self.target, Target::User(_)) {
+                    self.this_device = needs_verifying(&client).await;
+                }
+                if let Target::Device(device) = &self.target
+                    && let Some(name) = name_of(&client, device).await
+                {
+                    self.peer = name;
+                }
                 self.show(match &self.target {
                     Target::User(user_id) if client.get_dm_room(user_id).is_none() => {
                         VerifyStage::Invited
@@ -1885,12 +1909,7 @@ impl Flow {
             self.own = false;
             self.peer = sanitize_line(request.other_user_id().as_str());
         }
-        // A device that is verified but lacks the signing keys gets them with a new
-        // verification: it is the one being verified then, too. So is one that is signed,
-        // but by an identity it has not confirmed.
-        self.this_device = request.is_self_verification()
-            && !(own_signature(&client).await == Signature::There
-                && has_signing_keys(&client).await);
+        self.this_device = request.is_self_verification() && needs_verifying(&client).await;
         while let Ended::Replaced(new) = self.follow(&client, &request, &mut answers).await {
             request = new;
         }
@@ -2509,6 +2528,14 @@ async fn request_own(client: &Client) -> Result<VerificationRequest, String> {
         .request_verification_with_methods(vec![VerificationMethod::SasV1])
         .await
         .map_err(|err| could_not("send the request", &err))
+}
+
+/// What another device of the user's is called, as far as this one knows it.
+async fn name_of(client: &Client, device_id: &DeviceId) -> Option<String> {
+    let encryption = client.encryption();
+    let device = encryption.get_device(client.user_id()?, device_id).await;
+    let device = device.ok()??;
+    Some(device_label(device.display_name(), device_id))
 }
 
 /// Sends a verification request to one of the user's devices. Returns it with a name

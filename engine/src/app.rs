@@ -2803,6 +2803,13 @@ impl App {
         }
     }
 
+    /// The browser has lost its network: the bar says so at once.
+    pub fn network_gone(&mut self) {
+        if !self.logged_out {
+            self.send_matrix(MatrixCmd::NetworkGone);
+        }
+    }
+
     /// Asks the Matrix worker to pause sync and the send queue before the browser freezes
     /// the tab (`A1-8`, `A1-9`).
     pub fn pause_sync(&mut self) {
@@ -5725,6 +5732,11 @@ impl App {
         if let Some(room_id) = self.room_id() {
             self.complete.mark_namesakes(&room_id, &mut messages);
         }
+        if let Some(security) = &self.verify.security {
+            for message in &mut messages {
+                message.say_what_helps(security);
+            }
+        }
         let selected_id = same_timeline
             .then(|| {
                 self.timeline
@@ -6558,6 +6570,7 @@ impl App {
                     _,
                     crate::devices::Click::SetUpRecovery
                     | crate::devices::Click::ResetRecoveryKey
+                    | crate::devices::Click::RecoveryKey
                     | crate::devices::Click::Catch,
                 ) => self.open_recovery_at(click),
                 _ => {}

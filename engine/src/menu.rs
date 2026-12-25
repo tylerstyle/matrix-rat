@@ -481,6 +481,8 @@ pub struct MessageFacts {
     pub can_keep: bool,
     /// The message's picture moves, and the open key plays it before it opens the viewer.
     pub picture_plays: bool,
+    /// The message could not be decrypted, and the recovery key may help.
+    pub wants_recovery_key: bool,
     /// The app runs in a browser: it has no system player to hand a sound to (opening
     /// a file downloads it, as "Download original" does).
     pub browser: bool,
@@ -735,6 +737,13 @@ pub fn message_items(message: &Message, facts: MessageFacts, keys: &Keymap) -> V
             Timeline,
             Action::RetryDecryption,
         ));
+        if facts.wants_recovery_key {
+            items.push(Item::new(
+                "Enter recovery key…",
+                "",
+                Run::Do(Action::Devices(crate::devices::Click::RecoveryKey)),
+            ));
+        }
     }
     if sent && addressable && !deleted && !undecryptable {
         items.push(Item::action(
@@ -1166,6 +1175,7 @@ mod tests {
         },
         can_keep: false,
         picture_plays: false,
+        wants_recovery_key: false,
         browser: false,
     };
 

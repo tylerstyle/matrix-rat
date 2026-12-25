@@ -61,6 +61,17 @@ pub(crate) fn https_or_loopback(url: &url::Url) -> bool {
     url.scheme() == "https" || (url.scheme() == "http" && url.host_str().is_some_and(is_loopback))
 }
 
+/// Where the session of a login by password is from now on: at the address its answer names
+/// (`well_known`), as the SDK's own login has it, if the access token may go there
+/// ([`https_or_loopback`]), else at `asked`, where the login went.
+#[cfg(any(target_family = "wasm", test))]
+pub(crate) fn address_after_login(named: Option<&str>, asked: url::Url) -> url::Url {
+    named
+        .and_then(|named| url::Url::parse(named).ok())
+        .filter(https_or_loopback)
+        .unwrap_or(asked)
+}
+
 /// How an account service is told the address on this machine that a login comes back to:
 /// without its port. The service has to take any port at the login itself (Matrix
 /// client-server API, "Redirect URI validation"), and some refuse one here.
@@ -380,7 +391,7 @@ pub(crate) fn homeserver_syntax_error(raw: &str) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
-    use super::homeserver_syntax_error;
+    use super::*;
 
     #[test]
     fn homeserver_syntax_error_catches_typos_and_accepts_valid_addresses() {
@@ -415,6 +426,28 @@ mod tests {
             "HTTPS://example.org",
         ] {
             assert_eq!(homeserver_syntax_error(ok), None, "{ok:?}");
+        }
+    }
+
+    /// The access token goes there from then on: never to an address where anybody on the
+    /// way could read it. Such an answer does not cost the user the login.
+    #[test]
+    fn a_login_goes_on_where_its_answer_says_only_if_its_token_may_go_there() {
+        let asked = url::Url::parse("https://matrix.example.org/").unwrap();
+        let goes_to = |named: Option<&str>| address_after_login(named, asked.clone()).to_string();
+        for named in ["https://other.example.org/", "http://localhost:8008/"] {
+            assert_eq!(goes_to(Some(named)), named);
+        }
+        for named in [
+            None,
+            Some("http://other.example.org/"),
+            Some("http://192.168.1.20:8008/"),
+            Some("ftp://other.example.org/"),
+            Some("file:///tmp/other"),
+            Some("other.example.org"),
+            Some(""),
+        ] {
+            assert_eq!(goes_to(named), asked.as_str(), "{named:?}");
         }
     }
 }

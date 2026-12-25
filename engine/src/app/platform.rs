@@ -2352,11 +2352,12 @@ fn browser_only_settings_are_the_browsers_and_absent_in_the_terminal() {
     assert_eq!(term.text_size(), 20);
     assert!(!term_storage.exists(&Key::Config), "nothing written");
 
-    // Browser-only Connection: read-only, shows all 6 sync states, Terminal ignores it.
+    // Browser-only Connection: read-only, shows every sync state, Terminal ignores it.
     for (sync, expected) in [
         (None, "demo data"),
         (Some(crate::matrix::SyncStatus::Synced), "synced"),
         (Some(crate::matrix::SyncStatus::Connecting), "connecting…"),
+        (Some(crate::matrix::SyncStatus::NoAnswer), "no answer"),
         (Some(crate::matrix::SyncStatus::Offline), "offline"),
         (Some(crate::matrix::SyncStatus::Stopped), "stopped"),
         (

@@ -95,6 +95,8 @@ pub enum QrLoginEnd {
     NoRoomAside,
     /// The login was complete, but the keyring or the disk did not take it.
     NotSaved,
+    /// The server logged in another device than the one asked for, whose keys are here.
+    OtherDevice,
     Failed,
 }
 

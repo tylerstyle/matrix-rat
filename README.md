@@ -235,8 +235,9 @@ You need an existing Matrix account; matrix-rat does not register new ones.
 or to log one out again that failed, it is too late for that, and the login screen says so.
 Closing the app at that moment waits for it as well, a few seconds at most.
 
-A new login that cannot be saved (the disk is full, or the keyring refuses) does not stay on
-your account: matrix-rat logs it out again and says so. Where that could not be done, it names
+A new login that cannot be saved (the disk is full, or the keyring refuses), or that the server
+gave to another device than the one asked for, does not stay on your account: matrix-rat logs it
+out again and says so. Where that could not be done, it names
 the account whose list of devices may still have it, where you can sign it out. An expired
 session that you log in again keeps its device, also when that cannot be saved: signing it out
 would lose its keys. Try again then.
@@ -269,8 +270,9 @@ service (OAuth) that lets a device show such a code before it is logged in; matr
 the server when you choose it and says if it does not. A code works for a few minutes. On
 a server that counts requests (Continuwuity by default takes 30 a minute) have the other
 device ready before you make the code. `Esc` stops it at any step: nothing is left behind,
-and a device the server had let in already is logged out again. Where that could not be
-done, matrix-rat says that a new device may be left, which you can sign out in the list of
+and a device the server had let in already is logged out again. So is one that is not the
+device matrix-rat asked for, even if the other device says that all went well: matrix-rat
+says that nothing was kept. Where a device could not be logged out, matrix-rat says that a new device may be left, which you can sign out in the list of
 sessions on the other device. An earlier login in the same profile stays as it is until
 the new one is complete.
 
@@ -598,7 +600,8 @@ room, or in their details.)
   button is grey and says what. When you choose **Log out** in the settings and it is on, the
   question to confirm says that messages are caught.
 - A message that could not be decrypted says why. `d` (or "Try decrypting again" in its
-  menu) looks for its key once more.
+  menu) looks for its key once more. Where the recovery key is what may help, it says so, and
+  its menu has "Enter recovery key…".
 
 <div align="center">
 <img src="docs/screenshots/palette.svg" alt="The command palette, filtered by typing" width="860">
@@ -934,9 +937,11 @@ There is no command that lists or removes profiles; a profile is its two folders
   was lost, the server was restarting or asked to slow down) says `trying again` and
   goes out by itself: after a pause of 5 seconds that grows to a minute, once the server
   answers again.
-- **When the network is in trouble** the status line says so: a sync that gets no
-  answer for a minute and a half is started again and shows as offline (it no longer
-  says `synced` all along), and the terminal checks the connection at once when you come
+- **When the network is in trouble** the status line says so: `synced` stands there once the
+  server has answered, and `no answer` when it has been silent for 40 seconds (one with nothing
+  new answers every half minute). A sync that gets no answer for a minute and a half is started
+  again and shows as `offline`; the browser shows that as soon as the device has no network. The
+  terminal checks the connection at once when you come
   back to its window after a while or the computer wakes from sleep. A sync the server
   itself fails on twice in a row (an error of its own, not a gateway that cannot reach it)
   starts afresh, so that a server stuck on where the app last was does not keep it from
@@ -1457,6 +1462,9 @@ There is no command that lists or removes profiles; a profile is its two folders
   that is verified, or verify this one and let them ask again. The same goes for the other side:
   if the device they used is not verified itself, they do not count as verified, and matrix-rat
   says so.
+  In the chat the request stands as "Asked to verify", with what became of it once it has ended:
+  completed, the emoji did not match, the keys did not match, timed out or cancelled. That tells
+  of the request alone; whether somebody is verified stands at their name.
 - **"⚠ your identity was replaced — details"** in the status line ("⚠ identity replaced" where
   there is less room): your account has another encryption identity than the one this device had
   verified. If you neither reset it nor set up encryption in another app, someone else may have

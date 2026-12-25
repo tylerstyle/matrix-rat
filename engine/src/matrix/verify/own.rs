@@ -1022,7 +1022,67 @@ async fn a_device_that_takes_its_request_back_expects_no_keys() {
     assert_eq!(pair.is_asked_by_them("$asked:localhost").await, refused);
     assert!(pair.is_busy());
     assert_eq!(pair.ended(), (THIS, "Cancelled".to_owned()));
+    // All of them were asked, not one in particular.
+    assert!(pair.stages.iter().all(|update| !update.one_device));
     pair.verifier.abandon().await;
+}
+
+/// Both say at the same moment that the emoji match: the other one gets our confirmation while
+/// its own is on the way, and the word that it is done overtakes that. Nobody has to verify
+/// again for it, whichever of the two is the verified one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_done_that_overtakes_the_confirmation_of_another_device_still_verifies() {
+    for (owner, command, verifies) in [
+        (OTHER, VerifyCmd::Request, THIS),
+        (OURS, the_other(), THE_OTHER),
+    ] {
+        let mut pair = Pair::new(owner).await;
+        let theirs = pair.we_ask(command).await;
+        let ours = pair.client.encryption();
+        let ours = ours.get_verification_request(me(), theirs.flow_id().as_str());
+        let ours = ours.await.unwrap();
+        let (confirmation, signature) = theirs.confirm().await.unwrap();
+        assert!(signature.is_none());
+        pair.answers(Answer::Match).await;
+        pair.until("the word that it is done", |_| ours.is_done())
+            .await;
+        // As long as the confirmation is on its way nobody is verified.
+        for _ in 0..30 {
+            pair.round().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(pair.stage(), Some(&VerifyStage::Confirmed), "{owner}");
+        assert_eq!(pair.was_verified(), owner == OURS);
+        for request in confirmation {
+            pair.sends_this(request).await;
+        }
+        pair.until("the end", |pair| {
+            pair.stage().is_some_and(VerifyStage::is_final)
+        })
+        .await;
+        assert_eq!(pair.ended(), (verifies, "Done".to_owned()));
+        assert_eq!(pair.in_the_end().await, DeviceTrust::Verified);
+        let encryption = pair.client.encryption();
+        let other = encryption.get_device(me(), OTHER.into()).await;
+        assert!(other.unwrap().unwrap().is_verified());
+        pair.verifier.abandon().await;
+    }
+}
+
+/// A device asked for by itself is named from the first word on, and so is which of the two
+/// gets verified.
+#[tokio::test(flavor = "multi_thread")]
+async fn asking_one_device_says_from_the_start_whom_it_verifies() {
+    for (owner, verifies) in [(OTHER, THIS), (OURS, THE_OTHER)] {
+        let mut pair = Pair::new(owner).await;
+        pair.we_ask(the_other()).await;
+        let first = pair.stages.first().unwrap();
+        assert_eq!(first.stage, VerifyStage::Waiting);
+        assert_eq!((first.own, first.this_device), (true, verifies), "{owner}");
+        assert_eq!(first.peer, pair.stages.last().unwrap().peer);
+        assert!(pair.stages.iter().all(|update| update.one_device));
+        pair.verifier.abandon().await;
+    }
 }
 
 /// The same when the other one asks.
@@ -1901,8 +1961,7 @@ struct Folder(std::path::PathBuf);
 
 impl Folder {
     fn new(name: &str) -> Self {
-        let name = format!("matrix-rat-test-{name}-{}", std::process::id());
-        let path = std::env::temp_dir().join(name);
+        let path = crate::matrix::test_folder(&format!("test-{name}"));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).unwrap();
         Self(path)
@@ -1913,6 +1972,14 @@ impl Drop for Folder {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+/// A round of a loop does not open its stores where those of the round before may still be
+/// closing.
+#[test]
+fn a_folder_is_never_the_one_of_the_round_before() {
+    let before = Folder::new("round").0.clone();
+    assert_ne!(Folder::new("round").0, before);
 }
 
 /// A client whose stores are in `dir`: the next one there goes on with what this one had.
@@ -2684,6 +2751,13 @@ async fn the_members_of_a_room_are_looked_at_once() {
     let mut people = Identities::new(pair.client.clone(), tx);
     assert_eq!(people.still_to_look_at(&chat).await, 0, "not verified");
     pair.knows_our_own().await;
+    // Its signature of our own identity goes to the server and comes back from there: later
+    // than this device looks at anybody, everybody would count anew once more.
+    let began = std::time::Instant::now();
+    while !people.own_is_signed_by(&chat, "OURS").await {
+        assert!(began.elapsed() < Duration::from_secs(20), "not signed");
+        pair.round().await;
+    }
     let everybody = people.still_to_look_at(&chat).await;
     assert!(everybody > 0);
 
