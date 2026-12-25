@@ -2201,10 +2201,11 @@ impl App {
     /// What `pending-drafts.json` is to hold from now on, once for each change: the drafts of
     /// it that the store has not said it holds, as they are now. Without any it can go. (One
     /// that stayed there though it is stored would be put over what became of it, if this run
-    /// is killed.)
+    /// is killed.) Never while the file there is one that is left alone.
     #[cfg(not(target_family = "wasm"))]
     pub fn take_pending_drafts_left(&mut self) -> Option<PendingDraftsFile> {
-        if !std::mem::take(&mut self.offline_drafts.file_changed) {
+        let changed = std::mem::take(&mut self.offline_drafts.file_changed);
+        if !changed || self.offline_drafts.file_locked {
             return None;
         }
         let owner = self.offline_drafts.applied_file_owner.clone()?;
@@ -2316,16 +2317,13 @@ impl App {
             return None;
         }
         let quit_owner = self.offline_drafts.quit_owner(self.user_id.as_deref());
-        // Nothing to write, but a file that was read and not merged, with drafts for
-        // conversations this run has stored newer ones of: those are to stay as well.
-        let owner = quit_owner.or_else(|| {
-            let (owner, drafts) = self.offline_drafts.unmerged_file.as_ref()?;
-            let older = drafts.iter().any(|draft| {
-                let scope = (draft.room_id.clone(), draft.thread.clone());
-                !draft.below_stored && self.is_stored_by_this_run(owner, &scope)
-            });
-            older.then(|| owner.clone())
-        })?;
+        // A file that was read and not merged is written anew also where this run has nothing
+        // to write, or it goes: the next start would take it for newer than what this run has
+        // stored.
+        let read = self.offline_drafts.unmerged_file.take();
+        let owner = quit_owner.or_else(|| read.as_ref().map(|(owner, _)| owner.clone()))?;
+        let read = read.filter(|(file_owner, _)| *file_owner == owner);
+        let was_read = read.is_some();
         // (What waits for its room to be listed stays: the store may refuse it as the app
         // closes.)
         let bucket = self.offline_drafts.by_owner.get_mut(&owner);
@@ -2344,9 +2342,7 @@ impl App {
         }
         // The file as read but not merged: what it holds goes above what this run wrote, as
         // where it is merged.
-        if let Some((file_owner, file_drafts)) = self.offline_drafts.unmerged_file.take()
-            && file_owner == owner
-        {
+        if let Some((_, file_drafts)) = read {
             for draft in file_drafts {
                 let PendingDraft {
                     room_id,
@@ -2380,29 +2376,18 @@ impl App {
                 }
             }
         }
-        if dirty.is_empty() {
+        if dirty.is_empty() && !was_read {
             return None;
         }
         // The file is what is written now, whatever it was to become, and whosever it was: it
-        // changes once more only for what the store says as the app closes.
-        self.offline_drafts.unmerged_file = None;
+        // changes once more only for what the store says as the app closes. With nothing to
+        // write it goes then ([`Self::take_pending_drafts_at_close`]).
         self.offline_drafts.applied_file_owner = Some(owner.clone());
         self.offline_drafts.file_waits = dirty.clone();
-        self.offline_drafts.file_changed = false;
+        self.offline_drafts.file_changed = dirty.is_empty();
         self.offline_drafts.file_is_last =
             !self.worker_live() || self.user_id.as_ref() != Some(&owner);
-        Some(PendingDraftsFile::new(owner, dirty))
-    }
-
-    /// Whether this run has written the draft that the store holds for `scope`, as far as
-    /// known.
-    fn is_stored_by_this_run(&self, owner: &str, scope: &Scope) -> bool {
-        self.drafts.sent_by_us.contains_key(scope)
-            || self
-                .offline_drafts
-                .by_owner
-                .get(owner)
-                .is_some_and(|bucket| bucket.resend_only.contains_key(scope))
+        (!dirty.is_empty()).then(|| PendingDraftsFile::new(owner, dirty))
     }
 
     /// The account whose `pending-drafts.json` a quit would write over unread, or leave with
