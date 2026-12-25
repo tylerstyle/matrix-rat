@@ -367,6 +367,22 @@ impl Run {
         self.app.modal = None;
     }
 
+    /// The worker is there again after a crash, and says that the session has ended. The same
+    /// account logs in after that.
+    fn session_ends_after_a_crash(&mut self, end: MatrixEvent) {
+        let (handle, commands) = MatrixHandle::for_test();
+        self.app.attach_worker(handle);
+        self.commands = commands;
+        if matches!(end, MatrixEvent::NeedLogin { .. }) {
+            self.store.held.clear();
+        }
+        self.app.on_matrix(end);
+        self.app.modal = None;
+        self.log_in();
+        self.work();
+        self.answer();
+    }
+
     fn soft_logout(&mut self) {
         self.must_log_in_again();
         self.work();
@@ -1824,6 +1840,7 @@ fn a_change_of_the_drafts_file_that_was_due_does_not_undo_what_a_quit_wrote() {
             room_id: "!a:x".to_owned(),
             thread: None,
         });
+        assert_eq!(waits, usize::from(refused));
         assert_eq!(run.app.offline_drafts.file_waits.len(), waits, "{refused}");
         assert!(run.app.take_pending_drafts_left().is_none(), "{refused}");
         run.crash();
@@ -2567,6 +2584,43 @@ fn a_session_that_ends_for_good_takes_no_draft_with_it() {
     }
 }
 
+/// A draft is deleted, and the session ends for good before the store was told: that is gone,
+/// so nothing is kept to delete there. Not for a quit to write, nor for the drafts file to wait
+/// for, be it the draft of the open conversation or of one that was left.
+#[test]
+fn a_draft_deleted_as_its_store_goes_leaves_no_empty_one_behind() {
+    for of_the_file in [false, true] {
+        for left in [false, true] {
+            let ended = || {
+                let mut run = Run::new(false);
+                if of_the_file {
+                    run.store.held.clear();
+                    run.store.full = true;
+                    run.read_file(KEPT, false);
+                    run.pause();
+                } else {
+                    run.answer();
+                    run.pause();
+                }
+                run.key(KeyCode::Left);
+                run.clear();
+                assert_eq!(run.composer(), "");
+                if left {
+                    run.app.perform(Action::OpenRoom(1));
+                }
+                run.app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+                run
+            };
+            let said = format!("of the file: {of_the_file}, left: {left}");
+            let kept = &ended().app.offline_drafts;
+            let bucket = kept.by_owner.get(ME);
+            assert!(bucket.is_none() && kept.file_waits.is_empty(), "{said}");
+            assert_eq!(ended().file_goes(), of_the_file, "{said}");
+            assert!(ended().quit_file().is_none(), "{said}");
+        }
+    }
+}
+
 /// Nobody has touched the stored draft that the text of the drafts file is to replace: so it
 /// is also after a new login, whether its room is listed by then or not, and at a quit.
 #[test]
@@ -2733,4 +2787,211 @@ fn the_drafts_file_above_an_unseen_draft_leaves_it_unseen() {
     assert_eq!(run.composer(), "/upload ");
     run.clear();
     assert_eq!(run.composer(), format!("of the file\n\n{OLD}"));
+}
+
+/// The connection stops, and as it is back the session has ended: with the password asked for,
+/// for good, or with a store that cannot be opened. What the user deleted or put right in the
+/// last moment is not brought back by what was kept for the connection.
+#[test]
+fn a_text_taken_away_just_before_the_session_ends_without_a_worker_stays_away() {
+    let ends: [fn() -> MatrixEvent; 3] = [
+        || MatrixEvent::NeedLogin { reason: None },
+        || MatrixEvent::Blocked {
+            hold: crate::matrix::Hold::Unreadable,
+            reason: "not now".into(),
+        },
+        || MatrixEvent::NeedReauth {
+            target: ReauthTarget {
+                homeserver: "https://example.org".into(),
+                user_id: ME.into(),
+                device_id: "DEV1".into(),
+                kind: ReauthKind::Password,
+                client_id: None,
+            },
+            reason: "session expired".into(),
+        },
+    ];
+    for end in ends {
+        let for_good = matches!(end(), MatrixEvent::NeedLogin { .. });
+        let said = format!("{:?}", end());
+
+        // Stored just before the connection stopped, or long before, and deleted since.
+        for long_ago in [false, true] {
+            let mut run = Run::new(false);
+            run.answer();
+            run.type_text("!");
+            run.pause();
+            if long_ago {
+                run.app
+                    .age_sent_draft_for_test("!a:x", Duration::from_secs(60));
+            }
+            run.crash();
+            run.clear();
+            assert_eq!(run.composer(), "");
+            run.session_ends_after_a_crash(end());
+            let there = (run.composer(), run.held());
+            assert_eq!(there, ("", ""), "{said}, long ago: {long_ago}");
+            assert!(run.quit_file().is_none(), "{said}");
+        }
+
+        // Written on without a connection, and put right again.
+        let mut run = Run::new(false);
+        run.answer();
+        run.pause();
+        run.crash();
+        run.type_text(" w1");
+        run.pause();
+        run.take_back(3);
+        run.session_ends_after_a_crash(end());
+        assert_eq!((run.composer(), run.held()), (OLD, OLD), "{said}");
+
+        // The user was not shown what the store holds.
+        let mut run = Run::new(false);
+        run.crash();
+        run.type_text("w1");
+        run.pause();
+        run.take_back(2);
+        run.session_ends_after_a_crash(end());
+        let left = if for_good { "" } else { OLD };
+        assert_eq!((run.composer(), run.held()), (left, left), "{said}");
+
+        // What is still there is kept.
+        let mut run = Run::new(false);
+        run.answer();
+        run.pause();
+        run.crash();
+        run.type_text(" w1");
+        run.pause();
+        run.type_text(" w2");
+        run.session_ends_after_a_crash(end());
+        let kept = format!("{OLD} w1 w2");
+        assert_eq!((run.composer(), run.held()), (&*kept, &*kept), "{said}");
+    }
+
+    // Written below a draft the user was not shown, and stored long before: the store is gone,
+    // and with it all there was of the two.
+    let mut run = Run::new(false);
+    run.type_text("w1");
+    run.pause();
+    run.app
+        .age_sent_draft_for_test("!a:x", Duration::from_secs(60));
+    run.crash();
+    run.take_back(2);
+    run.session_ends_after_a_crash(ends[0]());
+    assert_eq!((run.composer(), run.held()), ("", ""));
+}
+
+/// The same text comes twice for a conversation where a command is being written: from the
+/// drafts file and from the store, which had refused that of the file, or as a message that
+/// comes back. It is there once, and as little seen as before.
+#[test]
+fn a_draft_that_comes_twice_behind_a_command_is_still_unseen() {
+    for command in ["/upload ", "/me "] {
+        for (left_first, message) in [(false, ""), (false, OLD), (true, OLD), (true, "the old ")] {
+            let mut run = Run::new(false);
+            let text = if message.is_empty() { OLD } else { message };
+            let text = text.trim();
+            if !message.is_empty() {
+                run.store.held.clear();
+                run.type_text(message);
+                run.key(KeyCode::Enter);
+            }
+            match command {
+                "/upload " => run.app.perform(Action::Attach),
+                _ => run.app.stash_draft_for_command(command),
+            }
+            assert_eq!(run.composer(), command);
+            if message.is_empty() {
+                run.store.full = true;
+                run.read_file(text, true);
+                run.work();
+                run.store.full = false;
+                run.answer();
+            } else {
+                run.read_file(text, true);
+                if left_first {
+                    run.app.perform(Action::OpenRoom(1));
+                }
+                run.crash();
+                run.app.perform(Action::OpenRoom(0));
+            }
+            assert_eq!(run.composer(), command);
+            let said = format!("{command}, left first: {left_first}, {message:?}");
+            assert_eq!(run.app.draft_text(&run.scope).trim(), text, "{said}");
+            if command == "/upload " {
+                run.clear();
+                assert_eq!(run.composer().trim(), text, "{said}");
+                continue;
+            }
+            // The command becomes a message, which goes without what comes back above it.
+            run.take_back(command.len());
+            run.type_text("hi");
+            assert_eq!(run.composer(), format!("{text}\n\nhi"), "{said}");
+            if message.is_empty() {
+                run.key(KeyCode::Enter);
+                run.work();
+                assert_eq!(run.sent, ["hi"], "{said}");
+                assert_eq!(run.composer(), text, "{said}");
+            }
+        }
+    }
+}
+
+/// A command was deleted, for which a draft is aside. The user opens a thread, by its first
+/// message or by a jump into it, and comes back: the draft is in the message box.
+#[test]
+fn a_draft_aside_for_a_deleted_command_is_back_after_a_look_into_a_thread() {
+    for jump in [false, true] {
+        for editing in [false, true] {
+            let mut run = Run::new(false);
+            run.store.held.clear();
+            run.answer();
+            run.type_text("mine");
+            run.app.stash_draft_for_command("/me ");
+            run.clear();
+            assert_eq!(run.composer(), "");
+            if editing {
+                run.app.timeline.selected = Some(1);
+                run.app.perform(Action::Edit);
+                assert!(matches!(run.app.compose_mode, ComposeMode::Edit(_)));
+            }
+            match jump {
+                true => run.app.enter_thread_from_jump("$e0".to_owned()),
+                false => run.app.open_thread(0),
+            }
+            assert!(run.app.thread_open());
+            assert_eq!(run.composer(), "");
+            run.app.close_thread();
+            let said = format!("jump: {jump}, editing: {editing}");
+            assert_eq!(run.composer(), "mine", "{said}");
+            run.pause();
+            assert_eq!(run.held(), "mine", "{said}");
+        }
+    }
+}
+
+/// Two drafts of a conversation, of which the user has not touched the older one: the text of
+/// the drafts file goes below it, whether the file is merged or a quit writes it anew.
+#[test]
+fn a_quit_puts_the_text_of_the_drafts_file_where_merging_it_does() {
+    let ended = || {
+        let mut run = Run::new(false);
+        run.answer();
+        run.pause();
+        run.app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+        run.app.modal = None;
+        run.store.held.clear();
+        run.store.first.clear();
+        run
+    };
+    let both = format!("{OLD}\n\nof the file");
+    let mut run = ended();
+    run.log_in();
+    run.work();
+    run.read_file("of the file", true);
+    run.work();
+    assert_eq!((run.composer(), run.held()), (&*both, &*both));
+
+    let left = ended().quit_before_the_file_is_read(&[("of the file", true)]);
+    assert_eq!(left, [(both, false)]);
 }
