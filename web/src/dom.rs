@@ -187,6 +187,32 @@ pub(crate) fn mark_clean_stopped() {
     let _ = call_crash_overlay("markCleanStopped", None);
 }
 
+/// The page loads again after `ms` at the latest, by the loader's own timer, or sooner
+/// ([`load_again_now`]); from here on it does not ask whether to leave. `false` where it does
+/// not load by itself: it did so twice within half a minute, or nothing can be kept for this
+/// tab, so that nobody could tell.
+#[must_use]
+pub(crate) fn load_again_within(ms: u32) -> bool {
+    call_crash_overlay("loadAgainWithin", Some(&JsValue::from(ms)))
+        .is_some_and(|will| will.as_bool() == Some(true))
+}
+
+/// Whether the page may load again by itself after a trap: nothing would be lost
+/// (`Shell::reload_by_hand`). The loader takes it that it may until it is told.
+pub(crate) fn note_by_itself(may: bool) {
+    let _ = call_crash_overlay("noteByItself", Some(&JsValue::from_bool(may)));
+}
+
+/// Loads the page again now, after [`load_again_within`].
+pub(crate) fn load_again_now() {
+    let _ = call_crash_overlay("loadAgainNow", None);
+}
+
+/// The page does not load again by itself after all.
+pub(crate) fn call_off_load_again() {
+    let _ = call_crash_overlay("callOffLoadAgain", None);
+}
+
 /// Tells the loader that a login runs on this page now, or that it has ended here: once the
 /// page has stopped, it loads itself again when that login ends in another tab.
 pub(crate) fn note_own_login(runs: bool) {
@@ -217,6 +243,69 @@ fn call_crash_overlay(method: &str, arg: Option<&JsValue>) -> Option<JsValue> {
         Some(arg) => func.call1(&api, arg).ok(),
         None => func.call0(&api).ok(),
     }
+}
+
+/// Calls the gate before this page's writes to its databases (`DB_GATE_JS` in
+/// `tools/post_build.py`, where its rules are).
+fn call_db_gate(method: &str) -> Option<JsValue> {
+    let window = window()?;
+    let gate = Reflect::get(&window, &JsValue::from_str("__mrDbGate")).ok()?;
+    let func = Reflect::get(&gate, &JsValue::from_str(method))
+        .ok()?
+        .dyn_into::<Function>()
+        .ok()?;
+    func.call0(&gate).ok()
+}
+
+/// From here on the gate can be shut: before the worker opens its stores.
+pub(crate) fn arm_db_gate() {
+    if call_db_gate("arm").is_none() {
+        log_kind("no gate before the stores in this page");
+    }
+}
+
+/// Says that this page writes nothing new to its databases. Whoever lets go of what keeps
+/// another page from running the session (a lock, the entry in `mr.tab_owner`) has to have
+/// it: that page may write from then on.
+#[derive(Clone, Copy)]
+pub(crate) struct GateShut(());
+
+impl GateShut {
+    /// For a page that has not started its worker: it has no database open.
+    pub(crate) const fn nothing_open() -> Self {
+        Self(())
+    }
+}
+
+/// The page is about to be frozen: nothing is written from here on, and writes under way
+/// are undone.
+pub(crate) fn shut_db_gate() -> GateShut {
+    let _ = call_db_gate("shut");
+    GateShut(())
+}
+
+/// The page is about to go, or into the back-forward cache: nothing new is written.
+pub(crate) fn shut_db_gate_for_new() -> GateShut {
+    let _ = call_db_gate("shutForNew");
+    GateShut(())
+}
+
+/// This page writes no more, whatever comes: before another one may.
+pub(crate) fn shut_db_gate_for_good() -> GateShut {
+    let _ = call_db_gate("shutForGood");
+    GateShut(())
+}
+
+/// Opens the gate again for a page that still has the session. `false` if something was
+/// refused meanwhile: it stays shut then, for the SDK's memory is ahead of its stores.
+#[must_use]
+pub(crate) fn reopen_db_gate() -> bool {
+    call_db_gate("reopen").is_none_or(|open| open.as_bool() != Some(false))
+}
+
+/// Whether the page was refused something while it was frozen, and still is.
+pub(crate) fn db_gate_refused() -> bool {
+    call_db_gate("refused").is_some_and(|refused| refused.as_bool() == Some(true))
 }
 
 /// Whether a crash note was already recorded for this page run (either by a prior JS trap
@@ -298,6 +387,13 @@ pub(crate) fn register_crash_lock(release: &Function) {
 /// Removes a Web Lock's JS `resolve` callback once released normally.
 pub(crate) fn unregister_crash_lock(release: &Function) {
     let _ = call_crash_overlay("unregisterLock", Some(release.as_ref()));
+}
+
+/// Tells the loader by which `mr.tab_owner` entry this tab has the session, where the
+/// browser has no Web Locks: where the module is gone, or the page loads again before the
+/// worker has ended, the loader removes it, once the gate is shut for good.
+pub(crate) fn note_peer_tab(tab_id: &str) {
+    let _ = call_crash_overlay("notePeerTab", Some(&JsValue::from_str(tab_id)));
 }
 
 /// Registers a JS-callable Rust stop callback invoked BEFORE pure-JS trap teardown
@@ -474,7 +570,9 @@ pub(crate) fn hide_overlay() {
     show_bar(false);
 }
 
-/// A page shown again from the back-forward cache (`pageshow`, persisted) loads anew.
+/// A page shown again from the back-forward cache (`pageshow`, persisted) loads anew without
+/// asking whether to leave, and writes nothing until then: it could not go on if the user
+/// said no.
 pub(crate) fn reload_when_shown_again() {
     let Some(window) = window() else {
         return;
@@ -484,6 +582,8 @@ pub(crate) fn reload_when_shown_again() {
             .dyn_ref::<PageTransitionEvent>()
             .is_some_and(PageTransitionEvent::persisted)
         {
+            mark_clean_stopped();
+            shut_db_gate_for_good();
             reload();
         }
     });

@@ -9,7 +9,7 @@ use serde_json::json;
 use tokio::sync::Notify;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
-use super::tests::{DISK, TestKeyring, end, logged_in, temp_paths};
+use super::tests::{DISK, TestKeyring, at_an_earlier_start, end, logged_in, temp_paths};
 use super::*;
 use crate::matrix::keyring::KeyringError;
 use crate::matrix::saving::{Through, see_through};
@@ -57,6 +57,7 @@ pub(super) fn worker(paths: &Paths) -> (Worker, UnboundedSender<MatrixCmd>, Matr
         events,
         fenced: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         fence_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
+        unfenced: std::sync::Arc::new(tokio::sync::Notify::new()),
         client_slot: ActiveClientSlot::default(),
     };
     (worker, commands, events_rx)
@@ -70,10 +71,12 @@ async fn profile_with_a_session(
 ) -> Paths {
     let paths = temp_paths(tag);
     let options = WorkerOptions::agent(mode);
-    let old = commit_fresh_session(&paths, logged_in("OLD").await, &options, keyring)
-        .await
-        .unwrap();
-    end(&paths, old).await;
+    at_an_earlier_start(async || {
+        let old = commit_fresh_session(&paths, logged_in("OLD").await, &options, keyring)
+            .await
+            .unwrap();
+        end(&paths, old).await;
+    });
     paths
 }
 

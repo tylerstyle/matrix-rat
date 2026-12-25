@@ -84,6 +84,9 @@ pub struct DevicesState {
     /// The worker said a recovery key made on this login was never said to be saved,
     /// and the offer of a new one has not been shown yet.
     pub key_unconfirmed: bool,
+    /// The same, until the user says that the key is saved: the status page does not call
+    /// recovery good meanwhile, whatever became of the offer.
+    pub key_unsaved: bool,
     /// A new recovery key that came while another popup was open: shown as soon as
     /// none is.
     pub pending_key: Option<crate::recovery::ShownKey>,
@@ -132,6 +135,7 @@ impl std::fmt::Debug for DevicesState {
             .field("recovery_request", &self.recovery_request)
             .field("recovery_hint", &self.recovery_hint)
             .field("key_unconfirmed", &self.key_unconfirmed)
+            .field("key_unsaved", &self.key_unsaved)
             .field("pending_key", &self.pending_key.is_some())
             .field("pending_dismiss_hint", &self.pending_dismiss_hint)
             .field("leave_asked", &self.leave_asked.map(|(how, _)| how))
@@ -633,6 +637,23 @@ pub enum Tone {
     Plain,
 }
 
+/// Recovery stands, and the user has its key.
+const RECOVERY_READY: &str =
+    "Recovery is set up: your recovery key unlocks all this on a new device.";
+
+/// Recovery stands, but the app ended before the user said that its key is saved: takes the
+/// place of what [`backup_lines`] says of recovery then.
+pub fn unsaved_key(lines: &mut [(Tone, String)]) {
+    if let Some(line) = lines.iter_mut().find(|(_, text)| text == RECOVERY_READY) {
+        *line = (
+            Tone::Warn,
+            "Recovery is set up, but you have not said that you saved its key. If you do not \
+             have it, make a new one with Reset recovery key."
+                .to_owned(),
+        );
+    }
+}
+
 /// What the settings menu shows on its key backup row, and how it is to be read:
 /// a warning only for what needs doing, plain for what is in progress or unknown.
 pub fn backup_setting(security: Option<Security>) -> (&'static str, Tone) {
@@ -806,10 +827,7 @@ pub fn backup_lines(
     let said_above =
         security.backup == BackupStatus::Inactive && matches!(server, ServerBackup::Present { .. });
     match security.recovery {
-        RecoveryStatus::Ready => lines.push((
-            Tone::Good,
-            "Recovery is set up: your recovery key unlocks all this on a new device.".to_owned(),
-        )),
+        RecoveryStatus::Ready => lines.push((Tone::Good, RECOVERY_READY.to_owned())),
         RecoveryStatus::NeedsKey if said_above => {}
         RecoveryStatus::NeedsKey => lines.push((
             Tone::Warn,
