@@ -77,6 +77,7 @@ SW_TEMPLATE = (
     'const BUILD = /* build */ "";\n'
     "const FILES = /* files */ [];\n"
     "const ON_DEMAND = /* on_demand */ [];\n"
+    'const WASM_PRELOAD = /* wasm_preload */ "";\n'
 )
 
 
@@ -3215,6 +3216,219 @@ const runWorker = async (opts, payload) => {
             check=False,
         )
         self.assertEqual(res.returncode, 0, msg=f"stdout={res.stdout}\nstderr={res.stderr}")
+
+
+class KeptPageTests(unittest.TestCase):
+    """The page the service worker keeps: without its preload of the wasm (web/sw.js)."""
+
+    PUBLIC_URL = "/matrix-rat/"
+
+    def _stage(self, td: Path, change=lambda html: html) -> tuple[Path, Path]:
+        """A staged site with the real sw.js as the template; `change` edits its page."""
+        root = td / "repo"
+        stage = td / "dist"
+        make_fake_repo(root)
+        shutil.copy2(REPO_ROOT / "web" / "sw.js", root / "web" / "sw.js")
+        make_staged_site(stage, public_url=self.PUBLIC_URL)
+        page = stage / "index.html"
+        page.write_text(change(page.read_text(encoding="utf-8")), encoding="utf-8")
+        return root, stage
+
+    def _tag(self, stage: Path) -> str:
+        (tag,) = [
+            line.strip()
+            for line in (stage / "index.html").read_text(encoding="utf-8").splitlines()
+            if 'as="fetch"' in line
+        ]
+        return tag
+
+    def test_the_page_s_preload_of_the_wasm_is_written_into_the_worker_as_it_stands(self) -> None:
+        # As trunk 0.21 writes it too: its attributes in another order, on one line with the
+        # modulepreload, and not closed by "/>".
+        def as_trunk(html: str) -> str:
+            (line,) = [line for line in html.splitlines() if 'as="fetch"' in line]
+            sri = re.search(r'integrity="([^"]+)"', line).group(1)
+            return html.replace(
+                line,
+                f'<link rel="modulepreload" href="{self.PUBLIC_URL}matrix-rat-web-12345678.js" crossorigin="anonymous">'
+                f'<link rel="preload" href="{self.PUBLIC_URL}matrix-rat-web-12345678_bg.wasm" crossorigin="anonymous" '
+                f'integrity="{sri}" as="fetch" type="application/wasm"></head>',
+            )
+
+        for change in (lambda html: html, as_trunk):
+            with tempfile.TemporaryDirectory() as td:
+                root, stage = self._stage(Path(td), change)
+                post_build.run_post_build(stage, root, fake_build_env(root))
+                check_dist.write_sums(stage)
+                sw_text = (stage / "sw.js").read_text(encoding="utf-8")
+                tag = json.loads(check_dist.SW_WASM_PRELOAD_RE.search(sw_text).group(1))
+                self.assertTrue(tag.startswith('<link rel="preload" href="/matrix-rat/matrix-rat-web-12345678_bg.wasm"'))
+                self.assertTrue(tag.endswith(">"))
+                self.assertEqual(tag.count("<"), 1)
+                # The page as it is served still has it: a first visit does not change.
+                html = (stage / "index.html").read_text(encoding="utf-8")
+                self.assertEqual(html.count(tag), 1)
+                ok, errors, _ = check_dist.check_dist(stage, require_sums=True)
+                self.assertTrue(ok, msg="\n".join(errors))
+
+    def test_a_page_without_one_preload_of_the_wasm_fails_the_build(self) -> None:
+        def drop(html: str) -> str:
+            return "\n".join(line for line in html.splitlines() if 'as="fetch"' not in line)
+
+        def twice(html: str) -> str:
+            (line,) = [line for line in html.splitlines() if 'as="fetch"' in line]
+            return html.replace(line, f"{line}\n{line}")
+
+        def another(html: str) -> str:
+            return html.replace("</head>", '<link rel="preload" href="other.bin" as="fetch" /></head>')
+
+        def not_the_wasm(html: str) -> str:
+            return html.replace("_bg.wasm", ".bin")
+
+        for change in (drop, twice, another, not_the_wasm):
+            with self.subTest(change.__name__), tempfile.TemporaryDirectory() as td:
+                root, stage = self._stage(Path(td), change)
+                with self.assertRaises(post_build.PostBuildError) as ctx:
+                    post_build.run_post_build(stage, root, fake_build_env(root))
+                self.assertIn("one preload of the wasm", str(ctx.exception))
+                self.assertFalse((stage / "sw.js").exists())
+
+    def test_check_dist_finds_a_worker_whose_tag_is_not_the_page_s_preload(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root, stage = self._stage(Path(td))
+            post_build.run_post_build(stage, root, fake_build_env(root))
+            sw_path = stage / "sw.js"
+            built = sw_path.read_text(encoding="utf-8")
+            tag = self._tag(stage)
+            literal = json.dumps(tag)
+            self.assertEqual(built.count(literal), 1)
+            font = '<link rel="preload" href="fonts/DejaVuSansMono.woff2" as="font" type="font/woff2" crossorigin />'
+            self.assertIn(font, (stage / "index.html").read_text(encoding="utf-8"))
+            cases = (
+                # Another build's: no browser could install this worker.
+                (json.dumps(tag.replace("12345678", "87654321")), "is in index.html 0 times"),
+                # In the page once, but not the wasm's.
+                (json.dumps(font), "is not one preload of the wasm"),
+                # More than the one tag.
+                (json.dumps(f"{font}\n    {tag}"), "is not one preload of the wasm"),
+                ('""', "is not one preload of the wasm"),
+                ('/* wasm_preload */ ""', "unfilled post_build placeholders"),
+                ("null", "is missing const WASM_PRELOAD"),
+            )
+            for value, error in cases:
+                with self.subTest(error=error, value=value[:30]):
+                    sw_path.write_text(built.replace(literal, value), encoding="utf-8")
+                    check_dist.write_sums(stage)
+                    ok, errors, _ = check_dist.check_dist(stage, require_sums=True)
+                    self.assertFalse(ok)
+                    self.assertIn(error, "\n".join(errors))
+            # A page that has the tag twice.
+            sw_path.write_text(built, encoding="utf-8")
+            page = stage / "index.html"
+            page.write_text(page.read_text(encoding="utf-8").replace(tag, tag + tag), encoding="utf-8")
+            check_dist.write_sums(stage)
+            ok, errors, _ = check_dist.check_dist(stage, require_sums=True)
+            self.assertFalse(ok)
+            self.assertIn("is in index.html 2 times", "\n".join(errors))
+
+    def test_the_worker_keeps_the_page_without_the_tag_and_with_its_headers(self) -> None:
+        node = shutil.which("node")
+        self.assertIsNotNone(node, "node must be on PATH")
+        with tempfile.TemporaryDirectory() as td:
+            root, stage = self._stage(Path(td))
+            post_build.run_post_build(stage, root, fake_build_env(root))
+            harness = r"""
+const assert = require("assert");
+const fs = require("fs");
+const vm = require("vm");
+const { worker, page, tag } = JSON.parse(fs.readFileSync(0, "utf8"));
+const SCOPE = "https://example.org/matrix-rat/";
+const PAGE = SCOPE + "index.html";
+// As the live host sends the page, and what other hosts say of a file's bytes.
+const SECURITY = {
+  "content-type": "text/html; charset=utf-8",
+  "cache-control": "no-cache",
+  "content-security-policy": "default-src 'none'; frame-ancestors 'none'",
+  "referrer-policy": "no-referrer",
+  "x-content-type-options": "nosniff",
+  "x-robots-tag": "noindex",
+};
+const BYTES = {
+  "content-encoding": "br",
+  "content-length": "3441",
+  "etag": '"abc"',
+  "last-modified": "Fri, 25 Dec 2026 01:21:00 GMT",
+  "accept-ranges": "bytes",
+};
+// The worker with a cache and a network of its own, installed with `text` as the page: the
+// caches it made, what the network gave, and the error the install ended with.
+const install = async (text) => {
+  const caches = new Map();
+  const asked = new Map();
+  const handlers = {};
+  const context = {
+    URL, Headers, Response, Map, Set, Promise,
+    self: {
+      registration: { scope: SCOPE },
+      location: { origin: "https://example.org" },
+      addEventListener: (name, handler) => { handlers[name] = handler; },
+    },
+    fetch: async (url) => {
+      const response = new Response(url === PAGE ? text : `file ${url}`, {
+        headers: url === PAGE ? { ...SECURITY, ...BYTES } : { "content-encoding": "br" },
+      });
+      asked.set(url, response);
+      return response;
+    },
+    caches: {
+      open: async (name) => {
+        if (!caches.has(name)) caches.set(name, new Map());
+        return { put: async (url, response) => { caches.get(name).set(url, response); } };
+      },
+      delete: async (name) => caches.delete(name),
+    },
+  };
+  vm.runInNewContext(worker, context);
+  let done = null;
+  handlers.install({ waitUntil: (promise) => { done = promise; } });
+  const error = await done.then(() => null, (e) => e);
+  return { caches: [...caches.values()], asked, error };
+};
+(async () => {
+  assert.strictEqual(page.split(tag).length, 2);
+  const { caches, asked, error } = await install(page);
+  assert.strictEqual(error, null);
+  assert.strictEqual(caches.length, 1);
+  const [kept] = caches;
+  const own = kept.get(PAGE);
+  assert.strictEqual(own.status, 200);
+  assert.strictEqual(await own.text(), page.replace(tag, ""));
+  assert.deepStrictEqual(Object.fromEntries(own.headers), SECURITY);
+  // Every other file is kept as it came.
+  assert.ok(kept.size > 5);
+  for (const [url, response] of kept) if (url !== PAGE) assert.strictEqual(response, asked.get(url));
+  // A page without the tag, or with two, is not as built: nothing is installed.
+  for (const text of [page.replace(tag, ""), page.replace(tag, tag + tag)]) {
+    const refused = await install(text);
+    assert.strictEqual(refused.error?.message, "the page is not as built");
+    assert.strictEqual(refused.caches.length, 0);
+  }
+})().catch((err) => { console.error(err); process.exit(1); });
+"""
+            res = subprocess.run(
+                [node, "-e", harness],
+                input=json.dumps(
+                    {
+                        "worker": (stage / "sw.js").read_text(encoding="utf-8"),
+                        "page": (stage / "index.html").read_text(encoding="utf-8"),
+                        "tag": self._tag(stage),
+                    }
+                ),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, msg=f"stdout={res.stdout}\nstderr={res.stderr}")
 
 
 if __name__ == "__main__":

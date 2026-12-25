@@ -5,11 +5,17 @@
 // origin's, any other path, anything but GET) is not touched: the browser fetches it as
 // if there were no worker.
 //
-// tools/post_build.py fills in BUILD and FILES for each build and puts the result into
+// tools/post_build.py fills in the constants below for each build and puts the result into
 // dist/. A new build is a new worker (its bytes differ): it installs next to the running
 // one and waits until a page of the app tells it to take over, after the user chose
 // Reload in the top bar (web/src/service_worker.rs). It never takes over by itself. When
 // it does, the older builds' caches go.
+//
+// The page is kept without its preload of the wasm (WASM_PRELOAD), every other file as it
+// came. Chromium hands out the compiled code it has kept for a wasm once, together with
+// the answer, and a preload's answer is often there before the loader asks: the code is
+// lost, and the wasm compiled again. The page from the network, which a first visit gets,
+// has its preload.
 //
 // Only the files' own addresses are ever cache keys: never a request, never an address
 // with a query or a fragment (an account service sends the page back with `?code=…`).
@@ -24,6 +30,8 @@ const FILES = /* files */ [];
 // Optional build assets fetched only on demand (never during install) and cached in this
 // build's CACHE on first fetch so they work offline afterwards (e.g. syntax grammars).
 const ON_DEMAND = /* on_demand */ [];
+// The page's preload of the wasm, the tag as it stands in index.html (post_build.py).
+const WASM_PRELOAD = /* wasm_preload */ "";
 
 // The worker serves its scope wherever that is: / under `trunk serve`, /matrix-rat/ on
 // GitHub Pages. Its caches are named for that scope, so two copies of the app on one
@@ -80,6 +88,21 @@ async function fetchForInstall(url, path, integrity) {
   return retry;
 }
 
+// What the host says of the bytes it sent, which the page as it is kept no longer has.
+// Every other header stays: the content security policy as the host sends it (with
+// frame-ancestors, which the page's meta element cannot say), nosniff, the referrer policy.
+const HEADERS_OF_THE_BYTES = ["content-encoding", "content-length", "etag", "last-modified", "accept-ranges"];
+
+// The page as it is kept: without its preload of the wasm. A page that does not have the
+// tag exactly once is not as built.
+async function pageToKeep(response) {
+  const around = (await response.text()).split(WASM_PRELOAD);
+  if (around.length !== 2) throw new Error("the page is not as built");
+  const headers = new Headers(response.headers);
+  for (const name of HEADERS_OF_THE_BYTES) headers.delete(name);
+  return new Response(around.join(""), { headers });
+}
+
 // Installing: every file, checked against the build's integrity. One file that does not
 // come, or not as built, fails the install; the browser tries again at its next check,
 // and the build that runs goes on running.
@@ -93,7 +116,7 @@ self.addEventListener("install", (event) => {
         FILES.map(async ([path, integrity]) => {
           const url = new URL(path, SCOPE).href;
           const response = await fetchForInstall(url, path, integrity);
-          return [url, response];
+          return [url, url === PAGE ? await pageToKeep(response) : response];
         }),
       );
       const cache = await caches.open(CACHE);
