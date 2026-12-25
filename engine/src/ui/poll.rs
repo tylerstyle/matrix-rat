@@ -163,17 +163,26 @@ pub(super) fn draw_form(frame: &mut Frame, app: &mut App, area: Rect, form: &mut
                 } else {
                     theme.style(Role::Muted)
                 };
-                let value = if form.disclosed {
-                    "Disclosed (live counts)"
+                let avail = r.width.saturating_sub(FIELD_LABEL as u16) as usize;
+                let choices: &[&str] = if form.disclosed {
+                    &["Disclosed (live counts)", "Disclosed (live)", "Disclosed"]
                 } else {
-                    "Undisclosed (hidden until ended)"
+                    &[
+                        "Undisclosed (hidden until ended)",
+                        "Undisclosed (hidden)",
+                        "Undisclosed",
+                    ]
                 };
+                let value = choices
+                    .iter()
+                    .copied()
+                    .find(|candidate| width(candidate) <= avail)
+                    .unwrap_or(choices[choices.len() - 1]);
                 let val_style = if focused {
                     theme.style(Role::Pill)
                 } else {
                     theme.style(Role::Text)
                 };
-                let avail = r.width.saturating_sub(FIELD_LABEL as u16) as usize;
                 crate::ui::draw_line(
                     frame.buffer_mut(),
                     r,
@@ -190,13 +199,22 @@ pub(super) fn draw_form(frame: &mut Frame, app: &mut App, area: Rect, form: &mut
                 } else {
                     theme.style(Role::Muted)
                 };
-                let desc = if form.max_selections <= 1 {
-                    "1 (single choice)".to_owned()
+                let n = form.max_selections;
+                let choices = if n <= 1 {
+                    vec![
+                        "1 (single choice)".to_owned(),
+                        "1 (single)".to_owned(),
+                        "1 choice".to_owned(),
+                        "1".to_owned(),
+                    ]
                 } else {
-                    format!(
-                        "{} (up to {} choices)",
-                        form.max_selections, form.max_selections
-                    )
+                    vec![
+                        format!("{n} (up to {n} choices)"),
+                        format!("{n} (up to {n})"),
+                        format!("up to {n}"),
+                        format!("{n} max"),
+                        format!("{n}"),
+                    ]
                 };
                 let mut x = r.x;
                 frame.render_widget(
@@ -217,8 +235,14 @@ pub(super) fn draw_form(frame: &mut Frame, app: &mut App, area: Rect, form: &mut
                     app.hits.add(minus_rect, HitId::PollFormMaxStep(-1));
                     x += 3;
 
-                    let desc_w = rem.saturating_sub(6) as usize;
-                    let text = truncate(&desc, desc_w);
+                    // Reserve 3 cols for ` - `, 3 for ` + `, and 2 for spaces around the label.
+                    let desc_w = rem.saturating_sub(8) as usize;
+                    let desc = choices
+                        .iter()
+                        .find(|candidate| width(candidate) <= desc_w)
+                        .or_else(|| choices.last())
+                        .map_or("", String::as_str);
+                    let text = truncate(desc, desc_w);
                     let text_w = width(&text) as u16;
                     let val_style = if focused {
                         theme.style(Role::Pill)
@@ -656,6 +680,45 @@ mod tests {
                     .is_some(),
                 "{w}x{h}: focused poll question field disappeared"
             );
+        }
+    }
+
+    #[test]
+    fn poll_form_kind_and_choices_do_not_truncate_at_narrow_phone_widths() {
+        for (w, h) in [(41u16, 23u16), (36, 23)] {
+            for disclosed in [true, false] {
+                for max_selections in [1usize, 3] {
+                    let mut app = App::demo();
+                    let mut form = PollFormPopup::create("!room:example.org".into(), "");
+                    form.disclosed = disclosed;
+                    form.max_selections = max_selections;
+                    app.modal = Some(Modal::PollForm(form));
+                    let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+                    terminal
+                        .draw(|frame| crate::ui::draw(frame, &mut app))
+                        .unwrap();
+                    let buf = terminal.backend().buffer();
+                    let lines: Vec<String> = (0..h)
+                        .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>())
+                        .collect();
+                    let kind_line = lines
+                        .iter()
+                        .find(|line| line.contains("Kind"))
+                        .expect("Kind row");
+                    let choices_line = lines
+                        .iter()
+                        .find(|line| line.contains("Choices"))
+                        .expect("Choices row");
+                    assert!(
+                        !kind_line.contains('…'),
+                        "Kind truncated at {w}x{h} disclosed={disclosed}: {kind_line:?}"
+                    );
+                    assert!(
+                        !choices_line.contains('…'),
+                        "Choices truncated at {w}x{h} max={max_selections}: {choices_line:?}"
+                    );
+                }
+            }
         }
     }
 }

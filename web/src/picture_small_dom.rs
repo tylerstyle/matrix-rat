@@ -16,8 +16,8 @@ use web_sys::{CanvasRenderingContext2d, File, HtmlCanvasElement, ImageBitmap};
 
 use crate::bitmaps;
 use crate::dom;
+use crate::encode_dom::canvas_to_bytes;
 use crate::picture_small::{self, BLUR_SIDE, JPEG_QUALITY, SMALL_TIMEOUT};
-use crate::video_poster_dom::canvas_to_bytes;
 
 /// Closes the bitmap and empties the canvas on every way out (done, failed, timed out
 /// or dropped).

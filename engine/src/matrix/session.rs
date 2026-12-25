@@ -351,6 +351,9 @@ async fn discover_memory_client(at: LoginAt<'_>) -> Result<Client> {
 /// settings have named another.
 async fn discover_within(at: LoginAt<'_>, at_itself: Duration) -> Result<Client> {
     let homeserver = at.address();
+    if let Some(msg) = super::auth::homeserver_syntax_error(homeserver) {
+        bail!("{msg}");
+    }
     let https_only = https_only(homeserver);
     let http = https_only
         .then(|| http_client(true).build())

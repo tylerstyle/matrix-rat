@@ -1,6 +1,8 @@
 //! The notification keywords popup: what keywords do, a field to add one, the list with
 //! a remove mark on the selected row, and a line for what is going on.
 
+use std::ops::Range;
+
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
@@ -9,7 +11,9 @@ use super::hit::{HitId, InputTarget};
 use super::modal::{centered, field, popup, row};
 use crate::app::App;
 use crate::keywords::{KeywordsPopup, Pending, confirm_prompt};
-use crate::text::{sanitize_line, truncate, width, wrap};
+use crate::manage::confirm_keys;
+use crate::scroll;
+use crate::text::{sanitize_line, truncate, width, wrap, wrap_at_spaces};
 use crate::theme::{Role, Theme};
 
 const WIDTH: u16 = 72;
@@ -28,16 +32,15 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, state: &mut Key
     let Some(rect) = centered(area, WIDTH, height as u16) else {
         return;
     };
-    let inner = popup(
-        frame,
-        app,
-        area,
-        rect,
-        "Notification keywords",
-        "Enter add · Del remove · ↑↓ select · Esc close",
-    );
+    let footer = if app.key_bar {
+        "Enter add · Tap remove · ↑↓ select · Esc close"
+    } else {
+        "Enter add · Del remove · ↑↓ select · Esc close"
+    };
+    let inner = popup(frame, app, area, rect, "Notification keywords", footer);
     let theme = app.theme.clone();
     if inner.width < 10 || inner.height < 3 {
+        state.confirm = None;
         return;
     }
     // Where the screen is low, the explanation makes way for the list. It stays when
@@ -54,7 +57,8 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, state: &mut Key
         }
         y += 1;
     }
-    let input_row = row(inner, y);
+    let input_y = y;
+    let input_row = row(inner, input_y);
     let (cursor, input_rect) = field(
         frame,
         &theme,
@@ -67,25 +71,97 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, state: &mut Key
     app.hits
         .add(input_row, HitId::InputLabel(InputTarget::Keyword));
     app.hits.add(input_rect, HitId::Input(InputTarget::Keyword));
-    y += if inner.height >= y + 4 { 2 } else { 1 };
+    let list_top = if inner.height >= input_y + 4 {
+        input_y + 2
+    } else {
+        input_y + 1
+    };
 
     let status_y = inner.height - 1;
     let list = Rect::new(
         inner.x,
-        inner.y + y,
+        inner.y + list_top,
         inner.width,
-        status_y.saturating_sub(y),
+        status_y.saturating_sub(list_top),
     );
-    draw_list(frame, app, &theme, list, state);
+    let rows = list.height as usize;
+    state.page = rows;
+    if rows > 0
+        && let Some(keywords) = &state.list
+        && !keywords.is_empty()
+    {
+        if state.reveal {
+            state.reveal = false;
+            if state.selected < state.scroll {
+                state.scroll = state.selected;
+            } else if state.selected >= state.scroll + rows {
+                state.scroll = state.selected + 1 - rows;
+            }
+        }
+        state.scroll = state.scroll.min(keywords.len().saturating_sub(rows));
+    }
+    let confirm_block: Option<(Vec<String>, Range<u16>)> =
+        state.confirm.as_ref().and_then(|keyword| {
+            let prompt = confirm_prompt(keyword, app.key_bar);
+            let lines = wrap_at_spaces(&prompt, inner.width as usize);
+            let keys_rows =
+                wrap_at_spaces(confirm_keys(&sanitize_line(&prompt)), inner.width as usize).len();
+            let pressed = state.list.as_ref().and_then(|keywords| {
+                let idx = keywords.iter().position(|k| k == keyword)?;
+                let offset = idx.checked_sub(state.scroll)?;
+                (offset < rows).then_some(list_top + offset as u16)
+            });
+            // Keep the Add input row (FocusShown) and the confirmed keyword row
+            // (AskedAgainInPlace) uncovered so neither focus nor repeat-tap shifts.
+            let free_start = input_y + 1;
+            let area_h = inner.height.saturating_sub(free_start);
+            let q_rows = match pressed.map(|p| p.saturating_sub(free_start)) {
+                Some(rel) => {
+                    let range = scroll::question_rows(area_h, rel..rel + 1, lines.len());
+                    (free_start + range.start)..(free_start + range.end)
+                }
+                None => {
+                    let take = u16::try_from(lines.len()).unwrap_or(u16::MAX).min(area_h);
+                    inner.height.saturating_sub(take)..inner.height
+                }
+            };
+            // A question stays open only while its key instruction can be read.
+            (q_rows.len() >= keys_rows).then_some((lines, q_rows))
+        });
+    if state.confirm.is_some() && confirm_block.is_none() {
+        state.confirm = None;
+    }
 
-    let (text, role) = status_text(state);
-    frame.render_widget(
-        Line::from(Span::styled(
-            truncate(&text, inner.width as usize),
-            theme.style(role),
-        )),
-        row(inner, status_y),
+    draw_list(
+        frame,
+        app,
+        &theme,
+        list,
+        state,
+        list_top,
+        confirm_block.as_ref().map(|(_, q_rows)| q_rows),
     );
+
+    if let Some((lines, q_rows)) = confirm_block {
+        let style = theme.style(Role::Error);
+        for (line, y_rel) in lines.iter().zip(q_rows) {
+            let at = row(inner, y_rel);
+            crate::ui::draw_line(
+                frame.buffer_mut(),
+                at,
+                &Line::from(Span::styled(line.as_str(), style)),
+            );
+        }
+    } else {
+        let (text, role) = status_text(state, app.key_bar);
+        frame.render_widget(
+            Line::from(Span::styled(
+                truncate(&text, inner.width as usize),
+                theme.style(role),
+            )),
+            row(inner, status_y),
+        );
+    }
     if let Some(cursor) = cursor {
         frame.set_cursor_position(cursor);
     }
@@ -97,40 +173,39 @@ fn draw_list(
     theme: &Theme,
     area: Rect,
     state: &mut KeywordsPopup,
+    list_top: u16,
+    covered: Option<&Range<u16>>,
 ) {
     let rows = area.height as usize;
-    state.page = rows;
     if rows == 0 {
         return;
     }
     let Some(keywords) = &state.list else {
-        frame.render_widget(
-            Line::from(Span::styled("Loading…", theme.style(Role::Muted))),
-            Rect::new(area.x, area.y, area.width, 1),
-        );
+        if !covered.is_some_and(|r| r.contains(&list_top)) {
+            frame.render_widget(
+                Line::from(Span::styled("Loading…", theme.style(Role::Muted))),
+                Rect::new(area.x, area.y, area.width, 1),
+            );
+        }
         return;
     };
     if keywords.is_empty() {
-        frame.render_widget(
-            Line::from(Span::styled(
-                truncate("Type a word above and press Enter.", area.width as usize),
-                theme.style(Role::Muted),
-            )),
-            Rect::new(area.x, area.y, area.width, 1),
-        );
+        if !covered.is_some_and(|r| r.contains(&list_top)) {
+            frame.render_widget(
+                Line::from(Span::styled(
+                    truncate("Type a word above and press Enter.", area.width as usize),
+                    theme.style(Role::Muted),
+                )),
+                Rect::new(area.x, area.y, area.width, 1),
+            );
+        }
         return;
     }
-    if state.reveal {
-        state.reveal = false;
-        if state.selected < state.scroll {
-            state.scroll = state.selected;
-        } else if state.selected >= state.scroll + rows {
-            state.scroll = state.selected + 1 - rows;
-        }
-    }
-    state.scroll = state.scroll.min(keywords.len().saturating_sub(rows));
     let mark_width = width(REMOVE) as u16;
     for (offset, keyword) in keywords.iter().skip(state.scroll).take(rows).enumerate() {
+        if covered.is_some_and(|r| r.contains(&(list_top + offset as u16))) {
+            continue;
+        }
         let index = state.scroll + offset;
         let at = Rect::new(area.x, area.y + offset as u16, area.width, 1);
         let selected = index == state.selected;
@@ -171,9 +246,9 @@ fn draw_list(
 
 /// The bottom line: the question first, then what is under way, what went wrong, or
 /// how many there are.
-fn status_text(state: &KeywordsPopup) -> (String, Role) {
+fn status_text(state: &KeywordsPopup, touch: bool) -> (String, Role) {
     if let Some(keyword) = &state.confirm {
-        return (confirm_prompt(keyword), Role::Error);
+        return (confirm_prompt(keyword, touch), Role::Error);
     }
     match &state.pending {
         Some((_, Pending::Add(_))) => return ("Adding…".to_owned(), Role::Muted),
@@ -193,4 +268,66 @@ fn status_text(state: &KeywordsPopup) -> (String, Role) {
         (_, total) => format!("{total} keywords"),
     };
     (text, Role::Muted)
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    use super::*;
+    use crate::modal::Modal;
+
+    fn render_keywords(app: &mut App, w: u16, h: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
+        let overlay = app.hits.rect_of(HitId::Overlay).expect("keywords overlay");
+        let buf = terminal.backend().buffer();
+        let x0 = overlay.x.saturating_add(1);
+        let x1 = overlay.right().saturating_sub(1);
+        let y0 = overlay.y.saturating_add(1);
+        let y1 = overlay.bottom().saturating_sub(1);
+        let mut words = Vec::new();
+        for y in y0..y1 {
+            let line: String = (x0..x1).map(|x| buf[(x, y)].symbol()).collect();
+            words.push(line);
+        }
+        words
+            .join(" ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    #[test]
+    fn confirm_prompt_wraps_and_keeps_confirmed_row_in_place() {
+        for (w, h) in [(34u16, 20u16), (30, 14), (24, 10)] {
+            let mut app = App::demo();
+            let list = vec![
+                "alpha".to_owned(),
+                "beta".to_owned(),
+                "gamma".to_owned(),
+                "delta".to_owned(),
+            ];
+            let mut popup = KeywordsPopup::new(Some((list, 4)));
+            popup.selected = 2;
+            app.modal = Some(Modal::Keywords(popup));
+            let _ = render_keywords(&mut app, w, h);
+            let before = app.hits.rect_of(HitId::KeywordRemove(2));
+            let Some(Modal::Keywords(popup)) = &mut app.modal else {
+                panic!("keywords closed");
+            };
+            popup.confirm = Some("gamma".to_owned());
+            let shown = render_keywords(&mut app, w, h);
+            assert!(
+                shown.contains("Del again removes, Esc keeps"),
+                "{w}x{h}: {shown}"
+            );
+            assert_eq!(
+                app.hits.rect_of(HitId::KeywordRemove(2)),
+                before,
+                "confirmed row shifted at {w}x{h}"
+            );
+        }
+    }
 }

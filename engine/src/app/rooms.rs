@@ -14,9 +14,9 @@ use crate::keymap::Context;
 use crate::lineedit::{EditKeys, LineEdit};
 use crate::manage::{
     BanPrompt, BrowseTarget, Click, Confirm, DIR_FALLBACK, FIELD_MAX, InfoPopup, InfoRow, NAME_MAX,
-    NO_SPACE_CHOSEN, NOT_SHARED, NewPopup, PAST_NOT_YET, Pending, PermAction, PreviewButton,
-    RoleChooser, RoomSetting, SettingSubview, Stage, WITHOUT_PAST, address_entries, clean_input,
-    invited_text, normalize_alias_input, parse_alias_local, parse_user, space_choices,
+    NO_SPACE_CHOSEN, NewPopup, PAST_NOT_YET, Pending, PermAction, PreviewButton, RoleChooser,
+    RoomSetting, SettingSubview, Stage, address_entries, clean_input, invited_text,
+    invited_without_text, normalize_alias_input, parse_alias_local, parse_user, space_choices,
     validate_permissions_draft,
 };
 use crate::matrix::{
@@ -2773,8 +2773,9 @@ impl App {
             None => format!("{user_id}: {text}"),
         });
         // The next request to join can be accepted before the answer about this one is in.
+        // Put the outcome first so narrow status lines keep it visible beside a long user ID.
         let done = if accepted {
-            format!("{user_id}: {done}")
+            format!("{done} · {user_id}")
         } else {
             done.to_owned()
         };
@@ -2788,18 +2789,23 @@ impl App {
             match result {
                 Ok(past) => {
                     let without = if past != PastShared::No {
-                        ""
+                        None
                     } else if popup.share_offered() && popup.share_past {
-                        NOT_SHARED
+                        Some(invited_without_text(accepted, true))
                     } else if popup.holds_past_back() {
-                        WITHOUT_PAST
+                        Some(invited_without_text(accepted, false))
                     } else {
-                        ""
+                        None
+                    };
+                    let shown = match without {
+                        Some(text) if accepted => format!("{text} · {user_id}"),
+                        Some(text) => text.to_owned(),
+                        None => done,
                     };
                     self.modal = None;
                     match to_be_read {
                         Some(text) => self.open_note(&text),
-                        None => self.show_toast(format!("{done}{without}")),
+                        None => self.show_toast(shown),
                     }
                 }
                 // It stays open, to correct a mistake or to invite without past messages.
@@ -5488,7 +5494,7 @@ mod tests {
         assert!(sent(&mut commands).is_empty());
         invited(&mut app, ERIN, Ok(PastShared::Given));
         assert!(app.modal.is_none());
-        assert_eq!(toast(&app), "Invitation sent · past messages shared");
+        assert_eq!(toast(&app), "Invited · past messages shared");
 
         // Turned off by keys.
         inviting(&mut app, &mut commands, PastMessages::Shareable);
@@ -5735,7 +5741,7 @@ mod tests {
         assert!(app.modal.is_none());
         assert_eq!(
             toast(&app),
-            "Invitation sent · past messages not shared: they have no verified device"
+            "Invited · no past messages: they have no verified device"
         );
     }
 
@@ -5835,7 +5841,7 @@ mod tests {
             [ManageCmd::Invite { user_id, share: false, despite: None, .. }] if user_id == ERIN
         ));
         invited(&mut app, ERIN, Ok(PastShared::No));
-        assert_eq!(toast(&app), "Invitation sent · without past messages");
+        assert_eq!(toast(&app), "Invited · no past messages");
 
         doubting_erin(&mut app, &mut commands, Some(another_identity()));
         read(&mut app, &mut terminal);
@@ -5924,7 +5930,7 @@ mod tests {
             }]
         ));
         invited(&mut app, ERIN, Ok(PastShared::No));
-        assert_eq!(toast(&app), "Invitation sent · without past messages");
+        assert_eq!(toast(&app), "Invited · no past messages");
     }
 
     #[test]
@@ -6090,8 +6096,7 @@ mod tests {
         assert_eq!(
             told(&app),
             format!(
-                "{CAROL} · Rats: Join request accepted · past messages shared, but their identity \
-                 changed meanwhile: ask them whether they reset it"
+                "{CAROL} · Rats: Join request accepted · past messages shared, but their identity changed meanwhile: ask them whether they reset it"
             )
         );
     }
@@ -6273,7 +6278,7 @@ mod tests {
         assert!(app.modal.is_none());
         assert_eq!(
             toast(&app),
-            format!("{CAROL}: Join request accepted · without past messages")
+            format!("Accepted · no past messages · {CAROL}")
         );
         // Somebody else in the field did not ask for anything: that is an invitation.
         accepting_carol(&mut app, &mut commands);
@@ -6380,7 +6385,7 @@ mod tests {
         for said in [
             format!(
                 "It is not known whether {CAROL} was let in (the server could not be reached): \
-                 look at the member list. {out}, {changed}"
+                 open Room info (F4) and check the member list. {out}, {changed}"
             ),
             format!("Could not accept that join request: not allowed. {out}."),
             format!("Could not accept that join request: not allowed. {out}, {changed}"),
@@ -6604,10 +6609,7 @@ mod tests {
         type_text(&mut app, ERIN);
         app.on_event(key(KeyCode::Enter));
         invited(&mut app, ERIN, Ok(PastShared::No));
-        assert_eq!(
-            toast(&app),
-            "Invitation sent · past messages could not be shared"
-        );
+        assert_eq!(toast(&app), "Invited · past messages not shared");
     }
 
     /// The room info with Carol's request to join, accepted.
@@ -6670,10 +6672,7 @@ mod tests {
     #[test]
     fn accepting_a_join_request_says_that_past_messages_were_shared() {
         for (shared, said) in [
-            (
-                PastShared::Given,
-                "Join request accepted · past messages shared",
-            ),
+            (PastShared::Given, "Accepted · past messages shared"),
             (PastShared::No, "Join request accepted"),
         ] {
             let (mut app, mut terminal, mut commands) = connected();
@@ -6681,7 +6680,7 @@ mod tests {
             accepted(&mut app, Ok(shared));
             assert!(info(&app).pending.is_none());
             // The next one can be accepted before the answer about this one is in.
-            assert_eq!(toast(&app), format!("{CAROL}: {said}"));
+            assert_eq!(toast(&app), format!("{said} · {CAROL}"));
             find(&screen(&mut app, &mut terminal), said);
         }
     }

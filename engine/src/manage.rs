@@ -473,39 +473,38 @@ fn past_note(past: crate::matrix::PastMessages, share: bool) -> &'static str {
 pub fn invited_text(accepted: bool, past: crate::matrix::PastShared) -> &'static str {
     use crate::matrix::PastShared;
     match (accepted, past) {
-        (false, PastShared::Given) => "Invitation sent · past messages shared",
+        (false, PastShared::Given) => "Invited · past messages shared",
         (false, PastShared::NoVerifiedDevice) => {
-            "Invitation sent · past messages not shared: they have no verified device"
+            "Invited · no past messages: they have no verified device"
         }
-        (false, PastShared::Unsure) => {
-            "Invitation sent · past messages shared, if they have a verified device"
-        }
+        (false, PastShared::Unsure) => "Invited · past shared if they have a verified device",
         (false, PastShared::Changed) => {
-            "Invitation sent · past messages shared, but their identity changed meanwhile: ask \
-             them whether they reset it"
+            "Invitation sent · past messages shared, but their identity changed meanwhile: ask them whether they reset it"
         }
         (false, PastShared::No) => "Invitation sent",
-        (true, PastShared::Given) => "Join request accepted · past messages shared",
+        (true, PastShared::Given) => "Accepted · past messages shared",
         (true, PastShared::NoVerifiedDevice) => {
-            "Join request accepted · past messages not shared: they have no verified device"
+            "Accepted · no past messages: they have no verified device"
         }
-        (true, PastShared::Unsure) => {
-            "Join request accepted · past messages shared, if they have a verified device"
-        }
+        (true, PastShared::Unsure) => "Accepted · past shared if they have a verified device",
         (true, PastShared::Changed) => {
-            "Join request accepted · past messages shared, but their identity changed meanwhile: \
-             ask them whether they reset it"
+            "Join request accepted · past messages shared, but their identity changed meanwhile: ask them whether they reset it"
         }
         (true, PastShared::No) => "Join request accepted",
     }
 }
 
-/// Added to [`invited_text`] when past messages were to be shared and the room turned out not
-/// to allow it any more: its settings can change while the popup is open.
-pub const NOT_SHARED: &str = " · past messages could not be shared";
-
-/// Added to it when the switch had gone off by itself, and stayed off.
-pub const WITHOUT_PAST: &str = " · without past messages";
+/// What the user is told when an invitation or accepted join request went out without
+/// past messages: `not_shared` when the room stopped allowing sharing while the popup was
+/// open, otherwise because the switch had gone off by itself and stayed off.
+pub fn invited_without_text(accepted: bool, not_shared: bool) -> &'static str {
+    match (accepted, not_shared) {
+        (false, true) => "Invited · past messages not shared",
+        (false, false) => "Invited · no past messages",
+        (true, true) => "Accepted · past messages not shared",
+        (true, false) => "Accepted · no past messages",
+    }
+}
 
 /// Said above the requests to join a room whose past newcomers can read.
 pub const ACCEPTED_READ_PAST: &str = "Whoever you accept can read what was written before.";
