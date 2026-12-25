@@ -757,7 +757,7 @@ mod tests {
         assert_eq!(NotifyMode::Off.resolved(), NotifyMode::Off);
         assert_eq!(NotifyMode::Terminal.resolved(), NotifyMode::Terminal);
         assert_ne!(NotifyMode::Auto.resolved(), NotifyMode::Auto);
-        let config: crate::config::Config = toml::from_str("notifications = \"terminal\"").unwrap();
+        let config = crate::config::Config::parse("notifications = \"terminal\"").unwrap();
         assert_eq!(config.notifications, NotifyMode::Terminal);
     }
 

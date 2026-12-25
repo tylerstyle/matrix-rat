@@ -30,8 +30,7 @@ pub const DEFAULT_QUICK_REACTIONS: [&str; MAX_QUICK_REACTIONS] =
 /// User-selected skin tone preference (`Settings → Appearance → Skin tone`, persisted as
 /// `skin_tone` in `config.toml` / browser `localStorage`).
 #[cfg_attr(test, derive(Debug))]
-#[derive(Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum SkinTone {
     #[default]
     Default,
@@ -736,9 +735,6 @@ mod tests {
             assert_eq!(tone, expected_tone);
             assert_eq!(tone.name(), name);
             assert_eq!(tone.label(), label);
-            let encoded = serde_json::to_string(&tone).unwrap();
-            assert_eq!(encoded, format!("\"{name}\""));
-            assert_eq!(serde_json::from_str::<SkinTone>(&encoded).unwrap(), tone);
             tone = tone.step(1);
         }
         assert_eq!(tone, SkinTone::Default);
