@@ -147,6 +147,8 @@ pub const APPROVE_OPENED: &str = "Opened in your browser. Approve it there, then
 pub enum SetUpStep {
     /// What it does, and the question.
     Ask,
+    /// A new key for one that is there: asked once more, for the old one stops working.
+    Sure,
     /// The server wants the account password to publish the new cross-signing
     /// identity; `rejected` if the last one was not accepted.
     Password {
@@ -195,20 +197,39 @@ impl SetUpForm {
             from_hint,
             unconfirmed: false,
             step: SetUpStep::Ask,
-            focus: 0,
+            // What takes the place of a key is not the button an Enter falls on, nor does
+            // it count at once: the page is a single letter away from the status page.
+            focus: usize::from(reset),
             request: None,
-            armed_at: from_hint.then(|| Instant::now() + crate::verify::GUARD),
+            armed_at: (from_hint || reset).then(|| Instant::now() + crate::verify::GUARD),
         }
     }
 
     /// A new key, offered at a start because the one made before was never said to be
-    /// saved. It appears by itself: its buttons count after the guard time.
+    /// saved. It appears by itself: its buttons count after the guard time, and an Enter
+    /// falls on "Later".
     pub fn unconfirmed() -> Self {
         Self {
             unconfirmed: true,
-            armed_at: Some(Instant::now() + crate::verify::GUARD),
+            focus: 2,
             ..Self::new(true, false)
         }
+    }
+
+    /// Shows `step` in place of the page before. An Enter falls on what changes nothing where
+    /// the other button cannot be undone, and no button counts in the first moment.
+    pub fn show(&mut self, step: SetUpStep) {
+        self.focus = match step {
+            SetUpStep::LosesCaught => 1,
+            SetUpStep::Failed(_) => usize::from(self.reset),
+            SetUpStep::Ask
+            | SetUpStep::Sure
+            | SetUpStep::Password { .. }
+            | SetUpStep::Web { .. }
+            | SetUpStep::BackupExists => 0,
+        };
+        self.step = step;
+        self.rearm();
     }
 
     /// The buttons changed: a moment before they count.
@@ -230,6 +251,7 @@ impl SetUpForm {
         match &mut self.step {
             SetUpStep::Password { field, .. } if self.request.is_none() => Some(field),
             SetUpStep::Ask
+            | SetUpStep::Sure
             | SetUpStep::Password { .. }
             | SetUpStep::Web { .. }
             | SetUpStep::BackupExists
@@ -242,6 +264,7 @@ impl SetUpForm {
         match &self.step {
             SetUpStep::Password { field, .. } if self.request.is_none() => Some(field),
             SetUpStep::Ask
+            | SetUpStep::Sure
             | SetUpStep::Password { .. }
             | SetUpStep::Web { .. }
             | SetUpStep::BackupExists
@@ -273,6 +296,12 @@ impl SetUpForm {
                 (cancel, Click::Cancel),
             ],
             SetUpStep::Ask => vec![(" Set up ", Click::Confirm), (cancel, Click::Cancel)],
+            // (The other way round than the page before: a second tap at the same place is
+            // no answer to this one.)
+            SetUpStep::Sure => vec![
+                (" Keep the old key ", Click::Cancel),
+                (" Make a new key ", Click::Confirm),
+            ],
             SetUpStep::Password { .. } => {
                 vec![(" Continue ", Click::Confirm), (cancel, Click::Cancel)]
             }
@@ -315,6 +344,7 @@ impl std::fmt::Debug for SetUpForm {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let step = match &self.step {
             SetUpStep::Ask => "Ask",
+            SetUpStep::Sure => "Sure",
             SetUpStep::Password { .. } => "Password",
             SetUpStep::Web { .. } => "Web",
             SetUpStep::BackupExists => "BackupExists",

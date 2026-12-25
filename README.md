@@ -563,7 +563,8 @@ room, or in their details.)
   account service, for your approval on its web page: an account that logged in there is
   never asked for its password here). **Encryption** in the settings sets up the identity
   alone, in the same way. `r` makes a **new recovery key**
-  on a verified device that has all of your keys; the old key stops working. The key is
+  on a verified device that has all of your keys; the old key stops working, so this is
+  asked twice, and Enter alone keeps the old key each time. The key is
   shown once, in groups of four: **Copy** (`c`), **Save as .txt** (`s`: a file only you
   can read, in the download folder unless you name another place, never over an
   existing file) and **I've saved it**, the only way to close it; until then neither
