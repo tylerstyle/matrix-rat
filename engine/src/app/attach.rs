@@ -183,6 +183,11 @@ impl AttachState {
         self.stash.get(scope).map_or("", String::as_str)
     }
 
+    /// Takes the draft that waits in `scope` for an `/upload` command.
+    pub fn take_stashed(&mut self, scope: &Scope) -> String {
+        self.stash.remove(scope).unwrap_or_default()
+    }
+
     /// Prepends `draft` above any draft already stashed for `/upload` in `scope` (or
     /// stashes `draft` alone if the slot is empty), without duplicating identical text.
     pub fn merge_stashed_draft(&mut self, scope: Scope, draft: String) {
@@ -800,6 +805,11 @@ impl App {
     /// yet) and the draft comes back. False if the composer holds no such command.
     pub(super) fn upload_command(&mut self) -> bool {
         let text = self.composer.text().to_owned();
+        let command = text.trim().split("\n\n").next().unwrap_or_default();
+        if upload::has_text_below(&text) && upload::command_argument(command).is_some() {
+            self.show_toast("Take the command or the text below it out first");
+            return true;
+        }
         let Some(argument) = upload::command_argument(&text) else {
             return false;
         };

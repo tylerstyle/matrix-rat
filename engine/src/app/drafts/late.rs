@@ -18,7 +18,7 @@ use crate::matrix::{
 use crate::model::{ItemRef, Message};
 use crate::platform::Platform;
 
-const ME: &str = "@alice:x";
+pub(super) const ME: &str = "@alice:x";
 const OLD: &str = "the old draft";
 
 /// The worker's store, as far as drafts go.
@@ -65,7 +65,7 @@ struct Run {
     scope: Scope,
 }
 
-fn listed(id: &str) -> crate::matrix::RoomSummary {
+pub(super) fn listed(id: &str) -> crate::matrix::RoomSummary {
     crate::matrix::RoomSummary {
         id: id.to_owned(),
         name: id.to_owned(),
@@ -1376,39 +1376,32 @@ fn a_quit_without_a_worker_writes_back_what_the_drafts_file_held() {
     assert_eq!(kept.text, format!("{KEPT}\n\nmine"));
     assert!(!kept.below_stored, "the older one was in view");
 
-    let mut run = Run::new(false);
-    run.answer();
-    run.pause();
-    run.type_text("!");
-    run.pause();
-    run.app.perform(Action::OpenRoom(1));
-    run.work();
-    run.app
-        .age_sent_draft_for_test("!a:x", Duration::from_secs(60));
-    run.crash();
-    read_while_down(&mut run, "from the file");
-    assert!(run.quit_file().is_none(), "the file is as it was");
-
-    let mut run = Run::new(false);
-    run.answer();
-    run.pause();
-    run.type_text("!");
-    run.pause();
-    run.app.perform(Action::OpenRoom(1));
-    run.work();
-    run.app
-        .age_sent_draft_for_test("!a:x", Duration::from_secs(60));
-    run.crash();
-    run.type_text("elsewhere");
-    read_while_down(&mut run, "from the file");
-    let kept = run.quit_file().expect("it is kept");
-    assert_eq!(kept.text, "from the file");
-    assert!(kept.below_stored);
-    let mut next = Run::on(std::mem::take(&mut run.store), run.scope.clone());
-    next.read_file(&kept.text, kept.below_stored);
-    next.work();
-    next.answer();
-    assert_eq!(next.composer(), format!("{OLD}!\n\nfrom the file"));
+    for elsewhere in [false, true] {
+        let mut run = Run::new(false);
+        run.answer();
+        run.pause();
+        run.type_text("!");
+        run.pause();
+        run.app.perform(Action::OpenRoom(1));
+        run.work();
+        run.app
+            .age_sent_draft_for_test("!a:x", Duration::from_secs(60));
+        run.crash();
+        if elsewhere {
+            run.type_text("elsewhere");
+        }
+        read_while_down(&mut run, "from the file");
+        let kept = run
+            .quit_file()
+            .expect("it says now that it goes below the stored one");
+        assert_eq!(kept.text, "from the file");
+        assert!(kept.below_stored);
+        let mut next = Run::on(std::mem::take(&mut run.store), run.scope.clone());
+        next.read_file(&kept.text, kept.below_stored);
+        next.work();
+        next.answer();
+        assert_eq!(next.composer(), format!("{OLD}!\n\nfrom the file"));
+    }
 
     // Stored before this run, and deleted in it.
     let mut run = Run::new(false);

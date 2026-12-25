@@ -1259,7 +1259,7 @@ impl PendingDraftsIo {
     /// At quit, before the drafts are written: a load still on its way gets a moment;
     /// a file the quit would write over unread (that load's too, when it is late) is
     /// read now, bounded, its drafts kept below this run's, and one that cannot be read
-    /// counts as locked, so the quit write never replaces unread drafts; what was
+    /// counts as locked, so the quit write never replaces unread drafts; a read that was
     /// started gets up to 500 ms to end.
     async fn finish_at_quit(mut self, app: &mut App) {
         if self.in_flight
@@ -1268,9 +1268,10 @@ impl PendingDraftsIo {
         {
             self.on_loaded(app, loaded);
         }
-        let begun = async { while self.changed().await.is_some() {} };
-        let _ = rt::timeout(Duration::from_millis(500), begun).await;
-        self.change_file(app);
+        // A change of the file under way ends first, or it could go over what the quit
+        // writes: it takes no longer than its own bound. (What else is to be changed is part
+        // of the quit's write, or done after it.)
+        while self.changed().await.is_some() {}
         if let Some(owner) = app.pending_drafts_to_read_before_quit() {
             match load_pending_drafts_bounded(&self.path, owner.clone()).await {
                 Ok(crate::app::PendingDraftsLoad::Ready(drafts)) => {
@@ -1289,7 +1290,6 @@ impl PendingDraftsIo {
         }
         let _ = rt::timeout(Duration::from_millis(500), async {
             while self.tasks.join_next().await.is_some() {}
-            while self.changed().await.is_some() {}
         })
         .await;
     }
@@ -1409,10 +1409,10 @@ async fn finish_worker_shutdown(
         if !demo && app.take_pending_drafts_remove_request() {
             remove_pending_drafts_bounded(pending_drafts_path).await;
         }
-        // Drafts of the file were stored just now.
-        if !demo && let Some(left) = app.take_pending_drafts_left() {
-            leave_pending_drafts_bounded(pending_drafts_path.to_path_buf(), left).await;
-        }
+    }
+    // Drafts of the file were stored, just now or before; or some were refused just now.
+    if !demo && let Some(left) = app.take_pending_drafts_at_close() {
+        leave_pending_drafts_bounded(pending_drafts_path.to_path_buf(), left).await;
     }
     if let Some(slot) = final_slot
         && slot.is_alive()
@@ -2075,7 +2075,7 @@ async fn wait_for_text_answers(
 
 /// Once the worker was told to stop: what it says until it has, held events first. A
 /// logout that ends while the app closes still takes along what the account kept here, and
-/// what is stored meanwhile leaves the drafts file.
+/// what is stored meanwhile leaves the drafts file, or comes into it if it is refused.
 async fn drain_at_close(
     app: &mut App,
     held: &mut external_editor::HeldEvents,
@@ -2084,7 +2084,9 @@ async fn drain_at_close(
     while let Some(event) = external_editor::next_matrix_event(held, Some(&mut *events)).await {
         if matches!(
             event,
-            MatrixEvent::LoggedOut | MatrixEvent::DraftSaved { .. }
+            MatrixEvent::LoggedOut
+                | MatrixEvent::DraftSaved { .. }
+                | MatrixEvent::DraftNotSaved { .. }
         ) {
             app.on_matrix(event);
         }

@@ -8750,6 +8750,7 @@ impl App {
             self.cancel_compose();
             return true;
         }
+        let waits = self.unseen_draft_in_caption().map(str::to_owned);
         // What is attached goes with the draft.
         let had_files = self.clear_attachments();
         // Also with nothing typed: a reply or an edit that was begun is given up (an
@@ -8758,6 +8759,7 @@ impl App {
         if !self.composer.is_empty() || composing {
             // A stored draft that came above it in this very moment was not meant.
             let unseen = self.unseen_draft_in_composer().map(str::to_owned);
+            let unseen = unseen.or(waits);
             let marks = self.take_marks_of_unseen(unseen.as_ref().map_or(0, String::len));
             self.composer.take();
             self.clear_completion_marks();

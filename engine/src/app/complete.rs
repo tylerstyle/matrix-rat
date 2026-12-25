@@ -302,6 +302,12 @@ impl App {
         }
     }
 
+    /// More marks for the draft that is put aside for an edit, already anchored in it.
+    pub(super) fn add_edit_stash_marks(&mut self, marks: Vec<MentionMark>) {
+        let stash = self.complete.edit_stash_marks.get_or_insert_default();
+        stash.extend(marks);
+    }
+
     /// Parses composer text together with accepted mention/room links and edit state.
     pub(super) fn format_outgoing(&self, text: &str) -> Outgoing {
         format::parse_with_mentions(text, &self.complete.marks, self.complete.edit_had_mentions)

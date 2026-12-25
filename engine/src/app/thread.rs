@@ -515,6 +515,7 @@ impl App {
     /// What waits to be written on in a conversation that is not the one being written in: a
     /// text, or a command. `None` where its room is not listed.
     pub(super) fn waiting_text(&mut self, scope: &super::attach::Scope) -> Option<&mut String> {
+        let index = self.rooms.iter().position(|room| room.id == scope.0)?;
         match &scope.1 {
             Some(root) => Some(
                 self.threads
@@ -523,7 +524,6 @@ impl App {
                     .or_default(),
             ),
             None => {
-                let index = self.rooms.iter().position(|room| room.id == scope.0)?;
                 // The open room's draft is put aside while one of its threads is shown.
                 let open = self.open_index();
                 Some(self.room_draft_mut(index, open))
@@ -545,24 +545,25 @@ impl App {
         let Some(waiting) = self.waiting_text(&scope) else {
             return text.to_owned();
         };
-        if crate::upload::command_argument(waiting).is_some() {
-            self.attach
-                .merge_stashed_draft(scope.clone(), text.to_owned());
-            return self.attach.stashed(&scope).to_owned();
-        }
-        // A command is being written there: the text waits aside, as in the open one.
-        if super::drafts::starts_with_slash(waiting) {
-            let command = waiting.clone();
+        // A command is being written there: the text waits for it, as in the open one.
+        let below = waiting.clone();
+        if self.waits_for(&scope, &below) || self.has_aside(&scope) {
+            if self.takes_caption(&scope, &below) {
+                self.attach
+                    .merge_stashed_draft(scope.clone(), text.to_owned());
+                return self.attach.stashed(&scope).to_owned();
+            }
             self.put_aside_above(&scope, text, Vec::new());
-            return self.with_aside(&scope, &command);
+            return self.with_aside(&scope, &below);
         }
-        let below = std::mem::take(waiting);
         let merged = if below.trim().is_empty() {
             text.to_owned()
         } else {
             format!("{text}\n\n{below}")
         };
-        waiting.clone_from(&merged);
+        if let Some(waiting) = self.waiting_text(&scope) {
+            waiting.clone_from(&merged);
+        }
         self.anchor_waiting_marks(&scope, &below, text.len() + 2);
         merged
     }
