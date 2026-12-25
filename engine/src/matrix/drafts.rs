@@ -61,6 +61,8 @@ impl Conversation {
             }
             Err(err) => {
                 tracing::warn!(why = %logsafe::kind_any(&err), "a stored draft that cannot be read is replaced");
+                // Nothing to go below from now on: what is read next is the user's own text.
+                let _ = self.first.set(String::new());
                 Ok(text)
             }
         }
@@ -253,11 +255,14 @@ mod tests {
             let below = conversation.below(Err(anyhow!("busy")), "new".to_owned());
             assert!(below.is_err());
         }
+        assert!(conversation.first.get().is_none(), "it may be read yet");
         let old = "old".to_owned();
         let read = conversation.below(Ok(&old), "new".to_owned());
         assert_eq!(read.expect("it was read"), "old\n\nnew");
         let given_up = conversation.below(Err(anyhow!("busy")), "new".to_owned());
         assert_eq!(given_up.expect("it is given up"), "new");
+        // What is stored now is what was written: it is not read as one from before.
+        assert_eq!(conversation.first.get().map(String::as_str), Some(""));
     }
 
     /// Waits for the room list, logging in if the worker asks for it; opens the shared

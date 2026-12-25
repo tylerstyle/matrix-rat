@@ -17294,6 +17294,11 @@ mod tests {
         assert!(app.complete.active.is_some());
         shown.push(format!("{app:?} {:?}", app.text_focus()));
         app.on_event(key(KeyCode::Esc));
+        // A draft from the store above what was typed, not looked at yet.
+        if let Some((room_id, thread)) = app.attach_scope() {
+            app.on_stored_draft(room_id, thread, "my private draft of before".into());
+        }
+        assert!(app.unseen_draft_in_composer().is_some());
         // A message on its way keeps its text until the worker has it queued.
         if let Some(scope) = app.attach_scope() {
             let send = app.drafts.next_send();
