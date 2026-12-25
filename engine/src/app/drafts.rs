@@ -1542,12 +1542,13 @@ impl App {
     }
 
     /// Whether the store holds all that is written and not sent, as far as known: the open
-    /// conversation's draft as it was last handed to it, and none that it refused. Never
+    /// conversation's draft as it was last handed to it, and none that it refused, or that is
+    /// kept here until there is a worker again, whatever conversation or account it is of. Never
     /// while the composer has something that is no draft (`draft_text` leaves it out): an
     /// edit, an `/upload`, or a command above a saved draft that is kept aside. The browser
     /// asks before it loads the page again by itself.
     pub fn drafts_stored(&self) -> bool {
-        if !self.drafts.unsaved.is_empty() {
+        if !self.drafts.unsaved.is_empty() || self.offline_drafts.total_dirty() > 0 {
             return false;
         }
         let written = self.composer.text();
@@ -1565,7 +1566,7 @@ impl App {
         let text = self.drafts.to_store(&scope, self.draft_text(&scope));
         match self.drafts.stored.get(&scope) {
             Some(stored) => *stored == text,
-            None => text.is_empty(),
+            None => text.is_empty() && !self.is_kept_otherwise(&scope, &text, false),
         }
     }
 
@@ -3533,6 +3534,41 @@ mod tests {
         type_text(&mut app, "/upload photo");
         app.save_idle_draft(Duration::ZERO);
         assert!(!app.drafts_stored(), "neither is an upload's path");
+    }
+
+    /// Nor does the page load again by itself while a draft is only kept for the next worker,
+    /// also one of a room that was left, or one that was deleted since the connection stopped.
+    #[test]
+    fn a_draft_kept_until_there_is_a_connection_does_not_count_as_stored() {
+        let (mut app, _commands) = connected();
+        app.user_id = Some("@me:x".to_owned());
+        app.on_matrix(MatrixEvent::SessionRestarting);
+        assert!(app.drafts_stored(), "nothing written");
+        type_text(&mut app, "abc");
+        app.perform(Action::OpenRoom(1));
+        assert_eq!(app.composer.text(), "");
+        assert!(!app.drafts_stored(), "written in the room left");
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@me:x".to_owned(),
+        });
+        assert!(app.drafts_stored(), "the store has it now");
+
+        // Stored long before the connection stopped, and deleted after that.
+        let (mut app, _commands) = connected();
+        app.user_id = Some("@me:x".to_owned());
+        app.on_matrix(stored("!a", ""));
+        type_text(&mut app, "abc");
+        app.save_idle_draft(Duration::ZERO);
+        app.age_sent_draft_for_test("!a", Duration::from_secs(60));
+        app.on_matrix(MatrixEvent::SessionRestarting);
+        app.on_event(InputEvent::Key(KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+        )));
+        assert_eq!(app.composer.text(), "");
+        assert!(!app.drafts_stored(), "the store has it still");
+        app.save_idle_draft(Duration::ZERO);
+        assert!(!app.drafts_stored(), "nobody has told the store");
     }
 
     /// What the composer has and the store never gets does not count as stored because a
