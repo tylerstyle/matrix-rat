@@ -992,11 +992,15 @@ impl Drop for PeerTransport {
 struct PeerSession {
     tab_id: String,
     lost: Cell<bool>,
+    /// Whether this tab ever wrote its entry in `mr.tab_owner` (a full storage refuses it).
+    named: Cell<bool>,
     transport: PeerTransport,
     shell: RefCell<Option<Rc<Shell>>>,
 }
 
 impl PeerSession {
+    /// Whether this tab, awake again, no longer has the session: also if `mr.tab_owner` names
+    /// nobody, as after a tab that took over and was closed.
     fn was_stolen(&self) -> bool {
         self.lost.get()
             || tab_lock::peer_owner_stolen(
@@ -1005,27 +1009,32 @@ impl PeerSession {
             )
     }
 
-    /// Writes this tab's heartbeat into `mr.tab_owner` ONLY while `mr.tab_owner` does not
-    /// name another tab (even a stale entry). Returns `false` when another tab has taken
-    /// ownership (caller must stop and abandon instead of overwriting).
+    /// Writes this tab's heartbeat into `mr.tab_owner` ONLY while `mr.tab_owner` still names
+    /// this tab (another tab's entry stands, even a stale one). Returns `false` when another
+    /// tab has taken ownership (caller must stop and abandon instead of overwriting).
     fn write_heartbeat(&self) -> bool {
         if self.lost.get() {
             return false;
         }
         let stored = dom::local_get(PEER_STORAGE_OWNER);
-        if tab_lock::peer_owner_stolen(&self.tab_id, stored.as_deref()) {
+        if !tab_lock::may_write_heartbeat(&self.tab_id, stored.as_deref(), self.named.get()) {
             return false;
         }
-        let value = tab_lock::format_peer_owner(&self.tab_id, js_sys::Date::now());
-        let _ = dom::local_set(PEER_STORAGE_OWNER, &value);
+        self.write_entry();
         true
     }
 
     /// Writes the initial heartbeat unconditionally when taking ownership as a new owner.
     fn claim_heartbeat(&self) {
         if !self.lost.get() {
-            let value = tab_lock::format_peer_owner(&self.tab_id, js_sys::Date::now());
-            let _ = dom::local_set(PEER_STORAGE_OWNER, &value);
+            self.write_entry();
+        }
+    }
+
+    fn write_entry(&self) {
+        let value = tab_lock::format_peer_owner(&self.tab_id, js_sys::Date::now());
+        if dom::local_set(PEER_STORAGE_OWNER, &value) {
+            self.named.set(true);
         }
     }
 
@@ -1275,6 +1284,7 @@ async fn start_peer_owner(tab_id: String, transport: PeerTransport, fonts: Optio
     let session = Rc::new(PeerSession {
         tab_id: tab_id.clone(),
         lost: Cell::new(false),
+        named: Cell::new(false),
         transport,
         shell: RefCell::new(None),
     });

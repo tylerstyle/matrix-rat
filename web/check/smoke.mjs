@@ -21448,6 +21448,60 @@ if (part("browser-crash-safety")) {
       ok("browser-crash-safety: fallback heartbeat stops tab instead of overwriting even a stale rival owner",
         tabBReopened && !!tabBStoppedOnRival?.shown && ownerAfterTick === rivalOwner,
         `stopped=${!!tabBStoppedOnRival?.shown}, ownerPreserved=${ownerAfterTick === rivalOwner}`);
+
+      // Awake again, a tab has the session only while mr.tab_owner still names it. Here nobody
+      // took over: its own entry is there, and it goes on. (Another tab of its window lies
+      // over it: a page in front is not frozen.)
+      const owner = () => noLockB.eval("localStorage.getItem('mr.tab_owner')");
+      const frozenLines = () => consoleLines.filter((l) => l.endsWith("matrix-rat: page frozen: paused sync")).length;
+      await noLockB.eval("localStorage.removeItem('mr.tab_owner')");
+      await noLockB.cmd("Page.bringToFront");
+      await noLockB.navigate(sessionUrl);
+      const startedAgain = await noLockB.waitText("Log in to Matrix", 30000);
+      const ownId = ((await owner()) ?? "").split(":")[0];
+      const over = await Page.open("h4-nolocks-c", new URL("manifest.webmanifest", sessionUrl).href, 1280, 800,
+        "dark", noLockA.browserContextId, false);
+      await over.cmd("Page.bringToFront");
+      await noLockB.cmd("Emulation.setFocusEmulationEnabled", { enabled: false });
+      const frozenBefore = frozenLines();
+      await noLockB.cmd("Page.setWebLifecycleState", { state: "frozen" });
+      await sleep(500);
+      await noLockB.cmd("Page.setWebLifecycleState", { state: "active" });
+      await sleep(4500);
+      const goesOn = !(await noLockB.overlay()).shown;
+      const sameOwner = ((await owner()) ?? "").startsWith(`${ownId}:`);
+      const frozenOnce = frozenLines() - frozenBefore;
+      ok("browser-crash-safety: without Web Locks, a tab that wakes and finds its own entry goes on",
+        startedAgain && /^[0-9a-f]{16}$/.test(ownId) && frozenOnce === 1 && goesOn && sameOwner,
+        `started=${startedAgain}, frozen=${frozenOnce}, goesOn=${goesOn}, sameOwner=${sameOwner}`);
+
+      // And here another tab took over while it was frozen and was closed, which leaves nobody
+      // named. (The entry is taken away by hand: a page frozen by DevTools still answers a tab
+      // that asks who has the session, so that no other tab starts here without asking.)
+      await noLockB.cmd("Page.setWebLifecycleState", { state: "frozen" });
+      await sleep(500);
+      const frozenTwice = frozenLines() - frozenBefore;
+      await over.eval("localStorage.removeItem('mr.tab_owner')");
+      await noLockB.cmd("Page.setWebLifecycleState", { state: "active" });
+      const movedOn = (o) => o.shown && o.text.includes("moved to another tab");
+      const wokeStopped = await noLockB.waitOverlay(movedOn, "the waking tab's stop with nobody named", 10000);
+      const ownerLeft = await owner();
+      ok("browser-crash-safety: without Web Locks, a tab that wakes and finds nobody named stops, and names itself no more",
+        frozenTwice === 2 && !!wokeStopped && movedOn(wokeStopped) && ownerLeft === null,
+        `frozen=${frozenTwice}, stopped=${!!wokeStopped?.shown}, nobodyNamed=${ownerLeft === null}`);
+
+      // The same without a freeze the page is told of (Safari and Firefox tell of none): the
+      // next heartbeat finds its entry gone.
+      await noLockB.cmd("Page.bringToFront");
+      await noLockB.navigate(sessionUrl);
+      const runsAgain = await noLockB.waitText("Log in to Matrix", 30000);
+      await over.eval("localStorage.removeItem('mr.tab_owner')");
+      const beatStopped = await noLockB.waitOverlay(movedOn, "the stop at the next heartbeat", 10000);
+      const ownerAfterBeat = await owner();
+      await over.close();
+      ok("browser-crash-safety: without Web Locks, a running tab whose entry is gone stops at its next heartbeat",
+        runsAgain && !!beatStopped && movedOn(beatStopped) && ownerAfterBeat === null,
+        `runs=${runsAgain}, stopped=${!!beatStopped?.shown}, nobodyNamed=${ownerAfterBeat === null}`);
     } finally {
       if (noLockB) await noLockB.close().catch(() => {});
       await noLockA.close().catch(() => {});
