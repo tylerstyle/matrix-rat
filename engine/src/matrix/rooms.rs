@@ -3897,7 +3897,7 @@ async fn prepare_messages(
         .annotate(room, &mut messages, items, own, &ignored)
         .await;
     dedup.dedup(&mut messages);
-    requests.annotate(room, items, &mut messages).await;
+    requests.annotate(room, items, &mut messages);
     // Namesakes the SDK does not know of, among what is loaded.
     crate::model::mark_namesakes(&mut messages);
     messages
@@ -4725,6 +4725,12 @@ trait ForwardHooks {
         events: &crate::matrix::MatrixEventTx,
     ) -> bool;
 
+    /// Ready when a timeline can say more than the last one sent, though nothing in it has
+    /// changed. It is dropped and asked for again on every turn of the loop.
+    async fn more_to_say(&mut self) {
+        std::future::pending().await
+    }
+
     async fn on_live_diffs(
         &mut self,
         _diffs: Self::LiveDiff,
@@ -4920,6 +4926,15 @@ async fn run_forward_loop<H, S, PS, LS, PinLoad, PinFut, I, R>(
                     }
                     let pending_flush = due.pending().then(|| due.take_emitted(Instant::now()));
                     if !hooks.on_own_refresh(&items, pending_flush, &events).await {
+                        break 'run;
+                    }
+                }
+                () = hooks.more_to_say() => {
+                    if !hooks.is_joined() {
+                        break 'run;
+                    }
+                    let pending_flush = due.pending().then(|| due.take_emitted(Instant::now()));
+                    if !hooks.emit_snapshot(&items, pending_flush, &events).await {
                         break 'run;
                     }
                 }
@@ -5240,6 +5255,10 @@ impl ForwardHooks for RoomForwardHooks {
         self.bridge = next;
         self.requests.look_again();
         self.emit_snapshot(items, pending_flush, events).await
+    }
+
+    async fn more_to_say(&mut self) {
+        self.requests.found().await;
     }
 
     async fn on_live_diffs(
@@ -9612,8 +9631,8 @@ mod tests {
             .find(|message| message.item == Some(ItemRef::Event(event.to_owned())))
     }
 
-    /// A request to verify says so in our words, and what became of it: at once where that is
-    /// known already, and as soon as it is over where it was open.
+    /// A request to verify says so in our words, and what became of it: where it is over
+    /// already, and as soon as it is over where it was open.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_request_to_verify_says_what_became_of_it() {
         use crate::matrix::MatrixCmd;
@@ -9710,6 +9729,65 @@ mod tests {
         let over = shown(completed, "Asked to verify · ⚠ the emoji did not match");
         timeline_where(&mut received, ROOM, 1, over).await;
         drop(server);
+    }
+
+    /// The timeline is there before the store has said what became of its requests, however
+    /// many there are, and says it as soon as that is known.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_room_with_many_requests_to_verify_does_not_wait_for_the_store() {
+        use crate::matrix::MatrixCmd;
+        use crate::matrix::asked::SLOW;
+        use crate::matrix::spaces::fake;
+        use serde_json::json;
+
+        let bob = "@bob:localhost";
+        let event = |kind: &str, id: String, sender: &str, content: serde_json::Value| {
+            json!({
+                "type": kind, "room_id": SLOW, "event_id": id, "sender": sender,
+                "origin_server_ts": 1_000, "content": content,
+            })
+        };
+        let mut said = Vec::new();
+        for n in 0..8 {
+            let id = format!("$asked{n}:localhost");
+            let content = json!({
+                "msgtype": "m.key.verification.request", "from_device": "THEIRS",
+                "to": fake::ME, "body": "", "methods": ["m.sas.v1"],
+            });
+            said.push(event("m.room.message", id.clone(), bob, content));
+            let content = json!({
+                "code": "m.mismatched_sas", "reason": "",
+                "m.relates_to": { "rel_type": "m.reference", "event_id": id },
+            });
+            let id = format!("$over{n}:localhost");
+            said.push(event("m.key.verification.cancel", id, bob, content));
+        }
+        let mut chat = fake::joined(false, vec![]);
+        chat["timeline"]["events"] = said.into();
+        let (_server, _client, mut timelines, mut events, _watches) =
+            opened_with(json!({ SLOW: chat })).await;
+        let opened = std::time::Instant::now();
+        timelines
+            .handle(MatrixCmd::OpenRoom {
+                room_id: SLOW.to_owned(),
+                generation: 1,
+            })
+            .await;
+        let saying = |messages: &[crate::model::Message], words: &str| {
+            let said = messages.iter().filter(|message| message.body == words);
+            said.count()
+        };
+        let there = |messages: &[crate::model::Message]| {
+            messages.iter().filter(|m| m.event_id().is_some()).count() == 8
+        };
+        let first = timeline_where(&mut events, SLOW, 1, there).await;
+        let waited = opened.elapsed();
+        assert_eq!(saying(&first, "Asked to verify"), 8);
+        // The store takes half a second for each of them.
+        assert!(waited < Duration::from_secs(2), "{waited:?}");
+        let warned = "Asked to verify · ⚠ the emoji did not match";
+        let all = |messages: &[crate::model::Message]| saying(messages, warned) == 8;
+        timeline_where(&mut events, SLOW, 1, all).await;
     }
 
     /// Ignoring or unignoring someone has the SDK clear every room's event cache in place

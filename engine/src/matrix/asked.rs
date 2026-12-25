@@ -13,15 +13,16 @@ use matrix_sdk::ruma::events::room::message::MessageType;
 use matrix_sdk::ruma::events::{
     AnySyncMessageLikeEvent, AnySyncTimelineEvent, MessageLikeEventType, SyncMessageLikeEvent,
 };
-use matrix_sdk::ruma::{EventId, OwnedEventId, UserId};
+use matrix_sdk::ruma::{EventId, OwnedEventId, OwnedUserId, UserId};
 use matrix_sdk::{Client, Room};
 use matrix_sdk_ui::eyeball_im::Vector;
 use matrix_sdk_ui::timeline::{EventTimelineItem, TimelineItem};
-use tokio::sync::mpsc::unbounded_channel;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::watch;
 
 use crate::model::Message;
 use crate::rt;
+use crate::time::Instant;
 
 /// What stands in the chat for a request.
 pub(super) const ASKED: &str = "Asked to verify";
@@ -31,8 +32,13 @@ pub(super) const ASKED: &str = "Asked to verify";
 const MOST: usize = 50;
 const MOST_STEPS: usize = 200;
 
-/// How long the store may take to say it.
+/// How long the store may take to say it of one. The timeline does not wait for it
+/// ([`Looks`]).
 const LOOK: Duration = Duration::from_secs(1);
+
+/// What the store has said is told this often while there is more to look for: each time the
+/// whole timeline is sent anew.
+const TELL: Duration = Duration::from_millis(250);
 
 /// One line saying what a message is, for the kinds that need no words of ours but this one.
 pub(super) fn body(message: &MessageType) -> String {
@@ -115,18 +121,23 @@ impl Became {
 /// The requests in the timeline of a room, and what is known of them.
 #[derive(Default)]
 pub(super) struct Requests {
+    /// `None`: it is open, or still looked for.
     known: HashMap<OwnedEventId, Option<Became>>,
+    /// From the first request on.
+    looks: Option<Looks>,
 }
 
 impl Requests {
     /// One of them may be over by now.
     pub(super) fn look_again(&mut self) {
         self.known.retain(|_, became| became.is_some());
+        // What it is about to say of an open one may be out of date.
+        self.looks = None;
     }
 
     /// Has the requests among `messages`, which `items` were made into, say what became of
-    /// them.
-    pub(super) async fn annotate(
+    /// them, as far as that is known. The rest is looked for meanwhile ([`Self::found`]).
+    pub(super) fn annotate(
         &mut self,
         room: &Room,
         items: &Vector<Arc<TimelineItem>>,
@@ -137,14 +148,15 @@ impl Requests {
             Some((event, asks(event)?, event.event_id()?))
         });
         for (event, asked, id) in requests.take(MOST) {
-            let became = match self.known.get(id) {
-                Some(known) => *known,
-                None => {
-                    let look = rt::timeout(LOOK, became(room, id, event.sender(), asked));
-                    let became = look.await.unwrap_or(None);
-                    self.known.insert(id.to_owned(), became);
-                    became
-                }
+            let Some(became) = self.known.get(id) else {
+                let looks = self.looks.get_or_insert_with(|| Looks::of(room.clone()));
+                let _ = looks.wanted.send(Wanted {
+                    id: id.to_owned(),
+                    asker: event.sender().to_owned(),
+                    asked: asked.to_owned(),
+                });
+                self.known.insert(id.to_owned(), None);
+                continue;
             };
             let Some(became) = became else { continue };
             let message = messages
@@ -155,7 +167,69 @@ impl Requests {
             }
         }
     }
+
+    /// Ready once more is known of them than the last [`Self::annotate`] could say. It may be
+    /// dropped before that.
+    pub(super) async fn found(&mut self) {
+        let Some(looks) = &mut self.looks else {
+            return std::future::pending().await;
+        };
+        let Some(found) = looks.found.recv().await else {
+            return std::future::pending().await;
+        };
+        for (id, became) in found {
+            self.known.insert(id, Some(became));
+        }
+    }
 }
+
+/// A request to look for.
+struct Wanted {
+    id: OwnedEventId,
+    asker: OwnedUserId,
+    asked: OwnedUserId,
+}
+
+/// Asks the store what became of requests, one after the other, beside the timeline: with
+/// many of them, or a store that is slow, the open room would wait for that long.
+struct Looks {
+    wanted: UnboundedSender<Wanted>,
+    found: UnboundedReceiver<Vec<(OwnedEventId, Became)>>,
+    _looking: rt::JoinSet<()>,
+}
+
+impl Looks {
+    fn of(room: Room) -> Self {
+        let (wanted, mut requests) = unbounded_channel::<Wanted>();
+        let (tell, found) = unbounded_channel();
+        let mut looking = rt::JoinSet::new();
+        looking.spawn(async move {
+            let mut told = Instant::now();
+            let mut over = Vec::new();
+            while let Some(request) = requests.recv().await {
+                let look = became(&room, &request.id, &request.asker, &request.asked);
+                if let Ok(Some(became)) = rt::timeout(LOOK, look).await {
+                    over.push((request.id, became));
+                }
+                if !over.is_empty() && (requests.is_empty() || told.elapsed() >= TELL) {
+                    told = Instant::now();
+                    if tell.send(std::mem::take(&mut over)).is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        Self {
+            wanted,
+            found,
+            _looking: looking,
+        }
+    }
+}
+
+/// The room whose store takes its time, for the tests.
+#[cfg(test)]
+pub(super) const SLOW: &str = "!slow-store:localhost";
 
 /// Who is asked in `event`, if that is a request.
 fn asks(event: &EventTimelineItem) -> Option<&UserId> {
@@ -166,6 +240,10 @@ fn asks(event: &EventTimelineItem) -> Option<&UserId> {
 }
 
 async fn became(room: &Room, id: &EventId, asker: &UserId, asked: &UserId) -> Option<Became> {
+    #[cfg(test)]
+    if room.room_id() == SLOW {
+        rt::sleep(LOOK / 2).await;
+    }
     let (cache, _tasks) = super::cache::room(room).await?;
     let steps = cache.find_event_relations(id, Some(vec![RelationType::Reference]));
     let steps: Vec<_> = steps
