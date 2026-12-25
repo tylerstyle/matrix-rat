@@ -1501,6 +1501,10 @@ enum Entry {
     Text(Line<'static>),
     /// Index into the popup's rows.
     Row(usize, InfoRow),
+    /// Wrapped continuation line of a join request's reason.
+    KnockReason(Line<'static>),
+    /// Tappable pill buttons beneath a selected join request when they do not fit inline.
+    KnockButtons(usize),
     /// The heading of the member list, with the filter.
     Members,
 }
@@ -1545,14 +1549,28 @@ pub(super) fn ask(
     stay: Option<Stay>,
     (line, scroll, total): (usize, usize, usize),
 ) -> Option<(Stay, Words)> {
+    ask_span(prompt, room, height, stay, (line, scroll, total), 1)
+}
+
+/// Like [`ask`], keeping `span` consecutive list lines (e.g. a join request row together
+/// with its wrapped reason and button sub-row) clear of the question.
+pub(super) fn ask_span(
+    prompt: &str,
+    room: usize,
+    height: u16,
+    stay: Option<Stay>,
+    (line, scroll, total): (usize, usize, usize),
+    span: u16,
+) -> Option<(Stay, Words)> {
     let rows_of = |lines: usize| lines.min(MOST_HINT_ROWS).min(usize::from(height) - 1);
     if height < 2 {
         return None;
     }
+    let span = span.max(1);
     let stay = stay.unwrap_or_else(|| {
         let lines = wrap_hint_with_more(prompt, room, MORE, MOST_HINT_ROWS).len();
         let rows = usize::from(height) - rows_of(lines);
-        let first = scroll::to_show(scroll, line..line + 1, rows, total);
+        let first = scroll::to_show(scroll, line..line + usize::from(span), rows, total);
         Stay {
             row: (line - first) as u16,
             first,
@@ -1563,7 +1581,7 @@ pub(super) fn ask(
         let lines = usize::from(listed.saturating_sub(stay.blank));
         more_after(stay.first + lines, total)
     };
-    let pressed = || stay.row..stay.row + 1;
+    let pressed = || stay.row..stay.row.saturating_add(span).min(height);
     // On the last rows, where the last one has `sign` at its end; or right above the row, and
     // the sign has the last row to itself. `None` with a sign where the list ends.
     let place = |sign: &'static str| {
@@ -1586,7 +1604,7 @@ pub(super) fn ask(
         if lines.len() > usize::from(stay.row) {
             lines = wrap_hint_with_more(prompt, room, "", usize::from(stay.row));
         }
-        let listed = (height - 1).max(stay.row + 1);
+        let listed = (height - 1).max(stay.row.saturating_add(span).min(height));
         Some(Words {
             top: stay.row - lines.len() as u16,
             lines,
@@ -1751,7 +1769,11 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
     } else if matches!(current, Some(InfoRow::Member(_))) {
         "Enter info · type to filter · Esc close"
     } else if matches!(current, Some(InfoRow::KnockRequest(_))) {
-        "Enter accept · Del decline · Alt-B ban · Esc close"
+        if app.key_bar {
+            "Tap accept, decline or ban · Esc close"
+        } else {
+            "Enter accept · Del decline · Alt-B ban · Esc close"
+        }
     } else if matches!(current, Some(InfoRow::Child(_))) && info.can_edit_children() {
         "Enter open · Del remove · Esc close"
     } else {
@@ -1924,6 +1946,38 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
             }
         }
         entries.push(Entry::Row(index, *row));
+        if let Some(req) = info.knock_request(*row) {
+            let row_room = room.saturating_sub(2);
+            let buttons = if index == info.selected && info.busy.is_none() {
+                knock_buttons(req, false)
+            } else {
+                Vec::new()
+            };
+            let buttons_w = buttons_width(&buttons);
+            let inline_buttons = !buttons.is_empty() && buttons_w + 12 <= row_room;
+            let inline_buttons_w = if inline_buttons { buttons_w } else { 0 };
+            if let Some(reason) = req
+                .reason
+                .as_deref()
+                .map(sanitize_line)
+                .filter(|r| !r.is_empty())
+            {
+                let clean_id = sanitize_line(&req.user_id);
+                let fits_inline =
+                    knock_id_and_reason(&clean_id, Some(&reason), row_room, inline_buttons_w).2;
+                if !fits_inline {
+                    for line in wrap(&reason, row_room.max(1)) {
+                        entries.push(Entry::KnockReason(Line::from(vec![
+                            Span::raw("  "),
+                            Span::styled(line, theme.style(Role::Text)),
+                        ])));
+                    }
+                }
+            }
+            if !buttons.is_empty() && !inline_buttons {
+                entries.push(Entry::KnockButtons(index));
+            }
+        }
     }
     if !heading_done
         && info
@@ -1960,22 +2014,42 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
     let selected_line = entries.iter().position(|entry| match entry {
         Entry::Members => typing_blind,
         Entry::Row(index, _) => !typing_blind && *index == info.selected,
-        Entry::Text(_) => false,
+        Entry::Text(_) | Entry::KnockReason(_) | Entry::KnockButtons(_) => false,
+    });
+    let selected_end = selected_line.map_or(0, |start| {
+        let mut end = start;
+        if !typing_blind {
+            while matches!(
+                entries.get(end + 1),
+                Some(Entry::KnockReason(_) | Entry::KnockButtons(_))
+            ) {
+                end += 1;
+            }
+        }
+        end
     });
     // The row that asks stays where it was. A question is only open while it can be read:
     // where it cannot, the second press must not count.
     let asked = confirm_prompt(info).and_then(|prompt| {
         let line = selected_line.unwrap_or(info.scroll);
+        let span = selected_line.map_or(1, |start| (selected_end - start + 1) as u16);
         let stay = Drawn::stay(info.drawn, inner, Some(line));
         let list = (line, info.scroll, entries.len());
-        ask(&sanitize_line(&prompt), room, inner.height, stay, list)
+        ask_span(
+            &sanitize_line(&prompt),
+            room,
+            inner.height,
+            stay,
+            list,
+            span,
+        )
     });
     if asked.is_none() {
         info.confirm = None;
     }
     let blank = asked.as_ref().map_or(0, |(stay, _)| stay.blank);
     let joined = info.selected_child().map(|child| app.child_joined(child));
-    let (hint_text, hint_role) = status_text(info, current, joined);
+    let (hint_text, hint_role) = status_text(info, current, joined, app.key_bar);
     let max_status_rows = if has_status {
         height
             .saturating_sub(prompt_rows + 2)
@@ -2017,8 +2091,8 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
                 } else if line < scroll + 1 {
                     // With the line above it, which may be the members' heading.
                     scroll = line.saturating_sub(1);
-                } else if line >= scroll + cur_page {
-                    scroll = line + 1 - cur_page;
+                } else if selected_end >= scroll + cur_page {
+                    scroll = (selected_end + 1).saturating_sub(cur_page).min(line);
                 }
             }
             scroll.min(entries.len().saturating_sub(cur_page))
@@ -2082,7 +2156,38 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
         }
         let rect = Rect::new(inner.x, inner.y + y, inner.width, 1);
         match entry {
-            Entry::Text(line) => crate::ui::draw_line(frame.buffer_mut(), rect, line),
+            Entry::Text(line) | Entry::KnockReason(line) => {
+                crate::ui::draw_line(frame.buffer_mut(), rect, line);
+            }
+            Entry::KnockButtons(index) => {
+                if let Some(req) = rows
+                    .get(*index)
+                    .copied()
+                    .and_then(|r| info.knock_request(r))
+                {
+                    let full = knock_buttons(req, false);
+                    let short = knock_buttons(req, true);
+                    let (buttons, pill_rect) =
+                        if 2 + tight_pills_width(&full) <= rect.width as usize {
+                            (
+                                full,
+                                Rect::new(rect.x + 2, rect.y, rect.width.saturating_sub(2), 1),
+                            )
+                        } else if tight_pills_width(&full) <= rect.width as usize {
+                            (full, rect)
+                        } else {
+                            (short, rect)
+                        };
+                    draw_pill_buttons(
+                        frame,
+                        app,
+                        &theme,
+                        pill_rect,
+                        pill_rect.width as usize,
+                        &buttons,
+                    );
+                }
+            }
             Entry::Members => {
                 let mut spans = vec![
                     Span::styled("Members", theme.style(Role::SidebarSection)),
@@ -2323,7 +2428,12 @@ pub(super) fn confirm_prompt(info: &InfoPopup) -> Option<String> {
 
 /// The bottom line: what is being asked, what is under way, what went wrong, or what
 /// the selected row is for. `joined`: whether we are in the selected room of a space.
-fn status_text(info: &InfoPopup, current: Option<InfoRow>, joined: Option<bool>) -> (String, Role) {
+fn status_text(
+    info: &InfoPopup,
+    current: Option<InfoRow>,
+    joined: Option<bool>,
+    touch: bool,
+) -> (String, Role) {
     // First, always: a question that can be answered must be the thing on screen.
     if let Some(prompt) = confirm_prompt(info) {
         return (crate::text::sanitize_line(&prompt), Role::Error);
@@ -2496,7 +2606,7 @@ fn status_text(info: &InfoPopup, current: Option<InfoRow>, joined: Option<bool>)
             }
         }
         Some(row @ InfoRow::KnockRequest(_)) => match info.knock_request(row) {
-            Some(req) => return (knock_hint(req), Role::Muted),
+            Some(req) => return (knock_hint(req, touch), Role::Muted),
             None => "",
         },
         Some(row @ InfoRow::Member(_)) => match info.member(row) {
@@ -2556,8 +2666,24 @@ fn member_hint(member: &RoomMember) -> String {
     parts.join(" · ")
 }
 
-fn knock_hint(req: &RoomKnockRequest) -> String {
+fn knock_hint(req: &RoomKnockRequest, touch: bool) -> String {
     let mut parts = Vec::new();
+    if touch {
+        if req.acceptable {
+            parts.push("accept");
+        }
+        if req.declinable {
+            parts.push("decline");
+        }
+        if req.bannable {
+            parts.push("ban");
+        }
+        return if parts.is_empty() {
+            String::new()
+        } else {
+            format!("Tap {}", parts.join(" / "))
+        };
+    }
     if req.acceptable {
         parts.push("Enter: accept");
     }
@@ -3252,6 +3378,57 @@ fn member_row(
     draw_pill_buttons(frame, app, theme, rect, buttons_width, &buttons);
 }
 
+fn knock_buttons(req: &RoomKnockRequest, short: bool) -> Vec<(&'static str, Click)> {
+    let mut buttons = Vec::new();
+    if req.acceptable {
+        buttons.push((
+            if short { "accept" } else { " accept " },
+            Click::KnockAccept,
+        ));
+    }
+    if req.declinable {
+        buttons.push((
+            if short { "decline" } else { " decline " },
+            Click::KnockDecline,
+        ));
+    }
+    if req.bannable {
+        buttons.push((if short { "ban" } else { " ban " }, Click::KnockBan));
+    }
+    buttons
+}
+
+fn buttons_width(buttons: &[(&str, Click)]) -> usize {
+    buttons.iter().map(|(label, _)| width(label) + 1).sum()
+}
+
+fn knock_id_and_reason(
+    clean_id: &str,
+    clean_reason: Option<&str>,
+    room: usize,
+    buttons_w: usize,
+) -> (String, String, bool) {
+    let left = room.saturating_sub(buttons_w);
+    let name_width = (room * 2 / 5).clamp(8, 22).min(left);
+    let rest_w = left.saturating_sub(name_width);
+    if let Some(reason) = clean_reason.filter(|r| !r.is_empty())
+        && rest_w > 12
+    {
+        let id_cap = (width(clean_id) + 2).min(rest_w / 2).max(8);
+        let id_str = format!("{} ", fit(clean_id, id_cap.saturating_sub(1)));
+        let r_space = rest_w.saturating_sub(width(&id_str));
+        let inline = format!("· {reason}");
+        if r_space >= width(&inline) {
+            return (id_str, inline, true);
+        }
+    }
+    (
+        fit(clean_id, rest_w.saturating_sub(1)),
+        String::new(),
+        false,
+    )
+}
+
 #[expect(clippy::too_many_arguments)]
 fn knock_row(
     frame: &mut Frame,
@@ -3264,43 +3441,24 @@ fn knock_row(
     with_buttons: bool,
 ) {
     let room = (rect.width as usize).saturating_sub(2);
-    let mut buttons: Vec<(&str, Click)> = Vec::new();
-    if with_buttons {
-        if req.acceptable {
-            buttons.push((" accept ", Click::KnockAccept));
-        }
-        if req.declinable {
-            buttons.push((" decline ", Click::KnockDecline));
-        }
-        if req.bannable {
-            buttons.push((" ban ", Click::KnockBan));
-        }
-    }
-    let mut buttons_width: usize = buttons.iter().map(|(label, _)| width(label) + 1).sum();
-    if buttons_width + 12 > room {
+    let mut buttons = if with_buttons {
+        knock_buttons(req, false)
+    } else {
+        Vec::new()
+    };
+    let mut buttons_w = buttons_width(&buttons);
+    if buttons_w + 12 > room {
         buttons.clear();
-        buttons_width = 0;
+        buttons_w = 0;
     }
-    let left = room.saturating_sub(buttons_width);
+    let left = room.saturating_sub(buttons_w);
     let name_width = (room * 2 / 5).clamp(8, 22).min(left);
     let clean_name = sanitize_line(&req.name);
     let clean_id = sanitize_line(&req.user_id);
     let name = format!("{} ", fit(&clean_name, name_width.saturating_sub(1)));
-    let rest_w = left.saturating_sub(name_width);
-    let (id_part, reason_part) = match req.reason.as_deref().map(sanitize_line) {
-        Some(reason) if !reason.is_empty() && rest_w > 12 => {
-            let id_cap = (width(&clean_id) + 2).min(rest_w / 2).max(8);
-            let id_str = format!("{} ", fit(&clean_id, id_cap.saturating_sub(1)));
-            let r_space = rest_w.saturating_sub(width(&id_str));
-            let r_str = if r_space >= 4 {
-                fit(&format!("· {reason}"), r_space)
-            } else {
-                String::new()
-            };
-            (id_str, r_str)
-        }
-        _ => (fit(&clean_id, rest_w.saturating_sub(1)), String::new()),
-    };
+    let clean_reason = req.reason.as_deref().map(sanitize_line);
+    let (id_part, reason_part, _) =
+        knock_id_and_reason(&clean_id, clean_reason.as_deref(), room, buttons_w);
     let used = 2 + width(&name) + width(&id_part) + width(&reason_part);
     let mut spans = vec![
         marker,
@@ -3310,12 +3468,12 @@ fn knock_row(
     if !reason_part.is_empty() {
         spans.push(Span::styled(reason_part, theme.style(Role::Text)));
     }
-    let pad = (rect.width as usize).saturating_sub(used + buttons_width);
+    let pad = (rect.width as usize).saturating_sub(used + buttons_w);
     if pad > 0 {
         spans.push(Span::raw(" ".repeat(pad)));
     }
     crate::ui::draw_line(frame.buffer_mut(), rect, &Line::from(spans));
-    draw_pill_buttons(frame, app, theme, rect, buttons_width, &buttons);
+    draw_pill_buttons(frame, app, theme, rect, buttons_w, &buttons);
 }
 
 fn draw_pill_buttons(
@@ -7106,5 +7264,101 @@ mod tests {
             "row 22: {row22:?}"
         );
         assert!(row23.contains("beneath room info."), "row 23: {row23:?}");
+    }
+
+    #[test]
+    fn join_request_shows_buttons_full_reason_and_touch_hints_at_41_cols() {
+        use crate::config::Config;
+        use crate::input::{InputEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        use crate::matrix::{ManageCmd, MatrixCmd, MatrixHandle, RoomKnockRequest};
+        use crate::platform::Platform;
+
+        let reason = "Please let me join to help review the weekend notes together.";
+        let (handle, mut rx) = MatrixHandle::for_test();
+        let mut app = App::new(&Config::default(), std::path::PathBuf::new(), Some(handle));
+        app.set_platform(Platform::Browser);
+        app.set_key_bar(true);
+        app.rooms.push(crate::model::Room::new(
+            "!room:example.org",
+            "Room",
+            crate::model::RoomKind::Room,
+        ));
+        app.active = 0;
+        let mut info = InfoPopup::new("!room:example.org", "Room", crate::model::RoomKind::Room);
+        let mut details = full_settings_details();
+        details.knock_requests = vec![RoomKnockRequest {
+            user_id: "@carol:example.org".to_owned(),
+            name: "Carol".to_owned(),
+            reason: Some(reason.to_owned()),
+            acceptable: true,
+            declinable: true,
+            bannable: true,
+        }];
+        info.details = Some(details);
+        info.selected = info
+            .rows()
+            .iter()
+            .position(|r| matches!(r, InfoRow::KnockRequest(0)))
+            .expect("knock row");
+        app.modal = Some(Modal::RoomInfo(Box::new(info)));
+        let mut terminal = Terminal::new(TestBackend::new(41, 23)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let words = (0..23)
+            .map(|y| (0..41).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join(" ")
+            .split([' ', '│'])
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(words.contains(reason), "reason clipped at 41 cols: {words}");
+        assert!(!words.contains("Del"), "phone hint mentioned Del: {words}");
+        assert!(
+            !words.contains("Alt-B"),
+            "phone hint mentioned Alt-B: {words}"
+        );
+        assert!(
+            words.contains("Tap accept / decline / ban"),
+            "missing touch hint: {words}"
+        );
+        assert!(app.hits.rect_of(hit(Click::KnockAccept)).is_some());
+        let decline = app
+            .hits
+            .rect_of(hit(Click::KnockDecline))
+            .expect("decline button");
+        assert!(app.hits.rect_of(hit(Click::KnockBan)).is_some());
+
+        let click = |column: u16, row: u16| {
+            InputEvent::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        app.on_event(click(decline.x, decline.y));
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let decline_again = app
+            .hits
+            .rect_of(hit(Click::KnockDecline))
+            .expect("decline button after confirm");
+        assert_eq!(decline_again, decline);
+        app.on_event(click(decline_again.x, decline_again.y));
+        let mut declined = false;
+        while let Ok(cmd) = rx.try_recv() {
+            if matches!(
+                cmd,
+                MatrixCmd::Manage(ManageCmd::DeclineKnock { room_id, user_id })
+                    if room_id == "!room:example.org" && user_id == "@carol:example.org"
+            ) {
+                declined = true;
+            }
+        }
+        assert!(declined, "tapping decline twice did not decline knock");
     }
 }
