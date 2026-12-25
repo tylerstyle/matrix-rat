@@ -1,6 +1,6 @@
 //! The login by a code, against a server and a second device the tests play.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use matrix_sdk::authentication::oauth::qrcode::{
@@ -10,7 +10,9 @@ use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
-use super::super::tests::{DISK, TestKeyring, end, identity_in, logged_in, temp_paths};
+use super::super::tests::{
+    DISK, TestKeyring, at_an_earlier_start, end, identity_in, logged_in, temp_paths,
+};
 use super::super::tls_front::Front;
 use super::*;
 use crate::matrix::grant::tests::{State, client as phone, client_at as phone_at, server};
@@ -206,6 +208,32 @@ fn everything_in(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
     found
 }
 
+/// Asserts that everything below `dir` is as it was `before`. Of what is not, it says the
+/// name and the size, never what is in it.
+#[track_caller]
+fn assert_as_it_was(dir: &Path, before: &BTreeMap<PathBuf, Option<Vec<u8>>>, when: &str) {
+    let now = everything_in(dir);
+    let what = |found: Option<&Option<Vec<u8>>>| match found {
+        None => "nothing".to_owned(),
+        Some(None) => "a folder".to_owned(),
+        Some(Some(content)) => format!("{} bytes", content.len()),
+    };
+    let paths: BTreeSet<&PathBuf> = before.keys().chain(now.keys()).collect();
+    let changed: Vec<String> = paths
+        .into_iter()
+        .filter(|path| before.get(*path) != now.get(*path))
+        .map(|path| {
+            let name = path.strip_prefix(dir).unwrap().display();
+            let (was, is) = (what(before.get(path)), what(now.get(path)));
+            format!("{name}: {was} before, {is} now")
+        })
+        .collect();
+    assert!(
+        changed.is_empty(),
+        "the profile is not as it was ({when}): {changed:#?}"
+    );
+}
+
 /// A profile with a session of before in it, closed; its device is `OLD`.
 async fn profile_with_a_session(
     tag: &str,
@@ -214,11 +242,13 @@ async fn profile_with_a_session(
 ) -> (Paths, String) {
     let paths = temp_paths(tag);
     let options = WorkerOptions::agent(mode);
-    let old = commit_fresh_session(&paths, logged_in("OLD").await, &options, keyring)
-        .await
-        .unwrap();
-    end(&paths, old).await;
-    let key = identity_in(&paths, keyring, "OLD").await;
+    let key = at_an_earlier_start(async || {
+        let old = commit_fresh_session(&paths, logged_in("OLD").await, &options, keyring)
+            .await
+            .unwrap();
+        end(&paths, old).await;
+        identity_in(&paths, keyring, "OLD").await
+    });
     (paths, key)
 }
 
@@ -401,12 +431,36 @@ async fn stopped_at_any_step_it_leaves_no_device_and_no_folder_and_the_session_a
             "{at:?}"
         );
         assert_eq!(asked(&server, REVOKED), usize::from(has_tokens), "{at:?}");
-        assert!(
-            everything_in(&paths.data_dir) == before,
-            "the profile is not as it was: {at:?}"
-        );
+        assert_as_it_was(&paths.data_dir, &before, &format!("{at:?}, {stop:?}"));
         remove(&paths);
     }
+}
+
+/// What cannot go at first is a folder closed to writing here, in place of the journal that
+/// a late connection makes beside a database just deleted.
+#[tokio::test]
+async fn a_folder_that_cannot_go_while_a_file_in_it_is_open_goes_once_that_is_closed() {
+    use std::os::unix::fs::PermissionsExt;
+    let paths = temp_paths("code-delete-again");
+    let dir = paths.login_store_dir();
+    let inner = dir.join("inner");
+    std::fs::create_dir_all(&inner).unwrap();
+    std::fs::write(inner.join("file"), b"x").unwrap();
+    if !Path::new("/proc/self/fd").exists() {
+        return eprintln!("skipped: without /proc what is open cannot be told");
+    }
+    let open = std::fs::File::open(inner.join("file")).unwrap();
+    let mode = |mode| std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(mode));
+    mode(0o500).unwrap();
+    let closes = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Gone already where every folder can be written to, as for root.
+        let _ = mode(0o700);
+        drop(open);
+    };
+    let (gone, ()) = tokio::join!(delete(&dir), closes);
+    assert!(gone && !dir.exists());
+    remove(&paths);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -905,7 +959,7 @@ async fn a_login_the_keyring_does_not_take_is_logged_out_and_changes_nothing() {
     let ended = complete(&paths, &server, &state, &locked).await;
     assert_eq!(ended.err(), Some(QrLoginEnd::NotSaved.into()));
     assert_eq!(asked(&server, REVOKED), 1);
-    assert!(everything_in(&paths.data_dir) == before);
+    assert_as_it_was(&paths.data_dir, &before, "the keyring is locked");
     assert_eq!(
         *locked.entries.lock().unwrap(),
         *open.entries.lock().unwrap()
@@ -984,7 +1038,7 @@ async fn a_login_stopped_while_the_keyring_does_not_answer_leaves_nothing_in_it(
     assert_eq!(run.failed().await, QrLoginEnd::Cancelled.into());
     assert_eq!(asked(&server, REVOKED), 1);
     assert!(*keyring.keyring.entries.lock().unwrap() == entries);
-    assert!(everything_in(&paths.data_dir) == before);
+    assert_as_it_was(&paths.data_dir, &before, "the keyring does not answer");
     remove(&paths);
 }
 
@@ -1045,7 +1099,11 @@ async fn a_login_whose_store_cannot_take_its_place_is_logged_out_and_the_old_one
     // Its stores are closed by then: it is logged out all the same.
     assert_eq!(asked(&server, REVOKED), 1);
     std::fs::remove_dir(&taken).unwrap();
-    assert!(everything_in(&paths.data_dir) == before);
+    assert_as_it_was(
+        &paths.data_dir,
+        &before,
+        "the old store cannot be set aside",
+    );
     assert_eq!(*keyring.keyring.entries.lock().unwrap(), entries);
     assert_eq!(identity_in(&paths, &keyring.keyring, "OLD").await, old_key);
     remove(&paths);

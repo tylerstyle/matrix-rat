@@ -219,6 +219,10 @@ mod tests {
         app.on_matrix(MatrixEvent::LoggedIn {
             user_id: user_id.into(),
         });
+        rooms_come(app);
+    }
+
+    fn rooms_come(app: &mut App) {
         let room = |id: &str, name: &str| RoomSummary {
             encrypted: true,
             id: id.into(),
@@ -407,7 +411,7 @@ mod tests {
         app.on_event(InputEvent::FocusLost);
         app.on_event(InputEvent::FocusGained);
         app.on_tick();
-        logged_in(&mut app, ME);
+        rooms_come(&mut app);
         assert!(app.asks_to_drop());
     }
 

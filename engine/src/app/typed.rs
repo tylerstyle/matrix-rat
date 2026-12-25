@@ -1624,8 +1624,10 @@ mod tests {
     #[test]
     fn closing_a_field_does_not_end_the_rest_of_the_key_bar() {
         let (mut app, _commands) = writing_a_topic();
-        app.on_matrix(details(false));
-        assert!(app.key_bar_rests());
+        app.on_matrix(MatrixEvent::Manage(ManageEvent::Gone {
+            room_id: RATS.into(),
+        }));
+        assert!(app.modal.is_none() && app.key_bar_rests());
         app.perform(Action::OpenPalette);
         app.keys_moved_by_user();
         field_holds(&mut app, "se");

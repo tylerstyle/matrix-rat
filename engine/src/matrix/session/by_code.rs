@@ -512,8 +512,19 @@ async fn out_of_time(stop: &mut watch::Receiver<Stop>, times: &Times) {
     }
 }
 
-/// Deletes the folder `dir`: whether nothing is left there.
+/// Deletes the folder `dir`: whether nothing is left there. Tries once more where
+/// something is: one of the SDK's own tasks may just have been opening a connection to a
+/// store when that was closed. [`until_closed`] cannot see it before it is open, and it
+/// makes its journal again while the folder is being emptied.
 async fn delete(dir: &Path) -> bool {
+    if delete_now(dir).await {
+        return true;
+    }
+    until_closed(dir).await;
+    delete_now(dir).await
+}
+
+async fn delete_now(dir: &Path) -> bool {
     let dir = dir.to_owned();
     on_disk(move |_| {
         let gone = |found: std::io::Result<std::fs::Metadata>| {
