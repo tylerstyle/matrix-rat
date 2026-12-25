@@ -364,6 +364,9 @@ struct Unseen {
     /// Since when it is in the composer, for the user to see. `None` while it is behind a
     /// command or an edit.
     shown: Option<Instant>,
+    /// It is a reply that was being written, and what is below it was begun elsewhere
+    /// ([`App::go_on_in_chat`]): that does not go as the reply in its place.
+    reply: bool,
 }
 
 /// What Enter does with a stored draft that has just come ([`App::hold_unseen_draft`]).
@@ -372,7 +375,8 @@ pub(super) enum Hold {
     Nothing,
     /// It was put aside: what the user wrote goes alone.
     Draft(Box<BeforeEnter>),
-    /// Nothing goes: there is only the draft, or files whose caption it would be.
+    /// Nothing goes: there is only the draft, or files whose caption it would be, or it is
+    /// what the reply under way says.
     Enter,
 }
 
@@ -711,7 +715,16 @@ impl App {
             self.edit_stash = Some(if stash.trim().is_empty() {
                 text.to_owned()
             } else {
-                format!("{stash}\n\n{text}")
+                // The user sees the two together only after the change, as below.
+                self.anchor_edit_stash_marks(&stash, 0);
+                let both = format!("{stash}\n\n{text}");
+                self.drafts.unseen = self.draft_scope().map(|scope| Unseen {
+                    scope,
+                    text: stash,
+                    shown: None,
+                    reply: false,
+                });
+                both
             });
             self.show_toast("Your new message waits until the change is done");
         } else {
@@ -726,6 +739,9 @@ impl App {
                 // (One in the store may be on its way: `on_stored_draft`.)
                 if !draft.trim().is_empty() {
                     self.merge_saved_draft(&scope, &draft, true);
+                    if let Some(unseen) = &mut self.drafts.unseen {
+                        unseen.reply = matches!(self.compose_mode, ComposeMode::Reply(_));
+                    }
                 }
             }
             self.sync_completion();
@@ -814,6 +830,7 @@ impl App {
             scope: scope.clone(),
             text: draft.to_owned(),
             shown: None,
+            reply: false,
         });
         self.put_back_open(scope, draft, draft_marks);
         self.note_unseen_draft();
@@ -881,6 +898,11 @@ impl App {
             return Hold::Enter;
         }
         if written.trim().is_empty() {
+            return Hold::Enter;
+        }
+        let reply = self.drafts.unseen.as_ref().is_some_and(|it| it.reply);
+        if reply && matches!(self.compose_mode, ComposeMode::Reply(_)) {
+            self.show_toast("Press Enter again to send the reply");
             return Hold::Enter;
         }
         let cursor = self.composer.cursor();

@@ -475,7 +475,7 @@ impl App {
     /// For the tests: the last input, and what the app did with the keys since, was this much
     /// longer ago.
     #[cfg(test)]
-    fn time_passes(&mut self, time: Duration) {
+    pub(super) fn time_passes(&mut self, time: Duration) {
         let went = self.keys_went.as_mut();
         let app_did = went.map(|went| [went.moved.as_mut(), went.along.as_mut()]);
         let app_did = app_did.into_iter().flatten().flatten();
