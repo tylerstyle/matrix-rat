@@ -9,7 +9,7 @@ use tokio::sync::Notify;
 
 use super::https_tests::{LOGIN, TOKEN, WHOAMI, approve_page, asked, with_browser_login};
 use super::stop_tests::{LONG, beside, files, remove, worker};
-use super::tests::{end, temp_paths};
+use super::tests::{at_an_earlier_start, end, temp_paths};
 use super::*;
 use crate::matrix::auth::{other_account_without_session, shown_account};
 use crate::matrix::saving::Through;
@@ -315,7 +315,8 @@ async fn a_login_again_as_another_account_is_refused_and_changes_nothing() {
     for kind in KINDS {
         for keeps in [false, true] {
             let (server, does) = server().await;
-            let (paths, waits) = profile("other-account", kind, &server, &does).await;
+            let (paths, waits) =
+                at_an_earlier_start(async || profile("other-account", kind, &server, &does).await);
             let before = files(&paths.data_dir);
             *does.user.lock().unwrap() = Some(BOB);
             does.keeps.store(keeps, Ordering::SeqCst);
