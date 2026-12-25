@@ -465,7 +465,7 @@ impl App {
                         self.os_requests.push(OsRequest::Download {
                             name: name.clone(),
                             mime,
-                            bytes: data,
+                            content: data,
                         });
                         ArchivePlace::Download(name)
                     }
@@ -1359,7 +1359,7 @@ mod tests {
                     saved: Saved::Bytes {
                         name: "../Alpha-2026-11-28.md".into(),
                         mime: "text/markdown".into(),
-                        data: markdown.clone(),
+                        data: markdown.clone().into(),
                     },
                     messages: 2,
                     cut: Some(Cut::Size),
@@ -1371,7 +1371,7 @@ mod tests {
             [OsRequest::Download {
                 name: "Alpha-2026-11-28.md".into(),
                 mime: "text/markdown".into(),
-                bytes: markdown.clone(),
+                content: markdown.clone().into(),
             }]
         );
         let done = flat(&screen(&mut app));
@@ -1403,7 +1403,7 @@ mod tests {
                     saved: Saved::Bytes {
                         name: "Alpha-2026-11-28.md".into(),
                         mime: "text/markdown".into(),
-                        data: markdown.clone(),
+                        data: markdown.clone().into(),
                     },
                     messages: 1,
                     cut: None,
@@ -1415,7 +1415,7 @@ mod tests {
             [OsRequest::Download {
                 name: "Alpha-2026-11-28.md".into(),
                 mime: "text/markdown".into(),
-                bytes: markdown.clone(),
+                content: markdown.clone().into(),
             }]
         );
         assert_eq!(
@@ -1437,7 +1437,7 @@ mod tests {
                     saved: Saved::Bytes {
                         name: "Alpha-2026-11-28.md".into(),
                         mime: "text/markdown".into(),
-                        data: markdown.clone(),
+                        data: markdown.clone().into(),
                     },
                     messages: 1,
                     cut: None,
@@ -1463,7 +1463,7 @@ mod tests {
                     saved: Saved::Bytes {
                         name: "Alpha-2026-11-28.md".into(),
                         mime: "text/markdown".into(),
-                        data: markdown,
+                        data: markdown.into(),
                     },
                     messages: 1,
                     cut: None,
