@@ -113,6 +113,14 @@ impl From<SessionTokens> for Tokens {
 }
 
 /// What `localStorage` holds under [`RECORD`].
+// Its record is smaller in the browser, where the lint finds nothing.
+#[cfg_attr(
+    not(target_family = "wasm"),
+    expect(
+        clippy::large_enum_variant,
+        reason = "read, looked at and dropped again: never kept, nor many at a time"
+    )
+)]
 pub(crate) enum Saved {
     None,
     Record(Record),
