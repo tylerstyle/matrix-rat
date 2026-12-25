@@ -3135,7 +3135,7 @@ fn raw_knock(
         .filter(|s| !crate::text::is_blank(s))
         .unwrap_or_else(|| sanitize_line(user.localpart()));
     let reason = reason
-        .map(|r| sanitize_line(r).trim().to_owned())
+        .map(|r| crate::text::truncate(sanitize_line(r).trim(), crate::model::Deletion::REASON_MAX))
         .filter(|s| !s.is_empty());
     RawKnock {
         timestamp: timestamp.map_or(0, u64::from),
@@ -5688,6 +5688,20 @@ pub(super) mod tests {
 
         // Plain member with PL 0 below invite(50)/kick(50)/ban(75) sees no actionable requests.
         assert!(build_knock_requests(&raw, Some(&levels), &regular).is_empty());
+
+        // Oversized reason (60 KB) is bounded to Deletion::REASON_MAX display columns at ingress.
+        let huge = "a".repeat(60 * 1024);
+        let bounded = raw_knock(Some(UInt::from(300u32)), dave, Some("Dave"), Some(&huge));
+        let kept = bounded.reason.expect("reason kept");
+        assert!(
+            crate::text::width(&kept) <= crate::model::Deletion::REASON_MAX,
+            "reason width {} exceeded REASON_MAX",
+            crate::text::width(&kept)
+        );
+        assert_eq!(
+            crate::text::width(&kept),
+            crate::model::Deletion::REASON_MAX
+        );
     }
 
     #[test]

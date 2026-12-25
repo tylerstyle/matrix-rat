@@ -38,12 +38,12 @@ impl App {
             return;
         }
         if !connected {
-            form.error = Some(offline_reason.to_owned());
+            form.set_attempt_error(offline_reason.to_owned());
             return;
         }
         let homeserver = form.homeserver.trim().to_owned();
         if homeserver.is_empty() {
-            form.error = Some("Enter your homeserver first.".to_owned());
+            form.set_attempt_error("Enter your homeserver first.".to_owned());
             form.focus_slot(0);
             return;
         }
