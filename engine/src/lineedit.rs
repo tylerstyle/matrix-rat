@@ -265,12 +265,13 @@ impl LineEdit {
         self.secret
     }
 
-    /// What the field keeps of `raw` that is typed, pasted or put into it. Character by
-    /// character, so what it keeps of the start of a text is the start of what it keeps of
-    /// the whole. (Not for a secret.)
-    fn clean(&self, raw: &str) -> String {
+    /// What the field keeps of `raw` that is typed, pasted or put into it, as far as `room`
+    /// bytes can matter (see [`crate::composer::clean_raw_for`]). Character by character, so
+    /// what it keeps of the start of a text is the start of what it keeps of the whole. (Not
+    /// for a secret.)
+    fn clean(&self, raw: &str, room: usize) -> String {
         if self.message {
-            crate::composer::clean_raw(raw)
+            crate::composer::clean_raw_for(raw, room)
         } else {
             sanitize_line(raw)
         }
@@ -352,9 +353,9 @@ impl LineEdit {
     /// (`InputEvent::Edit`). The text is made one line the way typing it is (a line
     /// break becomes a space, control characters go; in a secret field control
     /// characters go and nothing else changes, without copies, see the type's
-    /// documentation; a message keeps its line breaks) and cut at the byte cap; the cursor goes along to a grapheme
-    /// boundary. Whatever `cursor` is (past the end, inside a character), nothing
-    /// panics.
+    /// documentation; a message keeps its line breaks) and cut at the byte cap; the cursor
+    /// goes along to a grapheme boundary. Whatever `cursor` is (past the end, inside a
+    /// character), nothing panics.
     pub fn set_text(&mut self, raw: &str, cursor: usize) -> EditOutcome {
         let mut cursor = cursor.min(raw.len());
         while !raw.is_char_boundary(cursor) {
@@ -368,11 +369,10 @@ impl LineEdit {
         if self.secret {
             return self.set_secret_text(raw, cursor);
         }
-        let mut text = self.clean(raw);
-        if let Some(limit) = self.max_bytes {
-            text.truncate(fitting(&text, limit));
-        }
-        let at = self.clean(&raw[..cursor]).len().min(text.len());
+        let limit = self.max_bytes.unwrap_or(usize::MAX);
+        let mut text = self.clean(raw, limit);
+        text.truncate(fitting(&text, limit));
+        let at = self.clean(&raw[..cursor], limit).len().min(text.len());
         let changed = text != self.text;
         if changed {
             self.text = text;
@@ -483,27 +483,16 @@ impl LineEdit {
             .map_or(self.text.len(), |(i, w)| at + i + w.len())
     }
 
-    /// Inserts sanitized one-line text (in a message, with its line breaks) at the cursor, keeping grapheme clusters whole
-    /// and stopping before any configured byte cap.
+    /// Inserts sanitized one-line text (in a message, with its line breaks) at the cursor,
+    /// keeping grapheme clusters whole and stopping before any configured byte cap.
     pub fn insert(&mut self, raw: &str) -> EditOutcome {
         if self.secret {
             return self.insert_secret(raw);
         }
-        let clean = self.clean(raw);
-        let slice = match self.max_bytes {
-            None => clean.as_str(),
-            Some(limit) => {
-                let room = limit.saturating_sub(self.text.len());
-                let mut take = 0;
-                for g in clean.graphemes(true) {
-                    if take + g.len() > room {
-                        break;
-                    }
-                    take += g.len();
-                }
-                &clean[..take]
-            }
-        };
+        let limit = self.max_bytes.unwrap_or(usize::MAX);
+        let room = limit.saturating_sub(self.text.len());
+        let clean = self.clean(raw, room);
+        let slice = &clean[..fitting(&clean, room)];
         if slice.is_empty() {
             return EditOutcome::Ignored;
         }
@@ -966,11 +955,67 @@ mod tests {
         let mut line = super::LineEdit::new();
         line.set_text("a\nb", 3);
         assert_eq!(&*line, "a b");
-        // Nothing of it in `Debug`, and the bound counts in bytes.
-        assert!(!format!("{:?}", super::LineEdit::message().with_max_bytes(3)).contains("a\nb"));
-        let mut short = super::LineEdit::message().with_max_bytes(3);
-        short.paste("a\nbc");
-        assert_eq!(&*short, "a\nb");
+        // Nothing of it in `Debug`.
+        assert_eq!(
+            (&*field, format!("{field:?}")),
+            ("a\nb", "LineEdit(3 bytes)".into())
+        );
+    }
+
+    /// The bound of a message counts in bytes, and what is pasted ends with the last whole
+    /// character that fits, whether the text or only its last character is too long.
+    #[test]
+    fn a_message_is_cut_between_characters_where_its_room_ends() {
+        let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
+        for (room, raw, kept) in [
+            (3, "a\nbc", "a\nb"),
+            (3, "a\r\nbc", "a\nb"),
+            // Two bytes each, four, three and an accent, and one in several parts.
+            (5, "\u{e4}\u{f6}\u{fc}", "\u{e4}\u{f6}"),
+            (6, "\u{e4}\u{f6}\u{fc}", "\u{e4}\u{f6}\u{fc}"),
+            (7, "\u{1f400}\u{1f400}", "\u{1f400}"),
+            (2, "ae\u{301}", "a"),
+            (3, "ae\u{301}", "a"),
+            (4, "ae\u{301}", "ae\u{301}"),
+            (family.len(), &format!("a{family}"), "a"),
+            (
+                family.len() + 1,
+                &format!("a{family}b"),
+                &format!("a{family}"),
+            ),
+            // What is not kept takes no room.
+            (2, "\u{7}\u{7}\u{7}ab", "ab"),
+        ] {
+            let mut pasted = super::LineEdit::message().with_max_bytes(room);
+            pasted.paste(raw);
+            assert_eq!(&*pasted, kept, "{room} {raw:?}");
+            let mut held = super::LineEdit::message().with_max_bytes(room);
+            held.set_text(raw, raw.len());
+            assert_eq!(
+                (&*held, held.cursor()),
+                (kept, kept.len()),
+                "{room} {raw:?}"
+            );
+            // And after what is there already.
+            let mut after = super::LineEdit::message().with_max_bytes(room + 2);
+            after.paste("xy");
+            after.paste(raw);
+            assert_eq!(&*after, format!("xy{kept}"), "{room} {raw:?}");
+        }
+    }
+
+    /// A text far too long is not worked through to its end.
+    #[test]
+    fn what_a_message_has_no_room_for_is_not_read() {
+        let raw = "\u{fc}\t".repeat(1_000_000);
+        let kept = crate::composer::clean_raw_for(&raw, 9);
+        assert_eq!(kept, "\u{fc}    \u{fc}    ");
+        assert!(kept.capacity() < 64, "{}", kept.capacity());
+        // Without a bound, all of it, as in the message box.
+        assert_eq!(
+            crate::composer::clean_raw("a\r\r\nb\r\n\rc\td\r"),
+            "a\n\nb\n\nc    d\n"
+        );
     }
 
     #[test]

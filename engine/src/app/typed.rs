@@ -1500,10 +1500,17 @@ mod tests {
         chat_asked_for(&mut app, &mut commands);
         app.on_event(InputEvent::Paste("one\r\ntwo\n".into()));
         assert_eq!(begun(&app), "one\ntwo\n");
-        app.on_event(InputEvent::Paste("rat ".repeat(30_000)));
-        assert_eq!(begun(&app).len(), crate::manage::MESSAGE_MAX);
+        // Eight bytes of these are there, and three more go in each time: the last does not fit.
+        app.on_event(InputEvent::Paste("\u{20ac}".repeat(30_000)));
+        let most = crate::manage::MESSAGE_MAX;
+        assert_eq!((most - 8) % 3, 2);
+        assert_eq!(begun(&app).len(), most - 2);
+        assert!(begun(&app).ends_with("\u{20ac}\u{20ac}"));
+        app.on_event(InputEvent::Paste("rat".into()));
+        assert_eq!(begun(&app).len(), most);
         answered(&mut app, Ok(CATS.into()));
-        assert_eq!(app.composer.text().len(), crate::manage::MESSAGE_MAX);
+        assert_eq!(app.composer.text().len(), most);
+        assert!(app.composer.text().ends_with("\u{20ac}ra"));
         assert_eq!(sent(&mut commands), Vec::<String>::new());
     }
 

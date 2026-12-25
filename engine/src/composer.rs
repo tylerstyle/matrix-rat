@@ -35,20 +35,43 @@ impl std::fmt::Debug for Composer {
 pub fn clean(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
-        match c {
-            '\t' => out.push_str("    "),
-            '\n' => out.push('\n'),
-            c if c.is_control() => {}
-            c => out.push(c),
-        }
+        push_clean(&mut out, c);
     }
     out
+}
+
+fn push_clean(out: &mut String, c: char) {
+    match c {
+        '\t' => out.push_str("    "),
+        '\n' => out.push('\n'),
+        c if c.is_control() => {}
+        c => out.push(c),
+    }
 }
 
 /// What the composer keeps of `raw` from outside: its line breaks made `\n` (as a paste's
 /// are), then [`clean`]. Character by character, too.
 pub fn clean_raw(raw: &str) -> String {
-    clean(&raw.replace("\r\n", "\n").replace('\r', "\n"))
+    clean_raw_for(raw, usize::MAX)
+}
+
+/// The start of what [`clean_raw`] keeps, for a place with `room` bytes left, however long
+/// `raw` is. It ends with the character that does not fit any more: an accent there takes
+/// the letter before it along, which would else be cut in two.
+pub fn clean_raw_for(raw: &str, room: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(room.saturating_add(4)));
+    let mut chars = raw.chars().peekable();
+    while out.len() <= room
+        && let Some(c) = chars.next()
+    {
+        match c {
+            // The line feed after it is the line break.
+            '\r' if chars.peek() == Some(&'\n') => {}
+            '\r' => out.push('\n'),
+            c => push_clean(&mut out, c),
+        }
+    }
+    out
 }
 
 /// `at` moved down to the nearest grapheme boundary of `text`, at most its end.
