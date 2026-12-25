@@ -10834,6 +10834,7 @@ if (sessionUrl && part("old-logins")) {
       noted: kept.noted.map(which).join(),
       stores: logins.filter((login) => kept.dbs.includes(`${login.store}::matrix-sdk-crypto`))
         .map((login) => which(login.store)).join(),
+      ofA: kept.dbs.filter((name) => logins[0] && name.startsWith(logins[0].store)).length,
       others: kept.dbs.filter((name) => !logins.some((login) => name.startsWith(`${login.store}`))).length,
     };
   };
@@ -10978,8 +10979,8 @@ if (sessionUrl && part("old-logins")) {
         said.length === 1 && said[0].endsWith(`${REMOVED}: 1`),
       JSON.stringify({ wrote, ...later, dates: undefined, said: said.length }));
 
-    // Another tab has one of its databases open: the browser cannot delete it now, so it
-    // stays noted for the start after.
+    // Another tab has one of its databases open: the browser cannot delete that one now, so
+    // it stays noted for the start after. The rest go.
     const holder = await Page.open("old-logins-holder", new URL("?demo", sessionUrl).href,
       1280, 800, "dark", page.context);
     const held = await holder.eval(`new Promise((resolve) => {
@@ -10990,20 +10991,17 @@ if (sessionUrl && part("old-logins")) {
     const blocked = (await startAgain()) && (await keeps());
     await holder.eval("window.__held?.close()");
     await holder.close();
-    ok("old-logins: a store that another tab still uses stays noted, for the start after",
+    ok("old-logins: the next start deletes its databases; one that another tab still uses stays noted, for the start after",
       held && !!blocked && blocked.running === "C" && blocked.aside === "B" && blocked.noted === "A" &&
-        blocked.stores.endsWith("B,C"),
+        blocked.stores === "A,B,C" && later.ofA > 1 && blocked.ofA === 1,
       JSON.stringify({ held, ...blocked, dates: undefined }));
 
     const again = (await startAgain()) && (await keeps());
     const reads = (await openRoom(first)) && (await say(second, 2)) && (await page.waitText(first, 5000));
-    ok("old-logins: the next start deletes its databases, and no others: the session runs on and reads its encrypted messages",
+    ok("old-logins: then nothing of it is left, and nothing else is gone: the session runs on and reads its encrypted messages",
       !!again && again.running === "C" && again.aside === "B" && again.noted === "" && again.stores === "B,C" &&
-        again.others === 0 && reads,
+        again.ofA === 0 && again.others === 0 && reads,
       JSON.stringify({ ...again, dates: undefined, reads }));
-    // Of the older one nothing at all is left, not only its keys.
-    const leftOfA = await page.eval(`indexedDB.databases().then((l) => l.filter((d) => d.name.includes(${JSON.stringify(logins[0]?.store ?? "?")})).length)`);
-    ok("old-logins: no database of the older login is left", leftOfA === 0, `${leftOfA} left`);
     await page.screenshot("old-logins.png");
 
     // The logout still takes the newest one with it, and says so.
@@ -11011,15 +11009,25 @@ if (sessionUrl && part("old-logins")) {
     await page.waitText("Command palette");
     await page.type("log out");
     await sleep(300);
+    // The first Enter opens the settings there, the second asks.
     await page.key("Enter", "Enter", 13);
-    const asks = await page.waitText("Logging out also deletes", 10000);
-    const asked = (await page.text()).replace(/[^A-Za-z0-9.,]+/g, " ");
+    await page.waitText("╭ Settings", 10000);
+    await page.key("Enter", "Enter", 13);
+    // The settings' own words, without what is beside them, on one line.
+    const words = (text) => {
+      const lines = text.split("\n");
+      const left = lines.find((line) => line.includes("╭ Settings"))?.indexOf("╭ Settings") ?? 0;
+      const right = lines.find((line) => line.includes("╭ Settings"))?.indexOf("╮", left) ?? 0;
+      return lines.map((line) => line.slice(left + 1, right)).join(" ").replace(/\s+/g, " ");
+    };
+    const asks = await page.waitFor((t) => words(t).includes("Enter again logs out"), "the logout's question", 10000);
+    const counts = words(await page.text()).match(/Logging out also deletes the .*? login/)?.[0] ?? "";
     await page.key("Enter", "Enter", 13);
     const out = await page.waitText("Log in to Matrix", 60000);
     const none = await waitKeeps((now) => now.stores === "" && now.noted === "");
     ok("old-logins: a logout deletes the newest one too, and its confirmation counts that one alone",
-      asks && !/deletes the \d+ stores/.test(asked) && out && none.running === "?" && none.aside === "" && none.stores === "" && none.noted === "",
-      JSON.stringify({ asks, out, ...none, dates: undefined }));
+      asks && counts === "Logging out also deletes the store kept here from an earlier login" && out && none.running === "?" && none.aside === "" && none.stores === "" && none.noted === "",
+      JSON.stringify({ asks, counts, out, ...none, dates: undefined }));
   } finally {
     await page.close().catch(() => {});
     if (setup && roomId) {
