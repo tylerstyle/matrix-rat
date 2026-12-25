@@ -67,6 +67,9 @@ const STORED_PACING: Duration = Duration::from_millis(25);
 /// [`Marks`] counts it as in. On the dev server it took 7 s after a run of 9 000 events.
 const SETTLE: Duration = Duration::from_secs(30);
 
+/// How often it is looked whether the SDK has indexed the stored events.
+const INDEXED_LOOK: Duration = Duration::from_millis(20);
+
 /// How often a batch that is loading is looked at again, for a panic another task took
 /// (as in `paging::backwards`).
 const LOOK_AGAIN: Duration = Duration::from_secs(1);
@@ -683,21 +686,46 @@ impl Marks {
     }
 }
 
-/// Whether a run starts with the SDK's sweep, and how. The first run of a profile does,
-/// paced as the design has it: the last week of every room first, a second between rooms.
-/// Once one has gone through, the sweep has nothing left to fetch: it never gets past what
-/// is stored (see [`deepen`]), and our walk reads that too, filling what the store lacks,
-/// in the same order. It would only cost a second per room and week, for nothing. Its
-/// index of the stored events is still needed when it is due (`reindexed-v1` gone, say
-/// after [`Marks::catch_up_on_leftovers`]), the one way to it in 0.20; then without the
-/// pacing, since it mostly reads the store.
-fn plan(went_through_before: bool, index_due: bool) -> Option<SearchBackfillStrategy> {
+/// How much of the SDK's sweep a run starts with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sweep {
+    /// All of it, paced as the design has it: the last week of every room first, a second
+    /// between rooms.
+    Whole,
+    /// The index of the stored events, which comes before it and which there is no other way
+    /// to (0.21): see [`index_stored`].
+    Index,
+}
+
+/// Whether a run starts with the SDK's sweep, and with how much of it. The first run of a
+/// profile does. Once one has gone through, the sweep has nothing of its own left to do: our
+/// walk reads what is stored and fills what the store lacks, in the same order. Its index of
+/// the stored events is still needed when it is due (`reindexed-v1` gone, say after
+/// [`Marks::catch_up_on_leftovers`]).
+fn plan(went_through_before: bool, index_due: bool) -> Option<Sweep> {
     if !went_through_before {
-        Some(SearchBackfillStrategy::Foreground)
+        Some(Sweep::Whole)
     } else if index_due {
-        Some(SearchBackfillStrategy::Background)
+        Some(Sweep::Index)
     } else {
         None
+    }
+}
+
+/// Has the SDK index the stored events, and stops its sweep there. Since 0.21 the sweep takes
+/// up to 10 batches a room and week from the server on top of what is stored, so each one went
+/// on past [`MAX_BATCHES`] in a very busy room. The SDK says that the index is done with its
+/// mark; where there is none (a client without a folder for it) the sweep goes through.
+/// Paced, so that of all rooms only the first one is asked for before the mark is seen.
+async fn index_stored(cache: &EventCache, marks: &Marks) {
+    let indexed = async {
+        while !marks.has(REINDEXED).await {
+            rt::sleep(INDEXED_LOOK).await;
+        }
+    };
+    tokio::select! {
+        () = cache.run_search_backfill(SearchBackfillStrategy::Foreground) => {}
+        () = indexed => {}
     }
 }
 
@@ -737,9 +765,16 @@ async fn run(client: Client, how: How, mut marks: Marks, mut ended: EndReport) {
     });
     let started = crate::time::Instant::now();
     let work = async {
-        if let Some(strategy) = sweep {
+        if sweep.is_some() {
             marks.fetching().await;
-            cache.run_search_backfill(strategy).await;
+        }
+        match sweep {
+            Some(Sweep::Whole) => {
+                let paced = SearchBackfillStrategy::Foreground;
+                cache.run_search_backfill(paced).await;
+            }
+            Some(Sweep::Index) => index_stored(cache, &marks).await,
+            None => {}
         }
         deepen(&client, cache, &mut marks).await
     };
@@ -768,13 +803,9 @@ async fn run(client: Client, how: How, mut marks: Marks, mut ended: EndReport) {
 
 /// Takes every room the rest of the way back, one room at a time.
 ///
-/// The SDK's sweep does not get there in a room with more than about 300 events (seen on
-/// the dev homeserver with 0.20.0, see docs/DESIGN-1.1.md): each week's request starts
-/// from the room's newest events again, since the room shrinks back to its last chunk
-/// in memory once nobody holds it, and reads back what is stored before it asks the
-/// server. Its cap of 10 batches a room and week counts those, so once 10 are stored the
-/// request ends there, every week and every start after. (The SDK's own test of it holds
-/// the room, which hides this.)
+/// The SDK's sweep takes at most 10 batches a room and week from the server, so a room that
+/// was busy for a while and then quiet is left short of 13 weeks. (Up to 0.20 it counted
+/// those read back from the store too, and ended after about 300 events: docs/DESIGN-1.1.md.)
 ///
 /// Here each room is held while it is walked, so every batch goes on from the last: back
 /// to 13 weeks, the room's start, or [`MAX_BATCHES`]. One room at a time, so at most one
@@ -850,18 +881,21 @@ async fn walk(cache: &EventCache, room_id: &RoomId, oldest: u64, marks: &mut Mar
     };
     // Held while it is walked: the room keeps what was loaded in memory. What it hears
     // tells a batch from the server from one read back from the store.
-    let Ok((_events, mut held)) = room.subscribe().await else {
+    let Ok((loaded, mut held)) = room.subscribe().await else {
         return Walked::Failed;
     };
+    // What the room has loaded already counts towards the limit, as the walk goes on from
+    // there: a room that is open, or one the SDK's sweep began to read.
+    let loaded = loaded.len() / usize::from(BATCH);
     let mut walked = Walked::Stored;
     let pagination = room.pagination();
     let mut rest = Duration::ZERO;
-    for n in 0..MAX_BATCHES {
+    for n in loaded..MAX_BATCHES {
         // It rests half as long as the last batch took: next to nothing after one read
         // back from the store, more after a slow server. The server, the app's own
         // requests (ours does not go through the SDK's queue) and the search index, which
         // takes what is fetched one batch at a time, get a share of the time.
-        if n > 0 {
+        if n > loaded {
             rt::sleep(rest).await;
         }
         let started = crate::time::Instant::now();
@@ -1086,11 +1120,10 @@ mod tests {
 
     #[test]
     fn a_later_start_leaves_the_sdk_sweep_out_unless_the_index_is_due() {
-        let shown = |plan: Option<SearchBackfillStrategy>| format!("{plan:?}");
-        assert_eq!(shown(plan(false, false)), "Some(Foreground)");
-        assert_eq!(shown(plan(false, true)), "Some(Foreground)");
-        assert_eq!(shown(plan(true, true)), "Some(Background)");
-        assert_eq!(shown(plan(true, false)), "None");
+        assert_eq!(plan(false, false), Some(Sweep::Whole));
+        assert_eq!(plan(false, true), Some(Sweep::Whole));
+        assert_eq!(plan(true, true), Some(Sweep::Index));
+        assert_eq!(plan(true, false), None);
     }
 
     /// Against the fake homeserver, with a client built as the app builds it.
@@ -1100,9 +1133,12 @@ mod tests {
 
         use matrix_sdk::Client;
         use matrix_sdk::config::SyncSettings;
+        use matrix_sdk::ruma::RoomId;
         use serde_json::{Value, json};
 
-        use super::super::{DONE, HistoryRun, INDEXING, REINDEXED, Report, SearchHistory};
+        use super::super::{
+            BATCH, DONE, HistoryRun, INDEXING, MAX_BATCHES, REINDEXED, Report, SearchHistory,
+        };
         use crate::matrix::spaces::fake::{self, Reply};
         use crate::matrix::{MatrixEvent, SecretStoreMode, WorkerOptions};
 
@@ -1416,6 +1452,95 @@ mod tests {
             // One request a day back: day 91 is the first that is 13 weeks old.
             let asked = asked_for_messages(&server);
             assert!((88..=92).contains(&asked), "{asked} requests");
+        }
+
+        /// A very busy room is fetched as far as our limit and no further, also at a later
+        /// start that has the SDK index the stored events again: its sweep would fetch up to
+        /// 130 batches more each time.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn indexing_again_fetches_no_further_back_in_a_very_busy_room() {
+            let only = rooms(vec![message("$own", fake::ME)], vec![]);
+            let server = fake::Server::answering(only, very_busy()).await;
+            let (root, paths) = super::server::profile("history-again");
+            let dir = paths.search_dir();
+            let mut asked = Vec::new();
+            for _ in 0..2 {
+                let client = on_disk(&server, &paths).await;
+                let (events, mut shown) = crate::matrix::matrix_event_channel();
+                let mut history =
+                    SearchHistory::new(client.clone(), events, true, Some(dir.clone()));
+                history.settle = Duration::ZERO;
+                history.caught_up();
+                until(&mut history, &mut shown, |run| {
+                    matches!(run, HistoryRun::Done { .. })
+                })
+                .await;
+                until_present(&dir, DONE).await;
+                assert!(dir.join(REINDEXED).exists());
+                until_gone(&dir, INDEXING).await;
+                asked.push(asked_for_messages(&server));
+                drop(history);
+                drop(client);
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                // As after a session that ended before the index had settled.
+                std::fs::write(dir.join(INDEXING), b"").unwrap();
+            }
+            assert!((125..=135).contains(&asked[0]), "{asked:?}");
+            // A batch can still be on its way when the sweep is stopped.
+            assert!(asked[1] <= asked[0] + 1, "{asked:?}");
+            let _ = std::fs::remove_dir_all(root);
+        }
+
+        /// `/messages` of a room that never ends: 30 messages a batch, each a minute older
+        /// than the one before.
+        fn very_busy() -> fake::Answer {
+            let next = AtomicU64::new(1);
+            Box::new(move |request| {
+                if !request.path.ends_with("/messages") {
+                    return None;
+                }
+                let batch = next.fetch_add(1, Ordering::Relaxed);
+                let ts = now_ms() - batch * 60_000;
+                let chunk: Vec<Value> = (0..30)
+                    .map(|i| {
+                        let mut event = message(&format!("$b{batch}e{i}"), SOMEONE);
+                        event["origin_server_ts"] = json!(ts - i);
+                        event
+                    })
+                    .collect();
+                let body = json!({
+                    "chunk": chunk, "start": format!("t{batch}"), "end": format!("t{}", batch + 1),
+                });
+                Some(Reply::Json(body.to_string()))
+            })
+        }
+
+        /// What a room has loaded already (it is open, and somebody read back in it) counts
+        /// towards the limit: the walk goes on from there.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn what_a_room_has_loaded_already_counts_towards_the_limit() {
+            let only = rooms(vec![message("$own", fake::ME)], vec![]);
+            let server = fake::Server::answering(only, very_busy()).await;
+            let client = signed_in(&server, app_options(true)).await;
+            let cache = crate::matrix::cache::of(&client).unwrap();
+            let room_id = <&RoomId>::try_from(ROOM).unwrap();
+            let (room, _handles) = cache.room(room_id).await.unwrap();
+            let _open = room.subscribe().await.unwrap();
+            for _ in 0..20 {
+                room.pagination().run_backwards_once(BATCH).await.unwrap();
+            }
+            assert_eq!(asked_for_messages(&server), 20);
+
+            let (root, dir) = marked("history-open", &[DONE, REINDEXED]);
+            let (events, mut shown) = crate::matrix::matrix_event_channel();
+            let mut history = SearchHistory::new(client.clone(), events, true, Some(dir));
+            history.caught_up();
+            until(&mut history, &mut shown, |run| {
+                matches!(run, HistoryRun::Done { .. })
+            })
+            .await;
+            assert_eq!(asked_for_messages(&server), MAX_BATCHES);
+            let _ = std::fs::remove_dir_all(root);
         }
 
         /// How many messages of the room a search of the index finds.
@@ -2769,7 +2894,7 @@ mod tests {
             shut_down(handle, events).await;
 
             // 4. A start after a session that ended before the index settled: the SDK
-            //    indexes the stored events again, then its sweep without pacing.
+            //    indexes the stored events again, and its sweep is stopped there.
             std::fs::write(&mark, b"").unwrap();
             let before = relay.tally();
             let (handle, mut events) = spawn_app(paths, true);
