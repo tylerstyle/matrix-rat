@@ -729,7 +729,7 @@ struct JpegComponent {
 }
 
 /// What a JPEG says before its first scan's data, as far as it decides what decoding takes.
-struct JpegFrame {
+struct JpegFrame<'a> {
     /// The marker of the frame header, `0xC0` to `0xC3`.
     process: u8,
     /// (width, height), as stored.
@@ -738,18 +738,21 @@ struct JpegFrame {
     components: Vec<JpegComponent>,
     /// How many components the first scan has.
     first_scan: usize,
+    /// The file from the first scan's marker on.
+    scans: &'a [u8],
 }
 
-impl JpegFrame {
+impl<'a> JpegFrame<'a> {
     /// Of `bytes`, whose decoder says that they are `width` by `height`. `None` unless
     /// every segment up to the first scan follows right on the one before, is of a kind an
     /// ordinary JPEG has there, and there is one frame header, a valid one of that size.
     /// Decoders pass over anything else each in their own way, and could end up at another
     /// frame than this; the size can also come from a segment of its own (`DNL`).
-    fn read(bytes: &[u8], width: u32, height: u32) -> Option<Self> {
+    fn read(bytes: &'a [u8], width: u32, height: u32) -> Option<Self> {
         let mut rest = bytes.strip_prefix(&[0xFF, 0xD8])?;
         let mut frame: Option<Self> = None;
         loop {
+            let from = rest;
             rest = rest.strip_prefix(&[0xFF])?;
             // Any number of fill bytes may stand before a marker.
             while let Some(after) = rest.strip_prefix(&[0xFF]) {
@@ -764,6 +767,7 @@ impl JpegFrame {
                 0xDA => {
                     let mut frame = frame.filter(|frame| frame.size == (width, height))?;
                     frame.first_scan = usize::from(*segment.first()?);
+                    frame.scans = from;
                     return Some(frame);
                 }
                 // Tables, the restart interval, `APPn` and comments.
@@ -800,6 +804,7 @@ impl JpegFrame {
             ),
             components,
             first_scan: 0,
+            scans: &[],
         })
     }
 
@@ -852,58 +857,64 @@ fn jpeg_kept_bytes(bytes: &[u8], width: u32, height: u32) -> u64 {
 }
 
 /// The most blocks that all scans of a JPEG together may go over. A decoder goes over all
-/// blocks of a scan even if the file has hardly any data for them, and a hundred scans of a
-/// picture of 67 megapixels took it 16 seconds, with no look at the time in between. The
-/// usual ten scans of a progressive photo go over less than ten million blocks at the
+/// blocks of a scan even if the file has hardly any data for them: a hundred scans of a
+/// picture of 67 megapixels took it up to a minute, with no look at the time in between.
+/// The usual ten scans of a progressive photo go over less than ten million blocks at the
 /// largest size that is decoded.
 const MAX_JPEG_BLOCKS: u64 = 32 * 1024 * 1024;
 
+/// The ids of the components of every scan that a decoder could find in `bytes`: all that
+/// has the marker and the length of a scan's header, wherever it stands. The two decoders
+/// go from one segment to the next in different ways, and a file made for it can have one
+/// of them find scans where the other, or a walk of our own, passes over them.
+fn jpeg_scans(bytes: &[u8]) -> impl Iterator<Item = impl Iterator<Item = u8>> {
+    let markers = bytes.windows(2).enumerate();
+    let markers = markers.filter(|(_, marker)| *marker == [0xFF, 0xDA]);
+    markers.filter_map(|(at, _)| {
+        // The length, the number of components, then an id and a byte for each.
+        let (&[high, low, count], components) = bytes.get(at + 2..)?.split_first_chunk()?;
+        let length = u16::from_be_bytes([high, low]);
+        let valid = (1..=4).contains(&count) && length == 6 + 2 * u16::from(count);
+        let components = components.as_chunks::<2>().0.iter();
+        valid.then(|| components.take(usize::from(count)).map(|&[id, _]| id))
+    })
+}
+
 /// Refuses a JPEG whose scans are too much work: more than [`MAX_JPEG_BLOCKS`] in all, or a
 /// baseline one that has more scans than components before each component had one, where
-/// one is enough. (Scans after that are not decoded; files with such exist.)
+/// one is enough. (Files with a scan or two after that exist.)
 fn check_jpeg_scans(bytes: &[u8], width: u32, height: u32) -> image::ImageResult<()> {
-    let frame = JpegFrame::read(bytes, width, height);
-    let baseline = frame.as_ref().is_some_and(|frame| frame.process != 0xC2);
+    let Some(frame) = JpegFrame::read(bytes, width, height) else {
+        let scans = jpeg_scans(bytes).count() as u64;
+        let work = jpeg_most_blocks((width, height)).saturating_mul(scans);
+        return if work > MAX_JPEG_BLOCKS {
+            Err(too_much_for_memory())
+        } else {
+            Ok(())
+        };
+    };
     // The id and the blocks of each component, and whether it had a scan.
-    let mut components = Vec::new();
-    if let Some(frame) = &frame {
-        let ids = frame.components.iter().map(|component| component.id);
-        components.extend(
-            ids.zip(frame.blocks())
-                .map(|(id, blocks)| (id, blocks, false)),
-        );
-    }
-    let mut scans = 0usize;
+    let ids = frame.components.iter().map(|component| component.id);
+    let mut components: Vec<_> = ids
+        .zip(frame.blocks())
+        .map(|(id, blocks)| (id, blocks, false))
+        .collect();
     let mut work = 0u64;
-    let mut damaged = false;
-    // A segment that is cut off ends the walk: the decoder comes no further either.
-    let _ = walk_jpeg_scans(bytes, |scan| {
-        scans += 1;
-        if frame.is_none() {
-            work = work.saturating_add(jpeg_most_blocks((width, height)));
-            return work <= MAX_JPEG_BLOCKS;
+    for (before, scan) in jpeg_scans(frame.scans).enumerate() {
+        let whole = components.iter().all(|&(.., seen)| seen);
+        if frame.process != 0xC2 && !whole && before >= components.len() {
+            return Err(damaged_jpeg("scans that repeat"));
         }
-        // The number of components, then an id and a byte for its tables for each.
-        let count = scan.first().copied().map_or(0, usize::from);
-        let ids = scan.get(1..).unwrap_or_default().as_chunks::<2>().0;
-        for &[id, _] in ids.iter().take(count) {
-            // Of two components with one id the decoder takes the first.
+        for id in scan {
+            // Of two components with one id the decoders take the first.
             if let Some((_, blocks, seen)) = components.iter_mut().find(|(one, ..)| *one == id) {
                 work = work.saturating_add(*blocks);
                 *seen = true;
             }
         }
-        damaged = baseline && scans > components.len();
-        let done = baseline && components.iter().all(|&(.., seen)| seen);
-        !damaged && !done && work <= MAX_JPEG_BLOCKS
-    });
-    if damaged {
-        return Err(image::ImageError::Decoding(
-            image::error::DecodingError::new(ImageFormat::Jpeg.into(), "scans that repeat"),
-        ));
-    }
-    if work > MAX_JPEG_BLOCKS {
-        return Err(too_much_for_memory());
+        if work > MAX_JPEG_BLOCKS {
+            return Err(too_much_for_memory());
+        }
     }
     Ok(())
 }
@@ -922,9 +933,7 @@ pub(crate) fn decode_pixels(
         let (width, height) = decoder.dimensions();
         // Its height comes only after the first scan, if at all: what it takes cannot be told.
         if width == 0 || height == 0 {
-            return Err(image::ImageError::Decoding(
-                image::error::DecodingError::new(ImageFormat::Jpeg.into(), "no size"),
-            ));
+            return Err(damaged_jpeg("no size"));
         }
         if jpeg_kept_bytes(bytes, width, height) > max_alloc {
             return Err(too_much_for_memory());
@@ -936,6 +945,14 @@ pub(crate) fn decode_pixels(
         reason = "the one place: what its decoder takes is checked above"
     )]
     DynamicImage::from_decoder(decoder)
+}
+
+/// The `image` crate's own error for a JPEG that no decoder needs to see.
+fn damaged_jpeg(why: &'static str) -> image::ImageError {
+    image::ImageError::Decoding(image::error::DecodingError::new(
+        ImageFormat::Jpeg.into(),
+        why,
+    ))
 }
 
 /// The `image` crate's own error for a picture that is over a limit.
@@ -953,29 +970,20 @@ const MAX_JPEG_SCANS: usize = 100;
 #[cfg(any(not(target_family = "wasm"), test, feature = "bench-pictures"))]
 const TIMED_OUT_REASON: &str = "took too long to load";
 
-/// How many bytes the scans of a JPEG have, `Ok(None)` for one with more than `max_scans`,
-/// or `Err(())` for a missing SOI or truncated/invalid segment length.
+/// Walks JPEG marker segments and skips entropy-coded scan bytes (stuffed `0xFF 0x00`
+/// and restart markers `RST0..=RST7`), stopping as soon as more than `max_scans` SOS
+/// markers are seen. Returns `Ok(None)` above the limit, how many bytes the scans have
+/// within it, or `Err(())` for a missing SOI or truncated/invalid segment length.
 #[cfg(any(not(target_family = "wasm"), test, feature = "bench-pictures"))]
 fn jpeg_scan_bytes(bytes: &[u8], max_scans: usize) -> Result<Option<usize>, ()> {
-    let mut scans = 0usize;
-    walk_jpeg_scans(bytes, |_| {
-        scans = scans.saturating_add(1);
-        scans <= max_scans
-    })
-}
-
-/// Walks JPEG marker segments and skips entropy-coded scan bytes (stuffed `0xFF 0x00`
-/// and restart markers `RST0..=RST7`). `scan` gets each Start of Scan segment, after its
-/// length, and says whether to go on. Returns `Ok(None)` if it did not, else how many bytes
-/// the scans have, or `Err(())` for a missing SOI or truncated/invalid segment length.
-fn walk_jpeg_scans(bytes: &[u8], mut scan: impl FnMut(&[u8]) -> bool) -> Result<Option<usize>, ()> {
     if bytes.get(..2) != Some(&[0xFF, 0xD8][..]) {
         return Err(());
     }
     let mut pos = 2usize;
+    let mut scans = 0usize;
     let mut coded = 0usize;
     // Where the scan begins that `pos` is in.
-    let mut data: Option<usize> = None;
+    let mut scan: Option<usize> = None;
     while pos < bytes.len() {
         let Some(rest) = bytes.get(pos..) else {
             break;
@@ -992,12 +1000,12 @@ fn walk_jpeg_scans(bytes: &[u8], mut scan: impl FnMut(&[u8]) -> bool) -> Result<
             break;
         };
         pos = pos.saturating_add(1);
-        if let Some(start) = data {
+        if let Some(start) = scan {
             if marker == 0x00 || (0xD0..=0xD7).contains(&marker) {
                 continue;
             }
             coded = coded.saturating_add(before.saturating_sub(start));
-            data = None;
+            scan = None;
             if marker == 0x01 {
                 continue;
             }
@@ -1023,17 +1031,17 @@ fn walk_jpeg_scans(bytes: &[u8], mut scan: impl FnMut(&[u8]) -> bool) -> Result<
         if next > bytes.len() {
             return Err(());
         }
-        let segment = bytes.get(pos.saturating_add(2)..next).unwrap_or_default();
         pos = next;
         if marker == 0xDA {
-            if !scan(segment) {
+            scans = scans.saturating_add(1);
+            if scans > max_scans {
                 return Ok(None);
             }
-            data = Some(pos);
+            scan = Some(pos);
         }
     }
     // A file that was cut off ends within one.
-    let cut = data.map_or(0, |start| bytes.len().saturating_sub(start));
+    let cut = scan.map_or(0, |start| bytes.len().saturating_sub(start));
     Ok(Some(coded.saturating_add(cut)))
 }
 
@@ -3107,6 +3115,24 @@ mod tests {
         let jpeg = made_up_jpeg(0xC2, (8192, 8192), halved, usual, 1);
         assert!(check_jpeg_scans(&jpeg, 8192, 8192).is_ok());
         assert!(jpeg_kept_bytes(&jpeg, 8192, 8192) < MAX_DECODE_ALLOC);
+        // Also in a baseline one that has all components in its first scan: `jpeg-decoder`
+        // goes on with those after it.
+        let after = [&[1, 2, 3][..]; 11];
+        let jpeg = made_up_jpeg(0xC0, (8192, 8192), FLAT, &after, 8192 * 8192 / 64 * 6 / 8);
+        assert_eq!(refused(&jpeg), "too large to show");
+        assert!(check_jpeg_scans(&jpeg, 8192, 8192).is_err());
+        let jpeg = made_up_jpeg(0xC0, (8192, 8192), FLAT, &after[..10], 8);
+        assert!(check_jpeg_scans(&jpeg, 8192, 8192).is_ok());
+        // A second start marker, which the decoders pass over by a length that follows it. A
+        // walk that does not take it for one meets a segment that hides all the scans.
+        let mut hidden = made_up_jpeg(0xC2, (8192, 8192), halved, &hundred, 1);
+        let first = hidden.windows(2).position(|two| two == [0xFF, 0xDA]);
+        // After its marker, its header of three components and its byte of data.
+        let after = first.unwrap() + 2 + 12 + 1;
+        let start = [0xFF, 0xD8, 0, 6, 0xFF, 0xE0, 0xFF, 0xFF];
+        hidden.splice(after..after, start);
+        assert_eq!(jpeg_scan_bytes(&hidden, MAX_JPEG_SCANS), Err(()));
+        assert_eq!(refused(&hidden), "too large to show");
         // An odd header hides nothing.
         let mut odd = made_up_jpeg(0xC0, (4096, 4096), FLAT, &[&[1][..]; 40], 8);
         odd.splice(2..2, [0]);
