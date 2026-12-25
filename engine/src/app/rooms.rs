@@ -4035,13 +4035,7 @@ impl App {
             Some(SettingSubview::Addresses { .. }) => match slot {
                 1 => self.create_local_alias(),
                 2 => self.publish_input_alt_alias(),
-                // The main address is the first of the list: the one that was shown goes, and
-                // not one that has just taken its place.
-                3 => {
-                    if self.row_click_counts(Some(0)) {
-                        self.clear_main_alias();
-                    }
-                }
+                3 => self.clear_main_alias(),
                 _ => {}
             },
             Some(SettingSubview::Permissions { .. }) => match slot {
@@ -4511,6 +4505,11 @@ impl App {
     }
 
     fn clear_main_alias(&mut self) {
+        // The main address is the first of the list: the one that was shown goes, and not one
+        // that has just taken its place.
+        if !self.row_click_counts(Some(0)) {
+            return;
+        }
         let Some(Modal::RoomInfo(info)) = &self.modal else {
             return;
         };

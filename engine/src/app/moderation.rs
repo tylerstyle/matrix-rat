@@ -407,9 +407,7 @@ impl App {
                 }
             }
             (KeyCode::Delete, KeyModifiers::NONE) | (KeyCode::Char('u'), KeyModifiers::NONE) => {
-                if self.row_key_counts() {
-                    self.unpin_pinned(None);
-                }
+                self.unpin_pinned(None)
             }
             _ => {}
         }
@@ -442,14 +440,19 @@ impl App {
     }
 
     pub(super) fn unpin_pinned_at(&mut self, index: usize) {
-        if self.row_click_counts(Some(index)) {
-            self.unpin_pinned(Some(index));
-        }
+        self.unpin_pinned(Some(index));
     }
 
-    /// Unpins the message at `index` of the list, or the highlighted one. The highlight stays
-    /// where it is.
+    /// Unpins the message at `index` of the list, which was clicked, or the highlighted one.
+    /// The highlight stays where it is.
     fn unpin_pinned(&mut self, index: Option<usize>) {
+        let counts = match index {
+            Some(_) => self.row_click_counts(index),
+            None => self.row_key_counts(),
+        };
+        if !counts {
+            return;
+        }
         let is_demo = self.is_demo();
         let worker_live = self.worker_live();
         let Some(Modal::Pinned(popup)) = &mut self.modal else {
