@@ -865,6 +865,23 @@ mod tests {
         assert!(app.complete.active.is_none());
     }
 
+    /// The suggestions were for what was in the composer before: a file is to be attached now,
+    /// and Enter must not write one of them into that command.
+    #[test]
+    fn suggestions_go_with_the_text_that_was_put_aside_for_a_file() {
+        let (mut app, _terminal, _commands) = connected();
+        type_text(&mut app, "/me");
+        assert!(app.complete.active.is_some());
+        app.on_event(InputEvent::Key(KeyEvent::new(
+            KeyCode::Char('a'),
+            KeyModifiers::ALT,
+        )));
+        assert_eq!(app.composer.text(), "/upload ");
+        assert!(app.complete.active.is_none());
+        app.on_event(key(KeyCode::Enter));
+        assert!(!app.composer.text().contains("/me "));
+    }
+
     /// Someone a line is about who wrote nothing loaded (banned, say) is named with
     /// the ID where a member of the room goes by the same name, whether the members
     /// come before the messages or after them.

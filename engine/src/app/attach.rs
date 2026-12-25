@@ -754,6 +754,8 @@ impl App {
             self.attach.stash.insert(scope, draft);
         }
         self.composer.set_text("/upload ");
+        // Suggestions for what was put aside are not for this.
+        self.complete.close_popup();
     }
 
     /// The draft that was put aside for an `/upload` command comes back.
