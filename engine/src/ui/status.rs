@@ -1581,6 +1581,19 @@ fn browser_phone_items(app: &App) -> Vec<ActivityItem> {
             hit: Some(HitId::StatusUpload),
         });
     }
+    let reading_files = app.reading_files();
+    if reading_files > 0 {
+        let long = if reading_files == 1 {
+            "Reading file…".to_owned()
+        } else {
+            format!("Reading {reading_files} files…")
+        };
+        items.push(ActivityItem {
+            long: vec![(long, Role::Banner)],
+            short: vec![("Reading…".to_owned(), Role::Banner)],
+            hit: None,
+        });
+    }
     let (mentions, _) = app.mentions_elsewhere();
     if mentions > 0 {
         let label = format!("@{mentions}");
@@ -1705,6 +1718,19 @@ fn browser_monitor_items(app: &App) -> Vec<ActivityItem> {
             long: vec![(label.clone(), Role::Banner)],
             short: vec![(label, Role::Banner)],
             hit: Some(HitId::StatusUpload),
+        });
+    }
+    let reading_files = app.reading_files();
+    if reading_files > 0 {
+        let long = if reading_files == 1 {
+            "Reading file…".to_owned()
+        } else {
+            format!("Reading {reading_files} files…")
+        };
+        items.push(ActivityItem {
+            long: vec![(long, Role::Banner)],
+            short: vec![("Reading…".to_owned(), Role::Banner)],
+            hit: None,
         });
     }
     let (mentions, rooms) = app.mentions_elsewhere();

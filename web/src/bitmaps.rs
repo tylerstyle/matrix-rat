@@ -914,6 +914,13 @@ mod dom_impl {
         rx
     }
 
+    pub(crate) async fn await_image_bitmap_opt(
+        promise: js_sys::Promise,
+        limit: Duration,
+    ) -> Option<ImageBitmap> {
+        await_image_bitmap(promise, limit).await.ok()
+    }
+
     async fn await_image_bitmap(
         promise: js_sys::Promise,
         limit: Duration,
@@ -1301,7 +1308,7 @@ mod dom_impl {
         }
         let deadline =
             matrix_rat_engine::engine::Instant::now() + std::time::Duration::from_secs(10);
-        let encoded = crate::video_poster_dom::canvas_to_bytes(&canvas, "image/png", 0.9, deadline)
+        let encoded = crate::encode_dom::canvas_to_bytes(&canvas, "image/png", 0.9, deadline)
             .await
             .ok_or(AvatarScaleError::RetryLater)?;
         drop(scratch);
@@ -1362,8 +1369,8 @@ mod dom_impl {
 
 #[cfg(target_family = "wasm")]
 pub(crate) use dom_impl::{
-    BitmapStore, decode_bitmap_keeping_blob, decode_blob_bitmap, downscale_avatar_blob, make_blob,
-    resize_supported,
+    BitmapStore, await_image_bitmap_opt, decode_bitmap_keeping_blob, decode_blob_bitmap,
+    downscale_avatar_blob, make_blob, resize_supported,
 };
 
 #[cfg(test)]
