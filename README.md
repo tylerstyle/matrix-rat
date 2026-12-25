@@ -406,13 +406,15 @@ Of files sent together one may turn out not to be sendable when its turn comes: 
 readable, too large. If it is the first, none is sent, and all of them come back with their
 caption. Any other goes back into the composer by itself, with a word on which one and why,
 and the rest is sent (of several, one line counts them and names the first). What you have
-begun there meanwhile stays as it is: new files stay in front, with their caption, and Enter
-sends what you wrote without the file until you could see that it is back.
+begun there meanwhile stays as it is: new files stay in front, with their caption. Until you
+could see that the file is back, Enter sends what you wrote without it, and clearing the
+draft or `Backspace` leaves it there.
 The terminal app reads files from the disk for four sends at a time. What you send beyond
 that (large videos from a slow network share, say) says `◌ waiting` until one of them is
-through, and then goes in the order you sent it, `◌ sending` while it is read. `Del` takes a waiting file
-off, and with the last one its caption comes back. Sixteen sends can wait; one more stays in
-the composer. If the app ends before their turn came, the next start tells you of them.
+through, and then goes in the order you sent it, `◌ sending` while it is read. `Del` takes a
+waiting file off, and with the last one its caption comes back. Sixteen sends can wait; one
+more stays in the composer. If the app ends before their turn came, the next start tells you
+of them.
 Messages still waiting in the
 send queue from an earlier run go out once the app has caught up, without opening their
 room. Others see that you are typing only while you type: not for text that comes back

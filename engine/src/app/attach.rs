@@ -768,17 +768,20 @@ impl App {
     }
 
     /// Forgets the waiting files of the open conversation, and a draft put aside for
-    /// an `/upload` command there. False if there was neither.
+    /// an `/upload` command there. False if there was neither. Files that came back in this
+    /// very moment were not meant, and stay.
     pub(super) fn clear_attachments(&mut self) -> bool {
         let Some(scope) = self.attach_scope() else {
             return false;
         };
         let had_draft = self.attach.stash.remove(&scope).is_some();
-        let had_files = self
-            .attach
-            .pending
-            .remove(&scope)
-            .is_some_and(|waiting| !waiting.is_empty());
+        let mut waiting = self.attach.pending.remove(&scope).unwrap_or_default();
+        let had_files = !waiting.is_empty();
+        let back = self.files_back_unseen().unwrap_or_default();
+        waiting.retain(|file| back.contains(&file.source));
+        if !waiting.is_empty() {
+            self.attach.pending.insert(scope, waiting);
+        }
         if had_files {
             self.fs_queries.pending_send = None;
             self.stop_draft_audio();
@@ -947,13 +950,19 @@ impl App {
         }
         match (code, mods) {
             (KeyCode::Tab, KeyModifiers::NONE) => self.complete_upload_path(),
-            // Backspace in an empty message takes the last file off again.
+            // Backspace in an empty message takes the last file off again, of those that the
+            // user can have seen.
             (KeyCode::Backspace, _) if self.composer.is_empty() => {
-                let last = self.attachments().len().checked_sub(1);
-                last.is_some_and(|last| {
+                let back = self.files_back_unseen().unwrap_or_default();
+                let last = self
+                    .attachments()
+                    .iter()
+                    .rposition(|file| !back.contains(&file.source));
+                let any = !self.attachments().is_empty();
+                if let Some(last) = last {
                     self.remove_attachment(last);
-                    true
-                })
+                }
+                any
             }
             // Esc gives up an `/upload` command and brings the draft back.
             (KeyCode::Esc, KeyModifiers::NONE)
@@ -2939,6 +2948,56 @@ mod tests {
         app.after_a_pause();
         app.on_event(key(KeyCode::Enter));
         assert_eq!(sent(&mut commands).len(), 1);
+    }
+
+    /// Ctrl-C in the moment a file comes back clears what the user has attached and written,
+    /// not the file, which they have not seen yet. The next one takes it, too.
+    #[test]
+    fn clearing_the_draft_leaves_a_file_that_has_just_come_back() {
+        let scratch = Scratch::new("app-refused-clear");
+        let (mut app, _commands) = connected();
+        let send = send_files(&mut app, &scratch, &["1.txt", "2.txt"], "");
+        let new = scratch.file("new.txt", b"new");
+        app.on_event(InputEvent::Paste(new.display().to_string()));
+        type_text(&mut app, "of the new one");
+        told_of(&mut app, send, 1, Some("2.txt does not exist"));
+        assert_eq!(names(&app), ["new.txt", "2.txt"]);
+        app.on_event(InputEvent::Key(KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+        )));
+        assert_eq!(names(&app), ["2.txt"]);
+        assert!(app.composer.is_empty());
+        app.after_a_pause();
+        app.on_event(InputEvent::Key(KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+        )));
+        assert!(names(&app).is_empty());
+    }
+
+    /// Backspace held down to delete a text goes on when that is gone, and takes off files
+    /// from the last one: not one that came back meanwhile.
+    #[test]
+    fn a_held_backspace_does_not_take_off_a_file_that_has_just_come_back() {
+        let scratch = Scratch::new("app-refused-backspace");
+        let (mut app, _commands) = connected();
+        let send = send_files(&mut app, &scratch, &["1.txt", "2.txt"], "");
+        let new = scratch.file("new.txt", b"new");
+        app.on_event(InputEvent::Paste(new.display().to_string()));
+        type_text(&mut app, "ab");
+        app.on_event(key(KeyCode::Backspace));
+        told_of(&mut app, send, 1, Some("2.txt does not exist"));
+        app.on_event(key(KeyCode::Backspace));
+        assert!(app.composer.is_empty());
+        assert_eq!(names(&app), ["new.txt", "2.txt"]);
+        app.on_event(key(KeyCode::Backspace));
+        assert_eq!(names(&app), ["2.txt"]);
+        app.on_event(key(KeyCode::Backspace));
+        assert_eq!(names(&app), ["2.txt"]);
+        app.after_a_pause();
+        app.on_event(key(KeyCode::Backspace));
+        assert!(names(&app).is_empty());
     }
 
     /// The user went on in another room: the file is back where it was sent from, and what
