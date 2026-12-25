@@ -10,11 +10,14 @@
 //! A login that ends in any other way leaves nothing behind: once the server has given
 //! this device its tokens it is logged out again, then its stores are closed and their
 //! folder is deleted. Dropping [`login`] would skip that, so it is told to stop
-//! ([`Stop`]) and waited for.
+//! ([`Stop`]) and waited for. One whose tokens the server says are of another device than
+//! the one asked for ends like that, too, by the same rule as a login by the browser
+//! ([`got_another_device`]).
 
 use std::future::IntoFuture;
 
 use futures::StreamExt;
+use futures::future::{Fuse, FusedFuture, FutureExt};
 use matrix_sdk::authentication::oauth::qrcode::{
     CheckCodeSender, DeviceCodeErrorResponseType, GeneratedQrProgress, LoginFailureReason,
     LoginProgress, QRCodeLoginError, SecureChannelError,
@@ -50,6 +53,8 @@ pub(in crate::matrix) struct Times {
     pub patience: Duration,
     /// The keys: nobody has to do anything for them.
     pub keys: Duration,
+    /// The server's word which device it logged in; without it the login goes on.
+    pub named: Duration,
     /// Logging the device out again, and the same while the app is closing: with the
     /// stores to close after it, within what the app waits for its worker then.
     pub log_out: Duration,
@@ -64,6 +69,7 @@ impl Default for Times {
             request: STEP,
             patience: PATIENCE,
             keys: Duration::from_secs(2 * 60),
+            named: NAMED_MOST,
             log_out: Duration::from_secs(10),
             log_out_closing: LOGOUT_CLOSING,
             rename: Duration::from_secs(5),
@@ -709,9 +715,15 @@ async fn name_device(client: &Client, stop: &mut watch::Receiver<Stop>, budget: 
     tracing::info!(%why, "could not give this device its name");
 }
 
-/// The exchange with the other device, up to the login being complete with all its keys.
-/// Why it ended otherwise, and whether it was being approved then. When this returns, the
-/// SDK's part of it is over.
+/// Whether the server says that it logged in another device than the one asked for.
+async fn is_another_device(client: &Client, most: Duration) -> bool {
+    let named = device_of_a_first_login(client, most).await;
+    got_another_device(client, named.as_ref().map(|device| device.as_str()))
+}
+
+/// The exchange with the other device, up to the login being complete with all its keys and
+/// the server having had its time to say which device it is of. Why it ended otherwise, and
+/// whether it was being approved then. When this returns, the SDK's part of it is over.
 async fn exchange(
     stores: &Stores<'_>,
     mut digits: UnboundedReceiver<u8>,
@@ -732,13 +744,24 @@ async fn exchange(
     // Up to the code these are requests, one after the other; then people.
     let mut limit = Box::pin(rt::sleep(times.request.saturating_mul(3)));
     let mut out_of_time = QrLoginEnd::Unreachable;
+    // Asked as soon as there are tokens, beside the rest: the account's keys need not come
+    // for a device that is not kept.
+    let mut another = Fuse::terminated();
+    let mut over = None;
     loop {
+        // The server's word is waited for however the exchange ended: it takes no keys of
+        // one device with the tokens of another, and that error does not say why.
+        if another.is_terminated()
+            && let Some(over) = over.take()
+        {
+            return over;
+        }
         // In this order: a stop is never overtaken, and each step the exchange makes is
         // seen before it goes on.
         tokio::select! {
             biased;
             () = stopped(stop) => return Err((QrLoginEnd::Cancelled, approving)),
-            ended = &mut exchange => return match ended {
+            ended = &mut exchange, if over.is_none() => over = Some(match ended {
                 Ok(()) => Ok(()),
                 Err(err) => {
                     let end = end_of(&err);
@@ -749,7 +772,12 @@ async fn exchange(
                     );
                     Err((end, approving && end != QrLoginEnd::NotApproved))
                 }
-            },
+            }),
+            is_another = &mut another => {
+                if is_another {
+                    return Err((QrLoginEnd::OtherDevice, false));
+                }
+            }
             Some(news) = progress.next() => match news {
                 LoginProgress::Starting | LoginProgress::Done => {}
                 LoginProgress::EstablishingSecureChannel(GeneratedQrProgress::QrReady(data)) => {
@@ -777,6 +805,7 @@ async fn exchange(
                     limit = Box::pin(rt::sleep(times.keys));
                     out_of_time = QrLoginEnd::Unreachable;
                     tell(QrLoginStep::Keys);
+                    another = Box::pin(is_another_device(&stores.client, times.named)).fuse();
                 }
             },
             Some(typed) = digits.recv() => {
@@ -785,7 +814,7 @@ async fn exchange(
                     let _ = check.send(typed).await;
                 }
             }
-            () = &mut limit => {
+            () = &mut limit, if over.is_none() => {
                 tracing::info!(end = ?out_of_time, "a login by a code was not completed");
                 return Err((out_of_time, approving));
             }

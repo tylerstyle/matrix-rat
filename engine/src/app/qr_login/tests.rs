@@ -378,6 +378,7 @@ fn every_end_has_its_words_and_a_way_on() {
         (QrLoginEnd::Leftover, "store.login"),
         (QrLoginEnd::NoRoomAside, "store.previous.1"),
         (QrLoginEnd::NotSaved, "the disk or the keyring"),
+        (QrLoginEnd::OtherDevice, "Nothing was kept here"),
     ] {
         let (mut app, mut terminal, mut commands, request) = making();
         app.on_matrix(ended(request, end, Left::Nothing));

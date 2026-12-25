@@ -2645,7 +2645,7 @@ async fn run_oauth_login(
             let device = if again {
                 client.whoami().await?.device_id
             } else {
-                device_of_a_first_login(&client).await
+                device_of_a_first_login(&client, NAMED_MOST).await
             };
             if let Some(device) = device {
                 let _ = named.set(device.to_string());
@@ -2660,11 +2660,7 @@ async fn run_oauth_login(
         .await
         .map_err(|err| at.failed(&err, format!("login was refused: {err}")))?;
     let Some(target) = reauth else {
-        let asked = client.device_id();
-        if let (Some(device), Some(asked)) = (named.get(), asked)
-            && device != asked.as_str()
-        {
-            tracing::warn!("a first login got another device than it asked for: not kept");
+        if got_another_device(client, named.get().map(String::as_str)) {
             bail!(NOT_THE_DEVICE)
         }
         return Ok(());
@@ -2687,15 +2683,27 @@ async fn run_oauth_login(
 }
 
 /// The device the server names for the tokens of a first login; `None` where it names none
-/// or does not answer in time ([`NAMED_MOST`]).
-async fn device_of_a_first_login(client: &Client) -> Option<OwnedDeviceId> {
-    let why = match crate::rt::timeout(NAMED_MOST, client.whoami()).await {
+/// or does not answer within `most` ([`NAMED_MOST`]).
+async fn device_of_a_first_login(client: &Client, most: Duration) -> Option<OwnedDeviceId> {
+    let why = match crate::rt::timeout(most, client.whoami()).await {
         Ok(Ok(who)) => return who.device_id,
         Ok(Err(err)) => crate::logsafe::kind(&err),
         Err(_) => crate::logsafe::TIMED_OUT,
     };
     tracing::warn!(%why, "the server does not say which device a first login is of: kept");
     None
+}
+
+/// Whether the device the server `named` for the first login of `client` is another than
+/// the one it asked for, which is the one its keys are made for. Only the server's word
+/// counts: where it names none, the login is taken for the one asked for.
+fn got_another_device(client: &Client, named: Option<&str>) -> bool {
+    let asked = client.device_id().map(|device| device.as_str());
+    let another = named.is_some() && asked.is_some() && named != asked;
+    if another {
+        tracing::warn!("a first login got another device than it asked for: not kept");
+    }
+    another
 }
 
 /// How long the logout of a login by the browser waits for what the SDK asks the server on

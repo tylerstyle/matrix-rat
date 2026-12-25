@@ -235,8 +235,9 @@ You need an existing Matrix account; matrix-rat does not register new ones.
 or to log one out again that failed, it is too late for that, and the login screen says so.
 Closing the app at that moment waits for it as well, a few seconds at most.
 
-A new login that cannot be saved (the disk is full, or the keyring refuses) does not stay on
-your account: matrix-rat logs it out again and says so. Where that could not be done, it names
+A new login that cannot be saved (the disk is full, or the keyring refuses), or that the server
+gave to another device than the one asked for, does not stay on your account: matrix-rat logs it
+out again and says so. Where that could not be done, it names
 the account whose list of devices may still have it, where you can sign it out. An expired
 session that you log in again keeps its device, also when that cannot be saved: signing it out
 would lose its keys. Try again then.
@@ -269,8 +270,9 @@ service (OAuth) that lets a device show such a code before it is logged in; matr
 the server when you choose it and says if it does not. A code works for a few minutes. On
 a server that counts requests (Continuwuity by default takes 30 a minute) have the other
 device ready before you make the code. `Esc` stops it at any step: nothing is left behind,
-and a device the server had let in already is logged out again. Where that could not be
-done, matrix-rat says that a new device may be left, which you can sign out in the list of
+and a device the server had let in already is logged out again. So is one that is not the
+device matrix-rat asked for, even if the other device says that all went well: matrix-rat
+says that nothing was kept. Where a device could not be logged out, matrix-rat says that a new device may be left, which you can sign out in the list of
 sessions on the other device. An earlier login in the same profile stays as it is until
 the new one is complete.
 
