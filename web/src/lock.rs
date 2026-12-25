@@ -47,7 +47,7 @@ use crate::tab_lock::{
     PEER_STORAGE_OWNER, PeerMsg, ReacquireDecision, ResumeAction, StealReaction,
     WORKER_WAIT_LONG_MS, WORKER_WAIT_TIMEOUT_MS, WaitOutcome, WaitResult,
 };
-use crate::{dom, notify_dom, page, service_worker};
+use crate::{dom, notify_dom, page, service_worker, start};
 
 /// Held by the page that runs the session, for its whole life.
 const PAGE: &str = "mr.page";
@@ -518,6 +518,7 @@ impl Here {
             None => {
                 notify_dom::set_ownership_pending(false);
                 dom::show_stopped(message);
+                start::note_ended_well();
                 service_worker::on_stopped();
             }
         }
@@ -1066,6 +1067,7 @@ impl PeerSession {
             None => {
                 notify_dom::set_ownership_pending(false);
                 dom::show_stopped(message);
+                start::note_ended_well();
                 service_worker::on_stopped();
             }
         }

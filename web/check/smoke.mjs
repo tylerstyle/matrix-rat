@@ -20167,6 +20167,52 @@ if (only?.has("crash-note-panic")) {
     await stoppedPage.close().catch(() => {});
   }
 
+  // 4b. A tab whose session went to another one ("Use here") had stopped as it should: a panic
+  //     of a task left over in it writes neither mr.crash_note nor mr.crash_loop, keeps the
+  //     overlay's words, and leaves the other tab alone.
+  const leftTab = await Page.open("crash-note-panic-left", pageUrl, 1280, 800);
+  let takingTab = null;
+  try {
+    await leftTab.waitText("Log in to Matrix", 30000);
+    takingTab = await Page.open("crash-note-panic-taking", pageUrl, 1280, 800, "dark", leftTab.browserContextId);
+    const choice = await takingTab.waitOverlay((o) => o.shown && o.button === "Use here", "Use here", 15000);
+    if (choice?.button === "Use here") await takingTab.clickOverlayButton();
+    const stopped = await leftTab.waitOverlay((o) => o.shown && o.text.includes("this page stopped"), "the tab's stop", 15000);
+    const taken = await takingTab.waitText("Log in to Matrix", 30000);
+    await leftTab.eval("localStorage.removeItem('mr.crash_note'); sessionStorage.removeItem('mr.crash_loop')");
+    const logsBefore = consoleLines.length;
+    const panicked = await leftTab.eval(`(() => {
+      try {
+        window.wasmBindings.test_crash_hook_panic();
+        return "";
+      } catch (err) {
+        return String(err?.name || "Error");
+      }
+    })()`);
+    await sleep(300);
+    const left = await leftTab.eval(`(() => ({
+      note: localStorage.getItem('mr.crash_note'),
+      loop: sessionStorage.getItem('mr.crash_loop'),
+      noteShown: !document.getElementById('overlay-note').hidden,
+      recorded: document.getElementById('overlay').getAttribute('data-crash-recorded'),
+    }))()`);
+    const words = await leftTab.overlay();
+    const lines = consoleLines.slice(logsBefore);
+    const said = lines.filter((l) => /a task left over panicked at web\/src\/start\.rs:\d+$/.test(l)).length;
+    const crashes = lines.filter((l) => l.includes("stopped by a")).length;
+    const other = await takingTab.overlay();
+    ok("crash-note-panic: a panic in a tab that another one had taken over from leaves no crash note, and its words stay",
+      stopped?.shown && taken && panicked === "RuntimeError" &&
+      left.note === null && left.loop === null && !left.noteShown && left.recorded === null &&
+      words.shown && words.text === stopped.text && words.linkText === "Reload" &&
+      said === 1 && crashes === 0 && !other.shown,
+      JSON.stringify({ stopped: !!stopped?.shown, taken, panicked, note: left.note !== null, loop: left.loop !== null,
+        noteShown: left.noteShown, sameWords: words.text === stopped?.text, said, crashes, otherRuns: !other.shown }));
+  } finally {
+    if (takingTab) await takingTab.close().catch(() => {});
+    await leftTab.close().catch(() => {});
+  }
+
   // 5. L4: Real non-panic Wasm `unreachable` trap from a requestAnimationFrame callback
   //    (bypasses Rust's panic hook completely): pure-JS window "error" guard must catch it,
   //    write `where: wasm-oom-or-trap`, and release Web Locks so a second tab starts cleanly!
@@ -23609,6 +23655,7 @@ const expected = (line) =>
     /integrity|SRI/i.test(line)) ||
   (only?.has("crash-note-panic") &&
     (/^\[log\] matrix-rat: stopped by a panic at web\/src\/start\.rs:\d+$/.test(line) ||
+     /^\[log\] matrix-rat: this page had stopped before; a task left over panicked at web\/src\/start\.rs:\d+$/.test(line) ||
      /^\[exception\] Uncaught RuntimeError: unreachable\b/.test(line)));
 if (only) {
   const unknown = [...only].filter((name) => !knownParts.has(name));

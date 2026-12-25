@@ -3280,7 +3280,7 @@ impl Shell {
     /// The app quit (Quit is not offered in the browser; if it comes anyway): the worker
     /// is told to stop, and the page says how to start again.
     fn close(&self) {
-        self.stop("Closed. Reload to start again.");
+        self.end_well("Closed. Reload to start again.", false);
     }
 
     /// Arms the browser session write fence synchronously (`H1` / `M1`) so `token_saver`,
@@ -3305,14 +3305,14 @@ impl Shell {
     /// Another page of matrix-rat took over while this page still held `mr.worker`
     /// (`lock`): flushes draft & tokens cleanly, stops worker, and shows `text`.
     pub(crate) fn lose(&self, text: &str) {
-        self.stop_inner(text, false, true);
+        self.end_well(text, false);
     }
 
     /// Session ownership was already lost (e.g. taken over while frozen, `H1`): arms the
     /// write fence, abandons the worker WITHOUT saving drafts, uploads, or tokens, and
     /// shows `text` with Reload.
     pub(crate) fn abandon(&self, text: &str) {
-        self.stop_inner(text, true, true);
+        self.end_well(text, true);
     }
 
     /// Invoked by the pure-JS trap guard before releasing Web Locks (`M1`): arms the
@@ -3543,12 +3543,21 @@ impl Shell {
         self.stop_inner(text, false, true);
     }
 
-    fn stop_inner(&self, text: &str, abandon: bool, show_overlay: bool) {
+    /// Stops a page that did nothing wrong (taken over or closed): what a task left over
+    /// does from here on is no crash of the page's (`start::note_ended_well`).
+    fn end_well(&self, text: &str, abandon: bool) {
+        if self.stop_inner(text, abandon, true) {
+            crate::start::note_ended_well();
+        }
+    }
+
+    /// Returns whether this call stopped the page: `false` where it had stopped before.
+    fn stop_inner(&self, text: &str, abandon: bool, show_overlay: bool) -> bool {
         if abandon {
             self.arm_write_fence();
         }
         if self.closed.replace(true) {
-            return;
+            return false;
         }
         dom::unregister_crash_stop();
         if show_overlay {
@@ -3643,6 +3652,7 @@ impl Shell {
         }
         // Nothing is sent any more: the update prompt does not wait for it.
         service_worker::on_stopped();
+        true
     }
 
     /// Waits until the worker has ended and let go of the stores.

@@ -179,12 +179,15 @@ pub fn claim_first_panic(flag: &std::sync::atomic::AtomicBool) -> bool {
 /// Decides whether the Rust panic hook should record a new crash note and log line
 /// (symmetric first-note-wins across Rust and JS, Browser N4): returns `false` if either
 /// an earlier JS trap already marked `#overlay[data-crash-recorded="1"]` OR a Rust panic
-/// already claimed `flag`. Safe teardown and Web Lock release always run before this check.
+/// already claimed `flag`, and for a page that had stopped as it should (`ended_well`: the
+/// session went to another tab, or the app was closed), where what panics is a task left
+/// over. Safe teardown and Web Lock release always run before this check.
 pub fn should_record_rust_panic(
     flag: &std::sync::atomic::AtomicBool,
     already_recorded_in_dom: bool,
+    ended_well: bool,
 ) -> bool {
-    if already_recorded_in_dom {
+    if already_recorded_in_dom || ended_well {
         flag.store(true, std::sync::atomic::Ordering::SeqCst);
         return false;
     }
@@ -1039,14 +1042,23 @@ mod tests {
         use std::sync::atomic::AtomicBool;
         // JS trap recorded first -> Rust panic must NOT overwrite note or claim recording.
         let panicked_after_js = AtomicBool::new(false);
-        assert!(!should_record_rust_panic(&panicked_after_js, true));
+        assert!(!should_record_rust_panic(&panicked_after_js, true, false));
         // Even if the DOM attribute is later cleared, the latch stays closed for this run.
-        assert!(!should_record_rust_panic(&panicked_after_js, false));
+        assert!(!should_record_rust_panic(&panicked_after_js, false, false));
 
         // Fresh run with no prior JS trap -> first Rust panic records, second does not.
         let fresh = AtomicBool::new(false);
-        assert!(should_record_rust_panic(&fresh, false));
-        assert!(!should_record_rust_panic(&fresh, false));
+        assert!(should_record_rust_panic(&fresh, false, false));
+        assert!(!should_record_rust_panic(&fresh, false, false));
+    }
+
+    #[test]
+    fn a_panic_after_the_page_has_ended_well_is_not_recorded() {
+        use std::sync::atomic::AtomicBool;
+        let left_over = AtomicBool::new(false);
+        assert!(!should_record_rust_panic(&left_over, false, true));
+        // Nor is what panics after it, in the same page.
+        assert!(!should_record_rust_panic(&left_over, false, false));
     }
 
     #[test]
