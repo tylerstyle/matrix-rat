@@ -1172,6 +1172,25 @@ impl NewPopup {
         self.user_in_view = None;
     }
 
+    /// Takes the people who are `gone` out of those found. The highlight stays with its
+    /// person, not with their row, and goes with them: Enter never means somebody else than
+    /// before. Who is in view stays there too.
+    pub fn drop_people_found(&mut self, gone: impl Fn(&str) -> bool) {
+        let people = &self.user_results;
+        let left_above = |row: usize| {
+            let above = people.iter().take(row);
+            above.filter(|person| !gone(&person.user_id)).count()
+        };
+        let row_now = |row: usize| {
+            let person = people.get(row)?;
+            (!gone(&person.user_id)).then(|| left_above(row))
+        };
+        self.user_selected = self.user_selected.and_then(row_now);
+        self.user_in_view = self.user_in_view.and_then(row_now);
+        self.user_scroll = left_above(self.user_scroll);
+        self.user_results.retain(|person| !gone(&person.user_id));
+    }
+
     /// The wheel and a swipe go through the people found, down with `lines` above 0. What is
     /// highlighted and what is in the field stay as they are, as in Browse.
     pub fn scroll_user_search(&mut self, lines: isize) {

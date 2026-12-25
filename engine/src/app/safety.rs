@@ -259,14 +259,7 @@ impl super::App {
 
     fn prune_ignored_from_user_search(&mut self) {
         if let Some(Modal::New(popup)) = &mut self.modal {
-            popup
-                .user_results
-                .retain(|person| !self.ignored_users.contains(&person.user_id));
-            if let Some(selected) = popup.user_selected
-                && selected >= popup.user_results.len()
-            {
-                popup.user_selected = popup.user_results.len().checked_sub(1);
-            }
+            popup.drop_people_found(|user_id| self.ignored_users.contains(user_id));
         }
     }
 
@@ -1319,6 +1312,146 @@ mod tests {
         answer(&mut app);
         let view = screen(&mut app, &mut high);
         assert!(view.contains("@p0:") && !view.contains('▲'), "{view}");
+    }
+
+    /// `@p0:…` to `@p{count}:…` found for "p", in the window at `stage`.
+    fn with_people_found(
+        stage: Stage,
+        count: usize,
+    ) -> (App, Terminal<TestBackend>, UnboundedReceiver<MatrixCmd>) {
+        let (mut app, terminal, mut commands) = connected();
+        app.perform(Action::Manage(Click::Stage(stage)));
+        type_text(&mut app, "p");
+        app.on_matrix(MatrixEvent::UserSearchResults {
+            generation: app.user_search_gen,
+            results: (0..count)
+                .map(|n| UserMatch {
+                    user_id: format!("@p{n}:example.org"),
+                    display_name: None,
+                    avatar: None,
+                })
+                .collect(),
+            more: false,
+        });
+        drain_cmds(&mut commands);
+        (app, terminal, commands)
+    }
+
+    /// The ways to learn that somebody is ignored: the account's list (another session did
+    /// it), and the answer to what was asked for here.
+    fn ways_to_be_ignored(user_id: &str) -> [MatrixEvent; 2] {
+        [
+            MatrixEvent::IgnoredUsers(vec![user_id.to_owned()]),
+            MatrixEvent::IgnoreResult {
+                user_id: user_id.to_owned(),
+                ignored: true,
+                result: Ok(()),
+            },
+        ]
+    }
+
+    /// Who is highlighted on the screen.
+    fn highlighted_person(view: &str) -> Option<usize> {
+        let row = view.lines().find(|line| line.contains('›'))?;
+        (0..10).find(|n| row.contains(&format!("@p{n}:")))
+    }
+
+    /// Somebody found goes from the list as they are ignored: the highlight stays with its
+    /// person wherever their row is then, and Enter means them.
+    #[test]
+    fn the_highlight_stays_with_its_person_as_somebody_else_found_is_ignored() {
+        for stage in [Stage::Direct, Stage::Invite] {
+            for (gone, way) in [(0, 0), (0, 1), (3, 0), (3, 1)] {
+                let case = format!("{stage:?}, {gone} gone, way {way}");
+                let (mut app, mut terminal, mut commands) = with_people_found(stage, 4);
+                for _ in 0..3 {
+                    app.on_event(key(KeyCode::Down));
+                }
+                let view = screen(&mut app, &mut terminal);
+                assert_eq!(highlighted_person(&view), Some(2), "{case}\n{view}");
+
+                let [list, answer] = ways_to_be_ignored(&format!("@p{gone}:example.org"));
+                app.on_matrix(if way == 0 { list } else { answer });
+                let view = screen(&mut app, &mut terminal);
+                assert!(!view.contains(&format!("@p{gone}:")), "{case}\n{view}");
+                assert_eq!(highlighted_person(&view), Some(2), "{case}\n{view}");
+                app.on_event(key(KeyCode::Enter));
+                match &app.modal {
+                    Some(Modal::UserInfo(popup)) if stage == Stage::Direct => {
+                        assert_eq!(popup.user_id, "@p2:example.org", "{case}");
+                    }
+                    Some(Modal::New(popup)) if stage == Stage::Invite => {
+                        assert_eq!(popup.user.as_str(), "@p2:example.org", "{case}");
+                    }
+                    _ => panic!("{case}: Enter did not pick the highlighted person"),
+                }
+                drain_cmds(&mut commands);
+            }
+        }
+    }
+
+    /// The highlighted person goes from the list as they are ignored: nobody is highlighted
+    /// then, not whoever has their row, and Enter picks nobody.
+    #[test]
+    fn nobody_is_highlighted_after_the_highlighted_person_found_is_ignored() {
+        for stage in [Stage::Direct, Stage::Invite] {
+            for (gone, way) in [(1, 0), (1, 1), (3, 0), (3, 1)] {
+                let case = format!("{stage:?}, {gone} gone, way {way}");
+                let (mut app, mut terminal, mut commands) = with_people_found(stage, 4);
+                for _ in 0..=gone {
+                    app.on_event(key(KeyCode::Down));
+                }
+                let view = screen(&mut app, &mut terminal);
+                assert_eq!(highlighted_person(&view), Some(gone), "{case}\n{view}");
+
+                let [list, answer] = ways_to_be_ignored(&format!("@p{gone}:example.org"));
+                app.on_matrix(if way == 0 { list } else { answer });
+                let view = screen(&mut app, &mut terminal);
+                assert_eq!(highlighted_person(&view), None, "{case}\n{view}");
+                app.on_event(key(KeyCode::Enter));
+                let Some(Modal::New(popup)) = &app.modal else {
+                    panic!("{case}: Enter opened somebody");
+                };
+                assert_eq!(popup.user.as_str(), "p", "{case}");
+                let sent = drain_cmds(&mut commands);
+                assert!(
+                    !sent.iter().any(|cmd| matches!(cmd, MatrixCmd::Manage(_))),
+                    "{case}: {sent:?}"
+                );
+            }
+        }
+    }
+
+    /// Somebody goes who is above the people in view: those stay where they are, also with
+    /// the highlighted person scrolled away.
+    #[test]
+    fn the_people_in_view_stay_as_somebody_above_them_is_ignored() {
+        let (mut app, _, _commands) = with_people_found(Stage::Direct, 10);
+        let mut low = Terminal::new(TestBackend::new(41, 9)).unwrap();
+        let shown = |view: &str| -> Vec<usize> {
+            (0..10)
+                .filter(|n| view.contains(&format!("@p{n}:")))
+                .collect()
+        };
+        app.on_event(key(KeyCode::Down));
+        app.on_event(key(KeyCode::Down));
+        screen(&mut app, &mut low);
+        for _ in 0..2 {
+            app.on_event(InputEvent::Scroll {
+                column: 20,
+                row: 6,
+                lines: 2,
+            });
+        }
+        let before = shown(&screen(&mut app, &mut low));
+        assert!(!before.contains(&1), "{before:?}");
+        assert!(before.last().is_some_and(|last| *last < 9), "{before:?}");
+        app.on_matrix(MatrixEvent::IgnoredUsers(vec!["@p0:example.org".into()]));
+        assert_eq!(shown(&screen(&mut app, &mut low)), before);
+        let Some(Modal::New(popup)) = &app.modal else {
+            panic!("the window is gone");
+        };
+        assert_eq!(popup.user_selected, Some(0), "the second of before");
     }
 
     /// The marks take their columns only from the rows they stand on, and never read as a part
