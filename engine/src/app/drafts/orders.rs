@@ -66,6 +66,16 @@ enum Fate {
     Replaced,
 }
 
+/// How a session ends by itself.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum End {
+    /// The password is asked for, and the same session goes on.
+    Password,
+    /// So it does once the store can be opened.
+    Blocked,
+    ForGood,
+}
+
 /// What the worker knows of the stored draft of a conversation (`matrix::drafts::First`).
 #[derive(Default)]
 struct First {
@@ -78,6 +88,11 @@ struct World {
     dice: Dice,
     /// The worker is quick: mostly all it was told is done before anything else happens.
     quick: bool,
+    /// The user begins with a command more often than others do.
+    commands_often: bool,
+    /// What the store holds is in the drafts file as well. That is read soon, and the store
+    /// tells its draft late, and takes nothing at first.
+    from_both: bool,
     /// What was done so far, for the message of a failure; and what there was after it.
     steps: Vec<String>,
     tell: bool,
@@ -86,6 +101,8 @@ struct World {
 
     /// The worker runs, and the session is logged in.
     up: bool,
+    /// It does not, but only begins the session anew (`SessionRestarting`).
+    restarting: bool,
     session: bool,
     /// What it was told and has not done.
     queue: VecDeque<MatrixCmd>,
@@ -121,6 +138,10 @@ struct World {
     /// which the app reads only later, has them; or only a part of a stored draft was deleted,
     /// and nobody but the file knows.
     may_return: HashSet<String>,
+    /// Words the user has written and sent though the same text was there already, unseen: in
+    /// the store, or in the drafts file. What became of each of the two cannot be told, but
+    /// the unseen one is not to be sent or deleted.
+    twice: HashSet<String>,
     out: HashMap<u64, Vec<String>>,
 }
 
@@ -129,6 +150,15 @@ fn words_of(text: &str) -> impl Iterator<Item = &str> {
         word.strip_prefix('w')
             .is_some_and(|n| n.parse::<u32>().is_ok())
     })
+}
+
+/// The draft that `command` has the worker store.
+fn saved(command: &MatrixCmd) -> Option<&str> {
+    match command {
+        MatrixCmd::InThread { command, .. } => saved(command),
+        MatrixCmd::SaveDraft { text, .. } => Some(text),
+        _ => None,
+    }
 }
 
 fn listing(found: &[(Scope, String)]) -> String {
@@ -158,12 +188,15 @@ impl World {
         let mut dice = Dice(seed);
         let mut world = Self {
             quick: dice.one_in(2),
+            commands_often: false,
+            from_both: false,
             dice,
             steps: Vec::new(),
             tell,
             app,
             commands,
             up: true,
+            restarting: false,
             session: false,
             queue: VecDeque::new(),
             events: VecDeque::new(),
@@ -182,8 +215,13 @@ impl World {
             changed: HashSet::new(),
             may_double: HashSet::new(),
             may_return: HashSet::new(),
+            twice: HashSet::new(),
             out: HashMap::new(),
         };
+        world.from_both = world.dice.one_in(6);
+        world.quick &= !world.from_both;
+        world.commands_often = world.from_both || world.dice.one_in(3);
+        world.full = world.dice.one_in(if world.from_both { 2 } else { 8 });
         world.earlier_runs();
         world.log_in(false);
         world
@@ -198,15 +236,16 @@ impl World {
                 self.store.insert(scope.clone(), word);
             }
             if self.dice.one_in(2) {
-                let below_stored = self.dice.one_in(2);
+                let below_stored = self.dice.one_in(2) || self.from_both;
                 let stored = self.store.get(&scope).cloned().unwrap_or_default();
-                let text = match self.dice.below(6) {
+                let which = if self.from_both { 3 } else { 7 };
+                let text = match self.dice.below(which) {
                     // It was deleted, or typed and deleted.
                     0 => String::new(),
                     // It was stored, and the run was killed before the file was removed.
-                    1 => stored.clone(),
+                    1 | 2 => stored.clone(),
                     // The stored one was in view, and was written on.
-                    2 | 3 if !below_stored && !stored.is_empty() => {
+                    3 | 4 if !below_stored && !stored.is_empty() => {
                         format!("{stored} {}", self.word(&scope))
                     }
                     // Or there is something else instead.
@@ -295,7 +334,6 @@ impl World {
                 if let Some(word) = words.iter().find(|word| !self.in_view.contains(*word)) {
                     self.fail(&format!("{word} was sent and never in view"));
                 }
-                self.one_of_two(&words);
                 self.out.insert(*send, words);
             }
             self.queue.push_back(command);
@@ -304,6 +342,9 @@ impl World {
 
     /// The worker does what it was told first (`matrix::rooms`, `matrix::drafts`).
     fn work(&mut self) -> bool {
+        if !self.up {
+            return false;
+        }
         let Some(command) = self.queue.pop_front() else {
             return false;
         };
@@ -321,7 +362,7 @@ impl World {
                 tell,
             } => self.save((room_id, thread), text, below_stored, tell),
             MatrixCmd::Send { send, .. } => {
-                if self.dice.one_in(6) {
+                if self.dice.one_in(4) {
                     self.events.push_back(MatrixEvent::TextNotSent {
                         send,
                         reason: "no".to_owned(),
@@ -408,9 +449,32 @@ impl World {
             }
             _ => {}
         }
-        self.app.on_matrix(event);
+        self.told(event);
         self.one_of_two(&sent);
         self.drain();
+    }
+
+    fn told(&mut self, event: MatrixEvent) {
+        self.may_give_back(|app| app.on_matrix(event));
+    }
+
+    /// `what` may give messages back that nobody has confirmed. If the user's own is all there
+    /// is of a text that was there twice, it is one they have seen.
+    fn may_give_back(&mut self, what: impl FnOnce(&mut App)) {
+        let there = |world: &Self, word: &String| {
+            let texts = world.kept_of(&world.words[word].0);
+            texts
+                .iter()
+                .any(|text| words_of(text).any(|it| it == *word))
+        };
+        let sent = self.app.drafts.handed.values();
+        let sent = sent.flat_map(|it| words_of(&it.text)).map(str::to_owned);
+        let sent = sent.filter(|word| self.twice.contains(word) && !there(self, word));
+        let sent: Vec<String> = sent.collect();
+        what(&mut self.app);
+        let back = sent.into_iter().filter(|word| there(self, word));
+        let back: Vec<String> = back.collect();
+        self.in_view.extend(back);
     }
 
     fn hear_next(&mut self) -> bool {
@@ -481,7 +545,7 @@ impl World {
     }
 
     /// The worker ends where it is: some of what it was told is done, the rest never.
-    fn worker_ends(&mut self) {
+    fn worker_ends(&mut self, store_stays: bool) {
         for _ in 0..self.dice.below(self.queue.len() + 1) {
             self.work();
         }
@@ -495,7 +559,9 @@ impl World {
             self.hear(event);
         }
         while self.hear_next() {}
-        self.below_the_unknown();
+        if store_stays {
+            self.below_the_unknown();
+        }
         self.queue.clear();
         self.on_the_way.clear();
         self.firsts.clear();
@@ -522,6 +588,15 @@ impl World {
 
     /// Everything the app has of the conversation `scope`, each text by itself.
     fn texts_of(&self, scope: &Scope) -> Vec<String> {
+        let mut texts = self.kept_of(scope);
+        let handed = self.app.drafts.handed.values();
+        let handed = handed.filter(|it| it.scope == *scope);
+        texts.extend(handed.map(|it| it.text.clone()));
+        texts
+    }
+
+    /// The same without the messages that are on their way.
+    fn kept_of(&self, scope: &Scope) -> Vec<String> {
         let app = &self.app;
         let mut texts = vec![app.attach.stashed(scope).to_owned()];
         if app.attach_scope().as_ref() == Some(scope) {
@@ -530,12 +605,6 @@ impl World {
         }
         texts.extend(app.waiting_draft(scope));
         texts.extend(app.drafts.aside.get(scope).map(|aside| aside.text.clone()));
-        let handed = app.drafts.handed.values();
-        texts.extend(
-            handed
-                .filter(|it| it.scope == *scope)
-                .map(|it| it.text.clone()),
-        );
         for bucket in app.offline_drafts.by_owner.values() {
             let kept = [bucket.dirty.get(scope), bucket.resend_only.get(scope)];
             texts.extend(kept.into_iter().flatten().map(|draft| draft.text.clone()));
@@ -604,21 +673,40 @@ impl World {
     }
 
     fn worker_is_back(&mut self) {
-        let (handle, commands) = MatrixHandle::for_test();
-        self.app.attach_worker(handle);
-        self.commands = commands;
-        self.up = true;
+        self.worker_begins();
         self.log_in(false);
     }
 
-    /// The session ends by itself. If it did for good (`NeedLogin`), its store goes with it.
-    fn must_log_in_again(&mut self, for_good: bool) {
-        self.worker_ends();
+    /// The worker that was gone runs again, and has not said yet whether the session is good.
+    fn worker_begins(&mut self) {
+        if !std::mem::take(&mut self.restarting) {
+            let (handle, commands) = MatrixHandle::for_test();
+            self.app.attach_worker(handle);
+            self.commands = commands;
+        }
+        self.up = true;
+    }
+
+    /// The session ends by itself, also right after the worker came back. If it did for good
+    /// (`NeedLogin`), its store goes with it.
+    fn must_log_in_again(&mut self, end: End) {
+        let for_good = end == End::ForGood;
+        if !self.up {
+            self.worker_begins();
+        } else if self.app.worker_live() {
+            self.worker_ends(!for_good);
+        }
+        self.queue.clear();
+        self.events.clear();
+        self.on_the_way.clear();
+        self.firsts.clear();
         if for_good {
             let app = Self::scopes().map(|scope| self.texts_of(&scope));
+            let stored = self.app.drafts.stored.values();
             let has: HashSet<&str> = app
                 .iter()
                 .flatten()
+                .chain(stored)
                 .flat_map(|text| words_of(text))
                 .collect();
             for text in self.store.values() {
@@ -631,10 +719,16 @@ impl World {
                 }
             }
             self.store.clear();
-            let reason = Some("session expired".to_owned());
-            self.app.on_matrix(MatrixEvent::NeedLogin { reason });
-        } else {
-            self.app.on_matrix(MatrixEvent::NeedReauth {
+        }
+        self.told(match end {
+            End::ForGood => MatrixEvent::NeedLogin {
+                reason: Some("session expired".to_owned()),
+            },
+            End::Blocked => MatrixEvent::Blocked {
+                hold: crate::matrix::Hold::Unreadable,
+                reason: "not now".to_owned(),
+            },
+            End::Password => MatrixEvent::NeedReauth {
                 target: ReauthTarget {
                     homeserver: "https://example.org".into(),
                     user_id: ME.into(),
@@ -643,8 +737,8 @@ impl World {
                     client_id: None,
                 },
                 reason: "session expired".into(),
-            });
-        }
+            },
+        });
         self.drain();
         self.queue.clear();
         self.app.modal = None;
@@ -704,6 +798,7 @@ impl World {
         self.tell_all();
         (self.app, self.commands) = new_app();
         self.up = true;
+        self.restarting = false;
         self.session = false;
         self.queue.clear();
         self.events.clear();
@@ -1009,6 +1104,45 @@ impl World {
         self.app.attach_scope().as_ref() == Some(scope)
     }
 
+    /// The user writes and sends what they have written there once before, and have not seen
+    /// yet: it is the stored draft, or in the drafts file.
+    fn send_again(&mut self) {
+        let Some(scope) = self.app.attach_scope() else {
+            return;
+        };
+        let file = self.file.iter().flat_map(|file| &file.drafts);
+        let file = file.filter(|it| (&it.room_id, &it.thread) == (&scope.0, &scope.1));
+        let there = self.store.get(&scope).into_iter();
+        let there = there.chain(file.map(|it| &it.text));
+        let word = there
+            .map(|text| text.trim())
+            .find(|text| self.words.contains_key(*text) && !self.in_view.contains(*text));
+        let normal = self.app.compose_mode == ComposeMode::Normal;
+        let Some(word) = word.map(str::to_owned) else {
+            return;
+        };
+        let empty = self.app.composer.text().is_empty() && self.app.draft_text(&scope).is_empty();
+        if !normal || !empty || self.twice.contains(&word) {
+            return;
+        }
+        self.perform(Action::Focus(Pane::Composer));
+        self.type_text(&word);
+        if self.app.composer.text() != word {
+            return;
+        }
+        self.steps.push(format!("  {word}"));
+        self.words.get_mut(&word).expect("a word").1 = Fate::Open;
+        self.may_double.insert(word.clone());
+        self.may_return.insert(word.clone());
+        self.in_view.insert(word.clone());
+        self.twice.insert(word.clone());
+        self.key(KeyCode::Enter, KeyModifiers::NONE);
+        if self.app.composer.text() != word {
+            // It went. What is there as well has still not been seen.
+            self.in_view.remove(&word);
+        }
+    }
+
     /// The chat with somebody is there already: it opens with what was begun.
     fn begin_a_chat(&mut self) {
         let at = self.dice.below(ROOMS.len());
@@ -1065,7 +1199,11 @@ impl World {
     }
 
     fn user(&mut self) {
-        let step = self.dice.below(28);
+        let empty = self.app.composer.text().is_empty();
+        let step = match empty && self.commands_often && self.dice.one_in(3) {
+            true => 15,
+            false => self.dice.below(30),
+        };
         let said = match step {
             0..6 => "type a word",
             6..9 => "look",
@@ -1080,6 +1218,7 @@ impl World {
             21 | 22 => "Alt-A",
             23 | 24 => "paste",
             25 | 26 => "take the last word back, or the command",
+            27 | 28 => "send what is there already",
             _ => "stored after a second",
         };
         self.steps.push(said.to_owned());
@@ -1141,6 +1280,7 @@ impl World {
             }
             23 | 24 => self.paste(),
             25 | 26 => self.take_back(),
+            27 | 28 => self.send_again(),
             _ => {
                 self.app.save_idle_draft(Duration::ZERO);
                 self.drain();
@@ -1153,9 +1293,18 @@ impl World {
             let changed = changed.filter(|((before, after), _)| before != after);
             self.changed.extend(changed.map(|(_, scope)| scope));
         }
-        if step != 20 && self.app.attach_scope() != place {
-            // The user went there. (The chat opens by itself: what is in it is new to them.)
-            self.see();
+        let now = self.app.attach_scope();
+        if now != place {
+            if let Some(now) = &now
+                && self.app.composer.text().trim().is_empty()
+                && !self.app.draft_text(now).is_empty()
+            {
+                self.fail("a draft is hidden behind an empty message box");
+            }
+            if step != 20 {
+                // The user went there. (The chat opens by itself: what is in it is new to them.)
+                self.see();
+            }
         }
     }
 
@@ -1175,7 +1324,11 @@ impl World {
         if self.session && self.dice.one_in(2) {
             self.user();
         } else {
-            let step = self.dice.below(41);
+            let file_first = self.from_both && (self.reading.is_some() || self.read.is_some());
+            let step = match self.dice.below(42) {
+                step @ 24..28 if file_first => step + 4,
+                step => step,
+            };
             let said = match step {
                 0..12 => "the worker works",
                 12..24 => "the app hears",
@@ -1185,10 +1338,11 @@ impl World {
                 32 => "the file is changed",
                 33 => "a room is listed",
                 34 => "the store is full, or not any more",
-                35 => "the worker crashes",
+                35 => "the worker crashes, or begins anew",
                 36 | 37 => "the worker is back, or the user logged in again",
                 38 => "log in again",
                 39 => "log in again, on a new device",
+                40 => "the store cannot be opened, and then can",
                 _ => "quit and start",
             };
             self.steps.push(said.to_owned());
@@ -1225,9 +1379,14 @@ impl World {
                 34 => self.full = !self.full && self.dice.one_in(2),
                 35 => {
                     if self.up {
-                        self.worker_ends();
+                        self.worker_ends(true);
                         self.up = false;
-                        self.app.on_worker_crashed(true);
+                        self.restarting = self.app.worker_live() && self.dice.one_in(3);
+                        if self.restarting {
+                            self.told(MatrixEvent::SessionRestarting);
+                        } else {
+                            self.may_give_back(|app| app.on_worker_crashed(true));
+                        }
                     }
                 }
                 36 | 37 => {
@@ -1237,9 +1396,10 @@ impl World {
                         self.log_in(false);
                     }
                 }
-                38 | 39 => {
-                    if self.up && self.session && self.app.worker_live() {
-                        self.must_log_in_again(step == 39);
+                38..41 => {
+                    if self.session {
+                        let ends = [End::Password, End::ForGood, End::Blocked];
+                        self.must_log_in_again(ends[step - 38]);
                     }
                 }
                 _ => self.quit(false),
@@ -1252,6 +1412,51 @@ impl World {
         }
         self.tell_all();
         self.nothing_is_lost();
+        self.unseen_is_known();
+        self.stored_is_stored();
+    }
+
+    /// Where the app says that all is stored, a start from nothing but the store and the file
+    /// has every word that was neither sent nor deleted. (Unless the store has refused one,
+    /// and the app has not heard of that yet.)
+    fn stored_is_stored(&self) {
+        let refused = |event: &MatrixEvent| matches!(event, MatrixEvent::DraftNotSaved { .. });
+        if !self.app.drafts_stored() || self.events.iter().any(refused) {
+            return;
+        }
+        let mut places: Vec<&str> = self.store.values().map(String::as_str).collect();
+        let files = self.file.iter().chain(&self.change);
+        places.extend(files.flat_map(|file| &file.drafts).map(|it| &*it.text));
+        places.extend(self.queue.iter().filter_map(saved));
+        let out = self.app.drafts.handed.values();
+        places.extend(out.map(|it| it.text.as_str()));
+        let there: HashSet<&str> = places.into_iter().flat_map(words_of).collect();
+        let mut words = self.words.iter();
+        let only_here =
+            words.find(|(word, (_, fate))| *fate == Fate::Written && !there.contains(&***word));
+        if let Some((word, _)) = only_here {
+            self.fail(&format!("{word} is said to be stored, and is not"));
+        }
+    }
+
+    /// What waits for a command, and was never in view, is known to be unseen: else it would
+    /// go with the command, or be sent with what that is made into.
+    fn unseen_is_known(&mut self) {
+        self.app.note_unseen_draft();
+        let app = &self.app;
+        for scope in Self::scopes() {
+            let open = app.drafts.unseen.iter().filter(|it| it.scope == scope);
+            let unseen = open.chain(app.drafts.unseen_elsewhere.get(&scope));
+            let unseen: Vec<&str> = unseen.flat_map(|it| words_of(&it.text)).collect();
+            let aside = app.drafts.aside.get(&scope);
+            let aside = aside.map_or("", |aside| aside.text.as_str());
+            let waits = words_of(aside).chain(words_of(app.attach.stashed(&scope)));
+            let mut hidden =
+                waits.filter(|word| !self.in_view.contains(*word) && !unseen.contains(word));
+            if let Some(word) = hidden.next() {
+                self.fail(&format!("{word} waits, and is not known to be unseen"));
+            }
+        }
     }
 
     fn tell_all(&mut self) {
@@ -1326,15 +1531,7 @@ impl World {
         let drafts = files.flat_map(|file| &file.drafts).chain(read);
         places.extend(drafts.chain(unmerged).map(|draft| draft.text.clone()));
         places.extend(self.store.values().cloned());
-        for command in &self.queue {
-            let command = match command {
-                MatrixCmd::InThread { command, .. } => command,
-                command => command,
-            };
-            if let MatrixCmd::SaveDraft { text, .. } = command {
-                places.push(text.clone());
-            }
-        }
+        places.extend(self.queue.iter().filter_map(saved).map(str::to_owned));
         let there: HashSet<&str> = places.iter().flat_map(|text| words_of(text)).collect();
         let lost = self
             .words
@@ -1490,13 +1687,13 @@ fn a_draft_survives_whatever_order_things_happen_in() {
 /// Orders that lost a word, doubled one or sent it unseen, at one time or another. (A change of
 /// what is done here makes other orders of the same numbers.)
 const FAILED_ONCE: [u64; 80] = [
-    4, 12, 35, 39, 51, 323, 702, 795, 821, 911, 1_506, 2_682, 2_888, 3_287, 3_475, 3_815, 4_071,
-    4_132, 4_182, 4_773, 5_225, 5_357, 5_424, 5_486, 5_645, 6_411, 6_574, 7_707, 8_159, 8_365,
-    8_431, 9_102, 9_225, 9_840, 10_137, 10_416, 10_484, 10_621, 10_844, 12_601, 12_605, 12_770,
-    13_334, 15_496, 16_660, 17_524, 17_587, 18_585, 19_586, 20_090, 20_106, 20_673, 20_818, 21_493,
-    24_003, 24_371, 25_078, 25_120, 25_781, 25_900, 26_536, 26_623, 26_866, 27_000, 27_028, 28_564,
-    29_339, 29_875, 32_550, 109_211, 111_685, 115_009, 128_410, 129_314, 201_779, 223_908, 427_306,
-    11_056_270, 11_057_084, 40_022_562,
+    77, 109, 200, 206, 346, 376, 406, 530, 649, 901, 1_060, 1_835, 2_559, 2_951, 3_226, 3_258,
+    3_391, 3_624, 4_007, 4_185, 4_925, 4_942, 5_095, 5_099, 5_140, 5_485, 5_584, 5_669, 6_360,
+    6_375, 8_735, 10_102, 10_385, 10_443, 10_462, 10_871, 11_899, 12_052, 12_412, 12_685, 14_391,
+    14_767, 17_060, 19_729, 20_379, 20_591, 22_214, 22_639, 23_095, 23_223, 25_488, 25_628, 25_960,
+    26_190, 27_062, 28_239, 28_825, 29_489, 33_566, 36_823, 38_925, 44_690, 55_594, 75_699, 76_388,
+    91_809, 97_162, 105_938, 107_921, 109_227, 118_362, 119_674, 129_812, 149_328, 154_876,
+    203_447, 232_329, 265_024, 271_673, 291_336,
 ];
 
 #[test]
