@@ -677,11 +677,11 @@ mod tests {
         let mut busy_budget = BatchMemoryBudget::new(0, 1);
         assert!(!resync_and_take_whole(&mut busy_budget, None, 1024, false));
 
-        // Closing the avatar picker before `arrayBuffer()` (`picking_avatar` turns false)
-        // respects the live pending bytes and spills instead of reading whole.
-        let mut avatar_closed = BatchMemoryBudget::new(0, 1);
+        // A file for the composer respects the live pending bytes and spills instead of
+        // being read whole.
+        let mut for_the_composer = BatchMemoryBudget::new(0, 1);
         assert!(!resync_and_take_whole(
-            &mut avatar_closed,
+            &mut for_the_composer,
             Some(MAX_WHOLE_BATCH_BYTES),
             2048,
             false

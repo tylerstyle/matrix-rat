@@ -71,6 +71,9 @@ pub struct AttachState {
     /// Readings asked for so far; kept by `clear`, so that an answer from before a
     /// logout is never taken for that of a new reading.
     pub(super) readings: u64,
+    /// How often everything was forgotten (`clear`): files chosen before a logout go
+    /// nowhere after it.
+    pub(super) session: u64,
     /// A reading for the run loop to start.
     pub(super) paste_request: Option<crate::clipboard::Request>,
     /// Videos attached here that are being looked at or converted, one for each chip
@@ -196,11 +199,13 @@ impl AttachState {
         let conversion_ids = self.conversion_ids;
         let video_found = self.video_found;
         let sends = self.sends;
+        let session = self.session + 1;
         *self = Self::default();
         self.readings = readings;
         self.conversion_ids = conversion_ids;
         self.video_found = video_found;
         self.sends = sends;
+        self.session = session;
     }
 
     /// Stops the conversions whose chip is gone, and removes the files of ours (pasted
@@ -357,6 +362,16 @@ impl App {
         let Some(scope) = self.attach_scope() else {
             return 0;
         };
+        let taken = self.attach_files_to(&scope, files);
+        if taken > 0 {
+            self.fs_queries.pending_send = None;
+            self.set_focus(Pane::Composer);
+        }
+        taken
+    }
+
+    /// [`Self::attach_files`] for any conversation, open or not; what is on screen stays.
+    pub(super) fn attach_files_to(&mut self, scope: &Scope, files: Vec<Chosen>) -> usize {
         let mut taken = 0;
         let mut refusal = None;
         let mut videos = Vec::new();
@@ -402,14 +417,10 @@ impl App {
             }
         }
         for (path, name) in videos {
-            self.look_at_video(&scope, path, name);
+            self.look_at_video(scope, path, name);
         }
         if let Some(reason) = refusal {
             self.show_toast(reason);
-        }
-        if taken > 0 {
-            self.fs_queries.pending_send = None;
-            self.set_focus(Pane::Composer);
         }
         taken
     }

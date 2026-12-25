@@ -1,5 +1,6 @@
 //! Browser file I/O (docs/WEB-PHASE-2.md §4): the hidden `<input type="file">` picker,
-//! bounded sequential reading of picked/pasted/dropped `File` objects into `App::on_files`,
+//! bounded sequential reading of picked/pasted/dropped `File` objects into
+//! `App::on_files_for`,
 //! and `Blob` + `<a download>` downloads with delayed object-URL revocation.
 //!
 //! Privacy: file names, contents, MIME types, sizes and raw browser error messages never
@@ -12,8 +13,8 @@ use std::sync::Arc;
 
 use js_sys::Uint8Array;
 use matrix_rat_engine::engine::{
-    BrowserThumbnail, Instant, Picked, PickedFile, Source, probe_small_version_box, sleep_until,
-    small_version_box,
+    BrowserThumbnail, FilePlace, Instant, Picked, PickedFile, Source, probe_small_version_box,
+    sleep_until, small_version_box,
 };
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
@@ -33,7 +34,9 @@ use crate::{picture_small_dom, video_poster, video_poster_dom};
 /// across `.await`.
 pub(crate) struct Files {
     picker: HtmlInputElement,
-    pending: RefCell<VecDeque<Vec<File>>>,
+    /// Where the files go that the open picker is for.
+    picking: RefCell<Option<FilePlace>>,
+    pending: RefCell<VecDeque<(FilePlace, Vec<File>)>>,
     reading: Cell<bool>,
 }
 
@@ -45,6 +48,7 @@ impl Files {
             .ok_or("no #file-picker")?;
         Ok(Self {
             picker,
+            picking: RefCell::new(None),
             pending: RefCell::new(VecDeque::new()),
             reading: Cell::new(false),
         })
@@ -54,8 +58,10 @@ impl Files {
         &self.picker
     }
 
-    /// Opens the browser's file picker inside the current user gesture.
-    pub(crate) fn pick(&self, images_only: bool, multiple: bool) {
+    /// Opens the browser's file picker inside the current user gesture, for files that go
+    /// to `place`.
+    pub(crate) fn pick(&self, images_only: bool, multiple: bool, place: Option<FilePlace>) {
+        self.picking.replace(place);
         let attrs = files::picker_attrs(images_only, multiple);
         // Clearing `value` before opening ensures selecting the exact same file twice in a
         // row still fires `change`.
@@ -73,12 +79,17 @@ impl Files {
     }
 
     /// Queues a batch of `File` handles (already snapshotted synchronously from a DOM
-    /// event) to be read sequentially and delivered to `App::on_files`.
-    pub(crate) fn enqueue(&self, shell: &Rc<Shell>, batch: Vec<File>) {
+    /// event) to be read sequentially and delivered to `App::on_files_for`: they go to
+    /// `place`, or without one to what is open now. Reading may take the browser seconds.
+    fn enqueue(&self, shell: &Rc<Shell>, batch: Vec<File>, place: Option<FilePlace>) {
         if batch.is_empty() || shell.stopped() {
             return;
         }
-        self.pending.borrow_mut().push_back(batch);
+        let Some(place) = place.or_else(|| shell.file_place()) else {
+            dom::log_kind("files came while the app was busy");
+            return;
+        };
+        self.pending.borrow_mut().push_back((place, batch));
         if self.reading.replace(true) {
             return;
         }
@@ -108,10 +119,10 @@ async fn drain_batches(weak: &Weak<Shell>) {
             }
             next
         };
-        let Some(batch) = next else {
+        let Some((place, batch)) = next else {
             return;
         };
-        let picked = read_batch(weak, batch).await;
+        let picked = read_batch(weak, batch, place.is_avatar()).await;
         if picked.is_empty() {
             continue;
         }
@@ -123,7 +134,7 @@ async fn drain_batches(weak: &Weak<Shell>) {
             shell.files().reading.set(false);
             return;
         }
-        shell.run(Work::Files(picked));
+        shell.run(Work::Files(place, picked));
     }
 }
 
@@ -166,8 +177,9 @@ async fn extract_image_small(file: &File, size: u64) -> (Option<BrowserThumbnail
 /// smaller) BEFORE calling `arrayBuffer()` and re-checking the returned buffer length
 /// before copying into WASM memory. A file larger than `BIG_FILE` (20 MB), or one that
 /// would push cumulative in-memory attachments past [`files::MAX_WHOLE_BATCH_BYTES`], is
-/// kept as `Source::Picked` and read in 2 MiB slices as it is sent.
-async fn read_batch(weak: &Weak<Shell>, batch: Vec<File>) -> Vec<Picked> {
+/// kept as `Source::Picked` and read in 2 MiB slices as it is sent. A single picture for an
+/// avatar field (`for_avatar`) is read whole.
+async fn read_batch(weak: &Weak<Shell>, batch: Vec<File>, for_avatar: bool) -> Vec<Picked> {
     let Some(existing_bytes) = weak
         .upgrade()
         .filter(|shell| !shell.stopped())
@@ -179,10 +191,10 @@ async fn read_batch(weak: &Weak<Shell>, batch: Vec<File>) -> Vec<Picked> {
     let mut budget = BatchMemoryBudget::new(existing_bytes, batch_len);
     let mut picked = Vec::with_capacity(batch_len);
     for file in batch {
-        let Some((limit, picking_avatar_now)) = weak
+        let Some(limit) = weak
             .upgrade()
             .filter(|shell| !shell.stopped())
-            .map(|shell| (shell.send_limit(), shell.picking_avatar()))
+            .map(|shell| shell.send_limit())
         else {
             return Vec::new();
         };
@@ -203,7 +215,7 @@ async fn read_batch(weak: &Weak<Shell>, batch: Vec<File>) -> Vec<Picked> {
                 // Avatar fields accept at most one picture (`App::on_files` refuses
                 // multi-file batches outright): never extract thumbnails or read any file
                 // whole into wasm memory for a multi-file avatar drop/paste (`uploads N2`).
-                if picking_avatar_now && batch_len > 1 {
+                if for_avatar && batch_len > 1 {
                     let held = PickedFile::new(file, name, mime, size, None, None);
                     picked.push(Picked::Read(Source::Picked(held)));
                     continue;
@@ -225,17 +237,17 @@ async fn read_batch(weak: &Weak<Shell>, batch: Vec<File>) -> Vec<Picked> {
                 } else {
                     (None, HeaderProbe::Resolved)
                 };
-                // Re-check live pending bytes and avatar-picker state right before
-                // `arrayBuffer()` so a concurrent voice note or closed avatar modal
-                // spills cleanly instead of exceeding `BROWSER_MAX_PENDING_BYTES` (`H3-4`).
-                let Some((live_existing, picking_avatar)) = weak
+                // Re-check live pending bytes right before `arrayBuffer()` so a concurrent
+                // voice note spills cleanly instead of exceeding
+                // `BROWSER_MAX_PENDING_BYTES` (`H3-4`).
+                let Some(live_existing) = weak
                     .upgrade()
                     .filter(|shell| !shell.stopped())
-                    .map(|shell| (shell.try_pending_browser_bytes(), shell.picking_avatar()))
+                    .map(|shell| shell.try_pending_browser_bytes())
                 else {
                     return Vec::new();
                 };
-                if !files::resync_and_take_whole(&mut budget, live_existing, size, picking_avatar) {
+                if !files::resync_and_take_whole(&mut budget, live_existing, size, for_avatar) {
                     let held = PickedFile::new(file, name, mime, size, video, small);
                     picked.push(Picked::Read(Source::Picked(held)));
                     continue;
@@ -363,6 +375,7 @@ fn transfer_has_files(data: &DataTransfer) -> bool {
 /// them for bounded reading.
 pub(crate) fn on_picker_change(shell: &Rc<Shell>) {
     let picker = shell.files().picker();
+    let place = shell.files().picking.take();
     if shell.stopped() {
         picker.set_value("");
         return;
@@ -373,12 +386,13 @@ pub(crate) fn on_picker_change(shell: &Rc<Shell>) {
         .unwrap_or_default();
     picker.set_value("");
     if !batch.is_empty() {
-        shell.files().enqueue(shell, batch);
+        shell.files().enqueue(shell, batch, place);
     }
 }
 
 /// Handles `cancel` on `#file-picker`: resets `value` and leaves the app untouched.
 pub(crate) fn on_picker_cancel(shell: &Rc<Shell>) {
+    shell.files().picking.take();
     shell.files().picker().set_value("");
 }
 
@@ -397,7 +411,7 @@ pub(crate) fn paste_files(shell: &Rc<Shell>, event: &ClipboardEvent) -> bool {
         return false;
     }
     event.prevent_default();
-    shell.files().enqueue(shell, batch);
+    shell.files().enqueue(shell, batch, None);
     true
 }
 
@@ -427,7 +441,7 @@ pub(crate) fn drop_files(shell: &Rc<Shell>, event: &DragEvent) {
     };
     let batch = extract_transfer_files(&data);
     if !batch.is_empty() {
-        shell.files().enqueue(shell, batch);
+        shell.files().enqueue(shell, batch, None);
     }
 }
 

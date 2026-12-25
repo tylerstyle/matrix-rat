@@ -3,6 +3,7 @@
 //! They become chips in the composer, as files dropped on a terminal do, or the picture
 //! an avatar field waits with. The terminal takes paths, and never comes here.
 
+use super::attach::Scope;
 use super::{App, OsRequest};
 use crate::files::{Picked, Source};
 use crate::manage::SettingSubview;
@@ -15,15 +16,45 @@ use crate::upload::{self, Chosen};
 /// thread.
 const LOOKED_AT: usize = 64 * 1024;
 
-/// Where files handed over go.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Destination {
+/// Where files handed over go ([`App::file_place`]). It is taken as they are chosen, pasted
+/// or dropped: a browser may take seconds to read them, and the user goes on meanwhile.
+#[derive(Clone, PartialEq, Eq)]
+pub struct FilePlace {
+    place: Place,
+    /// The login it was in ([`AttachState::session`](super::attach::AttachState)).
+    session: u64,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum Place {
     /// The picture for your avatar, in your profile.
     OwnAvatar,
-    /// The picture for the room, in its picture view.
-    RoomAvatar,
-    /// The files waiting in the composer.
-    Composer,
+    /// The picture for this room, in its picture view.
+    RoomAvatar(String),
+    /// The files waiting in the composer of this conversation, if one is open.
+    Composer(Option<Scope>),
+    /// Something without a field for files is open.
+    Nowhere,
+}
+
+impl FilePlace {
+    /// A field for one picture (your avatar, or a room's), which takes its bytes
+    /// ([`Source::Bytes`]) rather than a file that stays with the browser.
+    pub fn is_avatar(&self) -> bool {
+        matches!(self.place, Place::OwnAvatar | Place::RoomAvatar(_))
+    }
+}
+
+/// Hand-written: which room it is stays out of logs.
+impl std::fmt::Debug for FilePlace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self.place {
+            Place::OwnAvatar => "FilePlace(own avatar)",
+            Place::RoomAvatar(_) => "FilePlace(room avatar)",
+            Place::Composer(_) => "FilePlace(composer)",
+            Place::Nowhere => "FilePlace(nowhere)",
+        })
+    }
 }
 
 impl App {
@@ -36,63 +67,73 @@ impl App {
         });
     }
 
-    /// The files the shell was given: chosen in its file picker, pasted or dropped. In
-    /// your profile and in the room's picture they are the picture its field waits with
-    /// (one picture, checked as a path is); elsewhere they join the files waiting in the
-    /// composer of the open conversation, as files dropped on a terminal do. In the
-    /// browser a file larger than it sends ([`Self::send_limit`]) is refused with a note
-    /// (there it would sit in memory whole), unless the server takes less; the shell
-    /// need not read it for that ([`Picked::TooLarge`]). Other popups, a popup waiting for
-    /// an answer, the help and the picture viewer take none (as they take no dropped
-    /// paths), and nothing of them is read.
-    pub fn on_files(&mut self, files: Vec<Picked>) {
-        self.dirty = true;
-        if files.is_empty() {
-            return;
-        }
-        // Where they go is decided before any of them is looked at: files that go
-        // nowhere are not read, nor asked about on disk.
-        let destination = match &self.modal {
-            Some(Modal::OwnProfile(form)) if form.busy.is_none() => Destination::OwnAvatar,
+    /// Where files go that are chosen, pasted or dropped now. In your profile and in the
+    /// room's picture they are the picture its field waits with; elsewhere they join the
+    /// files waiting in the composer of the open conversation, as files dropped on a
+    /// terminal do. Other popups, a popup waiting for an answer, the help and the picture
+    /// viewer take none (as they take no dropped paths): nothing is attached where it
+    /// cannot be seen.
+    pub fn file_place(&self) -> FilePlace {
+        let place = match &self.modal {
+            Some(Modal::OwnProfile(form)) if form.busy.is_none() => Place::OwnAvatar,
             Some(Modal::RoomInfo(info))
                 if info.busy.is_none()
                     && matches!(info.setting_view, Some(SettingSubview::Picture { .. })) =>
             {
-                Destination::RoomAvatar
+                Place::RoomAvatar(info.room_id.clone())
             }
-            Some(_) => return,
-            // The picture viewer and the help cover the composer: nothing is attached
-            // where it cannot be seen.
-            None if self.help_open || self.images.viewer_open() || self.video_open() => return,
-            None => Destination::Composer,
+            _ if self.composer_covered() => Place::Nowhere,
+            _ => Place::Composer(self.attach_scope()),
         };
+        FilePlace {
+            place,
+            session: self.attach.session,
+        }
+    }
+
+    /// A popup, the help, the picture viewer or a video is over the composer.
+    fn composer_covered(&self) -> bool {
+        self.modal.is_some() || self.help_open || self.images.viewer_open() || self.video_open()
+    }
+
+    /// Files that were chosen and read in one go.
+    pub fn on_files(&mut self, files: Vec<Picked>) {
+        let place = self.file_place();
+        self.on_files_for(&place, files);
+    }
+
+    /// The files the shell was given: chosen in its file picker, pasted or dropped, while
+    /// `place` was where they go. That is where they go now, whatever is open by the time
+    /// they are read: files for a conversation wait there, and a picture for a field that
+    /// is gone is not used. An avatar field takes one picture, checked as a path is. In the
+    /// browser a file larger than it sends ([`Self::send_limit`]) is refused with a note
+    /// (there it would sit in memory whole), unless the server takes less; the shell
+    /// need not read it for that ([`Picked::TooLarge`]).
+    pub fn on_files_for(&mut self, place: &FilePlace, files: Vec<Picked>) {
+        self.dirty = true;
+        // Files that go nowhere (or were for a login that is over) are not read, nor asked
+        // about on disk.
+        if files.is_empty() || place.place == Place::Nowhere || place.session != self.attach.session
+        {
+            return;
+        }
+        if place.is_avatar() && self.file_place() != *place {
+            self.show_toast("Picture not used: choose it again");
+            return;
+        }
         let given = files.len();
         // An avatar field takes one picture: more are refused as they are.
-        let (taken, refusal) = if destination != Destination::Composer && given > 1 {
+        let (taken, refusal) = if place.is_avatar() && given > 1 {
             (Vec::new(), None)
         } else {
             self.read_picked(files)
         };
-        match destination {
-            Destination::OwnAvatar => self.own_avatar_picked(given, taken, refusal),
-            Destination::RoomAvatar => self.room_avatar_picked(given, taken, refusal),
-            Destination::Composer => self.attach_picked(taken, refusal),
+        match &place.place {
+            Place::OwnAvatar => self.own_avatar_picked(given, taken, refusal),
+            Place::RoomAvatar(_) => self.room_avatar_picked(given, taken, refusal),
+            Place::Composer(scope) => self.attach_picked(scope.as_ref(), taken, refusal),
+            Place::Nowhere => {}
         }
-    }
-
-    /// Whether an avatar picker modal (own profile or room picture) is open and idle so
-    /// the next chosen picture belongs to an avatar field (which requires `Source::Bytes`
-    /// rather than spilling to `Source::Picked`).
-    pub fn picking_avatar(&self) -> bool {
-        matches!(
-            &self.modal,
-            Some(Modal::OwnProfile(form)) if form.busy.is_none()
-        ) || matches!(
-            &self.modal,
-            Some(Modal::RoomInfo(info))
-                if info.busy.is_none()
-                    && matches!(info.setting_view, Some(SettingSubview::Picture { .. }))
-        )
     }
 
     /// The most one file the browser sends, on a phone or tablet as on a computer:
@@ -186,17 +227,30 @@ impl App {
     }
 
     /// The files given with no popup open: they join the files waiting in the composer
-    /// of the open conversation.
-    fn attach_picked(&mut self, taken: Vec<Chosen>, refusal: Option<String>) {
-        self.cancel_pending_jump();
+    /// of `scope`, the conversation that was open then.
+    fn attach_picked(
+        &mut self,
+        scope: Option<&Scope>,
+        taken: Vec<Chosen>,
+        refusal: Option<String>,
+    ) {
+        let open = scope.is_none() || self.attach_scope().as_ref() == scope;
+        if open && !self.composer_covered() {
+            self.cancel_pending_jump();
+        }
+        let refused = refusal.is_some();
         if let Some(reason) = refusal {
             self.show_toast(reason);
         }
         if taken.is_empty() {
             return;
         }
-        if self.room().is_none() {
+        let Some(scope) = scope else {
             self.show_toast("Open a room to attach files");
+            return;
+        };
+        if !open || self.composer_covered() {
+            self.attach_behind(scope, open, taken, refused);
             return;
         }
         if !self.can_attach() {
@@ -208,6 +262,35 @@ impl App {
         {
             self.restore_draft();
         }
+    }
+
+    /// Files for a conversation the user has left meanwhile, or (`open`) opened something
+    /// over: they wait there, and what is on screen stays as it is.
+    fn attach_behind(&mut self, scope: &Scope, open: bool, files: Vec<Chosen>, refused: bool) {
+        let Some(room) = self.rooms.iter().find(|room| room.id == scope.0) else {
+            self.show_toast("Not attached: that chat is gone");
+            return;
+        };
+        if room.is_pending() {
+            let hint = room.kind.pending_hint();
+            self.show_toast(hint);
+            return;
+        }
+        let given = files.len();
+        let taken = self.attach_files_to(scope, files);
+        if taken == 0 {
+            return;
+        }
+        if open {
+            self.fs_queries.pending_send = None;
+        } else if taken == given && !refused {
+            self.show_toast(if taken == 1 {
+                "The file waits in the chat you left"
+            } else {
+                "The files wait in the chat you left"
+            });
+        }
+        self.restore_draft_for(scope);
     }
 
     /// The files given while your profile is open: the picture for Set avatar.
@@ -1049,29 +1132,156 @@ mod tests {
         );
     }
 
+    fn names(app: &App) -> Vec<&str> {
+        app.attachments()
+            .iter()
+            .map(|file| file.name.as_str())
+            .collect()
+    }
+
+    /// The browser takes seconds to read a photo: it waits in the chat it was chosen for,
+    /// not in the one that is open by then, and nothing on screen changes for it.
     #[test]
-    fn picking_avatar_agrees_with_on_files_destination_across_modals() {
+    fn files_wait_in_the_chat_they_were_chosen_for() {
+        let (mut app, mut receiver) = connected(Platform::Browser);
+        app.rooms.push(Room::new("!b", "Beta", RoomKind::Room));
+        type_text(&mut app, "look");
+        let place = app.file_place();
+        app.open_room(1);
+        type_text(&mut app, "hello");
+        app.on_files_for(&place, vec![bytes("a.txt", b"a")]);
+        assert!(names(&app).is_empty());
+        assert_eq!(toast(&app), "The file waits in the chat you left");
+        // Two, of which one is there already: that is what is said.
+        app.on_files_for(&place, vec![bytes("a.txt", b"a"), bytes("b.txt", b"b")]);
+        assert_eq!(toast(&app), "a.txt is already attached");
+        app.on_files_for(&place, vec![bytes("c.txt", b"c"), bytes("d.txt", b"d")]);
+        assert_eq!(toast(&app), "The files wait in the chat you left");
+        // The message written meanwhile goes without them.
+        key(&mut app, KeyCode::Enter);
+        let sent = commands(&mut receiver);
+        assert!(
+            !sent
+                .iter()
+                .any(|command| matches!(command, MatrixCmd::SendFiles { .. })),
+            "{sent:?}"
+        );
+        app.open_room(0);
+        assert_eq!(names(&app), ["a.txt", "b.txt", "c.txt", "d.txt"]);
+        assert_eq!(app.composer.text(), "look");
+
+        // The list or the settings opened in the same chat: nothing gets lost, and what
+        // is open stays.
+        let place = app.file_place();
+        app.perform(Action::OpenPalette);
+        app.on_files_for(&place, vec![bytes("e.txt", b"e")]);
+        assert!(matches!(app.modal, Some(Modal::Palette(_))));
+        app.modal = None;
+        assert_eq!(names(&app).last(), Some(&"e.txt"));
+    }
+
+    /// Chosen for a room, then a thread of it is opened, or the other way round.
+    #[test]
+    fn a_thread_and_its_room_are_two_places() {
+        let (mut app, _receiver) = connected(Platform::Browser);
+        let room = app.file_place();
+        assert!(room.place == Place::Composer(Some(("!a".to_owned(), None))));
+        let thread = FilePlace {
+            place: Place::Composer(Some(("!a".to_owned(), Some("$root".to_owned())))),
+            ..room.clone()
+        };
+        app.on_files_for(&thread, vec![bytes("a.txt", b"a")]);
+        assert!(names(&app).is_empty());
+        assert_eq!(toast(&app), "The file waits in the chat you left");
+        app.on_files_for(&room, vec![bytes("b.txt", b"b")]);
+        assert_eq!(names(&app), ["b.txt"]);
+    }
+
+    /// The chat went, turned into one that cannot be written in, or the login ended.
+    #[test]
+    fn files_for_a_chat_that_is_gone_go_nowhere() {
+        let (mut app, _receiver) = connected(Platform::Browser);
+        app.rooms.push(Room::new("!b", "Beta", RoomKind::Room));
+        app.open_room(1);
+        let place = app.file_place();
+        app.open_room(0);
+        app.rooms[1].kind = RoomKind::Invite;
+        app.on_files_for(&place, vec![bytes("a.txt", b"a")]);
+        assert_eq!(toast(&app), RoomKind::Invite.pending_hint());
+        app.rooms.pop();
+        app.on_files_for(&place, vec![bytes("a.txt", b"a")]);
+        assert_eq!(toast(&app), "Not attached: that chat is gone");
+        assert!(names(&app).is_empty() && app.attach.pending.values().all(Vec::is_empty));
+
+        let place = app.file_place();
+        app.attach.clear();
+        app.toast = None;
+        app.on_files_for(&place, vec![bytes("a.txt", b"a")]);
+        assert!(names(&app).is_empty());
+        assert_eq!(toast(&app), "");
+        app.on_files(vec![bytes("a.txt", b"a")]);
+        assert_eq!(names(&app), ["a.txt"]);
+    }
+
+    /// A picture for your avatar or a room's never lands in a chat or in another room's
+    /// picture view, nor a photo for the chat in an avatar's field.
+    #[test]
+    fn a_picture_for_a_field_that_is_gone_is_not_used() {
+        let (mut app, _receiver) = connected(Platform::Browser);
+        let img = png(8, 8);
+        let chat = app.file_place();
+        own_profile(&mut app);
+        let own = app.file_place();
+        app.on_files_for(&chat, vec![bytes("photo.png", &img)]);
+        assert!(own_profile(&mut app).avatar_file.is_none());
+        app.modal = None;
+        assert_eq!(names(&app), ["photo.png"]);
+
+        app.on_files_for(&own, vec![bytes("me.png", &img)]);
+        assert_eq!(toast(&app), "Picture not used: choose it again");
+        assert_eq!(names(&app), ["photo.png"]);
+
+        picture_view(&mut app);
+        let room = app.file_place();
+        app.on_files_for(&own, vec![bytes("me.png", &img)]);
+        assert!(!picked(&mut app).1);
+        picture_view(&mut app).room_id = "!b".to_owned();
+        app.on_files_for(&room, vec![bytes("room.png", &img)]);
+        assert!(!picked(&mut app).1);
+        picture_view(&mut app).room_id = "!a".to_owned();
+        app.on_files_for(&room, vec![bytes("room.png", &img)]);
+        assert!(picked(&mut app).1);
+
+        // Nothing of the room in the logs.
+        for place in [&chat, &own, &room] {
+            let shown = format!("{place:?}");
+            assert!(!shown.contains("!a"), "{shown}");
+        }
+    }
+
+    #[test]
+    fn only_an_idle_avatar_field_is_a_place_for_an_avatar() {
         let (mut app, _receiver) = connected(Platform::Browser);
         // Plain chat -> composer, not avatar.
-        assert!(!app.picking_avatar());
+        assert!(!app.file_place().is_avatar());
 
         // Idle OwnProfile -> avatar.
         own_profile(&mut app);
-        assert!(app.picking_avatar());
+        assert!(app.file_place().is_avatar());
         // Busy OwnProfile -> not accepting avatar picks.
         own_profile(&mut app).busy = Some("Saving…");
-        assert!(!app.picking_avatar());
+        assert!(!app.file_place().is_avatar());
         app.modal = None;
 
         // RoomInfo on main overview -> not avatar.
         let info = InfoPopup::new("!a", "Alpha", RoomKind::Room);
         app.modal = Some(Modal::RoomInfo(Box::new(info)));
-        assert!(!app.picking_avatar());
+        assert!(!app.file_place().is_avatar());
         app.modal = None;
 
         // RoomInfo on Picture subview (idle) -> avatar.
         picture_view(&mut app);
-        assert!(app.picking_avatar());
+        assert!(app.file_place().is_avatar());
         // Verify on_files routes a valid image into the room picture field (not composer).
         let img = png(8, 8);
         app.on_files(vec![bytes("room.png", &img)]);
@@ -1079,7 +1289,7 @@ mod tests {
 
         // RoomInfo on Picture subview while busy -> not accepting picks.
         picture_view(&mut app).busy = Some("Uploading…");
-        assert!(!app.picking_avatar());
+        assert!(!app.file_place().is_avatar());
     }
 
     // ----- the metadata of pictures (`remove_picture_metadata`) -----------------------

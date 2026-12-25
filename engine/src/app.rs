@@ -83,6 +83,7 @@ pub use fs_query::{FsKindKey, FsQuery, FsReply};
 pub(crate) use media::ViewerNav;
 #[cfg(not(target_family = "wasm"))]
 pub use notes::WavRequest;
+pub use picked::FilePlace;
 pub use playback::{AudioState, AudioView};
 pub use text_field::{EnterHint, LineKind, SecretKind, TextFocus, TextKind};
 pub use transcode::ConvertView;
@@ -204,7 +205,8 @@ pub enum OsRequest {
     Reload,
     /// The browser's file picker, inside the user's gesture (Attach, and the avatar
     /// fields): only pictures if `images_only`, several files if `multiple`. What is
-    /// chosen comes back through `App::on_files`; nothing, if the picker is cancelled.
+    /// chosen comes back through `App::on_files_for`, with the place that `App::file_place`
+    /// names as the picker opens; nothing, if the picker is cancelled.
     /// Asked only on [`Platform::Browser`](crate::platform::Platform::Browser): the
     /// terminal takes paths.
     PickFiles { images_only: bool, multiple: bool },
