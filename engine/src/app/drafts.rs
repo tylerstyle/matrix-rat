@@ -1171,6 +1171,12 @@ impl App {
             self.drafts.unseen = self.drafts.unseen_elsewhere.remove(open);
         }
         let there = self.unseen_draft_in_composer().is_some();
+        let behind = matches!(self.compose_mode, ComposeMode::Edit(_))
+            || matches!(&self.drafts.unseen, Some(it) if self.waits_behind(&it.scope, &it.text));
+        if !there && !behind {
+            // The user has changed it. (What they write next may begin with the same words.)
+            self.drafts.unseen = None;
+        }
         if let Some(unseen) = &mut self.drafts.unseen {
             unseen.shown = there.then(|| unseen.shown.unwrap_or_else(Instant::now));
         }
