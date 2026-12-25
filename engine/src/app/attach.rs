@@ -183,12 +183,6 @@ impl AttachState {
         self.stash.get(scope).map_or("", String::as_str)
     }
 
-    /// Puts `draft` aside in `scope` as if an `/upload` command had been begun over
-    /// it, unless one is there already.
-    pub fn stash_draft(&mut self, scope: Scope, draft: String) {
-        self.stash.entry(scope).or_insert(draft);
-    }
-
     /// Prepends `draft` above any draft already stashed for `/upload` in `scope` (or
     /// stashes `draft` alone if the slot is empty), without duplicating identical text.
     pub fn merge_stashed_draft(&mut self, scope: Scope, draft: String) {
@@ -764,6 +758,11 @@ impl App {
         self.composer.set_text(&draft);
         // Put back, not typed: no typing notice for it.
         self.typing_from = None;
+        // As after any other command: a draft may be aside for it too. (Not where it was
+        // put aside for the command that is back in the composer.)
+        if !super::drafts::starts_with_slash(&draft) {
+            self.restore_aside_draft();
+        }
     }
 
     /// Puts back the draft that `/upload` set aside for `scope` (or clears `/upload `),

@@ -2651,6 +2651,7 @@ mod tests {
             flow: 1,
             peer: "a phone with a long device name".into(),
             own: true,
+            one_device: false,
             this_device: true,
             peer_verified: false,
             stage: VerifyStage::Compare {
@@ -7887,6 +7888,7 @@ mod tests {
             (None, "● demo data"),
             (Some(SyncStatus::Synced), "● synced"),
             (Some(SyncStatus::Connecting), "◌ connecting…"),
+            (Some(SyncStatus::NoAnswer), "○ no answer"),
             (Some(SyncStatus::Offline), "○ offline"),
             (Some(SyncStatus::Stopped), "○ stopped"),
             (Some(SyncStatus::Error("err".into())), "✕ sync error"),

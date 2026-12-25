@@ -422,6 +422,16 @@ pub(super) mod tests {
         pub moved: Option<(&'static str, &'static str)>,
         /// So many more questions about a session are answered with "too many requests".
         pub slow_down: usize,
+        /// The device the last login by a code asked for, which its tokens are of.
+        device: Option<String>,
+        /// Who that is was asked, as the SDK does before it tells anybody of the tokens.
+        pub said: bool,
+        /// The answer to that question from then on, if not the device that was asked for.
+        pub then: Option<fake::Reply>,
+        /// The keys of the new device are not taken, as of another device than the one the
+        /// tokens are of; until then, that question is answered with "too many requests".
+        pub keys_first: bool,
+        keys_refused: bool,
     }
 
     /// A homeserver with a login server of its own and a rendezvous for QR codes.
@@ -530,6 +540,13 @@ pub(super) mod tests {
         match path {
             "/oauth/register" => reply(json!({ "client_id": "phone" })),
             "/oauth/device" => {
+                state.device = url::form_urlencoded::parse(request.body.as_bytes())
+                    .find(|(name, _)| name == "scope")
+                    .and_then(|(_, scopes)| {
+                        let of_a_device =
+                            |scope: &str| Some(scope.rsplit_once(":device:")?.1.to_owned());
+                        scopes.split(' ').find_map(of_a_device)
+                    });
                 let page = state.page.clone().unwrap_or(format!("{base}/device"));
                 reply(json!({
                     "device_code": "secret-device-code",
@@ -557,7 +574,21 @@ pub(super) mod tests {
                 })),
             },
             _ if path.ends_with("/account/whoami") => {
-                reply(json!({ "user_id": fake::ME, "device_id": "PHONE", "is_guest": false }))
+                let first = !std::mem::replace(&mut state.said, true);
+                if !first && state.keys_first && !state.keys_refused {
+                    let body = json!({ "errcode": "M_LIMIT_EXCEEDED", "error": "slow down" });
+                    return Some(fake::Reply::Status(429, body.to_string()));
+                }
+                if !first && state.then.is_some() {
+                    return state.then.clone();
+                }
+                let device = state.device.as_deref().unwrap_or("PHONE");
+                reply(json!({ "user_id": fake::ME, "device_id": device, "is_guest": false }))
+            }
+            _ if path.ends_with("/keys/upload") && state.keys_first && state.said => {
+                state.keys_refused = true;
+                let body = json!({ "errcode": "M_INVALID_PARAM", "error": "not your device" });
+                Some(fake::Reply::Status(400, body.to_string()))
             }
             // The new device is there once its login was approved.
             _ if path.contains("/devices/") => match state.approved {

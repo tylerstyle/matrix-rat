@@ -1013,7 +1013,7 @@ fn describe(event: &AnySyncTimelineEvent) -> String {
                     format!("sent a location: {}", super::convert::location_label(loc))
                 }
                 MessageType::File(file) => format!("sent a file: {}", file.filename()),
-                other => other.body().to_owned(),
+                other => super::asked::body(other),
             },
             None => "New activity".to_owned(),
         },

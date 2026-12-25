@@ -880,9 +880,9 @@ pub struct App {
     /// When the app last took a text field away by itself: the key bar rests for a moment
     /// ([`Self::key_bar_rests`]).
     field_taken: Option<Instant>,
-    /// An edit went nowhere, and where the keys went when [`Self::take_field_stale`] was asked
-    /// last.
-    edit_dropped: bool,
+    /// An edit went nowhere, or the app changed the text in the message box by itself; and
+    /// where the keys went when [`Self::take_field_stale`] was asked last.
+    field_stale: bool,
     field_place: Option<typed::Place>,
     pub(crate) typing_notices: bool,
     pub(crate) read_receipts: bool,
@@ -1534,7 +1534,7 @@ impl App {
             typing_from: None,
             keys_went: None,
             field_taken: None,
-            edit_dropped: false,
+            field_stale: false,
             field_place: None,
             typing_notices: true,
             read_receipts: true,
@@ -2801,6 +2801,13 @@ impl App {
     pub fn nudge_sync(&mut self) {
         if !self.logged_out {
             self.send_matrix(MatrixCmd::NudgeSync);
+        }
+    }
+
+    /// The browser has lost its network: the bar says so at once.
+    pub fn network_gone(&mut self) {
+        if !self.logged_out {
+            self.send_matrix(MatrixCmd::NetworkGone);
         }
     }
 
@@ -4623,7 +4630,6 @@ impl App {
         self.cancel_compose();
         self.reclaim_aside_if_plain();
         self.save_draft();
-        self.clear_carried_draft();
         // If the carried command was cleared to empty, put its aside draft (and marks)
         // back onto the room; if a command is still typed, its own marks stay with it
         // while the aside draft and its marks stay together in `drafts.aside`.
@@ -4916,6 +4922,20 @@ impl App {
         if self.recording_refuses_send() {
             return;
         }
+        // Nor a stored draft that came into the composer in this very moment.
+        match self.hold_unseen_draft() {
+            drafts::Hold::Nothing => self.send_composer(),
+            drafts::Hold::Enter => {}
+            drafts::Hold::Draft(before) => {
+                self.send_composer();
+                self.undo_hold(*before);
+            }
+        }
+    }
+
+    /// Sends what is in the composer, or does what a command there says. If it cannot go it
+    /// stays, and the user is told why.
+    fn send_composer(&mut self) {
         // A room command does what it says (and waits while a message is edited).
         if self.room_command() {
             return;
@@ -5725,6 +5745,11 @@ impl App {
         // members, where the app holds them, may know of more.
         if let Some(room_id) = self.room_id() {
             self.complete.mark_namesakes(&room_id, &mut messages);
+        }
+        if let Some(security) = &self.verify.security {
+            for message in &mut messages {
+                message.say_what_helps(security);
+            }
         }
         let selected_id = same_timeline
             .then(|| {
@@ -6559,6 +6584,7 @@ impl App {
                     _,
                     crate::devices::Click::SetUpRecovery
                     | crate::devices::Click::ResetRecoveryKey
+                    | crate::devices::Click::RecoveryKey
                     | crate::devices::Click::Catch,
                 ) => self.open_recovery_at(click),
                 _ => {}
@@ -8170,7 +8196,6 @@ impl App {
                 self.compose_mode = ComposeMode::Normal;
                 self.typing_sent = None;
                 if open_id.is_some() {
-                    self.clear_carried_draft();
                     let (draft, new_id) = self
                         .rooms
                         .get_mut(self.active)
@@ -8185,14 +8210,11 @@ impl App {
                 } else {
                     // First list or auto-switched off a pending invite or knock: restore
                     // the newly opened room's draft when nothing was typed yet; merge
-                    // when both early typing and an in-memory draft exist; remember the
-                    // carried scope when the room has no in-memory draft yet so a stored
-                    // draft arriving after `OpenRoom` merges too; clear stale text when
+                    // when both early typing and an in-memory draft exist (a stored one
+                    // that arrives after `OpenRoom` is merged then); clear stale text when
                     // an auto-opened pending room vanished leaving no rooms.
                     match self.rooms.get_mut(self.active) {
-                        Some(room) if room.is_pending() => {
-                            self.clear_carried_draft();
-                        }
+                        Some(room) if room.is_pending() => {}
                         Some(room) => {
                             let draft = std::mem::take(&mut room.draft);
                             let id = room.id.clone();
@@ -8200,16 +8222,11 @@ impl App {
                             if self.composer.text().trim().is_empty() {
                                 self.composer.set_text(&draft);
                                 self.restore_room_marks(&id);
-                                self.clear_carried_draft();
-                            } else if !draft.is_empty() {
-                                self.merge_saved_draft(&scope, &draft, true);
-                                self.clear_carried_draft();
                             } else {
-                                self.note_carried_draft(scope);
+                                self.merge_saved_draft(&scope, &draft, true);
                             }
                         }
                         None => {
-                            self.clear_carried_draft();
                             if switched_from_pending {
                                 self.composer.set_text("");
                                 self.clear_completion_marks();
@@ -8291,6 +8308,7 @@ impl App {
             return;
         }
         let before = self.keys_place();
+        self.look_at_unseen_draft(input);
         // (Esc held down asks nothing and answers nothing: `on_modal_key`.)
         let esc_held = matches!(
             &event,
@@ -8751,9 +8769,16 @@ impl App {
         // edit emptied by hand would otherwise have no way out by this key).
         let composing = self.compose_mode != ComposeMode::Normal;
         if !self.composer.is_empty() || composing {
+            // A stored draft that came above it in this very moment was not meant.
+            let unseen = self.unseen_draft_in_composer().map(str::to_owned);
+            let marks = self.take_marks_of_unseen(unseen.as_ref().map_or(0, String::len));
             self.composer.take();
             self.clear_completion_marks();
             self.cancel_compose();
+            if let Some(draft) = unseen {
+                self.composer.set_text(&draft);
+                self.complete.marks = marks;
+            }
             return true;
         }
         had_files
@@ -13280,7 +13305,7 @@ mod tests {
 
         app.composer.set_text("/upload ");
         app.attach
-            .stash_draft(("!a".to_owned(), None), "caption words".to_owned());
+            .merge_stashed_draft(("!a".to_owned(), None), "caption words".to_owned());
         app.on_event(key(KeyCode::Esc));
         assert_eq!(app.composer.text(), "caption words");
         assert_eq!(typing(&mut commands), Vec::<String>::new());
@@ -17349,6 +17374,11 @@ mod tests {
         assert!(app.complete.active.is_some());
         shown.push(format!("{app:?} {:?}", app.text_focus()));
         app.on_event(key(KeyCode::Esc));
+        // A draft from the store above what was typed, not looked at yet.
+        if let Some((room_id, thread)) = app.attach_scope() {
+            app.on_stored_draft(room_id, thread, "my private draft of before".into());
+        }
+        assert!(app.unseen_draft_in_composer().is_some());
         // A message on its way keeps its text until the worker has it queued.
         if let Some(scope) = app.attach_scope() {
             let send = app.drafts.next_send();

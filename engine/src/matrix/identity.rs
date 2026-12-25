@@ -248,6 +248,15 @@ impl Identities {
         to_look_at(room, &self.looked).await.len()
     }
 
+    /// Whether the user's own identity is signed by `device` as this one knows it: with a new
+    /// signature it counts as another one here ([`Looked`]).
+    #[cfg(test)]
+    pub(super) async fn own_is_signed_by(&self, room: &Room, device: &str) -> bool {
+        let signature = format!("\"ed25519:{device}\"");
+        let own = verified_own(room).await;
+        own.is_some_and(|own| own.to_string().contains(&signature))
+    }
+
     /// How many people are remembered as looked at.
     #[cfg(test)]
     pub(super) fn looked_at(&self) -> usize {

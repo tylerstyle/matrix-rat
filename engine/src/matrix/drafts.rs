@@ -1,13 +1,180 @@
 //! Unsent text that survives a restart. It is kept in the SDK's state store (which is
 //! encrypted like the rest of the session), one draft per room and one per thread.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::AtomicU8;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use anyhow::{Result, anyhow};
 use matrix_sdk::ruma::RoomId;
 use matrix_sdk::ruma::{EventId, OwnedEventId};
 use matrix_sdk::{Client, ComposerDraft, ComposerDraftType, Room};
 use matrix_sdk_base::StateStoreDataKey;
+use tokio::sync::OnceCell;
 
-use super::SdkResult;
+use super::{SdkResult, threads};
+use crate::logsafe;
+
+/// How often a stored draft that cannot be read keeps what is written below it out of
+/// the store (the UI tries again after a pause that grows): after that it is given up.
+const READS: u8 = 3;
+
+/// The draft that `stored` and `written` are together, where the user wrote `written`
+/// without having seen `stored`: below it. Nothing is there twice: `stored` may end with
+/// `written` already, which was then written there before a restart of the worker.
+pub fn below_stored(stored: &str, written: &str) -> String {
+    if stored.trim().is_empty() {
+        written.to_owned()
+    } else if written.trim().is_empty()
+        || stored.trim() == written.trim()
+        || stored
+            .strip_suffix(written)
+            .is_some_and(|above| above.ends_with("\n\n"))
+    {
+        stored.to_owned()
+    } else {
+        format!("{stored}\n\n{written}")
+    }
+}
+
+/// What the store held for a conversation before the session wrote anything there: for the
+/// UI, and for the drafts that go below it.
+#[derive(Default)]
+pub struct First {
+    /// Read once, by whichever of the two comes first. Never after a draft that went below
+    /// it: the UI would be told its own text as one from before.
+    text: OnceCell<String>,
+    /// The UI was told it, or has no need to be.
+    told: AtomicBool,
+    /// So many reads fail before one does not.
+    #[cfg(test)]
+    failing: Arc<AtomicU8>,
+}
+
+impl First {
+    /// Reads it, unless that was done.
+    pub async fn read(&self, room: &Room, thread: Option<&str>) -> Result<&String> {
+        self.text
+            .get_or_try_init(|| async {
+                #[cfg(test)]
+                testing::fail(&self.failing)?;
+                load(room, thread).await
+            })
+            .await
+    }
+
+    /// What was read, for the UI: once.
+    pub fn to_tell(&self) -> Option<String> {
+        let text = self.text.get()?;
+        (!self.told.swap(true, Ordering::Relaxed)).then(|| text.clone())
+    }
+}
+
+/// What a session knows of the stored draft of one conversation.
+#[derive(Default)]
+struct Conversation {
+    first: Arc<First>,
+    /// The UI has opened it, and waits to be told.
+    asked: bool,
+    /// How often it could not be read as a draft was to go below it.
+    unread: u8,
+}
+
+/// The stored drafts of a session's rooms and threads (named as by [`threads::key`]).
+#[derive(Default)]
+pub struct StoredDrafts {
+    conversations: HashMap<String, Conversation>,
+    /// [`First::failing`] of all conversations.
+    #[cfg(test)]
+    pub failing: Arc<AtomicU8>,
+}
+
+impl StoredDrafts {
+    fn conversation(&mut self, room_id: &str, thread: Option<&str>) -> &mut Conversation {
+        let key = threads::key(room_id, thread);
+        #[cfg(test)]
+        let failing = &self.failing;
+        self.conversations
+            .entry(key)
+            .or_insert_with(|| Conversation {
+                first: Arc::new(First {
+                    #[cfg(test)]
+                    failing: failing.clone(),
+                    ..First::default()
+                }),
+                asked: false,
+                unread: 0,
+            })
+    }
+
+    /// What the UI is to be told of a conversation: to be read ([`First::read`]) and told
+    /// ([`First::to_tell`]). `None` once it was told. One that cannot be read is told the
+    /// next time that is asked, or once it was read for a draft that goes below it
+    /// ([`Self::to_tell`]).
+    pub fn tell(&mut self, room_id: &str, thread: Option<&str>) -> Option<Arc<First>> {
+        let conversation = self.conversation(room_id, thread);
+        conversation.asked = true;
+        let first = &conversation.first;
+        (!first.told.load(Ordering::Relaxed)).then(|| first.clone())
+    }
+
+    /// What [`Self::save`] read there that the UI has asked for and was not told yet: to be
+    /// told now, or the user would not know what is above their draft. (Before it has asked it
+    /// may not know the room yet: a draft kept from the session before goes to the store
+    /// ahead of the room list.)
+    pub fn to_tell(&self, room_id: &str, thread: Option<&str>) -> Option<String> {
+        let conversation = self.conversations.get(&threads::key(room_id, thread))?;
+        conversation.asked.then(|| conversation.first.to_tell())?
+    }
+
+    /// Stores `text` as [`save`] does. `below`: the UI does not know yet what is stored
+    /// there ([`below_stored`]). If that cannot be read, `text` waits (the UI tries again),
+    /// for it may be read the next time.
+    pub async fn save(
+        &mut self,
+        room: &Room,
+        thread: Option<&str>,
+        text: String,
+        below: bool,
+    ) -> Result<()> {
+        let conversation = self.conversation(room.room_id().as_str(), thread);
+        if !below {
+            // The UI knows better from here on: there is nothing to tell it.
+            conversation.first = Arc::new(First {
+                told: true.into(),
+                ..First::default()
+            });
+            return save(room, thread, text).await;
+        }
+        let first = conversation.first.clone();
+        let text = match first.read(room, thread).await {
+            Ok(stored) => below_stored(stored, &text),
+            Err(err) if conversation.unread < READS => {
+                conversation.unread += 1;
+                return Err(err);
+            }
+            Err(err) => {
+                tracing::warn!(why = %logsafe::kind_any(&err), "a stored draft that cannot be read is replaced");
+                // Nothing to go below from now on: what is read next is the user's own text.
+                conversation.first = Arc::new(First {
+                    text: OnceCell::new_with(Some(String::new())),
+                    ..First::default()
+                });
+                text
+            }
+        };
+        save(room, thread, text).await
+    }
+
+    /// The room is gone: what is stored for it is told again, should it come back.
+    pub fn forget_room(&mut self, room_id: &str) {
+        let in_room = threads::key(room_id, Some(""));
+        self.conversations
+            .retain(|key, _| key != room_id && !key.starts_with(&in_room));
+    }
+}
 
 fn thread_root(thread: Option<&str>) -> Result<Option<OwnedEventId>> {
     thread
@@ -69,11 +236,125 @@ pub async fn forget(client: &Client, room_id: &str, threads: &[String]) -> Resul
 }
 
 #[cfg(test)]
+mod testing {
+    use super::{AtomicU8, Ordering, Result, anyhow};
+
+    /// Fails as long as `failing` says so.
+    pub fn fail(failing: &AtomicU8) -> Result<()> {
+        let left = failing.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+        match left {
+            Ok(_) => Err(anyhow!("busy")),
+            Err(_) => Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use std::time::Duration;
 
+    use super::*;
+    use crate::matrix::left::testing::Server;
     use crate::matrix::{MatrixCmd, MatrixEvent, MatrixHandle, spawn};
     use crate::paths::Paths;
+
+    #[test]
+    fn a_draft_goes_below_the_stored_one_once() {
+        assert_eq!(below_stored("", "new"), "new");
+        assert_eq!(below_stored("old", ""), "old");
+        assert_eq!(below_stored("old", "new"), "old\n\nnew");
+        // It is there already: stored before a restart, or typed again.
+        assert_eq!(below_stored("old\n\nnew", "new"), "old\n\nnew");
+        assert_eq!(below_stored("old", "old"), "old");
+        // It is not, where the stored one only ends with the same letters.
+        assert_eq!(below_stored("renew", "new"), "renew\n\nnew");
+    }
+
+    /// Whatever is written while the UI does not know what is stored goes below that, each
+    /// time anew; the UI is told what was there before, whenever that is read; and once it
+    /// knows, what it writes replaces everything. In a room as in a thread.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn drafts_written_before_the_ui_was_told_stay_below_the_stored_one() {
+        const ROOM: &str = "!drafts:localhost";
+        let server = Server {
+            joined: vec![ROOM],
+            ..Server::default()
+        };
+        let client = server.client().await;
+        let room = client
+            .get_room(&RoomId::parse(ROOM).expect("a room id"))
+            .expect("the account is in the room");
+        for thread in [None, Some("$root:localhost")] {
+            let stored = async || load(&room, thread).await.expect("it can be read");
+            save(&room, thread, "old".to_owned()).await.expect("saved");
+            let mut drafts = StoredDrafts::default();
+            let to_tell = drafts.tell(ROOM, thread).expect("not told yet");
+            let mut write = async |text: &str, below: bool| {
+                let saved = drafts.save(&room, thread, text.to_owned(), below).await;
+                saved.expect("saved");
+            };
+            write("ne", true).await;
+            assert_eq!(stored().await, "old\n\nne");
+            write("new", true).await;
+            assert_eq!(stored().await, "old\n\nnew");
+            // Sent, or deleted again.
+            write("", true).await;
+            assert_eq!(stored().await, "old");
+            write("new", true).await;
+            to_tell.read(&room, thread).await.expect("it can be read");
+            assert_eq!(to_tell.to_tell().as_deref(), Some("old"));
+            assert_eq!(to_tell.to_tell(), None, "told once");
+            write("mine", false).await;
+            assert_eq!(stored().await, "mine");
+            write("", false).await;
+            assert_eq!(stored().await, "");
+
+            assert!(drafts.tell(ROOM, thread).is_none(), "told once");
+            drafts.forget_room("!other:localhost");
+            assert!(drafts.tell(ROOM, thread).is_none());
+            drafts.forget_room(ROOM);
+            assert!(drafts.tell(ROOM, thread).is_some(), "the room came back");
+        }
+    }
+
+    /// A stored draft that cannot be read is not written over at once: the next try may
+    /// read it. It does not keep what the user writes out of the store for good. Given up, it
+    /// is told as none: the user's own text is never taken for one from before.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stored_draft_that_cannot_be_read_is_given_up_after_a_few_tries() {
+        const ROOM: &str = "!drafts:localhost";
+        let server = Server {
+            joined: vec![ROOM],
+            ..Server::default()
+        };
+        let client = server.client().await;
+        let room = client
+            .get_room(&RoomId::parse(ROOM).expect("a room id"))
+            .expect("the account is in the room");
+        let stored = async || load(&room, None).await.expect("it can be read");
+        for given_up in [false, true] {
+            save(&room, None, "old".to_owned()).await.expect("saved");
+            let mut drafts = StoredDrafts::default();
+            let _ = drafts.tell(ROOM, None);
+            drafts
+                .failing
+                .store(READS + u8::from(given_up), Ordering::SeqCst);
+            for _ in 0..READS {
+                let saved = drafts.save(&room, None, "new".to_owned(), true).await;
+                assert!(saved.is_err());
+                assert_eq!(stored().await, "old");
+                assert_eq!(drafts.to_tell(ROOM, None), None, "it may be read yet");
+            }
+            for (text, read) in [("new", "old\n\nnew"), ("newer", "old\n\nnewer")] {
+                let saved = drafts.save(&room, None, text.to_owned(), true).await;
+                saved.expect("saved");
+                assert_eq!(stored().await, if given_up { text } else { read });
+            }
+            let told = if given_up { "" } else { "old" };
+            assert_eq!(drafts.to_tell(ROOM, None).as_deref(), Some(told));
+            assert_eq!(drafts.to_tell(ROOM, None), None, "told once");
+        }
+    }
 
     /// Waits for the room list, logging in if the worker asks for it; opens the shared
     /// test room and returns its id with the draft the worker reports for it.
@@ -153,6 +434,7 @@ mod tests {
         handle.send(MatrixCmd::SaveDraft {
             room_id: room_id.clone(),
             text: "unsent words\nsecond line".to_owned(),
+            below_stored: false,
         });
         shut_down(handle, events).await;
 
@@ -164,6 +446,7 @@ mod tests {
         handle.send(MatrixCmd::SaveDraft {
             room_id: room_id.clone(),
             text: String::new(),
+            below_stored: false,
         });
         shut_down(handle, events).await;
 

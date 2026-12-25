@@ -77,6 +77,12 @@ pub fn timeout_at<F: IntoFuture>(
     tokio::time::timeout_at(deadline.into(), future)
 }
 
+/// Lets others have their turn between heavy synchronous steps.
+#[cfg(not(target_family = "wasm"))]
+pub async fn yield_turn() {
+    tokio::task::yield_now().await;
+}
+
 /// The browser's half: [`local`] on the page's one thread and gloo's timers.
 #[cfg(target_family = "wasm")]
 mod browser {

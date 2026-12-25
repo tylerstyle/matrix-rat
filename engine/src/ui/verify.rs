@@ -468,6 +468,16 @@ fn flow_body(
             Row::Blank,
             muted("They see the request in your chat. If nothing shows up there, ask again."),
         ],
+        // One device in particular.
+        VerifyStage::Waiting if flow.one_device => vec![
+            text(format!("Waiting for {other} to accept…")),
+            Row::Blank,
+            muted(
+                "Open matrix-rat or Element on that device and accept the request there. If \
+                 one of the two has just logged in, it can take a minute until the other \
+                 knows it: if nothing shows up there, ask again.",
+            ),
+        ],
         VerifyStage::Waiting => vec![
             text("Waiting for one of your other devices to accept…".to_owned()),
             Row::Blank,
@@ -787,10 +797,49 @@ mod tests {
             flow: 1,
             peer: "Element Desktop (QWERTYUIOP)".into(),
             own: true,
+            one_device: false,
             this_device: true,
             peer_verified: true,
             stage,
         })
+    }
+
+    /// While another device is waited for, the window says which one is asked, which of the two
+    /// gets verified, and what to do there.
+    #[test]
+    fn a_device_that_is_asked_is_named_with_what_to_do_there() {
+        // A device may be called what stands for all of them where they are asked together.
+        for (this_device, name) in [
+            (false, "Phone (QWERTYUIOP)"),
+            (true, "Phone (QWERTYUIOP)"),
+            (true, "your other devices"),
+        ] {
+            let mut app = App::demo();
+            app.user_id = Some("@me:example.org".into());
+            app.on_matrix(MatrixEvent::Verification(VerifyUpdate {
+                flow: 1,
+                peer: name.into(),
+                own: true,
+                one_device: true,
+                this_device,
+                peer_verified: false,
+                stage: VerifyStage::Waiting,
+            }));
+            let screen = render(&mut app, 100, 24);
+            let title = if this_device {
+                "Verify this device"
+            } else {
+                "Verify your other device"
+            };
+            for words in [
+                title,
+                &format!("Waiting for your device “{name}” to accept"),
+                "on that device and accept",
+            ] {
+                assert!(screen.contains(words), "{words}: {screen}");
+            }
+            assert!(!screen.contains("already verified"), "{screen}");
+        }
     }
 
     /// A narrow window shows the beginning of a notice, in one row on a phone and in two
@@ -855,6 +904,7 @@ mod tests {
             flow: 1,
             peer: "Element Desktop (QWERTYUIOP)".into(),
             own: true,
+            one_device: false,
             this_device: false,
             peer_verified: false,
             stage: compare_stage(),
@@ -874,6 +924,7 @@ mod tests {
             flow: 1,
             peer: "Element Desktop (QWERTYUIOP)".into(),
             own: true,
+            one_device: false,
             this_device: false,
             peer_verified: false,
             stage: VerifyStage::Unconfirmed,

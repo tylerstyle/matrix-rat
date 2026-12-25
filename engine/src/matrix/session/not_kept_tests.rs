@@ -18,6 +18,7 @@ use crate::matrix::{Left, LoginNext, MatrixCmd, MatrixEventRx, Secret};
 
 const LOGOUT: &str = "/_matrix/client/v3/logout";
 const REVOKE: &str = "/oauth/revoke";
+const OWN_DATA: &str = "/account_data/";
 const BOB: &str = "@bob:localhost";
 const LOGGED_OUT: &str = " The login was not kept: its new session was logged out again.";
 
@@ -42,17 +43,31 @@ fn then(keeps: bool, account: &str) -> String {
 struct Does {
     /// Who logs in; `fake::ME` without.
     user: Mutex<Option<&'static str>>,
-    /// The device a login by password gets, whatever it asks for.
+    /// The device a login gets, whatever it asks for.
     device: Mutex<Option<&'static str>>,
+    /// The device the last login by the browser asked for.
+    asked: Mutex<Option<String>>,
     /// It refuses to log out.
     keeps: AtomicBool,
     /// It does not say who logged in by the browser.
     silent: AtomicBool,
+    /// It does not say as which device.
+    unnamed: AtomicBool,
+    /// What it answers instead once it has said who logged in by the browser.
+    then: Mutex<Option<fn() -> Reply>>,
+    /// It has said so.
+    said: AtomicBool,
     /// Its answer to a login takes a moment.
     slow: AtomicBool,
+    /// So does its next one about the account's own data.
+    ponders: AtomicBool,
 }
 
 impl Does {
+    fn then(&self) -> Option<fn() -> Reply> {
+        *self.then.lock().unwrap()
+    }
+
     fn answer(&self, request: &Request) -> Option<Reply> {
         let user = self.user.lock().unwrap().unwrap_or(fake::ME);
         let on = |what: &AtomicBool| what.load(Ordering::SeqCst);
@@ -79,6 +94,12 @@ impl Does {
                 Some(in_time(session.to_string()))
             }
             TOKEN => {
+                let mut form = url::form_urlencoded::parse(request.body.as_bytes());
+                let code = form.find_map(|(name, code)| (name == "code").then_some(code));
+                let device =
+                    code.and_then(|code| code.strip_prefix("approved-").map(str::to_owned));
+                *self.asked.lock().unwrap() = device;
+                self.said.store(false, Ordering::SeqCst);
                 let tokens = json!({
                     "access_token": "token",
                     "refresh_token": "refresh-secret",
@@ -88,8 +109,22 @@ impl Does {
                 Some(in_time(tokens.to_string()))
             }
             WHOAMI if on(&self.silent) => Some(refused()),
-            WHOAMI => Some(Reply::Json(json!({ "user_id": user }).to_string())),
+            WHOAMI if self.said.swap(true, Ordering::SeqCst) && self.then().is_some() => {
+                self.then().map(|then| then())
+            }
+            WHOAMI if on(&self.unnamed) => {
+                Some(Reply::Json(json!({ "user_id": user }).to_string()))
+            }
+            WHOAMI => {
+                let asked = self.asked.lock().unwrap().clone();
+                let device = self.device.lock().unwrap().map(str::to_owned).or(asked);
+                let who = json!({ "user_id": user, "device_id": device });
+                Some(Reply::Json(who.to_string()))
+            }
             LOGOUT | REVOKE if on(&self.keeps) => Some(refused()),
+            path if path.contains(OWN_DATA) && self.ponders.swap(false, Ordering::SeqCst) => {
+                Some(Reply::Late("{}".to_owned()))
+            }
             _ => None,
         }
     }
@@ -162,8 +197,8 @@ async fn failure(events: &mut MatrixEventRx) -> String {
     }
 }
 
-/// A profile whose session, of the device `OLD` for one by password, waits for a login
-/// again.
+/// A profile whose session, of the device `OLD` for one by password and of the one asked
+/// for else, waits for a login again.
 async fn profile(
     tag: &str,
     kind: ReauthKind,
@@ -171,7 +206,7 @@ async fn profile(
     does: &Does,
 ) -> (Paths, Waits) {
     let paths = temp_paths(tag);
-    *does.device.lock().unwrap() = Some("OLD");
+    *does.device.lock().unwrap() = (kind == ReauthKind::Password).then_some("OLD");
     let (active, _) = ends(&paths, None, login(kind, server)).await.unwrap();
     *does.device.lock().unwrap() = None;
     let waits = (
@@ -204,6 +239,20 @@ fn logged_out_once(kind: ReauthKind, server: &fake::Server) {
             sent("client_id", "rat");
         }
     }
+}
+
+/// Nothing goes to the server any more once it was asked to end the login; and a login by
+/// password that is not used asks nothing else at all.
+async fn asks_nothing_more(kind: ReauthKind, server: &fake::Server) {
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let (began, ended) = match kind {
+        ReauthKind::Password => (LOGIN, LOGOUT),
+        ReauthKind::Browser => (REVOKE, REVOKE),
+    };
+    let paths: Vec<_> = server.requests().into_iter().map(|r| r.path).collect();
+    let began = paths.iter().rposition(|path| path == began).unwrap();
+    let after: Vec<_> = paths[began + 1..].iter().filter(|p| *p != ended).collect();
+    assert!(after.is_empty(), "{after:?}");
 }
 
 fn not_logged_out(server: &fake::Server) {
@@ -271,9 +320,11 @@ async fn a_login_again_as_another_account_is_refused_and_changes_nothing() {
             let before = files(&paths.data_dir);
             *does.user.lock().unwrap() = Some(BOB);
             does.keeps.store(keeps, Ordering::SeqCst);
+            does.ponders.store(true, Ordering::SeqCst);
             let Err(said) = ends(&paths, Some(waits.clone()), again(kind)).await else {
                 panic!("another account took the profile");
             };
+            does.ponders.store(false, Ordering::SeqCst);
             // The list of devices is the other account's: in the profile's own one, the
             // device of that name is the one whose keys are here.
             let then = then(keeps, BOB);
@@ -281,6 +332,7 @@ async fn a_login_again_as_another_account_is_refused_and_changes_nothing() {
                  @alice:localhost's. Log in as that account (if your browser picks the \
                  other, sign out there first), or choose \"Log out\" to use another one.";
             assert_eq!(said, format!("{why}{then}"));
+            asks_nothing_more(kind, &server).await;
             logged_out_once(kind, &server);
             assert!(files(&paths.data_dir) == before, "the profile changed");
 
@@ -334,6 +386,132 @@ async fn a_login_again_as_a_new_device_of_the_account_is_kept_with_a_new_store()
     end(&paths, active).await;
     not_logged_out(&server);
     remove(&paths);
+}
+
+/// The store here is of the device before: the tokens of another one do not go into it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_browser_login_again_that_got_another_device_leaves_the_session_as_it_was() {
+    let kind = ReauthKind::Browser;
+    for keeps in [false, true] {
+        let (server, does) = server().await;
+        let (paths, waits) =
+            at_an_earlier_start(async || profile("other-device", kind, &server, &does).await);
+        let before = files(&paths.data_dir);
+        *does.device.lock().unwrap() = Some("NEWER");
+        does.keeps.store(keeps, Ordering::SeqCst);
+        let Err(said) = ends(&paths, Some(waits.clone()), again(kind)).await else {
+            panic!("another device took the store");
+        };
+        let why = "Server issued a new device ID: the local store here is not for that \
+             device, so it was left as it is.";
+        assert_eq!(said, format!("{why}{}", then(keeps, fake::ME)));
+        logged_out_once(kind, &server);
+        assert!(files(&paths.data_dir) == before, "the profile changed");
+
+        // Its own device gets in then, with the store it has.
+        *does.device.lock().unwrap() = None;
+        let (active, notice) = ends(&paths, Some(waits.clone()), again(kind))
+            .await
+            .unwrap();
+        assert_eq!(notice, None);
+        assert!(active.target == waits.0);
+        assert!(active.passphrase == waits.1);
+        end(&paths, active).await;
+        logged_out_once(kind, &server);
+        remove(&paths);
+    }
+}
+
+/// It may be the device whose keys are here, so it is not logged out either.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_browser_login_again_whose_device_the_server_does_not_name_is_not_used() {
+    let kind = ReauthKind::Browser;
+    let (server, does) = server().await;
+    let (paths, waits) =
+        at_an_earlier_start(async || profile("no-device", kind, &server, &does).await);
+    let before = files(&paths.data_dir);
+    does.unnamed.store(true, Ordering::SeqCst);
+    let Err(said) = ends(&paths, Some(waits), again(kind)).await else {
+        panic!("a device without a name took the store");
+    };
+    assert_eq!(
+        said,
+        "the homeserver did not confirm the new login; try again here"
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    not_logged_out(&server);
+    assert!(files(&paths.data_dir) == before, "the profile changed");
+    remove(&paths);
+}
+
+/// The keys here would be of the device asked for, and the tokens of another.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_browser_login_that_got_another_device_is_logged_out_and_nothing_is_kept() {
+    let kind = ReauthKind::Browser;
+    for keeps in [false, true] {
+        let (server, does) = server().await;
+        let paths = temp_paths("first-other-device");
+        *does.device.lock().unwrap() = Some("ANOTHER");
+        does.keeps.store(keeps, Ordering::SeqCst);
+        let Err(said) = ends(&paths, None, login(kind, &server)).await else {
+            panic!("another device was kept");
+        };
+        let why = "the homeserver logged you in as another device than the one asked for, and \
+             encrypted messages would not work with that.";
+        assert_eq!(said, format!("{why}{}", then(keeps, fake::ME)));
+        logged_out_once(kind, &server);
+        assert!(!paths.session_file().exists());
+        assert!(!paths.store_dir().exists());
+        remove(&paths);
+    }
+}
+
+/// The session there was is not set aside for a login that is not kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_browser_login_that_got_another_device_leaves_the_session_before_as_it_was() {
+    let kind = ReauthKind::Browser;
+    let (server, does) = server().await;
+    let (paths, _) =
+        at_an_earlier_start(async || profile("before-other-device", kind, &server, &does).await);
+    let before = files(&paths.data_dir);
+    *does.device.lock().unwrap() = Some("ANOTHER");
+    let Err(said) = ends(&paths, None, login(kind, &server)).await else {
+        panic!("another device was kept");
+    };
+    assert!(said.contains("as another device"), "{said}");
+    logged_out_once(kind, &server);
+    assert!(files(&paths.data_dir) == before, "the profile changed");
+    remove(&paths);
+}
+
+/// Only the server's word that it is another device counts against a first login: not that
+/// it names none, refuses to say or does not answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_browser_login_is_kept_unless_the_server_names_another_device() {
+    fn refused() -> Reply {
+        Reply::Status(
+            403,
+            json!({ "errcode": "M_FORBIDDEN", "error": "x" }).to_string(),
+        )
+    }
+    let kind = ReauthKind::Browser;
+    let ways: [fn() -> Reply; 2] = [refused, || Reply::Never];
+    let refuses = ways.map(|way| (false, Some(way)));
+    for (unnamed, then) in [(false, None), (true, None)].into_iter().chain(refuses) {
+        let (server, does) = server().await;
+        let paths = temp_paths("first-device");
+        does.unnamed.store(unnamed, Ordering::SeqCst);
+        *does.then.lock().unwrap() = then;
+        let (active, notice) = ends(&paths, None, login(kind, &server)).await.unwrap();
+        assert_eq!(notice, None);
+        assert_eq!(asked(&server, WHOAMI).len(), 2);
+        let wanted = does.asked.lock().unwrap().clone();
+        assert_eq!(Some(&active.target.device_id), wanted.as_ref());
+        assert!(paths.session_file().exists());
+        end(&paths, active).await;
+        not_logged_out(&server);
+        remove(&paths);
+    }
 }
 
 /// The server gave the tokens, and then would not say whose they are.

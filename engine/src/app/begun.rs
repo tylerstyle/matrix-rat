@@ -539,6 +539,7 @@ mod tests {
             own: true,
             this_device: true,
             peer_verified: true,
+            one_device: false,
             stage: VerifyStage::Requested,
         }));
         app.after_a_pause();

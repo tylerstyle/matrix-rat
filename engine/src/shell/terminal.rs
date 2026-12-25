@@ -4169,7 +4169,7 @@ mod tests {
         );
         let mut alice_drafts = Vec::new();
         while let Ok(cmd) = c5.try_recv() {
-            if let MatrixCmd::SaveDraft { room_id, text } = cmd {
+            if let MatrixCmd::SaveDraft { room_id, text, .. } = cmd {
                 alice_drafts.push((room_id, text));
             }
         }
