@@ -21769,6 +21769,7 @@ if (part("browser-crash-safety")) {
     // may still write as that goes is told in smoke.gate. A full storage is one that takes no
     // such entry until the page is frozen.
     const hideLocksScript = `(() => {
+      if (!location.protocol.startsWith("http")) return;
       Object.defineProperty(Navigator.prototype, "locks", { configurable: true, get: () => undefined });
       const remove = Storage.prototype.removeItem;
       Storage.prototype.removeItem = function (key) {
