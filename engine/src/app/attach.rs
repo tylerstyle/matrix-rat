@@ -71,6 +71,8 @@ pub struct AttachState {
     /// Readings asked for so far; kept by `clear`, so that an answer from before a
     /// logout is never taken for that of a new reading.
     pub(super) readings: u64,
+    /// Picked, pasted, or dropped files the shell is currently reading.
+    pub(super) reading_files: usize,
     /// How often everything was forgotten (`clear`): files chosen before a logout go
     /// nowhere after it.
     pub(super) session: u64,
@@ -109,6 +111,7 @@ impl std::fmt::Debug for AttachState {
                 &self.reading.as_ref().map(|(reading, _)| reading),
             )
             .field("readings", &self.readings)
+            .field("reading_files", &self.reading_files)
             .field("paste_request", &self.paste_request.is_some())
             .field("conversions", &self.conversions)
             .field("transcode_starts", &self.transcode_starts.len())
@@ -304,6 +307,19 @@ impl App {
         self.attach
             .in_memory_bytes()
             .saturating_add(self.big_uploads.deferred_in_memory_bytes())
+    }
+
+    /// Updates how many picked, pasted, or dropped files the shell is currently reading.
+    pub fn set_reading_files(&mut self, count: usize) {
+        if self.attach.reading_files != count {
+            self.attach.reading_files = count;
+            self.dirty = true;
+        }
+    }
+
+    /// How many picked, pasted, or dropped files the shell is currently reading.
+    pub(crate) fn reading_files(&self) -> usize {
+        self.attach.reading_files
     }
 
     /// A send was handed to the worker and not answered yet: at the end, the shell

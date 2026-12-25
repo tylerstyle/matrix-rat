@@ -39,6 +39,7 @@
 pub mod audio;
 pub mod avatars;
 pub mod bitmaps;
+pub mod canvas_encode;
 pub mod emoji;
 pub mod field;
 pub mod files;
@@ -71,6 +72,8 @@ mod bench;
 mod dom;
 #[cfg(target_family = "wasm")]
 mod emoji_dom;
+#[cfg(target_family = "wasm")]
+mod encode_dom;
 #[cfg(target_family = "wasm")]
 mod field_dom;
 #[cfg(target_family = "wasm")]

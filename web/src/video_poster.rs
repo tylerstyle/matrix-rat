@@ -16,7 +16,7 @@ use matrix_rat_engine::engine::{
 /// JPEG poster. Exceeding it fails open and uploads the video without a poster.
 pub const POSTER_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// JPEG encoding quality passed to `HTMLCanvasElement.toBlob("image/jpeg", quality)`,
+/// JPEG encoding quality passed to the canvas encoder (`"image/jpeg"`, quality),
 /// matching the engine's still-image thumbnail encoder (quality 80).
 pub const JPEG_QUALITY: f64 = 0.80;
 
