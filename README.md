@@ -378,6 +378,12 @@ over) offers **Copy unsent draft**, which puts what you were writing on the clip
 without showing it (and says **Copied**; where the browser refuses, it shows the text,
 selected, for you to copy by hand). A reply comes back as its text, without what it
 answered.
+After a restart you need not wait for it: whatever you write, send, run or delete in a room
+or thread before its stored text has come, that text is put above what you are writing, or
+into the composer once that is empty again; while you change an earlier message or write a
+command it waits until that is done. Enter sends it only once you could see it: until then only
+what you wrote yourself goes, and with files attached, whose caption it would be, Enter asks you
+to press it again.
 A message you send stays stored that way until it is in the send queue, which keeps it
 across a restart too (also while you are offline: it goes out once you are back); one that
 could not get there (no session to send it in, as while signing in again; too much

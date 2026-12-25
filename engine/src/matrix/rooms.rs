@@ -247,9 +247,8 @@ pub struct Timelines {
     uploads: super::upload::Uploads,
     /// Files too large for the send queue, sent in slices (the browser's).
     big_uploads: super::big_upload::BigUploads,
-    /// Rooms and threads (named as by `threads::key`) whose stored draft the UI was
-    /// told.
-    drafts_told: HashSet<String>,
+    /// What is stored of the drafts, as far as the UI may not know it.
+    stored_drafts: drafts::StoredDrafts,
     /// Current ignored users (`m.ignored_user_list`), shared with open timelines.
     ignored: watch::Receiver<IgnoredSet>,
     /// Bumped whenever our own account/room member profile syncs.
@@ -313,7 +312,7 @@ impl Timelines {
             open_rx,
             thread: None,
             read_marks: Default::default(),
-            drafts_told: HashSet::new(),
+            stored_drafts: Default::default(),
             ignored,
             own_refresh,
             own_room_names,
@@ -959,25 +958,23 @@ impl Timelines {
     }
 
     fn tell_draft_for(&mut self, room: &Room, room_id: &str, thread: Option<&str>) {
-        if !self.drafts_told.insert(threads::key(room_id, thread)) {
+        let Some(first) = self.stored_drafts.tell(room_id, thread) else {
             return;
-        }
+        };
         let room = room.clone();
         let room_id = room_id.to_owned();
         let thread = thread.map(str::to_owned);
         let events = self.events.clone();
         self.spawn_lookup(async move {
-            match drafts::load(&room, thread.as_deref()).await {
-                Ok(text) => {
-                    let _ = events.send(MatrixEvent::Draft {
-                        room_id,
-                        thread,
-                        text,
-                    });
-                }
-                Err(err) => {
-                    tracing::warn!(why = %logsafe::kind_any(&err), "could not load the draft")
-                }
+            // One that cannot be read is told later (`StoredDrafts::tell`).
+            if let Err(err) = first.read(&room, thread.as_deref()).await {
+                tracing::warn!(why = %logsafe::kind_any(&err), "could not load the draft");
+            } else if let Some(text) = first.to_tell() {
+                let _ = events.send(MatrixEvent::Draft {
+                    room_id,
+                    thread,
+                    text,
+                });
             }
         });
     }
@@ -2551,15 +2548,32 @@ impl Timelines {
                     }
                 });
             }
-            MatrixCmd::SaveDraft { room_id, text } => {
+            MatrixCmd::SaveDraft {
+                room_id,
+                text,
+                below_stored,
+            } => {
                 // Awaited here, not in a task of its own: drafts reach the store in
                 // the order they were written, and the one the UI sends right before
                 // `Shutdown` is on disk before the session loop gets to see that.
                 // A failure is told: the UI still has the text, and tries again.
                 let saved = match self.room(&room_id) {
-                    Ok(room) => drafts::save(&room, self.thread.as_deref(), text).await,
+                    Ok(room) => {
+                        let thread = self.thread.as_deref();
+                        let drafts = &mut self.stored_drafts;
+                        Box::pin(drafts.save(&room, thread, text, below_stored)).await
+                    }
                     Err(err) => Err(err),
                 };
+                // What it went below, if the UI does not know that yet: it could not be
+                // read as the room was opened, or its answer is still on the way.
+                if let Some(text) = self.stored_drafts.to_tell(&room_id, self.thread.as_deref()) {
+                    let _ = self.events.send(MatrixEvent::Draft {
+                        room_id: room_id.clone(),
+                        thread: self.thread.clone(),
+                        text,
+                    });
+                }
                 if let Err(err) = saved {
                     tracing::warn!(why = %logsafe::kind_any(&err), "could not save the draft");
                     let _ = self.events.send(MatrixEvent::DraftNotSaved {
@@ -2570,9 +2584,7 @@ impl Timelines {
             }
             MatrixCmd::ForgetDrafts { room_id, threads } => {
                 // Told again, should the room come back.
-                let in_room = threads::key(&room_id, Some(""));
-                self.drafts_told
-                    .retain(|key| *key != room_id && !key.starts_with(&in_room));
+                self.stored_drafts.forget_room(&room_id);
                 // The list can lose a room for a moment; its drafts stay then.
                 let still_in = self.room(&room_id).is_ok_and(|room| {
                     matches!(

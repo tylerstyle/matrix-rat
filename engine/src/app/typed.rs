@@ -349,6 +349,23 @@ impl App {
             && !(input != Input::Key && went.to.text_begins_in(&place, went.typed))
     }
 
+    /// Whether the user has looked, before `input`, at what the app has shown them by itself
+    /// since `shown`: they clicked, or paused as nobody does who is still typing.
+    pub(super) fn has_looked(&self, shown: Instant, input: Input) -> bool {
+        let typed = self
+            .keys_went
+            .as_ref()
+            .map_or(Typed::Nothing, |went| went.typed);
+        match input {
+            Input::Click => true,
+            Input::Text | Input::Words | Input::Key => {
+                let since = self.verify.last_key.map_or(shown, |last| last.max(shown));
+                since.elapsed() >= typed.pause()
+            }
+            Input::Other => false,
+        }
+    }
+
     /// Whether `input` is to go nowhere, because it was [meant for before](Self::meant_for_before).
     pub(super) fn drops_typed(&mut self, input: Input) -> bool {
         if !self.meant_for_before(input) {
@@ -414,11 +431,16 @@ impl App {
     }
 
     /// Does `what`, which the user has not asked for just now (an event of the worker, or its
-    /// end, or the clock): when it moves the keys, [`Self::drops_typed`] knows.
+    /// end, or the clock): when it moves the keys, [`Self::drops_typed`] knows. When it
+    /// changes the text of the message box, so does a shell with a field of its own
+    /// ([`Self::take_field_stale`]): the next letter of a word that is being composed there
+    /// brings the text as the field has it, without what came.
     pub(super) fn by_itself<T>(&mut self, what: impl FnOnce(&mut Self) -> T) -> T {
         // However long ago the last input was: the next may be on its way.
         let before = self.keys_place();
+        let (_, text) = self.composer_mark();
         let done = what(self);
+        self.field_stale |= self.composer_mark().1 != text;
         let now = self.keys_place();
         if before != now {
             // (Where what was being typed went along, as the user had asked, so did the field.)
@@ -453,11 +475,12 @@ impl App {
     /// For the tests: the last input, and what the app did with the keys since, was this much
     /// longer ago.
     #[cfg(test)]
-    fn time_passes(&mut self, time: Duration) {
+    pub(super) fn time_passes(&mut self, time: Duration) {
         let went = self.keys_went.as_mut();
         let app_did = went.map(|went| [went.moved.as_mut(), went.along.as_mut()]);
         let app_did = app_did.into_iter().flatten().flatten();
         let app_did = app_did.chain(self.field_taken.as_mut());
+        let app_did = app_did.chain(self.drafts.unseen_shown());
         for at in self.verify.last_key.iter_mut().chain(app_did) {
             *at = at.checked_sub(time).expect("the clock goes back that far");
         }
@@ -469,7 +492,7 @@ impl App {
             InputEvent::Paste(mut text) => zeroize::Zeroize::zeroize(&mut text),
             InputEvent::Edit { mut text, .. } => {
                 zeroize::Zeroize::zeroize(&mut text);
-                self.edit_dropped = true;
+                self.field_stale = true;
             }
             InputEvent::Key(_)
             | InputEvent::Mouse(_)
@@ -495,15 +518,16 @@ impl App {
     }
 
     /// Whether a shell with a text field of its own is to write it anew, asked each time it
-    /// shows there what the app has: it holds an [`InputEvent::Edit`] that went nowhere, or what
-    /// was typed for the place where the keys went before.
+    /// shows there what the app has: it holds an [`InputEvent::Edit`] that went nowhere, what
+    /// was typed for the place where the keys went before, or the message box without what the
+    /// app put there by itself.
     pub fn take_field_stale(&mut self) -> bool {
         let place = self.keys_place();
         let moved = self.field_place.as_ref() != Some(&place);
         if moved {
             self.field_place = Some(place);
         }
-        std::mem::take(&mut self.edit_dropped) || moved
+        std::mem::take(&mut self.field_stale) || moved
     }
 }
 

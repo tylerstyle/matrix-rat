@@ -9355,9 +9355,13 @@ if (sessionUrl && part("session")) {
   // The draft written before the stop was stored and came back: it goes, so that what
   // follows starts with an empty composer.
   if (await page.waitText(unsentDraft, 5000)) {
+    // Keys pressed as it comes were not meant for it, and leave it: somebody who has seen
+    // it pauses longer than this.
+    await sleep(1000);
     await page.key("3", "Digit3", 51, 1); // Alt-3 focus composer
     await sleep(100);
     await page.key("c", "KeyC", 67, 2); // Ctrl-C clears the composer
+    await page.waitGone(unsentDraft, 5000);
     await sleep(1600);
   }
 
@@ -10011,7 +10015,9 @@ if (sessionUrl && part("session")) {
         `${name} open again after the reload`, 10000));
     }
     ok("a reload opens the room that was open before", reopened.every(Boolean), JSON.stringify(reopened));
-    // Clear the draft so it does not linger.
+    // Clear the draft so it does not linger: once it has come back, and after a look at it
+    // (see the session part's draft of the stopped page).
+    if (await page.waitText(phDraft, 5000)) await sleep(1000);
     await page.key("3", "Digit3", 51, 1);
     await sleep(50);
     await page.key("c", "KeyC", 67, 2);

@@ -169,7 +169,6 @@ impl App {
         let draft = std::mem::take(&mut room.draft);
         self.composer.set_text(&draft);
         self.restore_room_marks(&id);
-        self.clear_carried_draft();
         if self.images.browser_pictures() {
             self.images.release_inline_bitmaps();
         }
