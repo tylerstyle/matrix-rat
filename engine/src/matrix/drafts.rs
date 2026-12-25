@@ -76,6 +76,8 @@ impl First {
 #[derive(Default)]
 struct Conversation {
     first: Arc<First>,
+    /// The UI has opened it, and waits to be told.
+    asked: bool,
     /// How often it could not be read as a draft was to go below it.
     unread: u8,
 }
@@ -102,6 +104,7 @@ impl StoredDrafts {
                     failing: failing.clone(),
                     ..First::default()
                 }),
+                asked: false,
                 unread: 0,
             })
     }
@@ -111,15 +114,19 @@ impl StoredDrafts {
     /// next time that is asked, or once it was read for a draft that goes below it
     /// ([`Self::to_tell`]).
     pub fn tell(&mut self, room_id: &str, thread: Option<&str>) -> Option<Arc<First>> {
-        let first = &self.conversation(room_id, thread).first;
+        let conversation = self.conversation(room_id, thread);
+        conversation.asked = true;
+        let first = &conversation.first;
         (!first.told.load(Ordering::Relaxed)).then(|| first.clone())
     }
 
-    /// What [`Self::save`] read there that the UI was not told yet: to be told now, or the
-    /// user would not know what is above their draft.
+    /// What [`Self::save`] read there that the UI has asked for and was not told yet: to be
+    /// told now, or the user would not know what is above their draft. (Before it has asked it
+    /// may not know the room yet: a draft kept from the session before goes to the store
+    /// ahead of the room list.)
     pub fn to_tell(&self, room_id: &str, thread: Option<&str>) -> Option<String> {
         let conversation = self.conversations.get(&threads::key(room_id, thread))?;
-        conversation.first.to_tell()
+        conversation.asked.then(|| conversation.first.to_tell())?
     }
 
     /// Stores `text` as [`save`] does. `below`: the UI does not know yet what is stored
@@ -328,6 +335,7 @@ mod tests {
         for given_up in [false, true] {
             save(&room, None, "old".to_owned()).await.expect("saved");
             let mut drafts = StoredDrafts::default();
+            let _ = drafts.tell(ROOM, None);
             drafts
                 .failing
                 .store(READS + u8::from(given_up), Ordering::SeqCst);

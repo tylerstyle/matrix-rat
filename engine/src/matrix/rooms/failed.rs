@@ -1156,6 +1156,21 @@ async fn a_draft_saved_as_its_room_opens_leaves_the_stored_one() {
     assert_eq!(stored.expect("it can be read"), "old\n\nnew");
 }
 
+/// A draft kept from the session before goes to the store as soon as there is a session, ahead
+/// of the room list: the UI would drop what it is told of a room it does not know. It is told
+/// once the room is opened.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_draft_saved_before_its_room_is_opened_leaves_the_stored_one_to_be_told_then() {
+    let mut stage = Stage::new(Refused::Message("never said"), 0).await;
+    let room = stage.holds_an_old_draft().await;
+    stage.write_untold("new").await;
+    assert_eq!(stage.told_by_now(), Vec::<String>::new());
+    stage.open(2).await;
+    assert_eq!(stage.told_draft().await, "old");
+    let stored = crate::matrix::drafts::load(&room, None).await;
+    assert_eq!(stored.expect("it can be read"), "old\n\nnew");
+}
+
 /// The stored draft cannot be read as its room is opened: the UI is told it when the room is
 /// opened again, or as soon as it was read for a draft that goes below it. Before, it was
 /// told nothing in that session, while "old" stood above each draft in the store.
