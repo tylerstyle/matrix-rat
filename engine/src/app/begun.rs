@@ -337,6 +337,35 @@ mod tests {
         }
     }
 
+    /// A window that was opened for a chat right away has no page before that one: the second
+    /// Esc closes it, also after a try that failed.
+    #[test]
+    fn the_second_esc_closes_a_window_that_was_opened_for_a_chat() {
+        for fails in [false, true] {
+            let (handle, mut commands) = MatrixHandle::for_test();
+            let mut app = App::new(&Config::default(), std::path::PathBuf::new(), Some(handle));
+            logged_in(&mut app, ME);
+            app.perform(Action::Manage(crate::manage::Click::Stage(Stage::Direct)));
+            assert!(window(&app).single);
+            type_in(&mut app, "@bob:example.org");
+            press(&mut app, KeyCode::Enter);
+            type_in(&mut app, "see you");
+            if fails {
+                app.on_matrix(MatrixEvent::Manage(ManageEvent::Opened {
+                    request: app.manage.requests_for_test(),
+                    result: Err("Could not start the chat: not now".into()),
+                }));
+                app.after_a_pause();
+            }
+            press(&mut app, KeyCode::Esc);
+            assert_eq!(message(&app), "see you", "{fails}");
+            press(&mut app, KeyCode::Esc);
+            assert!(app.modal.is_none(), "{fails}: {:?}", app.modal);
+            assert!(app.composer.is_empty(), "{fails}");
+            assert_eq!(asked(&mut commands), 1, "{fails}");
+        }
+    }
+
     /// Only the next Esc is the answer: after anything else that is done there, it asks anew.
     #[test]
     fn whatever_else_is_done_takes_the_question_back() {
@@ -653,6 +682,28 @@ mod tests {
         }));
         assert_eq!(app.composer.text(), "see you");
         assert!(!app.reload_held());
+    }
+
+    /// The second try is the answer to the first only for a few seconds, and only when it is
+    /// the same: Reload after Quit asks anew.
+    #[test]
+    fn quitting_with_a_message_begun_asks_anew_later_and_for_a_reload() {
+        let (mut app, _commands) = begun("see you");
+        app.perform(Action::Quit);
+        let (_, at) = app.manage.leaving.asked.as_mut().expect("it asked");
+        *at = at.checked_sub(LEAVE_AGAIN).unwrap();
+        app.perform(Action::Quit);
+        assert!(!app.should_quit(), "too late for an answer");
+
+        app.set_platform(Platform::Browser);
+        app.set_update_banner(UpdateBanner::Offer);
+        app.take_os_requests();
+        app.perform(Action::ApplyUpdate);
+        assert!(app.take_os_requests().is_empty());
+        assert!(toast(&app).contains("Reload again to leave anyway"));
+        assert!(app.reload_held() && !app.should_quit());
+        app.perform(Action::ApplyUpdate);
+        assert_eq!(app.take_os_requests(), [OsRequest::ApplyUpdate]);
     }
 
     /// Quit and Reload say what would be lost and wait; asked a second time, they go.

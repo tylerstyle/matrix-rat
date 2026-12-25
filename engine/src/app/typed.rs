@@ -175,6 +175,11 @@ impl Input {
     }
 }
 
+/// Whether the key bar still does nothing at `now`, after the app took a field at `taken`.
+fn bar_rests(taken: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(taken) < BAR_RESTS
+}
+
 impl App {
     /// Where a key goes now.
     pub(super) fn keys_place(&self) -> Place {
@@ -435,7 +440,7 @@ impl App {
     /// user closed starts no rest; nor does closing one end a rest that the app began.
     pub(super) fn key_bar_rests(&self) -> bool {
         self.field_taken
-            .is_some_and(|taken| taken.elapsed() < BAR_RESTS)
+            .is_some_and(|taken| bar_rests(taken, Instant::now()))
     }
 
     /// For the tests, where no time passes: the user looks at what has changed, and presses
@@ -1575,12 +1580,22 @@ mod tests {
                 app.on_matrix(login_again());
                 let first = field(&app);
                 assert!(matches!(app.modal, Some(Modal::Login(_))) && first.is_some());
-                for key in [BarKey::Tab, BarKey::Ctrl, BarKey::Down, BarKey::Palette] {
+                app.take_os_requests();
+                for key in [
+                    BarKey::Tab,
+                    BarKey::Ctrl,
+                    BarKey::Down,
+                    BarKey::Palette,
+                    BarKey::Paste,
+                    BarKey::Esc,
+                ] {
                     tap(&mut app, key, on_the_grid);
                 }
                 app.long_press_bar_key(BarKey::Alt);
                 assert_eq!(field(&app), first, "Tab and the arrow move nothing on");
                 assert!(matches!(app.modal, Some(Modal::Login(_))));
+                assert!(app.take_os_requests().is_empty(), "nothing is pasted");
+                assert!(!app.should_quit());
                 assert_eq!(app.key_bar_latch().ctrl, LatchState::Off);
                 assert_eq!(app.key_bar_latch().alt, LatchState::Off);
                 // A moment later the bar is one again.
@@ -1592,6 +1607,39 @@ mod tests {
                 assert_eq!(app.key_bar_latch().alt, LatchState::Locked);
             }
         }
+    }
+
+    /// To the moment.
+    #[test]
+    fn the_key_bar_rests_until_its_time_is_over() {
+        let taken = Instant::now();
+        let last = BAR_RESTS.checked_sub(Duration::from_millis(1)).unwrap();
+        assert!(bar_rests(taken, taken));
+        assert!(bar_rests(taken, taken + last));
+        assert!(!bar_rests(taken, taken + BAR_RESTS));
+    }
+
+    /// The app took a field away, and the user closes another one just after: the taps that
+    /// were on their way still are.
+    #[test]
+    fn closing_a_field_does_not_end_the_rest_of_the_key_bar() {
+        let (mut app, _commands) = writing_a_topic();
+        app.on_matrix(details(false));
+        assert!(app.key_bar_rests());
+        app.perform(Action::OpenPalette);
+        app.keys_moved_by_user();
+        field_holds(&mut app, "se");
+        assert_eq!(
+            app.text_focus()
+                .map(|focus| focus.text().to_owned())
+                .as_deref(),
+            Some("se")
+        );
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.modal.is_none(), "{:?}", app.modal);
+        assert!(app.key_bar_rests());
+        after(&mut app, BAR_RESTS);
+        assert!(!app.key_bar_rests());
     }
 
     /// A field that the user closed, or took along into the chat that was asked for, leaves

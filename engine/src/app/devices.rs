@@ -2892,6 +2892,25 @@ pub(super) mod tests {
         assert!(sent_recovery(&mut commands).is_some());
     }
 
+    /// Nor does a click on yes count in the first moment, on either of the two pages.
+    #[test]
+    fn a_click_on_yes_to_a_new_recovery_key_counts_after_the_first_moment() {
+        let (mut app, _terminal, mut commands) = with_recovery();
+        app.perform(Action::Devices(Click::ResetRecoveryKey));
+        for step in ["Ask", "Sure"] {
+            for armed in [false, true] {
+                let form = set_up_form(&mut app).expect("the question");
+                assert!(form.reset && format!("{form:?}").contains(step), "{form:?}");
+                assert_eq!(sent_recovery(&mut commands), None, "{step}");
+                if armed {
+                    arm(&mut app);
+                }
+                app.perform(Action::Devices(Click::Confirm));
+            }
+        }
+        assert!(sent_recovery(&mut commands).is_some());
+    }
+
     #[test]
     fn a_failed_set_up_says_why_and_can_be_tried_again() {
         let (mut app, mut terminal, mut commands) = without_recovery();
