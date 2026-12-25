@@ -1829,6 +1829,7 @@ impl Shell {
             self.field.composition_guard(),
             now_ms,
         );
+        self.field.guard_saw_key(down);
         self.hardware_keyboard.set(hw);
         self.set_latch(latch);
         (action, had_bar_modifier)
@@ -1967,6 +1968,11 @@ impl Shell {
     /// the others the letter.
     pub(crate) fn desktop_keydown(&self, down: &KeyDown<'_>, in_field: bool) -> Step {
         let mut in_field = in_field;
+        let confirms = self.field.composition_guard().ignores(down, dom::now_ms());
+        self.field.guard_saw_key(down);
+        if confirms {
+            return Step::Stop;
+        }
         if !in_field && typing::is_plain_dead(down) {
             let covered = self.video_interactive();
             let focus = self.app.try_borrow().ok().and_then(|app| app.text_focus());

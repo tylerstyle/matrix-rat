@@ -25,6 +25,7 @@ use crate::field::{
     FieldSelection, FieldTarget, GestureFocus, PendingCompositionRead, PointerModality,
     SyncedFieldSnapshot,
 };
+use crate::keys::KeyDown;
 use crate::typing::{self, FieldPart, Holder, Typing};
 
 /// Live DOM handles and state for the native text field (`Overlay` on phones and `Desktop` on
@@ -243,6 +244,18 @@ impl TextField {
 
     pub(crate) fn composition_guard(&self) -> CompositionGuard {
         self.composition_guard.get()
+    }
+
+    /// A `keydown` in the field, after [`CompositionGuard::ignores`] was asked about it. The
+    /// browser says with each whether it composes: a composition whose end it never told is
+    /// over with the first that does not.
+    pub(crate) fn guard_saw_key(&self, down: &KeyDown<'_>) {
+        if self.is_desktop() && !down.composing && down.key_code != 229 {
+            self.composing.set(false);
+        }
+        let mut guard = self.composition_guard.get();
+        guard.on_key(down);
+        self.composition_guard.set(guard);
     }
 
     pub(crate) fn on_composition_start(&self) {

@@ -212,7 +212,7 @@ impl Typing {
 }
 
 /// Whether `key` is a modifier or a lock on its own.
-fn is_modifier(key: &str) -> bool {
+pub fn is_modifier(key: &str) -> bool {
     matches!(
         key,
         "Shift"

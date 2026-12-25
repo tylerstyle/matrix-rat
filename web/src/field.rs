@@ -60,10 +60,18 @@ pub fn is_desktop_safari_ua(user_agent: &str, max_touch_points: i32) -> bool {
 
 /// Guards against desktop Safari sending `compositionend` immediately before the confirming
 /// `Enter` `keydown` (with `isComposing == false`).
+///
+/// Only the first key after the composition can be that `Enter`, and only an input method has
+/// candidates to confirm: after an accent from a dead key ("café") an `Enter` as fast is the
+/// user's.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CompositionGuard {
     enabled: bool,
     last_end_ms: Option<f64>,
+    /// The last key was a dead key.
+    dead_key: bool,
+    /// The composition began with a dead key.
+    accent: bool,
 }
 
 impl Default for CompositionGuard {
@@ -78,18 +86,41 @@ impl CompositionGuard {
         Self {
             enabled,
             last_end_ms: None,
+            dead_key: false,
+            accent: false,
         }
+    }
+
+    /// Takes note of a `keydown` in the field, after [`Self::ignores`] was asked about it.
+    pub fn on_key(&mut self, down: &KeyDown<'_>) {
+        if crate::typing::is_modifier(down.key) {
+            return;
+        }
+        self.last_end_ms = None;
+        let dead = down.key == "Dead";
+        self.dead_key = dead && !down.composing;
+        // Some versions of WebKit begin the composition before they send its first key.
+        self.accent |= dead && down.composing;
+    }
+
+    /// Whether `down` is the `Enter` that has just confirmed a candidate.
+    pub fn ignores(self, down: &KeyDown<'_>, now_ms: f64) -> bool {
+        down.key == "Enter"
+            && !(down.ctrl || down.alt || down.shift || down.meta || down.composing)
+            && down.key_code != 229
+            && self.ignores_enter(now_ms)
     }
 
     /// Clears any prior `compositionend` timestamp when a new composition begins.
     pub fn on_composition_start(&mut self) {
         self.last_end_ms = None;
+        self.accent = std::mem::take(&mut self.dead_key);
     }
 
     /// Records the `compositionend` timestamp (`performance.now()` / `Date.now()`) when
     /// enabled.
     pub fn on_composition_end(&mut self, now_ms: f64) {
-        if !self.enabled {
+        if !self.enabled || std::mem::take(&mut self.accent) {
             self.last_end_ms = None;
             return;
         }
@@ -114,7 +145,7 @@ impl CompositionGuard {
 
     /// Resets the guard (on room change, send/submit, Esc, blur, or shell stop).
     pub fn clear(&mut self) {
-        self.last_end_ms = None;
+        *self = Self::new(self.enabled);
     }
 }
 
@@ -881,12 +912,7 @@ pub fn route_field_key_guarded(
         return FieldKeyAction::Native;
     }
 
-    if down.key == "Enter"
-        && !down.ctrl
-        && !down.alt
-        && !down.shift
-        && composition_guard.ignores_enter(now_ms)
-    {
+    if composition_guard.ignores(down, now_ms) {
         return FieldKeyAction::Ignore;
     }
 
@@ -3181,6 +3207,65 @@ mod tests {
         assert!(guard.ignores_enter(2010.0));
         guard.clear();
         assert!(!guard.ignores_enter(2010.0));
+    }
+
+    #[test]
+    fn the_enter_right_after_an_accent_or_after_another_key_is_the_users() {
+        let enter = KeyDown {
+            key_code: 13,
+            ..down("Enter", "Enter")
+        };
+        let ime = |key| KeyDown {
+            composing: true,
+            key_code: 229,
+            ..down(key, "")
+        };
+        let dead = down("Dead", "Equal");
+        let guard = |before: &[KeyDown<'_>], after: &[KeyDown<'_>]| {
+            let mut guard = CompositionGuard::new(true);
+            for key in before {
+                guard.on_key(key);
+            }
+            guard.on_composition_start();
+            guard.on_key(&ime("e"));
+            guard.on_composition_end(1000.0);
+            for key in after {
+                assert!(!guard.ignores(key, 1005.0), "{}", key.key);
+                guard.on_key(key);
+            }
+            guard.ignores(&enter, 1010.0)
+        };
+        // An input method's candidate: its Enter comes as a key of its own.
+        assert!(guard(&[ime("n")], &[]));
+        assert!(guard(&[ime("n")], &[down("Shift", "ShiftLeft")]));
+        // Safari's usual order: it comes as the input method's, and the next Enter sends.
+        assert!(!guard(
+            &[ime("n")],
+            &[KeyDown {
+                key_code: 229,
+                ..enter
+            }]
+        ));
+        assert!(!guard(&[ime("n")], &[down("a", "KeyA")]));
+        // "é" from a dead key: whoever is quick sends it.
+        assert!(!guard(&[dead], &[]));
+        assert!(!guard(&[dead, down("Shift", "ShiftLeft")], &[]));
+        // A dead key that was given up says nothing about the next word.
+        assert!(guard(&[dead, down("a", "KeyA"), ime("n")], &[]));
+
+        // The composition of a dead key that begins before the key is sent.
+        let mut early = CompositionGuard::new(true);
+        early.on_composition_start();
+        early.on_key(&KeyDown {
+            composing: true,
+            ..dead
+        });
+        early.on_composition_end(1000.0);
+        assert!(!early.ignores(&enter, 1010.0));
+        // And not for the one after it.
+        early.on_composition_start();
+        early.on_composition_end(2000.0);
+        assert!(early.ignores(&enter, 2010.0));
     }
 
     #[test]
