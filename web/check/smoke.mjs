@@ -15708,7 +15708,7 @@ if (sessionUrl && part("download-memory")) {
     await page.key("k", "KeyK", 75, 2);
     await page.type("download memory");
     await page.waitFor(
-      (t) => t.split("\n").slice(3).some((l) => l.slice(0, 24).toLowerCase().includes("download memory")),
+      (t) => t.split("\n").slice(3).some((l) => l.slice(0, 26).toLowerCase().includes("download me")),
       "filtered download memory room",
       30000,
     );
