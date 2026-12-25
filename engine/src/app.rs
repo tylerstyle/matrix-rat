@@ -66,8 +66,8 @@ mod verify;
 mod video;
 mod voice;
 
-pub use attach::{AttachState, ReloadLoses};
 pub(crate) use attach::Scope;
+pub use attach::{AttachState, ReloadLoses};
 #[cfg(not(target_family = "wasm"))]
 pub use drafts::{
     PendingDraftsLoad, empty_pending_drafts_in_place, load_pending_drafts_for_user,
