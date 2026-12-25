@@ -875,6 +875,9 @@ pub struct App {
     typing_from: Option<(u64, u64)>,
     /// Where the user's last input left the keys (`typed`).
     keys_went: Option<typed::KeysWent>,
+    /// When the app last took a text field away by itself: the key bar rests for a moment
+    /// ([`Self::key_bar_rests`]).
+    field_taken: Option<Instant>,
     /// An edit went nowhere, and where the keys went when [`Self::take_field_stale`] was asked
     /// last.
     edit_dropped: bool,
@@ -1528,6 +1531,7 @@ impl App {
             typing_sent: None,
             typing_from: None,
             keys_went: None,
+            field_taken: None,
             edit_dropped: false,
             field_place: None,
             typing_notices: true,
@@ -8990,8 +8994,7 @@ impl App {
         if let Some(HitId::KeyBar(key)) = hit
             && matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
         {
-            self.dirty = true;
-            if let Some(event) = self.key_bar_latch.press_bar(key) {
+            if let Some(event) = self.press_bar_key(key) {
                 self.on_event(event);
             }
             return;

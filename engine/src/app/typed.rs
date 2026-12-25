@@ -39,6 +39,11 @@ const WORD_TAKES: Duration = Duration::from_secs(1);
 /// meanwhile, a key is still one for the window where it was begun ([`App::along`]).
 const ALONG: Duration = WORD_TAKES;
 
+/// For this long after the app took a text field away by itself, a tap on the key bar does
+/// nothing: an on-screen keyboard closes with the field, and the bar comes to where the keys
+/// were that the user still taps.
+const BAR_RESTS: Duration = crate::verify::GUARD;
+
 /// Said when the first of what was typed goes nowhere, and nothing else is said already. Short
 /// enough for a phone's width.
 pub(super) const TYPED_FOR_BEFORE: &str = "Screen changed: pause, then type on";
@@ -407,14 +412,30 @@ impl App {
     /// end, or the clock): when it moves the keys, [`Self::drops_typed`] knows.
     pub(super) fn by_itself<T>(&mut self, what: impl FnOnce(&mut Self) -> T) -> T {
         // However long ago the last input was: the next may be on its way.
-        let before = self.keys_went.is_some().then(|| self.keys_place());
+        let before = self.keys_place();
         let done = what(self);
-        if before.is_some_and(|before| before != self.keys_place())
-            && let Some(went) = &mut self.keys_went
-        {
-            went.moved = Some(Instant::now());
+        let now = self.keys_place();
+        if before != now {
+            // (Where what was being typed went along, as the user had asked, so did the field.)
+            let along = |went: &KeysWent| went.along.is_some() && went.to == now;
+            if before.field.is_some()
+                && before.field != now.field
+                && !self.keys_went.as_ref().is_some_and(along)
+            {
+                self.field_taken = Some(Instant::now());
+            }
+            if let Some(went) = &mut self.keys_went {
+                went.moved = Some(Instant::now());
+            }
         }
         done
+    }
+
+    /// Whether a tap on the key bar does nothing just now, see [`BAR_RESTS`]. One that comes
+    /// after the user closed a field counts at once.
+    pub(super) fn key_bar_rests(&self) -> bool {
+        self.field_taken
+            .is_some_and(|taken| taken.elapsed() < BAR_RESTS)
     }
 
     /// For the tests, where no time passes: the user looks at what has changed, and presses
@@ -431,6 +452,7 @@ impl App {
         let went = self.keys_went.as_mut();
         let app_did = went.map(|went| [went.moved.as_mut(), went.along.as_mut()]);
         let app_did = app_did.into_iter().flatten().flatten();
+        let app_did = app_did.chain(self.field_taken.as_mut());
         for at in self.verify.last_key.iter_mut().chain(app_did) {
             *at = at.checked_sub(time).expect("the clock goes back that far");
         }
@@ -1352,6 +1374,91 @@ mod tests {
         answered(&mut app, Ok(CATS.into()));
         app.on_matrix(both());
         assert!(app.composer.is_empty());
+    }
+
+    /// The on-screen keyboard closes with the field that the app takes away, and the key bar
+    /// comes to where its keys were: the taps that are still on their way there do nothing.
+    #[test]
+    fn the_key_bar_rests_for_a_moment_after_the_app_took_the_field_away() {
+        use crate::keybar::{BarKey, LatchState};
+        type Typing = fn(&mut App);
+        let typing: [Typing; 3] = [
+            |app| field_holds(app, "see you at"),
+            // Nothing yet: the field was tapped only.
+            |_| {},
+            // The recovery key, in the window that asks for it.
+            |app| {
+                app.on_matrix(MatrixEvent::Recovery(
+                    crate::matrix::RecoveryStatus::NeedsKey,
+                ));
+                app.on_tick();
+                assert!(matches!(app.modal, Some(Modal::Recovery(_))));
+                field_holds(app, "EsTx 1234");
+            },
+        ];
+        let tap = |app: &mut App, key: BarKey, on_the_grid: bool| {
+            if on_the_grid {
+                drawn(app);
+                let at = app.hits.rect_of(HitId::KeyBar(key)).expect("on the bar");
+                app.on_event(InputEvent::Mouse(MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: at.x,
+                    row: at.y,
+                    modifiers: KeyModifiers::NONE,
+                }));
+            } else if let Some(event) = app.press_bar_key(key) {
+                app.on_event(event);
+            }
+        };
+        let field = |app: &App| app.text_focus().map(|focus| focus.label());
+        for begin in typing {
+            for on_the_grid in [false, true] {
+                let (mut app, _commands) = connected();
+                app.set_platform(crate::platform::Platform::Browser);
+                app.set_key_bar(true);
+                begin(&mut app);
+                app.on_matrix(login_again());
+                let first = field(&app);
+                assert!(matches!(app.modal, Some(Modal::Login(_))) && first.is_some());
+                for key in [BarKey::Tab, BarKey::Ctrl, BarKey::Down, BarKey::Palette] {
+                    tap(&mut app, key, on_the_grid);
+                }
+                app.long_press_bar_key(BarKey::Alt);
+                assert_eq!(field(&app), first, "Tab and the arrow move nothing on");
+                assert!(matches!(app.modal, Some(Modal::Login(_))));
+                assert_eq!(app.key_bar_latch().ctrl, LatchState::Off);
+                assert_eq!(app.key_bar_latch().alt, LatchState::Off);
+                // A moment later the bar is one again.
+                after(&mut app, BAR_RESTS);
+                tap(&mut app, BarKey::Ctrl, on_the_grid);
+                assert_eq!(app.key_bar_latch().ctrl, LatchState::Latched);
+                tap(&mut app, BarKey::Ctrl, on_the_grid);
+                app.long_press_bar_key(BarKey::Alt);
+                assert_eq!(app.key_bar_latch().alt, LatchState::Locked);
+            }
+        }
+    }
+
+    /// A field that the user closed, or took along into the chat that was asked for, leaves
+    /// the bar as it is.
+    #[test]
+    fn the_key_bar_does_not_rest_after_what_the_user_did_with_the_field() {
+        use crate::keybar::BarKey;
+        let (mut app, mut commands) = connected();
+        app.set_platform(crate::platform::Platform::Browser);
+        app.set_key_bar(true);
+        app.perform(Action::OpenPalette);
+        field_holds(&mut app, "se");
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.modal.is_none() && !app.key_bar_rests());
+        chat_asked_for(&mut app, &mut commands);
+        field_holds(&mut app, "hello");
+        answered(&mut app, Ok(CATS.into()));
+        assert_eq!(app.composer.text(), "hello");
+        assert!(!app.key_bar_rests());
+        let event = app.press_bar_key(BarKey::Left).expect("an arrow");
+        app.on_event(event);
+        assert_eq!(app.composer.cursor(), 4);
     }
 
     /// Keys that type nothing are held back only for a moment, however fast they follow each

@@ -14,7 +14,7 @@ use super::{App, KeyFrom};
 use crate::action::{Action, Pane};
 use crate::composer::clean_raw;
 use crate::devices::{KeysStage, SessionStage};
-use crate::input::{KeyCode, KeyEvent, KeyModifiers, ShellCommand};
+use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers, ShellCommand};
 use crate::lineedit::{EditOutcome, LineEdit};
 use crate::manage::{NewPopup, RoomSetting, SettingSubview, Stage as NewStage};
 use crate::modal::{Modal, PollFormSlot, ReasonConfirmKind, ReportForm};
@@ -651,11 +651,22 @@ impl App {
         }
     }
 
+    /// A tap on `key` of the key bar: the event it stands for, for [`Self::on_event`]. None
+    /// for `Ctrl` and `Alt`, which wait for the next key, and for any key just after the app
+    /// took the text field away ([`Self::key_bar_rests`]).
+    pub fn press_bar_key(&mut self, key: crate::keybar::BarKey) -> Option<InputEvent> {
+        if self.key_bar_rests() {
+            return None;
+        }
+        self.dirty = true;
+        self.key_bar_latch.press_bar(key)
+    }
+
     /// Handles a long-press (>= 450 ms) on `Ctrl` or `Alt` on the key bar: locks the
     /// modifier across keys and shows a reminder toast when entering the locked state.
     pub fn long_press_bar_key(&mut self, key: crate::keybar::BarKey) {
         use crate::keybar::BarKey;
-        if self.key_bar_latch.long_press_bar(key) {
+        if !self.key_bar_rests() && self.key_bar_latch.long_press_bar(key) {
             let note = match key {
                 BarKey::Ctrl => "Ctrl is locked: tap Ctrl to release",
                 BarKey::Alt => "Alt is locked: tap Alt to release",
@@ -1845,7 +1856,6 @@ mod tests {
     use crate::complete::{Member, MentionKind, MentionMark};
     use crate::devices::{ExportForm, ImportForm, KeysPopup, Rename, SessionsPopup, SignOut};
     use crate::grant::{Grant, Step};
-    use crate::input::InputEvent;
     use crate::manage::{BanPrompt, Confirm, InfoPopup, InfoRow, PreviewButton, RoleChooser};
     use crate::matrix::{
         EmoteCatalog, EmotePack, MatrixCmd, MatrixHandle, RoomDetails, RoomSettingsPower,
@@ -3472,7 +3482,7 @@ mod tests {
 
     /// How a key of the key bar comes in: as the browser's shell sends a tap on it (the
     /// bar's `Ctrl` and `Alt` are the app's, the shell keeps them in step), or as a click
-    /// on the bar the engine drew. Both go through `ModifierLatch::press_bar`.
+    /// on the bar the engine drew. Both go through `App::press_bar_key`.
     #[derive(Debug, Clone, Copy)]
     enum Via {
         Shell,
@@ -3492,10 +3502,7 @@ mod tests {
         match via {
             Via::Shell => {
                 // What `Shell::press_bar_key` does with a tap on the bar.
-                let mut latch = app.key_bar_latch();
-                let event = latch.press_bar(key);
-                app.set_key_bar_latch(latch);
-                if let Some(event) = event {
+                if let Some(event) = app.press_bar_key(key) {
                     app.on_event(event);
                 }
             }
