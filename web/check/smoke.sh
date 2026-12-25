@@ -42,7 +42,7 @@ custom_dist="${SMOKE_DIST:-}"
 # Disjoint full-run shards for SMOKE_PARALLEL=1 (verified against smoke.mjs in test_tools.py).
 # Live parts that share the test homeserver's alice/bob accounts stay serialized in LIVE_MAIN.
 SMOKE_SHARD_OFFLINE_A="plain,leftovers,demo,gif-browser,touch,keybar,viewport,field"
-SMOKE_SHARD_OFFLINE_B="kb,framed,scheme,links,files,push,worker"
+SMOKE_SHARD_OFFLINE_B="kb,desktop-typing,framed,scheme,links,files,push,worker"
 SMOKE_SHARD_LIVE_MAIN="doctor,session,leftovers-live,avatars,decode,playback,video-poster,send-memory,big-upload,download-memory,picture-metadata,video,emoji-web,voice,olm-unwedge,crash-note,browser-crash-safety,session-end,wake"
 SMOKE_SHARD_LIVE_PHONE="old-logins,phone-live,new-chat,first-room"
 

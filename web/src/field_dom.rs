@@ -347,8 +347,9 @@ impl TextField {
             }
             FieldPresentation::Desktop => {
                 let _ = self.container.remove_attribute("hidden");
-                // Never `mr-field-focused`: no click is for the field.
                 let _ = classes.add_1("mr-field-overlay");
+                // No click is for the field, not even after a touch that was.
+                let _ = classes.remove_1("mr-field-focused");
             }
             FieldPresentation::Bar => {
                 let _ = classes.remove_1("mr-field-overlay");
