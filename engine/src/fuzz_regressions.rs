@@ -14,8 +14,8 @@ use crate::fuzzing::{Check, TARGETS};
 use crate::time::Instant;
 
 /// Cases in `fuzz/regressions/` that fail until their fix lands: (target, file). Their
-/// findings are in the reasons of their ignored tests below. None at the moment.
-const OPEN: &[(&str, &str)] = &[];
+/// findings are in the reasons of their ignored tests below.
+const OPEN: &[(&str, &str)] = &[("images", "jpeg-dc-times-quantiser-overflows")];
 
 /// Longer than this for one case is work growing faster than its input, not a slow
 /// machine: the unoptimised test build takes well under a second for every seed.
@@ -245,6 +245,15 @@ fn a_wide_syllable_beside_a_letter_without_a_width_is_one_row() {
 #[test]
 fn a_scala_line_that_sent_the_grammar_in_circles_is_coloured_in_time() {
     replay_case("highlight", "scala-grammar-in-circles");
+}
+
+/// Found by the fuzzer: zune-jpeg 0.5.15 multiplies a broken picture's value past i32
+/// (bitstream.rs). Only builds with overflow checks end there: a released one wraps round
+/// and shows the picture. Fixed in 0.5.17, which is two and a half times as much code.
+#[test]
+#[ignore = "zune-jpeg 0.5.15 overflows where overflow checks are on; un-ignore with its update"]
+fn a_jpeg_whose_values_overflow_is_decoded() {
+    replay_case("images", "jpeg-dc-times-quantiser-overflows");
 }
 
 /// C2-3: our width was not the one ratatui draws in (text.rs).
