@@ -119,23 +119,13 @@ fn install_panic_hook() {
         let ended_well = ENDED_WELL.load(Ordering::SeqCst);
         let file = info.location().map(std::panic::Location::file);
         let line = info.location().map(std::panic::Location::line);
-        if !page::should_record_rust_panic(&PANICKED, already_recorded, ended_well) {
-            if ended_well && let (Some(file), Some(line)) = (file, line) {
-                dom::log_kind(&format!(
-                    "this page had stopped before; a task left over panicked at {}:{}",
-                    page::place(file),
-                    line
-                ));
-            }
-            return;
+        let report = page::panic_report(&PANICKED, already_recorded, ended_well);
+        if let Some(said) = page::panic_line(report, file, line) {
+            dom::log_kind(&said);
         }
-        match (file, line) {
-            (Some(file), Some(line)) => dom::log_kind(&format!(
-                "stopped by a panic at {}:{}",
-                page::place(file),
-                line
-            )),
-            _ => dom::log_kind("stopped by a panic"),
+        match report {
+            page::PanicReport::Record => {}
+            page::PanicReport::LeftOver | page::PanicReport::Ignore => return,
         }
         let now = crash::now_utc_secs();
         let demo = page::wants_demo(&dom::search());

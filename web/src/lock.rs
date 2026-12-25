@@ -1000,7 +1000,9 @@ struct PeerSession {
 
 impl PeerSession {
     /// Whether this tab, awake again, no longer has the session: also if `mr.tab_owner` names
-    /// nobody, as after a tab that took over and was closed.
+    /// nobody, as after a tab that took over and was closed. Stricter than the heartbeat
+    /// (`tab_lock::may_write_heartbeat`) on purpose, also for a tab that could never write its
+    /// entry: after a sleep nothing proves that no other tab took over.
     fn was_stolen(&self) -> bool {
         self.lost.get()
             || tab_lock::peer_owner_stolen(
