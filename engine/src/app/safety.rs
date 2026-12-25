@@ -1008,6 +1008,7 @@ mod tests {
             request: req1,
             result: Err("Cancelled".into()),
         }));
+        app.after_a_pause();
         if let Some(Modal::New(popup)) = &mut app.modal {
             popup.user.set("@frank:example.org");
         }

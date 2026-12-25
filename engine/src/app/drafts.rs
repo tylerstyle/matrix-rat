@@ -631,6 +631,50 @@ impl App {
         self.drafts.carried = None;
     }
 
+    /// The first message to somebody, begun while the chat was being made: it goes into the
+    /// message box of that chat, which is open now, with the caret where it was. Unsent, and
+    /// after what waits there. False if the box holds a message that is being changed: the
+    /// new one waits behind that, and nothing of it is typed into the other.
+    pub(super) fn go_on_in_chat(&mut self, text: &str, cursor: usize) -> bool {
+        // An Enter too many is no message.
+        let text = if text.trim().is_empty() { "" } else { text };
+        // What the chat has is looked at first, so that what comes counts as written now.
+        self.note_draft();
+        let editing = matches!(self.compose_mode, ComposeMode::Edit(_));
+        if text.is_empty() {
+            return !editing;
+        }
+        if editing {
+            let stash = self.edit_stash.take().unwrap_or_default();
+            self.edit_stash = Some(if stash.trim().is_empty() {
+                text.to_owned()
+            } else {
+                format!("{stash}\n\n{text}")
+            });
+            self.show_toast("Your new message waits until the change is done");
+        } else {
+            let scope = self.attach_scope();
+            if let Some((room_id, _)) = &scope {
+                self.save_room_marks(room_id);
+            }
+            let draft = self.composer.take();
+            self.clear_completion_marks();
+            self.composer.set_text_with_cursor(text, cursor);
+            if let Some(scope) = scope {
+                if draft.trim().is_empty() {
+                    // One in the store may be on its way.
+                    self.note_carried_draft(scope);
+                } else {
+                    self.merge_saved_draft(&scope, &draft, true);
+                }
+            }
+            self.sync_completion();
+        }
+        self.note_draft();
+        self.dirty = true;
+        !editing
+    }
+
     /// Prepends `draft` (with `draft_marks`) above the current composer text, preserving
     /// cursor position, anchoring each segment's marks strictly inside its own text, and
     /// explaining via a toast.

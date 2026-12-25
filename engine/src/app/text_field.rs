@@ -12,6 +12,7 @@ use zeroize::Zeroizing;
 use super::thread_list;
 use super::{App, KeyFrom};
 use crate::action::{Action, Pane};
+use crate::composer::clean_raw;
 use crate::devices::{KeysStage, SessionStage};
 use crate::input::{KeyCode, KeyEvent, KeyModifiers, ShellCommand};
 use crate::lineedit::{EditOutcome, LineEdit};
@@ -39,6 +40,7 @@ pub struct TextFocus {
     enter: EnterHint,
     focused: bool,
     auto_focus: bool,
+    one_row: bool,
 }
 
 impl TextFocus {
@@ -90,6 +92,12 @@ impl TextFocus {
     pub fn auto_focus(&self) -> bool {
         self.auto_focus
     }
+
+    /// Whether the text, line breaks and all, is shown in one row that scrolls sideways: a
+    /// shell's field of several rows does not wrap it then.
+    pub fn one_row(&self) -> bool {
+        self.one_row
+    }
 }
 
 /// Never prints the text, nor for a secret its length or caret.
@@ -108,6 +116,7 @@ impl fmt::Debug for TextFocus {
             .field("enter", &self.enter)
             .field("focused", &self.focused)
             .field("auto_focus", &self.auto_focus)
+            .field("one_row", &self.one_row)
             .finish()
     }
 }
@@ -144,7 +153,8 @@ pub enum SecretKind {
 /// What a text target takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TextKind {
-    /// The composer: a message, with line breaks (from the composer's menu on a phone).
+    /// The composer: a message, with line breaks (from the composer's menu on a phone). Also
+    /// the message that is begun while its chat is being made: it goes on in the composer.
     Composer,
     /// One line of plain text.
     Line(LineKind),
@@ -320,6 +330,7 @@ impl App {
                 enter: EnterHint::Send,
                 focused,
                 auto_focus: false,
+                one_row: false,
             },
             Focused::Line {
                 target,
@@ -351,8 +362,10 @@ impl App {
                             | InputTarget::GlobalSearchQuery
                             | InputTarget::InfoEdit(_)
                             | InputTarget::DownloadDir
+                            | InputTarget::NewField(NewPopup::MESSAGE)
                     )
                 ) || (target == LineTarget::RoomFilter && self.sidebar.filter_active),
+                one_row: field.is_message(),
             },
         })
     }
@@ -578,9 +591,21 @@ impl App {
         Some((rect.x, rect.y, rect.width, rect.height))
     }
 
-    /// First visible wrapped row of the composer from the last drawn frame.
+    /// First visible wrapped row of the composer from the last drawn frame; of the message
+    /// that is begun while its chat is being made, the line with the caret.
     pub fn composer_first_row(&self) -> usize {
+        if let Some(message) = self.message_begun() {
+            return message[..message.cursor()].matches('\n').count();
+        }
         self.composer_view.first_row
+    }
+
+    /// The message being typed while its chat is made, if that is what is typed now.
+    pub(super) fn message_begun(&self) -> Option<&LineEdit> {
+        match &self.modal {
+            Some(Modal::New(popup)) if popup.takes_message() => Some(&popup.message),
+            _ => None,
+        }
     }
 
     /// What is in the composer now: for the browser's stopped page, which offers to copy
@@ -875,6 +900,19 @@ impl App {
                 )
             }
             Modal::New(popup) => {
+                // It is called as the message box is, where what is typed goes on once the
+                // chat is open. Nothing is sent from here.
+                if popup.takes_message() {
+                    return line_when(
+                        T::NewField(NewPopup::MESSAGE),
+                        TextKind::Composer,
+                        &popup.message,
+                        "Message",
+                        "Send",
+                        false,
+                        Send,
+                    );
+                }
                 if popup.busy.is_some() {
                     return None;
                 }
@@ -1315,7 +1353,7 @@ impl App {
         let (text, at) = if raw == self.composer.text() {
             (raw.to_owned(), raw_cursor)
         } else {
-            (composer_text(raw), composer_text(&raw[..raw_cursor]).len())
+            (clean_raw(raw), clean_raw(&raw[..raw_cursor]).len())
         };
         let at = crate::composer::floor_grapheme(&text, at);
         let changed = text != self.composer.text();
@@ -1423,7 +1461,7 @@ impl App {
                 };
                 let stage = popup.stage;
                 let outcome = popup.field_at_mut(slot).map_or(Ignored, set);
-                if outcome.changed() {
+                if slot != NewPopup::MESSAGE && outcome.changed() {
                     popup.error = None;
                     match stage {
                         NewStage::Direct | NewStage::Invite => self.on_user_search_input_changed(),
@@ -1708,6 +1746,10 @@ impl App {
     /// One of the shell's own buttons; each goes the way of an action or key there is.
     pub(super) fn on_shell(&mut self, command: ShellCommand) {
         match command {
+            // (The Enter of an on-screen keyboard. The chat is not there to send it to.)
+            ShellCommand::Submit if self.message_begun().is_some() => {
+                self.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            }
             ShellCommand::Submit => {
                 if !self.text_submit().is_some_and(|(_, enabled)| enabled) {
                     return;
@@ -1754,13 +1796,6 @@ impl App {
             }
         }
     }
-}
-
-/// What the composer keeps of `raw`: its line breaks made `\n` (as a paste's are), then
-/// cleaned as everything put into it is ([`crate::composer::clean`]). Character by
-/// character, so the start of `raw` gives the start of the result.
-fn composer_text(raw: &str) -> String {
-    crate::composer::clean(&raw.replace("\r\n", "\n").replace('\r', "\n"))
 }
 
 /// `at` at most `text`'s length and moved down to a character boundary.

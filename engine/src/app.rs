@@ -2136,7 +2136,8 @@ impl App {
     /// (the browser's setting "Enter on phones"); the default is a new line. The browser
     /// shell reads it for the keyboard's Enter, the app itself for `↵`.
     pub fn phone_enter_sends(&self) -> bool {
-        self.phone_enter == crate::config::PhoneEnter::Send
+        // (Not while the chat is only being made: its first message is not sent from there.)
+        self.phone_enter == crate::config::PhoneEnter::Send && self.message_begun().is_none()
     }
 
     /// The browser font size in CSS pixels (`10..=24`, default `15`).
@@ -4144,7 +4145,10 @@ impl App {
                     form.busy = false;
                 }
                 Modal::New(popup) => {
-                    popup.busy = None;
+                    if popup.made.is_some() {
+                        self.manage.forget_pending_open();
+                    }
+                    popup.stop_waiting();
                 }
                 Modal::RoomInfo(popup) => {
                     popup.busy = None;
@@ -4447,6 +4451,9 @@ impl App {
         if let Some(Modal::New(popup)) = &mut self.modal {
             popup.clear_user_search();
             popup.clear_dir_search();
+            // What was written to somebody goes with the account it was written from.
+            popup.stop_waiting();
+            popup.message.clear();
         }
         // Popups that show the session's rooms or messages go with it (an archive or a
         // catch-up among them: what ran for it was forgotten above).
@@ -8241,11 +8248,20 @@ impl App {
         if self.drops_typed(input) {
             return self.wipe_typed(event);
         }
+        let along = self.along(&event);
+        if along == typed::Along::Nowhere {
+            return;
+        }
         let before = self.keys_place();
         self.show_open_field(&event);
         self.typing_from = Some(self.composer_mark());
         self.first_room_used(&event);
         match event {
+            _ if along == typed::Along::NewLine => {
+                self.perform(Action::Newline);
+                self.update_typing();
+                self.note_draft();
+            }
             InputEvent::Key(key) if key.kind != KeyEventKind::Release => {
                 self.on_key(key);
                 self.update_typing();
@@ -9537,7 +9553,7 @@ impl App {
             }
             InputTarget::NewField(slot) => {
                 if let Some(Modal::New(popup)) = &mut self.modal
-                    && popup.busy.is_none()
+                    && (popup.busy.is_none() || slot == crate::manage::NewPopup::MESSAGE)
                 {
                     if slot < popup.slots() {
                         popup.focus = slot;
@@ -9710,6 +9726,7 @@ impl App {
         self.older_retry_tick(crate::time::Instant::now());
         self.verify_tick();
         self.tell_later_tick();
+        self.made_chat_tick();
         // Also after a window closed by itself (`on_event` sees the others close).
         self.gallery_back();
         self.end_lost_gallery_walk();
@@ -17057,6 +17074,8 @@ mod tests {
             "private.example",
             "needle",
             "my private draft",
+            "my private message",
+            "more lines",
             "garden filter",
             "typed into",
             "copied secret",
@@ -17547,6 +17566,21 @@ mod tests {
             crate::matrix::Doubt::Changed(crate::matrix::IdentityKey::for_test("Hush")),
         );
         app.modal = Some(Modal::New(Box::new(invitation)));
+        shown.push(format!("{app:?} {:?}", app.text_focus()));
+        // The first message to somebody, while the chat is made and after that failed.
+        let mut chat = crate::manage::NewPopup::new(crate::manage::Stage::Direct);
+        chat.user = LineEdit::from("@bob:private.example");
+        chat.busy = Some("Starting the chat…");
+        app.modal = Some(Modal::New(Box::new(chat)));
+        type_text(&mut app, "my private message");
+        app.on_event(InputEvent::Paste("two\nmore lines".into()));
+        shown.push(format!("{app:?} {:?}", app.text_focus()));
+        let Some(Modal::New(chat)) = &mut app.modal else {
+            panic!("the window is gone");
+        };
+        assert_eq!(&*chat.message, "my private messagetwo\nmore lines");
+        chat.stop_waiting();
+        chat.error = Some("Could not start the chat: private.example said no".into());
         shown.push(format!("{app:?} {:?}", app.text_focus()));
         // And what became of one, waiting to be told.
         app.tell_later

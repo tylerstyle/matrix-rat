@@ -455,7 +455,11 @@ In `Ctrl-N`, **Join a room** searches your homeserver's (or another server's) li
 rooms, and matrix.org's when yours has nothing for the search; a room's address
 (`#room:server`) or a matrix.to link goes straight to that room, a person's (`@name:server`) to
 their profile. Rooms are previewed before joining or knocking; opening an unjoined room link
-uses the same preview. In Room info (`F4`), see which spaces the room belongs to (`In spaces`), the server's
+uses the same preview. While the server makes a new direct chat, its window has a **Message**
+field for the first message: what you type there (`Enter` makes a new line) goes into the chat's
+message box as the chat opens, for you to send. If the chat cannot be started, the text waits for
+the next try; closing the window drops it.
+In Room info (`F4`), see which spaces the room belongs to (`In spaces`), the server's
 message retention policy when advertised (`Retention`), and any room image packs (with
 **"Use this pack in all rooms"** on stable packs); moderators can accept, decline, or ban
 incoming join requests, and expand **Room settings** above Members to inspect or (where

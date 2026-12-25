@@ -619,34 +619,22 @@ impl App {
 
                 match action {
                     UserAction::DirectChat => {
-                        let (cmd, create) = {
-                            let Some(Modal::UserInfo(popup)) = &mut self.modal else {
-                                return;
-                            };
-                            popup.error = None;
-                            popup.notice = None;
-                            let confirmed = std::mem::take(&mut popup.confirm);
-                            let create = confirmed == Some(Confirm::NewChat(popup.user_id.clone()));
-                            let user_id = popup.user_id.clone();
-                            popup.wait_for(
-                                UserPending::Chat(request),
-                                if create {
-                                    "Starting the chat…"
-                                } else {
-                                    "Opening the chat…"
-                                },
-                            );
-                            (
-                                ManageCmd::DirectChat {
-                                    request,
-                                    user_id,
-                                    create,
-                                },
-                                create,
-                            )
+                        let Some(Modal::UserInfo(popup)) = &mut self.modal else {
+                            return;
                         };
-                        let _ = create;
-                        self.manage(cmd);
+                        popup.error = None;
+                        popup.notice = None;
+                        let user_id = popup.user_id.clone();
+                        let confirmed = std::mem::take(&mut popup.confirm);
+                        if confirmed == Some(Confirm::NewChat(user_id.clone())) {
+                            return self.start_chat_with(&user_id);
+                        }
+                        popup.wait_for(UserPending::Chat(request), "Opening the chat…");
+                        self.manage(ManageCmd::DirectChat {
+                            request,
+                            user_id,
+                            create: false,
+                        });
                     }
                     UserAction::Mention => {
                         let (user_id, name) = {
@@ -1941,16 +1929,23 @@ mod tests {
             [MatrixCmd::Manage(ManageCmd::DirectChat { user_id, create: true, .. })]
                 if user_id == BOB
         ));
-        let create_req = match user_info(&app).pending {
-            Some(UserPending::Chat(req)) => req,
-            ref other => panic!("expected UserPending::Chat, got {other:?}"),
+        // The "New chat" window makes it, and takes the first message meanwhile.
+        let create_req = match &app.modal {
+            Some(Modal::New(popup)) if popup.takes_message() => popup.request.unwrap(),
+            other => panic!("expected the window that starts a chat, got {other:?}"),
         };
+        for c in "hello".chars() {
+            app.on_event(key(KeyCode::Char(c)));
+        }
+        find(&screen(&mut app, &mut terminal), "hello");
         app.on_matrix(MatrixEvent::Manage(ManageEvent::Opened {
             request: create_req,
             result: Ok(DM.into()),
         }));
         assert!(app.modal.is_none());
         assert_eq!(app.room().unwrap().id, DM);
+        assert_eq!(app.composer.text(), "hello");
+        app.composer.take();
 
         // Mention inserts MentionMark::user into composer and moves focus to composer.
         app.open_user_info(BOB.into(), Some(DM.into()), Some("Bob Ross".into()));

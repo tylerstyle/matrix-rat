@@ -2752,7 +2752,35 @@ pub(super) fn extra_sweep_fixtures() -> Vec<Fixture> {
             has_esc_footer: true,
             backdrop_ignored: true,
         },
+        Fixture {
+            name: "extra: new chat starting",
+            setup: |app| {
+                let mut popup = first_message("Hello Bob,\nare you there?");
+                popup.busy = Some("Starting the chat…");
+                app.modal = Some(Modal::New(Box::new(popup)));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "extra: new chat not started",
+            setup: |app| {
+                let mut popup = first_message("Hello Bob,\nare you there?");
+                popup.error = Some("Could not start the chat: the server took too long".into());
+                app.modal = Some(Modal::New(Box::new(popup)));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
     ]
+}
+
+/// "New chat" with somebody, and the first message to them, begun already.
+fn first_message(text: &str) -> NewPopup {
+    let mut popup = NewPopup::new(NewStage::Direct);
+    popup.user.set("@bob:example.org");
+    popup.message.set(text);
+    popup
 }
 
 pub(super) fn is_bordered_popup(term: &Terminal<TestBackend>, rect: ratatui::layout::Rect) -> bool {
@@ -3066,6 +3094,8 @@ fn key_interactive_popups_keep_controls_visible_on_narrow_phones() {
         "extra: room info addresses confirm populated",
         "extra: room info permissions",
         "extra: room info upgrade confirm",
+        "extra: new chat starting",
+        "extra: new chat not started",
     ];
     let mut all_fixtures = fixtures();
     all_fixtures.extend(extra_sweep_fixtures());

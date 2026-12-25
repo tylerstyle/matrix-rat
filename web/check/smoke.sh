@@ -44,7 +44,7 @@ custom_dist="${SMOKE_DIST:-}"
 SMOKE_SHARD_OFFLINE_A="plain,leftovers,demo,gif-browser,touch,keybar,viewport,field"
 SMOKE_SHARD_OFFLINE_B="kb,framed,scheme,links,files,push,worker"
 SMOKE_SHARD_LIVE_MAIN="doctor,session,leftovers-live,avatars,decode,playback,video-poster,send-memory,big-upload,picture-metadata,video,emoji-web,voice,olm-unwedge,crash-note,browser-crash-safety,session-end"
-SMOKE_SHARD_LIVE_PHONE="phone-live"
+SMOKE_SHARD_LIVE_PHONE="phone-live,new-chat"
 
 # The part crash-note-panic needs the hooked build, which dist/ is not: asked for alone, it
 # is built into a temp dir as at the end of a full run, and check/crash-panic.sh runs it

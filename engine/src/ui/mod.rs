@@ -5195,6 +5195,73 @@ mod tests {
         }
     }
 
+    /// While a chat is made, its window has the field for the first message, with the caret,
+    /// and says what Enter does there, on every screen a window has room on; what else there
+    /// is to say gives way.
+    #[test]
+    fn the_first_message_can_be_written_on_every_screen_while_the_chat_is_made() {
+        use crate::manage::{NewPopup, Stage};
+        use crate::modal::Modal;
+        use crate::ui::hit::{HitId, InputTarget};
+
+        let starting = |text: &str| {
+            let mut popup = NewPopup::new(Stage::Direct);
+            popup.user.set("@bob:example.org");
+            popup.message.set(text);
+            popup.busy = Some("Starting the chat…");
+            let mut app = App::demo();
+            app.modal = Some(Modal::New(Box::new(popup)));
+            app
+        };
+        for (w, h) in [
+            (80, 24),
+            (100, 30),
+            (41, 23),
+            (41, 12),
+            (41, 8),
+            (36, 11),
+            (100, 8),
+        ] {
+            for bar in [false, true] {
+                let mut app = starting("Hello Bob,\nare you there?");
+                if bar {
+                    app.set_platform(crate::platform::Platform::Browser);
+                    app.set_key_bar(true);
+                }
+                let view = render(&mut app, w, h);
+                assert!(view.contains("Message"), "{w}x{h} {bar}:\n{view}");
+                assert!(view.contains("there?"), "{w}x{h} {bar}:\n{view}");
+                assert!(view.contains("Enter new line"), "{w}x{h} {bar}:\n{view}");
+                let target = InputTarget::NewField(NewPopup::MESSAGE);
+                assert!(app.hits.rect_of(HitId::Input(target)).is_some());
+                if h >= 12 {
+                    assert!(
+                        view.contains("Starting the chat…"),
+                        "{w}x{h} {bar}:\n{view}"
+                    );
+                }
+                if h >= 23 {
+                    let words: String = view.split_whitespace().collect();
+                    for said in ["@bob:example.org", "Nothing", "sent"] {
+                        assert!(words.contains(said), "{w}x{h} {bar} {said}:\n{view}");
+                    }
+                    assert!(view.contains("Bob,↵are"), "{w}x{h} {bar}:\n{view}");
+                }
+            }
+        }
+        insta::assert_snapshot!("new_chat_starting", render(&mut starting("Hello"), 80, 24));
+        let mut phone = starting("Hello Bob,\nare you there? I am at the station already.");
+        phone.set_platform(crate::platform::Platform::Browser);
+        phone.set_key_bar(true);
+        insta::assert_snapshot!("new_chat_starting_phone", render(&mut phone, 41, 23));
+        // It was not made: the address, the error, and what was written.
+        if let Some(Modal::New(popup)) = &mut phone.modal {
+            popup.busy = None;
+            popup.error = Some("Could not start the chat: the server took too long".into());
+        }
+        insta::assert_snapshot!("new_chat_not_started_phone", render(&mut phone, 41, 23));
+    }
+
     /// What there is to say about a person before past messages are shared with them, and
     /// the line above the join requests: whole at 80x24 and on a phone's width.
     #[test]

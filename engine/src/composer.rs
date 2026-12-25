@@ -45,6 +45,12 @@ pub fn clean(text: &str) -> String {
     out
 }
 
+/// What the composer keeps of `raw` from outside: its line breaks made `\n` (as a paste's
+/// are), then [`clean`]. Character by character, too.
+pub fn clean_raw(raw: &str) -> String {
+    clean(&raw.replace("\r\n", "\n").replace('\r', "\n"))
+}
+
 /// `at` moved down to the nearest grapheme boundary of `text`, at most its end.
 pub fn floor_grapheme(text: &str, at: usize) -> usize {
     if at >= text.len() {
