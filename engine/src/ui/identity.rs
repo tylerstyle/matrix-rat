@@ -264,16 +264,22 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, state: &mut Ide
     let inner_width = WIDTH.min(area.width.saturating_sub(2)).saturating_sub(4) as usize;
     let listed = app.identities.people.len();
     let changed = app.identities.changed();
-    let intro = match (changed, listed) {
-        (0, 1..) => INTRO_LAPSED.to_owned(),
-        _ if changed < listed => format!("{INTRO}{SOME_LAPSED}"),
-        _ => INTRO.to_owned(),
+    let intro = if listed == 0 {
+        Vec::new()
+    } else {
+        let intro = match changed {
+            0 => INTRO_LAPSED.to_owned(),
+            _ if changed < listed => format!("{INTRO}{SOME_LAPSED}"),
+            _ => INTRO.to_owned(),
+        };
+        wrap(&intro, inner_width.max(1))
     };
-    let intro = wrap(&intro, inner_width.max(1));
     let more = app.identities.total.saturating_sub(listed);
     let rows = listed.clamp(1, MOST_ROWS);
-    // The explanation and a blank line, the list, what is not listed, the status line.
-    let height = 2 + intro.len() + 1 + rows + usize::from(more > 0) + 1;
+    let intro_rows = if intro.is_empty() { 0 } else { intro.len() + 1 };
+    // The explanation and a blank line (when non-empty), the list, what is not listed,
+    // the status line. Keep at least 5 rows so `centered` draws the empty popup too.
+    let height = (2 + intro_rows + rows + usize::from(more > 0) + 1).max(5);
     let Some(rect) = centered(area, WIDTH, height as u16) else {
         return;
     };
@@ -294,7 +300,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, state: &mut Ide
     // Where the screen is low, the explanation makes way for the list. It stays when
     // there is room for it, a blank line, a row of the list and the status line.
     let mut y = 0u16;
-    if inner.height as usize > intro.len() + 2 {
+    if !intro.is_empty() && inner.height as usize > intro.len() + 2 {
         for line in &intro {
             frame.render_widget(
                 Line::from(Span::styled(line.as_str(), theme.style(Role::Muted))),
@@ -679,5 +685,40 @@ mod tests {
             "{row}"
         );
         assert!(row.contains(" Details "), "{row}");
+    }
+
+    #[test]
+    fn empty_identity_changes_popup_omits_intro_header() {
+        use crate::modal::Modal;
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        for (w, h) in [(80u16, 24u16), (41, 23)] {
+            let mut app = App::demo();
+            app.identities.people.clear();
+            app.identities.total = 0;
+            app.modal = Some(Modal::Identities(IdentitiesPopup::default()));
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            terminal
+                .draw(|frame| crate::ui::draw(frame, &mut app))
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            let text: String = (0..h)
+                .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                text.contains("Nobody's identity changed now."),
+                "{w}x{h}:\n{text}"
+            );
+            assert!(
+                !text.contains("These people have a new encryption identity"),
+                "{w}x{h}:\n{text}"
+            );
+            assert!(
+                !text.contains("You had verified these people"),
+                "{w}x{h}:\n{text}"
+            );
+        }
     }
 }

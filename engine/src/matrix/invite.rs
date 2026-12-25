@@ -257,7 +257,7 @@ impl InviteFailed {
             Invitation::None => format!("{} {}", doubt.reason(), asked.not_yet(user)),
             Invitation::Earlier => doubt.reason().to_owned(),
             Invitation::Unknown => format!(
-                "{} {}: look at the member list.",
+                "{} {}: open Room info (F4) and check the member list.",
                 doubt.headline(),
                 asked.maybe(user, true)
             ),
@@ -274,7 +274,7 @@ impl InviteFailed {
     /// to say of the keys to past messages.
     fn unknown(asked: Asked, user: &UserId, why: &str, out: Option<&str>) -> Self {
         let maybe = asked.maybe(user, false);
-        let mut text = format!("{maybe} ({why}): look at the member list.");
+        let mut text = format!("{maybe} ({why}): open Room info (F4) and check the member list.");
         if let Some(out) = out {
             text = format!("{text} {out}");
         }
@@ -1477,7 +1477,8 @@ pub(in crate::matrix) mod tests {
                                 Asked::Accept => "@bob:localhost was let in",
                             };
                             let text = format!(
-                                "It is not known whether {done} ({why}): look at the member list."
+                                "It is not known whether {done} ({why}): open Room info (F4) and \
+                                 check the member list."
                             );
                             if share {
                                 format!("{text} {KEYS_OUT}")
@@ -1705,7 +1706,7 @@ pub(in crate::matrix) mod tests {
         assert_eq!(
             InviteFailed::doubtful(doubt, Invitation::Unknown, Asked::Accept, user).text,
             "Identity changed: ask them. It is not known whether @bob:localhost was let in with \
-             the past messages: look at the member list."
+             the past messages: open Room info (F4) and check the member list."
         );
     }
 
@@ -2033,7 +2034,7 @@ pub(in crate::matrix) mod tests {
                     assert_eq!(
                         text.ends_with(
                             "It is not known whether the invitation went out with the past messages: \
-                             look at the member list."
+                             open Room info (F4) and check the member list."
                         ),
                         expected == Told::Unknown,
                         "{shown}: {text}"
