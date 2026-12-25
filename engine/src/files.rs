@@ -495,7 +495,7 @@ impl From<PathBuf> for Source {
 }
 
 /// A file a shell was given (from the browser's file picker, a paste or a drop), as
-/// [`crate::engine::App::on_files`] takes it.
+/// [`crate::engine::App::on_files_for`] takes it.
 pub enum Picked {
     /// Taken: in the browser a [`Source::Bytes`], or a [`Source::Picked`] for a file
     /// larger than [`BIG_FILE`] or spilled past the batch in-memory budget.

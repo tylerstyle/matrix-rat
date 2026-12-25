@@ -23,14 +23,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use matrix_rat_engine::engine::{
-    App, AudioEnd, BROWSER_SEND_LIMIT, ColorScheme, CursorHint, EmojiCategory, HeldEvents,
-    InputEvent, Instant, KeyCode, KeyEvent, KeyModifiers, LineKind, MAX_SYNTAX_PACK_BYTES,
-    MatrixEvent, MatrixHandle, MissedTickBehavior, NothingHere, NotificationFailure,
-    NotificationPermission, OsRequest, PageColors, Paths, Picked, PictureKind, Platform,
-    PlayerEvent, PlayerUpdate, PushSubscribeFailure, PushSubscription, ReadyNotices, RecordUpdate,
-    SecretStoreMode, Storage, StorageEstimate, SyncStatus, TextKind, UpdateBanner, VideoEvent,
-    VideoUpdate, WorkerOptions, Zeroizing, browser_login_offered, draw, install_syntaxes, interval,
-    set_browser_write_fenced, sleep_until, spawn_with, yield_turn,
+    App, AudioEnd, BROWSER_SEND_LIMIT, ColorScheme, CursorHint, EmojiCategory, FilePlace,
+    HeldEvents, InputEvent, Instant, KeyCode, KeyEvent, KeyModifiers, LineKind,
+    MAX_SYNTAX_PACK_BYTES, MatrixEvent, MatrixHandle, MissedTickBehavior, NothingHere,
+    NotificationFailure, NotificationPermission, OsRequest, PageColors, Paths, Picked, PictureKind,
+    Platform, PlayerEvent, PlayerUpdate, PushSubscribeFailure, PushSubscription, ReadyNotices,
+    RecordUpdate, SecretStoreMode, Storage, StorageEstimate, SyncStatus, TextKind, UpdateBanner,
+    VideoEvent, VideoUpdate, WorkerOptions, Zeroizing, browser_login_offered, draw,
+    install_syntaxes, interval, set_browser_write_fenced, sleep_until, spawn_with, yield_turn,
 };
 use ratzilla::CellSized;
 use ratzilla::DomBackend;
@@ -318,8 +318,8 @@ pub(crate) enum Work {
     ReducedMotion(bool),
     /// The Matrix worker said something.
     Matrix(MatrixEvent),
-    /// Files from the picker, a paste or a drop: `App::on_files`.
-    Files(Vec<Picked>),
+    /// Files from the picker, a paste or a drop: `App::on_files_for`.
+    Files(FilePlace, Vec<Picked>),
     /// A link could not be opened: the app says so.
     OpenRefused,
     /// `OsRequest::ClearCrashNote` finished (`true` = removed from `localStorage`).
@@ -996,10 +996,9 @@ impl Shell {
         crate::files::fail_closed_pending_bytes(self.try_pending_browser_bytes())
     }
 
-    /// Whether an avatar picker modal is open (`App::picking_avatar`), in which case a
-    /// single `<= BIG_FILE` picture must be read as `Source::Bytes`.
-    pub(crate) fn picking_avatar(&self) -> bool {
-        self.app.try_borrow().is_ok_and(|app| app.picking_avatar())
+    /// Where files chosen now go (`App::file_place`); `None` while the app is busy.
+    pub(crate) fn file_place(&self) -> Option<FilePlace> {
+        self.app.try_borrow().ok().map(|app| app.file_place())
     }
 
     #[cfg(feature = "bench-pictures")]
@@ -2337,7 +2336,7 @@ impl Shell {
                     app.set_reduced_motion(reduced);
                 }
                 Work::Matrix(event) => app.on_matrix(event),
-                Work::Files(files) => app.on_files(files),
+                Work::Files(place, files) => app.on_files_for(&place, files),
                 Work::OpenRefused => app.on_open_refused(),
                 Work::CrashNoteCleared(cleared) => app.finish_clear_crash_note(cleared),
                 Work::CopyFailed => app.on_copy_failed(),
@@ -2972,7 +2971,7 @@ impl Shell {
                 OsRequest::PickFiles {
                     images_only,
                     multiple,
-                } => self.files.pick(images_only, multiple),
+                } => self.files.pick(images_only, multiple, self.file_place()),
                 // A `Blob` of the bytes with their type, an `<a download>` with the already
                 // cleaned name, clicked now and its object URL revoked after a delay.
                 OsRequest::Download { name, mime, bytes } => {
