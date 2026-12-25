@@ -249,7 +249,7 @@ async fn nothing_of_an_encrypted_file_is_put_together_unless_its_check_sum_fits(
     let (page, seen) = Page::new(Fault::None);
     let answer = Script::in_parts(&secret, 64 * 1024);
     let passed = pass(answer, page, key(&file), LIMIT, IDLE, PIECE).await;
-    let (file, size, _) = passed.ok().expect("the file as it was sent").into_parts();
+    let (file, size, _) = passed.expect("the file as it was sent").into_parts();
     assert_eq!(size, plain.len() as u64);
     assert!(*file == *plain);
     assert!(lock_or_recover(&seen).whole.is_some());
@@ -395,7 +395,7 @@ async fn only_as_many_of_the_first_bytes_are_kept_as_were_asked_for() {
         let (page, _) = Page::new(Fault::None);
         let answer = Script::in_parts(&plain, 64 * 1024);
         let passed = pass(answer, page, None, LIMIT, IDLE, asked).await;
-        assert_eq!(passed.ok().expect("a plain file").first(), &plain[..kept]);
+        assert_eq!(passed.expect("a plain file").first(), &plain[..kept]);
     }
 }
 
@@ -409,7 +409,7 @@ async fn a_download_ends_with_the_part_that_passes_the_limit() {
         let asked_for = answer.asked.clone();
         let passed = pass(answer, page, None, limit, IDLE, 64).await;
         if passes {
-            assert_eq!(passed.ok().expect("within the limit").size(), limit);
+            assert_eq!(passed.expect("within the limit").size(), limit);
         } else {
             assert_eq!(passed.err(), Some(Refused::TooLarge(None)));
         }
@@ -459,5 +459,5 @@ async fn the_time_a_part_takes_here_does_not_count_as_stalling() {
     ]);
     let (page, _) = Page::new(Fault::None);
     let passed = pass(answer, page, None, LIMIT, idle, 64).await;
-    assert_eq!(passed.ok().expect("it did not stall").size(), 10_000);
+    assert_eq!(passed.expect("it did not stall").size(), 10_000);
 }
