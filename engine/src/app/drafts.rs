@@ -2403,16 +2403,21 @@ impl App {
                 if scope.0.is_empty() || self.offline_drafts.was_stored_before(&scope, &text) {
                     continue;
                 }
-                let first = self.offline_drafts.first_told.get(&scope).cloned();
+                // Nobody has touched it (see `take_untouched`), be it that this run has put it
+                // into a new store as it was.
+                let first = self.offline_drafts.first_told.get(&scope);
+                let untouched = |text: &String| first == Some(text);
                 // This run's own draft there is in the store by now, and is not written in
                 // plain text: it stays, and the file's goes below it.
-                let ours =
-                    resend_only.contains_key(&scope) || self.drafts.sent_by_us.contains_key(&scope);
-                match dirty.entry(scope) {
+                let resent = resend_only.get(&scope).map(|draft| &draft.text);
+                let sent = self.drafts.stored.get(&scope);
+                let ours = resent.is_some_and(|text| !untouched(text))
+                    || (self.drafts.sent_by_us.contains_key(&scope)
+                        && !sent.is_some_and(untouched));
+                match dirty.entry(scope.clone()) {
                     Entry::Occupied(mut written) => {
                         let written = written.get_mut();
-                        if !below_stored && first.as_ref() == Some(&written.text) {
-                            // (Nobody has touched it: see `take_untouched`.)
+                        if !below_stored && untouched(&written.text) {
                             written.text = text;
                         } else if !holds(&written.text, &text) {
                             written.text = above(&text, &written.text);
