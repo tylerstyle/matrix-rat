@@ -867,7 +867,9 @@ async fn restore_here(options: &WorkerOptions) -> RestoreOutcome {
         Some(unused) => {
             let (deleted, all) = delete_databases(&unused).await;
             changed |= deleted;
-            if all {
+            // Not once this page may not write any more: the list stays, and the next start
+            // finds these stores gone.
+            if all && !is_browser_write_fenced() {
                 record::forget_logged_out(&local, &logged_out);
             }
         }

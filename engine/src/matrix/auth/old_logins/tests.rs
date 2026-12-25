@@ -17,6 +17,8 @@ const RUNNING: &str = "RUNNING";
 const DAY: u64 = 24 * 60 * 60;
 /// 2027-01-15.
 const NOW: u64 = 1_800_000_000;
+/// How many made-up histories a test run goes through.
+const HISTORIES: u64 = 400;
 
 fn store(number: usize) -> String {
     format!("mr-{number:024x}")
@@ -46,7 +48,12 @@ fn running() -> MemoryKv {
 
 /// A session of `user` in the place `n`, on the stores `n`, set aside at `at`.
 fn put(kv: &MemoryKv, n: usize, user: &str, at: Option<u64>) {
-    let mut record = login(user, "EARLIER", store(n));
+    put_on(kv, n, user, n, at);
+}
+
+/// The same on the stores `number`.
+fn put_on(kv: &MemoryKv, n: usize, user: &str, number: usize, at: Option<u64>) {
+    let mut record = login(user, "EARLIER", store(number));
     record.tokens = None;
     record.set_aside_at = at;
     let (record_key, passphrase) = previous_keys(n);
@@ -104,9 +111,9 @@ fn an_old_login_goes_after_30_days_and_the_newest_stays_however_old() {
     // The newest is told by its date, not by its place.
     put(&kv, 1, ALICE, Some(NOW));
     put(&kv, 2, ALICE, Some(NOW - DAY));
-    assert_eq!(run(&kv, NOW + 29 * DAY - 1), 0);
+    assert_eq!(run(&kv, NOW - DAY + KEPT_FOR - 1), 0);
     assert_eq!(taken(&kv), [1, 2]);
-    assert_eq!(run(&kv, NOW + 29 * DAY), 1);
+    assert_eq!(run(&kv, NOW - DAY + KEPT_FOR), 1);
     assert_eq!(taken(&kv), [1]);
     assert_eq!(logged_out_listed(&kv), [store(2)]);
     assert_eq!(run(&kv, NOW + 4000 * DAY), 0);
@@ -142,7 +149,7 @@ fn of_equal_dates_the_highest_place_is_the_newest() {
     for n in [2, 5, 7] {
         put(&kv, n, ALICE, Some(NOW));
     }
-    assert_eq!(run(&kv, NOW + 30 * DAY), 2);
+    assert_eq!(run(&kv, NOW + KEPT_FOR), 2);
     assert_eq!(taken(&kv), [7]);
 }
 
@@ -165,9 +172,9 @@ fn a_login_set_aside_by_an_older_build_gets_its_date_now() {
     let fields: serde_json::Value = serde_json::from_str(&kv.peek(&first).unwrap()).unwrap();
     assert_eq!(fields["later"], serde_json::json!([1, "x"]));
     assert_eq!(fields["store"], serde_json::json!(store(1)));
-    // Not dated again: the days count.
-    assert_eq!(run(&kv, NOW + 29 * DAY), 0);
-    assert_eq!(run(&kv, NOW + 30 * DAY), 1);
+    // Not dated again: the days count. All 30, though its date is a little before `NOW`.
+    assert_eq!(run(&kv, NOW + 30 * DAY - 1), 0);
+    assert_eq!(run(&kv, NOW + KEPT_FOR), 1);
     assert_eq!(taken(&kv), [2, 3]);
 }
 
@@ -185,7 +192,7 @@ fn a_date_that_cannot_be_right_is_set_to_now_and_never_taken_as_old() {
     assert_eq!(taken(&kv), [1, 2, 3, 4, 5]);
     assert!([1, 2, 3, 4].iter().all(|&n| dated_now(&kv, n)));
     assert_eq!(date(&kv, 5), Some(NOW - DAY));
-    assert_eq!(run(&kv, NOW + 30 * DAY), 3);
+    assert_eq!(run(&kv, NOW + KEPT_FOR), 3);
     assert_eq!(taken(&kv), [1, 4]);
 }
 
@@ -232,6 +239,7 @@ fn nothing_goes_while_a_place_cannot_be_read() {
     let waiting = format!(r#"["{}"]"#, store(50));
     for unread in [
         previous_keys(9).0,
+        previous_keys(9).1,
         previous_keys(1).0,
         previous_keys(1).1,
         LOGGED_OUT.to_owned(),
@@ -294,9 +302,11 @@ fn nothing_goes_unless_the_saved_session_is_the_running_one() {
     kv.fail_reading(FORMAT);
     assert_eq!(run(&kv, NOW), 0);
     assert!(untouched(&kv));
-    let kv = ready();
-    assert_eq!(run(&kv, FIRST_DATE - 1), 0);
-    assert!(untouched(&kv));
+    for wrong in [0, FIRST_DATE - 1, FIRST_NOW - 1] {
+        let kv = ready();
+        assert_eq!(run(&kv, wrong), 0);
+        assert!(untouched(&kv));
+    }
     // The same, with nothing in the way.
     assert_eq!(run(&ready(), NOW), 2);
 }
@@ -305,15 +315,21 @@ fn nothing_goes_unless_the_saved_session_is_the_running_one() {
 /// a start deletes them for no list.
 #[test]
 fn stores_named_elsewhere_are_never_deleted_whatever_the_lists_say() {
+    // By the one session of another account, which stays.
+    let kv = running();
+    put(&kv, 1, ALICE, Some(NOW - 60 * DAY));
+    put(&kv, 2, ALICE, Some(NOW - 50 * DAY));
+    put_on(&kv, 3, BOB, 1, Some(NOW - 70 * DAY));
+    assert_eq!(run(&kv, NOW), 0);
+    assert_eq!(taken(&kv), [1, 2, 3]);
+    assert_eq!(kv.peek(LOGGED_OUT), None);
+
     let kv = running();
     put(&kv, 1, ALICE, Some(NOW - 60 * DAY));
     put(&kv, 2, ALICE, Some(NOW - 55 * DAY));
     put(&kv, 3, ALICE, Some(NOW - 50 * DAY));
     // The newest is on the stores 1 too, a damaged one names 2, another version's 3.
-    put(&kv, 4, ALICE, Some(NOW));
-    let newest = kv.peek(&previous_keys(4).0).unwrap();
-    kv.set(&previous_keys(4).0, &newest.replace(&store(4), &store(1)))
-        .unwrap();
+    put_on(&kv, 4, ALICE, 1, Some(NOW));
     kv.set(
         &previous_keys(5).0,
         &format!(r#"{{"store":"{}","#, store(2)),
@@ -346,6 +362,7 @@ fn stores_named_elsewhere_are_never_deleted_whatever_the_lists_say() {
     let mut names = databases([1, 7, 100]);
     start(&kv, &mut names);
     assert_eq!(names, databases([1, 7, 100]));
+    assert_eq!(kv.peek(LOGGED_OUT).as_ref(), Some(&listed));
 }
 
 /// A page that ends in the middle of a login leaves a copy of the session that goes on
@@ -386,32 +403,62 @@ fn a_login_that_cannot_be_opened_does_not_take_the_place_of_one_that_can() {
     assert_eq!(taken(&kv), [5]);
 }
 
-/// A page that ends after `steps` more writes and removals: the later ones never come.
-struct Ends<'a> {
+/// What goes wrong with a page.
+enum Fault {
+    None,
+    /// It ends after so many writes and removals.
+    Ends(usize),
+    /// The browser refuses the write after so many, that one only.
+    RefusesOne(usize),
+    /// The same, and all after it.
+    Refuses(usize),
+    /// It keeps nothing new under this name, as a full storage might.
+    RefusesFor(String),
+    /// The browser does not let the value of this name be read.
+    Unread(String),
+}
+
+struct Page<'a> {
     kv: &'a MemoryKv,
+    fault: Fault,
+    /// How many writes and removals there were.
     steps: Cell<usize>,
 }
 
-impl Ends<'_> {
-    fn goes_on(&self) -> bool {
-        let left = self.steps.get();
-        self.steps.set(left.saturating_sub(1));
-        left > 0
+impl<'a> Page<'a> {
+    fn with(kv: &'a MemoryKv, fault: Fault) -> Self {
+        Self {
+            kv,
+            fault,
+            steps: Cell::new(0),
+        }
+    }
+
+    fn has_ended(&self) -> bool {
+        matches!(self.fault, Fault::Ends(most) if self.steps.get() > most)
     }
 }
 
-impl Kv for Ends<'_> {
+impl Kv for Page<'_> {
     fn read(&self, name: &str) -> Result<Option<String>, Unreadable> {
-        self.kv.read(name)
+        match &self.fault {
+            Fault::Unread(unread) if unread == name => Err(Unreadable),
+            _ => self.kv.read(name),
+        }
     }
     fn set(&self, name: &str, value: &str) -> Result<(), Refused> {
-        if self.goes_on() {
-            self.kv.set(name, value)?;
+        let before = self.steps.replace(self.steps.get() + 1);
+        match &self.fault {
+            Fault::Ends(most) if before >= *most => Ok(()),
+            Fault::RefusesOne(most) if before == *most => Err(Refused),
+            Fault::Refuses(most) if before >= *most => Err(Refused),
+            Fault::RefusesFor(refused) if refused == name => Err(Refused),
+            _ => self.kv.set(name, value),
         }
-        Ok(())
     }
     fn remove(&self, name: &str) {
-        if self.goes_on() {
+        let before = self.steps.replace(self.steps.get() + 1);
+        if !matches!(self.fault, Fault::Ends(most) if before >= most) {
             self.kv.remove(name);
         }
     }
@@ -436,12 +483,9 @@ fn a_page_that_ends_at_any_step_leaves_nothing_lost_and_nothing_stuck() {
             if damaged {
                 kv.set(&previous_keys(6).0, "{ cut short").unwrap();
             }
-            let page = Ends {
-                kv: &kv,
-                steps: Cell::new(steps),
-            };
+            let page = Page::with(&kv, Fault::Ends(steps));
             run(&page, NOW);
-            assert_eq!(page.steps.get(), 0, "not as many steps: {about}");
+            assert!(page.steps.get() >= steps, "not as many steps: {about}");
 
             let mut names = databases([1, 2, 3, 4, 5, 100]);
             let named = (1..=5).filter(|&n| kv.peek(&previous_keys(n).0).is_some());
@@ -482,24 +526,6 @@ fn stores_that_nothing_names_are_deleted_by_a_start_that_knows_the_others() {
     assert_eq!(names, databases([1, 2, 100]));
 }
 
-/// Refuses to keep anything under one name, as a full storage might.
-struct Full<'a>(&'a MemoryKv, &'a str);
-
-impl Kv for Full<'_> {
-    fn read(&self, name: &str) -> Result<Option<String>, Unreadable> {
-        self.0.read(name)
-    }
-    fn set(&self, name: &str, value: &str) -> Result<(), Refused> {
-        if name == self.1 {
-            return Err(Refused);
-        }
-        self.0.set(name, value)
-    }
-    fn remove(&self, name: &str) {
-        self.0.remove(name);
-    }
-}
-
 #[test]
 fn nothing_goes_when_the_browser_refuses_to_keep_a_date_or_the_note() {
     for refused in [LOGGED_OUT.to_owned(), previous_keys(3).0] {
@@ -507,7 +533,8 @@ fn nothing_goes_when_the_browser_refuses_to_keep_a_date_or_the_note() {
         put(&kv, 1, ALICE, Some(NOW - 60 * DAY));
         put(&kv, 2, ALICE, Some(NOW - 50 * DAY));
         put(&kv, 3, ALICE, None);
-        assert_eq!(run(&Full(&kv, &refused), NOW), 0, "{refused}");
+        let page = Page::with(&kv, Fault::RefusesFor(refused.clone()));
+        assert_eq!(run(&page, NOW), 0, "{refused}");
         assert_eq!(taken(&kv), [1, 2, 3], "{refused}");
         assert_eq!(kv.peek(LOGGED_OUT), None, "{refused}");
         // Once there is room again, they go.
@@ -524,13 +551,13 @@ fn twenty_taken_places_are_free_again_but_for_the_newest() {
     }
     assert!(set_aside(&kv, Some(NOW)).is_err());
     assert_eq!(run(&kv, NOW), 0);
-    assert_eq!(run(&kv, NOW + 30 * DAY), PREVIOUS_MOST - 1);
+    assert_eq!(run(&kv, NOW + KEPT_FOR), PREVIOUS_MOST - 1);
     assert_eq!(taken(&kv), [PREVIOUS_MOST]);
     assert_eq!(logged_out_listed(&kv).len(), PREVIOUS_MOST - 1);
     // The next one is in a lower place, and the newest.
-    assert_eq!(set_aside(&kv, Some(NOW + 30 * DAY)), Ok(Some(1)));
+    assert_eq!(set_aside(&kv, Some(NOW + KEPT_FOR)), Ok(Some(1)));
     write_new(&kv, &login(ALICE, RUNNING, store(101)), "running").unwrap();
-    assert_eq!(run(&kv, NOW + 60 * DAY), 1);
+    assert_eq!(run(&kv, NOW + 2 * KEPT_FOR), 1);
     assert_eq!(taken(&kv), [1]);
 }
 
@@ -538,24 +565,28 @@ fn twenty_taken_places_are_free_again_but_for_the_newest() {
 /// that: this never does it, nor makes a logout do it. What finds no room stays.
 #[test]
 fn no_store_that_is_still_to_be_deleted_is_pushed_out_of_the_list() {
-    let kv = running();
-    for n in 1..=PREVIOUS_MOST {
-        put(&kv, n, ALICE, Some(NOW - 60 * DAY));
+    for room in [13, 1, 0] {
+        let kv = running();
+        for n in 1..=PREVIOUS_MOST {
+            put(&kv, n, ALICE, Some(NOW - 60 * DAY));
+        }
+        let waiting: Vec<String> = (200..200 + NOTED_MOST - room).map(store).collect();
+        kv.set(LOGGED_OUT, &serde_json::to_string(&waiting).unwrap())
+            .unwrap();
+        assert_eq!(run(&kv, NOW), room);
+        assert_eq!(taken(&kv).len(), PREVIOUS_MOST - room);
+        // A logout notes all that are left of the account's.
+        drop_for_logout(&kv, ALICE);
+        let listed = logged_out_listed(&kv);
+        let mut every = waiting;
+        every.extend((1..=PREVIOUS_MOST).map(store));
+        every.push(store(100));
+        assert_eq!(listed.len(), every.len());
+        assert!(listed.len() <= LOGGED_OUT_MOST);
+        assert!(every.iter().all(|store| listed.contains(store)));
     }
-    let waiting: Vec<String> = (200..230).map(store).collect();
-    kv.set(LOGGED_OUT, &serde_json::to_string(&waiting).unwrap())
-        .unwrap();
-    let room = NOTED_MOST - waiting.len();
-    assert_eq!(run(&kv, NOW), room);
-    assert_eq!(taken(&kv).len(), PREVIOUS_MOST - room);
-    // A logout notes all of the account's.
-    drop_for_logout(&kv, ALICE);
-    let listed = logged_out_listed(&kv);
-    assert!(listed.len() <= LOGGED_OUT_MOST);
-    let mut every = waiting;
-    every.extend((1..=PREVIOUS_MOST).map(store));
-    every.push(store(100));
-    assert!(every.iter().all(|store| listed.contains(store)));
+    // The last of these filled it.
+    assert_eq!(NOTED_MOST + PREVIOUS_MOST + 1, LOGGED_OUT_MOST);
 
     // With a full list nothing goes, but for a store that is noted already.
     let kv = running();
@@ -569,6 +600,38 @@ fn no_store_that_is_still_to_be_deleted_is_pushed_out_of_the_list() {
     assert_eq!(run(&kv, NOW), 1);
     assert_eq!(taken(&kv), [1, 3]);
     assert_eq!(logged_out_listed(&kv), full);
+}
+
+/// A list this build cannot read, or that is longer than its own, stays as it is, and so do
+/// the sessions whose stores it would have to take. Without it they go.
+#[test]
+fn nothing_goes_beside_a_list_that_is_not_ours() {
+    let longer: Vec<String> = (200..203 + LOGGED_OUT_MOST).map(store).collect();
+    let longer = serde_json::to_string(&longer).unwrap();
+    for list in [
+        "[\"mr-0000",
+        r#"{"later":["mr-000000000000000000000200"]}"#,
+        "[1,2]",
+        longer.as_str(),
+    ] {
+        let kv = running();
+        put(&kv, 1, ALICE, Some(NOW - 60 * DAY));
+        put(&kv, 2, ALICE, Some(NOW - 50 * DAY));
+        kv.set(LOGGED_OUT, list).unwrap();
+        assert_eq!(run(&kv, NOW), 0, "{list}");
+        assert_eq!(taken(&kv), [1, 2], "{list}");
+        assert_eq!(kv.peek(LOGGED_OUT).as_deref(), Some(list));
+        kv.remove(LOGGED_OUT);
+        assert_eq!(run(&kv, NOW), 1, "{list}");
+    }
+    // What the list holds that no build of today writes stays in it.
+    let kv = running();
+    put(&kv, 1, ALICE, Some(NOW - 60 * DAY));
+    put(&kv, 2, ALICE, Some(NOW - 50 * DAY));
+    kv.set(LOGGED_OUT, r#"["later"]"#).unwrap();
+    assert_eq!(run(&kv, NOW), 1);
+    let list = format!(r#"["later","{}"]"#, store(1));
+    assert_eq!(kv.peek(LOGGED_OUT), Some(list));
 }
 
 /// The session set aside last is the newest by its date: later than those an older build
@@ -589,16 +652,22 @@ fn a_session_set_aside_is_dated_as_the_newest() {
         assert_eq!(date(&kv, 1), Some(dated));
         assert!(date(&kv, 2) < date(&kv, 1) && date(&kv, 3) < date(&kv, 1));
         write_new(&kv, &login(ALICE, RUNNING, store(101)), "running").unwrap();
-        // The first sync comes a moment later.
-        assert_eq!(run(&kv, NOW + 2), gone);
+        // The first sync, still in the same second.
+        assert_eq!(run(&kv, NOW), gone);
         run(&kv, NOW + 60 * DAY);
         assert_eq!(taken(&kv), [1]);
     }
-    // No clock, or one that is wrong: no date, until the next look.
-    for now in [None, Some(5)] {
+    // No clock, or one that is wrong: a date in the future, until the next look.
+    for now in [None, Some(5), Some(FIRST_NOW - 1)] {
         let kv = running();
+        put(&kv, 2, ALICE, Some(NOW - 90 * DAY));
+        put(&kv, 3, ALICE, None);
         assert_eq!(set_aside(&kv, now), Ok(Some(1)));
-        assert_eq!(date(&kv, 1), None);
+        assert_eq!(date(&kv, 2), Some(NOW - 90 * DAY));
+        assert!(date(&kv, 3) > Some(NOW) && date(&kv, 1) > date(&kv, 3));
+        write_new(&kv, &login(ALICE, RUNNING, store(101)), "running").unwrap();
+        assert_eq!(run(&kv, NOW), 1);
+        assert_eq!((date(&kv, 3), date(&kv, 1)), (Some(NOW - 1), Some(NOW)));
     }
     // The saved session never has one.
     let kv = running();
@@ -639,5 +708,466 @@ fn an_older_build_reads_a_dated_record_as_its_own() {
         assert_eq!(old.store, store(number));
         assert!(old.login == Login::Password && old.tokens.is_none());
         assert!(!old.soft_logout && !old.ended);
+    }
+}
+
+/// The newest is dated a few seconds ahead of the clock where others need the seconds before
+/// it, and drawn back to the clock at the next look. An older one that is dated just then
+/// stays the older one, whatever their places.
+#[test]
+fn the_newest_stays_the_newest_when_its_date_is_drawn_back() {
+    // Three undated, one dated in this very second.
+    let kv = running();
+    for n in 2..=4 {
+        put(&kv, n, ALICE, None);
+    }
+    put(&kv, 5, ALICE, Some(NOW));
+    assert_eq!(set_aside(&kv, Some(NOW)), Ok(Some(1)));
+    write_new(&kv, &login(ALICE, RUNNING, store(101)), "running").unwrap();
+    assert_eq!(run(&kv, NOW + 3), 0);
+    let dates = [5, 2, 3, 4, 1].map(|n| date(&kv, n).unwrap());
+    assert_eq!(dates, [NOW - 1, NOW, NOW + 1, NOW + 2, NOW + 3]);
+    run(&kv, NOW + 40 * DAY);
+    assert_eq!(taken(&kv), [1]);
+
+    // One dated in this very second, and the look in it as well.
+    let kv = running();
+    put(&kv, 3, ALICE, Some(NOW));
+    assert_eq!(set_aside(&kv, Some(NOW)), Ok(Some(1)));
+    write_new(&kv, &login(ALICE, RUNNING, store(101)), "running").unwrap();
+    assert_eq!(run(&kv, NOW), 0);
+    assert_eq!((date(&kv, 3), date(&kv, 1)), (Some(NOW - 1), Some(NOW)));
+    run(&kv, NOW + 40 * DAY);
+    assert_eq!(taken(&kv), [1]);
+
+    // Two accounts, and a clock set back by some seconds.
+    let kv = running();
+    put(&kv, 5, ALICE, Some(NOW - 1));
+    put(&kv, 1, ALICE, Some(NOW + 5));
+    put(&kv, 2, BOB, Some(NOW + 10));
+    assert_eq!(run(&kv, NOW), 0);
+    let dates = [5, 1, 2].map(|n| date(&kv, n).unwrap());
+    assert_eq!(dates, [NOW - 2, NOW - 1, NOW]);
+    run(&kv, NOW + 40 * DAY);
+    assert_eq!(taken(&kv), [1, 2]);
+}
+
+/// The first date there can be, and the first clock that is believed.
+#[test]
+fn the_first_dates_there_can_be_are_dates() {
+    // A date from that second counts, one before it does not.
+    let kv = running();
+    put(&kv, 1, ALICE, Some(FIRST_DATE));
+    put(&kv, 2, ALICE, Some(FIRST_DATE - 1));
+    assert_eq!(run(&kv, NOW), 1);
+    assert_eq!(taken(&kv), [2]);
+    assert_eq!(date(&kv, 2), Some(NOW));
+    // Every place taken, on the first clock: all dates are ones that count.
+    let kv = running();
+    for n in 1..PREVIOUS_MOST {
+        put(&kv, n, ALICE, None);
+    }
+    assert_eq!(set_aside(&kv, Some(FIRST_NOW)), Ok(Some(PREVIOUS_MOST)));
+    write_new(&kv, &login(ALICE, RUNNING, store(101)), "running").unwrap();
+    assert_eq!(run(&kv, FIRST_NOW), 0);
+    let dates: Vec<u64> = (1..=PREVIOUS_MOST).map(|n| date(&kv, n).unwrap()).collect();
+    assert_eq!(dates, (FIRST_DATE + 1..=FIRST_NOW).collect::<Vec<_>>());
+    // And the last ones, which nothing is later than.
+    let kv = running();
+    put(&kv, 2, ALICE, Some(u64::MAX));
+    put(&kv, 3, ALICE, None);
+    assert_eq!(set_aside(&kv, Some(NOW)), Ok(Some(1)));
+    let dates = [2, 3, 1].map(|n| date(&kv, n).unwrap());
+    assert_eq!(dates, [u64::MAX - 2, u64::MAX - 1, u64::MAX]);
+}
+
+/// While a place cannot be read, the new one cannot be dated later than what is in it. It
+/// has no date then, and is later than all that have: the others get theirs.
+#[test]
+fn a_session_set_aside_beside_a_place_that_cannot_be_read_stays_the_newest() {
+    let kv = running();
+    put(&kv, 2, ALICE, Some(NOW + DAY));
+    put(&kv, 3, ALICE, None);
+    let page = Page::with(&kv, Fault::Unread(previous_keys(2).0));
+    assert_eq!(set_aside(&page, Some(NOW)), Ok(Some(1)));
+    assert_eq!((date(&kv, 1), date(&kv, 3)), (None, Some(NOW - 1)));
+    write_new(&kv, &login(ALICE, RUNNING, store(101)), "running").unwrap();
+    assert_eq!(run(&kv, NOW), 0);
+    run(&kv, NOW + 40 * DAY);
+    assert_eq!(taken(&kv), [1]);
+}
+
+/// Where the browser refuses the date of another one, the new one could lose its place to
+/// it: it is not set aside then, and the login over it not kept. Nothing is lost.
+#[test]
+fn a_session_is_not_set_aside_while_another_one_cannot_be_dated() {
+    let kv = running();
+    put(&kv, 2, ALICE, None);
+    put(&kv, 3, ALICE, None);
+    let page = Page::with(&kv, Fault::RefusesFor(previous_keys(3).0));
+    let refused = Err(record::NotSetAside::Refused);
+    assert_eq!(set_aside(&page, Some(NOW)), refused);
+    assert_eq!(taken(&kv), [2, 3]);
+    assert!(kv.peek(RECORD).is_some());
+    assert_eq!((date(&kv, 2), date(&kv, 3)), (Some(NOW - 2), None));
+}
+
+// ----- made-up histories ------------------------------------------------------------
+
+/// Numbers that look like chance, and are the same at every run (SplitMix64).
+struct Numbers(u64);
+
+impl Numbers {
+    /// One of the `most` numbers from 0.
+    fn below(&mut self, most: usize) -> usize {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut mixed = self.0;
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        mixed ^= mixed >> 31;
+        usize::try_from(mixed % most as u64).unwrap()
+    }
+
+    fn one_of<T: Copy>(&mut self, these: &[T]) -> T {
+        these[self.below(these.len())]
+    }
+}
+
+/// A login that was really set aside.
+struct Past {
+    user: &'static str,
+    /// The number of its stores.
+    number: usize,
+    /// Its place.
+    n: usize,
+    /// When that was.
+    at: u64,
+    /// What the page's clock said when it was set aside, or first dated: its 30 days are
+    /// counted from there.
+    begun: Option<u64>,
+}
+
+/// Logins of three accounts over one another, looks, starts, logouts and accidents, with
+/// what really happened kept beside what the page keeps.
+struct History {
+    number: u64,
+    kv: MemoryKv,
+    names: Vec<String>,
+    chance: Numbers,
+    /// The time it is.
+    now: u64,
+    /// Whether the page's clock is always right.
+    right: bool,
+    user: &'static str,
+    /// The number of the running session's stores; the next login's are one more.
+    running: usize,
+    /// In the order they were set aside.
+    past: Vec<Past>,
+    /// What happened, for a failure.
+    said: Vec<String>,
+}
+
+impl History {
+    const USERS: [&'static str; 3] = [ALICE, BOB, "@carol:example.org"];
+
+    fn new(number: u64) -> Self {
+        Self {
+            number,
+            kv: running(),
+            names: databases([100]),
+            chance: Numbers(number),
+            now: NOW,
+            right: number.is_multiple_of(2),
+            user: ALICE,
+            running: 100,
+            past: Vec::new(),
+            said: Vec::new(),
+        }
+    }
+
+    fn about(&self) -> String {
+        format!("history {}:\n{}", self.number, self.said.join("\n"))
+    }
+
+    fn clock(&mut self) -> Option<u64> {
+        if self.right {
+            return Some(self.now);
+        }
+        let days = DAY * self.chance.one_of(&[1, 5, 20, 29, 40, 90]);
+        let seconds = self.chance.one_of(&[1, 2, 5, 30]);
+        self.chance.one_of(&[
+            Some(self.now),
+            Some(self.now),
+            Some(self.now - seconds),
+            Some(self.now + seconds),
+            Some(self.now - days),
+            Some(self.now + days),
+            Some(5),
+            None,
+        ])
+    }
+
+    fn fault(&mut self) -> Fault {
+        let after = self.chance.below(8);
+        match self.chance.below(8) {
+            0 => Fault::Ends(after),
+            1 => Fault::RefusesOne(after),
+            2 => Fault::Refuses(after),
+            _ => Fault::None,
+        }
+    }
+
+    /// The date in the place `n`, if there is a record.
+    fn date(&self, n: usize) -> Option<Option<u64>> {
+        self.kv
+            .peek(&previous_keys(n).0)
+            .is_some()
+            .then(|| date(&self.kv, n))
+    }
+
+    fn dates(&self) -> Vec<Option<Option<u64>>> {
+        (0..=PREVIOUS_MOST).map(|n| self.date(n)).collect()
+    }
+
+    /// The numbers of the logins set aside that can still be opened. One may have two places:
+    /// a page that ended in the middle of a login left the first.
+    fn can_open(&self) -> Vec<usize> {
+        let kept: Vec<String> = (1..=PREVIOUS_MOST)
+            .map(previous_keys)
+            .filter(|(_, passphrase)| self.kv.peek(passphrase).is_some())
+            .filter_map(|(record, _)| self.kv.peek(&record))
+            .collect();
+        let kept: Vec<&String> = kept
+            .iter()
+            .filter(|text| matches!(record::parse(text), Saved::Record(_)))
+            .collect();
+        self.past
+            .iter()
+            .map(|one| one.number)
+            .filter(|&number| {
+                self.names.contains(&crypto_database(&store(number)))
+                    && kept.iter().any(|text| text.contains(&store(number)))
+            })
+            .collect()
+    }
+
+    /// The newest of each account's that can be opened.
+    fn newest(&self) -> Vec<usize> {
+        let open = self.can_open();
+        Self::USERS
+            .iter()
+            .filter_map(|user| {
+                self.past
+                    .iter()
+                    .rev()
+                    .find(|one| one.user == *user && open.contains(&one.number))
+            })
+            .map(|one| one.number)
+            .collect()
+    }
+
+    /// The new login is there: the running session went to the place `n`, if to any.
+    fn logged_in(&mut self, aside: Option<(usize, Option<u64>)>) {
+        if let Some((n, begun)) = aside {
+            self.past.push(Past {
+                user: self.user,
+                number: self.running,
+                n,
+                at: self.now,
+                begun,
+            });
+        }
+        self.user = self.chance.one_of(&Self::USERS);
+        self.running += 1;
+        let record = login(self.user, RUNNING, store(self.running));
+        write_new(&self.kv, &record, "running").unwrap();
+        self.names.extend(databases([self.running]));
+        self.said
+            .push(format!("  {} runs on {}", self.user, self.running));
+    }
+
+    /// What was dated in this step, on this clock, has its days begin by it.
+    fn begin(&mut self, before: &[Option<Option<u64>>], clock: Option<u64>) {
+        let Some(clock) = clock.filter(|clock| *clock >= FIRST_NOW) else {
+            return;
+        };
+        let after = self.dates();
+        for one in &mut self.past {
+            if after[one.n] != before[one.n] && after[one.n].is_some() {
+                one.begun = Some(one.begun.map_or(clock, |begun| begun.min(clock)));
+            }
+        }
+    }
+
+    fn log_in(&mut self) {
+        let clock = self.clock();
+        let fault = self.fault();
+        let before = self.dates();
+        let page = Page::with(&self.kv, fault);
+        let aside = set_aside(&page, clock);
+        // It may also end before the new record is written: a copy stays, as well.
+        let ended = page.has_ended() || self.chance.below(10) == 0;
+        self.said.push(format!(
+            "{}: login, clock {clock:?}: {aside:?}, ended {ended}",
+            self.now
+        ));
+        self.begin(&before, clock);
+        if let (Ok(Some(n)), false) = (aside, ended) {
+            self.logged_in(Some((n, clock.filter(|clock| *clock >= FIRST_NOW))));
+        } else if ended {
+            self.start();
+        }
+    }
+
+    /// matrix-rat 1.9.1 sets it aside: in the first free place, without a date.
+    fn log_in_with_an_older_build(&mut self) {
+        let Some(n) = (1..=PREVIOUS_MOST).find(|n| !taken(&self.kv).contains(n)) else {
+            return;
+        };
+        // The known limit: of several without a date the place tells, so none of the
+        // account's may be in a higher one.
+        let above = |one: &Past| one.user == self.user && one.n > n;
+        if (self.past.iter().filter(|one| above(one))).any(|one| self.date(one.n) == Some(None)) {
+            return;
+        }
+        put_on(&self.kv, n, self.user, self.running, None);
+        self.said
+            .push(format!("{}: login with an older build: {n}", self.now));
+        self.logged_in(Some((n, None)));
+    }
+
+    fn look(&mut self) {
+        let Some(clock) = self.clock() else {
+            return;
+        };
+        let mut fault = self.fault();
+        if self.chance.below(10) == 0 {
+            let (record, passphrase) = previous_keys(1 + self.chance.below(PREVIOUS_MOST));
+            fault = Fault::Unread(match self.chance.below(5) {
+                0 => LOGGED_OUT.to_owned(),
+                1 | 2 => passphrase,
+                _ => record,
+            });
+        }
+        let (before, open, newest) = (self.dates(), self.can_open(), self.newest());
+        let page = Page::with(&self.kv, fault);
+        let gone = drop_old(&page, &self.names, self.user, RUNNING, clock);
+        let ended = page.has_ended();
+        self.said.push(format!(
+            "{}: look, clock {clock}: {gone} gone, ended {ended}",
+            self.now
+        ));
+        self.begin(&before, Some(clock));
+        let left = self.can_open();
+        let about = self.about();
+        for number in newest {
+            assert!(
+                left.contains(&number),
+                "the newest one {number} is gone, {about}"
+            );
+        }
+        for one in &self.past {
+            if !open.contains(&one.number) || left.contains(&one.number) {
+                continue;
+            }
+            let days = |from: u64, to: u64| to >= from + 30 * DAY;
+            assert!(
+                one.begun.is_some_and(|begun| days(begun, clock)),
+                "{} went too early, {about}",
+                one.number
+            );
+            assert!(
+                !self.right || days(one.at, self.now),
+                "{} went before its 30 days, {about}",
+                one.number
+            );
+        }
+        if ended {
+            self.start();
+        }
+    }
+
+    /// No start deletes what can be opened.
+    fn start(&mut self) {
+        let open = self.can_open();
+        start(&self.kv, &mut self.names);
+        self.said.push(format!("{}: start", self.now));
+        assert_eq!(self.can_open(), open, "{}", self.about());
+    }
+
+    fn log_out(&mut self) {
+        self.said
+            .push(format!("{}: {} logs out", self.now, self.user));
+        drop_for_logout(&self.kv, self.user);
+        self.past.retain(|one| one.user != self.user);
+        self.start();
+        self.logged_in(None);
+    }
+
+    /// The browser loses the databases, or the passphrase, of one set aside.
+    fn lose_one(&mut self) {
+        if self.past.is_empty() {
+            return;
+        }
+        let one = &self.past[self.chance.below(self.past.len())];
+        self.said
+            .push(format!("{}: {} cannot be opened", self.now, one.number));
+        if self.chance.below(2) == 0 {
+            let lost = crypto_database(&store(one.number));
+            self.names.retain(|name| *name != lost);
+        } else {
+            self.kv.remove(&previous_keys(one.n).1);
+        }
+    }
+
+    fn step(&mut self) {
+        match self.chance.below(16) {
+            0..=4 => self.log_in(),
+            5 | 6 => self.log_in_with_an_older_build(),
+            7..=11 => self.look(),
+            12 | 13 => self.start(),
+            14 => self.log_out(),
+            _ => self.lose_one(),
+        }
+        let mut dates: Vec<u64> = self.dates().into_iter().flatten().flatten().collect();
+        let many = dates.len();
+        dates.sort_unstable();
+        dates.dedup();
+        assert_eq!(dates.len(), many, "two dates are equal, {}", self.about());
+        self.now += self
+            .chance
+            .one_of(&[0, 0, 0, 1, 2, 5, 60, DAY, 9 * DAY, 30 * DAY]);
+    }
+
+    /// With all well, each account comes to its newest one, and no other is left.
+    fn end(&mut self) {
+        let newest = self.newest();
+        self.start();
+        for _ in 0..2 {
+            drop_old(&self.kv, &self.names, self.user, RUNNING, self.now);
+            self.start();
+            self.now += KEPT_FOR;
+        }
+        self.said.push(format!("{}: the end", self.now));
+        let mut left = self.can_open();
+        left.sort_unstable();
+        let mut expected = newest;
+        expected.sort_unstable();
+        assert_eq!(left, expected, "{}", self.about());
+    }
+}
+
+/// Whatever comes together (places freed in between, several accounts, the same second,
+/// logins without a date, a clock set back and forth, a page that ends or a browser that
+/// refuses at any write): of each account the login that was really set aside last stays as
+/// long as it can be opened, no other goes before its 30 days, and no two dates are equal.
+#[test]
+fn in_every_history_the_login_that_was_set_aside_last_stays() {
+    for number in 0..HISTORIES {
+        let mut history = History::new(number);
+        for _ in 0..40 {
+            history.step();
+        }
+        history.end();
     }
 }

@@ -4,6 +4,13 @@
 //! aside for 30 days ([`drop_old`]). One whose stores or passphrase are gone already cannot
 //! be opened again: it takes nobody's place.
 //!
+//! Which one was set aside last is told by the dates, across all accounts and whatever the
+//! clock did ([`Aside::order`]). For that, no two are the same, and one that is given a date
+//! ([`date_all`]) stays between those before and after it: also when the page ends in the
+//! middle, or the browser refuses one. What an older build sets aside has no date; it is
+//! later than all that have one. Only between several of those the place has to tell, which
+//! is wrong where a logout had freed a lower one in between.
+//!
 //! What goes is gone for good, keys and all: whatever is in doubt keeps it. It goes the way
 //! a logout goes: its stores are noted ([`record::LOGGED_OUT`]), its entries removed, and
 //! the next start deletes the databases, if nothing names them any more
@@ -22,11 +29,17 @@ use super::format;
 use super::kv::{Kv, Refused, Unreadable};
 use super::record::{self, Record, Saved};
 
-/// How long a session stays set aside, in seconds, once a newer one of its account is.
-const KEPT_FOR: u64 = 30 * 24 * 60 * 60;
-/// 2026-01-01 (UTC), before the first build that dates sessions set aside: a clock that
-/// says less is wrong, and so is a date that does.
+/// How long a session stays set aside, in seconds, once a newer one of its account is: 30
+/// days, and as many seconds as a date may be too early so that all differ ([`date_all`]).
+const KEPT_FOR: u64 = 30 * 24 * 60 * 60 + record::PREVIOUS_MOST as u64;
+/// 2026-01-01 (UTC), before the first build that dates sessions set aside: a date before it
+/// is none.
 const FIRST_DATE: u64 = 1_767_225_600;
+/// A clock that says less is wrong. With the seconds that [`date_all`] goes back from it.
+const FIRST_NOW: u64 = FIRST_DATE + record::PREVIOUS_MOST as u64;
+/// 2100-01-01 (UTC), the date of a session set aside by a clock that is wrong. It is in the
+/// future, so the days begin once the clock is right ([`drop_old`]), and it keeps the order.
+const NO_CLOCK: u64 = 4_102_444_800;
 /// The date's name in the record ([`Record::set_aside_at`]).
 const DATE: &str = "set_aside_at";
 /// How many stores may be noted once this has added its own: a logout after it still has
@@ -45,16 +58,18 @@ struct Aside {
 }
 
 impl Aside {
-    /// What tells the one set aside last: its date, and between equal ones the place.
-    fn order(&self) -> (Option<u64>, usize) {
-        (self.record.set_aside_at, self.n)
+    /// Its date, if it has one: also one in the future, from a clock that was wrong.
+    fn dated(&self) -> Option<u64> {
+        self.record.set_aside_at.filter(|at| *at >= FIRST_DATE)
     }
 
-    /// Whether its date can be right, on a clock that says `now`.
-    fn is_dated(&self, now: u64) -> bool {
-        self.record
-            .set_aside_at
-            .is_some_and(|at| (FIRST_DATE..=now).contains(&at))
+    /// What tells the one set aside last. Those without a date come after all that have one:
+    /// whenever this build sets one aside, it dates the others too, so an older build left
+    /// them since. Between those, and between equal dates (which this build never gives),
+    /// the place tells.
+    fn order(&self) -> (bool, Option<u64>, usize) {
+        let dated = self.dated();
+        (dated.is_none(), dated, self.n)
     }
 
     /// Whether its stores are there, among the page's databases `names`, with their key.
@@ -63,8 +78,7 @@ impl Aside {
     }
 
     fn is_old(&self, now: u64) -> bool {
-        self.record
-            .set_aside_at
+        self.dated()
             .is_some_and(|at| now.saturating_sub(at) >= KEPT_FOR)
     }
 
@@ -82,66 +96,92 @@ impl Aside {
     }
 }
 
-/// The sessions set aside that this build can read, and what is kept in the places of the
-/// others (another version's, damaged). An error where the browser would not let one be
-/// read: it may be the newest of its account, or name any store.
-fn places(kv: &dyn Kv) -> Result<(Vec<Aside>, Vec<String>), Unreadable> {
-    let mut aside = Vec::new();
-    let mut others = Vec::new();
+/// What the places of the sessions set aside hold.
+struct Places {
+    /// The sessions that this build can read.
+    aside: Vec<Aside>,
+    /// What is kept in the places of the others (another version's, damaged).
+    others: Vec<String>,
+    /// The browser would not let one be read: it may be the newest of its account, or name
+    /// any store.
+    unread: bool,
+}
+
+fn places(kv: &dyn Kv) -> Places {
+    let mut places = Places {
+        aside: Vec::new(),
+        others: Vec::new(),
+        unread: false,
+    };
     for n in 1..=record::PREVIOUS_MOST {
         let (record, passphrase) = record::previous_keys(n);
-        let text = kv.read(&record)?;
-        let passphrase = kv.read(&passphrase)?.map(zeroize::Zeroizing::new).is_some();
+        let (Ok(text), Ok(passphrase)) = (
+            kv.read(&record),
+            kv.read(&passphrase)
+                .map(|key| key.map(zeroize::Zeroizing::new).is_some()),
+        ) else {
+            places.unread = true;
+            continue;
+        };
         let Some(text) = text else {
             continue;
         };
         match record::parse(&text) {
-            Saved::Record(record) => aside.push(Aside {
+            Saved::Record(record) => places.aside.push(Aside {
                 n,
                 text,
                 record,
                 passphrase,
             }),
-            Saved::None | Saved::OtherVersion | Saved::Damaged => others.push(text),
+            Saved::None | Saved::OtherVersion | Saved::Damaged => places.others.push(text),
         }
     }
-    Ok((aside, others))
+    places
 }
 
-/// Dates `due`, the last of them `last` and each one before it a second earlier: they keep
-/// the order they have, and those without a date go by their places. The earliest is written
-/// first, and nothing after one that is refused, so that what is dated later is newer.
-fn date_all(kv: &dyn Kv, mut due: Vec<&mut Aside>, last: u64) -> Result<(), Refused> {
-    due.sort_by_key(|one| one.order());
-    for (after, one) in (0..due.len() as u64).rev().zip(due) {
-        one.date(kv, last.saturating_sub(after))?;
+/// Dates those of `aside` that have no date or one after `last`, and leaves them all in
+/// their order. From the newest on, each gets the latest second that is free, until one is
+/// reached that is dated earlier than that: it and all before it keep their dates. So a
+/// date that could stay is moved only where the ones after it need its second, and all lie
+/// less than [`record::PREVIOUS_MOST`] seconds before `last` that are given here.
+///
+/// The earliest is written first, and nothing after one that is refused: those not written
+/// yet have a later date than those that are, or none, and stay the newer ones.
+fn date_all(kv: &dyn Kv, aside: &mut [Aside], last: u64) -> Result<(), Refused> {
+    aside.sort_by_key(Aside::order);
+    let mut free = last;
+    let mut from = aside.len();
+    while from > 0 && aside[from - 1].dated().is_none_or(|at| at > free) {
+        from -= 1;
+        free -= 1;
+    }
+    for (one, at) in aside[from..].iter_mut().zip(free + 1..) {
+        one.date(kv, at)?;
     }
     Ok(())
 }
 
 /// The date of a session that is set aside now (`now`: seconds since 1970): later than all
 /// the others', also where the clock was set back since, for it is the newest. So those an
-/// older build left without a date get theirs first. None where that cannot be done, or the
-/// clock is wrong: [`drop_old`] then dates them all.
-pub(crate) fn date_of_next(kv: &dyn Kv, now: Option<u64>) -> Option<u64> {
-    let now = now.filter(|now| *now >= FIRST_DATE)?;
-    let (mut aside, _) = places(kv).ok()?;
-    let latest = aside.iter().filter_map(|one| one.record.set_aside_at).max();
-    let due: Vec<&mut Aside> = aside
-        .iter_mut()
-        .filter(|one| one.record.set_aside_at.is_none())
-        .collect();
-    let next = latest.map_or(now, |latest| {
-        now.max(latest.saturating_add(due.len() as u64 + 1))
-    });
-    date_all(kv, due, next - 1).ok()?;
-    Some(next)
+/// older build left without a date get theirs first; where the browser refuses one, the new
+/// one is not to be set aside (there is no room for it either). None while a place cannot be
+/// read, whose date it may have to be later than: having none, it is.
+pub(crate) fn date_of_next(kv: &dyn Kv, now: Option<u64>) -> Result<Option<u64>, Refused> {
+    let now = now.filter(|now| *now >= FIRST_NOW).unwrap_or(NO_CLOCK);
+    let Places {
+        mut aside, unread, ..
+    } = places(kv);
+    let latest = aside.iter().filter_map(Aside::dated).max();
+    let undated = aside.iter().filter(|one| one.dated().is_none()).count() as u64;
+    let next = latest.map_or(now, |latest| now.max(latest.saturating_add(undated + 1)));
+    date_all(kv, &mut aside, next - 1)?;
+    Ok((!unread).then_some(next))
 }
 
 /// Removes the sessions set aside for 30 days or longer, but for the newest of each account,
 /// and notes their stores for the next start to delete. How many. Those without a date, or
-/// with one that cannot be right (from a clock that was wrong), are dated `now`, and their
-/// 30 days begin. `names`: the page's databases.
+/// with one that cannot be right (from a clock that was wrong), are dated `now`, or a few
+/// seconds before, and their 30 days begin. `names`: the page's databases.
 ///
 /// Only while the saved session is the running one (`user`, `device`): nothing beside a
 /// record or a mark of another version, or one that cannot be read. `now` is a clock that
@@ -150,7 +190,7 @@ pub(crate) fn drop_old(kv: &dyn Kv, names: &[String], user: &str, device: &str, 
     let mark = kv
         .read(record::FORMAT)
         .map(|text| format::read(text.as_deref()));
-    if now < FIRST_DATE || !matches!(mark, Ok(format::Found::Usable { .. })) {
+    if now < FIRST_NOW || !matches!(mark, Ok(format::Found::Usable { .. })) {
         return 0;
     }
     let running = match record::read(kv) {
@@ -159,16 +199,20 @@ pub(crate) fn drop_old(kv: &dyn Kv, names: &[String], user: &str, device: &str, 
         }
         Saved::Record(_) | Saved::None | Saved::OtherVersion | Saved::Damaged => return 0,
     };
-    let Ok((mut aside, others)) = places(kv) else {
+    let Places {
+        mut aside,
+        others,
+        unread: false,
+    } = places(kv)
+    else {
         return 0;
     };
+    if date_all(kv, &mut aside, now).is_err() {
+        return 0;
+    }
     // A copy of the running session (a page that ended in the middle of a login leaves one)
     // is no earlier login: it goes with that session, and is not the newest of any.
     aside.retain(|one| one.record.store != running);
-    let due = aside.iter_mut().filter(|one| !one.is_dated(now)).collect();
-    if date_all(kv, due, now).is_err() {
-        return 0;
-    }
     let mut old = old_ones(&aside, &others, names, now);
     if note(kv, &mut old).is_err() {
         return 0;
@@ -212,9 +256,9 @@ fn old_ones<'a>(
 /// Notes the stores of `old` for the next start to delete. Those there is no room for leave
 /// `old`: they stay, and go another time.
 fn note(kv: &dyn Kv, old: &mut Vec<&Aside>) -> Result<(), Refused> {
-    // A list that cannot be read is not written over: it names the stores of a logout.
-    kv.read(record::LOGGED_OUT).map_err(|Unreadable| Refused)?;
-    let mut listed = record::logged_out_listed(kv);
+    // Only added to: a list that cannot be read, or is none that this build knows, stays as
+    // it is, and so does what a longer one holds. It names the stores of a logout.
+    let mut listed = record::logged_out_list(kv).map_err(|Unreadable| Refused)?;
     let before = listed.len();
     old.retain(|one| {
         let store = &one.record.store;
