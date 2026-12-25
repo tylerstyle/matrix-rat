@@ -7837,7 +7837,8 @@ impl App {
             MatrixEvent::UserSearchResults {
                 generation,
                 results,
-            } => self.on_user_search_results(generation, results),
+                more,
+            } => self.on_user_search_results(generation, results, more),
             MatrixEvent::DirectoryResults(page) => self.on_directory_results(page),
             MatrixEvent::DirectoryError {
                 generation,

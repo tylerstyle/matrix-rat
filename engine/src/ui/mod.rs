@@ -5195,6 +5195,81 @@ mod tests {
         }
     }
 
+    /// The line that says that the server has more people is in the window on a normal
+    /// screen and on a phone, below all the people that are shown, and takes nothing from a
+    /// low one: the button, the switch and the keys stay, and so do two of the people.
+    #[test]
+    fn the_line_about_more_people_pushes_nothing_out_of_the_window() {
+        use crate::manage::{NewPopup, Stage};
+        use crate::matrix::{PastMessages, UserMatch};
+        use crate::modal::Modal;
+
+        const HINT: &str = "More people match: type more";
+        let shown = |stage, past, found: usize, more, width, height| {
+            let mut popup = NewPopup::new(stage);
+            if stage == Stage::Invite {
+                popup.room = Some(("!rats:example.org".into(), "Rats".into()));
+            }
+            popup.user = crate::lineedit::LineEdit::from("bob");
+            popup.past = past;
+            popup.user_results = (0..found)
+                .map(|n| UserMatch {
+                    user_id: format!("@bob{n}:example.org"),
+                    display_name: None,
+                    avatar: None,
+                })
+                .collect();
+            popup.user_more = more;
+            let mut app = App::demo();
+            if width < 80 {
+                app.set_platform(crate::platform::Platform::Browser);
+                app.set_coarse_pointer(true);
+                app.set_key_bar(true);
+            }
+            app.modal = Some(Modal::New(Box::new(popup)));
+            render(&mut app, width, height)
+        };
+        let people = |view: &str| view.matches("@bob").count();
+        for (stage, past) in [
+            (Stage::Direct, None),
+            (Stage::Invite, None),
+            (Stage::Invite, Some(PastMessages::Shareable)),
+            (Stage::Invite, Some(PastMessages::FromInvite)),
+        ] {
+            for (width, height) in [(80, 24), (41, 30), (36, 30)] {
+                let view = shown(stage, past, 10, true, width, height);
+                let at = format!("{stage:?}, {past:?}, {width}x{height}:\n{view}");
+                assert!(view.contains(HINT), "{at}");
+                assert_eq!(people(&view), 5, "{at}");
+                let last = view.find("@bob4").unwrap();
+                assert!(view.find(HINT).unwrap() > last, "{at}");
+            }
+            for width in [36, 41, 80, 100] {
+                for height in 3..=30 {
+                    for found in [0, 1, 2, 10] {
+                        let before = shown(stage, past, found, false, width, height);
+                        let view = shown(stage, past, found, true, width, height);
+                        let at = format!(
+                            "{stage:?}, {past:?}, {found} found, {width}x{height}:\n{view}"
+                        );
+                        for word in [
+                            " Start chat ",
+                            " Invite ",
+                            "Share past messages",
+                            "User ID",
+                            "Esc close",
+                        ] {
+                            assert_eq!(view.contains(word), before.contains(word), "{word}: {at}");
+                        }
+                        // Said whole or not at all.
+                        assert_eq!(view.contains(HINT), view.contains("More people"), "{at}");
+                        assert!(people(&view) >= people(&before).min(2), "{at}");
+                    }
+                }
+            }
+        }
+    }
+
     /// While a chat is made, its window has the field for the first message, with the caret,
     /// and says what Enter does there, on every screen a window has room on; what else there
     /// is to say gives way.

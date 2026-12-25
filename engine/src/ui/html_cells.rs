@@ -754,6 +754,7 @@ fn the_room_directory_and_people_found() {
                 avatar: None,
             },
         ],
+        more: false,
     });
     draw_and_check(&mut app, "people found");
 

@@ -26,6 +26,9 @@ use crate::text::{sanitize_line, truncate, width, wrap, wrap_at_spaces};
 use crate::theme::{Role, Theme};
 
 const USER_SEARCH_MAX_ROWS: usize = 5;
+/// Under the people found, where the server has more of them. With its indent it fits
+/// the window on a phone of 36 columns.
+const MORE_PEOPLE: &str = "More people match: type more";
 /// The width of `[x] `, under whose label the line about the switch starts.
 const SHARE_INDENT: usize = 4;
 
@@ -451,9 +454,10 @@ fn one_field(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) 
     }
     let show_search = matches!(form.stage, Stage::Direct | Stage::Invite)
         && form.busy.is_none()
-        && (!form.user_results.is_empty() || form.user_searching);
+        && (!form.user_results.is_empty() || form.user_searching || form.user_more);
     let list_rows = if show_search {
-        form.user_results.len().clamp(1, USER_SEARCH_MAX_ROWS) as u16
+        let people = form.user_results.len().min(USER_SEARCH_MAX_ROWS);
+        (people + usize::from(form.user_more)).max(1) as u16
     } else {
         0
     };
@@ -1317,7 +1321,8 @@ fn user_search_rows(
     if max_rows == 0 {
         return;
     }
-    if form.user_results.is_empty() {
+    let found = form.user_results.len();
+    if found == 0 && form.user_searching {
         let r = row(inner, start_row);
         if r.width > 0 {
             frame.render_widget(
@@ -1327,12 +1332,23 @@ fn user_search_rows(
         }
         return;
     }
-    let visible = max_rows
+    // On a low screen two of the people come before the hint, and it before the others:
+    // these come with the arrow keys, and nothing else says that the server has more.
+    let hint = form.user_more && max_rows > found.min(2);
+    let visible = (max_rows - usize::from(hint))
         .min(USER_SEARCH_MAX_ROWS)
-        .min(form.user_results.len());
+        .min(found);
+    if hint {
+        let line = Line::from(Span::styled(
+            format!("  {MORE_PEOPLE}"),
+            theme.style(Role::Muted),
+        ));
+        let at = row(inner, start_row + visible as u16);
+        crate::ui::draw_line(frame.buffer_mut(), at, &line);
+    }
     let start = match form.user_selected {
-        Some(sel) if sel < form.user_results.len() && sel >= visible => {
-            (sel + 1 - visible).min(form.user_results.len().saturating_sub(visible))
+        Some(sel) if sel < found && sel >= visible => {
+            (sel + 1 - visible).min(found.saturating_sub(visible))
         }
         _ => 0,
     };

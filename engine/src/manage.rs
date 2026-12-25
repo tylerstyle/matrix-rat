@@ -688,6 +688,8 @@ pub struct NewPopup {
     pub made: Option<(String, Instant)>,
     /// Type-ahead user search matches shown under the user ID field.
     pub user_results: Vec<crate::matrix::UserMatch>,
+    /// The server has more people who match than it gave: said below them.
+    pub user_more: bool,
     /// Highlighted row inside `user_results`, if the user stepped into the dropdown.
     pub user_selected: Option<usize>,
     /// True while a debounced/worker user directory lookup is pending for this input.
@@ -794,6 +796,7 @@ impl NewPopup {
             request: None,
             made: None,
             user_results: Vec::new(),
+            user_more: false,
             user_selected: None,
             user_searching: false,
             user_search_gen: None,
@@ -1135,6 +1138,7 @@ impl NewPopup {
 
     pub fn clear_user_search(&mut self) {
         self.user_results.clear();
+        self.user_more = false;
         self.user_selected = None;
         self.user_searching = false;
         self.user_search_gen = None;

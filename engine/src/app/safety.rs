@@ -350,7 +350,13 @@ impl super::App {
         self.check_person();
     }
 
-    pub(super) fn on_user_search_results(&mut self, generation: u64, mut results: Vec<UserMatch>) {
+    /// `more`: the server has more people who match than are in `results`.
+    pub(super) fn on_user_search_results(
+        &mut self,
+        generation: u64,
+        mut results: Vec<UserMatch>,
+        more: bool,
+    ) {
         let own = self.user_id.as_deref();
         let ignored = &self.ignored_users;
         let Some(Modal::New(popup)) = &mut self.modal else {
@@ -367,6 +373,7 @@ impl super::App {
         });
         popup.user_searching = false;
         popup.user_results = results;
+        popup.user_more = more;
         popup.user_selected = None;
     }
 
@@ -814,6 +821,7 @@ mod tests {
             MatrixEvent::UserSearchResults {
                 generation: 9,
                 results: vec![m.clone()],
+                more: true,
             },
         ];
         let confirms = [Confirm::Ignore(BOB.into()), Confirm::Unignore(BOB.into())];
@@ -901,6 +909,7 @@ mod tests {
                 display_name: Some("Stale".into()),
                 avatar: None,
             }],
+            more: false,
         });
         if let Some(Modal::New(popup)) = &app.modal {
             assert!(popup.user_results.is_empty());
@@ -932,6 +941,7 @@ mod tests {
                     avatar: None,
                 },
             ],
+            more: false,
         });
         app.on_event(key(KeyCode::Down));
         insta::assert_snapshot!("user_search_dropdown", screen(&mut app, &mut terminal));
@@ -969,6 +979,7 @@ mod tests {
                 display_name: Some("Carol".into()),
                 avatar: None,
             }],
+            more: false,
         });
         app.on_event(key(KeyCode::Down));
         app.on_event(key(KeyCode::Enter));
@@ -1051,6 +1062,7 @@ mod tests {
         app.on_matrix(MatrixEvent::UserSearchResults {
             generation: g,
             results: Vec::new(),
+            more: false,
         });
         if let Some(Modal::New(popup)) = &app.modal {
             assert!(popup.error.is_none());
@@ -1062,6 +1074,74 @@ mod tests {
             app.on_event(key(KeyCode::Backspace));
         }
         assert!(app.user_search_debounce.is_none());
+    }
+
+    /// Where the server has more people than the ten it was asked for, the windows that show
+    /// them say so in a line below, which is no person: the arrow keys and a click pass it.
+    /// Before, somebody not among the ten was just not there.
+    #[test]
+    fn the_people_found_say_when_the_server_has_more() {
+        const HINT: &str = "More people match: type more";
+        for (stage, shot) in [
+            (Stage::Direct, "user_search_more_direct"),
+            (Stage::Invite, "user_search_more_invite"),
+        ] {
+            let (mut app, mut terminal, mut commands) = connected();
+            app.on_matrix(MatrixEvent::IgnoredUsers(vec![BOB.into()]));
+            app.perform(Action::Manage(Click::Stage(stage)));
+            let answer = |app: &mut App, results: &[&str], more| {
+                app.on_user_search_input_changed();
+                app.on_matrix(MatrixEvent::UserSearchResults {
+                    generation: app.user_search_gen,
+                    results: results
+                        .iter()
+                        .map(|id| UserMatch {
+                            user_id: (*id).into(),
+                            display_name: None,
+                            avatar: None,
+                        })
+                        .collect(),
+                    more,
+                });
+            };
+            let popup = |app: &App| match &app.modal {
+                Some(Modal::New(popup)) => (popup.user_selected, popup.user.as_str().to_owned()),
+                _ => panic!("the window is gone"),
+            };
+            type_text(&mut app, "a");
+            answer(&mut app, &[CAROL, "@carl:example.org"], false);
+            assert!(!screen(&mut app, &mut terminal).contains(HINT), "{stage:?}");
+
+            answer(&mut app, &[CAROL, BOB, "@carl:example.org"], true);
+            insta::assert_snapshot!(shot, screen(&mut app, &mut terminal));
+            // Down stops on the last person.
+            for _ in 0..4 {
+                app.on_event(key(KeyCode::Down));
+            }
+            assert_eq!(popup(&app), (Some(1), "a".into()), "{stage:?}");
+            // A click on the line does nothing.
+            drain_cmds(&mut commands);
+            let (column, row) = find(&screen(&mut app, &mut terminal), HINT);
+            app.on_event(click(column, row));
+            assert_eq!(popup(&app), (Some(1), "a".into()), "{stage:?}");
+            assert!(drain_cmds(&mut commands).is_empty(), "{stage:?}");
+
+            // It goes by what the server said, not by who is left of the ten.
+            answer(&mut app, &[BOB], true);
+            let view = screen(&mut app, &mut terminal);
+            assert!(view.contains(HINT), "{stage:?}:\n{view}");
+            assert!(!view.contains("Searching…"), "{stage:?}:\n{view}");
+            // The next search says that it runs, and the line goes with the text.
+            app.on_event(key(KeyCode::Char('b')));
+            let view = screen(&mut app, &mut terminal);
+            assert!(view.contains("Searching…"), "{stage:?}:\n{view}");
+            assert!(!view.contains(HINT), "{stage:?}:\n{view}");
+            answer(&mut app, &[BOB], true);
+            for _ in 0..2 {
+                app.on_event(key(KeyCode::Backspace));
+            }
+            assert!(!screen(&mut app, &mut terminal).contains(HINT), "{stage:?}");
+        }
     }
 
     #[test]
@@ -1085,10 +1165,12 @@ mod tests {
                 avatar: None,
             });
             popup.user_searching = true;
+            popup.user_more = true;
         }
         app.reset_session();
         if let Some(Modal::New(popup)) = &app.modal {
             assert!(popup.user_results.is_empty());
+            assert!(!popup.user_more);
             assert!(!popup.user_searching);
         }
     }
