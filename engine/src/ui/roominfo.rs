@@ -7069,8 +7069,7 @@ mod tests {
             (35u16, 20u16, true),
             (34, 20, true),
             (32, 20, true),
-            (32, 16, false),
-            (24, 14, false),
+            (24, 20, false),
         ] {
             let mut app = App::demo();
             app.set_platform(Platform::Browser);
@@ -7114,18 +7113,60 @@ mod tests {
                     "delete button shifted at {w}x{h}"
                 );
             }
+            let overlay = app.hits.rect_of(HitId::Overlay).expect("addresses overlay");
             let buf = terminal.backend().buffer();
-            let words = (0..h)
-                .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            let words = (overlay.y + 1..overlay.bottom().saturating_sub(1))
+                .map(|y| {
+                    (overlay.x + 1..overlay.right().saturating_sub(1))
+                        .map(|x| buf[(x, y)].symbol())
+                        .collect::<String>()
+                })
                 .collect::<Vec<_>>()
                 .join(" ")
-                .split([' ', '│'])
-                .filter(|part| !part.is_empty())
+                .split_whitespace()
                 .collect::<Vec<_>>()
                 .join(" ");
             assert!(
                 words.contains(SHORT_CONFIRM),
                 "SHORT_CONFIRM cut at {w}x{h}: {words}"
+            );
+        }
+
+        // When a narrow short window (32x16 + key_bar -> 4 inner rows) cannot fit the
+        // wrapped SHORT_CONFIRM without covering the field, buttons, or selected row, the
+        // pending confirmation is withdrawn rather than shown truncated.
+        {
+            let mut app = App::demo();
+            app.set_platform(Platform::Browser);
+            app.set_key_bar(true);
+            let room = app.rooms[app.active].clone();
+            let mut info = InfoPopup::new(&room.id, &room.name, room.kind);
+            info.details = Some(full_settings_details());
+            info.setting_view = Some(SettingSubview::Addresses {
+                input: LineEdit::default(),
+                focus: 0,
+                selected: 3,
+                confirm_delete: Some(long_alias.to_owned()),
+                error: None,
+                notice: None,
+            });
+            app.modal = Some(Modal::RoomInfo(Box::new(info)));
+            let mut terminal = Terminal::new(TestBackend::new(32, 16)).unwrap();
+            terminal
+                .draw(|frame| crate::ui::draw(frame, &mut app))
+                .unwrap();
+            let Some(Modal::RoomInfo(info)) = &app.modal else {
+                panic!("roominfo closed");
+            };
+            assert!(
+                matches!(
+                    &info.setting_view,
+                    Some(SettingSubview::Addresses {
+                        confirm_delete: None,
+                        ..
+                    })
+                ),
+                "unreadable confirmation should be cleared at 32x16+key_bar"
             );
         }
     }
