@@ -34,20 +34,24 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use js_sys::{Array, Function, Object, Promise, Reflect};
-use matrix_rat_engine::engine::{Instant, MatrixHandle, set_browser_write_fenced, sleep_until};
+use matrix_rat_engine::engine::{
+    Instant, MatrixHandle, is_browser_write_fenced, set_browser_write_fenced, sleep_until,
+    yield_turn,
+};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{AbortController, BroadcastChannel, Event, MessageEvent, StorageEvent, Window};
 
+use crate::dom::GateShut;
 use crate::shell::{STOPPED, Shell, Work};
 use crate::tab_lock::{
-    self, FreezeAction, FreezeTracker, OwnerReaction, PEER_CHANNEL, PEER_HEARTBEAT_INTERVAL_MS,
-    PEER_PROBE_WAIT_MS, PEER_STEAL_ACK_MS, PEER_STEAL_STOP_TIMEOUT_MS, PEER_STORAGE_BUS,
-    PEER_STORAGE_OWNER, PeerMsg, ReacquireDecision, ResumeAction, StealReaction,
+    self, FreezeAction, FreezeTracker, Heartbeat, OwnerReaction, PEER_CHANNEL,
+    PEER_HEARTBEAT_INTERVAL_MS, PEER_PROBE_WAIT_MS, PEER_STEAL_ACK_MS, PEER_STEAL_STOP_TIMEOUT_MS,
+    PEER_STORAGE_BUS, PEER_STORAGE_OWNER, PeerMsg, ReacquireDecision, ResumeAction, StealReaction,
     WORKER_WAIT_LONG_MS, WORKER_WAIT_TIMEOUT_MS, WaitOutcome, WaitResult,
 };
-use crate::{dom, notify_dom, page, service_worker};
+use crate::{dom, notify_dom, page, service_worker, start};
 
 /// Held by the page that runs the session, for its whole life.
 const PAGE: &str = "mr.page";
@@ -148,8 +152,9 @@ fn install_trap_stop_handler_peer(peer: &Rc<PeerSession>) {
         let Some(peer) = weak.upgrade() else {
             return JsValue::UNDEFINED;
         };
+        // Its entry in `mr.tab_owner` goes as a lock does: by the loader, once the worker has
+        // ended and the gate is shut for good (`dom::note_peer_tab`).
         peer.lost.set(true);
-        peer.cleanup_storage_keys();
         let shell = peer.shell.try_borrow_mut().ok().and_then(|mut s| s.take());
         peer.transport.close();
         let Some(shell) = shell else {
@@ -191,10 +196,44 @@ fn untrack_granted(release: &Function) {
     });
 }
 
+/// The panic hook's: what this page says where it must not load again by itself
+/// ([`Shell::reload_by_hand`]). Nor where the panic left something in use: nobody can tell.
+pub(crate) fn reload_by_hand() -> Option<String> {
+    ACTIVE_SESSION.with(|slot| {
+        let unknown = || Some(page::RELOAD_TO_CONTINUE.to_owned());
+        let Ok(slot) = slot.try_borrow() else {
+            return unknown();
+        };
+        let shell = match slot.as_ref() {
+            Some(ActiveLock::WebLocks(here)) => &here.shell,
+            Some(ActiveLock::Peer(peer)) => &peer.shell,
+            None => return unknown(),
+        };
+        match shell.try_borrow().as_deref() {
+            Ok(Some(shell)) => shell.reload_by_hand(),
+            _ => unknown(),
+        }
+    })
+}
+
+/// Lets the page load again by itself within `ms`, or gives back what it says instead:
+/// `by_hand`, or that it did so too often just now.
+pub(crate) fn load_again_or_say(ms: u32, by_hand: Option<String>) -> Option<String> {
+    by_hand.or_else(|| (!dom::load_again_within(ms)).then(|| page::RELOAD_TO_CONTINUE.to_owned()))
+}
+
 /// The panic hook's: lets go of every lock this page holds, so that another page (or this
 /// one, reloaded) can run the session. The module runs nothing more after a panic.
 pub(crate) fn let_go_of_all() {
     clear_trap_stop_handler();
+    let shut = dom::shut_db_gate_for_good();
+    ACTIVE_SESSION.with(|slot| {
+        if let Ok(slot) = slot.try_borrow()
+            && let Some(ActiveLock::Peer(peer)) = slot.as_ref()
+        {
+            peer.cleanup_storage_keys(shut);
+        }
+    });
     GRANTED.with(|granted| {
         if let Ok(mut granted) = granted.try_borrow_mut() {
             for release in granted.drain(..) {
@@ -222,7 +261,7 @@ impl Held {
         taken
     }
 
-    fn release(self) {
+    fn release(self, _shut: GateShut) {
         untrack_granted(&self.release);
         let _ = self.release.call0(&JsValue::NULL);
     }
@@ -467,7 +506,7 @@ struct Here {
 
 impl Here {
     /// Lets go of [`PAGE`]: its watch ends without a word.
-    fn let_go_of_page(&self) {
+    fn let_go_of_page(&self, _shut: GateShut) {
         let release = self.page.borrow_mut().take();
         if let Some(release) = release {
             untrack_granted(&release);
@@ -518,26 +557,97 @@ impl Here {
             None => {
                 notify_dom::set_ownership_pending(false);
                 dom::show_stopped(message);
+                start::note_ended_well();
                 service_worker::on_stopped();
             }
         }
+        let shut = dom::shut_db_gate_for_good();
         let worker = self.worker.borrow_mut().take();
         if let Some(worker) = worker {
-            worker.release();
+            worker.release(shut);
         }
+    }
+}
+
+/// How long the worker of a page that loads again may take to end: its last act saves the
+/// login's tokens. The gate before the stores is shut meanwhile.
+const LOAD_AGAIN_WAIT_MS: u32 = 3_000;
+
+/// Ends a page that is still the session's, but was refused a write while it was frozen
+/// (the gate, [`dom::shut_db_gate`]): what the SDK has in memory is ahead of its stores, and
+/// going on with that would lose keys. The page loads again, and its new start reads what is
+/// stored: the room that was open, its draft, and what waits to be sent. Where that would
+/// lose something, or just happened again and again, the page says so and leaves it to the
+/// user ([`Shell::reload_by_hand`]).
+async fn load_again(shell: Rc<Shell>, active: Option<ActiveLock>) {
+    let stopped_before = match &active {
+        Some(ActiveLock::WebLocks(here)) => {
+            here.shell.borrow_mut().take();
+            here.lose_started.replace(true)
+        }
+        Some(ActiveLock::Peer(peer)) => {
+            peer.shell.borrow_mut().take();
+            peer.lost.replace(true)
+        }
+        None => false,
+    };
+    if stopped_before {
+        return;
+    }
+    clear_trap_stop_handler();
+    let shut = dom::shut_db_gate_for_good();
+    let by_hand = load_again_or_say(LOAD_AGAIN_WAIT_MS, shell.reload_by_hand());
+    let by_itself = by_hand.is_none();
+    dom::log_kind(if by_itself {
+        "a write was refused while the page was frozen: this page loads again"
+    } else {
+        "a write was refused while the page was frozen: this page stopped"
+    });
+    // The login's record is apart from the stores, and this page's: tokens refreshed
+    // meanwhile are saved now. The worker may take longer to end than this page waits.
+    shell.disarm_write_fence();
+    shell.lose(by_hand.as_deref().unwrap_or(page::LOADING_AGAIN));
+    shell.worker_stopped().await;
+    if by_itself {
+        // What the worker said last is heard first.
+        yield_turn().await;
+        let Some(by_hand) = shell.reload_by_hand() else {
+            // The locks go with the page, and the loader removes this tab's entry in
+            // `mr.tab_owner`.
+            dom::load_again_now();
+            return;
+        };
+        dom::call_off_load_again();
+        dom::show_stopped(&by_hand);
+    }
+    match active {
+        Some(ActiveLock::WebLocks(here)) => {
+            let worker = here.worker.borrow_mut().take();
+            if let Some(worker) = worker {
+                worker.release(shut);
+            }
+            here.let_go_of_page(shut);
+        }
+        Some(ActiveLock::Peer(peer)) => {
+            peer.cleanup_storage_keys(shut);
+            peer.transport.close();
+        }
+        None => {}
     }
 }
 
 /// Called synchronously from `document`'s `"freeze"` listener (`A1-8`, `A1-9`, `H1`).
 /// Arms the session write fence synchronously (preventing `token_saver`, `SaveDraft`,
-/// `UnknownToken`, or shutdown from mutating shared `mr.session`/IndexedDB), pauses sync,
-/// and releases `mr.worker` while keeping `mr.page` so another tab's `"Use here"` never
-/// deadlocks. (Drafts were already flushed on `visibilitychange:hidden` before freeze.)
+/// `UnknownToken`, or shutdown from mutating shared `mr.session`/IndexedDB), shuts the gate
+/// before the SDK's own writes, pauses sync, and releases `mr.worker` while keeping `mr.page`
+/// so another tab's `"Use here"` never deadlocks. (Drafts were already flushed on
+/// `visibilitychange:hidden` before freeze.)
 pub(crate) fn on_freeze(shell: &Rc<Shell>) {
     if shell.stopped() {
         return;
     }
     shell.arm_write_fence();
+    let shut = dom::shut_db_gate();
     shell.run(Work::PauseSync);
     let active = ACTIVE_SESSION.with(|slot| {
         slot.try_borrow().ok().and_then(|slot| {
@@ -556,7 +666,7 @@ pub(crate) fn on_freeze(shell: &Rc<Shell>) {
                 FreezeAction::PauseAndReleaseWorker => {
                     let worker = here.worker.borrow_mut().take();
                     if let Some(worker) = worker {
-                        worker.release();
+                        worker.release(shut);
                     }
                     dom::log_kind("page frozen: paused sync and released worker lock");
                 }
@@ -638,9 +748,14 @@ pub(crate) fn on_resume(shell: &Rc<Shell>) {
                             ReacquireDecision::KeepAndResumeSync => {
                                 if let Some(worker) = worker {
                                     if shell.stopped() {
-                                        worker.release();
+                                        worker.release(dom::shut_db_gate());
                                     } else {
                                         *here.worker.borrow_mut() = Some(worker);
+                                        if !dom::reopen_db_gate() {
+                                            let active = Some(ActiveLock::WebLocks(here));
+                                            load_again(shell, active).await;
+                                            return;
+                                        }
                                         shell.disarm_write_fence();
                                         dom::log_kind(
                                             "page resumed: re-acquired worker lock and resumed sync",
@@ -652,14 +767,14 @@ pub(crate) fn on_resume(shell: &Rc<Shell>) {
                             }
                             ReacquireDecision::ReleaseStale => {
                                 if let Some(worker) = worker {
-                                    worker.release();
+                                    worker.release(dom::shut_db_gate());
                                 }
                             }
                             ReacquireDecision::Ignore => {}
                             ReacquireDecision::ReleaseAndStopTakenOver
                             | ReacquireDecision::StopTakenOver => {
                                 if let Some(worker) = worker {
-                                    worker.release();
+                                    worker.release(dom::shut_db_gate());
                                 }
                                 here.stop_taken_over().await;
                             }
@@ -675,11 +790,17 @@ pub(crate) fn on_resume(shell: &Rc<Shell>) {
                 wasm_bindgen_futures::spawn_local(async move {
                     peer.stop_taken_over(false, true).await;
                 });
-            } else {
+            } else if dom::reopen_db_gate() {
                 shell.disarm_write_fence();
                 shell.run(Work::ResumeSync);
                 shell.nudge_sync();
+            } else {
+                let active = Some(ActiveLock::Peer(peer));
+                wasm_bindgen_futures::spawn_local(load_again(shell.clone(), active));
             }
+        }
+        None if !dom::reopen_db_gate() => {
+            wasm_bindgen_futures::spawn_local(load_again(shell.clone(), None));
         }
         None => {
             // `?demo` or unsupported single-tab mode: safe to resume/nudge sync directly.
@@ -768,7 +889,7 @@ async fn go(page: Held, fonts: Option<Promise>) {
         WaitOutcome::AlreadyLostRelease => {
             notify_dom::set_ownership_pending(false);
             if let Some(worker) = worker {
-                worker.release();
+                worker.release(GateShut::nothing_open());
             }
             return;
         }
@@ -778,7 +899,7 @@ async fn go(page: Held, fonts: Option<Promise>) {
         }
         WaitOutcome::TimedOutOfferRetry => {
             notify_dom::set_ownership_pending(false);
-            here.let_go_of_page();
+            here.let_go_of_page(GateShut::nothing_open());
             service_worker::on_stopped();
             dom::show_two_choices(
                 page::WAITING_TIMED_OUT,
@@ -796,7 +917,7 @@ async fn go(page: Held, fonts: Option<Promise>) {
             notify_dom::set_ownership_pending(false);
             dom::show_stopped(page::NO_LOCK);
             service_worker::on_stopped();
-            here.let_go_of_page();
+            here.let_go_of_page(GateShut::nothing_open());
             return;
         }
         WaitOutcome::StartShell => {}
@@ -805,14 +926,14 @@ async fn go(page: Held, fonts: Option<Promise>) {
         notify_dom::set_ownership_pending(false);
         dom::show_stopped(page::NO_LOCK);
         service_worker::on_stopped();
-        here.let_go_of_page();
+        here.let_go_of_page(GateShut::nothing_open());
         return;
     };
     dom::wait_font_loads(fonts).await;
     // Re-check after awaiting fonts in case another tab took `PAGE` while waiting.
     if here.lost.get() {
         notify_dom::set_ownership_pending(false);
-        worker.release();
+        worker.release(GateShut::nothing_open());
         return;
     }
     dom::hide_overlay();
@@ -831,8 +952,10 @@ async fn go(page: Held, fonts: Option<Promise>) {
             if let Some(handle) = handle {
                 handle.stopped().await;
             }
-            worker.release();
-            here.let_go_of_page();
+            // A task of the SDK's can still run then.
+            let shut = dom::shut_db_gate_for_good();
+            worker.release(shut);
+            here.let_go_of_page(shut);
         }
     }
 }
@@ -991,11 +1114,17 @@ impl Drop for PeerTransport {
 struct PeerSession {
     tab_id: String,
     lost: Cell<bool>,
+    /// Whether this tab ever wrote its entry in `mr.tab_owner` (a full storage refuses it).
+    named: Cell<bool>,
     transport: PeerTransport,
     shell: RefCell<Option<Rc<Shell>>>,
 }
 
 impl PeerSession {
+    /// Whether this tab, awake again, no longer has the session: also if `mr.tab_owner` names
+    /// nobody, as after a tab that took over and was closed. Stricter than the heartbeat
+    /// (`tab_lock::heartbeat`) on purpose, also for a tab that could never write its entry:
+    /// after a sleep nothing proves that no other tab took over.
     fn was_stolen(&self) -> bool {
         self.lost.get()
             || tab_lock::peer_owner_stolen(
@@ -1004,32 +1133,42 @@ impl PeerSession {
             )
     }
 
-    /// Writes this tab's heartbeat into `mr.tab_owner` ONLY while `mr.tab_owner` does not
-    /// name another tab (even a stale entry). Returns `false` when another tab has taken
-    /// ownership (caller must stop and abandon instead of overwriting).
-    fn write_heartbeat(&self) -> bool {
+    /// Writes this tab's heartbeat into `mr.tab_owner` where that is its own to write
+    /// (`tab_lock::heartbeat`): not over another tab's entry, even a stale one, and not while
+    /// this page is frozen. The caller stops the page when it was taken over.
+    fn heartbeat(&self) -> Heartbeat {
         if self.lost.get() {
-            return false;
+            return Heartbeat::TakenOver;
         }
-        let stored = dom::local_get(PEER_STORAGE_OWNER);
-        if tab_lock::peer_owner_stolen(&self.tab_id, stored.as_deref()) {
-            return false;
+        let beat = tab_lock::heartbeat(
+            &self.tab_id,
+            dom::local_get(PEER_STORAGE_OWNER).as_deref(),
+            self.named.get(),
+            is_browser_write_fenced(),
+        );
+        if beat == Heartbeat::Write {
+            self.write_entry();
         }
-        let value = tab_lock::format_peer_owner(&self.tab_id, js_sys::Date::now());
-        let _ = dom::local_set(PEER_STORAGE_OWNER, &value);
-        true
+        beat
     }
 
     /// Writes the initial heartbeat unconditionally when taking ownership as a new owner.
     fn claim_heartbeat(&self) {
         if !self.lost.get() {
-            let value = tab_lock::format_peer_owner(&self.tab_id, js_sys::Date::now());
-            let _ = dom::local_set(PEER_STORAGE_OWNER, &value);
+            self.write_entry();
         }
     }
 
-    /// Removes `mr.tab_owner` (if still ours) and `mr.tab_bus` on stop or exit (Nit 5).
-    fn cleanup_storage_keys(&self) {
+    fn write_entry(&self) {
+        let value = tab_lock::format_peer_owner(&self.tab_id, js_sys::Date::now());
+        if dom::local_set(PEER_STORAGE_OWNER, &value) {
+            self.named.set(true);
+        }
+    }
+
+    /// Removes `mr.tab_owner` (if still ours) and `mr.tab_bus` on stop or exit (Nit 5):
+    /// what the locks are elsewhere, so not before the gate is shut.
+    fn cleanup_storage_keys(&self, _shut: GateShut) {
         if tab_lock::is_own_peer_owner(&self.tab_id, dom::local_get(PEER_STORAGE_OWNER).as_deref())
         {
             let _ = dom::local_remove(PEER_STORAGE_OWNER);
@@ -1066,10 +1205,12 @@ impl PeerSession {
             None => {
                 notify_dom::set_ownership_pending(false);
                 dom::show_stopped(message);
+                start::note_ended_well();
                 service_worker::on_stopped();
             }
         }
-        self.cleanup_storage_keys();
+        let shut = dom::shut_db_gate_for_good();
+        self.cleanup_storage_keys(shut);
         if notify_stealer {
             self.transport.send(&PeerMsg::Stopped(self.tab_id.clone()));
         }
@@ -1077,17 +1218,23 @@ impl PeerSession {
     }
 }
 
-/// Cleans up fallback peer-channel `localStorage` keys (`mr.tab_owner`, `mr.tab_bus`) on
-/// normal page exit (`pagehide`, Nit 5).
-pub(crate) fn on_pagehide() {
+/// The page goes (`pagehide`), into the back-forward cache with `kept`. There it begins no
+/// other write; nor does one that cleans up its fallback peer-channel `localStorage` keys
+/// (`mr.tab_owner`, `mr.tab_bus`, Nit 5), as another tab may start from then on. The locks go
+/// with the page.
+pub(crate) fn on_pagehide(kept: bool) {
     let peer = ACTIVE_SESSION.with(|slot| {
         slot.try_borrow().ok().and_then(|slot| match slot.as_ref() {
             Some(ActiveLock::Peer(p)) => Some(p.clone()),
             Some(ActiveLock::WebLocks(_)) | None => None,
         })
     });
+    if !kept && peer.is_none() {
+        return;
+    }
+    let shut = dom::shut_db_gate_for_new();
     if let Some(peer) = peer {
-        peer.cleanup_storage_keys();
+        peer.cleanup_storage_keys(shut);
     }
 }
 
@@ -1273,10 +1420,12 @@ async fn start_peer_owner(tab_id: String, transport: PeerTransport, fonts: Optio
     let session = Rc::new(PeerSession {
         tab_id: tab_id.clone(),
         lost: Cell::new(false),
+        named: Cell::new(false),
         transport,
         shell: RefCell::new(None),
     });
     session.claim_heartbeat();
+    dom::note_peer_tab(&session.tab_id);
     {
         let weak = Rc::downgrade(&session);
         session.transport.set_handler(move |msg| {
@@ -1285,16 +1434,18 @@ async fn start_peer_owner(tab_id: String, transport: PeerTransport, fonts: Optio
             };
             match tab_lock::owner_reaction(&peer.tab_id, peer.lost.get(), &msg) {
                 OwnerReaction::Ignore => {}
-                OwnerReaction::ReplyAlive => {
-                    if peer.write_heartbeat() {
+                OwnerReaction::ReplyAlive => match peer.heartbeat() {
+                    Heartbeat::Write => {
                         peer.transport.send(&PeerMsg::Alive(peer.tab_id.clone()));
-                    } else {
+                    }
+                    Heartbeat::Skip => {}
+                    Heartbeat::TakenOver => {
                         let peer = peer.clone();
                         wasm_bindgen_futures::spawn_local(async move {
                             peer.stop_taken_over(false, true).await;
                         });
                     }
-                }
+                },
                 OwnerReaction::YieldToStealer => {
                     let peer = peer.clone();
                     wasm_bindgen_futures::spawn_local(async move {
@@ -1337,7 +1488,7 @@ async fn start_peer_owner(tab_id: String, transport: PeerTransport, fonts: Optio
                     if !running {
                         return;
                     }
-                    if !peer.write_heartbeat() {
+                    if peer.heartbeat() == Heartbeat::TakenOver {
                         peer.stop_taken_over(false, true).await;
                         return;
                     }
@@ -1348,7 +1499,8 @@ async fn start_peer_owner(tab_id: String, transport: PeerTransport, fonts: Optio
             if let Some(handle) = handle {
                 handle.stopped().await;
             }
-            session.cleanup_storage_keys();
+            // As in `go`.
+            session.cleanup_storage_keys(dom::shut_db_gate_for_good());
             session.transport.close();
         }
     }

@@ -42,6 +42,30 @@ impl std::fmt::Debug for Handed {
     }
 }
 
+/// What loading the browser's page again now would lose ([`App::reload_loses`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ReloadLoses {
+    /// Files or a recording: waiting in a composer, being read or recorded, or on their way.
+    pub files: bool,
+    /// A recovery key that is shown, waits to be, or is being made.
+    pub recovery_key: bool,
+    /// A message handed to the worker and not answered yet.
+    pub message: bool,
+    /// A message begun to somebody there is no chat with yet, which is stored nowhere: the
+    /// stopped page offers it ([`App::composer_text`]).
+    pub begun_chat: bool,
+    /// Such a message that waits for its account to log in again. It is offered to nobody.
+    pub kept_chat: bool,
+    /// A room archive being made.
+    pub archive: bool,
+}
+
+impl ReloadLoses {
+    pub fn anything(self) -> bool {
+        self != Self::default()
+    }
+}
+
 #[derive(Default)]
 pub struct AttachState {
     /// Files waiting to be sent.
@@ -73,6 +97,12 @@ pub struct AttachState {
     pub(super) readings: u64,
     /// Picked, pasted, or dropped files the shell is currently reading.
     pub(super) reading_files: usize,
+    /// When a reload of the browser's page was last held up because of the files that wait
+    /// ([`App::files_hold_reload`]).
+    reload_asked: Option<crate::time::Instant>,
+    /// The user chose to load the page again anyway: the files that wait hold it no longer.
+    /// Cleared when another one comes.
+    leaving_anyway: bool,
     /// How often everything was forgotten (`clear`): files chosen before a logout go
     /// nowhere after it.
     pub(super) session: u64,
@@ -112,6 +142,8 @@ impl std::fmt::Debug for AttachState {
             )
             .field("readings", &self.readings)
             .field("reading_files", &self.reading_files)
+            .field("reload_asked", &self.reload_asked.is_some())
+            .field("leaving_anyway", &self.leaving_anyway)
             .field("paste_request", &self.paste_request.is_some())
             .field("conversions", &self.conversions)
             .field("transcode_starts", &self.transcode_starts.len())
@@ -269,6 +301,13 @@ impl AttachState {
             .fold(0u64, u64::saturating_add)
     }
 
+    /// How many files wait in the composers or are being read for them, without the voice
+    /// messages recorded here (`App::voice_at_stake` asks for those).
+    fn waiting(&self) -> usize {
+        let waiting = self.pending.values().flatten();
+        waiting.filter(|file| self.voice(file).is_none()).count() + self.reading_files
+    }
+
     /// A send was handed to the worker and not answered yet.
     pub(crate) fn sends_out(&self) -> bool {
         !self.handed.is_empty()
@@ -312,6 +351,9 @@ impl App {
     /// Updates how many picked, pasted, or dropped files the shell is currently reading.
     pub fn set_reading_files(&mut self, count: usize) {
         if self.attach.reading_files != count {
+            if count > self.attach.reading_files {
+                self.attach.leaving_anyway = false;
+            }
             self.attach.reading_files = count;
             self.dirty = true;
         }
@@ -328,17 +370,64 @@ impl App {
         self.attach.sends_out() || self.big_uploads.running() || self.drafts.texts_out()
     }
 
-    /// Whether loading the browser's page again now would lose something: a send on
-    /// its way, a recovery key, a voice message recorded here, a message begun to somebody
-    /// there is no chat with yet, or a room archive being made. The browser asks before the page goes (`beforeunload`), and an update that
-    /// would load it again waits (`service_worker::sending`), also one that another tab
-    /// started.
+    /// What loading the browser's page again now would lose: files that wait to be sent or
+    /// are on their way, a voice message recorded here, a message on its way, one begun to
+    /// somebody there is no chat with yet, a recovery key, or a room archive being made. The
+    /// one place that knows: the browser asks before the page goes (`beforeunload`), an update
+    /// that would load it again waits (`service_worker::sending`), also one that another tab
+    /// started, and a page that was refused a write while it was frozen does not load again by
+    /// itself but says what is to be done again (`page::reload_to_continue`).
+    pub fn reload_loses(&self) -> ReloadLoses {
+        let begun_chat = self.message_at_stake();
+        ReloadLoses {
+            files: self.attach.sends_out()
+                || self.big_uploads.running()
+                || self.voice_at_stake()
+                || self.files_at_stake(),
+            recovery_key: self.recovery_at_stake(),
+            message: self.drafts.texts_out(),
+            begun_chat: begun_chat && self.message_written(),
+            kept_chat: begun_chat && !self.message_written(),
+            archive: self.archive_runs(),
+        }
+    }
+
+    /// Whether that is anything at all.
     pub fn reload_held(&self) -> bool {
-        self.sends_out()
-            || self.recovery_at_stake()
-            || self.voice_at_stake()
-            || self.message_at_stake()
-            || self.archive_runs()
+        self.reload_loses().anything()
+    }
+
+    /// Whether files wait that only the user can give the browser's page again.
+    fn files_at_stake(&self) -> bool {
+        self.attach.waiting() > 0 && !self.attach.leaving_anyway
+    }
+
+    /// Whether loading the browser's page again waits, and why, in a toast: files that wait
+    /// to be sent would be lost. It holds once: a second try within
+    /// [`crate::recovery::LEAVE_AGAIN`] goes ahead, as with a voice message
+    /// ([`Self::voice_holds_leaving`]).
+    pub(super) fn files_hold_reload(&mut self) -> bool {
+        let asked = self.attach.reload_asked.take();
+        if !self.files_at_stake() {
+            return false;
+        }
+        let now = crate::time::Instant::now();
+        if asked.is_some_and(|at| now.saturating_duration_since(at) < crate::recovery::LEAVE_AGAIN)
+        {
+            self.attach.leaving_anyway = true;
+            return false;
+        }
+        self.attach.reload_asked = Some(now);
+        self.show_toast(match self.attach.waiting() {
+            1 => "A file is not sent yet. Reload again to leave anyway: you would have to add \
+                  it again."
+                .to_owned(),
+            n => format!(
+                "{n} files are not sent yet. Reload again to leave anyway: you would have to \
+                 add them again."
+            ),
+        });
+        true
     }
 
     /// A message was handed to the worker and not answered yet: its draft is cleared
@@ -435,6 +524,9 @@ impl App {
                 waiting.push(file);
                 taken += 1;
             }
+        }
+        if taken > 0 {
+            self.attach.leaving_anyway = false;
         }
         for (path, name) in videos {
             self.look_at_video(scope, path, name);
@@ -1350,6 +1442,7 @@ impl App {
         }
         // A room that was left meanwhile has no composer for them to wait in.
         if self.rooms.iter().any(|room| room.id == handed.scope.0) {
+            self.attach.leaving_anyway = false;
             let waiting = self.attach.pending.entry(handed.scope).or_default();
             for file in handed.files {
                 if !waiting.iter().any(|other| other.source == file.source) {
@@ -1393,6 +1486,7 @@ impl App {
         let mut returned = false;
         for (_, handed) in entries {
             if self.rooms.iter().any(|room| room.id == handed.scope.0) {
+                self.attach.leaving_anyway = false;
                 let waiting = self.attach.pending.entry(handed.scope.clone()).or_default();
                 for file in handed.files.into_iter().skip(handed.from) {
                     if !waiting.iter().any(|other| other.source == file.source) {

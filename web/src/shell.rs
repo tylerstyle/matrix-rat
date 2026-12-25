@@ -28,8 +28,8 @@ use matrix_rat_engine::engine::{
     MAX_SYNTAX_PACK_BYTES, MatrixEvent, MatrixHandle, MissedTickBehavior, NothingHere,
     NotificationFailure, NotificationPermission, OsRequest, PageColors, Paths, Picked, PictureKind,
     Platform, PlayerEvent, PlayerUpdate, PushSubscribeFailure, PushSubscription, ReadyNotices,
-    RecordUpdate, SecretStoreMode, Storage, StorageEstimate, SyncStatus, TextKind, UpdateBanner,
-    VideoEvent, VideoUpdate, WorkerOptions, Zeroizing, browser_login_offered, draw,
+    RecordUpdate, ReloadLoses, SecretStoreMode, Storage, StorageEstimate, SyncStatus, TextKind,
+    UpdateBanner, VideoEvent, VideoUpdate, WorkerOptions, Zeroizing, browser_login_offered, draw,
     install_syntaxes, interval, set_browser_write_fenced, sleep_until, spawn_with, yield_turn,
 };
 use ratzilla::CellSized;
@@ -444,6 +444,9 @@ pub(crate) enum Work {
 
 /// The open room's ID in `sessionStorage`: this tab's alone, gone with it.
 const OPEN_ROOM_KEY: &str = "mr.open_room";
+/// When this tab loaded itself again after a refused write, there too (`loadAgainWithin` in
+/// `tools/post_build.py`).
+const LOAD_AGAIN_KEY: &str = "mr.load_again";
 
 /// What the app asked for during a piece of work, carried out once it is no longer
 /// borrowed.
@@ -548,6 +551,10 @@ pub(crate) struct Shell {
     demo: bool,
     /// The app quit: the page shows so, and nothing more is done.
     closed: Cell<bool>,
+    /// The store refused a draft after the page had stopped, when the app hears of nothing.
+    draft_refused: Rc<Cell<bool>>,
+    /// What the loader was last told: the page may load again by itself.
+    by_itself: Cell<bool>,
     /// The browser was asked to keep the page's storage (once, at the first login).
     storage_kept: Cell<bool>,
     /// The worker, to wait for its end when another page takes over (`lock`).
@@ -673,6 +680,7 @@ impl Shell {
             // As the terminal's: the back-pagination queue always, the search history
             // as the setting says. The passphrase's place is the browser's own.
             let options = WorkerOptions::app(SecretStoreMode::default(), config.search_history);
+            dom::arm_db_gate();
             let (handle, events) = spawn_with(paths, options);
             (Some(handle), Some(events))
         };
@@ -830,6 +838,8 @@ impl Shell {
             hardware_keyboard: Cell::new(initial_hw),
             demo,
             closed: Cell::new(false),
+            draft_refused: Rc::default(),
+            by_itself: Cell::new(true),
             storage_kept: Cell::new(false),
             worker,
             files,
@@ -918,6 +928,7 @@ impl Shell {
             // per-turn event/time budget, yielding between slices without holding `busy`
             // across `.await` so rAF and user taps never starve.
             let weak = Rc::downgrade(&shell);
+            let draft_refused = shell.draft_refused.clone();
             wasm_bindgen_futures::spawn_local(async move {
                 let mut held = HeldEvents::default();
                 loop {
@@ -945,8 +956,22 @@ impl Shell {
                     let Some(shell) = weak.upgrade() else {
                         return;
                     };
-                    if !shell.run_matrix_batch(&mut held) {
-                        return;
+                    let runs = shell.run_matrix_batch(&mut held);
+                    drop(shell);
+                    if !runs {
+                        // The app hears no more. Whether the store took the last draft still
+                        // counts, until the worker has ended (`lock::load_again`).
+                        loop {
+                            let event = match held.pop() {
+                                Some(event) => Some(event),
+                                None => events.recv().await,
+                            };
+                            match event {
+                                Some(MatrixEvent::DraftNotSaved { .. }) => draft_refused.set(true),
+                                Some(_) => {}
+                                None => return,
+                            }
+                        }
                     }
                     if !held.is_empty() {
                         yield_turn().await;
@@ -1034,11 +1059,16 @@ impl Shell {
         self.ask_frame();
     }
 
-    /// Leaving the page now would lose something (`App::reload_held`: a send on its
-    /// way, a recovery key, a voice message recorded here, an archive being made), so
-    /// the browser asks first (`beforeunload`).
+    /// What leaving the page now would lose (`App::reload_loses`), for the browser's question
+    /// (`beforeunload`) and for a page that would load again by itself
+    /// ([`Self::reload_by_hand`]) alike. `None` while the app is busy: nobody can tell.
+    fn reload_loses(&self) -> Option<ReloadLoses> {
+        self.app.try_borrow().ok().map(|app| app.reload_loses())
+    }
+
+    /// Leaving the page now would lose something, so the browser asks first (`beforeunload`).
     pub(crate) fn reload_held(&self) -> bool {
-        self.app.try_borrow().is_ok_and(|app| app.reload_held())
+        self.reload_loses().is_some_and(ReloadLoses::anything)
     }
 
     /// Whether nothing more is to be done: the app quit, or the module stopped.
@@ -2071,6 +2101,7 @@ impl Shell {
         if matches!(event, MatrixEvent::LoggedOut) {
             // Also where no room was open since the page was loaded.
             dom::session_remove(OPEN_ROOM_KEY);
+            dom::session_remove(LOAD_AGAIN_KEY);
         }
         // What was being written, unless the worker stopped the page.
         crate::written::on_session_end(event);
@@ -2459,7 +2490,7 @@ impl Shell {
         if self.stopped() {
             return;
         }
-        let (dirty, deadline, sending, theme_update, scheme_colors, text_size_update) = {
+        let (dirty, deadline, held, stored, theme_update, scheme_colors, text_size_update) = {
             let mut app = self.app.borrow_mut();
             let deadline = [
                 app.search_debounce_deadline(),
@@ -2487,6 +2518,7 @@ impl Shell {
                 app.take_dirty(),
                 deadline,
                 app.reload_held(),
+                !self.draft_refused.get() && app.drafts_stored(),
                 theme_update,
                 scheme_colors,
                 text_size_update,
@@ -2503,7 +2535,12 @@ impl Shell {
         }
         // An update waits while something is being sent, or anything else a reload
         // would lose (also one that another tab's Reload started).
-        service_worker::sending(sending);
+        service_worker::sending(held);
+        // And the loader, which cannot ask a module that ended in a trap.
+        let by_itself = stored && !held;
+        if self.by_itself.replace(by_itself) != by_itself {
+            dom::note_by_itself(by_itself);
+        }
         self.sync_overlay_history();
         if dirty {
             self.ask_frame();
@@ -3288,7 +3325,7 @@ impl Shell {
     /// The app quit (Quit is not offered in the browser; if it comes anyway): the worker
     /// is told to stop, and the page says how to start again.
     fn close(&self) {
-        self.stop("Closed. Reload to start again.");
+        self.end_well("Closed. Reload to start again.", false);
     }
 
     /// Arms the browser session write fence synchronously (`H1` / `M1`) so `token_saver`,
@@ -3313,14 +3350,30 @@ impl Shell {
     /// Another page of matrix-rat took over while this page still held `mr.worker`
     /// (`lock`): flushes draft & tokens cleanly, stops worker, and shows `text`.
     pub(crate) fn lose(&self, text: &str) {
-        self.stop_inner(text, false, true);
+        self.end_well(text, false);
+    }
+
+    /// What the page says where it must not load again by itself: a new start would not have
+    /// all that is written and not sent, or leaving the page by hand would make the browser
+    /// ask ([`Self::reload_held`]). Nor while the app is busy, when nobody can tell.
+    pub(crate) fn reload_by_hand(&self) -> Option<String> {
+        let loses = self.reload_loses();
+        if loses == Some(ReloadLoses::default()) && self.drafts_stored() {
+            return None;
+        }
+        Some(page::reload_to_continue(loses.unwrap_or_default()))
+    }
+
+    /// Whether the store holds all that is written and not sent, as far as known.
+    fn drafts_stored(&self) -> bool {
+        !self.draft_refused.get() && self.app.try_borrow().is_ok_and(|app| app.drafts_stored())
     }
 
     /// Session ownership was already lost (e.g. taken over while frozen, `H1`): arms the
     /// write fence, abandons the worker WITHOUT saving drafts, uploads, or tokens, and
     /// shows `text` with Reload.
     pub(crate) fn abandon(&self, text: &str) {
-        self.stop_inner(text, true, true);
+        self.end_well(text, true);
     }
 
     /// Invoked by the pure-JS trap guard before releasing Web Locks (`M1`): arms the
@@ -3551,12 +3604,21 @@ impl Shell {
         self.stop_inner(text, false, true);
     }
 
-    fn stop_inner(&self, text: &str, abandon: bool, show_overlay: bool) {
+    /// Stops a page that did nothing wrong (taken over or closed): what a task left over
+    /// does from here on is no crash of the page's (`start::note_ended_well`).
+    fn end_well(&self, text: &str, abandon: bool) {
+        if self.stop_inner(text, abandon, true) {
+            crate::start::note_ended_well();
+        }
+    }
+
+    /// Returns whether this call stopped the page: `false` where it had stopped before.
+    fn stop_inner(&self, text: &str, abandon: bool, show_overlay: bool) -> bool {
         if abandon {
             self.arm_write_fence();
         }
         if self.closed.replace(true) {
-            return;
+            return false;
         }
         dom::unregister_crash_stop();
         if show_overlay {
@@ -3653,6 +3715,7 @@ impl Shell {
         }
         // Nothing is sent any more: the update prompt does not wait for it.
         service_worker::on_stopped();
+        true
     }
 
     /// Waits until the worker has ended and let go of the stores.

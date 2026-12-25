@@ -1016,8 +1016,22 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
                 shell.run(Work::FlushDraft);
                 shell.field().wipe_secret();
             }
-            lock::on_pagehide();
         }
+    })?;
+    // A listener of its own, after the one above: between the two the worker has its turn,
+    // and mostly begins the save of the draft that was asked for there, which may then finish.
+    // Mostly, not always: while it waits for something else, the save comes after this and is
+    // refused in a page that goes into the back-forward cache, or that has no Web Locks. What
+    // was typed was stored before, as typing paused, at `beforeunload` or as the page was
+    // hidden, so that at most the last words are lost, where the browser said neither before
+    // it left the page. The page loads anew when it is shown again, in any case
+    // (`dom::reload_when_shown_again`).
+    on(&window, "pagehide", |event| {
+        lock::on_pagehide(
+            event
+                .dyn_ref::<PageTransitionEvent>()
+                .is_some_and(PageTransitionEvent::persisted),
+        );
     })?;
 
     // Android Back button: clear any stale sentinel from a reload-while-overlay-open,
@@ -1048,9 +1062,9 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
         }
     })?;
 
-    // Leaving the page while a send is on its way loses it, and so it does a recovery
-    // key that is shown or being made, a voice message recorded here and not sent, and
-    // an archive being made: the browser asks first.
+    // Leaving the page while a send is on its way loses it, and so it does the rest that
+    // `App::reload_loses` names, such as files that wait to be sent or a recovery key that
+    // is shown: the browser asks first.
     on(&window, "beforeunload", {
         let shell = shell.clone();
         move |event| {

@@ -67,8 +67,8 @@ mod verify;
 mod video;
 mod voice;
 
-pub use attach::AttachState;
 pub(crate) use attach::Scope;
+pub use attach::{AttachState, ReloadLoses};
 #[cfg(not(target_family = "wasm"))]
 pub use drafts::{
     PendingDraftsLoad, empty_pending_drafts_in_place, load_pending_drafts_for_user,
@@ -2037,10 +2037,12 @@ impl App {
         }
         // The page that loads again would not have the recovery key that is shown, or
         // waits to be, or is being made: it is not shown again. Nor the voice message
-        // recorded here, nor the message begun to somebody there is no chat with yet.
+        // recorded here, nor the message begun to somebody there is no chat with yet, nor the
+        // files that wait to be sent.
         if self.recovery_holds_leaving(crate::recovery::Leave::Reload)
             || self.voice_holds_leaving(crate::recovery::Leave::Reload)
             || self.message_holds_leaving(crate::recovery::Leave::Reload)
+            || self.files_hold_reload()
         {
             return;
         }
@@ -2075,7 +2077,7 @@ impl App {
     /// What the status line offers with its Reload pill, or says about an update: the
     /// service worker's news first; else, in the browser, a reload when the sync keeps
     /// failing with what the server sends (it ended such a loop on an iPhone). Not while
-    /// a reload would lose something ([`Self::reload_held`]: a send, a voice message).
+    /// a reload would lose something ([`Self::reload_loses`]).
     pub(crate) fn banner(&self) -> UpdateBanner {
         if self.update_banner != UpdateBanner::None {
             return self.update_banner;
@@ -17348,6 +17350,7 @@ mod tests {
             );
         }
         assert!(app.texts_out());
+        assert!(app.reload_loses().message);
         let app_dbg = format!("{app:?}");
         assert!(app_dbg.contains("skin_tone_set: true"), "{app_dbg}");
         shown.push(app_dbg);
@@ -19133,6 +19136,7 @@ mod tests {
         app.open_archive();
         app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(app.archive_runs(), "archive guard should be armed");
+        assert!(app.reload_loses().archive);
         // Switch modal to a busy RoomInfo for `!a:x`.
         let mut info = crate::manage::InfoPopup::new("!a:x", "Room A", RoomKind::Room);
         info.busy = Some("Saving…");
