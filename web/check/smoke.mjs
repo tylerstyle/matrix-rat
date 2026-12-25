@@ -10843,7 +10843,8 @@ if (sessionUrl && part("old-logins")) {
   const DAY = 24 * 60 * 60;
   const nowSecs = () => Math.floor(Date.now() / 1000);
   const REMOVED = "old logins removed, their stores go at the next start";
-  const removedLines = () => consoleLines.filter((line) => line.includes(REMOVED));
+  const linesBefore = consoleLines.length;
+  const removedLines = () => consoleLines.slice(linesBefore).filter((line) => line.includes(REMOVED));
 
   // What the page keeps, by the stores of the logins (`logins`, in their order): never printed.
   const page = await Page.open("old-logins", null);
@@ -10880,7 +10881,7 @@ if (sessionUrl && part("old-logins")) {
     })()`);
     const which = (store) => "ABC"[logins.findIndex((login) => login.store === store)] ?? "?";
     return {
-      running: which(kept.running),
+      running: kept.running === null ? "" : which(kept.running),
       aside: kept.places.map((place) => `${which(place.store)}${place.key ? "" : " without its key"}`).join(),
       dates: Object.fromEntries(kept.places.map((place) => [which(place.store), place.at])),
       noted: kept.noted.map(which).join(),
@@ -10956,6 +10957,8 @@ if (sessionUrl && part("old-logins")) {
     const opened = await page.waitFor((t) => t.split("\n")[0].includes(roomName), "the room of the old logins", 30000);
     return opened && (!text || (await page.waitText(text, 30000)));
   };
+  // Another tab, which has one of the databases open.
+  let holder = null;
   let setup = null;
   let roomId = "";
   // How many encrypted events the room has on the server, and whether it has others that
@@ -10990,9 +10993,11 @@ if (sessionUrl && part("old-logins")) {
     setup = auth?.access_token ?? null;
     if (setup) secret(setup);
     secrets.push(auth?.device_id, auth?.user_id);
-    roomId = (await api("POST", "createRoom", setup, { name: roomName, preset: "private_chat",
-      initial_state: [{ type: "m.room.encryption", state_key: "", content: { algorithm: "m.megolm.v1.aes-sha2" } }] })).json?.room_id ?? "";
-    secrets.push(roomId);
+    if (setup) {
+      roomId = (await api("POST", "createRoom", setup, { name: roomName, preset: "private_chat",
+        initial_state: [{ type: "m.room.encryption", state_key: "", content: { algorithm: "m.megolm.v1.aes-sha2" } }] })).json?.room_id ?? "";
+      secrets.push(roomId);
+    }
 
     // Three logins. The dates come with the setting aside, and nothing goes yet.
     const began = nowSecs();
@@ -11033,7 +11038,7 @@ if (sessionUrl && part("old-logins")) {
 
     // Another tab has one of its databases open: the browser cannot delete that one now, so
     // it stays noted for the start after. The rest go.
-    const holder = await Page.open("old-logins-holder", new URL("?demo", sessionUrl).href,
+    holder = await Page.open("old-logins-holder", new URL("manifest.webmanifest", sessionUrl).href,
       1280, 800, "dark", page.context);
     const held = await holder.eval(`new Promise((resolve) => {
       const request = indexedDB.open(${JSON.stringify(`${logins[0]?.store}::matrix-sdk-crypto`)});
@@ -11048,10 +11053,12 @@ if (sessionUrl && part("old-logins")) {
       await sleep(100);
       slept = (await page.eval("window.__asleep === true").catch(() => false)) === true;
     }
-    await sleep(1500);
+    // What was under way comes to its end, and then nothing more goes.
+    if (slept) await waitKeeps((now) => now.ofA < later.ofA, 5000);
+    await sleep(1000);
     const asleep = await keeps();
     ok("old-logins: a start that goes to sleep in the middle of deleting leaves the rest, still noted, and nothing else is gone",
-      slept && asleep.running === "C" && asleep.aside === "B" && asleep.noted === "A" && asleep.stores.endsWith("B,C") &&
+      slept && asleep.running === "C" && asleep.aside === "B" && asleep.noted === "A" && asleep.stores === "A,B,C" &&
         asleep.ofA > 1 && asleep.ofA < later.ofA && asleep.others === 0,
       JSON.stringify({ slept, ...asleep, dates: undefined }));
     // It wakes, and loads itself again: that start goes on with it.
@@ -11066,6 +11073,7 @@ if (sessionUrl && part("old-logins")) {
     const blocked = woke && (await keeps());
     await holder.eval("window.__held?.close()");
     await holder.close();
+    holder = null;
     ok("old-logins: awake, it loads again and deletes the rest; one that another tab still uses stays noted, for the start after",
       held && !!blocked && blocked.running === "C" && blocked.aside === "B" && blocked.noted === "A" &&
         blocked.stores === "A,B,C" && later.ofA > 1 && blocked.ofA === 1,
@@ -11101,9 +11109,10 @@ if (sessionUrl && part("old-logins")) {
     const out = await page.waitText("Log in to Matrix", 60000);
     const none = await waitKeeps((now) => now.stores === "" && now.noted === "");
     ok("old-logins: a logout deletes the newest one too, and its confirmation counts that one alone",
-      asks && counts === "Logging out also deletes the store kept here from an earlier login" && out && none.running === "?" && none.aside === "" && none.stores === "" && none.noted === "",
+      asks && counts === "Logging out also deletes the store kept here from an earlier login" && out && none.running === "" && none.aside === "" && none.stores === "" && none.noted === "",
       JSON.stringify({ asks, counts, out, ...none, dates: undefined }));
   } finally {
+    await holder?.close().catch(() => {});
     await page.close().catch(() => {});
     if (setup && roomId) {
       await api("POST", `rooms/${encodeURIComponent(roomId)}/leave`, setup, {}).catch(() => {});
