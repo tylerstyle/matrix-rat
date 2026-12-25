@@ -448,6 +448,8 @@ async fn became(client: &Client, room: &Room, request: &Request) -> Option<Optio
         Some(&[RelationType::Reference]),
     );
     let steps = steps.await.ok()?;
+    // Reading them gives others a turn, who may want the store.
+    drop(store);
     Some(told_by(steps.iter().map(|(step, _)| step.raw()), request).await)
 }
 
