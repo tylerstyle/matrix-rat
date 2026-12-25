@@ -264,60 +264,10 @@ impl Run {
 
 /// What the user does before the answer, and what of it is a draft after that.
 struct Way {
-    name: &'static str,
     does: fn(&mut Run),
     written: &'static str,
     sent: &'static [&'static str],
 }
-
-/// The four ways a stored draft was lost.
-const WAYS: [Way; 5] = [
-    Way {
-        name: "a command is typed and run",
-        does: |run| {
-            run.type_text("/poll Lunch?");
-            run.key(KeyCode::Enter);
-            assert!(run.app.modal.is_some(), "the poll is being written");
-            run.app.modal = None;
-        },
-        written: "",
-        sent: &[],
-    },
-    Way {
-        name: "a file is asked for with a command (in the browser)",
-        does: |run| {
-            run.app.set_platform(Platform::Browser);
-            run.type_text("/upload ");
-            run.key(KeyCode::Enter);
-        },
-        written: "",
-        sent: &[],
-    },
-    Way {
-        name: "a letter is typed and deleted",
-        does: |run| {
-            run.type_text("x");
-            run.key(KeyCode::Backspace);
-        },
-        written: "",
-        sent: &[],
-    },
-    Way {
-        name: "a text is typed",
-        does: |run| run.type_text("a new one"),
-        written: "a new one",
-        sent: &[],
-    },
-    Way {
-        name: "a message is typed and sent",
-        does: |run| {
-            run.type_text("hello");
-            run.key(KeyCode::Enter);
-        },
-        written: "",
-        sent: &["hello"],
-    },
-];
 
 impl Way {
     /// What is the draft of the conversation in the end.
@@ -329,64 +279,115 @@ impl Way {
 /// Whatever the user does before the stored draft comes, it is still there after that: above
 /// what they wrote, or alone in the composer, and in the store as it is there; also at the
 /// next start. In a room as in a thread.
-#[test]
-fn whatever_is_done_before_the_stored_draft_comes_it_is_still_there() {
+fn it_stays(way: &Way) {
     for thread in [false, true] {
-        for way in &WAYS {
-            // The pauses before and after the answer in which a draft is stored.
-            for (before, after) in [(false, true), (true, true), (true, false)] {
-                let said = format!("{}, thread: {thread}, stored: {before} {after}", way.name);
-                let mut run = Run::new(thread);
-                (way.does)(&mut run);
-                if before {
-                    run.pause();
-                    assert!(run.held().contains(OLD), "{said}: {}", run.held());
-                }
-                run.answer();
-                assert_eq!(run.composer(), way.left(), "{said}");
-                if after {
-                    run.pause();
-                    assert_eq!(run.held(), way.left(), "{said}");
-                }
-                assert_eq!(run.sent, way.sent, "{said}");
-                assert_eq!(run.after_a_restart(), way.left(), "{said}");
+        // The pauses before and after the answer in which a draft is stored.
+        for (before, after) in [(false, true), (true, true), (true, false)] {
+            let said = format!("thread: {thread}, stored: {before} {after}");
+            let mut run = Run::new(thread);
+            (way.does)(&mut run);
+            if before {
+                run.pause();
+                assert!(run.held().contains(OLD), "{said}: {}", run.held());
             }
+            run.answer();
+            assert_eq!(run.composer(), way.left(), "{said}");
+            if after {
+                run.pause();
+                assert_eq!(run.held(), way.left(), "{said}");
+            }
+            assert_eq!(run.sent, way.sent, "{said}");
+            assert_eq!(run.after_a_restart(), way.left(), "{said}");
         }
+
+        // The answer never comes: the user quits.
+        let mut run = Run::new(thread);
+        (way.does)(&mut run);
+        assert_eq!(run.after_a_restart(), way.left(), "{thread}: quit");
+
+        // Or it comes when they have left the conversation.
+        let mut run = Run::new(thread);
+        (way.does)(&mut run);
+        run.app.perform(Action::OpenRoom(1));
+        run.work();
+        run.answer();
+        assert_eq!(run.composer(), "", "it is not for the room open now");
+        assert_eq!(run.held(), way.left(), "{thread}: left");
+        run.app.perform(Action::OpenRoom(0));
+        if thread {
+            run.app.open_thread(0);
+        }
+        assert_eq!(run.composer(), way.left(), "{thread}: opened again");
+        // Told once: opened a second time it is what is here.
+        run.answer();
+        assert_eq!(run.composer(), way.left(), "{thread}: told again");
+        assert_eq!(
+            run.after_a_restart(),
+            way.left(),
+            "{thread}: quit after that"
+        );
     }
 }
 
-/// The answer never comes: the user quits, or leaves the conversation and it comes then.
 #[test]
-fn a_conversation_left_before_its_stored_draft_comes_keeps_it() {
-    for thread in [false, true] {
-        for way in &WAYS {
-            let said = format!("{}, thread: {thread}", way.name);
-            let mut run = Run::new(thread);
-            (way.does)(&mut run);
-            assert_eq!(run.after_a_restart(), way.left(), "{said}: quit");
+fn a_stored_draft_that_comes_after_a_command_was_run_stays() {
+    it_stays(&Way {
+        does: |run| {
+            run.type_text("/poll Lunch?");
+            run.key(KeyCode::Enter);
+            assert!(run.app.modal.is_some(), "the poll is being written");
+            run.app.modal = None;
+        },
+        written: "",
+        sent: &[],
+    });
+}
 
-            let mut run = Run::new(thread);
-            (way.does)(&mut run);
-            run.app.perform(Action::OpenRoom(1));
-            run.work();
-            run.answer();
-            assert_eq!(
-                run.composer(),
-                "",
-                "{said}: it is not for the room open now"
-            );
-            assert_eq!(run.held(), way.left(), "{said}: left");
-            run.app.perform(Action::OpenRoom(0));
-            if thread {
-                run.app.open_thread(0);
-            }
-            assert_eq!(run.composer(), way.left(), "{said}: opened again");
-            // Told once: opened a second time it is what is here.
-            run.answer();
-            assert_eq!(run.composer(), way.left(), "{said}: told again");
-            assert_eq!(run.after_a_restart(), way.left(), "{said}: quit after that");
-        }
-    }
+/// In the browser, where the command only opens the page's own window.
+#[test]
+fn a_stored_draft_that_comes_after_a_file_was_asked_for_stays() {
+    it_stays(&Way {
+        does: |run| {
+            run.app.set_platform(Platform::Browser);
+            run.type_text("/upload ");
+            run.key(KeyCode::Enter);
+        },
+        written: "",
+        sent: &[],
+    });
+}
+
+#[test]
+fn a_stored_draft_that_comes_after_a_letter_was_typed_and_deleted_stays() {
+    it_stays(&Way {
+        does: |run| {
+            run.type_text("x");
+            run.key(KeyCode::Backspace);
+        },
+        written: "",
+        sent: &[],
+    });
+}
+
+#[test]
+fn a_stored_draft_that_comes_after_a_text_was_typed_stays_above_it() {
+    it_stays(&Way {
+        does: |run| run.type_text("a new one"),
+        written: "a new one",
+        sent: &[],
+    });
+}
+
+#[test]
+fn a_stored_draft_that_comes_after_a_message_was_sent_stays() {
+    it_stays(&Way {
+        does: |run| {
+            run.type_text("hello");
+            run.key(KeyCode::Enter);
+        },
+        written: "",
+        sent: &["hello"],
+    });
 }
 
 /// While an earlier message is being changed the stored draft waits behind that, above what
