@@ -618,8 +618,10 @@ async fn commit_new_stores(
         anyhow!(NOT_RESTORED)
     })?;
     // The saved session (one that would not open, say) keeps its stores: its record
-    // and passphrase are kept aside until a logout.
-    let aside = record::set_aside(local).map_err(|not| match not {
+    // and passphrase are kept aside until a logout, or 30 days if a newer one follows
+    // (`old_logins`).
+    let now = crate::crash::now_utc_secs();
+    let aside = record::set_aside(local, now).map_err(|not| match not {
         NotSetAside::Full => anyhow!(PREVIOUS_FULL),
         NotSetAside::Refused => anyhow!(NO_STORAGE),
     })?;
@@ -862,22 +864,18 @@ async fn restore_here(options: &WorkerOptions) -> RestoreOutcome {
     // Clean up any leftovers of the phase 1 test build (`mrw.*` and `mrw-*`), before any
     // client opens a database and regardless of `mr.session`'s state.
     let mut changed = clean_leftovers(&local, session_storage.as_ref(), databases.as_deref()).await;
-    // Before any client opens a database. Where one of the stores kept cannot be told,
-    // only those of sessions logged out here go.
+    // Before any client opens a database.
     let logged_out = record::logged_out_stores(&local);
-    let deleting = match record::stores_kept(&local) {
-        Some(keep) => databases
-            .as_deref()
-            .map(|names| record::unused_databases(names, &keep)),
-        None => databases
-            .as_deref()
-            .map(|names| record::databases_of(names, &logged_out)),
-    };
+    let deleting = databases
+        .as_deref()
+        .map(|names| record::start_deletes(&local, names, &logged_out));
     match deleting {
         Some(unused) => {
             let (deleted, all) = delete_databases(&unused).await;
             changed |= deleted;
-            if all {
+            // Not once this page may not write any more: the list stays, and the next start
+            // finds these stores gone.
+            if all && !is_browser_write_fenced() {
                 record::forget_logged_out(&local, &logged_out);
             }
         }
@@ -1228,22 +1226,30 @@ async fn discover_revocation_endpoint(
     None
 }
 
-/// Deletes the databases `unused`: whether the browser deleted one (the list changed),
-/// and whether it answered for all of them.
+/// Deletes the databases `unused`: whether the browser was asked to (the list may have
+/// changed), and whether it deleted them all. One that is still there (in use in another
+/// page, or refused, as to a page that the browser put to sleep meanwhile) stays noted, for a
+/// later start to try again.
 async fn delete_databases(unused: &[String]) -> (bool, bool) {
-    let mut deleted = false;
+    let mut asked = false;
+    let mut all = true;
     for name in unused {
-        // A browser that does not answer one is not asked about the rest now: they go
-        // at a later start.
-        if page::delete_database(name).await == record::DeleteOutcome::TimedOut {
-            return (deleted, false);
+        match page::delete_database(name).await {
+            record::DeleteOutcome::Deleted => {}
+            // A browser that does not answer one is not asked about the rest now: they go
+            // at a later start.
+            record::DeleteOutcome::TimedOut => return (asked, false),
+            record::DeleteOutcome::Blocked
+            | record::DeleteOutcome::Unsupported
+            | record::DeleteOutcome::ProbeTimedOut
+            | record::DeleteOutcome::Failed => all = false,
         }
-        deleted = true;
+        asked = true;
     }
-    if deleted {
+    if asked && all {
         page::log_kind("deleted the stores of an earlier login");
     }
-    (deleted, true)
+    (asked, all)
 }
 
 /// The account service did not come back with `pending`'s client id (a page start found
