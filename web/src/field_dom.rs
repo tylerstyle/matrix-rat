@@ -231,7 +231,7 @@ impl TextField {
                 self.blur_active();
                 let _ = classes.remove_1("mr-field-overlay");
                 let _ = classes.remove_1("mr-field-focused");
-                let _ = classes.remove_1("mr-field-line");
+                let _ = classes.remove_2("mr-field-line", "mr-field-row");
                 let _ = self.container.set_attribute("hidden", "");
             }
             FieldPresentation::Overlay => {
@@ -507,7 +507,7 @@ impl TextField {
             self.composing.set(false);
             self.send.set_disabled(true);
             self.detach_inactive(None);
-            let _ = classes.remove_1("mr-field-line");
+            let _ = classes.remove_2("mr-field-line", "mr-field-row");
             // Read again, not taken from `was_dom_focused`: no control keeps the focus.
             self.blur_active();
             self.set_overlay_focused(false);
@@ -538,6 +538,7 @@ impl TextField {
         } else {
             let _ = classes.remove_1("mr-field-line");
         }
+        let _ = classes.toggle_with_force("mr-field-row", focus.one_row());
 
         let attrs = field::attrs_for_phone_text(
             focus.kind(),
@@ -720,7 +721,8 @@ impl TextField {
         self.detach_inactive(None);
         self.blur_active();
         self.set_overlay_focused(false);
-        let _ = self.container.class_list().remove_1("mr-field-line");
+        let classes = self.container.class_list();
+        let _ = classes.remove_2("mr-field-line", "mr-field-row");
     }
 
     pub(crate) fn wipe_secret(&self) {

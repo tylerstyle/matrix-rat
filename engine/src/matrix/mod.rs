@@ -36,6 +36,7 @@ mod left;
 mod manage;
 mod media;
 pub(crate) use media::BUSY_DOWNLOAD;
+pub(crate) use media::Checked;
 // The browser's media store; built natively for its tests.
 #[cfg(any(target_family = "wasm", test))]
 mod media_store;
@@ -98,8 +99,8 @@ pub(crate) use auth::LOGGED_OUT_EXPIRED;
 // offered on this page, and the browser session write/panic fences.
 #[cfg(target_family = "wasm")]
 pub use auth::browser::{
-    abandon_browser_on_panic, browser_login_offered, hand_over_oauth_answer, is_oauth_answer,
-    set_browser_write_fenced,
+    abandon_browser_on_panic, browser_login_offered, hand_over_oauth_answer,
+    is_browser_write_fenced, is_oauth_answer, set_browser_write_fenced,
 };
 pub use calls::{RingingCall, checked_matrix_to_url};
 pub use collect::{
@@ -484,9 +485,9 @@ pub enum MatrixCmd {
     },
     /// Give up the download of [`MatrixCmd::FetchAudio`]; it is not answered.
     CancelAudio,
-    /// Download and decrypt a video message into memory for browser playback (at most
+    /// Download and decrypt a video message for browser playback (at most
     /// `max_bytes`), replacing any earlier in-flight video download and skipping cache
-    /// insertion so large videos are not duplicated in memory/IndexedDB. Answered with
+    /// insertion so large videos are not duplicated in IndexedDB. Answered with
     /// [`MatrixEvent::VideoFetched`].
     FetchVideo {
         /// The app's number for the video overlay attempt.
@@ -1414,11 +1415,11 @@ pub enum MatrixEvent {
         id: u64,
         result: Result<crate::audio::Fetched, String>,
     },
-    /// Outcome of [`MatrixCmd::FetchVideo`]: decrypted bytes for the browser `<video>`
+    /// Outcome of [`MatrixCmd::FetchVideo`]: the decrypted file for the browser `<video>`
     /// overlay, or a bounded [`crate::video::FetchError`].
     VideoFetched {
         id: u64,
-        result: Result<Vec<u8>, crate::video::FetchError>,
+        result: Result<crate::files::Content, crate::video::FetchError>,
     },
     /// Outcome of [`MatrixCmd::FetchSpeech`]: the private copy to transcribe (removed
     /// when dropped), or a short reason for the user.
@@ -2221,6 +2222,8 @@ pub struct MatrixHandle {
     /// `UnknownToken`, and shutdown cannot write to shared stores or `mr.session`.
     fenced: std::sync::Arc<std::sync::atomic::AtomicBool>,
     fence_notify: std::sync::Arc<tokio::sync::Notify>,
+    /// The fence came down ([`Self::disarm_write_fence`]): for the session's `token_saver`.
+    unfenced: std::sync::Arc<tokio::sync::Notify>,
     #[cfg(not(target_family = "wasm"))]
     client_slot: ActiveClientSlot,
 }
@@ -2235,6 +2238,7 @@ impl MatrixHandle {
                 commands,
                 fenced: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 fence_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
+                unfenced: std::sync::Arc::new(tokio::sync::Notify::new()),
                 #[cfg(not(target_family = "wasm"))]
                 client_slot: ActiveClientSlot::default(),
             },
@@ -2273,12 +2277,16 @@ impl MatrixHandle {
         session::set_browser_write_fenced(true);
     }
 
-    /// Disarms the session write fence after this tab cleanly re-acquires `mr.worker`.
+    /// Disarms the session write fence after this tab cleanly re-acquires `mr.worker`: the
+    /// session is this page's again. Tokens refreshed meanwhile are saved now, by a task of
+    /// their own, and wait for nothing the worker has under way: a page that was refused a
+    /// write loads again soon after, and the old refresh token no longer works.
     pub fn disarm_write_fence(&self) {
         self.fenced
             .store(false, std::sync::atomic::Ordering::SeqCst);
         #[cfg(target_family = "wasm")]
         session::set_browser_write_fenced(false);
+        self.unfenced.notify_one();
     }
 
     /// Whether this handle's write fence is currently armed.
@@ -2480,6 +2488,8 @@ pub fn spawn_with(paths: Paths, options: WorkerOptions) -> (MatrixHandle, Matrix
     let fence_notify = std::sync::Arc::new(tokio::sync::Notify::new());
     let worker_fenced = std::sync::Arc::clone(&fenced);
     let worker_notify = std::sync::Arc::clone(&fence_notify);
+    let unfenced = std::sync::Arc::new(tokio::sync::Notify::new());
+    let worker_unfenced = std::sync::Arc::clone(&unfenced);
     let active_guard = WorkerActiveGuard::enter();
     #[cfg(not(target_family = "wasm"))]
     let client_slot = ActiveClientSlot::default();
@@ -2497,6 +2507,7 @@ pub fn spawn_with(paths: Paths, options: WorkerOptions) -> (MatrixHandle, Matrix
                 events,
                 fenced: worker_fenced,
                 fence_notify: worker_notify,
+                unfenced: worker_unfenced,
                 client_slot: worker_slot,
             }
             .run()
@@ -2523,6 +2534,7 @@ pub fn spawn_with(paths: Paths, options: WorkerOptions) -> (MatrixHandle, Matrix
             events,
             fenced: worker_fenced,
             fence_notify: worker_notify,
+            unfenced: worker_unfenced,
         }
         .run()
         .await;
@@ -2532,6 +2544,7 @@ pub fn spawn_with(paths: Paths, options: WorkerOptions) -> (MatrixHandle, Matrix
             commands,
             fenced,
             fence_notify,
+            unfenced,
             #[cfg(not(target_family = "wasm"))]
             client_slot,
         },
@@ -2789,6 +2802,8 @@ struct Worker {
     events: crate::matrix::MatrixEventTx,
     fenced: std::sync::Arc<std::sync::atomic::AtomicBool>,
     fence_notify: std::sync::Arc<tokio::sync::Notify>,
+    /// [`MatrixHandle::disarm_write_fence`] was called.
+    unfenced: std::sync::Arc<tokio::sync::Notify>,
     #[cfg(not(target_family = "wasm"))]
     client_slot: ActiveClientSlot,
 }
@@ -3569,9 +3584,9 @@ impl Worker {
         // panics, `run_session`'s loop observes it and respawns with bounded backoff,
         // saving once immediately on recovery so no rotated token is lost (`A4-5`), while
         // preserving H1's async off-thread save, retry timer, and `SessionSaved` notice.
-        // A resume asks it for the save that was put off: tokens refreshed while the page
-        // was frozen were not written.
-        let save_tokens_again = std::sync::Arc::new(tokio::sync::Notify::new());
+        // The write fence, once down, asks it for the save that was put off
+        // (`MatrixHandle::disarm_write_fence`): tokens refreshed while the page was frozen
+        // were not written.
         let mut token_saver = {
             let client = client.clone();
             let saving = TokenSave {
@@ -3584,7 +3599,7 @@ impl Worker {
             };
             let fenced = std::sync::Arc::clone(&self.fenced);
             let events = self.events.clone();
-            let again = std::sync::Arc::clone(&save_tokens_again);
+            let again = std::sync::Arc::clone(&self.unfenced);
             crate::reply_guard::SupervisedTask::new("session::token_saver", move |set, save_now| {
                 let changes = client.subscribe_to_session_changes();
                 let saving = saving.clone();
@@ -3984,7 +3999,8 @@ impl Worker {
         // What a command started and left running here (a recovery, a report): it
         // holds the client, so it ends with the session.
         let mut session_tasks = rt::JoinSet::new();
-        // Once a session: whether this device is signed ([`recovery::sign_after_start`]).
+        // Once a session: whether this device is signed ([`recovery::sign_after_start`]), and
+        // in the browser the old logins (`auth::old_logins`).
         let mut looked_at_signature = false;
         // The doctor's measuring of the stores, which a newer request replaces.
         let mut measuring: Option<rt::AbortHandle> = None;
@@ -4189,6 +4205,13 @@ impl Worker {
                         if !looked_at_signature && !sync_paused && !self.is_fenced() {
                             looked_at_signature = true;
                             session_tasks.spawn(recovery::sign_after_start(client.clone()));
+                            // The session works, and the clock is right enough for a server's
+                            // certificate: old logins kept beside it may go.
+                            #[cfg(target_family = "wasm")]
+                            session_tasks.spawn(auth::old_logins::drop_old_of_page(
+                                active.target.clone(),
+                                self.events.clone(),
+                            ));
                         }
                     }
                     // Running, and no answer for long: the request hangs (a black-holed
@@ -4446,9 +4469,6 @@ impl Worker {
                     }
                     Some(MatrixCmd::ResumeSync) => {
                         if !self.is_fenced() {
-                            // The session is this page's again: what was refreshed
-                            // meanwhile is written now, before anything can end the page.
-                            save_tokens_again.notify_one();
                             let was_paused = std::mem::replace(&mut sync_paused, false);
                             if was_paused {
                                 invitations.resume();
@@ -5724,9 +5744,9 @@ async fn keep_tokens_saved<F: Future<Output = TokensSave>>(
 
 /// Runs the token-saver loop, saving immediately when `save_now` is true (after a
 /// supervised restart), on every `TokensRefreshed`/`Lagged` broadcast, and after a save that
-/// failed or was [fenced](TokensSave::Fenced) every `retry` and when `again` asks for it (a
-/// resume; with nothing to make up for it saves nothing: the record may have newer tokens
-/// than this client by then). Starts with unknown saved state (`None`) so the first
+/// failed or was [fenced](TokensSave::Fenced) every `retry` and when `again` asks for it (the
+/// fence came down; with nothing to make up for it saves nothing: the record may have newer
+/// tokens than this client by then). Starts with unknown saved state (`None`) so the first
 /// save of each saver instance always reports `SessionSaved(saved)` and clears any stale
 /// `"session not saved"` status left from an earlier saver or worker. A fenced save is not
 /// told: the page is frozen or gone, and nothing went wrong.
@@ -7011,6 +7031,7 @@ mod tests {
             events,
             fenced: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fence_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
+            unfenced: std::sync::Arc::new(tokio::sync::Notify::new()),
             #[cfg(not(target_family = "wasm"))]
             client_slot: ActiveClientSlot::default(),
         };
@@ -8611,12 +8632,21 @@ mod tests {
         assert_eq!(format!("{:?}", MatrixCmd::CancelVideo), "CancelVideo");
         let video_fetched = MatrixEvent::VideoFetched {
             id: 9,
-            result: Ok(b"classified-video".to_vec()),
+            result: Ok(b"classified-video".to_vec().into()),
         };
         assert_eq!(
             format!("{video_fetched:?}"),
             "VideoFetched(video 9, ok: true)"
         );
+        let held = crate::files::Content::Held(crate::files::HeldDownload::new(Checked::of(
+            b"classified-video",
+        )));
+        assert_eq!(format!("{held:?}"), "Held(16 bytes)");
+        let video_held = MatrixEvent::VideoFetched {
+            id: 9,
+            result: Ok(held),
+        };
+        assert_eq!(format!("{video_held:?}"), "VideoFetched(video 9, ok: true)");
         let video_err = MatrixEvent::VideoFetched {
             id: 9,
             result: Err(crate::video::FetchError::TooLarge),
@@ -8628,7 +8658,7 @@ mod tests {
             result: Ok(crate::files::Saved::Bytes {
                 name: "secret-plan.pdf".into(),
                 mime: "application/pdf".into(),
-                data: b"classified".to_vec(),
+                data: b"classified".to_vec().into(),
             }),
         };
         assert_eq!(format!("{saved_bytes_event:?}"), "FileSaved(ok: true)");
@@ -8744,7 +8774,7 @@ mod tests {
                         saved: crate::files::Saved::Bytes {
                             name: "Plans-of-example.md".into(),
                             mime: "text/markdown".into(),
-                            data: b"# Plans of example.org".to_vec(),
+                            data: b"# Plans of example.org".to_vec().into(),
                         },
                         messages: 3,
                         cut: None,
@@ -12863,9 +12893,11 @@ mod tests {
 
     /// A page is frozen while a message is on its way, whose answer says that the access
     /// token ran out: the new tokens come while the fence is up, and nothing of them is
-    /// written. The resume writes them at once, with the fence down, not at a later try.
+    /// written. They are written as soon as the fence is down, not at a later try, and also
+    /// where the worker does not come to its next command (its stop of the sync hangs): the
+    /// page may load again before it does.
     #[tokio::test(flavor = "multi_thread")]
-    async fn tokens_refreshed_while_the_page_is_frozen_are_saved_at_the_resume() {
+    async fn tokens_refreshed_while_the_page_is_frozen_are_saved_once_the_fence_is_down() {
         use std::sync::atomic::Ordering;
 
         let server = MockMatrixServer::start_with_room(false).await;
@@ -12948,14 +12980,15 @@ mod tests {
             "nothing is written while the fence is up"
         );
 
-        // Well before a failed save would be tried again (`TOKENS_RETRY`).
+        // Well before a failed save would be tried again (`TOKENS_RETRY`), and with no
+        // command for the worker, which is how it looks to one that is held up.
         handle.disarm_write_fence();
-        handle.send(MatrixCmd::ResumeSync);
-        until("the resume saves the new tokens", TOKENS_RETRY / 3, &|| {
+        until("the new tokens are saved", TOKENS_RETRY / 3, &|| {
             saved().contains("\"ref_1_again\"")
         })
         .await;
 
+        handle.send(MatrixCmd::ResumeSync);
         handle.send(MatrixCmd::Shutdown);
         while let Some(event) = events.recv().await {
             assert!(
@@ -13526,6 +13559,7 @@ mod tests {
             events: events_tx,
             fenced: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fence_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
+            unfenced: std::sync::Arc::new(tokio::sync::Notify::new()),
             client_slot: slot.clone(),
         };
         let active = session::ActiveSession {
@@ -13688,6 +13722,7 @@ mod tests {
             events: events_tx,
             fenced: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fence_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
+            unfenced: std::sync::Arc::new(tokio::sync::Notify::new()),
             #[cfg(not(target_family = "wasm"))]
             client_slot: ActiveClientSlot::default(),
         };
@@ -13910,6 +13945,7 @@ mod tests {
             events: events_tx,
             fenced: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fence_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
+            unfenced: std::sync::Arc::new(tokio::sync::Notify::new()),
             client_slot: ActiveClientSlot::default(),
         };
         let active = session::ActiveSession {
@@ -14101,6 +14137,7 @@ mod tests {
             events,
             fenced: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fence_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
+            unfenced: std::sync::Arc::new(tokio::sync::Notify::new()),
             client_slot: ActiveClientSlot::default(),
         };
 

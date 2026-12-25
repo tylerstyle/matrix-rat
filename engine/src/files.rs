@@ -5,6 +5,7 @@
 //! (`HOME`, `user-dirs.dirs`) are found in [`home`]; the files are written in
 //! [`write`].
 
+mod content;
 #[cfg(not(target_family = "wasm"))]
 mod home;
 /// The browser has no home folder, no `HOME` and no `user-dirs.dirs`: a folder is
@@ -62,6 +63,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(target_family = "wasm")]
+pub use content::let_go_of_held_downloads;
+pub use content::{Content, HeldDownload};
+pub(crate) use content::{HEAD as CONTENT_HEAD, OutsideFile};
 pub use home::{display, resolve_dir};
 pub use write::NewFile;
 #[cfg(not(target_family = "wasm"))]
@@ -78,8 +83,7 @@ use crate::images::BlurHash;
 use crate::text::sanitize_line;
 
 /// Asked about once before a download this large starts natively. Also the most the
-/// browser takes in memory for uploads, archives, and phone downloads
-/// (docs/WEB-PHASE-2.md §4).
+/// browser takes for archives and phone downloads (docs/WEB-PHASE-2.md §4).
 pub const LARGE_FILE: u64 = 100 * 1000 * 1000;
 
 /// The most a file saved into a folder may have: it goes to the disk piece by piece, so
@@ -103,8 +107,8 @@ pub fn too_large_to_save(name: &str, size: Option<u64>, limit: u64) -> String {
     }
 }
 
-/// Maximum in-memory download (and video playback) size on desktop browsers: 250 MB
-/// (decimal). Phones stay at [`LARGE_FILE`] (100 MB).
+/// Maximum download (and video playback) size on desktop browsers: 250 MB (decimal).
+/// Phones stay at [`LARGE_FILE`] (100 MB).
 pub const DESKTOP_DOWNLOAD_LIMIT: u64 = 250 * 1000 * 1000;
 
 /// Browser download limit in bytes for the current pointer class (100 MB on phones,
@@ -516,7 +520,7 @@ impl std::fmt::Debug for Picked {
 }
 
 /// Where a saved attachment or archive goes: into a folder on this machine's disk (the
-/// terminal), or back as bytes in memory for a browser download (docs/WEB-PHASE-2.md §4).
+/// terminal), or back to the app for a browser download (docs/WEB-PHASE-2.md §4).
 #[derive(Clone, PartialEq, Eq)]
 pub enum SaveTo {
     /// A new file in this folder on disk.
@@ -535,20 +539,20 @@ impl std::fmt::Debug for SaveTo {
     }
 }
 
-/// What a save or archive produced: a file written on disk, or bytes in memory for the
-/// browser to download (docs/WEB-PHASE-2.md §4).
+/// What a save or archive produced: a file written on disk, or one for the browser to
+/// download (docs/WEB-PHASE-2.md §4).
 #[derive(Clone, PartialEq, Eq)]
 pub enum Saved {
     /// Written to this path on disk.
     Path(PathBuf),
-    /// Held in memory, ready for [`crate::engine::OsRequest::Download`].
+    /// For the browser to download with [`crate::engine::OsRequest::Download`].
     Bytes {
         /// Cleaned file name (no path, no control characters; see [`safe_name`]).
         name: String,
         /// Content type for the browser's `Blob`.
         mime: String,
-        /// The file's bytes.
-        data: Vec<u8>,
+        /// The file's bytes, or what the page holds them by.
+        data: Content,
     },
 }
 
@@ -558,7 +562,7 @@ impl std::fmt::Debug for Saved {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Path(_) => f.write_str("Path"),
-            Self::Bytes { data, .. } => write!(f, "Bytes({} bytes)", data.len()),
+            Self::Bytes { data, .. } => write!(f, "Bytes({} bytes)", data.size()),
         }
     }
 }
@@ -662,7 +666,7 @@ mod tests {
         let bytes = Saved::Bytes {
             name: "secret-plan.pdf".to_owned(),
             mime: "application/x-secret".to_owned(),
-            data: b"classified payload".to_vec(),
+            data: b"classified payload".to_vec().into(),
         };
         let shown = format!("{bytes:?}");
         assert_eq!(shown, "Bytes(18 bytes)");

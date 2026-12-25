@@ -380,7 +380,9 @@ impl super::App {
         let Some(picked) = popup.user_results.get(index).cloned() else {
             return;
         };
-        if popup.stage == Stage::Direct {
+        // (With a message written to them already, the window stays: only whom it is to
+        // changes.)
+        if popup.stage == Stage::Direct && !popup.message_written() {
             self.open_user_info_from_search(index);
             return;
         }
@@ -1008,6 +1010,7 @@ mod tests {
             request: req1,
             result: Err("Cancelled".into()),
         }));
+        app.after_a_pause();
         if let Some(Modal::New(popup)) = &mut app.modal {
             popup.user.set("@frank:example.org");
         }

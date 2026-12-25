@@ -21,9 +21,13 @@ use matrix_sdk_base::media::store::IgnoreMediaRetentionPolicy;
 use tokio::sync::Semaphore;
 use url::Url;
 
+mod pieces;
+
+pub(crate) use pieces::Checked;
+
 use super::MatrixEvent;
 use crate::audio::{self, Fetched, TempAudio};
-use crate::files::{self, SaveTo, Saved};
+use crate::files::{self, Content, HeldDownload, SaveTo, Saved};
 #[cfg(not(target_family = "wasm"))]
 use crate::images::Decoded;
 use crate::images::{
@@ -43,8 +47,7 @@ const AVATAR_TIMEOUT: Duration = Duration::from_secs(20);
 /// forever. A day: 4 GB in it takes no more than 0.4 Mbit/s.
 #[cfg(not(target_family = "wasm"))]
 const SAVE_CEILING: Duration = Duration::from_secs(24 * 60 * 60);
-/// A save through the browser's downloads holds the file in memory (up to its limit),
-/// and may take this long in all.
+/// A save through the browser's downloads (up to its limit) may take this long in all.
 const SAVE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// A sound to play is waited for; a large one may take a while.
 const AUDIO_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -92,9 +95,10 @@ const LOCAL_SEND_QUEUE_SERVER: &str = "send-queue.localhost";
 /// an incoming network `mxc://` server name (RFC 2606 `.invalid` TLD).
 const VERIFIED_MEDIA_CACHE_SERVER: &str = "verified-media.invalid";
 
-/// Shared browser in-memory download budget (128 MiB, tracked in 1 MiB permits) across
-/// concurrent picture fetches, browser file saves, in-memory audio, video downloads, and
-/// cross-boundary media forwards.
+/// Shared browser download budget (128 MiB, tracked in 1 MiB permits) across
+/// concurrent picture fetches, browser file saves, audio, video downloads, and
+/// cross-boundary media forwards: held in the app's memory or, saves and videos, by the
+/// page.
 #[cfg(any(target_family = "wasm", test))]
 const BROWSER_INFLIGHT_BUDGET_MIB: u32 = 128;
 
@@ -267,11 +271,11 @@ pub struct Media {
     /// starve still pictures.
     #[cfg(target_family = "wasm")]
     anim_slots: Arc<Semaphore>,
-    /// Shared inflight-byte budget across browser in-memory downloads (pictures, saves,
+    /// Shared inflight-byte budget across the browser's downloads (pictures, saves,
     /// audio, video, and cross-boundary forwards) so concurrent transfers cannot stack
     /// past the phone memory envelope. `None` on native terminals outside tests.
     inflight_budget: Option<ByteBudget>,
-    /// Saves run one at a time: the browser's holds a whole file in memory, and one
+    /// Saves run one at a time: in the browser the page holds the whole file, and one
     /// into a folder fills the disk.
     save_slot: Arc<Semaphore>,
     /// The running picture fetches, and files being saved. They end with the session:
@@ -761,8 +765,8 @@ impl Media {
     }
 
     /// Downloads a file (decrypting it if needed) and either writes it into a folder
-    /// under a name that is free there ([`SaveTo::Dir`]) or returns its bytes for a
-    /// browser download ([`SaveTo::Download`]). The outcome arrives as
+    /// under a name that is free there ([`SaveTo::Dir`]) or returns it for a browser
+    /// download ([`SaveTo::Download`], [`get_outside`]). The outcome arrives as
     /// [`MatrixEvent::FileSaved`].
     pub fn save(&self, file: Attachment, to: SaveTo, open: bool, max_bytes: Option<u64>) {
         let client = self.client.clone();
@@ -812,13 +816,14 @@ impl Media {
                             Err(BudgetError::Closed) => Err("the download failed".to_owned()),
                             Ok(_budget) => {
                                 let work = async {
-                                    let bytes = get_with_cache_hint(
+                                    // Its type goes by its beginning: a photo's header
+                                    // may lie far into it.
+                                    let downloaded = get_outside(
                                         &client,
                                         &file.source,
-                                        None,
                                         effective_limit,
-                                        file.size,
-                                        false,
+                                        IDLE,
+                                        pieces::PIECE,
                                     )
                                     .await
                                     .map_err(|refused| {
@@ -866,7 +871,7 @@ impl Media {
                                         .as_ref()
                                         .and_then(|audio| audio.mime.as_deref())
                                         .or(file.mime.as_deref());
-                                    downloaded_bytes(&name, hint, bytes, limit)
+                                    to_download(&name, hint, downloaded, limit)
                                 };
                                 match rt::timeout(SAVE_TIMEOUT, work).await {
                                     Ok(result) => result,
@@ -952,9 +957,9 @@ impl Progress {
         }
     }
 
-    /// What the bytes went to held the download up for `waited` (a slow disk): that is
-    /// not the network's idling, and puts the end off by as much.
-    #[cfg(not(target_family = "wasm"))]
+    /// What the bytes went to held the download up for `waited` (a slow disk, the
+    /// decryption in the browser): that is not the network's idling, and puts the end off
+    /// by as much.
     fn held(&mut self, waited: Duration) {
         self.deadline = self.deadline.checked_add(waited).unwrap_or(self.deadline);
     }
@@ -1258,23 +1263,23 @@ impl<W: std::io::Write> std::io::Write for TrackWrite<'_, W> {
     }
 }
 
-/// Checks downloaded bytes against `limit`, cleans the sender's file name, and chooses a
-/// safe content type for [`Saved::Bytes`].
-fn downloaded_bytes(
+/// Checks a download against `limit`, cleans the sender's file name, and chooses a safe
+/// content type for [`Saved::Bytes`], by the name and the first bytes.
+fn to_download(
     name: &str,
     hint: Option<&str>,
-    bytes: Vec<u8>,
+    downloaded: Downloaded,
     limit: u64,
 ) -> Result<Saved, String> {
     let clean = files::safe_name(name);
-    if let Some(reason) = crate::upload::too_large_for_limit(&clean, bytes.len() as u64, limit) {
+    if let Some(reason) = crate::upload::too_large_for_limit(&clean, downloaded.size(), limit) {
         return Err(reason);
     }
-    let mime = crate::upload::download_mime(&clean, &bytes, hint);
+    let mime = crate::upload::download_mime(&clean, downloaded.first(), hint);
     Ok(Saved::Bytes {
         name: clean,
         mime,
-        data: bytes,
+        data: downloaded.into(),
     })
 }
 
@@ -1355,9 +1360,10 @@ impl Media {
         lock_or_recover(&self.audio).abort_all();
     }
 
-    /// Downloads and decrypts a video into memory for browser playback (at most
-    /// `max_bytes`), replacing any earlier in-flight video download. Skips writing back
-    /// into the SDK media store so large videos are not cloned or stored in IndexedDB.
+    /// Downloads and decrypts a video for browser playback (at most `max_bytes`; it waits
+    /// outside the app's memory, [`get_outside`]), replacing any earlier in-flight video
+    /// download. Skips writing back into the SDK media store so large videos are not
+    /// cloned or stored in IndexedDB.
     pub fn fetch_video(&self, id: u64, file: Attachment, max_bytes: u64) {
         let client = self.client.clone();
         let events = self.events.clone();
@@ -1380,12 +1386,8 @@ impl Media {
                             Err(BudgetError::TimedOut) => Err(crate::video::FetchError::Busy),
                             Err(BudgetError::Closed) => Err(crate::video::FetchError::Failed),
                             Ok(_budget) => {
-                                let work = load_video_bytes_capped(
-                                    &client,
-                                    &file,
-                                    effective_limit,
-                                    max_bytes,
-                                );
+                                let work =
+                                    load_video_capped(&client, &file, effective_limit, max_bytes);
                                 match rt::timeout(VIDEO_TIMEOUT, work).await {
                                     Ok(result) => result,
                                     Err(_) => Err(crate::video::FetchError::TimedOut),
@@ -1412,26 +1414,26 @@ impl Media {
     }
 }
 
-/// The bytes of a video message (decrypted), at most `effective_limit` (under platform
+/// A video message's file (decrypted), at most `effective_limit` bytes (under platform
 /// `hard_cap`), without storing the downloaded copy back into the SDK's cache.
-async fn load_video_bytes_capped(
+async fn load_video_capped(
     client: &Client,
     file: &Attachment,
     effective_limit: u64,
     hard_cap: u64,
-) -> Result<Vec<u8>, crate::video::FetchError> {
+) -> Result<Content, crate::video::FetchError> {
     if file.size.is_some_and(|size| size > hard_cap) {
         return Err(crate::video::FetchError::TooLarge);
     }
-    get_with_cache_hint(
+    get_outside(
         client,
         &file.source,
-        None,
         effective_limit,
-        file.size,
-        false,
+        IDLE,
+        files::CONTENT_HEAD,
     )
     .await
+    .map(Content::from)
     .map_err(
         |refused| match classify_refused(refused, file.size, effective_limit, hard_cap) {
             Refused::LargerThanDeclared { .. } => crate::video::FetchError::LargerThanDeclared,
@@ -2205,11 +2207,8 @@ async fn read_body(
     Ok(bytes)
 }
 
-/// Streams `url` via `window.fetch` with an `AbortController` and `ReadableStream` reader
-/// so responses without `Content-Length` stop immediately at `limit`, no full-file JS
-/// buffer or `bytes.to_vec()` duplicate is allocated, and dropping/aborting the task
-/// (`CancelVideo`, timeout) aborts the underlying HTTP transfer right away. Given up
-/// after `idle` without progress.
+/// Reads the body of `url` into memory, as natively: never more than `limit` bytes, given
+/// up after `idle` without progress ([`open_get`], [`read_body`]).
 #[cfg(target_family = "wasm")]
 async fn bounded_get_idle(
     client: &Client,
@@ -2219,40 +2218,66 @@ async fn bounded_get_idle(
     size_hint: Option<u64>,
     idle: Duration,
 ) -> Result<Option<Vec<u8>>, Refused> {
-    use js_sys::{Function, Promise, Reflect, Uint8Array};
-    use wasm_bindgen::{JsCast, JsValue};
-    use wasm_bindgen_futures::JsFuture;
-
-    struct AbortOnDrop {
-        controller: web_sys::AbortController,
-        done: bool,
-    }
-    impl Drop for AbortOnDrop {
-        fn drop(&mut self) {
-            if !self.done {
-                self.controller.abort();
-            }
-        }
-    }
-
-    let cancel_reader = |reader: &JsValue| {
-        if let Ok(cancel) = Reflect::get(reader, &JsValue::from_str("cancel"))
-            && let Ok(func) = cancel.dyn_into::<Function>()
-            && let Ok(promise) = func.call0(reader)
-            && let Ok(promise) = promise.dyn_into::<Promise>()
-        {
-            wasm_bindgen_futures::spawn_local(async move {
-                let _ = JsFuture::from(promise).await;
-            });
-        }
+    let Some(answer) = open_get(client, url, authenticated, limit, idle).await? else {
+        return Ok(None);
     };
+    read_body(answer, limit, size_hint, idle).await.map(Some)
+}
+
+/// The browser's answer to a download, its body not read to its end yet. Dropped before
+/// that ([`Answer::all_came`]) it aborts the transfer right away: the task was given up
+/// (`CancelVideo`, a timeout) or the body refused.
+#[cfg(target_family = "wasm")]
+struct Answer {
+    response: web_sys::Response,
+    /// What the server says of the body's length.
+    length: Option<u64>,
+    transfer: AbortOnDrop,
+}
+
+#[cfg(target_family = "wasm")]
+impl Answer {
+    /// The body was read to its end: nothing is left to abort.
+    fn all_came(&mut self) {
+        self.transfer.done = true;
+    }
+}
+
+#[cfg(target_family = "wasm")]
+struct AbortOnDrop {
+    controller: web_sys::AbortController,
+    done: bool,
+}
+
+#[cfg(target_family = "wasm")]
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if !self.done {
+            self.controller.abort();
+        }
+    }
+}
+
+/// The answer to a download of `url` with `window.fetch`, its body not read yet: refused
+/// if it says it is longer than `limit`, `Ok(None)` if the server does not know the
+/// address (see [`bounded_get`]), given up after `idle` without an answer.
+#[cfg(target_family = "wasm")]
+async fn open_get(
+    client: &Client,
+    url: Url,
+    authenticated: bool,
+    limit: u64,
+    idle: Duration,
+) -> Result<Option<Answer>, Refused> {
+    use wasm_bindgen::JsCast;
+    use wasm_bindgen_futures::JsFuture;
 
     let window = web_sys::window().ok_or(Refused::Failed)?;
     let mut refreshed = false;
-    let (response, mut guard) = loop {
+    let (response, transfer) = loop {
         let controller = web_sys::AbortController::new().map_err(|_| Refused::Failed)?;
         let signal = controller.signal();
-        let guard = AbortOnDrop {
+        let transfer = AbortOnDrop {
             controller,
             done: false,
         };
@@ -2271,7 +2296,7 @@ async fn bounded_get_idle(
         }
         let request = web_sys::Request::new_with_str_and_init(url.as_str(), &init)
             .map_err(|_| Refused::Failed)?;
-        // The guard aborts the request if it stalls here.
+        // Dropping `transfer` aborts the request if it stalls here.
         let raw = rt::timeout(idle, JsFuture::from(window.fetch_with_request(&request)))
             .await
             .map_err(|_| stalled())?
@@ -2291,7 +2316,7 @@ async fn bounded_get_idle(
             refreshed = true;
             continue;
         }
-        break (response, guard);
+        break (response, transfer);
     };
 
     let status = response.status();
@@ -2302,18 +2327,138 @@ async fn bounded_get_idle(
         tracing::debug!(status, "media download refused");
         return Err(Refused::Failed);
     }
-    let content_length = response
+    let length = response
         .headers()
         .get("content-length")
         .ok()
         .flatten()
         .and_then(|value| value.trim().parse::<u64>().ok());
-    if let Some(length) = content_length.filter(|length| *length > limit) {
+    if let Some(length) = length.filter(|length| *length > limit) {
         return Err(Refused::TooLarge(Some(length)));
     }
+    Ok(Some(Answer {
+        response,
+        length,
+        transfer,
+    }))
+}
 
+/// The body of an [`Answer`] as the browser gives it out.
+#[cfg(target_family = "wasm")]
+enum Body {
+    /// There is none.
+    Empty,
+    /// Its pieces, as they come.
+    Stream(BodyStream),
+    /// A `Response` without a `ReadableStream` reader: only the whole at once.
+    Whole,
+}
+
+#[cfg(target_family = "wasm")]
+impl Body {
+    fn of(response: &web_sys::Response) -> Self {
+        use js_sys::{Function, Reflect};
+        use wasm_bindgen::{JsCast, JsValue};
+
+        let body = Reflect::get(response, &JsValue::from_str("body")).unwrap_or(JsValue::NULL);
+        if body.is_null() || body.is_undefined() {
+            return Self::Empty;
+        }
+        let function = |of: &JsValue, name: &str| {
+            Reflect::get(of, &JsValue::from_str(name))
+                .ok()
+                .and_then(|value| value.dyn_into::<Function>().ok())
+        };
+        function(&body, "getReader")
+            .and_then(|get_reader| get_reader.call0(&body).ok())
+            .and_then(|reader| {
+                let read = function(&reader, "read")?;
+                Some(Self::Stream(BodyStream { reader, read }))
+            })
+            .unwrap_or(Self::Whole)
+    }
+}
+
+/// The reader of a body's `ReadableStream`.
+#[cfg(target_family = "wasm")]
+struct BodyStream {
+    reader: wasm_bindgen::JsValue,
+    read: js_sys::Function,
+}
+
+#[cfg(target_family = "wasm")]
+impl BodyStream {
+    /// The next piece, `None` after the last one. One that does not come by `deadline`
+    /// ends the stream: the download stalled.
+    async fn next(
+        &self,
+        deadline: crate::time::Instant,
+    ) -> Result<Option<js_sys::Uint8Array>, Refused> {
+        use js_sys::{Promise, Reflect};
+        use wasm_bindgen::{JsCast, JsValue};
+        use wasm_bindgen_futures::JsFuture;
+
+        loop {
+            let promise: Promise = self
+                .read
+                .call0(&self.reader)
+                .map_err(|_| Refused::Failed)?
+                .dyn_into()
+                .map_err(|_| Refused::Failed)?;
+            let step = match rt::timeout_at(deadline, JsFuture::from(promise)).await {
+                Ok(step) => step.map_err(|_| {
+                    tracing::debug!("could not read media stream");
+                    Refused::Failed
+                })?,
+                Err(_) => {
+                    self.cancel();
+                    return Err(stalled());
+                }
+            };
+            let done = Reflect::get(&step, &JsValue::from_str("done"))
+                .ok()
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if done {
+                return Ok(None);
+            }
+            let value = Reflect::get(&step, &JsValue::from_str("value")).unwrap_or(JsValue::NULL);
+            if !value.is_null() && !value.is_undefined() {
+                return value.dyn_into().map(Some).map_err(|_| Refused::Failed);
+            }
+        }
+    }
+
+    /// Tells the browser that the rest is not wanted.
+    fn cancel(&self) {
+        use js_sys::{Function, Promise, Reflect};
+        use wasm_bindgen::{JsCast, JsValue};
+        use wasm_bindgen_futures::JsFuture;
+
+        if let Ok(cancel) = Reflect::get(&self.reader, &JsValue::from_str("cancel"))
+            && let Ok(func) = cancel.dyn_into::<Function>()
+            && let Ok(promise) = func.call0(&self.reader)
+            && let Ok(promise) = promise.dyn_into::<Promise>()
+        {
+            wasm_bindgen_futures::spawn_local(async move {
+                let _ = JsFuture::from(promise).await;
+            });
+        }
+    }
+}
+
+/// The body of `answer`, read piece by piece, so that one without `Content-Length` stops
+/// at `limit` and no second copy of the whole is made in JavaScript; dropped as soon as it
+/// passes `limit`, or when it made no progress for `idle`.
+#[cfg(target_family = "wasm")]
+async fn read_body(
+    mut answer: Answer,
+    limit: u64,
+    size_hint: Option<u64>,
+    idle: Duration,
+) -> Result<Vec<u8>, Refused> {
     let mut out = Vec::new();
-    if let Some(length) = content_length.and_then(|n| usize::try_from(n).ok()) {
+    if let Some(length) = answer.length.and_then(|n| usize::try_from(n).ok()) {
         if out.try_reserve_exact(length).is_err() {
             tracing::debug!("could not allocate media buffer");
             return Err(Refused::Failed);
@@ -2327,88 +2472,57 @@ async fn bounded_get_idle(
         let _ = out.try_reserve_exact(hint);
     }
 
-    let body = Reflect::get(&response, &JsValue::from_str("body")).unwrap_or(JsValue::NULL);
-    if body.is_null() || body.is_undefined() {
-        guard.done = true;
-        return Ok(Some(out));
-    }
-
-    let reader = Reflect::get(&body, &JsValue::from_str("getReader"))
-        .ok()
-        .and_then(|v| v.dyn_into::<Function>().ok())
-        .and_then(|get_reader| get_reader.call0(&body).ok());
-    if let Some(reader) = reader
-        && let Some(read_fn) = Reflect::get(&reader, &JsValue::from_str("read"))
-            .ok()
-            .and_then(|v| v.dyn_into::<Function>().ok())
-    {
-        let mut progress = Progress::new(idle);
-        loop {
-            let promise: Promise = read_fn
-                .call0(&reader)
-                .map_err(|_| Refused::Failed)?
-                .dyn_into()
-                .map_err(|_| Refused::Failed)?;
-            // A stream that stalls (or only sends empty pieces) is cancelled, and the
-            // guard aborts the request.
-            let step = match rt::timeout_at(progress.deadline(), JsFuture::from(promise)).await {
-                Ok(step) => step.map_err(|_| {
-                    tracing::debug!("could not read media stream");
-                    Refused::Failed
-                })?,
-                Err(_) => {
-                    cancel_reader(&reader);
-                    return Err(stalled());
+    match Body::of(&answer.response) {
+        Body::Empty => {}
+        Body::Stream(stream) => {
+            let mut progress = Progress::new(idle);
+            // A stream that stalls (or only sends empty pieces) is cancelled, and dropping
+            // `answer` aborts the request.
+            while let Some(chunk) = stream.next(progress.deadline()).await? {
+                let len = chunk.byte_length() as usize;
+                progress.came(len, crate::time::Instant::now());
+                if len > 0 {
+                    if let Err(refused) = grow_bounded(&mut out, len, limit) {
+                        stream.cancel();
+                        return Err(refused);
+                    }
+                    let start = out.len();
+                    out.resize(start + len, 0);
+                    chunk.copy_to(&mut out[start..]);
                 }
-            };
-            let done = Reflect::get(&step, &JsValue::from_str("done"))
-                .ok()
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            if done {
-                break;
-            }
-            let value = Reflect::get(&step, &JsValue::from_str("value")).unwrap_or(JsValue::NULL);
-            if value.is_null() || value.is_undefined() {
-                continue;
-            }
-            let chunk: Uint8Array = value.dyn_into().map_err(|_| Refused::Failed)?;
-            let len = chunk.byte_length() as usize;
-            progress.came(len, crate::time::Instant::now());
-            if len > 0 {
-                if let Err(refused) = grow_bounded(&mut out, len, limit) {
-                    cancel_reader(&reader);
-                    return Err(refused);
-                }
-                let start = out.len();
-                out.resize(start + len, 0);
-                chunk.copy_to(&mut out[start..]);
             }
         }
-        guard.done = true;
-        return Ok(Some(out));
+        Body::Whole => {
+            let view = whole_body(&answer.response, Progress::new(idle).deadline()).await?;
+            let len = view.byte_length() as usize;
+            if len as u64 > limit {
+                return Err(Refused::TooLarge(None));
+            }
+            if out.try_reserve_exact(len).is_err() {
+                tracing::debug!("could not allocate media buffer");
+                return Err(Refused::Failed);
+            }
+            out.resize(len, 0);
+            view.copy_to(&mut out);
+        }
     }
+    answer.all_came();
+    Ok(out)
+}
 
-    // Fallback when a Response implementation exposes no ReadableStream reader. Its
-    // progress cannot be seen: the whole body within one idle bound.
+/// The body of a `Response` that exposes no `ReadableStream` reader. Its progress cannot
+/// be seen: the whole body by `deadline`, one idle bound away.
+#[cfg(target_family = "wasm")]
+async fn whole_body(
+    response: &web_sys::Response,
+    deadline: crate::time::Instant,
+) -> Result<js_sys::Uint8Array, Refused> {
     let promise = response.array_buffer().map_err(|_| Refused::Failed)?;
-    let ab = rt::timeout(IDLE, JsFuture::from(promise))
+    let buffer = rt::timeout_at(deadline, wasm_bindgen_futures::JsFuture::from(promise))
         .await
         .map_err(|_| stalled())?
         .map_err(|_| Refused::Failed)?;
-    let view = Uint8Array::new(&ab);
-    let len = view.byte_length() as usize;
-    if len as u64 > limit {
-        return Err(Refused::TooLarge(None));
-    }
-    if out.try_reserve_exact(len).is_err() {
-        tracing::debug!("could not allocate media buffer");
-        return Err(Refused::Failed);
-    }
-    out.resize(len, 0);
-    view.copy_to(&mut out);
-    guard.done = true;
-    Ok(Some(out))
+    Ok(js_sys::Uint8Array::new(&buffer))
 }
 
 /// The address of a file or its thumbnail on the homeserver.
@@ -2571,20 +2685,23 @@ async fn get_with_cache_hint(
     get_within(client, source, thumbnail, limit, size_hint, cache, IDLE).await
 }
 
-/// [`get_with_cache_hint`], given up after `idle` without progress.
-async fn get_within(
+/// The `mxc://` address of `source`.
+fn address(source: &MediaSource) -> &MxcUri {
+    match source {
+        MediaSource::Plain(uri) => uri,
+        MediaSource::Encrypted(file) => &file.url,
+    }
+}
+
+/// What the SDK's store has of `source` (of at most `limit` bytes), if anything, and the
+/// name it is kept there by. Refused where it is not to be asked for on the server either.
+async fn from_store(
     client: &Client,
     source: &MediaSource,
     thumbnail: Option<Thumb>,
     limit: u64,
-    size_hint: Option<u64>,
-    cache: bool,
-    idle: Duration,
-) -> Result<Vec<u8>, Refused> {
-    let uri = match source {
-        MediaSource::Plain(uri) => uri,
-        MediaSource::Encrypted(file) => &file.url,
-    };
+) -> Result<(Option<Vec<u8>>, Option<MediaRequestParameters>), Refused> {
+    let uri = address(source);
     if is_verified_media_cache_uri(uri) {
         return Err(Refused::Failed);
     }
@@ -2625,7 +2742,7 @@ async fn get_within(
         return if bytes.len() as u64 > limit {
             Err(Refused::TooLarge(Some(bytes.len() as u64)))
         } else {
-            Ok(bytes)
+            Ok((Some(bytes), cache_request))
         };
     }
     if local {
@@ -2633,7 +2750,25 @@ async fn get_within(
         // requests for `send-queue.localhost`.
         return Err(Refused::Failed);
     }
+    Ok((None, cache_request))
+}
 
+/// [`get_with_cache_hint`], given up after `idle` without progress.
+async fn get_within(
+    client: &Client,
+    source: &MediaSource,
+    thumbnail: Option<Thumb>,
+    limit: u64,
+    size_hint: Option<u64>,
+    cache: bool,
+    idle: Duration,
+) -> Result<Vec<u8>, Refused> {
+    let (kept, cache_request) = from_store(client, source, thumbnail, limit).await?;
+    if let Some(bytes) = kept {
+        return Ok(bytes);
+    }
+
+    let uri = address(source);
     let url = media_url(client, uri, thumbnail, true)?;
     let bytes = match bounded_get_idle(client, url, true, limit, size_hint, idle).await? {
         Some(bytes) => bytes,
@@ -2662,6 +2797,80 @@ async fn get_within(
             .await;
     }
     Ok(bytes)
+}
+
+/// What [`get_outside`] got.
+enum Downloaded {
+    /// The SDK's store had it: a small file, or the echo of one being sent.
+    Kept(Vec<u8>),
+    /// It came from the server.
+    Checked(Checked),
+}
+
+impl Downloaded {
+    fn size(&self) -> u64 {
+        match self {
+            Self::Kept(bytes) => bytes.len() as u64,
+            Self::Checked(checked) => checked.size(),
+        }
+    }
+
+    /// Its first bytes: as many as [`get_outside`] was asked for, or all there are.
+    fn first(&self) -> &[u8] {
+        match self {
+            Self::Kept(bytes) => bytes,
+            Self::Checked(checked) => checked.first(),
+        }
+    }
+}
+
+impl From<Downloaded> for Content {
+    fn from(downloaded: Downloaded) -> Self {
+        match downloaded {
+            Downloaded::Kept(bytes) => Self::Bytes(bytes),
+            Downloaded::Checked(checked) => Self::Held(HeldDownload::new(checked)),
+        }
+    }
+}
+
+/// Fetches a file of at most `limit` bytes for the browser's downloads or its player, as
+/// [`get`] does, but not into the app's memory: it goes through it in pieces, which wait
+/// outside until all came and the check sum of an encrypted one fitted
+/// ([`pieces::pass`]). What the SDK's store has is taken from there; nothing is added to
+/// it. Given up after `idle` without progress. `first`: how many of its first bytes the
+/// caller goes by.
+async fn get_outside(
+    client: &Client,
+    source: &MediaSource,
+    limit: u64,
+    idle: Duration,
+    first: usize,
+) -> Result<Downloaded, Refused> {
+    if let (Some(bytes), _) = from_store(client, source, None, limit).await? {
+        return Ok(Downloaded::Kept(bytes));
+    }
+    let uri = address(source);
+    let url = media_url(client, uri, None, true)?;
+    let answer = match open_get(client, url, true, limit, idle).await? {
+        Some(answer) => answer,
+        None => {
+            let url = media_url(client, uri, None, false)?;
+            open_get(client, url, false, limit, idle)
+                .await?
+                .ok_or(Refused::Failed)?
+        }
+    };
+    #[cfg(target_family = "wasm")]
+    let (incoming, outside) = (pieces::Answered::new(answer), pieces::Blobs::new());
+    #[cfg(not(target_family = "wasm"))]
+    let (incoming, outside) = (answer, pieces::Memory::default());
+    let key = match source {
+        MediaSource::Plain(_) => None,
+        MediaSource::Encrypted(file) => Some(MediaEncryptionInfo::from((**file).clone())),
+    };
+    pieces::pass(incoming, outside, key, limit, idle, first)
+        .await
+        .map(Downloaded::Checked)
 }
 
 /// The file of an encrypted message, for the agent channel: at most `limit` bytes,
@@ -2729,71 +2938,56 @@ impl Read for InPlaceRead {
     }
 }
 
-/// Chunked in-place AES-256-CTR attachment decryptor shared across native
-/// (`spawn_blocking`) and `wasm32` (yielding between slices) so peak memory stays at
-/// `1× file` and SHA-256 verification always completes before plaintext is returned.
-struct DecryptState<'a> {
+/// Decrypts an attachment where it lies, one piece after another ([`Self::decrypt`]), and
+/// checks the SHA-256 digest of all of them at the end ([`Self::check`]). A piece is
+/// plaintext before that: whoever has it keeps it to themselves until the check fitted.
+struct InPlace<'a> {
     reader: AttachmentDecryptor<'a, InPlaceRead>,
     eof: Arc<AtomicBool>,
-    data: Vec<u8>,
-    written: usize,
 }
 
-impl<'a> DecryptState<'a> {
-    fn new(
-        source: &'a mut InPlaceRead,
-        eof: Arc<AtomicBool>,
-        ciphertext: Vec<u8>,
-        info: MediaEncryptionInfo,
-    ) -> Result<Self, Refused> {
-        let reader = match AttachmentDecryptor::new(source, info) {
-            Ok(reader) => reader,
+impl<'a> InPlace<'a> {
+    fn new(source: &'a mut InPlaceRead, info: MediaEncryptionInfo) -> Result<Self, Refused> {
+        let eof = Arc::clone(&source.eof);
+        match AttachmentDecryptor::new(source, info) {
+            Ok(reader) => Ok(Self { reader, eof }),
             Err(_) => {
                 tracing::debug!("could not decrypt media");
-                return Err(Refused::Failed);
-            }
-        };
-        Ok(Self {
-            reader,
-            eof,
-            data: ciphertext,
-            written: 0,
-        })
-    }
-
-    /// Decrypts the next [`DECRYPT_CHUNK`] slice in place; returns `Ok(true)` if more
-    /// chunks remain, or `Ok(false)` once EOF has been probed and SHA-256 verified.
-    fn step(&mut self) -> Result<bool, Refused> {
-        let total = self.data.len();
-        if self.written < total {
-            let end = self.written.saturating_add(DECRYPT_CHUNK).min(total);
-            let mut chunk_done = self.written;
-            while chunk_done < end {
-                match self.reader.read(&mut self.data[chunk_done..end]) {
-                    Ok(0) => {
-                        tracing::debug!("unexpected EOF while decrypting media");
-                        return Err(Refused::Failed);
-                    }
-                    Ok(n) => chunk_done += n,
-                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => {
-                        tracing::debug!("could not decrypt media");
-                        return Err(Refused::Failed);
-                    }
-                }
-            }
-            self.written = chunk_done;
-            if self.written < total {
-                return Ok(true);
+                Err(Refused::Failed)
             }
         }
-        // Probe EOF so `AttachmentDecryptor` runs its final SHA-256 verification before
-        // `finish` ever returns the decrypted bytes.
+    }
+
+    /// Decrypts the next piece. (An empty one never reaches the reader, which would take
+    /// it for the end.)
+    fn decrypt(&mut self, piece: &mut [u8]) -> Result<(), Refused> {
+        let mut done = 0;
+        while done < piece.len() {
+            match self.reader.read(&mut piece[done..]) {
+                Ok(0) => {
+                    tracing::debug!("unexpected EOF while decrypting media");
+                    return Err(Refused::Failed);
+                }
+                Ok(n) => done += n,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    tracing::debug!("could not decrypt media");
+                    return Err(Refused::Failed);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Asks the reader for more once all pieces went through it: at the end
+    /// `AttachmentDecryptor` checks the digest, and answers with an error if it does not
+    /// fit.
+    fn check(&mut self) -> Result<(), Refused> {
         self.eof.store(true, Ordering::Relaxed);
         let mut probe = [0u8; 1];
         loop {
             match self.reader.read(&mut probe) {
-                Ok(0) => return Ok(false),
+                Ok(0) => return Ok(()),
                 Ok(_) => {
                     tracing::debug!("decrypted media exceeded ciphertext length");
                     return Err(Refused::Failed);
@@ -2805,6 +2999,46 @@ impl<'a> DecryptState<'a> {
                 }
             }
         }
+    }
+}
+
+/// Chunked in-place AES-256-CTR attachment decryptor shared across native
+/// (`spawn_blocking`) and `wasm32` (yielding between slices) so peak memory stays at
+/// `1× file` and SHA-256 verification always completes before plaintext is returned.
+struct DecryptState<'a> {
+    decryptor: InPlace<'a>,
+    data: Vec<u8>,
+    written: usize,
+}
+
+impl<'a> DecryptState<'a> {
+    fn new(
+        source: &'a mut InPlaceRead,
+        ciphertext: Vec<u8>,
+        info: MediaEncryptionInfo,
+    ) -> Result<Self, Refused> {
+        Ok(Self {
+            decryptor: InPlace::new(source, info)?,
+            data: ciphertext,
+            written: 0,
+        })
+    }
+
+    /// Decrypts the next [`DECRYPT_CHUNK`] slice in place; returns `Ok(true)` if more
+    /// chunks remain, or `Ok(false)` once EOF has been probed and SHA-256 verified.
+    fn step(&mut self) -> Result<bool, Refused> {
+        let total = self.data.len();
+        if self.written < total {
+            let end = self.written.saturating_add(DECRYPT_CHUNK).min(total);
+            self.decryptor.decrypt(&mut self.data[self.written..end])?;
+            self.written = end;
+            if self.written < total {
+                return Ok(true);
+            }
+        }
+        // Before `finish` ever returns the decrypted bytes.
+        self.decryptor.check()?;
+        Ok(false)
     }
 
     fn finish(self) -> Vec<u8> {
@@ -2858,11 +3092,10 @@ fn decrypt_to_writer<R: Read, W: std::io::Write>(
 #[cfg(not(target_family = "wasm"))]
 async fn decrypt_media(ciphertext: Vec<u8>, info: MediaEncryptionInfo) -> Result<Vec<u8>, Refused> {
     tokio::task::spawn_blocking(move || {
-        let eof = Arc::new(AtomicBool::new(false));
         let mut source = InPlaceRead {
-            eof: Arc::clone(&eof),
+            eof: Arc::new(AtomicBool::new(false)),
         };
-        let mut state = DecryptState::new(&mut source, eof, ciphertext, info)?;
+        let mut state = DecryptState::new(&mut source, ciphertext, info)?;
         while state.step()? {}
         Ok(state.finish())
     })
@@ -2876,11 +3109,10 @@ async fn decrypt_media(ciphertext: Vec<u8>, info: MediaEncryptionInfo) -> Result
 /// without allocating a second full-file buffer.
 #[cfg(target_family = "wasm")]
 async fn decrypt_media(ciphertext: Vec<u8>, info: MediaEncryptionInfo) -> Result<Vec<u8>, Refused> {
-    let eof = Arc::new(AtomicBool::new(false));
     let mut source = InPlaceRead {
-        eof: Arc::clone(&eof),
+        eof: Arc::new(AtomicBool::new(false)),
     };
-    let mut state = DecryptState::new(&mut source, eof, ciphertext, info)?;
+    let mut state = DecryptState::new(&mut source, ciphertext, info)?;
     while state.step()? {
         rt::yield_turn().await;
     }
@@ -3294,6 +3526,12 @@ mod tests {
                         let extra = format!("Content-Length: {}\r\n", body.len());
                         let _ = socket.write_all(head("200 OK", &extra).as_bytes()).await;
                         let _ = socket.write_all(&body).await;
+                    } else if path.ends_with("/old") && path.contains("/media/v3/") {
+                        // Only at the address of a server without authenticated media.
+                        let _ = socket
+                            .write_all(head("200 OK", "Content-Length: 3\r\n").as_bytes())
+                            .await;
+                        let _ = socket.write_all(b"old").await;
                     } else if path.ends_with("/drip") {
                         let extra = "Content-Length: 40960\r\n";
                         let _ = socket.write_all(head("200 OK", extra).as_bytes()).await;
@@ -3427,6 +3665,239 @@ mod tests {
         assert_eq!(trickled, Err(Refused::Failed));
         let took = began.elapsed();
         assert!(took < Duration::from_millis(1500), "{took:?}");
+    }
+
+    /// The browser's downloads and its player get a file as every other download does:
+    /// from the server's new address or the old one, never more than the limit, whatever
+    /// the server says, and given up when it stalls. It lies outside the app's memory.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_for_the_browser_comes_from_the_server_with_its_limits() {
+        use std::sync::atomic::AtomicU64;
+
+        const LIMIT: u64 = 1024 * 1024;
+        let sent = Arc::new(AtomicU64::new(0));
+        let client = serve(sent.clone()).await;
+        let get = async |name: &str, limit: u64| {
+            let source = MediaSource::Plain(format!("mxc://example.org/{name}").into());
+            get_outside(&client, &source, limit, Duration::from_millis(400), 64)
+                .await
+                .map(Content::from)
+        };
+
+        let small = get("small", 5).await.unwrap();
+        assert!(matches!(small, Content::Held(_)));
+        assert_eq!(small.to_vec(), b"hello");
+        assert_eq!(get("small", 4).await, Err(Refused::TooLarge(Some(5))));
+        // A server that knows the old address only.
+        assert_eq!(get("old", LIMIT).await.unwrap().to_vec(), b"old");
+        assert_eq!(get("neither", LIMIT).await, Err(Refused::Failed));
+
+        assert_eq!(
+            get("declared", LIMIT).await,
+            Err(Refused::TooLarge(Some(999_999_999)))
+        );
+        assert_eq!(get("endless", LIMIT).await, Err(Refused::TooLarge(None)));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let sent = sent.load(Ordering::SeqCst);
+        assert!((LIMIT..32 * LIMIT).contains(&sent), "{sent}");
+
+        // Nothing, or a byte now and then.
+        assert_eq!(get("stall", LIMIT).await, Err(Refused::Failed));
+        assert_eq!(get("trickle", LIMIT).await, Err(Refused::Failed));
+    }
+
+    /// An encrypted file is saved and played only with its check sum, and says what it
+    /// says today when that does not fit.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tampered_file_is_neither_saved_nor_played_in_the_browser() {
+        use matrix_sdk::ruma::events::room::EncryptedFile;
+        use matrix_sdk_base::crypto::AttachmentEncryptor;
+
+        let plain: Vec<u8> = (0..DECRYPT_CHUNK + 500).map(|n| (n % 251) as u8).collect();
+        let mut input = std::io::Cursor::new(plain.clone());
+        let mut encryptor = AttachmentEncryptor::new(&mut input);
+        let mut secret = Vec::new();
+        encryptor.read_to_end(&mut secret).unwrap();
+        let keys = encryptor.finish();
+        let size = secret.len() as u64;
+        let client = serve_with(Arc::default(), secret).await;
+        let (tx, mut rx) = crate::matrix::matrix_event_channel();
+        let media = Media::new(client, tx);
+        let file = |name: &str| Attachment {
+            key: name.to_owned(),
+            name: "clip.mp4".to_owned(),
+            kind: crate::model::MediaKind::Video,
+            source: Box::new(MediaSource::Encrypted(Box::new(EncryptedFile::new(
+                format!("mxc://example.org/{name}").into(),
+                keys.encryption_info.clone(),
+                keys.hashes.clone(),
+            )))),
+            size: Some(size),
+            mime: Some("video/mp4".to_owned()),
+            audio: None,
+            gif_loop: false,
+        };
+        let mut next = async || {
+            tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        };
+
+        for (name, comes) in [("secret", true), ("tampered", false)] {
+            media.save(file(name), SaveTo::Download, false, None);
+            let MatrixEvent::FileSaved { result, .. } = next().await else {
+                panic!("not the answer to a save");
+            };
+            media.fetch_video(7, file(name), files::LARGE_FILE);
+            let MatrixEvent::VideoFetched { result: video, .. } = next().await else {
+                panic!("not the answer to a video");
+            };
+            if comes {
+                let Ok(Saved::Bytes { data, .. }) = result else {
+                    panic!("expected Saved::Bytes, got {result:?}");
+                };
+                assert!(matches!(data, Content::Held(_)));
+                assert!(data.to_vec() == plain);
+                assert!(video.unwrap().to_vec() == plain);
+            } else {
+                assert_eq!(result, Err("the download failed".to_owned()));
+                assert_eq!(video, Err(crate::video::FetchError::Failed));
+            }
+        }
+    }
+
+    /// What the SDK's store has (the echo of a file being sent, a small file) is handed
+    /// out as its bytes; the server is not asked.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_from_the_store_is_handed_out_as_its_bytes() {
+        let client = serve(Arc::default()).await;
+        for address in [
+            "mxc://send-queue.localhost/echo",
+            // The server does not know it.
+            "mxc://example.org/kept",
+        ] {
+            let source = MediaSource::Plain(address.into());
+            let request = MediaRequestParameters {
+                source: source.clone(),
+                format: MediaFormat::File,
+            };
+            let get = async |limit: u64| {
+                get_outside(&client, &source, limit, IDLE, 64)
+                    .await
+                    .map(Content::from)
+            };
+            assert_eq!(get(100).await, Err(Refused::Failed), "{address}");
+            client
+                .media_store()
+                .lock()
+                .await
+                .unwrap()
+                .add_media_content(&request, b"kept".to_vec(), IgnoreMediaRetentionPolicy::Yes)
+                .await
+                .unwrap();
+            assert_eq!(get(100).await, Ok(Content::Bytes(b"kept".to_vec())));
+            assert_eq!(get(3).await, Err(Refused::TooLarge(Some(4))), "{address}");
+        }
+    }
+
+    /// A download is of the page's own origin, so its type goes by the app's rules and not
+    /// by the sender's word, however it came: a page or a drawing with a script in it is
+    /// bytes to save.
+    #[test]
+    fn a_file_that_says_it_is_a_page_gets_no_type_a_browser_would_run() {
+        let page = b"<html><script>alert(1)</script></html>".to_vec();
+        let drawing = b"<svg xmlns='http://www.w3.org/2000/svg' onload='alert(1)'/>".to_vec();
+        // JPEG magic and nothing behind it.
+        let no_photo = [&[0xff, 0xd8, 0xff][..], &page].concat();
+        for says in [
+            "text/html",
+            "image/svg+xml",
+            "application/xhtml+xml",
+            "audio/html",
+            "TEXT/HTML; charset=utf-8",
+        ] {
+            for (name, bytes) in [
+                ("invoice.html", &page),
+                ("invoice.htm", &page),
+                ("drawing.svg", &drawing),
+                ("photo", &no_photo),
+                ("photo.html", &no_photo),
+                // By these names nothing is known: they read as text, and are called that,
+                // or bytes if the sender calls them a sound of that kind.
+                ("invoice", &page),
+                ("invoice.xhtml", &page),
+            ] {
+                let as_text = matches!(name, "invoice" | "invoice.xhtml") && says != "audio/html";
+                let expected = if as_text {
+                    "text/plain"
+                } else {
+                    "application/octet-stream"
+                };
+                for downloaded in [
+                    Downloaded::Kept(bytes.clone()),
+                    Downloaded::Checked(Checked::of(bytes)),
+                ] {
+                    let Ok(Saved::Bytes { mime, .. }) =
+                        to_download(name, Some(says), downloaded, files::LARGE_FILE)
+                    else {
+                        panic!("not a download");
+                    };
+                    assert_eq!(mime, expected, "{name} says {says}");
+                }
+            }
+        }
+    }
+
+    /// A photo's header can lie behind hundreds of kilobytes of what the camera wrote, and
+    /// what looks like text at first can be anything: the type of a file that came in
+    /// pieces is the one its bytes give.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_type_of_a_download_goes_by_more_than_its_first_bytes() {
+        let mut photo = Vec::new();
+        images::demo_picture(8, 8)
+            .write_to(
+                &mut std::io::Cursor::new(&mut photo),
+                image::ImageFormat::Jpeg,
+            )
+            .unwrap();
+        // Behind the start of the image: segments of 60 kB for the app that made it.
+        let mut segment = vec![0xff, 0xef, 0xea, 0x60];
+        segment.resize(2 + 60_000, b'x');
+        let padding = segment.repeat(5);
+        photo.splice(2..2, padding);
+        let mut binary = vec![b'a'; 5000];
+        binary.push(0);
+
+        for (bytes, expected) in [(photo, "image/jpeg"), (binary, "application/octet-stream")] {
+            assert_eq!(crate::upload::download_mime("IMG", &bytes, None), expected);
+            let client = serve_with(Arc::default(), bytes.clone()).await;
+            let (tx, mut rx) = crate::matrix::matrix_event_channel();
+            let media = Media::new(client, tx);
+            let file = Attachment {
+                key: "file".to_owned(),
+                name: "IMG".to_owned(),
+                kind: crate::model::MediaKind::File,
+                source: Box::new(MediaSource::Plain("mxc://example.org/secret".into())),
+                size: None,
+                mime: Some("text/html".to_owned()),
+                audio: None,
+                gif_loop: false,
+            };
+            media.save(file, SaveTo::Download, false, None);
+            let event = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                .await
+                .unwrap();
+            let Some(MatrixEvent::FileSaved {
+                result: Ok(Saved::Bytes { mime, data, .. }),
+                ..
+            }) = event
+            else {
+                panic!("not a download");
+            };
+            assert_eq!(mime, expected);
+            assert!(data.to_vec() == bytes);
+        }
     }
 
     /// The time the writer takes (a slow disk) is not the network's idling: a download
@@ -7102,22 +7573,25 @@ mod tests {
     }
 
     #[test]
-    fn downloaded_bytes_cleans_name_picks_mime_and_enforces_limit() {
+    fn a_download_gets_a_clean_name_a_safe_type_and_keeps_the_limit() {
         let mut png = Vec::new();
         images::demo_picture(8, 8)
             .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
             .unwrap();
         let limit = files::LARGE_FILE;
+        let kept = |name: &str, hint: Option<&str>, bytes: Vec<u8>, limit: u64| {
+            to_download(name, hint, Downloaded::Kept(bytes), limit)
+        };
         let Saved::Bytes { name, mime, data } =
-            downloaded_bytes("../../.hidden/photo", None, png.clone(), limit).expect("under limit")
+            kept("../../.hidden/photo", None, png.clone(), limit).expect("under limit")
         else {
             panic!("expected Saved::Bytes");
         };
         assert_eq!(name, "photo");
         assert_eq!(mime, "image/png");
-        assert_eq!(data, png);
+        assert_eq!(data.to_vec(), png);
 
-        let Saved::Bytes { name, mime, data } = downloaded_bytes(
+        let Saved::Bytes { name, mime, data } = kept(
             "../dir/voice\x1b[31m",
             Some("audio/ogg"),
             vec![0, 1, 2, 3],
@@ -7128,7 +7602,7 @@ mod tests {
         };
         assert_eq!(name, "voice[31m");
         assert_eq!(mime, "audio/ogg");
-        assert_eq!(data, [0, 1, 2, 3]);
+        assert_eq!(data.to_vec(), [0, 1, 2, 3]);
 
         // Active document types are downgraded to application/octet-stream so a download
         // Blob never holds scriptable HTML/SVG/XML in our origin (M1).
@@ -7141,7 +7615,7 @@ mod tests {
             ("x.xml", b"<?xml version=\"1.0\"?><root/>".as_slice()),
         ] {
             let Saved::Bytes { mime, .. } =
-                downloaded_bytes(raw, None, body.to_vec(), limit).expect("under limit")
+                kept(raw, None, body.to_vec(), limit).expect("under limit")
             else {
                 panic!("expected Saved::Bytes");
             };
@@ -7149,29 +7623,26 @@ mod tests {
         }
         // A non-audio or wildcard hint from the sender is ignored (M1).
         let Saved::Bytes { mime, .. } =
-            downloaded_bytes("voice", Some("text/html"), vec![0, 1, 2, 3], limit)
-                .expect("under limit")
+            kept("voice", Some("text/html"), vec![0, 1, 2, 3], limit).expect("under limit")
         else {
             panic!("expected Saved::Bytes");
         };
         assert_eq!(mime, "application/octet-stream");
         let Saved::Bytes { mime, .. } =
-            downloaded_bytes("voice", Some("audio/*"), vec![0, 1, 2, 3], limit)
-                .expect("under limit")
+            kept("voice", Some("audio/*"), vec![0, 1, 2, 3], limit).expect("under limit")
         else {
             panic!("expected Saved::Bytes");
         };
         assert_eq!(mime, "application/octet-stream");
         // A type that is neither audio nor active: only the audio check keeps it out.
         let Saved::Bytes { mime, .. } =
-            downloaded_bytes("voice", Some("application/pdf"), vec![0, 1, 2, 3], limit)
-                .expect("under limit")
+            kept("voice", Some("application/pdf"), vec![0, 1, 2, 3], limit).expect("under limit")
         else {
             panic!("expected Saved::Bytes");
         };
         assert_eq!(mime, "application/octet-stream");
         // An audio type is taken whatever its case, spaces and parameters.
-        let Saved::Bytes { mime, .. } = downloaded_bytes(
+        let Saved::Bytes { mime, .. } = kept(
             "voice",
             Some(" AUDIO/OGG; codecs=opus "),
             vec![0, 1, 2, 3],
@@ -7188,14 +7659,14 @@ mod tests {
             ("bmw.txt", b"BMW service log\n".as_slice()),
         ] {
             let Saved::Bytes { mime, .. } =
-                downloaded_bytes(raw, None, body.to_vec(), limit).expect("under limit")
+                kept(raw, None, body.to_vec(), limit).expect("under limit")
             else {
                 panic!("expected Saved::Bytes");
             };
             assert_eq!(mime, "text/plain", "{raw}");
         }
 
-        let err = downloaded_bytes(
+        let err = kept(
             "../secret/huge.bin",
             None,
             vec![0u8; files::LARGE_FILE as usize + 1],
@@ -7207,7 +7678,7 @@ mod tests {
 
         // Higher desktop limit accepts a payload larger than the phone cap.
         assert!(
-            downloaded_bytes(
+            kept(
                 "clip.bin",
                 None,
                 vec![0u8; files::LARGE_FILE as usize + 1],
@@ -7216,8 +7687,8 @@ mod tests {
             .is_ok()
         );
         // Custom smaller limit enforces the caller's cap and names it in the error.
-        let custom_err = downloaded_bytes("clip.bin", None, vec![0u8; 2_000_001], 2_000_000)
-            .expect_err("over caller limit");
+        let custom_err =
+            kept("clip.bin", None, vec![0u8; 2_000_001], 2_000_000).expect_err("over caller limit");
         assert!(custom_err.contains("2.0 MB"), "{custom_err}");
     }
 
@@ -7337,7 +7808,7 @@ mod tests {
         };
         assert_eq!(name, expected_name);
         assert_eq!(mime, "text/plain");
-        assert_eq!(data, payload);
+        assert_eq!(data.to_vec(), payload);
 
         // Nothing named after the attachment was written under `root`.
         fn contains_name(dir: &std::path::Path, needle: &str) -> bool {
@@ -7509,7 +7980,7 @@ mod tests {
             };
             assert_eq!(name, file_name);
             assert_eq!(mime, "image/png");
-            assert_eq!(data, png);
+            assert_eq!(data.to_vec(), png);
 
             // 2. SaveTo::Dir -> Saved::Path with exact original bytes on disk.
             alice.handle.send(MatrixCmd::SaveFile {

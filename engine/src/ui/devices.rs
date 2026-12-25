@@ -622,11 +622,11 @@ pub fn draw_keys(frame: &mut Frame, app: &mut App, area: Rect, state: &mut KeysP
                 Tone::Warn => (format!("! {text}"), Role::Error),
                 Tone::Plain => (format!("  {text}"), Role::Text),
             };
-            let mut body: Vec<(String, Role)> =
-                backup_lines(security, &app.devices.backup, app.devices.upload)
-                    .into_iter()
-                    .map(toned)
-                    .collect();
+            let mut backup = backup_lines(security, &app.devices.backup, app.devices.upload);
+            if app.devices.key_unsaved {
+                crate::devices::unsaved_key(&mut backup);
+            }
+            let mut body: Vec<(String, Role)> = backup.into_iter().map(toned).collect();
             let caught = catch_lines(security, app.devices.catching, false);
             // What is wrong with it comes first: on a phone the end of the words is cut.
             let wrong = caught.iter().any(|(tone, _)| *tone == Tone::Warn);
@@ -899,6 +899,15 @@ fn draw_set_up(frame: &mut Frame, app: &mut App, area: Rect, form: &mut SetUpFor
                 "The new key is shown once. Save it before you close it.",
                 Role::Muted,
             );
+        }
+        SetUpStep::Sure => {
+            text(
+                "The recovery key you have now stops working as soon as the new one is made, \
+                 also where you wrote it down or saved it.",
+                Role::Text,
+            );
+            text("", Role::Text);
+            text("Make a new one only if you can save it now.", Role::Muted);
         }
         SetUpStep::Ask => {
             if form.from_hint {

@@ -145,8 +145,8 @@ mod watch;
 pub mod engine {
     pub use crate::app::{
         App, BrowserEmojiEntry, BrowserEmojiSection, BrowserEmojiState, BrowserQuickReact,
-        CursorHint, EnterHint, FilePlace, LineKind, OsRequest, ReadyNotices, SecretKind, TextFocus,
-        TextKind, UpdateBanner,
+        CursorHint, EnterHint, FilePlace, LineKind, OsRequest, ReadyNotices, ReloadLoses,
+        SecretKind, TextFocus, TextKind, UpdateBanner,
     };
     pub use crate::emoji::{EmojiCategory, SkinTone};
     // The browser's page plays sounds itself: what it is asked (`OsRequest::PlayAudio`,
@@ -202,6 +202,11 @@ pub mod engine {
         BIG_FILE, BROWSER_SEND_LIMIT, BrowserThumbnail, LARGE_FILE, Picked, PickedFile, Source,
         VideoMeta, browser_download_limit,
     };
+    // What `OsRequest::Download` and `OsRequest::PlayVideo` bring: bytes, or a file that a
+    // `Blob` of the page holds, which it lets go of when a login ends or the page stops.
+    #[cfg(target_family = "wasm")]
+    pub use crate::files::let_go_of_held_downloads;
+    pub use crate::files::{Content, HeldDownload};
     #[cfg(feature = "bench-pictures")]
     pub use crate::images::bench as bench_pictures;
     pub use crate::images::{
@@ -226,7 +231,7 @@ pub mod engine {
     #[cfg(target_family = "wasm")]
     pub use crate::matrix::{
         abandon_browser_on_panic, browser_login_offered, hand_over_oauth_answer, has_active_worker,
-        is_oauth_answer, set_browser_write_fenced,
+        is_browser_write_fenced, is_oauth_answer, set_browser_write_fenced,
     };
     pub use crate::notify::{
         DueReminder, NotificationFailure, NotificationPermission, NotifyIcon, NotifyMode,

@@ -300,10 +300,23 @@ LOGGED_OUT_ELSEWHERE_MSG = (
     "matrix-rat was logged out in another tab or window; this page stopped. "
     "Reload to use it here."
 )
+# `RELOAD_TO_CONTINUE` in `web/src/page.rs`: said by a page that was refused a write while it was
+# frozen, and that does not load again by itself any more.
+RELOAD_TO_CONTINUE_MSG = (
+    "The browser put this page to sleep in the middle of its work. Reload to continue."
+)
 # In `sessionStorage` (this tab's own) from that reload to the start it leads to.
 LOGGED_OUT_ELSEWHERE_STORAGE_KEY = "mr.logged_out_elsewhere"
 # The open room's ID, this tab's own too (`OPEN_ROOM_KEY` in `web/src/shell.rs`).
 OPEN_ROOM_STORAGE_KEY = "mr.open_room"
+# In `sessionStorage` too: when this tab loaded itself again after a write refused by the gate
+# (seconds, as `mr.crash_loop`), so that it does not do so again and again.
+LOAD_AGAIN_STORAGE_KEY = "mr.load_again"
+LOAD_AGAIN_WINDOW_SECS = 30
+LOAD_AGAIN_MAX = 2
+# In `localStorage`: which tab has the session, where the browser has no Web Locks
+# (`PEER_STORAGE_OWNER` in `web/src/tab_lock.rs`).
+PEER_OWNER_STORAGE_KEY = "mr.tab_owner"
 CRASH_NOTE_STORAGE_KEY = "mr.crash_note"
 CRASH_LOOP_STORAGE_KEY = "mr.crash_loop"
 RESET_EVENT_CACHE_STORAGE_KEY = "mr.reset_event_cache"
@@ -347,7 +360,127 @@ CRASH_STOPPED_MESSAGES = (
     LOADER_OLD_BROWSER_MSG,
     LOADER_GENERIC_ERROR_MSG,
     LOGGED_OUT_ELSEWHERE_MSG,
+    RELOAD_TO_CONTINUE_MSG,
 )
+
+# The gate before this page's writes to its databases, in the loader ahead of the overlay
+# scaffold, which shuts it before it lets go of the locks. The browser freezes a page wherever
+# it is, and lets it run on after another tab has taken the session over: what the SDK was
+# about to store is then older than what the other tab stored since. `web/src/lock.rs` shuts
+# the gate as the page freezes, and opens it once the session is known to be this page's still.
+#
+# - It never waits and never queues: a write, and an `open` or `deleteDatabase`, gets an
+#   `AbortError` at once. Reading stays free.
+# - Writes under way are undone as it shuts. One the browser is finishing already cannot be:
+#   it is stored whole, and what another tab reads waits for it. Nothing was refused then.
+# - After a refusal the SDK's memory is ahead of its stores: the gate does not open again
+#   (`reopen` says so), and the page loads again (`web/src/lock.rs`).
+# - The demo, a page that stopped before its start, and any other page of the origin never arm
+#   it: there the browser's own functions stay as they are.
+DB_GATE_JS = """const dbGate = (() => {
+  // The writes under way, and the upgrades of a database being opened.
+  const begun = new Set();
+  let armed = false;
+  let isShut = false;
+  let forGood = false;
+  let wasRefused = false;
+
+  const onEnd = (ev) => {
+    begun.delete(ev.target);
+  };
+
+  const follow = (tx) => {
+    begun.add(tx);
+    tx.addEventListener("complete", onEnd);
+    tx.addEventListener("abort", onEnd);
+  };
+
+  const undo = (tx) => {
+    try {
+      tx.abort();
+      wasRefused = true;
+    } catch (_) {
+      // Being finished already: it is stored, and nothing was refused.
+    }
+  };
+
+  const refuse = () => {
+    wasRefused = true;
+    throw new DOMException("this page may not write now", "AbortError");
+  };
+
+  const arm = () => {
+    if (armed || typeof IDBDatabase === "undefined" || typeof IDBFactory === "undefined") return;
+    armed = true;
+    isShut = forGood;
+    const { transaction } = IDBDatabase.prototype;
+    const { open, deleteDatabase } = IDBFactory.prototype;
+    IDBDatabase.prototype.transaction = function (...args) {
+      if (args[1] === undefined || args[1] === "readonly") {
+        return Reflect.apply(transaction, this, args);
+      }
+      if (isShut) refuse();
+      const tx = Reflect.apply(transaction, this, args);
+      follow(tx);
+      return tx;
+    };
+    IDBFactory.prototype.open = function (...args) {
+      if (isShut) refuse();
+      const request = Reflect.apply(open, this, args);
+      // The first listener, ahead of the caller's: it may have been asked for before the gate
+      // shut, and an upgrade writes.
+      request.addEventListener("upgradeneeded", (ev) => {
+        const upgrade = request.transaction;
+        if (!isShut) {
+          if (upgrade) follow(upgrade);
+          return;
+        }
+        ev.stopImmediatePropagation();
+        if (upgrade) undo(upgrade);
+      });
+      return request;
+    };
+    IDBFactory.prototype.deleteDatabase = function (...args) {
+      if (isShut) refuse();
+      return Reflect.apply(deleteDatabase, this, args);
+    };
+  };
+
+  // For new writes only: those under way may finish.
+  const shutForNew = () => {
+    if (armed) isShut = true;
+  };
+
+  const shut = () => {
+    if (!armed) return;
+    isShut = true;
+    for (const tx of Array.from(begun)) {
+      begun.delete(tx);
+      undo(tx);
+    }
+  };
+
+  const shutForGood = () => {
+    forGood = true;
+    shut();
+  };
+
+  // Whether it is open now: not after a refusal, and not once it was shut for good.
+  const reopen = () => {
+    if (!armed) return true;
+    if (forGood || wasRefused) return false;
+    isShut = false;
+    return true;
+  };
+
+  // Whether the frozen page was refused something. What a page is refused that has ended
+  // (`shutForGood`) is of no account.
+  const refused = () => isShut && wasRefused && !forGood;
+
+  return Object.freeze({ arm, shutForNew, shut, shutForGood, reopen, refused });
+})();
+window.__mrDbGate = dbGate;
+"""
 
 # Pure-JS crash-note overlay scaffold & fatal trap guard embedded in the external SHA-384
 # SRI loader so Copy/Clear, Reload, SW activation, Web Lock release, and media/secret
@@ -366,7 +499,7 @@ CRASH_STOPPED_MESSAGES = (
 #   `#overlay-draft-text` for the user to copy by hand.
 # - First crash note of a run wins symmetrically (`runNoteLocked` + `#overlay[data-crash-recorded="1"]`),
 #   while safe `teardown()` ALWAYS runs BEFORE that early return on every trap or panic.
-CRASH_OVERLAY_SCAFFOLD_JS = f"""const CRASH_NOTE_KEY = {json.dumps(CRASH_NOTE_STORAGE_KEY)};
+CRASH_OVERLAY_SCAFFOLD_JS = f"""{DB_GATE_JS}const CRASH_NOTE_KEY = {json.dumps(CRASH_NOTE_STORAGE_KEY)};
 const CRASH_LOOP_KEY = {json.dumps(CRASH_LOOP_STORAGE_KEY)};
 const RESET_EVENT_CACHE_KEY = {json.dumps(RESET_EVENT_CACHE_STORAGE_KEY)};
 const CRASH_LOOP_WINDOW_SECS = {CRASH_LOOP_WINDOW_SECS};
@@ -378,8 +511,13 @@ const LOADER_STOPPED_MSG = {json.dumps(LOADER_STOPPED_MSG)};
 const LOADER_OLD_BROWSER_MSG = {json.dumps(LOADER_OLD_BROWSER_MSG)};
 const LOADER_GENERIC_ERROR_MSG = {json.dumps(LOADER_GENERIC_ERROR_MSG)};
 const LOGGED_OUT_ELSEWHERE_MSG = {json.dumps(LOGGED_OUT_ELSEWHERE_MSG)};
+const RELOAD_TO_CONTINUE_MSG = {json.dumps(RELOAD_TO_CONTINUE_MSG)};
 const LOGGED_OUT_ELSEWHERE_KEY = {json.dumps(LOGGED_OUT_ELSEWHERE_STORAGE_KEY)};
 const OPEN_ROOM_KEY = {json.dumps(OPEN_ROOM_STORAGE_KEY)};
+const LOAD_AGAIN_KEY = {json.dumps(LOAD_AGAIN_STORAGE_KEY)};
+const PEER_OWNER_KEY = {json.dumps(PEER_OWNER_STORAGE_KEY)};
+const LOAD_AGAIN_WINDOW_SECS = {LOAD_AGAIN_WINDOW_SECS};
+const LOAD_AGAIN_MAX = {LOAD_AGAIN_MAX};
 const DRAFT_COPY_LABEL = {json.dumps(DRAFT_COPY_LABEL)};
 const DRAFT_COPY_DONE = {json.dumps(DRAFT_COPY_DONE)};
 const DRAFT_COPY_FAILED = {json.dumps(DRAFT_COPY_FAILED)};
@@ -453,6 +591,20 @@ const crashOverlay = (() => {{
   }};
   const unregisterLock = (releaseFn) => {{
     lockReleases.delete(releaseFn);
+  }};
+  // Where the browser has no Web Locks, this tab has the session by an entry of its own in
+  // `mr.tab_owner` (web/src/lock.rs): `<16hex>:<ms>`. It goes like a lock, never before the
+  // gate is shut for good, also where the module is gone. An entry of another tab stays.
+  let peerTab = null;
+  const notePeerTab = (id) => {{
+    peerTab = typeof id === "string" && /^[0-9a-f]{{16}}$/.test(id) ? id : null;
+  }};
+  const dropPeerEntry = () => {{
+    if (peerTab === null) return;
+    try {{
+      const owner = localStorage.getItem(PEER_OWNER_KEY) || "";
+      if (owner.split(":")[0] === peerTab) localStorage.removeItem(PEER_OWNER_KEY);
+    }} catch (_) {{}}
   }};
   const registerMediaStream = (stream) => {{
     if (stream && typeof stream.getTracks === "function") mediaStreams.add(stream);
@@ -552,8 +704,9 @@ const crashOverlay = (() => {{
   // The login of this page ended in another tab: its record is gone, ended or another
   // login's. A page that stopped still has the chat, and an unsent draft, in its memory: it
   // loads again, which lets go of all of it, and says why (showLoggedOutElsewhere). The room
-  // it had open is forgotten, as in the tab that logs out. Looked at when another tab touches
-  // the record and when this page stops: either may come first.
+  // it had open is forgotten, as in the tab that logs out, and so are the times it loaded
+  // itself again (loadAgainWithin). Looked at when another tab touches the record and when
+  // this page stops: either may come first.
   const reloadIfLoginEnded = () => {{
     if (!stopped || !recordTouched || ownLogin === null) return;
     const saved = savedLogin();
@@ -561,6 +714,7 @@ const crashOverlay = (() => {{
     ownLogin = null;
     try {{
       sessionStorage.removeItem(OPEN_ROOM_KEY);
+      sessionStorage.removeItem(LOAD_AGAIN_KEY);
     }} catch (_) {{}}
     try {{
       sessionStorage.setItem(LOGGED_OUT_ELSEWHERE_KEY, "1");
@@ -575,6 +729,54 @@ const crashOverlay = (() => {{
     cleanStopped = true;
     emptyScreen();
     reloadIfLoginEnded();
+  }};
+
+  let loadAgainTimer = null;
+  const callOffLoadAgain = () => {{
+    if (loadAgainTimer !== null) clearTimeout(loadAgainTimer);
+    loadAgainTimer = null;
+  }};
+
+  // The locks go with the page, the entry in mr.tab_owner does not.
+  const loadAgainNow = () => {{
+    callOffLoadAgain();
+    dbGate.shutForGood();
+    dropPeerEntry();
+    try {{
+      location.reload();
+    }} catch (_) {{}}
+  }};
+
+  // Whether the page may load again by itself, as the module said last: nothing would be lost
+  // (Shell::reload_by_hand). Asked where a trap ended the module, which cannot tell any more.
+  // Before its first word there is nothing to lose.
+  let byItself = true;
+  const noteByItself = (may) => {{
+    byItself = may === true;
+  }};
+
+  // A page that was refused a write while it was frozen loads again by itself: after `ms` at
+  // the latest, whatever the module does until then, and without asking whether to leave.
+  // Not more than LOAD_AGAIN_MAX times within the window, and not where that cannot be
+  // counted: `false` then, and the page says "Reload to continue".
+  const loadAgainWithin = (ms) => {{
+    try {{
+      const now = Math.floor(Date.now() / 1000);
+      const raw = sessionStorage.getItem(LOAD_AGAIN_KEY) || "";
+      const times = raw.length <= 64 && /^[0-9]+(,[0-9]+)*$/.test(raw) ? raw.split(",").map(Number) : [];
+      const recent = times.filter((at) => at <= now && now - at < LOAD_AGAIN_WINDOW_SECS);
+      if (recent.length >= LOAD_AGAIN_MAX) return false;
+      const next = [...recent, now].join(",");
+      sessionStorage.setItem(LOAD_AGAIN_KEY, next);
+      if (sessionStorage.getItem(LOAD_AGAIN_KEY) !== next) return false;
+    }} catch (_) {{
+      return false;
+    }}
+    stopped = true;
+    cleanStopped = true;
+    callOffLoadAgain();
+    loadAgainTimer = setTimeout(loadAgainNow, ms);
+    return true;
   }};
 
   const isBenignResizeObserverError = (ev) => {{
@@ -673,7 +875,12 @@ const crashOverlay = (() => {{
     }}
   }};
 
+  // Whoever gets the locks may write: this page may not from here on. Not before either:
+  // while it holds them (until its worker has ended, or 3 s) nobody else writes, and a write
+  // under way ends well.
   const releaseAllLocks = () => {{
+    dbGate.shutForGood();
+    dropPeerEntry();
     for (const release of Array.from(lockReleases)) {{
       lockReleases.delete(release);
       try {{
@@ -1037,7 +1244,19 @@ const crashOverlay = (() => {{
       if (CRASH_LOOP_KINDS.has(safeKind)) deferLockRelease(3000);
       return false;
     }}
+    // What the module trips over after a write was refused while the page was frozen is no
+    // crash: the page loads again, or says that it needs to where that would lose something.
+    // Asked before the teardown: the gate is shut for good as the locks go, there or once the
+    // worker has ended, and says nothing of it any more.
+    const refused = dbGate.refused() && !isCrashRecorded();
     teardown();
+    if (refused) {{
+      if (!byItself || !loadAgainWithin(0)) {{
+        showStopped(RELOAD_TO_CONTINUE_MSG);
+        cleanStopped = true;
+      }}
+      return false;
+    }}
     if (isCrashRecorded()) return false;
     // L5: count only real runtime Wasm/stack crashes toward mr.crash_loop (never load failures
     // or ?demo).
@@ -1243,7 +1462,12 @@ const crashOverlay = (() => {{
     recordTrap,
     recordCrashLoop,
     markCleanStopped,
+    noteByItself,
+    loadAgainWithin,
+    loadAgainNow,
+    callOffLoadAgain,
     noteOwnLogin,
+    notePeerTab,
     showLoggedOutElsewhere,
     teardown,
     deferLockRelease,

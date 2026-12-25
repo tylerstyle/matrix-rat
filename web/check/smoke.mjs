@@ -173,6 +173,25 @@ await new Promise((resolve, reject) => {
 let nextId = 1;
 const pending = new Map();
 const eventListeners = [];
+// Run before a page's own scripts: keeps the page's close watchers, so that a check can ask the
+// last one to close, as a phone's Back does (`requestClose`).
+const CLOSE_WATCHER_SPY = `(() => {
+  const Native = window.CloseWatcher;
+  if (typeof Native !== "function") return;
+  const state = { hasNative: true, created: 0, destroyed: 0, watchers: [] };
+  window.__mrCloseWatcherSpy = state;
+  window.CloseWatcher = class extends Native {
+    constructor(opts) {
+      super(opts);
+      state.created += 1;
+      state.watchers.push(this);
+    }
+    destroy() {
+      state.destroyed += 1;
+      return super.destroy();
+    }
+  };
+})();`;
 function waitEvent(method, predicate = () => true, timeout = 10000) {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
@@ -294,11 +313,12 @@ async function evalInWorker(browserContextId, urlPrefix, expression) {
 // a check of the worker fails.
 const versionStates = new Map();
 const workerLog = [];
-// SMOKE_ONLY=<part[,part...]>: one or more comma-separated parts (plain, leftovers, demo,
+// SMOKE_ONLY=<part[,part...]>: one or more comma-separated parts (plain, leftovers, old-logins, demo,
 // gif-browser, touch, keybar, viewport, field, kb, doctor, framed, scheme, session,
 // leftovers-live, avatars, decode, playback, video-poster, send-memory, big-upload,
-// picture-metadata, video, emoji-web, voice, links, files, push, worker, olm-unwedge,
-// crash-note, browser-crash-safety, session-end, phone-live; opt-in oauth and
+// download-memory, picture-metadata, video, emoji-web, voice, links, files, push, worker,
+// olm-unwedge, crash-note, browser-crash-safety, session-end, wake, phone-live, new-chat,
+// first-room; opt-in oauth, store-race, store-race-ungated, wake-count, wake-again and
 // crash-note-panic).
 const onlyList = process.env.SMOKE_ONLY
   ? process.env.SMOKE_ONLY.split(",").map((s) => s.trim()).filter(Boolean)
@@ -1087,6 +1107,40 @@ async function afterLogin(page, account, wait = 20000) {
 async function afterStart(page, account, wait = 20000) {
   const everyStart = offersSeen.get(account) === OFFERS[1];
   return (await putAwayOffers(page, everyStart ? wait : 0)).free;
+}
+// What "I've saved it" of a new recovery key leads to: the state of the key backup, or
+// first an offer, where the server has a place for a device that catches messages while
+// the account is logged out everywhere (MSC3814: Tuwunel has it, Continuwuity 26.11 has
+// not). The offer takes every key until it is answered; "Not now" (Esc) turns nothing on.
+const CATCH_OFFER = "Catch messages while logged out";
+let catchPlace = null;
+async function serverHasCatchPlace(server) {
+  if (catchPlace === null) {
+    const answer = await fetch(`${server}/_matrix/client/unstable/org.matrix.msc3814.v1/dehydrated_device`,
+      { signal: AbortSignal.timeout(10000) });
+    const errcode = await answer.json().then((body) => body?.errcode, () => null);
+    // Without a token: 401 where the address is known. Any other answer is no place: should
+    // the offer come all the same, `putAwayKeyPages` says so.
+    catchPlace = answer.status === 401 && errcode !== "M_UNRECOGNIZED";
+  }
+  return catchPlace;
+}
+// Puts away what follows a saved recovery key. "ok" when the offer came where the server
+// has the place, and only there, also when it came late, and none of the pages is open.
+async function putAwayKeyPages(page, server) {
+  const has = await serverHasCatchPlace(server);
+  let offered = has && (await page.waitText(CATCH_OFFER, 5000));
+  let open = null;
+  for (let i = 0; i < 5; i++) {
+    const text = await page.text();
+    open = [CATCH_OFFER, "Key backup", "Set up recovery"].find((title) => text.includes(title)) ?? null;
+    if (open === CATCH_OFFER) offered = true;
+    if (open === null || i === 4) break;
+    await page.key("Escape", "Escape", 27);
+    await sleep(300);
+  }
+  if (offered !== has) return `"${CATCH_OFFER}" offered: ${offered}, the server has the place: ${has}`;
+  return open === null ? "ok" : `"${open}" stayed open`;
 }
 
 // How often the screen `text` says `said`, over the breaks of its lines and the frame.
@@ -2241,25 +2295,7 @@ if (part("demo")) {
   // Task 195 item 2 (phone): ☰ in the key bar + F1/Ctrl-P open palette/help over the viewer.
   const phoneViewer = await Page.open("demo-phone-viewer", null, 390, 844);
   try {
-    await phoneViewer.cmd("Page.addScriptToEvaluateOnNewDocument", {
-      source: `(() => {
-        const Native = window.CloseWatcher;
-        if (typeof Native !== "function") return;
-        const state = { hasNative: true, created: 0, destroyed: 0, watchers: [] };
-        window.__mrCloseWatcherSpy = state;
-        window.CloseWatcher = class extends Native {
-          constructor(opts) {
-            super(opts);
-            state.created += 1;
-            state.watchers.push(this);
-          }
-          destroy() {
-            state.destroyed += 1;
-            return super.destroy();
-          }
-        };
-      })();`,
-    });
+    await phoneViewer.cmd("Page.addScriptToEvaluateOnNewDocument", { source: CLOSE_WATCHER_SPY });
     await phoneViewer.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, configuration: "mobile", maxTouchPoints: 2 });
     await phoneViewer.size(390, 844, true);
     await phoneViewer.navigate(demoUrl);
@@ -10394,8 +10430,8 @@ if (sessionUrl && part("session")) {
         let gridHasKey = false;
         if (openedRecovery && recKb.keys?.paste) {
           await recPhone.eval(`navigator.clipboard.writeText(${JSON.stringify(sampleKey)})`);
-          // The window opened by itself: what is pressed within 0.4 s was for what was there before.
-          await sleep(500);
+          // The window opened by itself, over the message box: the key bar rests for 700 ms.
+          await sleep(1000);
           await recPhone.pressBar("paste", 42);
           await sleep(200);
           pastedVal = await recPhone.eval("document.getElementById('field-secret')?.value ?? ''");
@@ -10789,6 +10825,313 @@ if (sessionUrl && part("leftovers-live")) {
     loggedOutOnServer,
     `before=${beforeWhoami?.status ?? "-"}, after=${afterWhoami?.status ?? "-"} ${afterWhoamiJson?.errcode ?? ""}`);
   await leftoverPage.close();
+}
+
+// --- 5a-1. Old logins: the newest of the account stays, the others go after 30 days --
+// Three logins of one account (its own, not alice's), each over the one before. Their dates
+// are set back, as after 30 days; the stores are real ones.
+
+if (sessionUrl && part("old-logins")) {
+  const homeserver = new URL(sessionUrl).origin;
+  const runTag = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+  const user = `ol_${runTag}`;
+  const password = `ol_${runTag}_pw9`;
+  const roomName = `Old logins ${Date.now() % 100000}`;
+  secret(password);
+  secrets.push(user);
+  const api = async (method, path, token, body) => {
+    const res = await fetch(`${homeserver}/_matrix/client/v3/${path}`, {
+      method,
+      headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(15000),
+    });
+    return { ok: res.ok, status: res.status, json: await res.json().catch(() => null) };
+  };
+  const DAY = 24 * 60 * 60;
+  const nowSecs = () => Math.floor(Date.now() / 1000);
+  const REMOVED = "old logins removed, their stores go at the next start";
+  const linesBefore = consoleLines.length;
+  const removedLines = () => consoleLines.slice(linesBefore).filter((line) => line.includes(REMOVED));
+
+  // What the page keeps, by the stores of the logins (`logins`, in their order): never printed.
+  const page = await Page.open("old-logins", null);
+  // Puts the page to sleep in the middle of what a start deletes, where asked to: the second
+  // database is under way, the next ones are not asked for yet.
+  await page.cmd("Page.addScriptToEvaluateOnNewDocument", { source: `(() => {
+    const ask = IDBFactory.prototype.deleteDatabase;
+    let asked = 0;
+    IDBFactory.prototype.deleteDatabase = function (...args) {
+      const request = Reflect.apply(ask, this, args);
+      asked += 1;
+      if (asked === 2 && sessionStorage.getItem("smoke.sleep")) {
+        sessionStorage.removeItem("smoke.sleep");
+        Promise.resolve().then(() => {
+          document.dispatchEvent(new Event("freeze"));
+          window.__asleep = true;
+        });
+      }
+      return request;
+    };
+  })()` });
+  const logins = [];
+  const keeps = async () => {
+    const kept = await page.eval(`(async () => {
+      const json = (key) => { try { return JSON.parse(localStorage.getItem(key)); } catch (e) { return null; } };
+      const places = [];
+      for (let n = 1; n <= 20; n++) {
+        const record = json("mr.previous." + n + ".session");
+        const key = localStorage.getItem("mr.previous." + n + ".passphrase") !== null;
+        if (record || key) places.push({ n, store: record?.store ?? null, at: record?.set_aside_at ?? null, key });
+      }
+      return { running: json("mr.session")?.store ?? null, places, noted: json("mr.logged_out") ?? [],
+        dbs: (await indexedDB.databases()).map((d) => d.name).filter((name) => name.startsWith("mr-")) };
+    })()`);
+    const which = (store) => "ABC"[logins.findIndex((login) => login.store === store)] ?? "?";
+    return {
+      running: kept.running === null ? "" : which(kept.running),
+      aside: kept.places.map((place) => `${which(place.store)}${place.key ? "" : " without its key"}`).join(),
+      dates: Object.fromEntries(kept.places.map((place) => [which(place.store), place.at])),
+      noted: kept.noted.map(which).join(),
+      stores: logins.filter((login) => kept.dbs.includes(`${login.store}::matrix-sdk-crypto`))
+        .map((login) => which(login.store)).join(),
+      ofA: kept.dbs.filter((name) => logins[0] && name.startsWith(logins[0].store)).length,
+      others: kept.dbs.filter((name) => !logins.some((login) => name.startsWith(`${login.store}`))).length,
+    };
+  };
+  const waitKeeps = async (done, timeout = 20000) => {
+    const end = Date.now() + timeout;
+    let now = await keeps();
+    while (!done(now) && Date.now() < end) {
+      await sleep(200);
+      now = await keeps();
+    }
+    return now;
+  };
+  // `change` is given the record of each session set aside, and its login's letter.
+  const changeRecords = (change) => page.eval(`(() => {
+    const stores = ${JSON.stringify(logins.map((login) => login.store))};
+    for (let n = 1; n <= 20; n++) {
+      const key = "mr.previous." + n + ".session";
+      const record = JSON.parse(localStorage.getItem(key));
+      if (!record) continue;
+      (${change})(record, "ABC"[stores.indexOf(record.store)]);
+      localStorage.setItem(key, JSON.stringify(record));
+    }
+    return true;
+  })()`);
+  const logIn = async () => {
+    await page.waitText("Log in to Matrix", 60000);
+    await page.clearField();
+    await page.type(homeserver);
+    await page.key("Tab", "Tab", 9);
+    await page.type(user);
+    await page.key("Tab", "Tab", 9);
+    await page.type(password);
+    await page.key("Enter", "Enter", 13);
+    const synced = (await page.waitFor((t) => isSyncedScreen(t), "a login's first sync", 60000)) &&
+      (await afterLogin(page, user));
+    const record = await page.eval("JSON.parse(localStorage.getItem('mr.session'))");
+    if (record) {
+      secret(record.store, record.tokens?.access, record.tokens?.refresh,
+        await page.eval("localStorage.getItem('mr.passphrase')"));
+      secrets.push(record.user, record.device);
+      logins.push({ store: record.store, token: record.tokens?.access ?? "" });
+    }
+    return synced && !!record;
+  };
+  // The running session as the server's end of it leaves it, and the login screen.
+  const endLogin = async () => {
+    await page.eval(`(() => {
+      const record = JSON.parse(localStorage.getItem("mr.session"));
+      record.ended = true;
+      delete record.tokens;
+      localStorage.setItem("mr.session", JSON.stringify(record));
+    })()`);
+    await page.navigate(sessionUrl);
+    const there = await page.waitText("Log in to Matrix", 60000);
+    await api("POST", "logout", logins.at(-1)?.token, {}).catch(() => {});
+    return there;
+  };
+  const startAgain = async () => {
+    await page.navigate(sessionUrl);
+    return (await page.waitFor((t) => isSyncedScreen(t), "the session after a reload", 60000)) &&
+      (await afterStart(page, user));
+  };
+  const openRoom = async (text) => {
+    await page.key("k", "KeyK", 75, 2);
+    await page.type(roomName.toLowerCase());
+    if (await page.waitText(roomName, 30000)) await page.key("Enter", "Enter", 13);
+    const opened = await page.waitFor((t) => t.split("\n")[0].includes(roomName), "the room of the old logins", 30000);
+    return opened && (!text || (await page.waitText(text, 30000)));
+  };
+  // Another tab, which has one of the databases open.
+  let holder = null;
+  let setup = null;
+  let roomId = "";
+  // How many encrypted events the room has on the server, and whether it has others that
+  // are messages.
+  const onServer = async () => {
+    const got = await api("GET", `rooms/${encodeURIComponent(roomId)}/messages?dir=b&limit=50`, setup);
+    const types = (got.json?.chunk ?? []).map((event) => event.type);
+    return { encrypted: types.filter((type) => type === "m.room.encrypted").length, plain: types.includes("m.room.message") };
+  };
+  const say = async (text, count) => {
+    await page.key("3", "Digit3", 51, 1); // Alt-3 focus composer
+    await sleep(100);
+    await page.type(text);
+    await page.key("Enter", "Enter", 13);
+    let there = await onServer();
+    for (let i = 0; i < 100 && there.encrypted < count; i++) {
+      await sleep(200);
+      there = await onServer();
+    }
+    return there.encrypted === count && !there.plain && (await page.waitText(text, 10000));
+  };
+  try {
+    const registration = { username: user, password, inhibit_login: true };
+    let registered = await api("POST", "register", null, registration);
+    if (registered.status === 401 && registered.json?.session) {
+      registration.auth = { type: "m.login.registration_token",
+        token: process.env.MATRIX_RAT_TEST_REG_TOKEN || "devtoken", session: registered.json.session };
+      registered = await api("POST", "register", null, registration);
+    }
+    const auth = (await api("POST", "login", null, { type: "m.login.password",
+      identifier: { type: "m.id.user", user }, password, initial_device_display_name: "smoke old-logins setup" })).json;
+    setup = auth?.access_token ?? null;
+    if (setup) secret(setup);
+    secrets.push(auth?.device_id, auth?.user_id);
+    if (setup) {
+      roomId = (await api("POST", "createRoom", setup, { name: roomName, preset: "private_chat",
+        initial_state: [{ type: "m.room.encryption", state_key: "", content: { algorithm: "m.megolm.v1.aes-sha2" } }] })).json?.room_id ?? "";
+      secrets.push(roomId);
+    }
+
+    // Three logins. The dates come with the setting aside, and nothing goes yet.
+    const began = nowSecs();
+    await page.navigate(sessionUrl);
+    const allIn = registered.ok && !!roomId &&
+      (await logIn()) && (await endLogin()) && (await logIn()) && (await endLogin()) && (await logIn());
+    await sleep(2000);
+    const three = await keeps();
+    ok("old-logins: each login sets the one before it aside, with a date, its key and its stores",
+      allIn && three.running === "C" && three.aside === "A,B" && three.stores === "A,B,C" && three.noted === "" &&
+        three.dates.A >= began && three.dates.B > three.dates.A && three.dates.B <= nowSecs() && removedLines().length === 0,
+      JSON.stringify({ allIn, ...three, dates: Object.values(three.dates).map((at) => at - began) }));
+
+    // As matrix-rat 1.9.1 leaves them: without dates. They get them now.
+    await changeRecords("(record) => { delete record.set_aside_at; }");
+    const before = nowSecs();
+    const dated = (await startAgain()) &&
+      (await waitKeeps((now) => now.dates.A !== null && now.dates.B !== null));
+    ok("old-logins: those of an older build get their dates at the first sync, and stay",
+      !!dated && dated.aside === "A,B" && dated.stores === "A,B,C" && dated.noted === "" &&
+        dated.dates.A >= before - 1 && dated.dates.B > dated.dates.A && dated.dates.B <= nowSecs() && removedLines().length === 0,
+      JSON.stringify({ ...dated, dates: Object.values(dated?.dates ?? {}).map((at) => at && at - before) }));
+
+    const first = `the first secret of the third login ${Date.now()}`;
+    const second = `and its second ${Date.now()}`;
+    secret(first, second);
+    const wrote = (await openRoom()) && (await say(first, 1));
+
+    // More than 30 days later: the older one's entries go once the session has synced, its
+    // databases at the start after that.
+    await changeRecords(`(record, login) => { record.set_aside_at -= (login === "A" ? 40 : 35) * ${DAY}; }`);
+    const later = (await startAgain()) && (await waitKeeps((now) => now.aside !== "A,B"));
+    const said = removedLines();
+    ok("old-logins: after 30 days the older one's entries go once the session runs, and its stores are noted",
+      wrote && !!later && later.running === "C" && later.aside === "B" && later.noted === "A" && later.stores === "A,B,C" &&
+        said.length === 1 && said[0].endsWith(`${REMOVED}: 1`),
+      JSON.stringify({ wrote, ...later, dates: undefined, said: said.length }));
+
+    // Another tab has one of its databases open: the browser cannot delete that one now, so
+    // it stays noted for the start after. The rest go.
+    holder = await Page.open("old-logins-holder", new URL("manifest.webmanifest", sessionUrl).href,
+      1280, 800, "dark", page.context);
+    const held = await holder.eval(`new Promise((resolve) => {
+      const request = indexedDB.open(${JSON.stringify(`${logins[0]?.store}::matrix-sdk-crypto`)});
+      request.onsuccess = () => { window.__held = request.result; resolve(true); };
+      request.onerror = () => resolve(false);
+    })`);
+    // And this start goes to sleep in the middle: the rest is not deleted then, nor forgotten.
+    await page.eval("sessionStorage.setItem('smoke.sleep', '1')");
+    await page.navigate(sessionUrl);
+    let slept = false;
+    for (let i = 0; i < 300 && !slept; i++) {
+      await sleep(100);
+      slept = (await page.eval("window.__asleep === true").catch(() => false)) === true;
+    }
+    // What was under way comes to its end, and then nothing more goes.
+    if (slept) await waitKeeps((now) => now.ofA < later.ofA, 5000);
+    await sleep(1000);
+    const asleep = await keeps();
+    ok("old-logins: a start that goes to sleep in the middle of deleting leaves the rest, still noted, and nothing else is gone",
+      slept && asleep.running === "C" && asleep.aside === "B" && asleep.noted === "A" && asleep.stores === "A,B,C" &&
+        asleep.ofA > 1 && asleep.ofA < later.ofA && asleep.others === 0,
+      JSON.stringify({ slept, ...asleep, dates: undefined }));
+    // It wakes, and loads itself again: that start goes on with it.
+    await page.eval("document.dispatchEvent(new Event('resume'))");
+    let anew = false;
+    for (let i = 0; i < 300 && !anew; i++) {
+      await sleep(100);
+      anew = (await page.eval("document.readyState === 'complete' && window.__asleep === undefined").catch(() => false)) === true;
+    }
+    const woke = anew && (await page.waitFor((t) => isSyncedScreen(t), "the session after the sleep", 60000)) &&
+      (await afterStart(page, user));
+    const blocked = woke && (await keeps());
+    await holder.eval("window.__held?.close()");
+    await holder.close();
+    holder = null;
+    ok("old-logins: awake, it loads again and deletes the rest; one that another tab still uses stays noted, for the start after",
+      held && !!blocked && blocked.running === "C" && blocked.aside === "B" && blocked.noted === "A" &&
+        blocked.stores === "A,B,C" && later.ofA > 1 && blocked.ofA === 1,
+      JSON.stringify({ held, anew, ...blocked, dates: undefined }));
+
+    const again = (await startAgain()) && (await keeps());
+    const reads = (await openRoom(first)) && (await say(second, 2)) && (await page.waitText(first, 5000));
+    ok("old-logins: then nothing of it is left, and nothing else is gone: the session runs on and reads its encrypted messages",
+      !!again && again.running === "C" && again.aside === "B" && again.noted === "" && again.stores === "B,C" &&
+        again.ofA === 0 && again.others === 0 && reads,
+      JSON.stringify({ ...again, dates: undefined, reads }));
+    await page.screenshot("old-logins.png");
+
+    // The logout still takes the newest one with it, and says so.
+    await page.key("p", "KeyP", 80, 2);
+    await page.waitText("Command palette");
+    await page.type("log out");
+    await sleep(300);
+    // The first Enter opens the settings there, the second asks.
+    await page.key("Enter", "Enter", 13);
+    await page.waitText("╭ Settings", 10000);
+    await page.key("Enter", "Enter", 13);
+    // The settings' own words, without what is beside them, on one line.
+    const words = (text) => {
+      const lines = text.split("\n");
+      const left = lines.find((line) => line.includes("╭ Settings"))?.indexOf("╭ Settings") ?? 0;
+      const right = lines.find((line) => line.includes("╭ Settings"))?.indexOf("╮", left) ?? 0;
+      return lines.map((line) => line.slice(left + 1, right)).join(" ").replace(/\s+/g, " ");
+    };
+    const asks = await page.waitFor((t) => words(t).includes("Enter again logs out"), "the logout's question", 10000);
+    const counts = words(await page.text()).match(/Logging out also deletes the .*? login/)?.[0] ?? "";
+    await page.key("Enter", "Enter", 13);
+    const out = await page.waitText("Log in to Matrix", 60000);
+    const none = await waitKeeps((now) => now.stores === "" && now.noted === "");
+    ok("old-logins: a logout deletes the newest one too, and its confirmation counts that one alone",
+      asks && counts === "Logging out also deletes the store kept here from an earlier login" && out && none.running === "" && none.aside === "" && none.stores === "" && none.noted === "",
+      JSON.stringify({ asks, counts, out, ...none, dates: undefined }));
+  } finally {
+    await holder?.close().catch(() => {});
+    await page.close().catch(() => {});
+    if (setup && roomId) {
+      await api("POST", `rooms/${encodeURIComponent(roomId)}/leave`, setup, {}).catch(() => {});
+      await api("POST", `rooms/${encodeURIComponent(roomId)}/forget`, setup, {}).catch(() => {});
+    }
+    for (const token of [...logins.map((login) => login.token), setup]) {
+      if (token) await api("POST", "logout", token, {}).catch(() => {});
+    }
+  }
+} else if (part("old-logins")) {
+  info("old-logins needs a session page URL: skipped");
 }
 
 // --- 5a-2. Browser picture avatars (Task 130): live dev homeserver ------------------
@@ -11520,7 +11863,9 @@ if (sessionUrl && part("avatars")) {
     // People search popup ("Start a direct chat") + User info popup (clicking " info " on alice).
     await runPalette("Start a direct chat");
     const searchOpen = await avPage.waitText("Start a direct chat", 8000);
-    await avPage.type("alice");
+    // With the server's name: a search gives ten people at most, and accounts of other tests
+    // whose names begin with "alice" (`@alice-1:…`) come before her.
+    await avPage.type(aliceId.slice(1));
     const foundAlice = await avPage.waitText("@alice:", 10000);
     let peopleModalSnap = null;
     for (let i = 0; i < 80; i++) {
@@ -15484,6 +15829,494 @@ if (sessionUrl && part("big-upload")) {
   info("the big-upload check (part 5a-5c) needs a session page URL: skipped");
 }
 
+// --- 5a-5c2. A file from the server passes the app in pieces (download-memory) -------
+
+// A file to save or to play is not held whole in the app's memory, which never shrinks:
+// it goes through it in pieces, and those wait in Blobs until all came and the check sum
+// of an encrypted one fitted. Bob's session here, in a room of its own with files a setup
+// device sent. Checked:
+// a 50 MB encrypted file is saved byte for byte while the wasm memory hardly grows, and
+// an unencrypted one whose last piece is short too; of a file, and of a video, with one
+// bit wrong nothing gets an address or is put together, and the user reads what went
+// wrong; a video given up in the middle, and one under way when another tab takes the session
+// over, leave no request, no address and no piece behind; a video that came in pieces
+// plays, and is saved from the player byte for byte; and a page a sender dressed up as a
+// file or a video gets no type a browser would run. SMOKE_MEMORY_MB: another size.
+if (sessionUrl && part("download-memory")) {
+  const homeserver = new URL(sessionUrl).origin;
+  const b64url = (buf) => buf.toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  const b64std = (buf) => buf.toString("base64").replace(/=+$/, "");
+  const sha256 = (buf) => createHash("sha256").update(buf).digest();
+  const mb = (bytes) => `${(bytes / 1e6).toFixed(1)} MB`;
+  const cs = async (method, path, token, body, type = "application/json") => {
+    const headers = {};
+    if (token) headers.Authorization = `Bearer ${token}`;
+    if (body !== undefined) headers["Content-Type"] = type;
+    const res = await fetch(`${homeserver}${path}`, {
+      method,
+      headers,
+      body: body === undefined || Buffer.isBuffer(body) ? body : JSON.stringify(body),
+    });
+    const json = await res.json().catch(() => null);
+    return { ok: res.ok, status: res.status, json };
+  };
+  // The page's wasm memories; every Blob made, whether it still lives and whether it was
+  // put together from others; the downloads from the server, and whether they were
+  // aborted; every address given to a Blob.
+  const MEMORY_WATCH = `(() => {
+    const log = window.__mrMem = { wasmPeak: 0, fetches: [], urls: [] };
+    const memories = [];
+    const OrigMemory = WebAssembly.Memory;
+    function TrackedMemory(desc) {
+      const mem = new OrigMemory(desc);
+      memories.push(mem);
+      return mem;
+    }
+    TrackedMemory.prototype = OrigMemory.prototype;
+    WebAssembly.Memory = TrackedMemory;
+    const keep = (res) => {
+      const inst = res && res.instance ? res.instance : res;
+      const mem = inst && inst.exports && inst.exports.memory;
+      if (mem instanceof OrigMemory && !memories.includes(mem)) memories.push(mem);
+      return res;
+    };
+    const origInst = WebAssembly.instantiate;
+    WebAssembly.instantiate = function () { return origInst.apply(this, arguments).then(keep); };
+    const origStreaming = WebAssembly.instantiateStreaming;
+    if (origStreaming) {
+      WebAssembly.instantiateStreaming = function () { return origStreaming.apply(this, arguments).then(keep); };
+    }
+    log.wasm = () => memories.reduce((m, mem) => Math.max(m, mem.buffer.byteLength), 0);
+    setInterval(() => { log.wasmPeak = Math.max(log.wasmPeak, log.wasm()); }, 20);
+
+    const blobs = [];
+    const OrigBlob = window.Blob;
+    function TrackedBlob(parts, options) {
+      const blob = new OrigBlob(parts || [], options || {});
+      const whole = !!parts && parts.length > 0 && Array.from(parts).every((part) => part instanceof OrigBlob);
+      blobs.push({ ref: new WeakRef(blob), size: blob.size, type: blob.type, whole });
+      return blob;
+    }
+    TrackedBlob.prototype = OrigBlob.prototype;
+    window.Blob = TrackedBlob;
+    // Those of a megabyte at least together count: pictures of the page are smaller.
+    log.living = () => blobs.filter((b) => b.ref.deref()).reduce((sum, b) => sum + b.size, 0);
+    log.made = () => ({
+      pieces: blobs.filter((b) => !b.whole && b.size > 0 && b.type === "").length,
+      largest: blobs.filter((b) => !b.whole && b.type === "").reduce((m, b) => Math.max(m, b.size), 0),
+      wholes: blobs.filter((b) => b.whole).map((b) => ({ size: b.size, type: b.type })),
+    });
+
+    const origFetch = window.fetch.bind(window);
+    window.fetch = function (input, init) {
+      const url = typeof input === "string" ? input : (input && input.url) || "";
+      const signal = (init && init.signal) || (input && typeof input === "object" && input.signal) || null;
+      if (/\\/media\\/(?:v3\\/)?download\\//.test(url)) {
+        const one = { aborted: !!signal && signal.aborted };
+        log.fetches.push(one);
+        if (signal) signal.addEventListener("abort", () => { one.aborted = true; }, { once: true });
+      }
+      return origFetch(input, init);
+    };
+    const create = URL.createObjectURL;
+    URL.createObjectURL = function (object) {
+      const url = create.call(URL, object);
+      log.urls.push({ type: (object && object.type) || "", size: (object && object.size) || 0 });
+      return url;
+    };
+  })();`;
+  const SIZE = Math.round(Number(process.env.SMOKE_MEMORY_MB || 50) * 1e6);
+  const big = randomBytes(SIZE);
+  // Some pieces of 512 KiB and a short one.
+  const plain = randomBytes(3 * 512 * 1024 + 4321);
+  const wrong = randomBytes(2_000_000);
+  const slow = Buffer.concat([
+    Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x82, 0x84]),
+    Buffer.from("webm"),
+    randomBytes(20_000_000),
+  ]);
+  const html = Buffer.from("<html><script>document.title = 'ran'</script></html>");
+  const names = {
+    big: "dm-big.bin", plain: "dm-plain.bin", wrong: "dm-wrong.bin", page: "dm-page.html",
+    clip: "dm-clip.webm", wrongClip: "dm-wrong.webm", slow: "dm-slow.webm", dressed: "dm-dressed.webm",
+  };
+  secrets.push(...Object.values(names), "Download Memory Room");
+
+  let bobToken = null;
+  let roomId = null;
+  let taker = null;
+  const genPage = await Page.open("dm-gen", "about:blank", 640, 480, "dark");
+  const page = await Page.open("download-memory", null, 1280, 900, "dark");
+  const throttle = (bytes) => page.cmd("Network.emulateNetworkConditions",
+    { offline: false, latency: 0, downloadThroughput: bytes, uploadThroughput: -1 });
+  try {
+    const clipB64 = await genPage.eval(`(async () => {
+      const c = document.createElement("canvas");
+      c.width = 320;
+      c.height = 240;
+      const ctx = c.getContext("2d");
+      const rec = new MediaRecorder(c.captureStream(15), { mimeType: "video/webm;codecs=vp8" });
+      const chunks = [];
+      rec.ondataavailable = (e) => { if (e.data && e.data.size > 0) chunks.push(e.data); };
+      const stopped = new Promise((resolve) => { rec.onstop = resolve; });
+      rec.start();
+      for (let i = 0; i < 20; i++) {
+        ctx.fillStyle = i % 2 === 0 ? "#24476b" : "#c85a32";
+        ctx.fillRect(0, 0, c.width, c.height);
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      rec.stop();
+      await stopped;
+      const buf = new Uint8Array(await new Blob(chunks).arrayBuffer());
+      let bin = "";
+      for (let i = 0; i < buf.length; i++) bin += String.fromCharCode(buf[i]);
+      return btoa(bin);
+    })()`);
+    await genPage.close().catch(() => {});
+    // The clip, with an element players skip (EBML's Void) behind it: 6 MB, so many pieces.
+    const padding = Buffer.alloc(6_000_000, 0x5a);
+    const voidHead = Buffer.from([0xec, 0x01, 0, 0, 0, 0, 0, 0, 0]);
+    voidHead.writeUIntBE(padding.length, 3, 6);
+    const clip = Buffer.concat([Buffer.from(clipB64 || "", "base64"), voidHead, padding]);
+
+    secret("bobpass");
+    const auth = (await cs("POST", "/_matrix/client/v3/login", null, {
+      type: "m.login.password",
+      identifier: { type: "m.id.user", user: "bob" },
+      password: "bobpass",
+      initial_device_display_name: "smoke download-memory setup",
+    })).json;
+    bobToken = auth?.access_token ?? null;
+    if (bobToken) secret(bobToken);
+    if (auth?.device_id) secrets.push(auth.device_id);
+    if (auth?.user_id) secrets.push(auth.user_id);
+    roomId = (await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
+      name: "Download Memory Room",
+      preset: "private_chat",
+    })).json?.room_id ?? null;
+    if (roomId) secrets.push(roomId);
+    // `spoil`: one bit of what the server has is not what the check sum is over.
+    const post = async (name, bytes, { mime, encrypted = true, spoil = false }) => {
+      let file = null;
+      let body = bytes;
+      if (encrypted) {
+        const key = randomBytes(32);
+        const iv = Buffer.concat([randomBytes(8), Buffer.alloc(8)]);
+        const cipher = createCipheriv("aes-256-ctr", key, iv);
+        body = Buffer.concat([cipher.update(bytes), cipher.final()]);
+        secret(b64url(key));
+        file = {
+          key: { kty: "oct", key_ops: ["encrypt", "decrypt"], alg: "A256CTR", k: b64url(key), ext: true },
+          iv: b64std(iv),
+          hashes: { sha256: b64std(sha256(body)) },
+          v: "v2",
+        };
+        if (spoil) body[body.length - 1] ^= 1;
+      }
+      const url = (await cs("POST", `/_matrix/media/v3/upload?filename=${encodeURIComponent(name)}`,
+        bobToken, body, "application/octet-stream")).json?.content_uri;
+      if (!url) return false;
+      secrets.push(url.replace(/^mxc:\/\/[^/]+\//, ""));
+      return (await cs("PUT",
+        `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/send/m.room.message/${encodeURIComponent(name)}`,
+        bobToken, {
+          msgtype: name.endsWith(".webm") ? "m.video" : "m.file",
+          body: name,
+          ...(file ? { file: { ...file, url } } : { url }),
+          info: { mimetype: mime, size: bytes.length },
+        })).ok;
+    };
+    const posted = !!roomId && clip.length > padding.length + 1000 && [
+      await post(names.big, big, { mime: "application/octet-stream" }),
+      await post(names.plain, plain, { mime: "application/octet-stream", encrypted: false }),
+      await post(names.wrong, wrong, { mime: "application/octet-stream", spoil: true }),
+      await post(names.page, html, { mime: "text/html" }),
+      await post(names.clip, clip, { mime: "video/webm" }),
+      await post(names.wrongClip, clip, { mime: "video/webm", spoil: true }),
+      await post(names.slow, slow, { mime: "video/webm" }),
+      await post(names.dressed, html, { mime: "text/html" }),
+    ].every(Boolean);
+
+    await page.cmd("Page.addScriptToEvaluateOnNewDocument", { source: MEMORY_WATCH });
+    await page.navigate(sessionUrl);
+    await page.waitText("Log in to Matrix", 60000);
+    await page.clearField();
+    await page.type(homeserver);
+    await page.key("Tab", "Tab", 9);
+    await page.type("bob");
+    await page.key("Tab", "Tab", 9);
+    await page.type("bobpass");
+    await page.key("Enter", "Enter", 13);
+    const synced = await page.waitFor((t) => isSyncedScreen(t), "synced session for download-memory", 60000) &&
+      (await afterLogin(page, "bob"));
+    const kept = await page.eval(`(() => {
+      let r = null; try { r = JSON.parse(localStorage.getItem('mr.session')); } catch (e) {}
+      return { r, p: localStorage.getItem('mr.passphrase') };
+    })()`);
+    if (kept?.r) {
+      secret(kept.r.store, kept.r.tokens?.access, kept.r.tokens?.refresh);
+      secrets.push(kept.r.user, kept.r.device);
+    }
+    if (kept?.p) secret(kept.p);
+    await page.key("k", "KeyK", 75, 2);
+    await page.type("download memory");
+    await page.waitFor(
+      (t) => t.split("\n").slice(3).some((l) => l.slice(0, 26).toLowerCase().includes("download me")),
+      "filtered download memory room",
+      30000,
+    );
+    await page.key("Enter", "Enter", 13);
+    const opened = synced && (await page.waitText(names.dressed, 30000));
+    ok("download-memory: the files are in the room", posted && opened, `posted=${posted} opened=${opened}`);
+    if (downloadsDir) {
+      await send("Browser.setDownloadBehavior", {
+        behavior: "allow",
+        browserContextId: page.browserContextId,
+        downloadPath: downloadsDir,
+        eventsEnabled: true,
+      });
+    } else {
+      info("download-memory: no SMOKE_DOWNLOADS folder: what is saved is not compared");
+    }
+
+    const state = () => page.eval(`(() => {
+      const log = window.__mrMem;
+      return { wasm: log.wasm(), wasmPeak: log.wasmPeak, fetches: log.fetches.slice(), urls: log.urls.slice(),
+        living: log.living(), ...log.made() };
+    })()`);
+    const waitState = async (pred, timeout) => {
+      const end = Date.now() + timeout;
+      let s = null;
+      while (Date.now() < end) {
+        s = await state().catch(() => null);
+        if (s && pred(s)) return { ...s, met: true };
+        await sleep(50);
+      }
+      return { ...(s ?? {}), met: false };
+    };
+    // What of the page's Blobs nothing refers to any more is let go of now. (Those of more
+    // than a megabyte in all are files; the page's pictures are far smaller.)
+    const living = async () => {
+      let left = -1;
+      for (let i = 0; i < 20; i++) {
+        await page.cmd("HeapProfiler.collectGarbage");
+        await sleep(100);
+        left = (await state()).living;
+        if (left < 1e6) break;
+      }
+      return left;
+    };
+    const video = () => page.eval(`(() => {
+      const overlay = document.getElementById("video-overlay");
+      const player = document.getElementById("video-player");
+      return {
+        shown: !overlay.hidden,
+        failed: overlay.classList.contains("mr-video-failed"),
+        message: document.getElementById("video-message").textContent,
+        width: player.videoWidth,
+        at: player.currentTime,
+        ended: player.ended,
+      };
+    })()`);
+    const waitVideo = async (pred, timeout) => {
+      const end = Date.now() + timeout;
+      let v = null;
+      while (Date.now() < end) {
+        v = await video().catch(() => null);
+        if (v && pred(v)) return { ...v, met: true };
+        await sleep(100);
+      }
+      return { ...(v ?? {}), met: false };
+    };
+    const closeVideo = async () => {
+      await page.key("Escape", "Escape", 27);
+      return (await waitVideo((v) => !v.shown, 8000)).met;
+    };
+    const click = async (name) => {
+      const at = await page.find(name, 26);
+      if (at) await page.click(at[0], at[1]);
+      return !!at;
+    };
+    const finished = (timeout) => waitEvent(
+      "Browser.downloadProgress",
+      (d) => d.params.state === "completed" || d.params.state === "canceled",
+      timeout,
+    ).catch(() => null);
+    const savedHash = (name) => {
+      const path = join(downloadsDir, name);
+      const hash = existsSync(path) ? sha256(readFileSync(path)).toString("hex") : null;
+      rmSync(path, { force: true });
+      return hash;
+    };
+    const askToSave = async (name) => {
+      if (!(await click(name))) return false;
+      await sleep(100);
+      await page.key("m", "KeyM", 77, 0, "m");
+      if (!(await page.waitText("Download original", 5000))) return false;
+      const entry = await page.find("Download original", 26);
+      if (entry) await page.click(entry[0], entry[1]);
+      return !!entry;
+    };
+    const save = async (name, timeout = 180000) => {
+      const done = finished(timeout);
+      if (!(await askToSave(name))) return { asked: false };
+      const end = await done;
+      return { asked: true, end: end?.state ?? null, hash: end ? savedHash(name) : null };
+    };
+
+    if (opened && downloadsDir) {
+      await sleep(3000);
+      const before = await state();
+      const began = Date.now();
+      const saved = await save(names.big);
+      const took = ((Date.now() - began) / 1000).toFixed(1);
+      const after = await state();
+      const growth = Math.max(after.wasm, after.wasmPeak) - before.wasm;
+      info(`download-memory: ${mb(SIZE)} encrypted saved in ${took} s; wasm memory ${mb(before.wasm)} before, ` +
+        `${mb(after.wasm)} after; ${after.pieces - before.pieces} pieces, the largest ${after.largest} bytes`);
+      ok(`download-memory: a ${mb(SIZE)} encrypted file is saved byte for byte`,
+        saved.end === "completed" && saved.hash === sha256(big).toString("hex"),
+        JSON.stringify({ asked: saved.asked, end: saved.end, same: saved.hash === sha256(big).toString("hex") }));
+      ok("download-memory: the wasm memory grows by 3 MB at most for it", growth <= 3e6, `+${mb(growth)}`);
+
+      const savedPlain = await save(names.plain, 30000);
+      ok("download-memory: an unencrypted file with a short last piece is saved byte for byte",
+        savedPlain.end === "completed" && savedPlain.hash === sha256(plain).toString("hex"),
+        JSON.stringify({ end: savedPlain.end, same: savedPlain.hash === sha256(plain).toString("hex") }));
+
+      const urls = (await state()).urls.length;
+      const savedPage = await save(names.page, 30000);
+      const pageUrls = (await state()).urls.slice(urls).filter((u) => u.size === html.length);
+      ok("download-memory: a page sent as a file is saved without a type a browser would run",
+        savedPage.end === "completed" && savedPage.hash === sha256(html).toString("hex") &&
+          pageUrls.length === 1 && pageUrls[0].type === "application/octet-stream",
+        JSON.stringify({ end: savedPage.end, urls: pageUrls }));
+    }
+
+    if (opened) {
+      // One bit is wrong, in the last piece.
+      const before = await state();
+      const asked = await askToSave(names.wrong);
+      const said = asked && (await page.waitText("Could not save: the download failed", 30000));
+      await sleep(1500);
+      const after = await state();
+      const downloaded = !!downloadsDir && savedHash(names.wrong) !== null;
+      ok("download-memory: a file whose check sum does not fit is not put together, gets no address, and says so",
+        said && after.pieces > before.pieces && after.wholes.length === before.wholes.length &&
+          !after.urls.slice(before.urls.length).some((u) => u.size >= 1e6) && !downloaded,
+        JSON.stringify({ asked, said, pieces: after.pieces - before.pieces,
+          wholes: after.wholes.slice(before.wholes.length), downloaded }));
+
+      const beforeClip = await state();
+      await click(names.wrongClip);
+      const failed = await waitVideo((v) => v.shown && v.failed, 30000);
+      const afterClip = await state();
+      ok("download-memory: nor is a video, and the player says it could not be decrypted",
+        failed.met && failed.message.includes("Could not download or decrypt this video") &&
+          afterClip.pieces > beforeClip.pieces && afterClip.wholes.length === beforeClip.wholes.length &&
+          !afterClip.urls.slice(beforeClip.urls.length).some((u) => u.size >= 1e6 || u.type.startsWith("video/")),
+        JSON.stringify({ message: failed.message, pieces: afterClip.pieces - beforeClip.pieces,
+          wholes: afterClip.wholes.slice(beforeClip.wholes.length) }));
+      await closeVideo();
+
+      const beforePlay = await state();
+      await click(names.clip);
+      const playing = await waitVideo((v) => v.shown && !v.failed && v.width === 320 && (v.at > 0 || v.ended), 30000);
+      const afterPlay = await state();
+      const played = afterPlay.urls.slice(beforePlay.urls.length).filter((u) => u.type.startsWith("video/"));
+      ok("download-memory: a video that came in many pieces plays",
+        playing.met && afterPlay.pieces - beforePlay.pieces >= 12 &&
+          played.length === 1 && played[0].type === "video/webm" && played[0].size === clip.length,
+        JSON.stringify({ playing, pieces: afterPlay.pieces - beforePlay.pieces, played }));
+      if (downloadsDir) {
+        const done = finished(30000);
+        await page.key("s", "KeyS", 83);
+        const end = (await done)?.state ?? null;
+        const hash = savedHash(names.clip);
+        ok("download-memory: and is saved from the player byte for byte, without another request",
+          end === "completed" && hash === sha256(clip).toString("hex") &&
+            (await state()).fetches.length === afterPlay.fetches.length,
+          JSON.stringify({ end, same: hash === sha256(clip).toString("hex") }));
+      }
+      await closeVideo();
+
+      const beforeDressed = await state();
+      await click(names.dressed);
+      const refused = await waitVideo((v) => v.shown && v.failed, 30000);
+      const dressed = (await state()).urls.slice(beforeDressed.urls.length).filter((u) => u.size === html.length);
+      ok("download-memory: a page sent as a video reaches the player without a type of its sender's",
+        refused.met && dressed.length === 1 && dressed[0].type === "",
+        JSON.stringify({ message: refused.message, dressed }));
+      await closeVideo();
+      info(`download-memory: the page's Blobs before the slow video: ${mb(await living())}`);
+
+      // In the middle of a slow video.
+      const underWay = async () => {
+        const base = await living();
+        const start = await state();
+        // Its 20 MB take over a minute so. The waits for the other tab are over before, or
+        // have failed by themselves: it is still under way when what ends it comes, however
+        // busy the machine is.
+        await throttle(300_000);
+        await click(names.slow);
+        const half = await waitState((s) => s.pieces >= start.pieces + 4, 40000);
+        return { base, start, half };
+      };
+      // The pieces that came were there, or nothing would be proved by their going.
+      const wasHeld = (one) => one.half.met && one.half.living - one.start.living >= 3 * 512 * 1024;
+      const nothingLeft = (start, end) => end.fetches.length === start.fetches.length + 1 &&
+        end.fetches.at(-1).aborted && end.wholes.length === start.wholes.length &&
+        !end.urls.slice(start.urls.length).some((u) => u.size >= 1e6);
+      const summary = (one, end, left) => JSON.stringify({
+        half: one.half.met, pieces: end.pieces - one.start.pieces, held: one.half.living - one.start.living,
+        fetches: end.fetches.slice(one.start.fetches.length), wholes: end.wholes.length - one.start.wholes.length,
+        left, before: one.base,
+      });
+
+      const given = await underWay();
+      const closed = await closeVideo();
+      const aborted = await waitState((s) => s.fetches.at(-1)?.aborted === true, 5000);
+      await throttle(-1);
+      await sleep(1000);
+      const leftOver = await living();
+      const afterGiven = await state();
+      ok("download-memory: a video given up in the middle leaves no request, no address and no piece behind",
+        wasHeld(given) && closed && aborted.met &&
+          nothingLeft(given.start, afterGiven) && leftOver - given.base < 512 * 1024,
+        summary(given, afterGiven, leftOver));
+
+      // Another tab takes the session over, and this page stops.
+      const taken = await underWay();
+      taker = await Page.open("dm-taker", sessionUrl, 1280, 800, "dark", page.context);
+      const elsewhere = await taker.waitOverlay((o) => o.shown && o.button !== null, "Use here");
+      await taker.clickOverlayButton();
+      const stopped = await page.waitOverlay((o) => o.shown, "the page's stop");
+      await waitState((s) => s.fetches.at(-1)?.aborted === true, 5000);
+      await throttle(-1);
+      const leftAfter = await living();
+      const afterTaken = await state();
+      ok("download-memory: nor does one that is under way when another tab takes the session over",
+        wasHeld(taken) && !!elsewhere?.shown && !!stopped?.shown && nothingLeft(taken.start, afterTaken) &&
+          leftAfter - taken.base < 512 * 1024,
+        summary(taken, afterTaken, leftAfter));
+    }
+  } finally {
+    await throttle(-1).catch(() => {});
+    await genPage.close().catch(() => {});
+    await taker?.close().catch(() => {});
+    await page.close().catch(() => {});
+    if (bobToken) {
+      if (roomId) {
+        await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/leave`, bobToken, {}).catch(() => {});
+        await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/forget`, bobToken, {}).catch(() => {});
+      }
+      await cs("POST", "/_matrix/client/v3/logout", bobToken, {}).catch(() => {});
+    }
+  }
+} else if (part("download-memory")) {
+  info("the download-memory check (part 5a-5c2) needs a session page URL: skipped");
+}
+
 // --- 5a-5d. Pictures without their metadata (SMOKE_ONLY=picture-metadata) -----------
 
 // With "Remove picture metadata" on, a photo leaves the page without its place, its camera
@@ -19383,13 +20216,8 @@ if (sessionUrl && part("olm-unwedge")) {
       await page.key("Enter", "Enter", 13);
     }
     const closedKey = await page.waitGone("Your recovery key", 10000);
-    for (let i = 0; i < 3; i++) {
-      const cur = await page.text();
-      if (!cur.includes("Key backup") && !cur.includes("Set up recovery")) break;
-      await page.key("Escape", "Escape", 27);
-      await sleep(300);
-    }
-    return { ok: !!key && closedKey, key, why: key ? (closedKey ? "ok" : "key dialog stayed open") : "key not parsed" };
+    const after = await putAwayKeyPages(page, homeserver);
+    return { ok: !!key && closedKey && after === "ok", key, why: key ? (closedKey ? after : "key dialog stayed open") : "key not parsed" };
   };
   const unlockHistoryOn = async (page, recoveryKey) => {
     const offered = await page.waitText("Unlock encrypted history", 25000);
@@ -19647,7 +20475,7 @@ if (sessionUrl && part("olm-unwedge")) {
     ok("olm-unwedge setup: S, R1 (backup) and R2 established a working Olm link",
       !!warmId && !!lostId && !!awayId && s.synced && sRec.ok && r1.synced && r1Rec.ok &&
       r2Init.synced && r2Unlock.ok && warmSt.visible && !warmSt.unconfirmed,
-      `warmUnconf=${warmSt.unconfirmed}`);
+      `warmUnconf=${warmSt.unconfirmed}, recovery S: ${sRec.why}, R1: ${r1Rec.why}, R2: ${r2Unlock.why}`);
 
     // 2. Close R2 and clear its IndexedDB `session` store (simulating lost Olm session).
     await openRoomOn(r2Page, R_AWAY);
@@ -20459,6 +21287,145 @@ if (only?.has("crash-note-panic")) {
   } finally {
     if (secondTab) await secondTab.close().catch(() => {});
     await stoppedPage.close().catch(() => {});
+  }
+
+  // 4b. A tab whose session went to another one ("Use here") had stopped as it should: a panic
+  //     of a task left over in it writes neither mr.crash_note nor mr.crash_loop, keeps the
+  //     overlay's words, and leaves the other tab alone.
+  const leftTab = await Page.open("crash-note-panic-left", pageUrl, 1280, 800);
+  let takingTab = null;
+  try {
+    await leftTab.waitText("Log in to Matrix", 30000);
+    takingTab = await Page.open("crash-note-panic-taking", pageUrl, 1280, 800, "dark", leftTab.browserContextId);
+    const choice = await takingTab.waitOverlay((o) => o.shown && o.button === "Use here", "Use here", 15000);
+    if (choice?.button === "Use here") await takingTab.clickOverlayButton();
+    const stopped = await leftTab.waitOverlay((o) => o.shown && o.text.includes("this page stopped"), "the tab's stop", 15000);
+    const taken = await takingTab.waitText("Log in to Matrix", 30000);
+    await leftTab.eval("localStorage.removeItem('mr.crash_note'); sessionStorage.removeItem('mr.crash_loop')");
+    const logsBefore = consoleLines.length;
+    const panicked = await leftTab.eval(`(() => {
+      try {
+        window.wasmBindings.test_crash_hook_panic();
+        return "";
+      } catch (err) {
+        return String(err?.name || "Error");
+      }
+    })()`);
+    await sleep(300);
+    const left = await leftTab.eval(`(() => ({
+      note: localStorage.getItem('mr.crash_note'),
+      loop: sessionStorage.getItem('mr.crash_loop'),
+      noteShown: !document.getElementById('overlay-note').hidden,
+      recorded: document.getElementById('overlay').getAttribute('data-crash-recorded'),
+    }))()`);
+    const words = await leftTab.overlay();
+    const lines = consoleLines.slice(logsBefore);
+    const said = lines.filter((l) => /a task left over panicked at web\/src\/start\.rs:\d+$/.test(l)).length;
+    const crashes = lines.filter((l) => l.includes("stopped by a")).length;
+    const other = await takingTab.overlay();
+    ok("crash-note-panic: a panic in a tab that another one had taken over from leaves no crash note, and its words stay",
+      stopped?.shown && taken && panicked === "RuntimeError" &&
+      left.note === null && left.loop === null && !left.noteShown && left.recorded === null &&
+      words.shown && words.text === stopped.text && words.linkText === "Reload" &&
+      said === 1 && crashes === 0 && !other.shown,
+      JSON.stringify({ stopped: !!stopped?.shown, taken, panicked, note: left.note !== null, loop: left.loop !== null,
+        noteShown: left.noteShown, sameWords: words.text === stopped?.text, said, crashes, otherRuns: !other.shown }));
+  } finally {
+    if (takingTab) await takingTab.close().catch(() => {});
+    await leftTab.close().catch(() => {});
+  }
+
+  // 4c. A panic over a write that was refused while the page was frozen is no crash: the page
+  //     loads again by itself, twice within half a minute, and then says "Reload to continue".
+  //     Neither mr.crash_note nor mr.crash_loop is written, and no lock is left behind.
+  const refusedPage = await Page.open("crash-note-panic-refused", pageUrl, 1280, 800);
+  try {
+    await refusedPage.waitText("Log in to Matrix", 30000);
+    await refusedPage.eval("localStorage.removeItem('mr.crash_note'); sessionStorage.removeItem('mr.crash_loop'); sessionStorage.removeItem('mr.load_again')");
+    const logsBefore = consoleLines.length;
+    const runs = [];
+    for (let run = 1; run <= 3; run++) {
+      const refused = await refusedPage.eval(`(() => {
+        window.__beforePanic = true;
+        document.dispatchEvent(new Event("freeze"));
+        let refused = "";
+        let panicked = "";
+        try { indexedDB.open("crash-note-panic-refused"); } catch (err) { refused = String(err?.name || "Error"); }
+        try { window.wasmBindings.test_crash_hook_panic(); } catch (err) { panicked = String(err?.name || "Error"); }
+        return [refused, panicked, document.getElementById("overlay").getAttribute("data-crash-recorded")];
+      })()`);
+      let again = false;
+      for (let n = 0; n < 50 && !again; n++) {
+        await sleep(100);
+        again = await refusedPage.eval("window.__beforePanic !== true").catch(() => false);
+      }
+      const back = again && (await refusedPage.waitText("Log in to Matrix", 30000));
+      runs.push({ refused, again, back: !!back });
+      if (!again) break;
+    }
+    const after = await refusedPage.eval(`(async () => ({
+      note: localStorage.getItem('mr.crash_note'),
+      loop: sessionStorage.getItem('mr.crash_loop'),
+      noteShown: !document.getElementById('overlay-note').hidden,
+      locks: (await navigator.locks.query()).held.filter((lock) => lock.name.startsWith("mr.")).length,
+    }))()`);
+    const words = await refusedPage.overlay();
+    const lines = consoleLines.slice(logsBefore);
+    const said = lines.filter((l) => /and a task panicked over it at web\/src\/start\.rs:\d+$/.test(l)).length;
+    const crashes = lines.filter((l) => l.includes("stopped by a")).length;
+    ok("crash-note-panic: a panic over a write that was refused while frozen loads the page again, at most twice, and leaves no crash note",
+      runs.length === 3 && runs.every(({ refused: [refused, panicked, recorded] }) =>
+        refused === "AbortError" && panicked === "RuntimeError" && recorded === null) &&
+      runs[0].back && runs[1].back && !runs[2].again &&
+      words.shown && words.text.endsWith("Reload to continue.") && words.linkText === "Reload" &&
+      after.note === null && after.loop === null && !after.noteShown && after.locks === 0 &&
+      said === 3 && crashes === 0,
+      JSON.stringify({ runs, text: words.text, note: after.note !== null, loop: after.loop !== null,
+        noteShown: after.noteShown, locks: after.locks, said, crashes }));
+  } finally {
+    await refusedPage.close().catch(() => {});
+  }
+
+  // 4d. The same in a browser without Web Locks, where the tab has the session by its entry in
+  //     mr.tab_owner. The page loads again before its worker has ended, with nothing of the
+  //     module's running any more (here the loader never hears of the worker's end, and the
+  //     module not of `pagehide`, so that it is always so). The entry must be gone by then, or
+  //     the new start takes it for another tab's. It goes behind a gate that is shut for good.
+  const peerPage = await Page.open("crash-note-panic-peer", null, 1280, 800);
+  try {
+    await peerPage.cmd("Page.addScriptToEvaluateOnNewDocument", { source: `(() => {
+      Object.defineProperty(Navigator.prototype, "locks", { configurable: true, get: () => undefined });
+      const remove = Storage.prototype.removeItem;
+      Storage.prototype.removeItem = function (key) {
+        const named = key === "mr.tab_owner" && this.getItem(key) !== null;
+        remove.apply(this, arguments);
+        if (named) sessionStorage.setItem("smoke.gate", JSON.stringify([window.__mrDbGate.reopen(), window.__mrDbGate.refused()]));
+      };
+      addEventListener("pagehide", (ev) => { if (window.__beforePanic) ev.stopImmediatePropagation(); }, true);
+    })()` });
+    await peerPage.navigate(pageUrl);
+    await peerPage.waitText("Log in to Matrix", 30000);
+    const ownerOf = () => peerPage.eval("(localStorage.getItem('mr.tab_owner') ?? '').split(':')[0]");
+    const ownerBefore = await ownerOf();
+    const panicked = await peerPage.eval(`(() => {
+      window.__beforePanic = true;
+      window.__mrCrashOverlay = { ...window.__mrCrashOverlay, notifyWorkerStopped() {} };
+      document.dispatchEvent(new Event("freeze"));
+      try { indexedDB.open("crash-note-panic-refused"); } catch (_) { /* refused */ }
+      try { window.wasmBindings.test_crash_hook_panic(); } catch (err) { return String(err?.name || "Error"); }
+      return "";
+    })()`);
+    const back = await peerPage.waitText("Log in to Matrix", 8000);
+    const anew = await peerPage.eval("window.__beforePanic !== true");
+    const ownerAfter = await ownerOf();
+    const gate = await peerPage.eval("sessionStorage.getItem('smoke.gate')");
+    ok("crash-note-panic: without Web Locks, a page that loads again after such a panic has the session itself again, its old entry gone behind a shut gate",
+      /^[0-9a-f]{16}$/.test(ownerBefore) && panicked === "RuntimeError" && anew && !!back && !(await peerPage.overlay()).shown &&
+        /^[0-9a-f]{16}$/.test(ownerAfter) && ownerAfter !== ownerBefore && gate === "[false,false]",
+      JSON.stringify({ named: ownerBefore !== "", panicked, anew, back: !!back, another: ownerAfter !== ownerBefore, gate,
+        text: (await peerPage.overlay()).text }));
+  } finally {
+    await peerPage.close().catch(() => {});
   }
 
   // 5. L4: Real non-panic Wasm `unreachable` trap from a requestAnimationFrame callback
@@ -21635,9 +22602,33 @@ if (part("browser-crash-safety")) {
     // 4. A1-8 + L1 + Nit 5 fallback when navigator.locks is absent:
     //    ONE_TAB warning stays visible, mr.tab_owner writes <16hex>:<ts> heartbeat, Tab B sees
     //    "Use here", stops Tab A cleanly, and exiting Tab B cleans up mr.tab_owner/mr.tab_bus.
-    const hideLocksScript = `Object.defineProperty(Navigator.prototype, "locks", { configurable: true, get: () => undefined });`;
+    // With the locks gone, the tab's entry in mr.tab_owner takes their place: whether the page
+    // may still write as that goes is told in smoke.gate. A full storage is one that takes no
+    // such entry until the page is frozen.
+    const hideLocksScript = `(() => {
+      if (!location.protocol.startsWith("http")) return;
+      Object.defineProperty(Navigator.prototype, "locks", { configurable: true, get: () => undefined });
+      const remove = Storage.prototype.removeItem;
+      Storage.prototype.removeItem = function (key) {
+        const named = key === "mr.tab_owner" && this.getItem(key) !== null;
+        remove.apply(this, arguments);
+        if (!named) return;
+        let may = true;
+        try { indexedDB.open("mr-check"); } catch (_) { may = false; }
+        this.setItem("smoke.gate", may ? "open" : "shut");
+      };
+      if (sessionStorage.getItem("smoke.full") === null) return;
+      let full = true;
+      document.addEventListener("freeze", () => { full = false; }, true);
+      const set = Storage.prototype.setItem;
+      Storage.prototype.setItem = function (key) {
+        if (full && key === "mr.tab_owner") throw new DOMException("full", "QuotaExceededError");
+        return set.apply(this, arguments);
+      };
+    })()`;
     const noLockA = await Page.open("h4-nolocks-a", "", 1280, 800);
     let noLockB = null;
+    let over = null;
     try {
       await noLockA.cmd("Page.addScriptToEvaluateOnNewDocument", { source: hideLocksScript });
       const fallbackLogsBefore = consoleLines.filter((l) => l.includes("using tab channel fallback")).length;
@@ -21666,15 +22657,16 @@ if (part("browser-crash-safety")) {
       const keysAfterExit = await noLockA.eval(`(() => ({
         owner: localStorage.getItem('mr.tab_owner'),
         bus: localStorage.getItem('mr.tab_bus'),
+        gate: localStorage.getItem('smoke.gate'),
       }))()`);
-      ok("browser-crash-safety: A1-8/L1/Nit5 navigator.locks=undefined keeps one-tab warning, heartbeats mr.tab_owner, hands off cleanly, and cleans keys on exit",
+      ok("browser-crash-safety: A1-8/L1/Nit5 navigator.locks=undefined keeps one-tab warning, heartbeats mr.tab_owner, hands off cleanly, and cleans keys on exit once nothing new is written",
         tabAReady && fallbackLogsAfter > fallbackLogsBefore &&
         tabAState.barNote === "Open matrix-rat in one tab only" &&
         /^[0-9a-f]{16}:[0-9]+$/.test(tabAState.owner) &&
         choice?.shown && choice.text.includes("open in another tab or window") &&
         choice.button === "Use here" && !choice.grid &&
         !!tabAStopped?.shown && tabBReady &&
-        keysAfterExit.owner === null && keysAfterExit.bus === null,
+        keysAfterExit.owner === null && keysAfterExit.bus === null && keysAfterExit.gate === "shut",
         `fallbackLogs=${fallbackLogsAfter - fallbackLogsBefore}, barNote=${tabAState.barNote}, owner=${tabAState.owner}, keysAfterExit=${JSON.stringify(keysAfterExit)}`);
 
       // Fallback heartbeat ownership check: if another tab's entry appears in mr.tab_owner
@@ -21696,9 +22688,124 @@ if (part("browser-crash-safety")) {
       ok("browser-crash-safety: fallback heartbeat stops tab instead of overwriting even a stale rival owner",
         tabBReopened && !!tabBStoppedOnRival?.shown && ownerAfterTick === rivalOwner,
         `stopped=${!!tabBStoppedOnRival?.shown}, ownerPreserved=${ownerAfterTick === rivalOwner}`);
+
+      // Awake again, a tab has the session only while mr.tab_owner still names it. Here nobody
+      // took over: its own entry is there, and it goes on. (Another tab of its window lies
+      // over it: a page in front is not frozen.)
+      const owner = () => noLockB.eval("localStorage.getItem('mr.tab_owner')");
+      const frozenLines = () => consoleLines.filter((l) => l.endsWith("matrix-rat: page frozen: paused sync")).length;
+      await noLockB.eval("localStorage.removeItem('mr.tab_owner')");
+      await noLockB.cmd("Page.bringToFront");
+      await noLockB.navigate(sessionUrl);
+      const startedAgain = await noLockB.waitText("Log in to Matrix", 30000);
+      const ownId = ((await owner()) ?? "").split(":")[0];
+      over = await Page.open("h4-nolocks-c", new URL("manifest.webmanifest", sessionUrl).href, 1280, 800,
+        "dark", noLockA.browserContextId, false);
+      await over.cmd("Page.bringToFront");
+      await noLockB.cmd("Emulation.setFocusEmulationEnabled", { enabled: false });
+      const frozenBefore = frozenLines();
+      await noLockB.cmd("Page.setWebLifecycleState", { state: "frozen" });
+      await sleep(500);
+      await noLockB.cmd("Page.setWebLifecycleState", { state: "active" });
+      await sleep(4500);
+      const goesOn = !(await noLockB.overlay()).shown;
+      const sameOwner = ((await owner()) ?? "").startsWith(`${ownId}:`);
+      const frozenOnce = frozenLines() - frozenBefore;
+      ok("browser-crash-safety: without Web Locks, a tab that wakes and finds its own entry goes on",
+        startedAgain && /^[0-9a-f]{16}$/.test(ownId) && frozenOnce === 1 && goesOn && sameOwner,
+        `started=${startedAgain}, frozen=${frozenOnce}, goesOn=${goesOn}, sameOwner=${sameOwner}`);
+
+      // And here another tab took over while it was frozen and was closed, which leaves nobody
+      // named. (The entry is taken away by hand: another tab would start only once it is old.)
+      await noLockB.cmd("Page.setWebLifecycleState", { state: "frozen" });
+      await sleep(500);
+      const frozenTwice = frozenLines() - frozenBefore;
+      await over.eval("localStorage.removeItem('mr.tab_owner')");
+      await noLockB.cmd("Page.setWebLifecycleState", { state: "active" });
+      const movedOn = (o) => o.shown && o.text.includes("moved to another tab");
+      const wokeStopped = await noLockB.waitOverlay(movedOn, "the waking tab's stop with nobody named", 10000);
+      const ownerLeft = await owner();
+      ok("browser-crash-safety: without Web Locks, a tab that wakes and finds nobody named stops, and names itself no more",
+        frozenTwice === 2 && !!wokeStopped && movedOn(wokeStopped) && ownerLeft === null,
+        `frozen=${frozenTwice}, stopped=${!!wokeStopped?.shown}, nobodyNamed=${ownerLeft === null}`);
+
+      // The same without a freeze the page is told of (Safari and Firefox tell of none): the
+      // next heartbeat finds its entry gone.
+      await noLockB.cmd("Page.bringToFront");
+      await noLockB.navigate(sessionUrl);
+      const runsAgain = await noLockB.waitText("Log in to Matrix", 30000);
+      await over.eval("localStorage.removeItem('mr.tab_owner')");
+      const beatStopped = await noLockB.waitOverlay(movedOn, "the stop at the next heartbeat", 10000);
+      const ownerAfterBeat = await owner();
+      ok("browser-crash-safety: without Web Locks, a running tab whose entry is gone stops at its next heartbeat",
+        runsAgain && !!beatStopped && movedOn(beatStopped) && ownerAfterBeat === null,
+        `runs=${runsAgain}, stopped=${!!beatStopped?.shown}, nobodyNamed=${ownerAfterBeat === null}`);
+
+      // A tab that could not write its entry yet (a full storage) is frozen, and then there is
+      // room. Asked meanwhile who has the session, it neither answers nor writes its entry
+      // now: awake again it would take that for its own, whoever took over in between. (A page
+      // frozen by DevTools still hears what it is asked, as a real one does before `resume`.)
+      await noLockB.cmd("Page.bringToFront");
+      await noLockB.eval("sessionStorage.setItem('smoke.full', '1'); true");
+      await noLockB.navigate(sessionUrl);
+      const runsUnnamed = (await noLockB.waitText("Log in to Matrix", 30000)) && (await owner()) === null;
+      await over.cmd("Page.bringToFront");
+      const frozenThen = frozenLines();
+      await noLockB.cmd("Page.setWebLifecycleState", { state: "frozen" });
+      await sleep(500);
+      const answers = await over.eval(`new Promise((done) => {
+        const channel = new BroadcastChannel("mr.tab");
+        let answers = 0;
+        channel.onmessage = (ev) => { if (String(ev.data).startsWith("alive:")) answers += 1; };
+        channel.postMessage("probe:0123456789abcdef");
+        setTimeout(() => { channel.close(); done(answers); }, 1000);
+      })`);
+      const namedAsleep = await owner();
+      await noLockB.cmd("Page.setWebLifecycleState", { state: "active" });
+      const unnamedStopped = await noLockB.waitOverlay(movedOn, "the waking tab's stop with no entry of its own", 10000);
+      ok("browser-crash-safety: without Web Locks, a frozen tab answers nobody and writes no entry, and stops when it wakes with none",
+        runsUnnamed && frozenLines() - frozenThen === 1 && answers === 0 && namedAsleep === null &&
+          !!unnamedStopped && movedOn(unnamedStopped) && (await owner()) === null,
+        `runs=${runsUnnamed}, frozen=${frozenLines() - frozenThen}, answers=${answers}, named=${namedAsleep !== null}, stopped=${!!unnamedStopped?.shown}`);
     } finally {
+      if (over) await over.close().catch(() => {});
       if (noLockB) await noLockB.close().catch(() => {});
       await noLockA.close().catch(() => {});
+    }
+
+    // 5. A start that fails once its worker has begun (here the text field is missing): the
+    //    page lets go of its locks when the worker has ended, and writes nothing from then on.
+    const failing = await Page.open("start-fails", "", 1280, 800);
+    try {
+      await failing.cmd("Page.addScriptToEvaluateOnNewDocument", { source: `(() => {
+        const get = Document.prototype.getElementById;
+        Document.prototype.getElementById = function (id) { return id === "field-text" ? null : get.call(this, id); };
+        window.__released = [];
+        const ask = LockManager.prototype.request;
+        LockManager.prototype.request = function (name, options, hold) {
+          return ask.call(this, name, options, (lock) => {
+            const held = hold(lock);
+            if (lock && String(name).startsWith("mr.")) Promise.resolve(held).then(() => {
+              let may = true;
+              try { indexedDB.open("mr-check"); } catch (_) { may = false; }
+              window.__released.push([name, may]);
+            });
+            return held;
+          });
+        };
+      })()` });
+      await failing.navigate(sessionUrl);
+      const said = await failing.waitOverlay((o) => o.shown && o.text.includes("could not start"), "a start that fails", 30000);
+      let released = [];
+      for (let n = 0; n < 50 && released.length < 2; n++) {
+        await sleep(100);
+        released = await failing.eval("window.__released");
+      }
+      ok("browser-crash-safety: a start that fails lets go of its locks only once it writes nothing more",
+        !!said?.shown && released.length === 2 && released.every(([, may]) => !may),
+        `said=${!!said?.shown}, released=${JSON.stringify(released)}`);
+    } finally {
+      await failing.close().catch(() => {});
     }
   }
 }
@@ -21835,12 +22942,15 @@ if (sessionUrl && part("session-end")) {
     const roomOpen = await openRoom(tabA, roomName, marker);
 
     // 9a. A message is refused for a token that ran out, the refresh is under way, and
-    //     the page freezes; the answer comes as it wakes.
+    //     the page freezes; the answer comes as it wakes, before its worker lock is back. If
+    //     the SDK wants to store something by then, that is refused, and the page loads
+    //     again. Either way the record has the new tokens, and the message is sent once.
     const refreshOf = (page) => page.eval("JSON.parse(localStorage.getItem('mr.session') || '{}').tokens?.refresh ?? null");
     const refreshBefore = await refreshOf(tabA);
     await tabA.key("3", "Digit3", 51, 1); // Alt-3 focus composer
     await sleep(100);
-    await tabA.type("a message with an old token");
+    const oldTokenText = "a message with an old token";
+    await tabA.type(oldTokenText);
     await tabA.eval("window.__endTokens.arm = true");
     await tabA.key("Enter", "Enter", 13);
     let refreshing = false;
@@ -21850,33 +22960,49 @@ if (sessionUrl && part("session-end")) {
     }
     const frozenBefore = linesWith("page frozen: paused sync and released worker lock");
     const resumedBefore = linesWith("page resumed: re-acquired worker lock and resumed sync");
+    const LOADS = "a write was refused while the page was frozen: this page loads again";
+    const loadsBefore = linesWith(LOADS);
     await tabA.cmd("Emulation.setFocusEmulationEnabled", { enabled: false });
     spacer = await Page.open("end-spacer", "about:blank", 1280, 800, "dark", tabA.browserContextId, false);
     await sleep(200);
     await tabA.cmd("Page.setWebLifecycleState", { state: "frozen" });
     await sleep(500);
     await tabA.cmd("Page.setWebLifecycleState", { state: "active" });
-    let resumed = false;
-    for (let i = 0; i < 100 && !resumed; i++) {
+    let [resumed, loadsAgain] = [false, false];
+    for (let i = 0; i < 100 && !resumed && !loadsAgain; i++) {
       await sleep(100);
       resumed = linesWith("page resumed: re-acquired worker lock and resumed sync") > resumedBefore;
+      loadsAgain = linesWith(LOADS) > loadsBefore;
     }
     let refreshAfter = null;
     // Well inside the 30 s after which a save that failed is tried again.
     for (let i = 0; i < 50 && refreshAfter !== "smoke-refresh-two"; i++) {
       await sleep(100);
-      refreshAfter = await refreshOf(tabA);
+      refreshAfter = await refreshOf(tabA).catch(() => null);
     }
-    const tokens = await tabA.eval("(({ refused, asked, answered }) => ({ refused, asked, answered }))(window.__endTokens)");
-    ok("session-end: tokens refreshed while the page was frozen are in the record once it runs again",
-      loggedIn && roomOpen && refreshBefore === "smoke-refresh-one" && refreshing &&
-        linesWith("page frozen: paused sync and released worker lock") > frozenBefore && resumed &&
-        tokens.answered === 1 && refreshAfter === "smoke-refresh-two",
-      JSON.stringify({ loggedIn, roomOpen, refreshing, resumed, ...tokens,
-        before: refreshBefore === "smoke-refresh-one", after: refreshAfter === "smoke-refresh-two" }));
+    const inRoom = async () => {
+      const res = await fetch(`${homeserver}/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/messages?dir=b&limit=20`,
+        { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(10000) }).catch(() => null);
+      const { chunk = [] } = res?.ok ? await res.json() : {};
+      return chunk.filter((event) => event.content?.body === oldTokenText).length;
+    };
+    for (let i = 0; i < 60 && (await inRoom()) === 0; i++) await sleep(250);
+    // A page in the background that loaded again draws nothing.
     await spacer.close();
     spacer = null;
     await tabA.cmd("Page.bringToFront");
+    const back = await tabA.waitFor((t) => isSyncedScreen(t) && t.includes(oldTokenText), "the page after its sleep", 30000);
+    await sleep(1000);
+    const sent = await inRoom();
+    // The counts of a page that loaded again went with it.
+    const tokens = await tabA.eval("(({ refused, asked, answered }) => ({ refused, asked, answered }))(window.__endTokens ?? {})");
+    ok("session-end: tokens refreshed while the page was frozen are in the record once it runs again",
+      loggedIn && roomOpen && refreshBefore === "smoke-refresh-one" && refreshing &&
+        linesWith("page frozen: paused sync and released worker lock") > frozenBefore &&
+        resumed !== loadsAgain && (loadsAgain || tokens.answered === 1) && back && sent === 1 &&
+        refreshAfter === "smoke-refresh-two",
+      JSON.stringify({ loggedIn, roomOpen, refreshing, resumed, loadsAgain, back, sent, ...tokens,
+        before: refreshBefore === "smoke-refresh-one", after: refreshAfter === "smoke-refresh-two" }));
     await tabA.cmd("Emulation.setFocusEmulationEnabled", { enabled: true });
 
     // 9b. The notifications stay while the login does: at another start, at one that
@@ -22041,19 +23167,42 @@ if (sessionUrl && part("session-end")) {
         afterStopC.term === 0 && !afterStopC.marker && afterStopC.draft,
       JSON.stringify({ loggedInAgain, roomThere, typedAgain, runsInB, sameC, text: stoppedC?.text, ...afterStopC }));
 
-    // 9g. The server ends that login (its device is logged out from elsewhere): the same as
-    //     a logout for the stopped tab.
+    // 9g. The server ends that login (its device is logged out from elsewhere). A server may
+    //     refuse the refresh of its tokens with a 403 then, as Tuwunel does: the app cannot
+    //     tell that from a login that only has to be confirmed, and asks for the password of
+    //     the same device. That login may live, so the stopped tab stays as it is, with its
+    //     draft; logged out there, it is over for both.
     // (Whatever the app asks for just then is refused, with the sync.)
-    expectedFailures.push({ under: "/_matrix/client/", status: 401,
-      after: "session-end: a tab that saw a logout and was logged in to again keeps its unsent draft at a later takeover" });
+    const TAKEN_LATER = "session-end: a tab that saw a logout and was logged in to again keeps its unsent draft at a later takeover";
+    expectedFailures.push({ under: "/_matrix/client/", status: 401, after: TAKEN_LATER });
     await api("POST", "logout", {}, laterToken);
+    await tabB.waitFor((t) => t.includes("Log in to Matrix") || t.includes("Re-authenticate session"), "the login's end", 60000);
+    const asksAgain = (await tabB.text()).includes("Re-authenticate session");
+    if (asksAgain) {
+      expectedFailures.push({ path: "/_matrix/client/v3/refresh", status: 403, after: TAKEN_LATER });
+      const soft = await tabB.eval("(({ soft_logout: soft, tokens }) => ({ soft, tokens: !!tokens }))(JSON.parse(localStorage.getItem('mr.session')))");
+      await sleep(3000);
+      const [stillC, overlayC, leftC] = [await tabC.eval(inOldDocument), await tabC.overlay(), await tabC.eval(left)];
+      ok("session-end: while a login the server ended waits for its password, the stopped tab stays and keeps its unsent draft",
+        soft.soft === true && !soft.tokens && stillC === true && overlayC.text === stoppedC?.text && overlayC.linkText === "Reload" &&
+          leftC.term === 0 && !leftC.marker && leftC.draft,
+        JSON.stringify({ ...soft, same: stillC, text: overlayC.text, ...leftC }));
+      expectedFailures.push({ under: "/_matrix/client/", status: 401,
+        after: "session-end: while a login the server ended waits for its password, the stopped tab stays and keeps its unsent draft" });
+      // Tab to "Log out" (its footer says so), then Enter.
+      for (let i = 0; i < 4 && !(await tabB.text()).includes("Enter log out"); i++) {
+        await tabB.key("Tab", "Tab", 9);
+        await sleep(200);
+      }
+      if ((await tabB.text()).includes("Enter log out")) await tabB.key("Enter", "Enter", 13);
+    }
     const endedInB = await tabB.waitText("Log in to Matrix", 60000);
     const tabCReloaded = await reloaded(tabC, 10000);
     const saidC = await tabC.waitOverlay((o) => o.shown && o.text.includes("logged out in another tab"), "the end's word", 10000);
     const afterEndC = await tabC.eval(left);
     ok("session-end: a login that the server ended loads the stopped tab again, too",
       sameC === true && endedInB && tabCReloaded && !!saidC?.shown && afterEndC.term === 0 && !afterEndC.marker && !afterEndC.draft,
-      JSON.stringify({ endedInB, tabCReloaded, text: saidC?.text, ...afterEndC }));
+      JSON.stringify({ asksAgain, endedInB, tabCReloaded, text: saidC?.text, ...afterEndC }));
   } finally {
     if (spacer) await spacer.close().catch(() => {});
     if (tabC) await tabC.close().catch(() => {});
@@ -22087,6 +23236,1172 @@ if (sessionUrl && part("session-end")) {
   }
 } else if (part("session-end")) {
   info("session-end needs a session page URL: skipped");
+}
+
+// The test server asked without a page, for the two opt-in parts below.
+async function askServer(token, method, path, body) {
+  const res = await fetch(`${new URL(sessionUrl).origin}/_matrix/client/v3/${path}`, {
+    method,
+    headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}), "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+    signal: AbortSignal.timeout(15000),
+  });
+  return { status: res.status, json: await res.json().catch(() => null) };
+}
+// `by` uses up a one-time key of the page whose saved login is `record`.
+const claimKey = (by, record) =>
+  askServer(by, "POST", "keys/claim", { one_time_keys: { [record.user]: { [record.device]: "signed_curve25519" } } });
+// The app fills up to 50 one-time keys at the server. Tuwunel can hold 100 after a login (its
+// first answer still counts none, and the app uploads again): the ones over are used up here,
+// so that the use of one more changes the account in the page's store, and uploads.
+async function useUpSpareKeys(by, record) {
+  const { json } = await askServer(record.tokens.access, "POST", "keys/upload", {});
+  for (let n = json?.one_time_key_counts?.signed_curve25519 ?? 0; n > 50; n--) await claimKey(by, record);
+}
+
+// A new account on the test server for one part, with a login of the check's own.
+async function newAccount(user, password) {
+  secret(password);
+  const body = { username: user, password, inhibit_login: true };
+  let made = await askServer("", "POST", "register", body);
+  if (made.status === 401 && made.json?.session) {
+    body.auth = { type: "m.login.registration_token",
+      token: process.env.MATRIX_RAT_TEST_REG_TOKEN || "devtoken", session: made.json.session };
+    made = await askServer("", "POST", "register", body);
+  }
+  const { json } = await askServer("", "POST", "login", { type: "m.login.password",
+    identifier: { type: "m.id.user", user }, password, initial_device_display_name: "smoke wake" });
+  secret(json?.access_token);
+  secrets.push(json?.user_id, json?.device_id);
+  return { token: json?.access_token ?? "", id: json?.user_id ?? "" };
+}
+// Logs in on a page's login screen: whether it synced and its screen is free, and what the
+// page keeps of the login.
+async function logInOn(page, user, password) {
+  await page.waitText("Log in to Matrix", 60000);
+  await page.clearField();
+  await page.type(new URL(sessionUrl).origin);
+  await page.key("Tab", "Tab", 9);
+  await page.type(user);
+  await page.key("Tab", "Tab", 9);
+  await page.type(password);
+  await page.key("Enter", "Enter", 13);
+  const loggedIn = (await page.waitFor((t) => isSyncedScreen(t), `the login on ${page.name}`, 60000)) &&
+    (await afterLogin(page, user));
+  const record = await page.eval("JSON.parse(localStorage.getItem('mr.session'))");
+  secret(record.store, record.tokens.access, record.tokens.refresh);
+  secrets.push(record.user, record.device);
+  return { loggedIn, record };
+}
+
+// Put into a page before its own scripts, with a binding `__raceNow`: tells when the page is
+// at one of the moments of the store race (below), and stays there until it is frozen.
+const RACE = `(() => {
+  const st = window.__race = { mode: null, marks: [], puts: [], uploads: 0 };
+  const signal = (what) => {
+    if (st.mode !== what) return;
+    st.mode = null;
+    st.marks.push(["signal", Date.now()]);
+    window.__raceNow(what);
+    // The order to freeze is here before anything else gets its turn.
+    const until = performance.now() + 150;
+    while (performance.now() < until) { /* stays */ }
+  };
+  for (const kind of ["freeze", "resume"]) {
+    document.addEventListener(kind, () => st.marks.push([kind, Date.now()]), true);
+  }
+  for (const name of ["arrayBuffer", "text"]) {
+    const orig = Response.prototype[name];
+    Response.prototype[name] = function () {
+      const read = orig.apply(this, arguments);
+      const url = this.url;
+      if (url.includes("/sync")) read.then(() => signal("answer"), () => {});
+      if (url.includes("/keys/upload")) read.then(() => { st.uploads += 1; signal("upload"); }, () => {});
+      return read;
+    };
+  }
+  const put = IDBObjectStore.prototype.put;
+  IDBObjectStore.prototype.put = function (value, key) {
+    const request = put.apply(this, arguments);
+    if (this.name === "core" && key === "account") {
+      st.puts.push(Date.now());
+      signal("put");
+    }
+    return request;
+  };
+})()`;
+// The bytes of the account in the crypto store of `record`'s login, as a hash, read from a
+// page of the origin that runs nothing of the app's.
+const accountOf = (reader, record) => reader.eval(`(async () => {
+  const db = await new Promise((done, fail) => {
+    const req = indexedDB.open(${JSON.stringify(`${record.store}::matrix-sdk-crypto`)});
+    req.onsuccess = () => done(req.result);
+    req.onerror = () => fail(req.error);
+  });
+  try {
+    const value = await new Promise((done, fail) => {
+      const req = db.transaction("core", "readonly").objectStore("core").get("account");
+      req.onsuccess = () => done(req.result);
+      req.onerror = () => fail(req.error);
+    });
+    // Nothing there would be the same before and after, and say that all is well.
+    if (value === undefined) throw new Error("no account in the store");
+    const plain = JSON.stringify(value, (_, v) => v instanceof ArrayBuffer ? [...new Uint8Array(v)]
+      : ArrayBuffer.isView(v) ? [...new Uint8Array(v.buffer, v.byteOffset, v.byteLength)] : v);
+    const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(plain));
+    return [...new Uint8Array(hash)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  } finally { db.close(); }
+})()`);
+// One try of the store race (below) on `tabA`, which `reader` lies over: why it does not
+// count, or whether tab A's older account came over tab B's, how long after waking tab A
+// wrote it, and whether it stopped.
+async function raceOnce({ tabA, reader, record, mode, news, user, settle }) {
+  const signalled = waitEvent("Runtime.bindingCalled", (e) => e.sessionId === tabA.sessionId, 45000).catch(() => null);
+  await tabA.eval(`window.__race.mode = ${JSON.stringify(mode)}; window.__race.marks = []; window.__race.puts = []; true`);
+  await news();
+  const seen = await signalled;
+  await tabA.cmd("Page.setWebLifecycleState", { state: "frozen" });
+  await sleep(400);
+  const tabB = await Page.open("race-b", null, 1280, 800, "dark", tabA.browserContextId);
+  let running = false;
+  let uploaded = false;
+  try {
+    await tabB.cmd("Page.addScriptToEvaluateOnNewDocument", { source: RACE.replace("window.__raceNow(what);", "") });
+    await tabB.navigate(sessionUrl);
+    const choice = await tabB.waitOverlay((o) => o.shown && o.button === "Use here", "Use here");
+    if (choice?.button === "Use here") await tabB.clickOverlayButton();
+    running = (await tabB.waitFor((t) => isSyncedScreen(t), "the session in tab B", 60000)) && (await afterStart(tabB, user));
+    const uploadsBefore = await tabB.eval("window.__race.uploads");
+    // Tab B has to write its account, which it does when it puts a new one-time key at the
+    // server. The use of one key need not lead there. How many are left comes with the answer
+    // to a sync, and Continuwuity answers a request that waits when a key is used up, but not
+    // one asked just after that: it waits for the next event, up to 30 s. The read receipt of
+    // the message is one, and with a popup over the room there is none. And where more than 50
+    // are left, no new key is wanted. So the next one is used up, until tab B did it.
+    for (let tries = 0; tries < 8 && !uploaded; tries++) {
+      await news();
+      for (let n = 0; n < 20 && !uploaded; n++) {
+        await sleep(100);
+        uploaded = (await tabB.eval("window.__race.uploads")) > uploadsBefore;
+      }
+    }
+    await sleep(1000);
+  } finally {
+    await tabB.close().catch(() => {});
+  }
+  await sleep(500);
+  const ofB = await accountOf(reader, record);
+  await tabA.cmd("Page.setWebLifecycleState", { state: "active" });
+  const stop = await tabA.waitOverlay((o) => o.shown && o.text.includes("this page stopped"), "tab A's stop", 10000);
+  await sleep(settle);
+  const after = await accountOf(reader, record);
+  const { marks, puts } = await tabA.eval("({ marks: window.__race.marks, puts: window.__race.puts })");
+  const froze = marks.find(([kind]) => kind === "freeze")?.[1] ?? 0;
+  const woke = marks.find(([kind]) => kind === "resume")?.[1] ?? Infinity;
+  return {
+    missed: seen && froze && running && uploaded ? "" : `seen=${!!seen},froze=${!!froze},running=${running},uploaded=${uploaded}`,
+    over: after !== ofB,
+    late: puts.filter((at) => at >= woke).map((at) => at - woke),
+    stopped: !!stop?.shown,
+  };
+}
+// Put before a page's own scripts: its gate before the stores (`DB_GATE_JS` in
+// tools/post_build.py) is never armed, so that nothing is refused.
+const UNGATED = `(() => {
+  let gate = null;
+  Object.defineProperty(window, "__mrDbGate", {
+    get: () => gate,
+    set: (real) => { gate = Object.freeze({ ...real, arm() {} }); },
+  });
+})();`;
+
+// What the parts about a frozen tab share.
+const linesOf = (said) => consoleLines.filter((line) => line.includes(`matrix-rat: ${said}`)).length;
+const LOADS_AGAIN = "a write was refused while the page was frozen: this page loads again";
+const RUNS_ON = "page resumed: re-acquired worker lock and resumed sync";
+const STOPS = "a write was refused while the page was frozen: this page stopped";
+const SLEPT = "The browser put this page to sleep in the middle of its work.";
+// Whether the browser would ask before leaving the page: the app's answer to `beforeunload`.
+const wouldAsk = (page) => page.eval(`(() => {
+  const leaving = document.createEvent("BeforeUnloadEvent");
+  leaving.initEvent("beforeunload", false, true);
+  window.dispatchEvent(leaving);
+  return leaving.defaultPrevented;
+})()`);
+async function openRoomBy(page, name) {
+  await page.key("k", "KeyK", 75, 2);
+  await page.type(name.toLowerCase());
+  if (await page.waitFor((t) => t.split("\n").slice(2).some((l) => l.slice(0, 28).includes(name)), `${name} in the list`, 30000)) {
+    await page.key("Enter", "Enter", 13);
+  }
+  return page.waitFor((t) => t.split("\n")[0].includes(name), `the room ${name}`, 15000);
+}
+// Whether `said` is in the composer, and not among the messages above it.
+const isWritten = (screen, said) => {
+  const [above, below] = screen.split("3 Message");
+  return below !== undefined && below.includes(said) && !above.includes(said);
+};
+
+// --- 9b. A tab that the browser froze, and that wakes: it runs on, it loads again, or it has stopped ---
+if (sessionUrl && part("wake")) {
+  const run = Math.random().toString(36).slice(2, 8);
+  const password = `wake-${run}-pass`;
+  const user = `wake_tab_${run}`;
+  const own = await newAccount(user, password);
+  const sender = await newAccount(`wake_by_${run}`, password);
+  const room = (await askServer(sender.token, "POST", "createRoom", { name: "Wake", preset: "private_chat", invite: [own.id] })).json?.room_id ?? "";
+  secrets.push(room);
+  await askServer(own.token, "POST", `join/${encodeURIComponent(room)}`, {});
+  const tab = await Page.open("wake", null);
+  const dir = mkdtempSync(join(tmpdir(), "mr-wake-"));
+  writeFileSync(join(dir, "wake-notes.txt"), "notes");
+  let over = null;
+  try {
+    await tab.cmd("Runtime.addBinding", { name: "__raceNow" });
+    await tab.cmd("Page.setInterceptFileChooserDialog", { enabled: true });
+    await tab.cmd("Page.addScriptToEvaluateOnNewDocument", { source: RACE });
+    await tab.navigate(sessionUrl);
+    const { loggedIn, record } = await logInOn(tab, user, password);
+    const opened = await openRoomBy(tab, "Wake");
+    await useUpSpareKeys(sender.token, record);
+    let sent = 0;
+    const news = async () => {
+      await claimKey(sender.token, record);
+      sent += 1;
+      await askServer(sender.token, "PUT", `rooms/${encodeURIComponent(room)}/send/m.room.message/wake_${run}_${sent}`, { msgtype: "m.text", body: `news-${sent}` });
+    };
+    // In the background as a real tab: another one of its window lies over it.
+    over = await Page.open("wake-over", new URL("manifest.webmanifest", sessionUrl).href, 1280, 800, "dark", tab.browserContextId, false);
+    await tab.cmd("Emulation.setFocusEmulationEnabled", { enabled: false });
+    const freeze = async () => {
+      await over.cmd("Page.bringToFront");
+      await sleep(300);
+      await tab.cmd("Page.setWebLifecycleState", { state: "frozen" });
+      await sleep(500);
+    };
+    // As when its user comes back: shown, which wakes it.
+    const wake = async (said) => {
+      const before = linesOf(said);
+      await tab.cmd("Page.bringToFront");
+      await tab.cmd("Page.setWebLifecycleState", { state: "active" });
+      for (let n = 0; n < 50 && linesOf(said) === before; n++) await sleep(100);
+      return linesOf(said) - before;
+    };
+    await tab.eval("window.__sameDocument = true");
+
+    await freeze();
+    const ranOn = await wake(RUNS_ON);
+    await news();
+    const syncsOn = await tab.waitText("news-1", 15000);
+    const same = await tab.eval("window.__sameDocument === true");
+    ok("wake: a tab that was frozen while nothing was written runs on, and syncs, without loading again",
+      loggedIn && opened && ranOn === 1 && syncsOn && same && !(await tab.overlay()).shown,
+      `ran on=${ranOn}, synced=${syncsOn}, same document=${same}`);
+
+    await tab.type("half a sentence");
+    await sleep(2500);
+    const startsBefore = linesOf("session restored");
+    await freeze();
+    const refused = await tab.eval(`(() => { try { indexedDB.open("mr-check"); return ""; } catch (err) { return err.name; } })()`);
+    const again = await wake(LOADS_AGAIN);
+    const back = await tab.waitFor((t) => isSyncedScreen(t) && t.split("\n")[0].includes("Wake") && isWritten(t, "half a sentence"),
+      "the room and its draft after the reload", 30000);
+    const starts = linesOf("session restored") - startsBefore;
+    const anew = await tab.eval("window.__sameDocument === undefined");
+    ok("wake: a tab that was refused a write while it was frozen loads again once, with the same room and its draft",
+      refused === "AbortError" && again === 1 && back && starts === 1 && anew,
+      `refused=${refused}, said=${again}, back=${back}, starts=${starts}, new document=${anew}`);
+
+    // Where the browser would ask before the page is left, it does not load again by itself:
+    // it stops, and says what is to be done again. Its Reload link does the rest.
+    const refusedAndStops = async () => {
+      // It has not loaded again by itself just now, which would be reason enough to stop.
+      await tab.eval("sessionStorage.removeItem('mr.load_again'); window.__sameDocument = true");
+      const starts = linesOf("session restored");
+      await freeze();
+      const why = await tab.eval(`(() => { try { indexedDB.open("mr-check"); return ""; } catch (err) { return err.name; } })()`);
+      const stopped = await wake(STOPS);
+      await sleep(1500);
+      const same = await tab.eval("window.__sameDocument === true").catch(() => false);
+      return { why, stopped, stays: same && linesOf("session restored") === starts, ...(await tab.overlay()) };
+    };
+    const reloadByHand = async (what) => {
+      await tab.eval("document.getElementById('overlay-link')?.click(); true").catch(() => {});
+      return tab.waitFor((t) => isSyncedScreen(t) && t.split("\n")[0].includes("Wake"), what, 30000);
+    };
+    const pickFile = async () => {
+      const chosen = waitEvent("Page.fileChooserOpened", (d) => d.sessionId === tab.sessionId, 15000).catch(() => null);
+      await tab.key("a", "KeyA", 65, 1);
+      const chooser = await chosen;
+      if (chooser) await tab.cmd("DOM.setFileInputFiles", { backendNodeId: chooser.backendNodeId, files: [join(dir, "wake-notes.txt")] });
+      return !!chooser && (await tab.waitFor((t) => t.includes("wake-notes.txt") && t.includes("✕"), "the picked file", 10000));
+    };
+    const askedBefore = await wouldAsk(tab);
+
+    // A page the browser keeps for the back button (Safari does, with one like this) begins no
+    // write there, and shown again it loads anew without asking, whatever is not sent: with the
+    // gate shut it could not go on if the user said no.
+    const heldBack = (await pickFile()) && (await wouldAsk(tab));
+    const askedToLeave = waitEvent("Page.javascriptDialogOpening", (d) => d.sessionId === tab.sessionId, 6000).then(async () => {
+      await tab.cmd("Page.handleJavaScriptDialog", { accept: true }).catch(() => {});
+      return true;
+    }, () => false);
+    await tab.eval("window.__sameDocument = true");
+    const keptRefused = await tab.eval(`(() => {
+      window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+      let refused = "";
+      try { indexedDB.open("mr-check"); } catch (err) { refused = err.name; }
+      setTimeout(() => window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true })), 100);
+      return refused;
+    })()`);
+    const keptAsked = await askedToLeave;
+    const keptBack = await tab.waitFor((t) => isSyncedScreen(t) && t.split("\n")[0].includes("Wake"), "the page kept for the back button", 30000);
+    const keptAnew = await tab.eval("window.__sameDocument === undefined");
+    ok("wake: a page kept for the back button begins no write, and loads itself again without asking when it is shown",
+      heldBack && keptRefused === "AbortError" && !keptAsked && keptBack && keptAnew,
+      `would ask=${heldBack}, refused=${keptRefused}, asked=${keptAsked}, back=${keptBack}, new document=${keptAnew}`);
+
+    const waits = await pickFile();
+    const askedWithFile = await wouldAsk(tab);
+    const withFile = await refusedAndStops();
+    const fileBack = await reloadByHand("the room after the reload by hand");
+    ok("wake: with a file picked and not sent, for which the browser would ask, the tab does not load again by itself: it says that the file has to be added again",
+      waits && !askedBefore && askedWithFile && withFile.why === "AbortError" && withFile.stopped === 1 && withFile.stays &&
+        withFile.linkText === "Reload" && withFile.text === `${SLEPT} Reload to continue. Files or a recording that were not sent have to be added again.` && fileBack,
+      `waits=${waits}, would ask=${askedBefore}/${askedWithFile}, refused=${withFile.why}, said=${withFile.stopped}, stays=${withFile.stays}, text=${withFile.text}, back=${fileBack}`);
+
+    // A message begun to somebody there is no chat with yet, whose chat the server is still
+    // making, is stored nowhere: the stopped page offers it.
+    const making = [];
+    const paused = {
+      method: "Fetch.requestPaused",
+      predicate: (d) => d.sessionId === tab.sessionId,
+      resolve: (params) => {
+        eventListeners.push(paused);
+        making.push(params.requestId);
+      },
+    };
+    const withBegun = {};
+    eventListeners.push(paused);
+    try {
+      await tab.cmd("Fetch.enable", { patterns: [{ urlPattern: "*/createRoom*", requestStage: "Request" }] });
+      await tab.key("p", "KeyP", 80, 2);
+      await tab.waitText("Command palette", 10000);
+      await tab.type("Start a direct chat");
+      await tab.key("Enter", "Enter", 13);
+      await tab.waitText("User ID", 10000);
+      await tab.type(`@nobody_${run}:${own.id.split(":").slice(1).join(":")}`);
+      await tab.key("Enter", "Enter", 13);
+      for (let n = 0; n < 100 && making.length === 0; n++) await sleep(100);
+      await tab.type("begun for you");
+      withBegun.begun = making.length === 1 && (await tab.waitText("begun for you", 10000));
+      withBegun.wouldAsk = await wouldAsk(tab);
+      Object.assign(withBegun, await refusedAndStops());
+      withBegun.offered = await tab.eval(`(() => {
+        const button = document.getElementById("overlay-draft");
+        return !button.hidden && button.textContent === "Copy unsent draft" && button.__mrDraft === "begun for you";
+      })()`);
+      withBegun.back = await reloadByHand("the room after the reload with a message begun");
+    } finally {
+      await tab.cmd("Fetch.disable").catch(() => {});
+      const at = eventListeners.indexOf(paused);
+      if (at >= 0) eventListeners.splice(at, 1);
+    }
+    ok("wake: with a message begun for a chat that is not there yet the tab does not load again by itself: it says so, and offers the message",
+      withBegun.begun && withBegun.wouldAsk && withBegun.why === "AbortError" && withBegun.stopped === 1 && withBegun.stays &&
+        withBegun.linkText === "Reload" && withBegun.offered && withBegun.back &&
+        withBegun.text === `${SLEPT} Reload to continue. The message you began for a new chat is stored nowhere: take it along with “Copy unsent draft”, or write it again.`,
+      `begun=${withBegun.begun}, would ask=${withBegun.wouldAsk}, refused=${withBegun.why}, said=${withBegun.stopped}, stays=${withBegun.stays}, text=${withBegun.text}, offers it=${withBegun.offered}, back=${withBegun.back}`);
+
+    // A recovery key on the screen is not shown again: after the reload the app offers a new
+    // one, once nothing is written in the composer.
+    const composer = await tab.find("3 Message");
+    if (composer) await tab.click(composer[0], composer[1] + (await tab.geometry()).cellH);
+    await tab.key("End", "End", 35);
+    for (let n = 0; n < "half a sentence".length; n++) await tab.key("Backspace", "Backspace", 8);
+    const keyShown = async (title) => {
+      const shown = await tab.waitFor((t) => t.includes(title) || t.includes("account password"), title, 30000);
+      if (shown && (await tab.text()).includes("account password")) {
+        await sleep(1200);
+        await tab.type(password);
+        await tab.key("Enter", "Enter", 13);
+        await tab.waitText(title, 30000);
+      }
+      const flat = (await tab.text()).replace(/[│╭╮╰╯─]/g, " ").replace(/\s+/g, " ");
+      const key = /\b(Es[1-9A-HJ-NP-Za-km-z]{2}(?:\s+[1-9A-HJ-NP-Za-km-z]{4}){11})\b/.exec(flat)?.[1] ?? "";
+      if (key) {
+        secret(key);
+        secrets.push(...key.split(/\s+/));
+      }
+      return flat.includes(title) && !!key;
+    };
+    // The page of the key backup, once it shows `button` and may do it; then that button.
+    const onKeyBackup = async (button, also = () => true) => {
+      await tab.key("p", "KeyP", 80, 2);
+      await tab.waitText("Command palette", 10000);
+      await tab.type("Key backup");
+      await tab.key("Enter", "Enter", 13);
+      const there = await tab.waitFor((t) => t.includes(button) && !t.includes("not known yet") && also(t), `${button} on the page of the key backup`, 20000);
+      const at = await tab.find(button);
+      if (at) await tab.click(at[0], at[1]);
+      return there && !!at;
+    };
+    await onKeyBackup("Set up recovery…");
+    await tab.waitText("Setting up recovery backs up", 10000);
+    await sleep(1200);
+    await tab.key("Enter", "Enter", 13);
+    const shownFirst = await keyShown("Your recovery key");
+    const askedWithKey = await wouldAsk(tab);
+    const withKey = await refusedAndStops();
+    ok("wake: with a recovery key on the screen the tab does not load again by itself: it says how to make a new one",
+      shownFirst && askedWithKey && withKey.why === "AbortError" && withKey.stopped === 1 && withKey.stays && withKey.linkText === "Reload" &&
+        withKey.text === `${SLEPT} Reload to continue. If you did not save your new recovery key, make a new one: open Settings, then Key backup.`,
+      `shown=${shownFirst}, would ask=${askedWithKey}, refused=${withKey.why}, said=${withKey.stopped}, stays=${withKey.stays}, text=${withKey.text}`);
+    const keyBack = await reloadByHand("the room after the reload with a key");
+    // By itself, at that start; put away, and then at the place the stopped page named.
+    const offered = await tab.waitText("Make a new key", 25000);
+    await sleep(1200);
+    await tab.key("Escape", "Escape", 27);
+    await tab.waitGone("Make a new key", 5000);
+    const notGood = await onKeyBackup("Reset recovery key…", (t) => t.includes("you have not said") && !t.includes("your recovery key unlocks"));
+    // It takes the place of another key: that is asked twice, and Enter falls on the button
+    // that changes nothing.
+    const makeNew = async (page) => {
+      const there = await tab.waitText(page, 10000);
+      await sleep(1200);
+      const at = await tab.find("Make a new key");
+      if (at) await tab.click(at[0], at[1]);
+      return there && !!at;
+    };
+    const askedTwice = (await makeNew("takes the place of the one you have")) && (await makeNew("Keep the old key"));
+    const shownAnew = await keyShown("Your new recovery key");
+    ok("wake: the start after it offers a new recovery key, the key backup does not call the lost one good, and a new one can be made there",
+      keyBack && offered && notGood && askedTwice && shownAnew,
+      `back=${keyBack}, offered=${offered}, not called good=${notGood}, asked twice=${askedTwice}, made=${shownAnew}`);
+    const savedAt = await tab.find("I've saved it");
+    await sleep(1200);
+    if (savedAt) await tab.click(savedAt[0], savedAt[1]);
+    await tab.waitGone("Your new recovery key", 10000);
+    for (let n = 0; n < 4 && (await tab.text()).includes("Key backup"); n++) {
+      await tab.key("Escape", "Escape", 27);
+      await sleep(300);
+    }
+
+    await afterStart(tab, user);
+    await over.cmd("Page.bringToFront");
+    await sleep(1000);
+    const race = await raceOnce({ tabA: tab, reader: over, record, mode: "put", news, user, settle: 1000 });
+    ok("wake: a tab frozen in a write of its keys leaves those of the tab that took over as they are, and stops",
+      race.missed === "" && !race.over && race.late.length === 0 && race.stopped,
+      `missed=${race.missed}, written over=${race.over}, writes after waking=${race.late.length}, stopped=${race.stopped}`);
+  } finally {
+    if (over) await over.close().catch(() => {});
+    await tab.close().catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+    for (const { token } of [own, sender]) {
+      await askServer(token, "POST", `rooms/${encodeURIComponent(room)}/leave`, {}).catch(() => {});
+      await askServer(token, "POST", "logout/all", {}).catch(() => {});
+    }
+  }
+}
+
+// --- 10. Opt-in (SMOKE_ONLY=store-race, or store-race-<moment> for one): a tab that wakes, and the account in the store ---
+// Tab A is frozen while it handles a sync's answer; tab B takes the session over, moves
+// the account on (a one-time key is claimed, so it uploads a new one) and is closed; A
+// wakes. Whether A then writes its older account over B's shows in the bytes of the
+// crypto store's account, read from a third page of the origin before and after. A is
+// frozen at three moments, each TRIES times (less where it wrote over it three times):
+//   put     its write of the account has begun;
+//   answer  the answer is read, and nothing of it is handled yet but what needs no store;
+//   upload  the answer to its upload of keys is read, which the account has yet to take in.
+// store-race-ungated (or store-race-ungated-<moment>) is the check of this check: with the
+// gate of tab A's page out of the way its older account must be found over B's. Not at
+// "upload": there nothing was seen to be written after waking without the gate either (the
+// app ends its sync as it freezes), and the count alone is told.
+const RACE_MOMENTS = ["put", "answer", "upload"];
+const raceRuns = ["store-race", "store-race-ungated"].flatMap((part) => {
+  for (const name of [part, ...RACE_MOMENTS.map((m) => `${part}-${m}`)]) knownParts.add(name);
+  return RACE_MOMENTS.filter((m) => only?.has(part) || only?.has(`${part}-${m}`))
+    .map((mode) => ({ mode, gated: part === "store-race" }));
+});
+if (sessionUrl && raceRuns.length > 0) {
+  const TRIES = 10;
+  const call = async (...asked) => (await askServer(...asked)).json;
+  const loginOf = async (user) => {
+    const answer = await call("", "POST", "login", { type: "m.login.password",
+      identifier: { type: "m.id.user", user }, password: `${user}pass`, initial_device_display_name: "smoke store-race" });
+    secret(answer?.access_token);
+    return answer?.access_token ?? "";
+  };
+  secret("bobpass", "alicepass");
+  const alice = await loginOf("alice");
+  const tabA = await Page.open("race-a", null, 1280, 800);
+  const context = tabA.browserContextId;
+  let reader = null;
+  let bob = "";
+  let room = "";
+  try {
+    await tabA.cmd("Runtime.addBinding", { name: "__raceNow" });
+    await tabA.cmd("Page.addScriptToEvaluateOnNewDocument", { source: RACE });
+    let ungated = null;
+    const loadA = async (gated) => {
+      if (!gated && !ungated) {
+        ungated = (await tabA.cmd("Page.addScriptToEvaluateOnNewDocument", { source: UNGATED })).identifier;
+      } else if (gated && ungated) {
+        await tabA.cmd("Page.removeScriptToEvaluateOnNewDocument", { identifier: ungated });
+        ungated = null;
+      }
+      await tabA.navigate(sessionUrl);
+    };
+    await loadA(raceRuns[0].gated);
+    const { loggedIn, record } = await logInOn(tabA, "bob", "bobpass");
+    bob = record.tokens.access;
+    room = (await call(bob, "POST", "createRoom", { name: "Race", preset: "private_chat" }))?.room_id ?? "";
+    secrets.push(room);
+    // A page of the origin that runs nothing of the app's.
+    reader = await Page.open("race-reader", new URL("manifest.webmanifest", sessionUrl).href, 1280, 800, "dark", context, false);
+    await useUpSpareKeys(alice, record);
+    // Something for the sync to bring, and a one-time key less on the server.
+    let sent = 0;
+    const news = async () => {
+      await claimKey(alice, record);
+      sent += 1;
+      await call(bob, "PUT", `rooms/${encodeURIComponent(room)}/send/m.room.message/race_${Date.now()}_${sent}`, { msgtype: "m.text", body: "news" });
+    };
+    await tabA.cmd("Emulation.setFocusEmulationEnabled", { enabled: false });
+    await reader.cmd("Page.bringToFront");
+    const restored = () => consoleLines.filter((line) => line.includes("matrix-rat: session restored")).length;
+    // Tab A stays in the background, where a page draws nothing: its own line says that it runs.
+    const startA = async (gated) => {
+      const before = restored();
+      await loadA(gated);
+      for (let n = 0; n < 300 && restored() === before; n++) await sleep(100);
+      await sleep(3000);
+    };
+    let gatedNow = raceRuns[0].gated;
+    for (const { mode, gated } of raceRuns) {
+      const label = `store-race${gated ? "" : "-ungated"} "${mode}"`;
+      if (gated !== gatedNow) await startA(gated);
+      gatedNow = gated;
+      let tried = 0;
+      let over = 0;
+      let late = 0;
+      let noticed = 0;
+      let lateMost = 0;
+      const missed = [];
+      for (let i = 0; i < TRIES && over < 3; i++) {
+        watch(`${label}, ${i + 1}`);
+        const one = await raceOnce({ tabA, reader, record, mode, news, user: "bob", settle: 2500 });
+        if (one.missed) {
+          missed.push(one.missed);
+        } else {
+          tried += 1;
+          info(`${label} ${tried}: ${one.over ? "written over" : "as tab B left it"}, ${one.late.length} write(s) after waking`);
+          if (one.over) over += 1;
+          if (one.late.length > 0) late += 1;
+          lateMost = Math.max(lateMost, ...one.late);
+          if (one.stopped) noticed += 1;
+        }
+        await startA(gated);
+      }
+      info(`${label}: ${tried} tries, the account written over in ${over}, tab A wrote it after waking in ${late}` +
+        ` (at most ${lateMost} ms after), tab A stopped in ${noticed}${missed.length ? `; not counted: ${missed.join(" | ")}` : ""}`);
+      if (gated) {
+        ok(`${label}: a tab that wakes leaves the other tab's account as it is, and stops`,
+          loggedIn && tried >= 5 && over === 0 && late === 0 && noticed === tried,
+          `written over in ${over} of ${tried}, written at all in ${late}, stopped in ${noticed}`);
+      } else if (mode === "upload") {
+        ok(`${label}: counted without the gate`, loggedIn && tried >= 5, `written over in ${over} of ${tried}`);
+      } else {
+        ok(`${label}: without the gate the check sees the older account written over the other tab's`,
+          loggedIn && over > 0, `${over} of ${tried}`);
+      }
+    }
+  } finally {
+    watch("store-race, the end");
+    await tabA.close().catch(() => {});
+    if (reader) await reader.close().catch(() => {});
+    if (room) {
+      await call(bob, "POST", `rooms/${encodeURIComponent(room)}/leave`, {}).catch(() => {});
+      await call(bob, "POST", `rooms/${encodeURIComponent(room)}/forget`, {}).catch(() => {});
+    }
+    for (const token of [bob, alice]) if (token) await call(token, "POST", "logout", {}).catch(() => {});
+  }
+}
+
+// --- 11. Opt-in (SMOKE_ONLY=wake-count, or wake-count-<case> for one): what the gate at the database has to refuse ---
+// The page's gate shuts the databases to writing while the page is frozen and until it knows,
+// awake again, that the session is still its own (`on_resume`). A write refused then costs a
+// reload. This counts, on a page nobody takes the session from, how often that is: the page's
+// own gate is out of the way, the script below stands in its place, refuses nothing, and
+// notes from `freeze` until `on_resume` has settled each write transaction begun, each
+// database opened or deleted, and the write transactions still open at the freeze. Of those
+// the gate aborts the ones with a request still waiting; Chromium refuses to abort one
+// whose requests are all answered, as it is being written already. Each case freezes and
+// wakes its page TRIES times:
+//   idle       nothing happens meanwhile;
+//   idle-long  nothing, but for longer than the server holds a sync request open;
+//   news       a message and the use of a one-time key wait for the page as it wakes;
+//   mid-sync   frozen while a sync's answer is handled: as its first write begins, in the
+//              next try its second, up to the fifth (or once all of it is handled);
+//   phone      as news, on a phone's screen with a CPU four times slower.
+// With "-ended" at the end of the name, the script also ends the open sync requests as the
+// page freezes.
+const WAKE_CASES = {
+  idle: { asleep: 1500 },
+  "idle-long": { asleep: 35000 },
+  news: { asleep: 1500, news: true },
+  "mid-sync": { asleep: 1500, news: true, mid: true },
+  phone: { asleep: 1500, news: true, phone: true },
+};
+const wakeRuns = [false, true].map((ended) => Object.keys(WAKE_CASES).filter((name) => {
+  const parts = ended ? ["wake-count", `wake-count-${name}-ended`] : ["wake-count", `wake-count-${name}`];
+  for (const known of parts) knownParts.add(known);
+  return parts.some((asked) => only?.has(asked));
+}));
+if (sessionUrl && wakeRuns.some((names) => names.length > 0)) {
+  const TRIES = 20;
+  const run = Math.random().toString(36).slice(2, 8);
+  const password = `wake-${run}-pass`;
+  secret(password);
+  const GATE = (endSyncs) => `(() => {
+    const st = window.__gate = { shut: false, froze: 0, woke: 0, settled: 0, begun: [], open: [],
+      syncsOpen: 0, syncsEnded: 0, endedLate: 0, ranFrozen: 0, answersLate: 0, spans: [], armed: null, last: 0 };
+    const now = () => performance.now();
+    // "crypto", "event_cache", ...: the name's first half is this login's own, and all there
+    // is of the state store's name.
+    const kind = (name) => (/::(.+)$/.exec(String(name))?.[1] ?? "state").replace(/^matrix-sdk-/, "");
+    const writes = new Map();
+    const syncs = new Set();
+    const note = (what) => {
+      st.last = now();
+      if (st.shut) st.begun.push([what, st.woke ? Math.round(now() - st.woke) : -1]);
+    };
+    // The answer being handled: when it was read, its last write so far, how many it had.
+    const answer = () => st.spans[st.spans.length - 1];
+    const midSync = () => {
+      st.armed = null;
+      window.__gateNow("mid-sync");
+      // The order to freeze is here before most else gets its turn.
+      const until = now() + 150;
+      while (now() < until) { /* stays */ }
+    };
+    // A sync's request that is over while the page freezes or sleeps.
+    const syncEnded = () => {
+      st.syncsEnded += 1;
+      if (st.ranFrozen) st.endedLate += 1;
+    };
+    const begin =IDBDatabase.prototype.transaction;
+    IDBDatabase.prototype.transaction = function (stores, mode) {
+      const tx = begin.apply(this, arguments);
+      if (mode !== undefined && mode !== "readonly") {
+        const names = typeof stores === "string" ? [stores] : [...stores];
+        const what = "write " + kind(this.name) + "(" + names.join("+") + ")";
+        note(what);
+        writes.set(tx, { what, requests: [], committed: false });
+        const ended = () => {
+          writes.delete(tx);
+          st.last = now();
+          if (!st.shut && answer()) answer()[1] = now();
+        };
+        tx.addEventListener("complete", ended);
+        tx.addEventListener("abort", ended);
+        if (!st.shut && answer()) answer()[2] += 1;
+        if (st.armed && answer()?.[0] > st.armed.at && answer()[2] >= st.armed.write) midSync();
+      }
+      return tx;
+    };
+    for (const [proto, methods] of [
+      [IDBObjectStore.prototype, ["add", "put", "delete", "clear", "get", "getKey", "getAll", "getAllKeys", "count", "openCursor", "openKeyCursor"]],
+      [IDBIndex.prototype, ["get", "getKey", "getAll", "getAllKeys", "count", "openCursor", "openKeyCursor"]],
+      [IDBCursor.prototype, ["update", "delete"]],
+    ]) {
+      for (const method of methods) {
+        const real = proto[method];
+        proto[method] = function () {
+          const request = real.apply(this, arguments);
+          writes.get(request.transaction)?.requests.push(request);
+          return request;
+        };
+      }
+    }
+    // The SDK commits by itself: from then on nothing can undo the write, though its requests
+    // still wait for their answers.
+    const commit = IDBTransaction.prototype.commit;
+    IDBTransaction.prototype.commit = function () {
+      const write = writes.get(this);
+      if (write) write.committed = true;
+      return commit.apply(this, arguments);
+    };
+    for (const method of ["open", "deleteDatabase"]) {
+      const real = IDBFactory.prototype[method];
+      IDBFactory.prototype[method] = function (name) {
+        note((method === "open" ? "open " : "delete ") + kind(name));
+        return real.apply(this, arguments);
+      };
+    }
+    const realFetch = window.fetch;
+    window.fetch = function (input, init) {
+      const url = typeof input === "string" ? input : (input && input.url) || String(input);
+      if (!/\\/sync(\\?|$)/.test(url)) return realFetch.apply(this, arguments);
+      let request = new Request(input, init);
+      const sync = { end: null };
+      request.signal.addEventListener("abort", () => {
+        if (syncs.delete(sync) && st.shut && !st.woke) syncEnded();
+      }, { once: true });
+      if (${endSyncs}) {
+        const own = new AbortController();
+        const theirs = request.signal;
+        if (theirs.aborted) own.abort(theirs.reason);
+        else theirs.addEventListener("abort", () => own.abort(theirs.reason), { once: true });
+        request = new Request(request, { signal: own.signal });
+        sync.end = () => {
+          syncs.delete(sync);
+          syncEnded();
+          own.abort();
+        };
+      }
+      syncs.add(sync);
+      const asked = realFetch.call(this, request);
+      asked.then((res) => { res.__sync = sync; }, () => { syncs.delete(sync); });
+      if (st.armed && answer()?.[0] > st.armed.at && answer()[2] > 0) midSync();
+      return asked;
+    };
+    for (const name of ["arrayBuffer", "text"]) {
+      const real = Response.prototype[name];
+      Response.prototype[name] = function () {
+        const read = real.apply(this, arguments);
+        const sync = this.__sync;
+        if (sync) read.then(() => {
+          syncs.delete(sync);
+          st.last = now();
+          if (st.shut) st.answersLate += 1;
+          else st.spans.push([now(), 0, 0]);
+        }, () => { syncs.delete(sync); });
+        return read;
+      };
+    }
+    document.addEventListener("freeze", () => {
+      st.shut = true;
+      st.froze = now();
+      st.woke = st.settled = st.syncsEnded = st.endedLate = st.ranFrozen = st.answersLate = 0;
+      st.begun = [];
+      st.open = [...writes.values()].map(({ what, requests, committed }) =>
+        [what, committed ? 0 : requests.filter((r) => r.readyState === "pending").length]);
+      st.syncsOpen = syncs.size;
+      for (const sync of [...syncs]) if (sync.end) sync.end();
+      // A task of its own: it runs only after the wake, unless the page is not quite asleep.
+      const { port1, port2 } = new MessageChannel();
+      port1.onmessage = () => { if (!st.woke) st.ranFrozen = now(); };
+      port2.postMessage(0);
+    }, true);
+    document.addEventListener("resume", () => { st.woke = now(); }, true);
+    // The word of on_resume, said in the same turn that opens the app's own write fence.
+    const log = console.log;
+    console.log = function (line) {
+      if (st.woke && !st.settled && String(line).includes("page resumed: re-acquired worker lock")) {
+        st.settled = now();
+        st.shut = false;
+      }
+      return log.apply(this, arguments);
+    };
+    // A sync waits at the server, and nothing has been written for a second.
+    window.__gateCalm = () => !st.shut && syncs.size > 0 && writes.size === 0 && now() - st.last > 1000;
+  })()`;
+  const median = (values) => {
+    const sorted = [...values].sort((a, b) => a - b);
+    return sorted.length ? sorted[Math.floor(sorted.length / 2)] : 0;
+  };
+  const tally = (names) => {
+    const counts = new Map();
+    for (const name of names) counts.set(name, (counts.get(name) ?? 0) + 1);
+    return [...counts].sort((a, b) => b[1] - a[1]).map(([name, n]) => `${n}x ${name}`).join(", ") || "nothing";
+  };
+  const sender = await newAccount(`wake_sender_${run}`, password);
+  const countWakes = async (name, ended) => {
+    const { asleep, news, mid, phone } = WAKE_CASES[name];
+    const label = ended ? `${name}-ended` : name;
+    const user = `wake_${label.replaceAll("-", "_")}_${run}`;
+    const own = await newAccount(user, password);
+    const room = (await askServer(sender.token, "POST", "createRoom", { name: "Wake", preset: "private_chat", invite: [own.id] })).json?.room_id ?? "";
+    secrets.push(room);
+    await askServer(own.token, "POST", `join/${encodeURIComponent(room)}`, {});
+    const page = await Page.open(`wake-${label}`, null, 1280, 800);
+    let spacer = null;
+    try {
+      await page.cmd("Runtime.addBinding", { name: "__gateNow" });
+      await page.cmd("Page.addScriptToEvaluateOnNewDocument", { source: UNGATED + GATE(ended) });
+      await page.navigate(sessionUrl);
+      const { loggedIn, record } = await logInOn(page, user, password);
+      if (phone) {
+        await page.size(390, 844, true);
+        await page.cmd("Emulation.setCPUThrottlingRate", { rate: 4 });
+      }
+      await useUpSpareKeys(sender.token, record);
+      let sent = 0;
+      const tell = async () => {
+        await claimKey(sender.token, record);
+        sent += 1;
+        await askServer(sender.token, "PUT", `rooms/${encodeURIComponent(room)}/send/m.room.message/wake_${run}_${sent}`, { msgtype: "m.text", body: `news ${sent}` });
+      };
+      const calm = async () => {
+        for (let n = 0; n < 300; n++) {
+          if (await page.eval("window.__gateCalm()").catch(() => false)) return true;
+          await sleep(100);
+        }
+        return false;
+      };
+      // In the background as a real tab: another one of its window lies over it.
+      spacer = await Page.open(`wake-${label}-over`, null, 1280, 800, "dark", page.browserContextId, false);
+      await page.cmd("Emulation.setFocusEmulationEnabled", { enabled: false });
+      const tries = [];
+      const missed = [];
+      for (let i = 0; i < TRIES; i++) {
+        watch(`wake-count ${label}, ${i + 1}`);
+        const quiet = await calm();
+        await spacer.cmd("Page.bringToFront");
+        await sleep(300);
+        const hidden = await page.eval("document.visibilityState === 'hidden'");
+        let seen = true;
+        if (mid) {
+          const signalled = waitEvent("Runtime.bindingCalled", (e) => e.sessionId === page.sessionId, 30000).catch(() => null);
+          await page.eval(`window.__gate.armed = { at: performance.now(), write: ${1 + (i % 5)} }; true`);
+          await tell();
+          seen = !!(await signalled);
+        }
+        await page.cmd("Page.setWebLifecycleState", { state: "frozen" });
+        await sleep(300);
+        if (news && !mid) await tell();
+        await sleep(asleep);
+        // As when its user comes back: shown, which wakes it.
+        await page.cmd("Page.bringToFront");
+        await page.cmd("Page.setWebLifecycleState", { state: "active" });
+        let one = null;
+        for (let n = 0; n < 100 && !one?.settled; n++) {
+          await sleep(100);
+          one = await page.eval("(({ spans, ...rest }) => rest)(window.__gate)");
+        }
+        if (quiet && hidden && seen && one?.froze && one.woke && one.settled) tries.push(one);
+        else missed.push(`quiet=${quiet},hidden=${hidden},seen=${seen},froze=${!!one?.froze},woke=${!!one?.woke},settled=${!!one?.settled}`);
+      }
+      const answers = (await page.eval("window.__gate.spans")).filter(([, until]) => until > 0);
+      const spans = answers.map(([at, until]) => until - at);
+      const again = await calm();
+      const late = (one) => one.begun.filter(([, at]) => at >= 0);
+      const early = (one) => one.begun.filter(([, at]) => at < 0);
+      const cut = (one) => one.open.some(([, waiting]) => waiting > 0);
+      const hit = tries.flatMap((one, i) => (one.begun.length > 0 || cut(one) ? [i + 1] : []));
+      const settled = tries.map((one) => one.settled - one.woke);
+      info(`wake-count ${label}: refused in ${hit.length} of ${tries.length}${hit.length ? `, try ${hit.join(", ")}` : ""}` +
+        ` (begun awake in ${tries.filter((one) => late(one).length > 0).length}, begun while freezing in ${tries.filter((one) => early(one).length > 0).length},` +
+        ` cut off by the freeze in ${tries.filter(cut).length})`);
+      info(`wake-count ${label}: begun awake: ${tally(tries.flatMap((one) => late(one).map(([what]) => what)))}`);
+      info(`wake-count ${label}: begun while freezing: ${tally(tries.flatMap((one) => early(one).map(([what]) => what)))}`);
+      info(`wake-count ${label}: open at the freeze: ${tally(tries.flatMap((one) => one.open.map(([what, waiting]) => `${what}${waiting ? "" : " being written already"}`)))}`);
+      info(`wake-count ${label}: on_resume settled after ${median(settled).toFixed(0)} ms (at most ${Math.max(0, ...settled).toFixed(0)});` +
+        ` sync requests open at the freeze ${tally(tries.map((one) => `${one.syncsOpen}`))}, ended before the sleep ${tally(tries.map((one) => `${one.syncsEnded - one.endedLate}`))}, in it ${tally(tries.map((one) => `${one.endedLate}`))};` +
+        ` a task ran in the sleep in ${tries.filter((one) => one.ranFrozen > 0).length};` +
+        ` answers read before it settled ${tally(tries.map((one) => `${one.answersLate}`))};` +
+        ` an answer has ${median(answers.map(([, , writes]) => writes))} write(s), the last over ${median(spans).toFixed(0)} ms after it` +
+        ` (at most ${Math.max(0, ...spans).toFixed(0)}, ${spans.length} answers)` +
+        `${missed.length ? `; not counted: ${missed.join(" | ")}` : ""}`);
+      ok(`wake-count ${label}: every wake was counted, and the page syncs on`, loggedIn && tries.length === TRIES && again,
+        `${tries.length} of ${TRIES}, synced again=${again}`);
+    } finally {
+      if (spacer) await spacer.close().catch(() => {});
+      await page.close().catch(() => {});
+      for (const { token } of [own, sender]) await askServer(token, "POST", `rooms/${encodeURIComponent(room)}/leave`, {}).catch(() => {});
+      await askServer(own.token, "POST", "logout/all", {}).catch(() => {});
+    }
+  };
+  // One after the other: they share the check's one watch, and the slowed phone its processor.
+  for (const [ended, names] of [[false, wakeRuns[0]], [true, wakeRuns[1]]]) {
+    for (const name of names) {
+      await countWakes(name, ended).catch((e) =>
+        ok(`wake-count ${name}${ended ? "-ended" : ""}: ran to its end`, false, String(e?.message ?? e).slice(0, 80)));
+    }
+  }
+  await askServer(sender.token, "POST", "logout", {});
+}
+
+// --- 12. Opt-in (SMOKE_ONLY=wake-again, wake-again-sync or wake-again-send): what a reload after a refused write keeps ---
+// A page in an encrypted room is frozen in the middle of its work, by a script that stays at
+// the chosen place until the order to freeze is there. After waking, its worker lock comes
+// back 0.4 s late, as on a slow device: the work goes on before the page is known to be the
+// session's, its own gate refuses the next write, and it loads again. (The write at the
+// chosen place itself is mostly committed already, and stored.) Every message has a room key
+// of its own (`rotation_period_msgs`), so a key that was lost shows at once.
+//   sync  while a sync's answer is handled, which brings a message, its room key and the use
+//         of a one-time key: as the first write begins, in the next try the second, up to the
+//         fifth. After it the message is there, the draft is sent, and another one is read.
+//   send  after a message was sent: as the first write after Enter begins, up to the sixth, or
+//         as its request goes out. After it the message is in the room once, or it is back
+//         in the composer, from where it is sent. A page frozen before its send queue said
+//         that it has the message does not load again by itself: it stops, says to look
+//         whether the message was sent, and its Reload link is clicked here.
+const againRuns = ["sync", "send"].filter((kind) => {
+  for (const name of ["wake-again", `wake-again-${kind}`]) knownParts.add(name);
+  return only?.has("wake-again") || only?.has(`wake-again-${kind}`);
+});
+if (sessionUrl && againRuns.length > 0) {
+  // So many reloads of each kind are asked for, in at most twice as many tries: where the
+  // chosen write is the last of its answer, nothing is left to refuse, and the page runs on.
+  const WANTED = { sync: 20, send: 14 };
+  const CUT = `(() => {
+    const st = window.__cut = { at: null, read: false, writes: 0, last: 0, slow: false };
+    const ask = LockManager.prototype.request;
+    LockManager.prototype.request = function (name, ...rest) {
+      if (name !== "mr.worker" || !st.slow) return ask.call(this, name, ...rest);
+      st.slow = false;
+      return new Promise((done) => setTimeout(done, 400)).then(() => ask.call(this, name, ...rest));
+    };
+    const now = () => {
+      st.at = null;
+      st.slow = true;
+      window.__cutNow("");
+      // The order to freeze is here before most else gets its turn.
+      const until = performance.now() + 150;
+      while (performance.now() < until) { /* stays */ }
+    };
+    const begin = IDBDatabase.prototype.transaction;
+    IDBDatabase.prototype.transaction = function (stores, mode) {
+      const tx = begin.apply(this, arguments);
+      if (mode !== undefined && mode !== "readonly") {
+        const ended = () => { st.last = performance.now(); };
+        ended();
+        tx.addEventListener("complete", ended);
+        if (st.at?.write && (st.at.kind === "send" || st.read) && ++st.writes >= st.at.write) now();
+      }
+      return tx;
+    };
+    for (const name of ["arrayBuffer", "text"]) {
+      const real = Response.prototype[name];
+      Response.prototype[name] = function () {
+        const read = real.apply(this, arguments);
+        if (this.url.includes("/sync")) read.then(() => { st.read = !!st.at; }, () => {});
+        return read;
+      };
+    }
+    const realFetch = window.fetch;
+    window.fetch = function (input) {
+      const url = typeof input === "string" ? input : (input && input.url) || String(input);
+      const answer = realFetch.apply(this, arguments);
+      if (st.at?.request && url.includes("/send/m.room.encrypted/")) now();
+      return answer;
+    };
+    window.__cutCalm = () => performance.now() - st.last > 1000;
+  })()`;
+  const run = Math.random().toString(36).slice(2, 8);
+  const password = `again-${run}-pass`;
+  const user = `again_${run}`;
+  const friendName = `again_friend_${run}`;
+  const own = await newAccount(user, password);
+  const friendOwn = await newAccount(friendName, password);
+  const room = (await askServer(friendOwn.token, "POST", "createRoom", { name: "Again", preset: "private_chat", invite: [own.id],
+    initial_state: [{ type: "m.room.encryption", state_key: "", content: { algorithm: "m.megolm.v1.aes-sha2", rotation_period_msgs: 1 } }] })).json?.room_id ?? "";
+  secrets.push(room);
+  await askServer(own.token, "POST", `join/${encodeURIComponent(room)}`, {});
+  const page = await Page.open("again", null);
+  const friend = await Page.open("again-friend", null);
+  let over = null;
+  try {
+    await page.cmd("Runtime.addBinding", { name: "__cutNow" });
+    await page.cmd("Page.addScriptToEvaluateOnNewDocument", { source: CUT });
+    await page.navigate(sessionUrl);
+    const { loggedIn, record } = await logInOn(page, user, password);
+    await friend.navigate(sessionUrl);
+    const friendIn = await logInOn(friend, friendName, password);
+    // The logins of the check's own would get every key too.
+    for (const { token } of [own, friendOwn]) await askServer(token, "POST", "logout", {});
+    const ready = loggedIn && friendIn.loggedIn && (await openRoomBy(page, "Again")) && (await openRoomBy(friend, "Again"));
+    const by = friendIn.record.tokens.access;
+    await useUpSpareKeys(by, record);
+    const composer = async (of) => {
+      const cell = await of.find("3 Message");
+      if (cell) await of.click(cell[0], cell[1] + (await of.geometry()).cellH);
+    };
+    const say = async (of, text) => {
+      await composer(of);
+      await of.type(text);
+      await of.key("Enter", "Enter", 13);
+    };
+    const reads = (of, text, wait = 30000) => of.waitFor((t) => (t.split("3 Message")[0] ?? "").includes(text), "the other side's message", wait);
+    await say(friend, "hello-there");
+    await say(page, "hello-back");
+    const bothRead = (await reads(page, "hello-there")) && (await reads(friend, "hello-back"));
+    over = await Page.open("again-over", new URL("manifest.webmanifest", sessionUrl).href, 1280, 800, "dark", page.browserContextId, false);
+    await page.cmd("Emulation.setFocusEmulationEnabled", { enabled: false });
+    let asked = 0;
+    // The page is not to ask; does it, the answer is to stay, and the check ends there.
+    const askedToStay = async () => {
+      asked += 1;
+      await page.cmd("Page.handleJavaScriptDialog", { accept: false }).catch(() => {});
+    };
+    // From waking to the new document of those that loaded again by themselves, in ms.
+    const reloads = [];
+    const calm = async () => {
+      for (let n = 0; n < 200 && !(await page.eval("window.__cutCalm()").catch(() => false)); n++) await sleep(100);
+    };
+    const hide = async () => {
+      await over.cmd("Page.bringToFront");
+      await sleep(300);
+    };
+    // Frozen at `at`, which `cause` brings about, and awake again: "again", "stopped", "on"
+    // or "". `stops` are the words of the pages that stopped.
+    const stops = [];
+    const cutAt = async (at, cause) => {
+      await page.eval(`Object.assign(window.__cut, { read: false, writes: 0, at: ${JSON.stringify(at)} }); true`);
+      const signalled = waitEvent("Runtime.bindingCalled", (e) => e.sessionId === page.sessionId, 30000).catch(() => null);
+      const caused = cause();
+      const seen = await signalled;
+      if (seen) await page.cmd("Page.setWebLifecycleState", { state: "frozen" });
+      await caused;
+      if (!seen) return "";
+      await sleep(1500);
+      const ways = { again: LOADS_AGAIN, stopped: STOPS, on: RUNS_ON };
+      const before = Object.values(ways).map(linesOf);
+      const came = () => Object.keys(ways).find((_, i) => linesOf(Object.values(ways)[i]) > before[i]) ?? "";
+      void waitEvent("Page.javascriptDialogOpening", (e) => e.sessionId === page.sessionId, 8000).then(askedToStay, () => {});
+      const newDocument = waitEvent("Page.frameNavigated", (e) => e.sessionId === page.sessionId && !e.params?.frame?.parentId, 10000)
+        .then(() => Date.now(), () => 0);
+      await page.cmd("Page.bringToFront");
+      const woke = Date.now();
+      await page.cmd("Page.setWebLifecycleState", { state: "active" });
+      for (let n = 0; n < 100 && !came(); n++) await sleep(100);
+      if (came() === "again") {
+        const at = await newDocument;
+        if (at > 0) reloads.push(at - woke);
+      }
+      if (came() === "stopped") {
+        await sleep(1000);
+        stops.push((await page.overlay()).text);
+        await page.eval("document.getElementById('overlay-link')?.click(); true").catch(() => {});
+      }
+      return came();
+    };
+    const isBack = (t) => isSyncedScreen(t) && t.split("\n")[0].includes("Again");
+    // Two reloads within half a minute are the most a page does by itself: each try is a day of its own.
+    const newDay = () => page.eval("sessionStorage.removeItem('mr.load_again'); true");
+    // How many events of this account came to the room since the last time this was asked.
+    const inRoom = new Set();
+    const newInRoom = async () => {
+      const { json } = await askServer(by, "GET", `rooms/${encodeURIComponent(room)}/messages?dir=b&limit=100`);
+      const known = inRoom.size;
+      for (const { type, sender, event_id: id } of json?.chunk ?? []) {
+        if (type === "m.room.encrypted" && sender === own.id) inRoom.add(id);
+      }
+      return inRoom.size - known;
+    };
+    const deviceIs = async () => (await page.eval("JSON.parse(localStorage.getItem('mr.session')).device")) === record.device;
+    for (const kind of againRuns) {
+      const wanted = WANTED[kind];
+      await newInRoom();
+      let [tries, again, whole, ranOn, starts] = [0, 0, 0, 0, 0];
+      stops.length = 0;
+      const outcomes = new Map();
+      const wrong = [];
+      while (again < wanted && tries < wanted * 2) {
+        tries += 1;
+        watch(`wake-again ${kind}, ${tries}`);
+        await calm();
+        const mark = `${kind}-${tries}-${run}`;
+        await composer(page);
+        await page.type(mark);
+        // Written already, so that only its sending is left for the moment to freeze at.
+        if (kind === "sync") {
+          await composer(friend);
+          await friend.type(`mid-${tries}-${run}`);
+        }
+        await sleep(2500);
+        await calm();
+        await hide();
+        const startsBefore = linesOf("session restored");
+        let how = "";
+        if (kind === "sync") {
+          how = await cutAt({ kind, write: 1 + ((tries - 1) % 5) }, () =>
+            Promise.all([claimKey(by, record), friend.key("Enter", "Enter", 13)]));
+        } else {
+          const n = (tries - 1) % 7;
+          how = await cutAt(n < 6 ? { kind, write: n + 1 } : { kind, request: true }, () =>
+            // The page is in the background, where no key of DevTools' gets to.
+            page.eval(`(document.activeElement ?? document.body).dispatchEvent(new KeyboardEvent("keydown",
+              { key: "Enter", code: "Enter", bubbles: true, cancelable: true })); true`));
+        }
+        if (asked > 0) {
+          wrong.push(`${tries}: asked whether to leave`);
+          break;
+        }
+        const back = await page.waitFor(isBack, `the page after try ${tries}`, 45000);
+        let fine = back && (await deviceIs());
+        let what = "";
+        if (kind === "sync") {
+          // The message that was being handled, the draft, and one more each way.
+          const mid = await reads(page, `mid-${tries}-${run}`);
+          const draft = await page.waitFor((t) => isWritten(t, mark), "the draft", 15000);
+          await composer(page);
+          await page.key("Enter", "Enter", 13);
+          const arrived = await reads(friend, mark);
+          await say(friend, `back-${tries}-${run}`);
+          const read = await reads(page, `back-${tries}-${run}`);
+          fine = fine && mid && draft && arrived && read;
+          what = fine ? "all there" : `message=${mid},draft=${draft},sent=${arrived},read=${read}`;
+        } else {
+          // In the room by itself, or in the composer again; sent from there then.
+          let arrived = await reads(friend, mark, 12000);
+          const written = isWritten(await page.text(), mark) || (await page.text()).split("3 Message")[1]?.includes(mark);
+          what = arrived ? (written ? "sent, and also in the composer" : "sent by itself") : written ? "back in the composer" : "gone";
+          if (written && !arrived) {
+            await composer(page);
+            await page.key("Enter", "Enter", 13);
+            arrived = await reads(friend, mark);
+          } else if (written) {
+            await composer(page);
+            await page.key("End", "End", 35);
+            for (let n = 0; n < mark.length; n++) await page.key("Backspace", "Backspace", 8);
+          }
+          const added = await newInRoom();
+          fine = fine && arrived && added === 1;
+          what += `, ${added} in the room`;
+        }
+        const started = linesOf("session restored") - startsBefore;
+        if (how === "again" || how === "stopped") {
+          again += 1;
+          starts += started;
+          if (fine && started === 1) whole += 1;
+          else wrong.push(`${tries}: ${what}, starts=${started}`);
+        } else {
+          ranOn += how === "on" ? 1 : 0;
+          if (!fine) wrong.push(`${tries} (${how || "not frozen"}): ${what}`);
+        }
+        info(`wake-again ${kind} ${tries}: ${how === "again" ? "loaded again" : how === "stopped" ? "stopped, loaded again by hand" : how === "on" ? "ran on" : "not frozen"}, ${what}`);
+        outcomes.set(what, (outcomes.get(what) ?? 0) + 1);
+        await newDay();
+      }
+      const lastSent = `${SLEPT} Reload to continue. Then look in the chat whether your last message was sent.`;
+      info(`wake-again ${kind}: ${tries} tries, loaded again in ${again} (by hand in ${stops.length}), ran on in ${ranOn}; ` +
+        [...outcomes].map(([what, n]) => `${n}x ${what}`).join("; ") +
+        (reloads.length ? `; ${reloads.length} by themselves after at most ${Math.max(...reloads)} ms, the median ${reloads.sort((a, b) => a - b)[reloads.length >> 1]} ms` : ""));
+      reloads.length = 0;
+      ok(`wake-again ${kind}: a page that loads again after a refused write has lost nothing`,
+        ready && bothRead && again >= wanted && whole === again && starts === again && asked === 0 && wrong.length === 0 &&
+          stops.every((text) => kind === "send" && text === lastSent),
+        `${whole} of ${again}, by hand=${stops.length}, starts=${starts}, asked whether to leave=${asked}` +
+          `${wrong.length ? `; ${wrong.join(" | ")}` : ""}${stops.some((text) => text !== lastSent) ? `; ${stops.join(" | ")}` : ""}`);
+      if (asked > 0) break;
+    }
+  } finally {
+    if (over) await over.close().catch(() => {});
+    await page.close().catch(() => {});
+    await friend.close().catch(() => {});
+    for (const name of [user, friendName]) {
+      const login = { type: "m.login.password", identifier: { type: "m.id.user", user: name }, password };
+      const { json } = await askServer("", "POST", "login", login).catch(() => ({ json: null }));
+      if (!json?.access_token) continue;
+      secret(json.access_token);
+      await askServer(json.access_token, "POST", `rooms/${encodeURIComponent(room)}/leave`, {}).catch(() => {});
+      await askServer(json.access_token, "POST", "logout/all", {}).catch(() => {});
+    }
+  }
 }
 
 // --- Phone live suite (A2.3: F1, F2, F3, F4, F5, F6, F7, F9, F11, F12, F14, F16, R2, R3, R4, R7, R8) ---
@@ -22348,13 +24663,8 @@ if (sessionUrl && part("phone-live")) {
       await page.key("Enter", "Enter", 13);
     }
     const closedKey = await page.waitGone("Your recovery key", 10000);
-    for (let i = 0; i < 3; i++) {
-      const cur = await page.text();
-      if (!cur.includes("Key backup") && !cur.includes("Set up recovery")) break;
-      await page.key("Escape", "Escape", 27);
-      await sleep(300);
-    }
-    return { ok: !!key && closedKey, key, why: key ? (closedKey ? "ok" : "key dialog stayed open") : "key not parsed" };
+    const after = await putAwayKeyPages(page, homeserver);
+    return { ok: !!key && closedKey && after === "ok", key, why: key ? (closedKey ? after : "key dialog stayed open") : "key not parsed" };
   };
 
   const hasRoomHeader = (t, roomName) =>
@@ -22588,6 +24898,12 @@ if (sessionUrl && part("phone-live")) {
         expectedFailures.push({
           path: "/_matrix/client/v3/user/…/account_data/m.secret_storage.default_key",
           status: 401,
+          after: "phone-live setup: three throwaway accounts and isolated rooms created",
+        });
+        // The SDK then asks for new tokens, which Tuwunel refuses with a 403.
+        expectedFailures.push({
+          path: "/_matrix/client/v3/refresh",
+          status: 403,
           after: "phone-live setup: three throwaway accounts and isolated rooms created",
         });
         await r3Page.cmd("Fetch.continueRequest", { requestId: r3PausedId }).catch(() => {});
@@ -23545,6 +25861,8 @@ if (sessionUrl && part("phone-live")) {
       step9.offered = await dPage.waitText("Unlock encrypted history", 25000);
       await dPage.key("Escape", "Escape", 27);
       await dPage.waitGone("Unlock encrypted history", 5000);
+      // The window opened by itself, over the message box: the key bar rests for 700 ms.
+      await sleep(1000);
       // (On a phone the entry is cut after its first word.)
       step9.asked = await openPaletteAndPick(dPage, "verify device", "Encryption");
       step9.incoming = await cPage.waitFor(
@@ -23608,7 +25926,9 @@ if (sessionUrl && part("phone-live")) {
         JSON.stringify(step9));
 
       // A message is being written, the last word still open in the keyboard, when another
-      // device logs this one out: the login form opens, and the field is another one.
+      // device logs this one out: the login form opens, and the field is another one. Where
+      // the server refuses new tokens with a 403, as Tuwunel does, the app cannot tell that
+      // from a login that only has to be confirmed: the form asks for the password.
       const ended = { room: await openRoomOn(dPage, R_CLOBBY) };
       ended.focused = await focusComposer(dPage, true);
       await insert(dPage, "meet me ");
@@ -23637,9 +25957,12 @@ if (sessionUrl && part("phone-live")) {
         word += "xw";
         await compose(word);
         await sleep(120);
-        ended.moved = (await dPage.text()).includes("Log in to Matrix");
+        const now = await dPage.text();
+        ended.asksAgain = now.includes("Re-authenticate session");
+        ended.moved = ended.asksAgain || now.includes("Log in to Matrix");
         await look(ended.moved ? "moved" : "typed");
       }
+      if (ended.asksAgain) expectedFailures.push({ path: "/_matrix/client/v3/refresh", status: 403, after: KEYS_CHECK });
       ended.removed = await removing;
       await look("removed");
       await compose(`${word}xw`);
@@ -23654,6 +25977,8 @@ if (sessionUrl && part("phone-live")) {
       await look("went on");
       ended.goesOn = (await fieldValues(dPage)).includes("z");
       ended.nothingLeft = !/meet me|xwxw/.test(`${await fieldValues(dPage)}|${await dPage.text()}`);
+      // The password's field shows dots, not what is in it: the one key, and no more.
+      if (ended.asksAgain) ended.dots = ((await dPage.text()).match(/Password +(•*)/)?.[1] ?? "").length;
       ended.sent = sentCount() - sentHere;
       if (!ended.nothingLeft) {
         const lines = (await dPage.text()).split("\n").filter((l) => /meet me|xwxw/.test(l)).map((l) => l.trim());
@@ -23661,7 +25986,7 @@ if (sessionUrl && part("phone-live")) {
       }
       ok("phone-live: a message does not go on in the login form that opens as the session ends, and the page's field holds nothing of it",
         ended.room && ended.focused && ended.written && phones.length === 1 && ended.removed && ended.moved &&
-        ended.goesOn && ended.nothingLeft && ended.sent === 0,
+        ended.goesOn && ended.nothingLeft && (!ended.asksAgain || ended.dots === 1) && ended.sent === 0,
         JSON.stringify(ended));
     } finally {
       await releaseKeys();
@@ -23691,6 +26016,407 @@ if (sessionUrl && part("phone-live")) {
   info("the phone live check needs a session page URL: skipped");
 }
 
+// Accounts of its own for one part, made at the server and logged out at its end.
+function throwaway(prefix) {
+  const homeserver = new URL(sessionUrl).origin;
+  const regToken = process.env.MATRIX_RAT_TEST_REG_TOKEN || "devtoken";
+  const mark = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+  const pass = `${prefix}_${mark}_pw7`;
+  secret(pass);
+  const made = [];
+  const api = async (method, path, token, body) => {
+    const headers = { "Content-Type": "application/json" };
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const res = await fetch(`${homeserver}/_matrix/client/v3/${path}`, {
+      method, headers, body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(15000),
+    });
+    return { ok: res.ok, status: res.status, json: await res.json().catch(() => null) };
+  };
+  // The answer, if it is a good one. Any other ends the part here, where it can be said why.
+  const need = (what, answer) => {
+    if (!answer.ok) throw new Error(`${what}: ${answer.status} ${answer.json?.errcode ?? ""}`);
+    return answer;
+  };
+  // Its name, and what the server says to a login of the check's own.
+  const register = async (who) => {
+    const username = `${prefix}_${who}_${mark}`;
+    secrets.push(username);
+    const body = { username, password: pass, inhibit_login: true };
+    let reg = await api("POST", "register", null, body);
+    if (reg.status === 401 && reg.json?.session) {
+      body.auth = { type: "m.login.registration_token", token: regToken, session: reg.json.session };
+      reg = await api("POST", "register", null, body);
+    }
+    need("an account of the check's own", reg);
+    const login = need("its login", await api("POST", "login", null, {
+      type: "m.login.password", identifier: { type: "m.id.user", user: username }, password: pass,
+      initial_device_display_name: "smoke setup",
+    }));
+    const auth = { ...login.json, username };
+    secret(auth.access_token);
+    secrets.push(auth.user_id, auth.device_id);
+    made.push(auth);
+    return auth;
+  };
+  // The page as a phone, logged in with the form.
+  const loginOnPhone = async (page, { username }) => {
+    await page.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, configuration: "mobile", maxTouchPoints: 2 });
+    await page.cmd("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
+    await page.navigate(sessionUrl);
+    await page.waitText("Log in to Matrix", 60000);
+    await page.clearField();
+    await page.type(homeserver);
+    await page.key("Tab", "Tab", 9);
+    await page.type(username);
+    await page.key("Tab", "Tab", 9);
+    await page.type(pass);
+    await page.key("Enter", "Enter", 13);
+  };
+  const keepSecrets = async (page) => {
+    const kept = await page.eval("JSON.parse(localStorage.getItem('mr.session') || 'null')");
+    if (!kept) return;
+    secret(kept.store, kept.tokens?.access, kept.tokens?.refresh);
+    secrets.push(kept.device);
+  };
+  // A page for `use`, closed however that ends. What must not be in the console is noted
+  // before. (A page that a dialog holds answers nothing.)
+  const inPage = async (name, use) => {
+    const page = await Page.open(name, null, 390, 844);
+    try {
+      return await use(page);
+    } finally {
+      await Promise.race([keepSecrets(page).catch(() => {}), sleep(5000)]);
+      await page.close().catch(() => {});
+    }
+  };
+  const close = async () => {
+    for (const auth of made) {
+      if (!auth.access_token) continue;
+      const rooms = await api("GET", "joined_rooms", auth.access_token).catch(() => null);
+      for (const id of rooms?.json?.joined_rooms ?? []) {
+        await api("POST", `rooms/${encodeURIComponent(id)}/leave`, auth.access_token, {}).catch(() => {});
+        await api("POST", `rooms/${encodeURIComponent(id)}/forget`, auth.access_token, {}).catch(() => {});
+      }
+      await api("POST", "logout/all", auth.access_token, {}).catch(() => {});
+    }
+  };
+  return { mark, pass, api, need, register, loginOnPhone, inPage, close };
+}
+
+async function until(test, ms = 15000) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    if (await test()) return true;
+    await sleep(50);
+  }
+  return false;
+}
+
+// --- A new chat -------------------------------------------------------------------
+// What is typed while the server still makes the chat goes on in that chat's message box,
+// on a phone with a word open in the keyboard, and nothing is sent by itself. The answer
+// to `createRoom` is held back here; the first time it is an error.
+if (sessionUrl && part("new-chat")) {
+  const its = throwaway("nc");
+  const { mark, api, need } = its;
+  const sentCount = () =>
+    networkUrls.filter((url) => /\/rooms\/[^/]+\/send\/m\.room\.(message|encrypted)\//.test(url)).length;
+  // The page's field that has the focus.
+  const field = (page) => page.eval(`(() => {
+    const el = document.activeElement;
+    return { id: el?.id ?? "", value: el?.value ?? null, name: el?.getAttribute?.("placeholder") ?? "" };
+  })()`);
+
+  const talk = async (page, a, b) => {
+    let touchId = 900;
+    // The window that asks for a person's address.
+    const openDirect = async () => {
+      await page.key("p", "KeyP", 80, 2);
+      if (!(await page.waitText("Command palette", 8000))) return false;
+      await page.type("Start a direct chat");
+      await sleep(300);
+      await page.key("Enter", "Enter", 13);
+      return (await page.waitText("User ID", 10000));
+    };
+    const insert = (text) => page.cmd("Input.insertText", { text });
+    const compose = (text) => page.cmd("Input.imeSetComposition", {
+      text, selectionStart: text.length, selectionEnd: text.length,
+    });
+    // The requests for a new room, held until `answer` says what comes back.
+    const held = [];
+    let roomId = "";
+    const createEntry = {
+      method: "Fetch.requestPaused",
+      predicate: (data) => data.sessionId === page.sessionId,
+      resolve: (params) => {
+        eventListeners.push(createEntry);
+        held.push(params.requestId);
+      },
+    };
+    // What comes back for the one that waits.
+    const answer = async (method, params = {}) => {
+      if (held.length !== 1) throw new Error(`${held.length} requests for a room are waiting`);
+      await page.cmd(method, { requestId: held.shift(), ...params });
+    };
+    const all = (seen) => Object.values(seen).every(Boolean);
+    let seen = {};
+    try {
+      const lobby = need("a room", await api("POST", "createRoom", a.access_token,
+        { name: "New Chat Lobby", preset: "private_chat" })).json.room_id;
+      secrets.push(lobby);
+      await page.cmd("Page.addScriptToEvaluateOnNewDocument", { source: CLOSE_WATCHER_SPY });
+      await its.loginOnPhone(page, a);
+      seen.synced = (await page.waitFor((t) => isSyncedScreen(t, true), "the new-chat login", 60000)) &&
+        (await afterLogin(page, a.username));
+
+      eventListeners.push(createEntry);
+      await page.cmd("Fetch.enable", { patterns: [{ urlPattern: "*/createRoom*", requestStage: "Request" }] });
+      const sentBefore = sentCount();
+      seen.window = await openDirect();
+      await insert(b.user_id);
+      await page.key("Enter", "Enter", 13);
+      seen.asked = await until(() => held.length === 1);
+
+      // Written while the server makes the chat: the page's field is there, with the focus. Its
+      // Enter breaks the line.
+      const waiting = await field(page);
+      seen.field = waiting.id === "field-text" && waiting.name === "Message" && waiting.value === "";
+      await insert("Hello Bob");
+      await page.key("Enter", "Enter", 13, 0, "\r");
+      await insert("are you ");
+      seen.written = await until(async () => (await page.text()).includes("Hello Bob↵are you"));
+      const WAITS = "new-chat: the window takes the message while the server makes the chat";
+      ok(WAITS, all(seen), JSON.stringify(seen));
+
+      // The server says no: the address and the error are back, and the text waits.
+      seen = {};
+      expectedFailures.push({ path: "/_matrix/client/v3/createRoom", status: 500, after: WAITS });
+      await answer("Fetch.fulfillRequest", {
+        responseCode: 500,
+        responseHeaders: [{ name: "Content-Type", value: "application/json" }],
+        body: Buffer.from(JSON.stringify({ errcode: "M_UNKNOWN", error: "not now" })).toString("base64"),
+      });
+      seen.failed = await page.waitText("Could not", 30000);
+      const back = await page.text();
+      seen.kept = back.includes("Start chat") && back.includes("Hello Bob↵are you");
+      // What was still being typed as the window went back is not typed into the address.
+      await insert("late");
+      await sleep(3200);
+      seen.address = (await field(page)).value === b.user_id;
+      ok("new-chat: when the server refuses, the message waits for the next try, and the address is as it was",
+        all(seen), JSON.stringify(seen));
+      seen = {};
+      await page.key("Enter", "Enter", 13);
+      seen.askedAgain = await until(() => held.length === 1);
+      await insert("the");
+      seen.goesOn = (await field(page)).value === "Hello Bob\nare you the";
+
+      // It comes, with a word open in the keyboard, which goes on through the change.
+      await insert(" ");
+      let word = "s";
+      await compose(word);
+      const shows = await page.eval(`(() => { const el = document.getElementById("field-text");
+        window.__ncBlurs = 0; el.addEventListener("blur", () => { window.__ncBlurs += 1; }); return el.value; })()`);
+      seen.composing = shows === "Hello Bob\nare you the s";
+      await answer("Fetch.continueRequest");
+      seen.opened = false;
+      for (let i = 0; i < 200 && !seen.opened; i++) {
+        if (word.length < 40) word += "o";
+        await compose(word);
+        await sleep(60);
+        seen.opened = !(await page.text()).includes("Start a direct chat");
+      }
+      for (let i = 0; i < 3; i++) {
+        word += "n";
+        await compose(word);
+      }
+      await insert(word);
+      // Enter, as it was in the window, just after: a new line.
+      await page.key("Enter", "Enter", 13, 0, "\r");
+      await sleep(300);
+      const box = await field(page);
+      const text = `Hello Bob\nare you the ${word}\n`;
+      seen.inTheBox = box.id === "field-text" && box.value === text;
+      seen.keyboardStayed = (await page.eval("window.__ncBlurs")) === 0;
+      const rooms = await api("GET", "joined_rooms", a.access_token);
+      roomId = (rooms.json?.joined_rooms ?? []).find((id) => id !== lobby) ?? "";
+      secrets.push(roomId);
+      await sleep(1500);
+      seen.nothingSent = sentCount() === sentBefore;
+      ok("new-chat: what is typed while the server makes the chat goes on in that chat's message box, and nothing is sent",
+        all(seen), JSON.stringify({ ...seen, chars: box.value?.length, want: text.length }));
+      await page.screenshot("new-chat-box.png");
+
+      // The user sends it, once.
+      await page.pressSend(touchId++);
+      const sentOnce = await until(() => sentCount() === sentBefore + 1);
+      const empty = await until(async () => (await field(page)).value === "");
+      ok("new-chat: the user sends it there", !!roomId && sentOnce && empty, JSON.stringify({ room: !!roomId, sentOnce, empty }));
+
+      // The window is closed before the answer: that asks first, as the page does before it goes.
+      // Then nothing opens, and what was typed is gone.
+      const closed = {};
+      closed.window = await openDirect();
+      // (Somebody there is no chat with yet: a name that nobody has.)
+      await insert(`@nobody_${mark}:${b.user_id.split(":").slice(1).join(":")}`);
+      await page.key("Enter", "Enter", 13);
+      closed.asked = await until(() => held.length === 1);
+      await insert("not for");
+      const there = async () => {
+        const text = await page.text();
+        return text.includes("Start a direct chat") && text.includes("not for");
+      };
+      // On the screen first: a page that is asked about draws nothing until the answer.
+      closed.written = await until(there, 5000);
+      const asksAgain = () => page.waitFor((t) => /(Tap again to drop|Esc again drops) your message/.test(t),
+        "the window asks before the message goes", 5000);
+      const leaving = waitEvent(
+        "Page.javascriptDialogOpening",
+        (d) => d.sessionId === page.sessionId && d.params.type === "beforeunload",
+        8000,
+      ).catch(() => null);
+      page.cmd("Page.reload").catch(() => {});
+      // (Without the question the page is on its way out: there is nothing left to look at.)
+      if (!(await leaving)) throw new Error("the page was loaded again and did not ask");
+      await page.cmd("Page.handleJavaScriptDialog", { accept: false });
+      closed.keptByReload = await until(there, 3000);
+      await page.key("Escape", "Escape", 27);
+      closed.escAsks = await asksAgain();
+      closed.keptByEsc = await there();
+      await insert(" anybody");
+      closed.goesOn = await page.waitFor((t) => t.includes("not for anybody") && !t.includes("your message"),
+        "typing on takes the question back", 5000);
+      // The phone's Back, twice: the first asks, and what the second closes is there by then.
+      const phoneBack = () => page.eval("window.__mrCloseWatcherSpy.watchers.at(-1).requestClose()");
+      const watchers = () => page.eval(`(() => {
+        const s = window.__mrCloseWatcherSpy;
+        return s?.hasNative ? { created: s.created, active: s.created - s.destroyed } : null;
+      })()`);
+      const first = await watchers();
+      closed.watched = first?.active === 1;
+      await phoneBack();
+      closed.backAsks = await asksAgain();
+      closed.keptByBack = await there();
+      closed.watchedAgain = await until(async () => {
+        const now = await watchers();
+        return !!first && now?.created === first.created + 1 && now.active === 1;
+      }, 3000);
+      await phoneBack();
+      closed.gone = await page.waitGone("Start a direct chat", 5000);
+      await answer("Fetch.continueRequest");
+      await sleep(3000);
+      const after = await page.text();
+      closed.nothingLeft = !after.includes("not for anybody") && !((await field(page)).value ?? "").includes("not for");
+      closed.sent = sentCount() === sentBefore + 1;
+      ok("new-chat: closing the window or loading the page again asks before what is typed goes; an answer after that opens nothing",
+        all(closed), JSON.stringify(closed));
+    } finally {
+      await page.cmd("Fetch.disable").catch(() => {});
+      const at = eventListeners.indexOf(createEntry);
+      if (at >= 0) eventListeners.splice(at, 1);
+    }
+  };
+  try {
+    const [a, b] = [await its.register("a"), await its.register("b")];
+    await its.inPage("new-chat", (page) => talk(page, a, b));
+  } catch (error) {
+    ok("new-chat: the check came to its end", false, error.message);
+  } finally {
+    await its.close();
+  }
+} else if (part("new-chat")) {
+  info("the new chat check needs a session page URL: skipped");
+}
+
+// --- The first room ---------------------------------------------------------------
+// After a login on a slow phone, the window that asks for the recovery key is put away while
+// the server's first answer is still being taken in, and nothing else is done: the topmost
+// room opens then, not the one that happened to come first.
+if (sessionUrl && part("first-room")) {
+  const its = throwaway("fr");
+  let touchId = 950;
+  try {
+    const a = await its.register("a");
+    // As many rooms as an answer holds, each with some messages; the last one has the newest.
+    const ids = [];
+    for (let i = 0; i < 24; i++) {
+      const made = its.need(`room ${i}`, await its.api("POST", "createRoom", a.access_token,
+        { name: `Chip ${i}`, preset: "private_chat" }));
+      ids.push(made.json.room_id);
+    }
+    secrets.push(...ids);
+    const say = async (id, n) => its.need(`message ${n}`, await its.api("PUT",
+      `rooms/${encodeURIComponent(id)}/send/m.room.message/m${n}`, a.access_token,
+      { msgtype: "m.text", body: `message ${n}, with a few more words, so that it takes two lines on a phone` }));
+    for (let n = 0; n < 12; n++) await Promise.all(ids.map((id) => say(id, n)));
+    await say(ids.at(-1), 99);
+
+    // Another device sets up recovery, so that a login asks for the key.
+    await its.inPage("first-room-setup", async (page) => {
+      await its.loginOnPhone(page, a);
+      const seen = { offered: await page.waitText("Set up recovery", 60000) };
+      await sleep(1000);
+      await page.key("Enter", "Enter", 13);
+      await page.waitFor((t) => t.includes("Your recovery key") || t.includes("account password"), "password or key", 30000);
+      if ((await page.text()).includes("account password")) {
+        await sleep(900);
+        await page.type(its.pass);
+        await page.key("Enter", "Enter", 13);
+      }
+      seen.made = await page.waitText("Your recovery key", 30000);
+      await sleep(1300);
+      const saved = await page.find("I've saved it");
+      if (saved) await page.tap(saved[0], saved[1], touchId++);
+      seen.saved = !!saved && (await page.waitGone("Your recovery key", 10000));
+      ok("first-room: recovery is set up", Object.values(seen).every(Boolean), JSON.stringify(seen));
+    });
+
+    // Each says what it did: a step that was not there to take is no way at all.
+    const ways = {
+      "“Later” tapped at once": async (page) => {
+        const later = await page.find("Later");
+        if (later) await page.tap(later[0], later[1], touchId++);
+        return { later: !!later };
+      },
+      // The page moves the focus from the key's field to the message box by itself.
+      "the key's field tapped, and Esc on the key bar": async (page) => {
+        const label = await page.find("Recovery key");
+        if (label) await page.tap(label[0], label[1], touchId++);
+        const focused = await until(() => page.eval("document.activeElement?.id === 'field-secret'"), 3000);
+        // The key bar rests for 700 ms, as the window took the message box away by itself.
+        await sleep(1000);
+        await page.pressBar("esc", touchId++);
+        return { label: !!label, focused };
+      },
+    };
+    for (const [way, putAway] of Object.entries(ways)) {
+      await its.inPage("first-room", async (page) => {
+        await page.cmd("Emulation.setCPUThrottlingRate", { rate: 9 });
+        await its.loginOnPhone(page, a);
+        const asked = await page.waitText("Unlock encrypted history", 90000);
+        const did = await putAway(page);
+        const gone = await page.waitGone("Unlock encrypted history", 10000);
+        // The page remembers the room once it is settled which one it is.
+        const opened = () => page.eval("sessionStorage.getItem('mr.open_room')");
+        const early = (await opened()) !== null;
+        await until(opened, 60000);
+        const at = ids.indexOf(await opened());
+        await page.cmd("Emulation.setCPUThrottlingRate", { rate: 1 });
+        ok(`first-room: ${way}: the topmost room opens`,
+          asked && Object.values(did).every(Boolean) && gone && at === ids.length - 1,
+          JSON.stringify({ asked, ...did, gone, early, room: at, of: ids.length }));
+      });
+    }
+  } catch (error) {
+    ok("first-room: the check came to its end", false, error.message);
+  } finally {
+    await its.close();
+  }
+} else if (part("first-room")) {
+  info("the first room check needs a session page URL: skipped");
+}
+
 // --- The console -----------------------------------------------------------------
 
 // The network cut on purpose (section 5): the homeserver's request fails, as it should.
@@ -23705,6 +26431,8 @@ const expected = (line) =>
     /integrity|SRI/i.test(line)) ||
   (only?.has("crash-note-panic") &&
     (/^\[log\] matrix-rat: stopped by a panic at web\/src\/start\.rs:\d+$/.test(line) ||
+     /^\[log\] matrix-rat: this page had stopped before; a task left over panicked at web\/src\/start\.rs:\d+$/.test(line) ||
+     /^\[log\] matrix-rat: a write was refused while the page was frozen, and a task panicked over it at web\/src\/start\.rs:\d+$/.test(line) ||
      /^\[exception\] Uncaught RuntimeError: unreachable\b/.test(line)));
 if (only) {
   const unknown = [...only].filter((name) => !knownParts.has(name));

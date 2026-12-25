@@ -461,7 +461,13 @@ In `Ctrl-N`, **Join a room** searches your homeserver's (or another server's) li
 rooms, and matrix.org's when yours has nothing for the search; a room's address
 (`#room:server`) or a matrix.to link goes straight to that room, a person's (`@name:server`) to
 their profile. Rooms are previewed before joining or knocking; opening an unjoined room link
-uses the same preview. In Room info (`F4`), see which spaces the room belongs to (`In spaces`), the server's
+uses the same preview. While the server makes a new direct chat, its window has a **Message**
+field for the first message: what you type there (`Enter` makes a new line) goes into the chat's
+message box as the chat opens, for you to send. If the chat cannot be started, or your login ends
+meanwhile, the text waits for the next try. It is stored nowhere until the chat opens: `Esc` asks
+before it drops what you wrote (press it again), **Quit** asks too, and so does the browser before
+the page closes or loads again.
+In Room info (`F4`), see which spaces the room belongs to (`In spaces`), the server's
 message retention policy when advertised (`Retention`), and any room image packs (with
 **"Use this pack in all rooms"** on stable packs); moderators can accept, decline, or ban
 incoming join requests, and expand **Room settings** above Members to inspect or (where
@@ -565,7 +571,8 @@ room, or in their details.)
   account service, for your approval on its web page: an account that logged in there is
   never asked for its password here). **Encryption** in the settings sets up the identity
   alone, in the same way. `r` makes a **new recovery key**
-  on a verified device that has all of your keys; the old key stops working. The key is
+  on a verified device that has all of your keys; the old key stops working, so this is
+  asked twice, and Enter alone keeps the old key each time. The key is
   shown once, in groups of four: **Copy** (`c`), **Save as .txt** (`s`: a file only you
   can read, in the download folder unless you name another place, never over an
   existing file) and **I've saved it**, the only way to close it; until then neither
@@ -575,7 +582,7 @@ room, or in their details.)
   leaves anyway, without the key. If matrix-rat ends some other way before
   **I've saved it** (killed, or a phone that drops the page), its next start says so
   and offers **Make a new key**, **I have it**, or **Later** (asked again at the next
-  start). Both are in the
+  start; until then this page says that the key may not be saved). Both are in the
   command palette too ("Set up key backup and recovery…", "Reset recovery key…"), greyed
   with the reason where they cannot be done. `e` exports all message keys of this device to a file protected
   by a passphrase, `i` imports such a file (from matrix-rat or Element); drop the file
@@ -838,14 +845,18 @@ There is no command that lists or removes profiles; a profile is its two folders
   The browser app keeps them too, in the page's storage (`localStorage`): up to 20, as
   `mr.previous.<n>.session` (the session, without its tokens) and
   `mr.previous.<n>.passphrase` (the key of its stores in IndexedDB), though it has no
-  way yet to open one again. A session the server ended stays in `mr.session`, without
+  way yet to open one again. Of each account the newest one that still has its stores stays
+  until a logout; the others are deleted for good, keys and all, 30 days after they were set
+  aside. A session the server ended stays in `mr.session`, without
   its tokens, until a login sets it aside or a logout deletes it. The stores a logout
   leaves for the next start to delete are listed in `mr.logged_out` until they are
   gone. The room that is open is kept for this tab alone (`mr.open_room` in
   `sessionStorage`, its ID), so that a reload opens it again; closing the tab or a logout
   forgets it. A tab that had stopped and loads itself again because its login ended in another
   tab keeps a mark for that moment there, too (`mr.logged_out_elsewhere`, nothing of the
-  account). A profile last used by a newer
+  account). A tab that loaded itself again because the browser had put it to sleep in the
+  middle of its work keeps the times of that there (`mr.load_again`), so that it does not do
+  so again and again. A profile last used by a newer
   matrix-rat (it marks the profile's form in a `format` file beside `session.json`, in
   the browser under `mr.format`) is left alone: nothing of it is opened or changed, the
   login screen offers only **Try again** and names the version to use, and `serve`

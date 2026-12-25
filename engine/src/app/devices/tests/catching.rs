@@ -416,7 +416,7 @@ fn a_new_recovery_key_that_loses_caught_messages_asks_first() {
                 _ => None,
             })
     };
-    app.on_event(key(KeyCode::Enter));
+    super::new_key(&mut app);
     let (request, may_lose) = asked(&mut commands).expect("asked for");
     assert!(!may_lose);
     app.on_matrix(recovery(request, RecoveryOutcome::LosesCaught));
@@ -609,7 +609,7 @@ fn what_other_pages_say_of_it_fits_a_phone() {
         let (mut app, _, mut commands) = connected();
         app.perform(Action::Devices(Click::ResetRecoveryKey));
         super::drain(&mut commands);
-        app.on_event(key(KeyCode::Enter));
+        super::new_key(&mut app);
         let request = super::drain(&mut commands)
             .into_iter()
             .find_map(|command| match command {
