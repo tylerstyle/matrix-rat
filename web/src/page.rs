@@ -4,7 +4,7 @@
 
 use matrix_rat_engine::engine::crash::{self, CrashPart};
 use matrix_rat_engine::engine::{
-    ColorScheme, HeldEvents, MatrixEvent, NotificationPermission, PageColors, Platform,
+    ColorScheme, HeldEvents, MatrixEvent, NotificationPermission, PageColors, Platform, ReloadLoses,
 };
 
 /// The tab's title while the `window_title` setting is off (and before the app's first
@@ -41,9 +41,40 @@ pub const MOVED_TO_ANOTHER_TAB: &str =
 pub const LOADING_AGAIN: &str = "The browser put this page to sleep in the middle of its \
      work. Loading it again…";
 /// And where it does not load again by itself: it just did, more than once, or something
-/// written is not stored yet.
+/// would be lost ([`reload_to_continue`]).
 pub const RELOAD_TO_CONTINUE: &str = "The browser put this page to sleep in the middle of its \
      work. Reload to continue.";
+
+/// [`RELOAD_TO_CONTINUE`], and what is to be done again after it, for what is lost then.
+pub fn reload_to_continue(loses: ReloadLoses) -> String {
+    let ReloadLoses {
+        files,
+        recovery_key,
+        message,
+        archive,
+    } = loses;
+    let again = [
+        (
+            files,
+            "Files or a recording that were not sent have to be added again.",
+        ),
+        (
+            recovery_key,
+            "If you did not save your new recovery key, make a new one: open Settings, then \
+             Key backup.",
+        ),
+        (
+            message,
+            "Then look in the chat whether your last message was sent.",
+        ),
+        (archive, "The room's archive has to be made again."),
+    ];
+    let said = again.into_iter().filter(|(lost, _)| *lost);
+    std::iter::once(RELOAD_TO_CONTINUE)
+        .chain(said.map(|(_, sentence)| sentence))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
 pub const NOT_TAKEN_OVER: &str = "The session could not be taken over from the other tab \
      or window.";
 /// The browser has Web Locks, but a request failed: the page cannot tell that it is the
@@ -728,6 +759,64 @@ mod tests {
                 assert!(!note.contains(detail), "{note}");
             }
         }
+    }
+
+    /// A page that does not load again by itself says what is to be done again after the
+    /// user's own Reload, for each thing the browser would ask about, and nothing where
+    /// nothing is lost.
+    #[test]
+    fn a_page_that_stays_stopped_says_what_is_to_be_done_again() {
+        let nothing = ReloadLoses::default();
+        assert_eq!(reload_to_continue(nothing), RELOAD_TO_CONTINUE);
+        let files = ReloadLoses {
+            files: true,
+            ..nothing
+        };
+        let recovery_key = ReloadLoses {
+            recovery_key: true,
+            ..nothing
+        };
+        let message = ReloadLoses {
+            message: true,
+            ..nothing
+        };
+        let archive = ReloadLoses {
+            archive: true,
+            ..nothing
+        };
+        for (loses, sentence) in [
+            (
+                files,
+                "Files or a recording that were not sent have to be added again.",
+            ),
+            (
+                recovery_key,
+                "If you did not save your new recovery key, make a new one: open Settings, \
+                 then Key backup.",
+            ),
+            (
+                message,
+                "Then look in the chat whether your last message was sent.",
+            ),
+            (archive, "The room's archive has to be made again."),
+        ] {
+            assert_eq!(
+                reload_to_continue(loses),
+                format!("{RELOAD_TO_CONTINUE} {sentence}")
+            );
+        }
+        // More than one: each, in this order.
+        let both = ReloadLoses {
+            files: true,
+            recovery_key: true,
+            ..nothing
+        };
+        assert_eq!(
+            reload_to_continue(both),
+            "The browser put this page to sleep in the middle of its work. Reload to continue. \
+             Files or a recording that were not sent have to be added again. If you did not \
+             save your new recovery key, make a new one: open Settings, then Key backup."
+        );
     }
 
     #[test]

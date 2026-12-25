@@ -129,8 +129,8 @@ fn install_panic_hook() {
         match report {
             page::PanicReport::Record => {}
             page::PanicReport::LoadAgain => {
-                if !(lock::drafts_stored() && dom::load_again_within(0)) {
-                    dom::show_stopped(page::RELOAD_TO_CONTINUE);
+                if let Some(by_hand) = lock::load_again_or_say(0, lock::reload_by_hand()) {
+                    dom::show_stopped(&by_hand);
                     service_worker::on_panicked();
                 }
                 return;

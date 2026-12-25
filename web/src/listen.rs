@@ -1058,9 +1058,9 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
         }
     })?;
 
-    // Leaving the page while a send is on its way loses it, and so it does a recovery
-    // key that is shown or being made, a voice message recorded here and not sent, and
-    // an archive being made: the browser asks first.
+    // Leaving the page while a send is on its way loses it, and so it does the rest that
+    // `App::reload_loses` names, such as files that wait to be sent or a recovery key that
+    // is shown: the browser asks first.
     on(&window, "beforeunload", {
         let shell = shell.clone();
         move |event| {

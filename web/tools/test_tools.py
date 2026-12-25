@@ -2281,6 +2281,23 @@ const validNote = [
   assert.strictEqual(nowhere.getReloadCount(), 0);
 }
 
+// 2b-loses. Where the module said last that loading again would lose something, the page does
+// not do so by itself after such a trap: it says "Reload to continue". Once the module says
+// that nothing would be lost any more, it does.
+for (const [said, reloads] of [[[false], 0], [[false, true], 1]]) {
+  const { api, gate, mayWrite, byId, storage, getReloadCount, flushTimers } = runScaffold();
+  gate.arm();
+  for (const may of said) api.noteByItself(may);
+  gate.shut();
+  assert.strictEqual(mayWrite(), false);
+  assert.strictEqual(api.recordTrap("wasm-oom-or-trap"), false);
+  flushTimers();
+  assert.strictEqual(getReloadCount(), reloads, said.join());
+  assert.strictEqual(storage.has("mr.crash_note"), false);
+  assert.strictEqual(byId("overlay").hidden, reloads === 1);
+  if (reloads === 0) assert.match(byId("overlay-text").textContent, /Reload to continue\.$/);
+}
+
 // 2b-refused. A trap over a write that was refused while the page was frozen is no crash: no
 // note, no count towards the reset, the locks go and the page loads again; the third time
 // within half a minute it says so instead.

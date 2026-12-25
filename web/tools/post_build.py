@@ -707,6 +707,14 @@ const crashOverlay = (() => {{
     }} catch (_) {{}}
   }};
 
+  // Whether the page may load again by itself, as the module said last: nothing would be lost
+  // (Shell::reload_by_hand). Asked where a trap ended the module, which cannot tell any more.
+  // Before its first word there is nothing to lose.
+  let byItself = true;
+  const noteByItself = (may) => {{
+    byItself = may === true;
+  }};
+
   // A page that was refused a write while it was frozen loads again by itself: after `ms` at
   // the latest, whatever the module does until then, and without asking whether to leave.
   // Not more than LOAD_AGAIN_MAX times within the window, and not where that cannot be
@@ -1194,11 +1202,12 @@ const crashOverlay = (() => {{
       return false;
     }}
     // What the module trips over after a write was refused while the page was frozen is no
-    // crash: the page loads again. Asked before the teardown, which shuts the gate for good.
+    // crash: the page loads again, or says that it needs to where that would lose something.
+    // Asked before the teardown, which shuts the gate for good.
     const refused = dbGate.refused() && !isCrashRecorded();
     teardown();
     if (refused) {{
-      if (!loadAgainWithin(0)) {{
+      if (!byItself || !loadAgainWithin(0)) {{
         showStopped(RELOAD_TO_CONTINUE_MSG);
         cleanStopped = true;
       }}
@@ -1409,6 +1418,7 @@ const crashOverlay = (() => {{
     recordTrap,
     recordCrashLoop,
     markCleanStopped,
+    noteByItself,
     loadAgainWithin,
     loadAgainNow,
     callOffLoadAgain,

@@ -3259,12 +3259,19 @@ pub(super) mod tests {
              shown."
         );
         assert!(app.recovery_at_stake());
+        assert_eq!(
+            app.reload_loses(),
+            crate::app::ReloadLoses {
+                recovery_key: true,
+                ..Default::default()
+            }
+        );
         // The second: the page loads again, and the browser does not ask a third time.
         assert_eq!(
             click_reload(&mut app, &mut terminal),
             vec![OsRequest::ApplyUpdate]
         );
-        assert!(!app.recovery_at_stake());
+        assert!(!app.recovery_at_stake() && !app.reload_held());
     }
 
     #[test]

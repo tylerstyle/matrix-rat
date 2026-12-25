@@ -194,22 +194,30 @@ fn untrack_granted(release: &Function) {
     });
 }
 
-/// The panic hook's: whether a new start of this page finds all that is written and not sent
-/// ([`Shell::drafts_stored`]). Not where the panic left something in use: nobody can tell.
-pub(crate) fn drafts_stored() -> bool {
+/// The panic hook's: what this page says where it must not load again by itself
+/// ([`Shell::reload_by_hand`]). Nor where the panic left something in use: nobody can tell.
+pub(crate) fn reload_by_hand() -> Option<String> {
     ACTIVE_SESSION.with(|slot| {
+        let unknown = || Some(page::RELOAD_TO_CONTINUE.to_owned());
         let Ok(slot) = slot.try_borrow() else {
-            return false;
+            return unknown();
         };
         let shell = match slot.as_ref() {
             Some(ActiveLock::WebLocks(here)) => &here.shell,
             Some(ActiveLock::Peer(peer)) => &peer.shell,
-            None => return false,
+            None => return unknown(),
         };
-        shell
-            .try_borrow()
-            .is_ok_and(|shell| shell.as_ref().is_some_and(|shell| shell.drafts_stored()))
+        match shell.try_borrow().as_deref() {
+            Ok(Some(shell)) => shell.reload_by_hand(),
+            _ => unknown(),
+        }
     })
+}
+
+/// Lets the page load again by itself within `ms`, or gives back what it says instead:
+/// `by_hand`, or that it did so too often just now.
+pub(crate) fn load_again_or_say(ms: u32, by_hand: Option<String>) -> Option<String> {
+    by_hand.or_else(|| (!dom::load_again_within(ms)).then(|| page::RELOAD_TO_CONTINUE.to_owned()))
 }
 
 /// The panic hook's: lets go of every lock this page holds, so that another page (or this
@@ -560,8 +568,8 @@ const LOAD_AGAIN_WAIT_MS: u32 = 3_000;
 /// (the gate, [`dom::shut_db_gate`]): what the SDK has in memory is ahead of its stores, and
 /// going on with that would lose keys. The page loads again, and its new start reads what is
 /// stored: the room that was open, its draft, and what waits to be sent. Where that would
-/// lose something written, or just happened again and again, the page says so and leaves it
-/// to the user.
+/// lose something, or just happened again and again, the page says so and leaves it to the
+/// user ([`Shell::reload_by_hand`]).
 async fn load_again(shell: Rc<Shell>, active: Option<ActiveLock>) {
     let stopped_before = match &active {
         Some(ActiveLock::WebLocks(here)) => {
@@ -579,7 +587,8 @@ async fn load_again(shell: Rc<Shell>, active: Option<ActiveLock>) {
     }
     clear_trap_stop_handler();
     dom::shut_db_gate_for_good();
-    let by_itself = shell.drafts_stored() && dom::load_again_within(LOAD_AGAIN_WAIT_MS);
+    let by_hand = load_again_or_say(LOAD_AGAIN_WAIT_MS, shell.reload_by_hand());
+    let by_itself = by_hand.is_none();
     dom::log_kind(if by_itself {
         "a write was refused while the page was frozen: this page loads again"
     } else {
@@ -588,22 +597,18 @@ async fn load_again(shell: Rc<Shell>, active: Option<ActiveLock>) {
     // The login's record is apart from the stores, and this page's: tokens refreshed
     // meanwhile are saved as the worker ends.
     shell.disarm_write_fence();
-    shell.lose(if by_itself {
-        page::LOADING_AGAIN
-    } else {
-        page::RELOAD_TO_CONTINUE
-    });
+    shell.lose(by_hand.as_deref().unwrap_or(page::LOADING_AGAIN));
     shell.worker_stopped().await;
     if by_itself {
         // What the worker said last is heard first.
         yield_turn().await;
-        if shell.drafts_stored() {
+        let Some(by_hand) = shell.reload_by_hand() else {
             // The locks go with the page.
             dom::load_again_now();
             return;
-        }
+        };
         dom::call_off_load_again();
-        dom::show_stopped(page::RELOAD_TO_CONTINUE);
+        dom::show_stopped(&by_hand);
     }
     match active {
         Some(ActiveLock::WebLocks(here)) => {

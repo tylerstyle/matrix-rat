@@ -537,6 +537,57 @@ mod tests {
         assert!(app.sends_out());
     }
 
+    /// Files that were picked and wait to be sent are gone once the page loads again: the
+    /// browser asks first, an update waits, and the page does not load again by itself.
+    #[test]
+    fn files_picked_and_not_sent_hold_a_reload_of_the_page() {
+        use crate::app::{OsRequest, ReloadLoses, UpdateBanner};
+        let files = ReloadLoses {
+            files: true,
+            ..ReloadLoses::default()
+        };
+        let (mut app, mut receiver) = connected(Platform::Browser);
+        assert_eq!(app.reload_loses(), ReloadLoses::default());
+        assert!(!app.reload_held());
+        // Being read for the composer, waiting in it, and on their way.
+        app.set_reading_files(1);
+        assert_eq!(app.reload_loses(), files);
+        app.set_reading_files(0);
+        assert!(!app.reload_held());
+        app.on_files(vec![bytes("notes.txt", b"some notes")]);
+        assert_eq!(app.reload_loses(), files);
+        assert!(app.reload_held() && !app.sends_out());
+        key(&mut app, KeyCode::Enter);
+        commands(&mut receiver);
+        assert!(app.reload_held() && app.sends_out());
+        // Taken off the composer: nothing to lose any more.
+        let (mut app, _receiver) = connected(Platform::Browser);
+        app.on_files(vec![bytes("notes.txt", b"some notes")]);
+        app.remove_attachment(0);
+        assert!(!app.reload_held());
+
+        // The Reload pill asks first; asked twice, the update goes ahead, and the page no
+        // longer holds it. Another file does.
+        app.on_files(vec![bytes("notes.txt", b"some notes")]);
+        app.set_update_banner(UpdateBanner::Offer);
+        app.perform(Action::ApplyUpdate);
+        assert!(app.take_os_requests().is_empty());
+        assert_eq!(
+            toast(&app),
+            "A file is not sent yet. Reload again to leave anyway: you would have to add it \
+             again."
+        );
+        assert!(app.reload_held());
+        app.perform(Action::ApplyUpdate);
+        assert_eq!(app.take_os_requests(), [OsRequest::ApplyUpdate]);
+        assert!(!app.reload_held());
+        app.on_files(vec![bytes("more.txt", b"more notes")]);
+        assert_eq!(app.reload_loses(), files);
+        app.perform(Action::ApplyUpdate);
+        assert!(app.take_os_requests().is_empty());
+        assert!(toast(&app).starts_with("2 files are not sent yet. Reload again"));
+    }
+
     /// Above the browser's limit a file is refused with a note, read or not; the
     /// terminal, sending the same file from its disk, holds to the server's limit only.
     #[test]

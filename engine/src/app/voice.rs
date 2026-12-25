@@ -420,7 +420,7 @@ impl App {
     /// Whether leaving now (quitting, or loading the browser's page again) waits, and
     /// why, in a toast: a voice message recorded here would be lost. It holds once: a
     /// second try within [`crate::recovery::LEAVE_AGAIN`] goes ahead (and the page's
-    /// update then too, see [`App::reload_held`]).
+    /// update then too, see [`App::reload_loses`]).
     pub(super) fn voice_holds_leaving(&mut self, how: crate::recovery::Leave) -> bool {
         use crate::recovery::{LEAVE_AGAIN, Leave};
         if !self.voice_at_stake() {
@@ -1490,6 +1490,13 @@ mod tests {
         let _request = recording(&mut app);
         let _path = done(&mut app, &dir, 3);
         assert!(app.reload_held() && !app.sends_out());
+        assert_eq!(
+            app.reload_loses(),
+            super::super::ReloadLoses {
+                files: true,
+                ..Default::default()
+            }
+        );
         // Taken off the composer: nothing to lose any more.
         app.remove_attachment(0);
         assert!(!app.reload_held());

@@ -197,6 +197,12 @@ pub(crate) fn load_again_within(ms: u32) -> bool {
         .is_some_and(|will| will.as_bool() == Some(true))
 }
 
+/// Whether the page may load again by itself after a trap: nothing would be lost
+/// (`Shell::reload_by_hand`). The loader takes it that it may until it is told.
+pub(crate) fn note_by_itself(may: bool) {
+    let _ = call_crash_overlay("noteByItself", Some(&JsValue::from_bool(may)));
+}
+
 /// Loads the page again now, after [`load_again_within`].
 pub(crate) fn load_again_now() {
     let _ = call_crash_overlay("loadAgainNow", None);

@@ -28,8 +28,8 @@ use matrix_rat_engine::engine::{
     MAX_SYNTAX_PACK_BYTES, MatrixEvent, MatrixHandle, MissedTickBehavior, NothingHere,
     NotificationFailure, NotificationPermission, OsRequest, PageColors, Paths, Picked, PictureKind,
     Platform, PlayerEvent, PlayerUpdate, PushSubscribeFailure, PushSubscription, ReadyNotices,
-    RecordUpdate, SecretStoreMode, Storage, StorageEstimate, SyncStatus, TextKind, UpdateBanner,
-    VideoEvent, VideoUpdate, WorkerOptions, Zeroizing, browser_login_offered, draw,
+    RecordUpdate, ReloadLoses, SecretStoreMode, Storage, StorageEstimate, SyncStatus, TextKind,
+    UpdateBanner, VideoEvent, VideoUpdate, WorkerOptions, Zeroizing, browser_login_offered, draw,
     install_syntaxes, interval, set_browser_write_fenced, sleep_until, spawn_with, yield_turn,
 };
 use ratzilla::CellSized;
@@ -553,6 +553,8 @@ pub(crate) struct Shell {
     closed: Cell<bool>,
     /// The store refused a draft after the page had stopped, when the app hears of nothing.
     draft_refused: Rc<Cell<bool>>,
+    /// What the loader was last told: the page may load again by itself.
+    by_itself: Cell<bool>,
     /// The browser was asked to keep the page's storage (once, at the first login).
     storage_kept: Cell<bool>,
     /// The worker, to wait for its end when another page takes over (`lock`).
@@ -837,6 +839,7 @@ impl Shell {
             demo,
             closed: Cell::new(false),
             draft_refused: Rc::default(),
+            by_itself: Cell::new(true),
             storage_kept: Cell::new(false),
             worker,
             files,
@@ -1056,11 +1059,16 @@ impl Shell {
         self.ask_frame();
     }
 
-    /// Leaving the page now would lose something (`App::reload_held`: a send on its
-    /// way, a recovery key, a voice message recorded here, an archive being made), so
-    /// the browser asks first (`beforeunload`).
+    /// What leaving the page now would lose (`App::reload_loses`), for the browser's question
+    /// (`beforeunload`) and for a page that would load again by itself
+    /// ([`Self::reload_by_hand`]) alike. `None` while the app is busy: nobody can tell.
+    fn reload_loses(&self) -> Option<ReloadLoses> {
+        self.app.try_borrow().ok().map(|app| app.reload_loses())
+    }
+
+    /// Leaving the page now would lose something, so the browser asks first (`beforeunload`).
     pub(crate) fn reload_held(&self) -> bool {
-        self.app.try_borrow().is_ok_and(|app| app.reload_held())
+        self.reload_loses().is_some_and(ReloadLoses::anything)
     }
 
     /// Whether nothing more is to be done: the app quit, or the module stopped.
@@ -2479,7 +2487,7 @@ impl Shell {
         if self.stopped() {
             return;
         }
-        let (dirty, deadline, sending, theme_update, scheme_colors, text_size_update) = {
+        let (dirty, deadline, held, stored, theme_update, scheme_colors, text_size_update) = {
             let mut app = self.app.borrow_mut();
             let deadline = [
                 app.search_debounce_deadline(),
@@ -2507,6 +2515,7 @@ impl Shell {
                 app.take_dirty(),
                 deadline,
                 app.reload_held(),
+                !self.draft_refused.get() && app.drafts_stored(),
                 theme_update,
                 scheme_colors,
                 text_size_update,
@@ -2523,7 +2532,12 @@ impl Shell {
         }
         // An update waits while something is being sent, or anything else a reload
         // would lose (also one that another tab's Reload started).
-        service_worker::sending(sending);
+        service_worker::sending(held);
+        // And the loader, which cannot ask a module that ended in a trap.
+        let by_itself = stored && !held;
+        if self.by_itself.replace(by_itself) != by_itself {
+            dom::note_by_itself(by_itself);
+        }
         self.sync_overlay_history();
         if dirty {
             self.ask_frame();
@@ -3336,9 +3350,19 @@ impl Shell {
         self.end_well(text, false);
     }
 
-    /// Whether a new start of the page finds all that is written and not sent: the store
-    /// holds it, as far as known. Not while the app is busy, when nobody can tell.
-    pub(crate) fn drafts_stored(&self) -> bool {
+    /// What the page says where it must not load again by itself: a new start would not have
+    /// all that is written and not sent, or leaving the page by hand would make the browser
+    /// ask ([`Self::reload_held`]). Nor while the app is busy, when nobody can tell.
+    pub(crate) fn reload_by_hand(&self) -> Option<String> {
+        let loses = self.reload_loses();
+        if loses == Some(ReloadLoses::default()) && self.drafts_stored() {
+            return None;
+        }
+        Some(page::reload_to_continue(loses.unwrap_or_default()))
+    }
+
+    /// Whether the store holds all that is written and not sent, as far as known.
+    fn drafts_stored(&self) -> bool {
         !self.draft_refused.get() && self.app.try_borrow().is_ok_and(|app| app.drafts_stored())
     }
 
