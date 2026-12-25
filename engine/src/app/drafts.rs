@@ -307,6 +307,7 @@ impl OfflineDrafts {
     }
 
     /// The file is to hold `draft` as well.
+    #[cfg(not(target_family = "wasm"))]
     fn keep_in_file(&mut self, owner: String, scope: Scope, draft: OfflineDraft) {
         if self.file_locked {
             return;
@@ -1130,15 +1131,14 @@ impl App {
             return;
         }
         let open = self.draft_scope();
-        let gone = self.drafts.unseen.as_ref();
-        if gone.is_some_and(|unseen| open.as_ref() != Some(&unseen.scope))
+        let left = self.drafts.unseen.as_ref();
+        if left.is_some_and(|unseen| open.as_ref() != Some(&unseen.scope))
             && let Some(unseen) = self.drafts.unseen.take()
+            && self.waits_behind(&unseen.scope, &unseen.text)
         {
-            if self.waits_behind(&unseen.scope, &unseen.text) {
-                self.drafts
-                    .unseen_elsewhere
-                    .insert(unseen.scope.clone(), unseen);
-            }
+            self.drafts
+                .unseen_elsewhere
+                .insert(unseen.scope.clone(), unseen);
         }
         if self.drafts.unseen.is_none()
             && let Some(open) = &open

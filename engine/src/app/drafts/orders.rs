@@ -503,7 +503,7 @@ impl World {
             let as_it_came = app.drafts.stored.get(&scope) == Some(&waiting)
                 && !app.drafts.sent_by_us.contains_key(&scope);
             let left = app.attach_scope().as_ref() != Some(&scope) && !as_it_came;
-            left.then_some(waiting).unwrap_or_default()
+            if left { waiting } else { String::new() }
         });
         for word in behind
             .chain(left.iter().map(String::as_str))
