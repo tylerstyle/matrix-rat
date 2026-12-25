@@ -106,12 +106,14 @@ mod wakers;
 
 // The terminal's and the OS's alone: `serve` and its clients, the desktop's portal and
 // window focus, the theme watch and the profile lock, the log file, the program's
-// runtime. The browser build (`cargo check --lib --target wasm32-unknown-unknown`)
-// leaves them out, together with the command line's [`cli`].
+// runtime and its memory pools. The browser build (`cargo check --lib --target
+// wasm32-unknown-unknown`) leaves them out, together with the command line's [`cli`].
 #[cfg(not(target_family = "wasm"))]
 mod agent;
 #[cfg(not(target_family = "wasm"))]
 mod focus;
+#[cfg(not(target_family = "wasm"))]
+mod heap;
 #[cfg(not(target_family = "wasm"))]
 mod lock;
 #[cfg(not(target_family = "wasm"))]
@@ -289,6 +291,9 @@ pub mod cli {
     }
     pub mod files {
         pub use crate::files::remove_active_partials_bounded;
+    }
+    pub mod heap {
+        pub use crate::heap::limit_pools;
     }
     pub mod lock {
         pub use crate::lock::ProfileLock;
