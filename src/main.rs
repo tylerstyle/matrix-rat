@@ -22,8 +22,8 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use matrix_rat_engine::cli::{
-    agent, config, crash, doctor, files, lock, logging, logsafe, notify, paths, push, runtime,
-    shell, theme, watch,
+    agent, config, crash, doctor, files, heap, lock, logging, logsafe, notify, paths, push,
+    runtime, shell, theme, watch,
 };
 
 #[derive(Parser)]
@@ -281,6 +281,9 @@ impl fmt::Debug for Args {
     reason = "the entry point: the main thread is the runtime's"
 )]
 fn main() -> Result<std::process::ExitCode> {
+    // Before anything can start a thread, and for every way to start: the app, `serve`, its
+    // clients and the push gateway.
+    heap::limit_pools();
     // Unified privacy-safe panic hook from line 1: covers CLI subcommands, daemons,
     // push-gateway, doctor, and early startup before `matrix::spawn_with` or `TerminalGuard`.
     crash::install_panic_hook(crash::CrashPart::Cli);
@@ -644,6 +647,20 @@ mod tests {
     fn parse(words: &[&str]) -> Args {
         Args::try_parse_from(std::iter::once("matrix-rat").chain(words.iter().copied()))
             .unwrap_or_else(|err| panic!("{words:?}: {err}"))
+    }
+
+    // What the limit does is tested where it is (`heap` in the engine); that the program
+    // sets it, and before all else, shows only here: it is `main`'s first statement.
+    #[test]
+    fn the_memory_pools_are_limited_before_anything_else() {
+        let (_, body) = include_str!("main.rs")
+            .split_once("\nfn main() -> Result<std::process::ExitCode> {\n")
+            .unwrap();
+        let first = body
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty() && !line.starts_with("//"));
+        assert_eq!(first, Some("heap::limit_pools();"));
     }
 
     #[test]
