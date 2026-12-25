@@ -19,7 +19,6 @@ use image::codecs::png::PngEncoder;
 #[cfg(any(not(target_family = "wasm"), test))]
 use image::{DynamicImage, Rgb, RgbImage};
 use ratatui::style::Color;
-use serde::Deserialize;
 
 use crate::images::Pixels;
 use crate::matrix::Notice;
@@ -44,8 +43,7 @@ const GLYPH_ORIGIN_Y: u32 = (TILE_SIZE - GLYPH_ROWS * GLYPH_SCALE) / 2;
 
 /// Which icon desktop notifications name as the program's own. (A room's picture, where
 /// there is one, is shown as well; that is not this.)
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AppIcon {
     /// matrix-rat's icon in colour.
     #[default]
@@ -56,8 +54,7 @@ pub enum AppIcon {
     Generic,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum NotifyMode {
     /// The desktop's service when there is one, else the terminal.
     #[default]
@@ -70,6 +67,8 @@ pub enum NotifyMode {
 }
 
 impl NotifyMode {
+    pub const ALL: [NotifyMode; 4] = [Self::Auto, Self::Desktop, Self::Terminal, Self::Off];
+
     pub fn name(self) -> &'static str {
         match self {
             NotifyMode::Auto => "auto",

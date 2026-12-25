@@ -528,17 +528,13 @@ impl Config {
                     .map(|v| config.remove_picture_metadata = v)
                     .is_some(),
                 "search_history" => item.as_bool().map(|v| config.search_history = v).is_some(),
-                "notifications" => item
-                    .as_str()
-                    .and_then(|s| match s {
-                        "auto" => Some(crate::notify::NotifyMode::Auto),
-                        "desktop" => Some(crate::notify::NotifyMode::Desktop),
-                        "terminal" => Some(crate::notify::NotifyMode::Terminal),
-                        "off" => Some(crate::notify::NotifyMode::Off),
-                        _ => None,
-                    })
-                    .map(|v| config.notifications = v)
-                    .is_some(),
+                "notifications" => parse_named(
+                    item,
+                    &crate::notify::NotifyMode::ALL,
+                    crate::notify::NotifyMode::name,
+                )
+                .map(|v| config.notifications = v)
+                .is_some(),
                 "notification_icon" => item
                     .as_str()
                     .and_then(|s| match s {
@@ -558,62 +554,31 @@ impl Config {
                     .map(|s| config.notification_click_command = s.to_owned())
                     .is_some(),
                 "room_previews" => item.as_bool().map(|v| config.room_previews = v).is_some(),
-                "link_previews" => item
-                    .as_str()
-                    .and_then(|s| match s {
-                        "off" => Some(LinkPreviews::Off),
-                        "unencrypted" => Some(LinkPreviews::Unencrypted),
-                        "all" => Some(LinkPreviews::All),
-                        _ => None,
-                    })
+                "link_previews" => parse_named(item, &LinkPreviews::ALL, LinkPreviews::name)
                     .map(|v| config.link_previews = v)
                     .is_some(),
-                "date_style" => item
-                    .as_str()
-                    .and_then(|s| match s {
-                        "off" => Some(crate::dates::DateStyle::Off),
-                        "day-month" => Some(crate::dates::DateStyle::DayMonth),
-                        "dd.mm.yy" => Some(crate::dates::DateStyle::Dotted),
-                        "iso" => Some(crate::dates::DateStyle::Iso),
-                        "us" => Some(crate::dates::DateStyle::Us),
-                        _ => None,
-                    })
-                    .map(|v| config.date_style = v)
-                    .is_some(),
-                "skin_tone" => item
-                    .as_str()
-                    .and_then(|s| match s {
-                        "default" => Some(crate::emoji::SkinTone::Default),
-                        "light" => Some(crate::emoji::SkinTone::Light),
-                        "medium-light" => Some(crate::emoji::SkinTone::MediumLight),
-                        "medium" => Some(crate::emoji::SkinTone::Medium),
-                        "medium-dark" => Some(crate::emoji::SkinTone::MediumDark),
-                        "dark" => Some(crate::emoji::SkinTone::Dark),
-                        _ => None,
-                    })
-                    .map(|v| config.skin_tone = v)
-                    .is_some(),
+                "date_style" => parse_named(
+                    item,
+                    &crate::dates::DateStyle::ALL,
+                    crate::dates::DateStyle::name,
+                )
+                .map(|v| config.date_style = v)
+                .is_some(),
+                "skin_tone" => parse_named(
+                    item,
+                    &crate::emoji::SkinTone::ALL,
+                    crate::emoji::SkinTone::name,
+                )
+                .map(|v| config.skin_tone = v)
+                .is_some(),
                 "big_emoji" => item.as_bool().map(|v| config.big_emoji = v).is_some(),
-                "animated_images" => item
-                    .as_str()
-                    .and_then(|s| match s {
-                        "auto" => Some(AnimatedImages::Auto),
-                        "click" => Some(AnimatedImages::Click),
-                        "off" => Some(AnimatedImages::Off),
-                        _ => None,
-                    })
+                "animated_images" => parse_named(item, &AnimatedImages::ALL, AnimatedImages::name)
                     .map(|v| config.animated_images = v)
                     .is_some(),
                 "quick_reactions" => parse_quick_reactions(item)
                     .map(|v| config.quick_reactions = Some(v))
                     .is_some(),
-                "phone_enter" => item
-                    .as_str()
-                    .and_then(|s| match s {
-                        "newline" => Some(PhoneEnter::Newline),
-                        "send" => Some(PhoneEnter::Send),
-                        _ => None,
-                    })
+                "phone_enter" => parse_named(item, &PhoneEnter::ALL, PhoneEnter::name)
                     .map(|v| config.phone_enter = v)
                     .is_some(),
                 "text_size" => item
@@ -736,6 +701,15 @@ impl Config {
     }
 }
 
+fn parse_named<T: Copy>(
+    item: &toml_edit::Item,
+    all: &[T],
+    name: fn(T) -> &'static str,
+) -> Option<T> {
+    let raw = item.as_str()?;
+    all.iter().copied().find(|&value| name(value) == raw)
+}
+
 fn parse_audio_speed(item: &toml_edit::Item) -> Option<crate::audio::PlaybackSpeed> {
     use crate::audio::PlaybackSpeed;
     if let Some(s) = item.as_str() {
@@ -765,18 +739,22 @@ fn parse_audio_speed(item: &toml_edit::Item) -> Option<crate::audio::PlaybackSpe
     None
 }
 
-fn edit_item_type(item: &toml_edit::Item) -> &'static str {
+pub(crate) fn edit_value_type(v: &toml_edit::Value) -> &'static str {
+    match v {
+        toml_edit::Value::String(_) => "string",
+        toml_edit::Value::Integer(_) => "integer",
+        toml_edit::Value::Float(_) => "float",
+        toml_edit::Value::Boolean(_) => "boolean",
+        toml_edit::Value::Datetime(_) => "datetime",
+        toml_edit::Value::Array(_) => "array",
+        toml_edit::Value::InlineTable(_) => "inline table",
+    }
+}
+
+pub(crate) fn edit_item_type(item: &toml_edit::Item) -> &'static str {
     match item {
         toml_edit::Item::None => "none",
-        toml_edit::Item::Value(v) => match v {
-            toml_edit::Value::String(_) => "string",
-            toml_edit::Value::Integer(_) => "integer",
-            toml_edit::Value::Float(_) => "float",
-            toml_edit::Value::Boolean(_) => "boolean",
-            toml_edit::Value::Datetime(_) => "datetime",
-            toml_edit::Value::Array(_) => "array",
-            toml_edit::Value::InlineTable(_) => "inline table",
-        },
+        toml_edit::Item::Value(v) => edit_value_type(v),
         toml_edit::Item::Table(_) | toml_edit::Item::ArrayOfTables(_) => "table",
     }
 }
@@ -1752,60 +1730,108 @@ preset = "vim"
 help = "f8"
 "#;
         let cfg = Config::parse(toml).unwrap();
-        assert!(cfg.ignored.is_empty(), "{:?}", cfg.ignored);
-        assert_eq!(cfg.theme, "nord");
-        assert_eq!(cfg.theme_dark.as_deref(), Some("dracula"));
-        assert_eq!(cfg.theme_light.as_deref(), Some("rat-light"));
-        assert_eq!(cfg.sidebar_width, 32);
-        assert!(cfg.sidebar_hidden);
-        assert!(!cfg.mouse);
-        assert!(!cfg.esc_closes_chat);
-        assert!(!cfg.rooms_bar);
-        assert!(!cfg.typing_notices);
-        assert!(!cfg.read_receipts);
-        assert!(cfg.do_not_disturb);
-        assert!(!cfg.window_title);
-        assert!(!cfg.read_markers);
-        assert!(cfg.remove_picture_metadata);
-        assert!(!cfg.search_history);
-        assert_eq!(cfg.notifications, NotifyMode::Desktop);
-        assert_eq!(cfg.notification_icon, AppIcon::Outline);
-        assert!(!cfg.notification_preview);
-        assert_eq!(cfg.notification_click_command, "raise-win");
-        assert!(!cfg.room_previews);
-        assert_eq!(cfg.link_previews, LinkPreviews::All);
-        assert_eq!(cfg.date_style, DateStyle::Iso);
-        assert_eq!(cfg.skin_tone, SkinTone::MediumDark);
-        assert!(!cfg.big_emoji);
-        assert_eq!(cfg.animated_images, AnimatedImages::Click);
-        assert_eq!(
-            cfg.quick_reactions,
-            Some(vec!["👍".to_owned(), ":fire:".to_owned()])
-        );
-        assert_eq!(cfg.phone_enter, PhoneEnter::Send);
-        assert_eq!(cfg.text_size, 18);
-        assert!(cfg.record_voice);
-        assert!(cfg.push_when_closed);
-        assert_eq!(cfg.download_dir, "/tmp/dl");
-        assert_eq!(cfg.audio_player, "mpv");
-        assert_eq!(cfg.audio_speed, PlaybackSpeed::X1_25);
-        assert_eq!(cfg.audio_recorder, "pw-record");
-        assert_eq!(cfg.transcribe_command, "whisper");
-        assert_eq!(cfg.transcribe_model, "base.bin");
-        assert_eq!(cfg.translate_command, "trans");
-        assert_eq!(cfg.translate_language, "de");
-        assert!(cfg.keep_notes);
-        assert_eq!(cfg.summary_command, "sum");
-        assert_eq!(cfg.images, ImageMode::Halfblocks);
-        assert_eq!(cfg.secret_store, SecretStoreMode::Keyring);
-        let raw = cfg.raw_key_config();
-        assert_eq!(raw.top_preset, Some(Ok("vim".to_owned())));
-        assert_eq!(raw.sections.len(), 1);
         let dbg = format!("{cfg:?}");
         assert!(
             dbg.contains("preset: true") && dbg.contains("keys: true"),
             "{dbg}"
         );
+        // Exhaustive destructure without `..`: adding a new field to `Config` fails to
+        // compile here until it is also parsed in `Config::parse` and checked below.
+        let Config {
+            theme,
+            theme_dark,
+            theme_light,
+            sidebar_width,
+            sidebar_hidden,
+            mouse,
+            esc_closes_chat,
+            rooms_bar,
+            typing_notices,
+            read_receipts,
+            do_not_disturb,
+            window_title,
+            read_markers,
+            remove_picture_metadata,
+            search_history,
+            notifications,
+            notification_icon,
+            notification_preview,
+            notification_click_command,
+            room_previews,
+            link_previews,
+            date_style,
+            skin_tone,
+            big_emoji,
+            animated_images,
+            quick_reactions,
+            phone_enter,
+            text_size,
+            record_voice,
+            push_when_closed,
+            download_dir,
+            audio_player,
+            audio_speed,
+            audio_recorder,
+            transcribe_command,
+            transcribe_model,
+            translate_command,
+            translate_language,
+            keep_notes,
+            summary_command,
+            images,
+            secret_store,
+            raw_keys,
+            ignored,
+        } = cfg;
+        assert!(ignored.is_empty(), "{ignored:?}");
+        assert_eq!(theme, "nord");
+        assert_eq!(theme_dark.as_deref(), Some("dracula"));
+        assert_eq!(theme_light.as_deref(), Some("rat-light"));
+        assert_eq!(sidebar_width, 32);
+        assert!(sidebar_hidden);
+        assert!(!mouse);
+        assert!(!esc_closes_chat);
+        assert!(!rooms_bar);
+        assert!(!typing_notices);
+        assert!(!read_receipts);
+        assert!(do_not_disturb);
+        assert!(!window_title);
+        assert!(!read_markers);
+        assert!(remove_picture_metadata);
+        assert!(!search_history);
+        assert_eq!(notifications, NotifyMode::Desktop);
+        assert_eq!(notification_icon, AppIcon::Outline);
+        assert!(!notification_preview);
+        assert_eq!(notification_click_command, "raise-win");
+        assert!(!room_previews);
+        assert_eq!(link_previews, LinkPreviews::All);
+        assert_eq!(date_style, DateStyle::Iso);
+        assert_eq!(skin_tone, SkinTone::MediumDark);
+        assert!(!big_emoji);
+        assert_eq!(animated_images, AnimatedImages::Click);
+        assert_eq!(
+            quick_reactions,
+            Some(vec!["👍".to_owned(), ":fire:".to_owned()])
+        );
+        assert_eq!(phone_enter, PhoneEnter::Send);
+        assert_eq!(text_size, 18);
+        assert!(record_voice);
+        assert!(push_when_closed);
+        assert_eq!(download_dir, "/tmp/dl");
+        assert_eq!(audio_player, "mpv");
+        assert_eq!(audio_speed, PlaybackSpeed::X1_25);
+        assert_eq!(audio_recorder, "pw-record");
+        assert_eq!(transcribe_command, "whisper");
+        assert_eq!(transcribe_model, "base.bin");
+        assert_eq!(translate_command, "trans");
+        assert_eq!(translate_language, "de");
+        assert!(keep_notes);
+        assert_eq!(summary_command, "sum");
+        assert_eq!(images, ImageMode::Halfblocks);
+        assert_eq!(secret_store, SecretStoreMode::Keyring);
+        let raw = raw_keys.expect("raw_keys parsed");
+        assert_eq!(raw.top_preset, Some(Ok("vim".to_owned())));
+        assert_eq!(raw.sections.len(), 1);
 
         // Boundary validation for integers, option strings, and quick_reactions.
         let bad = Config::parse(
