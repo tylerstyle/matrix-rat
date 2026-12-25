@@ -173,6 +173,25 @@ await new Promise((resolve, reject) => {
 let nextId = 1;
 const pending = new Map();
 const eventListeners = [];
+// Run before a page's own scripts: keeps the page's close watchers, so that a check can ask the
+// last one to close, as a phone's Back does (`requestClose`).
+const CLOSE_WATCHER_SPY = `(() => {
+  const Native = window.CloseWatcher;
+  if (typeof Native !== "function") return;
+  const state = { hasNative: true, created: 0, destroyed: 0, watchers: [] };
+  window.__mrCloseWatcherSpy = state;
+  window.CloseWatcher = class extends Native {
+    constructor(opts) {
+      super(opts);
+      state.created += 1;
+      state.watchers.push(this);
+    }
+    destroy() {
+      state.destroyed += 1;
+      return super.destroy();
+    }
+  };
+})();`;
 function waitEvent(method, predicate = () => true, timeout = 10000) {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
@@ -2241,25 +2260,7 @@ if (part("demo")) {
   // Task 195 item 2 (phone): ☰ in the key bar + F1/Ctrl-P open palette/help over the viewer.
   const phoneViewer = await Page.open("demo-phone-viewer", null, 390, 844);
   try {
-    await phoneViewer.cmd("Page.addScriptToEvaluateOnNewDocument", {
-      source: `(() => {
-        const Native = window.CloseWatcher;
-        if (typeof Native !== "function") return;
-        const state = { hasNative: true, created: 0, destroyed: 0, watchers: [] };
-        window.__mrCloseWatcherSpy = state;
-        window.CloseWatcher = class extends Native {
-          constructor(opts) {
-            super(opts);
-            state.created += 1;
-            state.watchers.push(this);
-          }
-          destroy() {
-            state.destroyed += 1;
-            return super.destroy();
-          }
-        };
-      })();`,
-    });
+    await phoneViewer.cmd("Page.addScriptToEvaluateOnNewDocument", { source: CLOSE_WATCHER_SPY });
     await phoneViewer.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, configuration: "mobile", maxTouchPoints: 2 });
     await phoneViewer.size(390, 844, true);
     await phoneViewer.navigate(demoUrl);
@@ -23818,6 +23819,7 @@ if (sessionUrl && part("new-chat")) {
   try {
     const lobby = await api("POST", "createRoom", a.access_token, { name: "New Chat Lobby", preset: "private_chat" });
     secrets.push(lobby.json?.room_id);
+    await page.cmd("Page.addScriptToEvaluateOnNewDocument", { source: CLOSE_WATCHER_SPY });
     await its.loginOnPhone(page, a);
     seen.synced = (await page.waitFor((t) => isSyncedScreen(t, true), "the new-chat login", 60000)) &&
       (await afterLogin(page, a.username));
@@ -23928,7 +23930,8 @@ if (sessionUrl && part("new-chat")) {
     if (closed.reloadAsks) await page.cmd("Page.handleJavaScriptDialog", { accept: false }).catch(() => {});
     closed.keptByReload = await there();
     // The phone's Back.
-    await page.eval("history.back()");
+    const phoneBack = () => page.eval("window.__mrCloseWatcherSpy.watchers.at(-1).requestClose()");
+    await phoneBack();
     closed.backAsks = await asksAgain();
     closed.keptByBack = await there();
     await insert(" anybody");
@@ -23937,7 +23940,7 @@ if (sessionUrl && part("new-chat")) {
     await page.key("Escape", "Escape", 27);
     closed.escAsks = await asksAgain();
     closed.keptByEsc = await there();
-    await page.eval("history.back()");
+    await phoneBack();
     closed.gone = await page.waitGone("Start a direct chat", 5000);
     await answer("Fetch.continueRequest");
     await sleep(3000);
